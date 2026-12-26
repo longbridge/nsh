@@ -55,9 +55,12 @@ import android.view.ViewTreeObserver;
  * RenderThread walk every view of the siblings it refers to, for each
  * backdrop. Once nothing behind it changed
  * for a frame, it is recorded into a picture again, which lets go of those
- * references; while it keeps changing, every {@link #RETRY}th frame tries a
- * picture again, its cost having maybe been a first frame's (classes loaded,
- * code compiled) or what is behind having become cheaper to draw.
+ * references; while it keeps changing, a picture is tried again after
+ * {@link #RETRY} frames, and after four times as long for each try that was
+ * still costly, the wait back to {@link #RETRY} once the picture is not costly
+ * or the content stands still (three or more drawn backdrops keep
+ * {@link #RETRY_MANY}), its cost having maybe been a first frame's (classes
+ * loaded, code compiled) or what is behind having become cheaper to draw.
  *
  * A modal's content is in a dialog window of its own, whose tree holds
  * nothing of the app under it: a backdrop that reaches that window's root
@@ -121,11 +124,26 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private long pictureNanos;
     /** A picture slower than this to draw may not be drawn again on every frame ({@link #costly}). */
     private static final long COSTLY = 1_000_000;
-    /** What the RenderThread takes to walk one view a node refers to, at the least (ns); several times that under other blurs. */
-    private static final long WALK = 20_000;
-    /** Frames recorded into the node in a row because a picture was costly, and how many before one is tried again. */
+    /**
+     * What the RenderThread takes to walk one view one backdrop's node refers to, at the
+     * least (ns). Each backdrop in the window makes that walk again, and backdrops that
+     * draw one another repeat it; {@link #costly} uses this for up to two backdrops
+     * attached to the window and drawn (have a display list; hidden screens keep their
+     * backdrops attached without one).
+     */
+    private static final long WALK = 2_500;
+    /** What it takes to walk a view when several backdrops are drawn: the estimate before scaling. */
+    private static final long WALK_MANY = 20_000;
+    /** Frames to record into the node in a row before a picture is tried again, for up to two backdrops. */
+    private static final int RETRY = 120;
+    /** The longest that wait grows to. */
+    private static final int RETRY_MAX = 960;
+    /** The wait for three or more drawn backdrops, as before this change. */
+    private static final int RETRY_MANY = 30;
+    /** Frames recorded into the node in a row because a picture was costly. */
     private int costlyFrames;
-    private static final int RETRY = 30;
+    /** Frames to go on recording into the node before a picture is tried again; grows after each try. */
+    private int retry = RETRY;
 
     Backdrop(View view) {
         this.view = view;
@@ -264,8 +282,15 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         // Nothing that shows in the backdrop changed since it was recorded, which only boxes can tell.
         View start = chain.get(from);
         boolean observed = from > 0 && start instanceof Box && chain.get(from - 1) instanceof Box;
-        boolean animating = stale && wasStale && costly(chain, from) && costlyFrames < RETRY;
-        costlyFrames = animating ? costlyFrames + 1 : 0;
+        boolean changing = stale && wasStale && costly(chain, from);
+        int backdrops = drawn();
+        boolean animating = changing && costlyFrames < (backdrops > 2 ? RETRY_MANY : retry);
+        if (animating) {
+            costlyFrames++;
+        } else {
+            retry = !changing ? RETRY : backdrops > 2 ? RETRY_MANY : Math.min(retry * 4, RETRY_MAX);
+            costlyFrames = 0;
+        }
         wasStale = stale;
         if (pictured && observed && this.observed && !stale && node.hasDisplayList() && start == recordedFrom
                 && scale == recordedScale && recordedAt[0] == at[0] && recordedAt[1] == at[1]
@@ -330,7 +355,21 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * hundreds, and a picture of them takes a millisecond or two.
      */
     private boolean costly(java.util.List<View> chain, int from) {
-        return pictureNanos > COSTLY && pictureNanos > viewsBehind(chain, from) * WALK;
+        int backdrops = drawn();
+        // Up to two drawn backdrops: the walk is made once per backdrop at WALK a view.
+        // From three on, keep the estimate before scaling: scaling it down did not measure faster.
+        long walk = backdrops <= 2 ? WALK * Math.max(1, backdrops) : WALK_MANY;
+        return pictureNanos > COSTLY && pictureNanos > viewsBehind(chain, from) * walk;
+    }
+
+    /** How many backdrops attached to the window are drawn: they have a display list. */
+    private int drawn() {
+        int backdrops = 0;
+        for (int i = 0; i < attached.size(); i++) {
+            Backdrop b = attached.get(i);
+            if (b.window == window && b.node.hasDisplayList()) backdrops++;
+        }
+        return backdrops;
     }
 
     /** How many views are behind, in the blur's reach or not: those the node would refer to. */
