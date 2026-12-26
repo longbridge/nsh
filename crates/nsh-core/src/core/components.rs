@@ -11280,13 +11280,16 @@ impl<M: TextEngine> Core<M> {
     /// commit) animates with the keyboard, natively, unless the app
     /// configured this commit's animation itself.
     pub(super) fn sync_env(&mut self) {
+        use crate::props::{LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition};
+
         let mut keyboard_moved = std::mem::take(&mut self.keyboard_moved);
         if !self.env_styled.is_empty() {
             keyboard_moved |= self.restyle_env();
         }
         let duration = self.components.environment.keyboard_duration;
-        if keyboard_moved && duration > 0.0 && self.layout_animation.is_none() {
-            use crate::props::{LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition};
+        // The app's is empty when it does not play (reduced motion).
+        let own = (self.layout_animation).is_some_and(|a| a != LayoutAnimation::default());
+        if keyboard_moved && duration > 0.0 && !own {
             self.layout_animation = Some(LayoutAnimation {
                 create: None,
                 update: Some(LayoutTransition {

@@ -1476,6 +1476,25 @@ fn styles_that_read_the_keyboard_height_move_with_the_keyboard() {
         "{:?}",
         batch.items
     );
+
+    // With reduced motion it does not play: the change follows the keyboard.
+    c.set_class_environment(crate::tailwind::ClassEnvironment {
+        reduce_motion: true,
+        ..Default::default()
+    });
+    c.set_environment(env_with_keyboard(40.0, 250.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(spring),
+            },
+            style_op(2, &[("height", StyleValue::Number(60.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(keyboard_curve(&batch), "{:?}", batch.items);
 }
 
 #[test]
