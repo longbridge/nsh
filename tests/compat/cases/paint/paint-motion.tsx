@@ -35,6 +35,15 @@ function App() {
           transitionProperty: "colors, opacity, transform, shadow, borderRadius, clip-path, mask-image, filter",
         }}
       />
+      <View
+        testID="filter-list"
+        style={{
+          height: 4,
+          filter: "brightness(0.75) saturate(1.5)",
+          transitionProperty: "filter",
+          transitionDuration: 280,
+        }}
+      />
       <View testID="transition-class" class="transition" style={{ height: 4 }} />
       <View testID="none" style={{ height: 4, transitionProperty: "none" }} />
       <View
