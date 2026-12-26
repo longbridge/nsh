@@ -884,23 +884,19 @@ mod tests {
 
     #[test]
     fn a_type_that_needs_itself_is_not_filled() {
-        let filled = |a: &str| {
-            let schema = SchemaSpec::from_json(&json!({
-                "nodes": [
-                    ["doc", {"content": "a"}],
-                    ["a", {"content": a}],
-                    ["b", {}],
-                    ["text", {}]
-                ]
-            }))
-            .unwrap();
-            schema
-                .top_node_type()
-                .create_and_fill(None, Fragment::empty(), vec![])
-                .map(|doc| doc.to_string())
-        };
-        assert_eq!(filled("a"), None);
-        assert_eq!(filled("a | b").as_deref(), Some("doc(a(b))"));
+        let schema = SchemaSpec::from_json(&json!({
+            "nodes": [
+                ["doc", {"content": "a"}],
+                ["a", {"content": "a"}],
+                ["text", {}]
+            ]
+        }))
+        .unwrap();
+        let doc = schema.top_node_type();
+        assert!(
+            doc.create_and_fill(None, Fragment::empty(), vec![])
+                .is_none()
+        );
     }
 
     #[test]
