@@ -28,3 +28,16 @@ test("the keyboard coming up leaves the caret of a long input in sight", async (
   await app.wait(800);
   expect(app.shows("text:caret:clear")).toBe(true);
 });
+
+test("a text area that scrolls leaves the page around it where it is", async () => {
+  const app = await open("./GrowingInput.tsx");
+  await app.press("id:boxed");
+  await app.waitFor("text:keyboard:up lines:60");
+  await app.wait(800);
+  expect(app.shows("text:caret:clear")).toBe(true);
+  await app.scroll("id:page", -300);
+  // The caret's line moves in the box, and is under the keyboard still.
+  await app.scroll("id:note", 100);
+  await app.wait(500);
+  expect(app.shows("text:caret:covered")).toBe(true);
+});

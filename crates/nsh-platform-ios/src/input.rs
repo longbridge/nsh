@@ -2239,16 +2239,22 @@ fn selects_all(view: &UIView) -> bool {
     length > 0 && selection(view) == Some((0, length as u32))
 }
 
+/// The caret at the end of the selection of an input view, in the view's own
+/// coordinates: where it is in the text, however far that is scrolled.
+pub(crate) fn caret_in_text(view: &UIView) -> Option<CGRect> {
+    // SAFETY: UITextField and UITextView adopt UITextInput; both input
+    // classes answer `nshCaretRectForPosition:`.
+    unsafe {
+        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
+        let end: Retained<AnyObject> = msg_send![&range?, end];
+        Some(msg_send![view, nshCaretRectForPosition: &*end])
+    }
+}
+
 /// The caret at the end of the selection of an input view, in the input's
 /// coordinates (its container), drawn or not.
 pub(crate) fn caret(view: &UIView) -> Option<Bounds<Points>> {
-    // SAFETY: UITextField and UITextView adopt UITextInput; both input
-    // classes answer `nshCaretRectForPosition:`.
-    let rect: CGRect = unsafe {
-        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
-        let end: Retained<AnyObject> = msg_send![&range?, end];
-        msg_send![view, nshCaretRectForPosition: &*end]
-    };
+    let rect = caret_in_text(view)?;
     let rect = match view.superview() {
         Some(container) => view.convertRect_toView(rect, Some(&container)),
         None => rect,

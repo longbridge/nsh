@@ -847,9 +847,10 @@ pub(crate) struct Mounter {
     mac_idiom: bool,
     /// The focused input.
     focused: Option<NodeId>,
-    /// Where the scroll view around the focused input last followed its
-    /// caret to ([`Mounter::follow_caret`]).
-    followed_caret: Cell<Option<(NodeId, CGRect)>>,
+    /// Where the focused input's caret was in its text, and the size of the
+    /// input, when the scroll view around it last followed the caret
+    /// ([`Mounter::follow_caret`]).
+    followed_caret: Cell<Option<(NodeId, CGRect, CGSize)>>,
     /// Height of the software keyboard over the surface.
     keyboard: f32,
     /// How the keyboard last moved (`LayoutCurve::Keyboard`).
@@ -1446,11 +1447,11 @@ impl Mounter {
     }
 
     /// Scrolls the scroll view around the focused input `id`, if any, to
-    /// the caret when it moved in what the input shows: the user typed or
-    /// put it elsewhere, or the input grew with its text. A text area
-    /// scrolls to its caret itself, but one as tall as its text has nothing
-    /// to scroll. The user scrolling the text area moves the caret too: the
-    /// page stays then.
+    /// the caret when it moved in the text (the user typed or put it
+    /// elsewhere) or the input's size changed (it grew with its text). A
+    /// text area scrolls to its caret itself, but one as tall as its text
+    /// has nothing to scroll. A text area that scrolls only shows its text,
+    /// and the caret with it, elsewhere: the page stays.
     pub(crate) fn follow_caret(&self, id: NodeId) {
         if self.focused != Some(id) {
             return;
@@ -1460,18 +1461,15 @@ impl Mounter {
         else {
             return;
         };
-        let caret = shown_caret(input);
-        let shown = caret.map(|caret| (id, caret));
-        if self.followed_caret.replace(shown) == shown {
+        let editor = input.editor_view();
+        let (Some(shown), Some(caret)) = (shown_caret(input), crate::input::caret_in_text(editor))
+        else {
             return;
-        }
-        let scrolled = (input.editor_view().downcast_ref::<UIScrollView>())
-            .is_some_and(|area| area.isDragging() || area.isDecelerating());
-        if let Some(caret) = caret
-            && !scrolled
-        {
-            let caret = input.view().convertRect_toView(caret, Some(&scroll));
-            scroll.scrollRectToVisible_animated(with_keyboard_margin(caret), false);
+        };
+        let followed = Some((id, caret, editor.frame().size));
+        if self.followed_caret.replace(followed) != followed {
+            let shown = input.view().convertRect_toView(shown, Some(&scroll));
+            scroll.scrollRectToVisible_animated(with_keyboard_margin(shown), false);
         }
     }
 
