@@ -552,8 +552,13 @@ fn to_rec(
         if !qjs::JS_IsObject(v) || depth > 8 {
             return Rec::Null;
         }
-        // A path's or a gradient's recording, as it is now.
+        // A path's or a gradient's recording, as it is now. One given as an
+        // argument only, not inside an array, and never a context's: nothing
+        // draws those, and recordings would nest in one another.
         if let Some(r) = recording_ptr(cx, v).as_ref() {
+            if depth > 0 || is_context(cx, v) {
+                return Rec::Null;
+            }
             used.extend(r.used.iter().map(|&u| qjs::JS_DupValue(cx, u)));
             return Rec::List(Rc::new(r.out.clone()));
         }
@@ -649,7 +654,13 @@ fn record_args(
         offscreen::recorded(cx, r, start);
         return UNDEFINED;
     }
-    let converted: Vec<Rec> = (0..len).map(convert).collect();
+    // Only a context draws with a path or a gradient. Recorded into another
+    // path they would nest as deep as the app likes, and freeing them recurses.
+    let context = is_context(cx, this);
+    let nests = |i| !context && !recording_ptr(cx, arg(i)).is_null();
+    let converted: Vec<Rec> = (0..len)
+        .map(|i| if nests(i) { Rec::Null } else { convert(i) })
+        .collect();
     // Looked up again: that JS may have closed it.
     let Some(r) = recording(cx, this).filter(|r| !r.closed) else {
         free_values(cx, used);
@@ -892,8 +903,44 @@ native!(
     }
 );
 
-/// Appends path `from`'s recording to path `to`'s.
-fn append_path(cx: *mut JsContext, to: JsValue, from: JsValue) {
+/// The most values (operations and their numbers) a path may hold after
+/// another was added to it, in an app without a lower `max_canvas_ops`:
+/// 200 MB of them. A path added to itself doubles, in Rust memory the heap
+/// limit does not cover, and an allocation that fails ends the process.
+const MAX_PATH_VALUES: usize = 1 << 23;
+
+/// Appends path `from`'s recording to path `to`'s (`undefined`), or throws
+/// when they are too long together. Anything but a path adds nothing.
+fn append_path(cx: *mut JsContext, to: JsValue, from: JsValue) -> JsValue {
+    if !is_path(cx, from) {
+        return UNDEFINED;
+    }
+    let max = dom::shared(cx).limits.max_canvas_ops.min(MAX_PATH_VALUES);
+    // The animated values count too: one operation may hold many. So does SVG
+    // data, one value however long: decoding a path of several segments
+    // copies what each parsed to. A number of it is about four bytes.
+    let svg = |rec: &Rec| match rec {
+        Rec::Svg(svg) => svg.source.len() / 4,
+        _ => 0,
+    };
+    let sizes = |v| {
+        recording(cx, v).map_or((0, 0), |r| {
+            (
+                r.out.len() + r.out.iter().map(svg).sum::<usize>(),
+                r.used.len(),
+            )
+        })
+    };
+    let ((values, animated), (more, more_animated)) = (sizes(to), sizes(from));
+    if values + more > max || animated + more_animated > max {
+        let message = CString::new(format!(
+            "a Path2D cannot take the path added to it: {} values (limit {max})",
+            (values + more).max(animated + more_animated)
+        ))
+        .unwrap_or_default();
+        // SAFETY: throws on a live context; `%s` keeps the message literal.
+        return unsafe { qjs::JS_ThrowRangeError(cx, c"%s".as_ptr(), message.as_ptr()) };
+    }
     let src = recording_ptr(cx, from);
     // SAFETY: the source is read and its values dup'd before the target is
     // borrowed (they may be the same path).
@@ -906,7 +953,7 @@ fn append_path(cx: *mut JsContext, to: JsValue, from: JsValue) {
                 .collect();
             (r.out.clone(), used)
         }
-        None => return,
+        None => return UNDEFINED,
     };
     match recording(cx, to) {
         Some(r) => {
@@ -915,15 +962,13 @@ fn append_path(cx: *mut JsContext, to: JsValue, from: JsValue) {
         }
         None => free_values(cx, used),
     }
+    UNDEFINED
 }
 
 native!(
     /// `addPath(path)`: appends `path`'s subpaths.
     add_path,
-    |cx, this, a| {
-        append_path(cx, this, at(a, 0));
-        UNDEFINED
-    }
+    |cx, this, a| append_path(cx, this, at(a, 0))
 );
 
 native!(save, |cx, this, _a| {
@@ -1021,6 +1066,12 @@ fn is_path(cx: *mut JsContext, v: JsValue) -> bool {
     let c = classes(cx);
     // SAFETY: reading a live value's class.
     unsafe { qjs::JS_GetClassID(v) == c.path }
+}
+
+fn is_context(cx: *mut JsContext, v: JsValue) -> bool {
+    let c = classes(cx);
+    // SAFETY: reading a live value's class.
+    unsafe { qjs::JS_GetClassID(v) == c.context }
 }
 
 /// `fill` / `clip(path?, rule?)` (`fill(rule)` too).
@@ -1292,8 +1343,13 @@ unsafe extern "C" fn path_2d(
                 parsed: OnceCell::new(),
             })));
         }
-    } else if is_path(cx, from) {
-        append_path(cx, path, from);
+    } else {
+        let added = append_path(cx, path, from);
+        // SAFETY: a tag check; the path is owned here.
+        if unsafe { qjs::JS_IsException(added) } {
+            free_values(cx, [path]);
+            return added;
+        }
     }
     path
 }
@@ -1708,3 +1764,83 @@ export interface CanvasProps extends ViewProps {
   draw: (cx: CanvasRenderingContext2D, size: CanvasSize) => void;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::js::Limits;
+
+    use crate::{Host, HostOptions};
+
+    fn run(source: &str) {
+        let host = Host::with_options(HostOptions {
+            limits: Limits {
+                max_canvas_ops: 1_000,
+                ..Limits::default()
+            },
+            ..HostOptions::default()
+        })
+        .unwrap();
+        host.eval_source(source).unwrap();
+    }
+
+    /// A path added to itself doubles, in memory the heap limit does not
+    /// cover: past the limit it throws and stays as it was.
+    #[test]
+    fn a_path_added_to_itself_stops_at_the_limit() {
+        run(r#"
+            import { createAnimatedValue, Path2D } from "nsh";
+            const refused = (f) => {
+              try { f(); } catch (e) { return e instanceof RangeError && /limit 1000/.test(String(e)); }
+              return false;
+            };
+            const doubled = (p) => {
+              for (let i = 0; i < 12; i++) {
+                if (refused(() => p.addPath(p))) return i;
+              }
+              throw Error("never refused");
+            };
+            const path = new Path2D();
+            path.lineTo(1, 2);
+            // 3 values: 768 after eight times.
+            if (doubled(path) !== 8) throw Error("refused at the wrong size");
+            // Still a path, that takes what fits.
+            const small = new Path2D("M0 0 L1 1");
+            path.addPath(small);
+            if (refused(() => new Path2D(path))) throw Error("a copy that fits");
+            for (let i = 0; i < 100; i++) path.lineTo(i, i);
+            if (!refused(() => new Path2D(path))) throw Error("a copy over the limit");
+            // SVG data counts by its length: 203 values here.
+            if (doubled(new Path2D("M0 0" + "h1".repeat(400))) !== 2) throw Error("SVG data is not counted");
+            // The animated values a path keeps are more than its own values.
+            const moving = createAnimatedValue(0);
+            const animated = new Path2D();
+            animated.lineTo(Array(600).fill(moving), 0);
+            if (doubled(animated) !== 0) throw Error("kept too many animated values");
+        "#);
+    }
+
+    /// A path or a context holds no recording but the paths and gradients a
+    /// context draws with: one recorded into the next nested as deep as the
+    /// app liked, and freeing it ran the stack out.
+    #[test]
+    fn recordings_do_not_nest() {
+        run(r#"
+            import { OffscreenCanvas, Path2D } from "nsh";
+            let path = new Path2D();
+            for (let i = 0; i < 100_000; i++) {
+              const next = new Path2D();
+              next.lineTo(path, 0);
+              path = next;
+            }
+            path = null;
+            const context = () => new OffscreenCanvas(1, 1).getContext("2d");
+            let cx = context();
+            for (let i = 0; i < 20_000; i++) {
+              const next = context();
+              next.fillRect(cx, 0, 1, 1);
+              cx = next;
+            }
+            cx = null;
+        "#);
+    }
+}

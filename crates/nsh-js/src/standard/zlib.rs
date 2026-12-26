@@ -6,10 +6,10 @@
 //! decompression entry point, sync and callback, therefore runs with
 //! `maxOutputLength` at most [`ceiling`]; a caller's own `maxOutputLength`
 //! may only lower it. LLRT's module is wrapped rather than patched: it is
-//! evaluated as an inner module and its functions are exported again, the
-//! decompressors behind the clamp.
+//! evaluated as an inner module apps cannot import ([`super::wrapped`]) and
+//! its functions are exported again, the decompressors behind the clamp.
 use rquickjs::{
-    Class, Ctx, Exception, Function, JsLifetime, Module, Object, Result, Value,
+    Class, Ctx, Exception, Function, JsLifetime, Object, Result, Value,
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
     function::{Constructor, Params},
     module::{Declarations, Exports, ModuleDef},
@@ -112,13 +112,7 @@ impl ModuleDef for ZlibModule {
     }
 
     fn evaluate<'js>(cx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let (inner, done) = Module::declare_def::<quickjs_jit_stdlib::zlib::ZlibModule, _>(
-            cx.clone(),
-            "nsh:zlib-llrt",
-        )?
-        .eval()?;
-        done.finish::<()>()?;
-        let inner: Object = inner.namespace()?.get("default")?;
+        let inner = super::wrapped::<quickjs_jit_stdlib::zlib::ZlibModule>(cx, "zlib")?;
         let default = Object::new(cx.clone())?;
         for name in COMPRESSORS {
             default.set(*name, inner.get::<_, Value>(*name)?)?;

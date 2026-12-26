@@ -28,6 +28,29 @@ pub(crate) fn normalize(name: &str) -> Option<&str> {
     NAMES.iter().copied().find(|candidate| *candidate == name)
 }
 
+/// What the names of the modules NSH wraps start with ([`wrapped`]).
+const WRAPPED: &str = "nsh:wrapped/";
+
+/// Whether resolved name `name` is a module NSH wraps. Apps import the
+/// wrapper: the module inside has none of its limits, and stays in the
+/// context's module list once the wrapper has loaded it.
+pub(crate) fn is_wrapped(name: &str) -> bool {
+    name.starts_with(WRAPPED)
+}
+
+/// Evaluates the module `D` that standard module `name` wraps: its default
+/// export. The resolver refuses its name ([`is_wrapped`]).
+#[cfg(any(feature = "zlib", feature = "crypto", target_arch = "wasm32", test))]
+fn wrapped<'js, D: rquickjs::module::ModuleDef>(
+    cx: &Ctx<'js>,
+    name: &str,
+) -> Result<rquickjs::Object<'js>> {
+    let (module, done) =
+        Module::declare_def::<D, _>(cx.clone(), format!("{WRAPPED}{name}"))?.eval()?;
+    done.finish::<()>()?;
+    module.namespace()?.get("default")
+}
+
 pub(crate) fn load<'js>(cx: &Ctx<'js>, name: &str) -> Result<Module<'js>> {
     // LLRT's crypto module expects the classes its global defines.
     // Compiling to bytecode declares modules in a context without NSH's
@@ -268,6 +291,41 @@ mod tests {
             ..HostOptions::default()
         })
         .unwrap()
+    }
+
+    /// The modules NSH wraps have no limits of their own: apps cannot import
+    /// them, under any spelling, once the wrapper has loaded them.
+    #[cfg(all(feature = "zlib", feature = "crypto"))]
+    #[test]
+    fn wrapped_modules_are_out_of_reach() {
+        for options in [HostOptions::default, || HostOptions {
+            harden: true,
+            ..HostOptions::default()
+        }] {
+            let host = Host::with_options(options()).unwrap();
+            host.eval_source(
+                r#"
+                import 'zlib';
+                import 'crypto';
+                globalThis.reached = [];
+                globalThis.refused = 0;
+                for (const name of ['nsh:wrapped/zlib', 'nsh:wrapped/crypto']) {
+                  for (const spelling of [name, './' + name, '././' + name, name + '\0x']) {
+                    import(spelling).then(() => reached.push(spelling), () => refused++);
+                  }
+                }
+                "#,
+            )
+            .unwrap();
+            host.run_jobs();
+            assert!(
+                host.eval_script(
+                    "reached",
+                    "if (reached.length || refused !== 8) throw Error(`${refused}: ${reached}`); true"
+                )
+                .unwrap()
+            );
+        }
     }
 
     #[test]

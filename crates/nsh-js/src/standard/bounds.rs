@@ -6,15 +6,12 @@
 //! 1 GiB without one) is a `RangeError` (`code` `ERR_OUT_OF_RANGE`)
 //! instead. `allocUnsafe` and `allocUnsafeSlow` zero their memory as
 //! `alloc` does: uninitialized Rust memory may hold the host's data.
+#[cfg(feature = "crypto")]
+use rquickjs::module::{Declarations, Exports, ModuleDef};
 use rquickjs::{
     Class, Ctx, Exception, Function, JsLifetime, Object, Result, Value,
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
     function::{Constructor, Params},
-};
-#[cfg(feature = "crypto")]
-use rquickjs::{
-    Module,
-    module::{Declarations, Exports, ModuleDef},
 };
 
 /// The largest allocation without a heap limit.
@@ -155,13 +152,7 @@ impl ModuleDef for CryptoModule {
     }
 
     fn evaluate<'js>(cx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let (inner, done) = Module::declare_def::<quickjs_jit_stdlib::crypto::CryptoModule, _>(
-            cx.clone(),
-            "nsh:crypto-llrt",
-        )?
-        .eval()?;
-        done.finish::<()>()?;
-        let default: Object = inner.namespace()?.get("default")?;
+        let default = super::wrapped::<quickjs_jit_stdlib::crypto::CryptoModule>(cx, "crypto")?;
         guard_random_bytes(cx, &default)?;
         for key in default.keys::<String>() {
             let key = key?;
