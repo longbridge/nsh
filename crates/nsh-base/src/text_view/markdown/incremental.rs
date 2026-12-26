@@ -96,7 +96,7 @@
 //! so no block is kept for the next text: a text read with plugins is read
 //! from its start every time, in parts when it is long.
 
-use std::{borrow::Cow, ops::Deref, sync::Arc};
+use std::{borrow::Cow, ops::Deref, rc::Rc};
 
 use markdown::mdast::Node;
 use nsh_core::element::SharedString;
@@ -122,18 +122,18 @@ use crate::{
 /// allocation are equal without their content being compared, which is what
 /// keeps the comparisons of a growing document from growing with it.
 #[derive(Debug, Clone)]
-pub(crate) struct SharedBlock(Arc<Block>);
+pub(crate) struct SharedBlock(Rc<Block>);
 
 impl SharedBlock {
     pub(crate) fn new(block: Block) -> Self {
-        Self(Arc::new(block))
+        Self(Rc::new(block))
     }
 
     /// Whether `a` and `b` are the same allocation. The block is never
     /// changed once shared (nothing hands out `&mut Block`), so this is
     /// what equality of the rows a view keeps needs.
     pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
-        Arc::ptr_eq(&a.0, &b.0)
+        Rc::ptr_eq(&a.0, &b.0)
     }
 }
 
@@ -147,7 +147,7 @@ impl Deref for SharedBlock {
 
 impl PartialEq for SharedBlock {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+        Rc::ptr_eq(&self.0, &other.0) || self.0 == other.0
     }
 }
 
@@ -176,7 +176,7 @@ impl Parsed {
             blocks: self
                 .blocks
                 .into_iter()
-                .map(|b| Arc::try_unwrap(b.0).unwrap_or_else(|b| Block::clone(&b)))
+                .map(|b| Rc::try_unwrap(b.0).unwrap_or_else(|b| Block::clone(&b)))
                 .collect(),
             footnotes: self.footnotes,
         }
@@ -2552,7 +2552,7 @@ mod tests {
 
         let next = format!("{first}!");
         assert_eq!(stream.update(next.clone()), parser.markdown(&next));
-        assert!(Arc::ptr_eq(&stream.state.prefix.blocks[0].0, &stable.0));
+        assert!(Rc::ptr_eq(&stream.state.prefix.blocks[0].0, &stable.0));
 
         let edited = next.replace("settled", "edited");
         assert_eq!(stream.update(edited.clone()), parser.markdown(&edited));
@@ -3918,21 +3918,21 @@ mod tests {
         );
         assert_eq!(first.blocks.len(), 3);
         assert_eq!(second.blocks.len(), 4);
-        assert!(Arc::ptr_eq(&first.blocks[0].0, &second.blocks[0].0));
+        assert!(Rc::ptr_eq(&first.blocks[0].0, &second.blocks[0].0));
         for (a, b) in second.blocks.iter().zip(&third.blocks).take(2) {
-            assert!(Arc::ptr_eq(&a.0, &b.0));
+            assert!(Rc::ptr_eq(&a.0, &b.0));
         }
         // A block after the boundary is a new one each time, equal by value
         // when its text is the same.
-        assert!(!Arc::ptr_eq(&second.blocks[2].0, &third.blocks[2].0));
+        assert!(!Rc::ptr_eq(&second.blocks[2].0, &third.blocks[2].0));
         assert_eq!(second.blocks[2], third.blocks[2]);
         assert_ne!(second.blocks[3], third.blocks[3]);
         let again = incremental.parse(
             &parser,
             &"One.\n\nFirst.\n\nSecond, more.\n\nThird.\n".into(),
         );
-        assert!(Arc::ptr_eq(&third.blocks[2].0, &again.blocks[2].0));
-        assert!(!Arc::ptr_eq(&third.blocks[3].0, &again.blocks[3].0));
+        assert!(Rc::ptr_eq(&third.blocks[2].0, &again.blocks[2].0));
+        assert!(!Rc::ptr_eq(&third.blocks[3].0, &again.blocks[3].0));
         assert_eq!(third, again);
     }
 

@@ -1,16 +1,17 @@
-//! Bounded cross-instance LRU cache for complete, non-streaming Markdown
+//! Bounded thread-local LRU cache for complete, non-streaming Markdown
 //! documents.
 //!
 //! Switching conversations or recycling virtualized list rows remounts
 //! `TextView` with identical static Markdown. Sharing [`Parsed`] documents
-//! (whose blocks are [`Arc`]-backed [`SharedBlock`]s) skips re-parsing on
-//! remount without holding the cache lock while parsing.
+//! (whose blocks are [`Rc`]-backed [`SharedBlock`]s) on the UI thread skips
+//! re-parsing on remount without a mutex or atomic reference counting on the
+//! streaming path.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    cell::RefCell,
+    collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
     mem::size_of,
-    sync::{Mutex, MutexGuard},
 };
 
 use super::{
@@ -33,18 +34,21 @@ const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// document cannot flush the rest of the cache.
 const MAX_ENTRY_BYTES: usize = MAX_TOTAL_BYTES / 4;
 
-/// Quick source-byte cap checked before hashing or lock acquisition.
+/// Quick source-byte cap checked before hashing or cache lookup.
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 
 /// Conservative allocator metadata and alignment overhead per heap allocation.
 const ALLOC_OVERHEAD: usize = 24;
 
-/// Strong + weak atomic reference counts stored inside an `ArcInner`.
-const ARC_HEADER_BYTES: usize = 2 * size_of::<usize>();
+/// Strong + weak reference counts stored inside an `RcInner`.
+const RC_HEADER_BYTES: usize = 2 * size_of::<usize>();
 
-static CACHE: Mutex<ParseCache> = Mutex::new(ParseCache::new());
+nsh_core::pooled_thread_local! {
+    static CACHE: RefCell<ParseCache> = const { RefCell::new(ParseCache::new()) };
+}
 
 struct CachedDocument {
+    hash: u64,
     source: Box<str>,
     options: MarkdownOptions,
     extensions: Box<[MarkdownExtension]>,
@@ -56,11 +60,15 @@ struct CachedDocument {
 impl CachedDocument {
     fn matches(
         &self,
+        hash: u64,
         source: &str,
         options: MarkdownOptions,
         extensions: &[MarkdownExtension],
     ) -> bool {
-        self.options == options && &*self.source == source && &*self.extensions == extensions
+        self.hash == hash
+            && self.options == options
+            && &*self.source == source
+            && &*self.extensions == extensions
     }
 }
 
@@ -76,8 +84,7 @@ pub(super) struct CacheStats {
 }
 
 struct ParseCache {
-    buckets: Option<HashMap<u64, Vec<CachedDocument>>>,
-    entries: usize,
+    entries: Vec<CachedDocument>,
     total_bytes: usize,
     tick: u64,
     #[cfg(test)]
@@ -93,8 +100,7 @@ struct ParseCache {
 impl ParseCache {
     const fn new() -> Self {
         Self {
-            buckets: None,
-            entries: 0,
+            entries: Vec::new(),
             total_bytes: 0,
             tick: 0,
             #[cfg(test)]
@@ -115,16 +121,10 @@ impl ParseCache {
         options: MarkdownOptions,
         extensions: &[MarkdownExtension],
     ) -> Option<Parsed> {
-        let Some(bucket) = self.buckets.as_mut().and_then(|b| b.get_mut(&hash)) else {
-            #[cfg(test)]
-            {
-                self.misses += 1;
-            }
-            return None;
-        };
-        let Some(entry) = bucket
+        let Some(entry) = self
+            .entries
             .iter_mut()
-            .find(|e| e.matches(source, options, extensions))
+            .find(|e| e.matches(hash, source, options, extensions))
         else {
             #[cfg(test)]
             {
@@ -155,11 +155,10 @@ impl ParseCache {
         }
         self.tick = self.tick.wrapping_add(1);
         let used = self.tick;
-        let buckets = self.buckets.get_or_insert_with(HashMap::new);
-        if let Some(bucket) = buckets.get_mut(&hash)
-            && let Some(entry) = bucket
-                .iter_mut()
-                .find(|e| e.matches(source, options, extensions))
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches(hash, source, options, extensions))
         {
             self.total_bytes = self
                 .total_bytes
@@ -168,14 +167,15 @@ impl ParseCache {
             entry.used = used;
             entry.weight = weight;
             entry.parsed = parsed;
-            while self.entries > MAX_ENTRIES || self.total_bytes > MAX_TOTAL_BYTES {
+            while self.entries.len() > MAX_ENTRIES || self.total_bytes > MAX_TOTAL_BYTES {
                 if !self.evict_lru() {
                     break;
                 }
             }
             return;
         }
-        buckets.entry(hash).or_default().push(CachedDocument {
+        self.entries.push(CachedDocument {
+            hash,
             source: Box::from(source),
             options,
             extensions: extensions.to_vec().into_boxed_slice(),
@@ -183,13 +183,12 @@ impl ParseCache {
             used,
             weight,
         });
-        self.entries += 1;
         self.total_bytes = self.total_bytes.saturating_add(weight);
         #[cfg(test)]
         {
             self.inserts += 1;
         }
-        while self.entries > MAX_ENTRIES || self.total_bytes > MAX_TOTAL_BYTES {
+        while self.entries.len() > MAX_ENTRIES || self.total_bytes > MAX_TOTAL_BYTES {
             if !self.evict_lru() {
                 break;
             }
@@ -197,44 +196,26 @@ impl ParseCache {
     }
 
     fn evict_lru(&mut self) -> bool {
-        let Some(buckets) = self.buckets.as_mut() else {
-            return false;
-        };
-        let victim = buckets
+        let Some((index, _)) = self
+            .entries
             .iter()
-            .flat_map(|(&hash, bucket)| {
-                bucket
-                    .iter()
-                    .enumerate()
-                    .map(move |(index, entry)| (hash, index, entry.used))
-            })
-            .min_by_key(|(_, _, used)| *used);
-        let Some((hash, index, _)) = victim else {
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.used)
+        else {
             return false;
         };
-        let mut removed = false;
-        let mut empty_bucket = false;
-        if let Some(bucket) = buckets.get_mut(&hash) {
-            let entry = bucket.swap_remove(index);
-            self.entries = self.entries.saturating_sub(1);
-            self.total_bytes = self.total_bytes.saturating_sub(entry.weight);
-            #[cfg(test)]
-            {
-                self.evictions += 1;
-            }
-            empty_bucket = bucket.is_empty();
-            removed = true;
+        let entry = self.entries.swap_remove(index);
+        self.total_bytes = self.total_bytes.saturating_sub(entry.weight);
+        #[cfg(test)]
+        {
+            self.evictions += 1;
         }
-        if empty_bucket {
-            buckets.remove(&hash);
-        }
-        removed
+        true
     }
 
     #[cfg(test)]
     fn clear(&mut self) {
-        self.buckets = None;
-        self.entries = 0;
+        self.entries.clear();
         self.total_bytes = 0;
         self.tick = 0;
         self.hits = 0;
@@ -250,14 +231,10 @@ impl ParseCache {
             misses: self.misses,
             inserts: self.inserts,
             evictions: self.evictions,
-            entries: self.entries,
+            entries: self.entries.len(),
             total_bytes: self.total_bytes,
         }
     }
-}
-
-fn lock() -> MutexGuard<'static, ParseCache> {
-    CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn hash_key(source: &str, options: MarkdownOptions, extensions: &[MarkdownExtension]) -> u64 {
@@ -446,11 +423,11 @@ fn footnote_heap_bytes(footnote: &Footnote) -> usize {
 }
 
 fn parsed_heap_bytes(parsed: &Parsed) -> usize {
-    let block_arc_shell = alloc_bytes(ARC_HEADER_BYTES.saturating_add(size_of::<Block>()));
+    let block_rc_shell = alloc_bytes(RC_HEADER_BYTES.saturating_add(size_of::<Block>()));
     let blocks_bytes = parsed.blocks.iter().fold(
         vec_cap_bytes::<SharedBlock>(parsed.blocks.capacity()),
         |acc, block: &SharedBlock| {
-            acc.saturating_add(block_arc_shell)
+            acc.saturating_add(block_rc_shell)
                 .saturating_add(block_heap_bytes(block))
         },
     );
@@ -492,8 +469,21 @@ pub(super) fn get(
     if !cacheable(source, options) {
         return None;
     }
-    let hash = hash_key(source, options, extensions);
-    lock().get(hash, source, options, extensions)
+    CACHE
+        .try_with(|cell| {
+            let mut cache = cell.try_borrow_mut().ok()?;
+            if cache.entries.is_empty() {
+                #[cfg(test)]
+                {
+                    cache.misses += 1;
+                }
+                return None;
+            }
+            let hash = hash_key(source, options, extensions);
+            cache.get(hash, source, options, extensions)
+        })
+        .ok()
+        .flatten()
 }
 
 /// Inserts a completed [`Parsed`] document into [`CACHE`] when eligible.
@@ -511,17 +501,31 @@ pub(super) fn insert(
         return;
     }
     let hash = hash_key(source, options, extensions);
-    lock().insert(hash, source, options, extensions, parsed, weight);
+    let _ = CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.insert(hash, source, options, extensions, parsed, weight);
+        }
+    });
 }
 
 #[cfg(test)]
 pub(super) fn clear() {
-    lock().clear();
+    let _ = CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.clear();
+        }
+    });
 }
 
 #[cfg(test)]
 pub(super) fn stats() -> CacheStats {
-    lock().stats()
+    CACHE
+        .try_with(|cell| {
+            cell.try_borrow()
+                .map(|cache| cache.stats())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -532,8 +536,6 @@ mod tests {
 
     use super::*;
     use crate::text_view::{Parser, TextView, text_view};
-
-    static GLOBAL_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn markup_heavy_reply(id: usize, repeat: usize) -> String {
         let mut out = format!("# Reply {id}\n\n");
@@ -595,7 +597,7 @@ mod tests {
                 .is_none()
         );
 
-        // Full source comparison prevents collisions inside the same hash bucket.
+        // Full source comparison prevents collisions with the same hash value.
         let other = "# Different\n\nOther body.";
         assert!(cache.get(hash, other, opts, &exts).is_none());
     }
@@ -615,18 +617,17 @@ mod tests {
         let parsed = Parsed::default();
         let hash = hash_key("too-heavy", opts, &[]);
         cache.insert(hash, "too-heavy", opts, &[], parsed, MAX_ENTRY_BYTES + 1);
-        assert_eq!(cache.entries, 0);
+        assert_eq!(cache.entries.len(), 0);
         assert_eq!(cache.total_bytes, 0);
     }
 
     #[test]
-    fn parse_cache_evicts_least_recently_used_under_entry_and_byte_caps() {
+    fn lru_evicts_least_recently_used_by_entry_and_byte_caps() {
         let mut cache = ParseCache::new();
         let opts = MarkdownOptions::default();
         let empty_parsed = Parsed::default();
 
-        // Insert MAX_ENTRIES + 1 distinct entries after touching entry 0 so
-        // entry 1 (not entry 0) is evicted.
+        // Fill to MAX_ENTRIES, touch doc-0 so doc-1 becomes LRU, then insert one more.
         for i in 0..MAX_ENTRIES {
             let src = format!("doc-{i}");
             let h = hash_key(&src, opts, &[]);
@@ -646,7 +647,7 @@ mod tests {
             empty_parsed.clone(),
             w_extra,
         );
-        assert_eq!(cache.entries, MAX_ENTRIES);
+        assert_eq!(cache.entries.len(), MAX_ENTRIES);
         assert!(cache.get(h0, "doc-0", opts, &[]).is_some());
         assert!(
             cache
@@ -664,7 +665,7 @@ mod tests {
             cache.insert(h, &src, opts, &[], empty_parsed.clone(), big_weight);
         }
         assert!(cache.total_bytes <= MAX_TOTAL_BYTES);
-        assert!(cache.entries <= 4);
+        assert!(cache.entries.len() <= 4);
     }
 
     #[test]
@@ -698,35 +699,63 @@ mod tests {
         // Must cap far below 225 entries when each ~4 KiB markup-heavy entry
         // retains ~100+ KiB of AST heap memory.
         assert!(
-            cache.entries < 80,
+            cache.entries.len() < 80,
             "expected AST weight cap to keep markup-heavy entries bounded, got {} entries ({} bytes)",
-            cache.entries,
+            cache.entries.len(),
             cache.total_bytes
         );
     }
 
     #[test]
     fn remount_hits_parse_cache_and_unmount_defers_insertion() {
-        let _guard = GLOBAL_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        clear();
-
         #[component]
         fn SwitchDocs() -> impl IntoElement {
+            clear();
             let active = signal(0u8);
+            let step = signal(0usize);
+            let status = signal(String::new());
             let doc_a = SharedString::from(
                 "# Session Alpha\n\nFirst paragraph with **bold** and `inline`.\n\n- Item A1\n- Item A2",
             );
             let doc_b = SharedString::from(
                 "# Session Beta\n\nSecond paragraph with [link](https://example.com).\n\n1. First\n2. Second",
             );
+            let doc_a_api = doc_a.clone();
+
             view().flex_col().w(px(400.0)).h(px(400.0)).children([
                 view()
                     .test_id("switch")
                     .on_press(move || active.set((active.get() + 1) % 2))
                     .child(text("switch"))
                     .into_element(),
+                view()
+                    .test_id("probe")
+                    .on_press(move || {
+                        let n = step.get() + 1;
+                        step.set(n);
+                        let s = stats();
+                        status.set(format!(
+                            "probe{n}:e={},i={},h={}",
+                            s.entries, s.inserts, s.hits
+                        ));
+                    })
+                    .child(text("probe"))
+                    .into_element(),
+                view()
+                    .test_id("parse_api")
+                    .on_press(move || {
+                        let parsed = TextView::parse(doc_a_api.to_string(), None, None);
+                        let s = stats();
+                        status.set(format!(
+                            "api:ok={},i={},h={}",
+                            !parsed.blocks.is_empty(),
+                            s.inserts,
+                            s.hits
+                        ));
+                    })
+                    .child(text("parse_api"))
+                    .into_element(),
+                text(move || status.get()).into_element(),
                 dynamic(move || {
                     let md = if active.get() == 0 {
                         doc_a.clone()
@@ -743,68 +772,70 @@ mod tests {
             Headless::start(EngineConfig::new(nsh_testing::windowed_root::<SwitchDocs>())).unwrap();
         app.wait_for("text:Session Alpha").unwrap();
 
-        // While mounted on first view, nothing is written to the global cache yet.
-        let s0 = stats();
-        assert_eq!(s0.hits, 0);
-        assert_eq!(s0.entries, 0);
+        // While mounted on first view, nothing is written to the cache yet.
+        app.press("id:probe").unwrap();
+        app.wait_for("text:probe1:e=0,i=0,h=0").unwrap();
 
         // Switching away unmounts Session Alpha and caches its parsed blocks.
         app.press("id:switch").unwrap();
         app.wait_for("text:Session Beta").unwrap();
-        let s1 = stats();
-        assert_eq!(s1.entries, 1);
-        assert_eq!(s1.inserts, 1);
-        assert_eq!(s1.hits, 0);
+        app.press("id:probe").unwrap();
+        app.wait_for("text:probe2:e=1,i=1,h=0").unwrap();
 
-        // Remounting Session Alpha hits the cross-instance parse cache and
-        // unmounts Session Beta into the cache.
+        // Remounting Session Alpha hits the parse cache and unmounts Session Beta into the cache.
         app.press("id:switch").unwrap();
         app.wait_for("text:Session Alpha").unwrap();
-        let s2 = stats();
-        assert_eq!(s2.entries, 2);
-        assert_eq!(s2.hits, 1, "remounting Session Alpha must hit parse cache");
+        app.press("id:probe").unwrap();
+        app.wait_for("text:probe3:e=2,i=2,h=1").unwrap();
 
-        // TextView::parse reuses the cached document without inserting.
-        let doc_a = "# Session Alpha\n\nFirst paragraph with **bold** and `inline`.\n\n- Item A1\n- Item A2";
-        let parsed_via_api = TextView::parse(doc_a.to_owned(), None, None);
-        assert!(!parsed_via_api.blocks.is_empty());
-        let s3 = stats();
-        assert_eq!(s3.hits, 2);
-        assert_eq!(s3.inserts, s2.inserts);
+        // TextView::parse on the engine thread reuses the cached document without inserting.
+        app.press("id:parse_api").unwrap();
+        app.wait_for("text:api:ok=true,i=2,h=2").unwrap();
     }
 
     #[test]
     fn live_editing_non_streaming_text_does_not_flush_cached_replies() {
-        let _guard = GLOBAL_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        clear();
-
-        let opts = MarkdownOptions::default();
-        let mut replies = Vec::with_capacity(30);
-        for i in 0..30 {
-            let md = format!(
-                "# Cached Reply {i}\n\nSummary for conversation {i} with **bold** and `code_{i}`.\n\n- Point 1\n- Point 2"
-            );
-            let parsed: Parsed = Parser::new().options(opts).markdown(&md).into();
-            insert(&md, opts, &[], parsed);
-            replies.push(md);
-        }
-        let baseline = stats();
-        assert_eq!(baseline.entries, 30);
-        assert_eq!(baseline.evictions, 0);
-
         #[component]
         fn LiveEditorPreview() -> impl IntoElement {
+            clear();
+            let opts = MarkdownOptions::default();
+            let mut replies = Vec::with_capacity(30);
+            for i in 0..30 {
+                let md = format!(
+                    "# Cached Reply {i}\n\nSummary for conversation {i} with **bold** and `code_{i}`.\n\n- Point 1\n- Point 2"
+                );
+                let parsed: Parsed = Parser::new().options(opts).markdown(&md).into();
+                insert(&md, opts, &[], parsed);
+                replies.push(md);
+            }
+            let baseline = stats();
+            assert_eq!(baseline.entries, 30);
+            assert_eq!(baseline.evictions, 0);
+
             let edits = signal(0usize);
+            let status = signal(String::new());
             let base = SharedString::from(markup_heavy_reply(999, 50));
             assert!(base.len() >= 18_000, "base len={}", base.len());
+
             view().flex_col().w(px(400.0)).h(px(400.0)).children([
                 view()
                     .test_id("edit")
                     .on_press(move || edits.set(edits.get() + 1))
                     .child(text("edit"))
                     .into_element(),
+                view()
+                    .test_id("verify")
+                    .on_press(move || {
+                        let after = stats();
+                        let all_present = replies.iter().all(|r| get(r, opts, &[]).is_some());
+                        status.set(format!(
+                            "verified:e={},i={},ev={},all={}",
+                            after.entries, after.inserts, after.evictions, all_present
+                        ));
+                    })
+                    .child(text("verify"))
+                    .into_element(),
+                text(move || status.get()).into_element(),
                 text_view()
                     .markdown(move || {
                         Some(SharedString::from(format!(
@@ -830,15 +861,87 @@ mod tests {
         }
 
         // 60 live edits must not have written to or evicted any of the 30 cached replies.
-        let after_edits = stats();
-        assert_eq!(after_edits.inserts, baseline.inserts);
-        assert_eq!(after_edits.evictions, 0);
-        assert_eq!(after_edits.entries, 30);
-        for reply in &replies {
-            assert!(
-                get(reply, opts, &[]).is_some(),
-                "cached reply must survive live edits"
-            );
+        app.press("id:verify").unwrap();
+        app.wait_for("text:verified:e=30,i=30,ev=0,all=true")
+            .unwrap();
+    }
+
+    #[test]
+    fn growing_non_streaming_text_skips_cache_lookup() {
+        #[component]
+        fn GrowingPreview() -> impl IntoElement {
+            clear();
+            let opts = MarkdownOptions::default();
+            // Pre-populate the cache so cache::get would hash and scan if called.
+            let cached_doc = "# Cached Doc\n\nReady for instant reuse.";
+            let parsed: Parsed = Parser::new().options(opts).markdown(cached_doc).into();
+            insert(cached_doc, opts, &[], parsed);
+
+            let content = signal(SharedString::from("Initial paragraph."));
+            let step = signal(0usize);
+            let status = signal(String::new());
+            let cached_doc = SharedString::from(cached_doc);
+
+            view().flex_col().w(px(400.0)).h(px(400.0)).children([
+                view()
+                    .test_id("append")
+                    .on_press(move || {
+                        let next = format!("{} More text.", content.get());
+                        content.set(SharedString::from(next));
+                    })
+                    .child(text("append"))
+                    .into_element(),
+                view()
+                    .test_id("clear_text")
+                    .on_press(move || content.set(SharedString::from("")))
+                    .child(text("clear_text"))
+                    .into_element(),
+                view()
+                    .test_id("load_cached")
+                    .on_press(move || content.set(cached_doc.clone()))
+                    .child(text("load_cached"))
+                    .into_element(),
+                view()
+                    .test_id("probe")
+                    .on_press(move || {
+                        let n = step.get() + 1;
+                        step.set(n);
+                        let s = stats();
+                        status.set(format!("probe{n}:m={},h={}", s.misses, s.hits));
+                    })
+                    .child(text("probe"))
+                    .into_element(),
+                text(move || status.get()).into_element(),
+                text_view()
+                    .markdown(move || Some(content.get()))
+                    .into_element(),
+            ])
         }
+
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+            GrowingPreview,
+        >()))
+        .unwrap();
+        app.wait_for("text:Initial paragraph.").unwrap();
+        app.press("id:probe").unwrap();
+        app.wait_for("text:probe1:m=1,h=0").unwrap();
+
+        // Appending chunks without `streaming: true` must skip cache lookups.
+        for _ in 0..5 {
+            app.press("id:append").unwrap();
+        }
+        app.wait_for(
+            "text:Initial paragraph. More text. More text. More text. More text. More text.",
+        )
+        .unwrap();
+        app.press("id:probe").unwrap();
+        app.wait_for("text:probe2:m=1,h=0").unwrap();
+
+        // Transitioning from empty text to a cached document must still hit the cache.
+        app.press("id:clear_text").unwrap();
+        app.press("id:load_cached").unwrap();
+        app.wait_for("text:Cached Doc").unwrap();
+        app.press("id:probe").unwrap();
+        app.wait_for("text:probe3:m=1,h=1").unwrap();
     }
 }
