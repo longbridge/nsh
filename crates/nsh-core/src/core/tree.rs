@@ -518,6 +518,7 @@ impl<M: TextEngine> Core<M> {
                 .root
                 .as_ref()
                 .is_some_and(|r| r.held);
+        self.list_motion.taken_from = None;
         if old_parent != NO_KEY {
             self.unlink_inner(
                 child,

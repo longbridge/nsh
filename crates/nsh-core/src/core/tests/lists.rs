@@ -1412,6 +1412,71 @@ fn what_a_left_cell_showed_goes_together() {
     }
 }
 
+/// What leaves a view goes by the cell that view is in by then: here one
+/// that moves into a cell without its row, at once or after it was taken out.
+#[test]
+fn a_moved_view_is_in_its_new_cell() {
+    for out_first in [false, true] {
+        let mut c = core();
+        thousand_rows(&mut c);
+        c.commit();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        let (left, stays) = (cells[0], cells[1]);
+        apply(&mut c, tagged(200, stays, Tag::View, &[]));
+        for id in [201, 202] {
+            apply(
+                &mut c,
+                tagged(id, 200, Tag::View, &placed(11.0, 13.0, 24.0, 18.0)),
+            );
+        }
+        c.commit();
+        c.begin_mount_turn();
+        let mut ops = vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Splice(0, 1, 0),
+            },
+        ];
+        if out_first {
+            ops.push(Op::Remove {
+                parent: stays,
+                child: 200,
+            });
+        }
+        ops.extend([
+            Op::Remove {
+                parent: 200,
+                child: 201,
+            },
+            Op::Insert {
+                parent: left,
+                child: 200,
+                before: None,
+            },
+            Op::Remove {
+                parent: 200,
+                child: 202,
+            },
+        ]);
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let (mut fades, mut removed) = (false, Vec::new());
+        for item in &batch.items {
+            match item {
+                MountItem::LayoutAnimation(a) => fades = a.delete.is_some(),
+                MountItem::Remove { id } => removed.push((*id, fades)),
+                _ => {}
+            }
+        }
+        assert_eq!(removed[removed.len() - 2..], [(201, true), (202, false)]);
+    }
+}
+
 /// The rows that stay as their list scrolls are sent to where they showed
 /// and on to their place only by an animation that moves frames.
 #[test]

@@ -54,8 +54,8 @@ pub(super) struct ListMotion {
     /// The views taken out of a cell in the commit, each with that cell.
     taken_out: Vec<(NodeId, Key)>,
     /// The parent the last view was taken out of in the commit, and the cell
-    /// it is in.
-    taken_from: Option<(Key, Option<Key>)>,
+    /// it is in: until another view, maybe one around it, changes its place.
+    pub(super) taken_from: Option<(Key, Option<Key>)>,
 }
 
 impl ListMotion {
@@ -99,6 +99,7 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let (id, parent) = (node.id, node.parent);
         if !node.created || !(fades(&self.layout_animation) || fades(&self.list_motion.layout)) {
+            self.list_motion.taken_from = None;
             return;
         }
         // Views that go together share their parent.
