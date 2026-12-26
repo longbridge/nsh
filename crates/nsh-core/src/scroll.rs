@@ -2697,7 +2697,8 @@ const REVEAL_MARGIN: f32 = 16.0;
 
 /// How far a scroll view must move along an axis so that the span
 /// `[start, end)` (viewport coordinates) shows in `[0, viewport)`, with
-/// a margin; the start wins when the span does not fit.
+/// a margin where there is room for one; the start wins when the span does
+/// not fit.
 pub fn reveal_delta(start: Points, end: Points, viewport: Points) -> Points {
     Points(reveal_by(start.0, end.0, viewport.0))
 }
@@ -2712,7 +2713,13 @@ pub fn reveal_focus_delta(start: Points, end: Points, viewport: Points) -> Point
 }
 
 fn reveal_by(start: f32, end: f32, viewport: f32) -> f32 {
-    let margin = REVEAL_MARGIN.min(viewport / 4.0);
+    let mut margin = REVEAL_MARGIN.min(viewport / 4.0);
+    let room = viewport - (end - start);
+    if room >= 0.0 {
+        // A span that fits shows whole: one as long as the viewport (a page
+        // of a pager) has no margin.
+        margin = margin.min(room / 2.0);
+    }
     if start < margin {
         start - margin
     } else if end > viewport - margin {
@@ -3541,8 +3548,13 @@ mod tests {
         assert_eq!(reveal_focus_by(-2000.0, 300.0, 400.0), 0.0);
         assert_eq!(reveal_focus_by(-2000.0, 900.0, 400.0), 0.0);
         // One that fits the viewport, but not with both margins, still
-        // shows whole.
-        assert_eq!(reveal_focus_by(-100.0, 290.0, 400.0), -116.0);
+        // shows whole, in its middle.
+        assert_eq!(reveal_focus_by(-100.0, 290.0, 400.0), -105.0);
+        assert_eq!(reveal_focus_by(20.0, 410.0, 400.0), 15.0);
+        // One that fills it goes to its edge, and stays there.
+        assert_eq!(reveal_focus_by(400.0, 800.0, 400.0), 400.0);
+        assert_eq!(reveal_focus_by(-150.0, 250.0, 400.0), -150.0);
+        assert_eq!(reveal_focus_by(0.0, 400.0, 400.0), 0.0);
         assert_eq!(
             reveal_focus_delta(Points(200.0), Points(900.0), Points(400.0)),
             Points(0.0)
