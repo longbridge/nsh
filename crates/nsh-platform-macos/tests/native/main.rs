@@ -109,6 +109,8 @@ mod layout_animation_bench;
 #[cfg(target_os = "macos")]
 mod mask_corners;
 #[cfg(target_os = "macos")]
+mod menu_backspace;
+#[cfg(target_os = "macos")]
 mod menu_copy;
 #[cfg(target_os = "macos")]
 mod menu_labels;
@@ -368,6 +370,9 @@ fn main() {
             } else if std::env::var_os("NSH_MENU_LABELS_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_labels::run();
+            } else if std::env::var_os("NSH_MENU_BACKSPACE_CHECK_ONLY").is_some() {
+                window_press::run();
+                menu_backspace::run();
             } else if std::env::var_os("NSH_MENU_LIFETIME_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_lifetime::run();
@@ -639,6 +644,7 @@ fn main() {
                 text_clip::run();
                 stale_text_overflow::run();
                 menu_labels::run();
+                menu_backspace::run();
                 menu_lifetime::run();
                 popup_menu_dispatch::run();
                 menu_copy::run();

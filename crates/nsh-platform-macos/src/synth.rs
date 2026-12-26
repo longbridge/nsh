@@ -317,7 +317,7 @@ pub(crate) fn key(surface: &Rc<Surface>, window: &NSWindow, name: &str) {
         // Shift+Tab types a backtab, which is what field editors read.
         "Tab" if flags.contains(NSEventModifierFlags::Shift) => ("\u{19}".into(), 48),
         "Tab" => ("\t".into(), 48),
-        "BackSpace" => ("\u{7f}".into(), 51),
+        "BackSpace" => ("\u{7f}".into(), BACKSPACE),
         "space" => (" ".into(), 49),
         "Up" => ("\u{f700}".into(), 126),
         "Down" => ("\u{f701}".into(), 125),
@@ -386,6 +386,17 @@ pub(crate) fn key_event(
         );
         let Some(event) = event else { continue };
         let app = NSApplication::sharedApplication(MainThreadMarker::from(window));
+        let event = if code == BACKSPACE
+            && kind == NSEventType::KeyDown
+            && (window.isKeyWindow() || flags.contains(NSEventModifierFlags::Command))
+            && app
+                .mainMenu()
+                .is_some_and(|menu| has_backspace_item(&menu, flags))
+        {
+            menu_backspace(window, flags).unwrap_or(event)
+        } else {
+            event
+        };
         // Key equivalents (menus) and key monitors (`nsh/keymap` and the
         // raw keys of focused views, `nsh/keyboard`) are the
         // application's, which hands the key to its key window.
@@ -410,6 +421,39 @@ pub(crate) fn key_event(
             window.sendEvent(&event);
         }
     }
+}
+
+/// The virtual key code of Backspace.
+const BACKSPACE: u16 = 51;
+
+/// Whether `menu` has an item (enabled or not) for Backspace with the
+/// modifiers of `flags`, by either character AppKit may match the key to.
+fn has_backspace_item(menu: &NSMenu, flags: NSEventModifierFlags) -> bool {
+    ["\u{8}", "\u{7f}"]
+        .iter()
+        .any(|key| find_item(menu, flags, key).is_some())
+}
+
+/// The press of a Backspace in `window` that the main menu may take, made
+/// as the window server makes a keyboard's. AppKit matches one
+/// `keyEventWithType:…` makes to an item of NSDeleteCharacter, and a
+/// keyboard's to one of NSBackspaceCharacter, as [`crate::chrome`]'s are.
+/// Only for the menu: a text field deletes nothing by this one while its
+/// window is not key, nor by Command+Backspace while it is. None if the
+/// event is not `window`'s.
+fn menu_backspace(window: &NSWindow, flags: NSEventModifierFlags) -> Option<Retained<NSEvent>> {
+    use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags};
+    /// The field `NSEvent.windowNumber` reads, which CoreGraphics does not
+    /// name.
+    const WINDOW_NUMBER: CGEventField = CGEventField(51);
+    let event = CGEvent::new_keyboard_event(None, BACKSPACE, true)?;
+    // The two types have the same bits for the modifiers.
+    CGEvent::set_flags(Some(&event), CGEventFlags(flags.bits() as u64));
+    // Nanoseconds, as `NSEvent.timestamp` reads it.
+    CGEvent::set_timestamp(Some(&event), (timestamp() * 1e9) as u64);
+    let number = window.windowNumber();
+    CGEvent::set_integer_value_field(Some(&event), WINDOW_NUMBER, number as i64);
+    NSEvent::eventWithCGEvent(&event).filter(|event| event.windowNumber() == number)
 }
 
 /// Whether a key equivalent took the key-down `event`: a Command key's, of
@@ -456,7 +500,10 @@ fn menu_item(menu: &NSMenu, event: &NSEvent) -> Option<Retained<NSMenuItem>> {
         .charactersIgnoringModifiers()?
         .to_string()
         .to_lowercase();
-    find_item(menu, flags, &key)
+    // Backspace types NSDeleteCharacter; a key equivalent names the key by
+    // NSBackspaceCharacter.
+    let key = if key == "\u{7f}" { "\u{8}" } else { &key };
+    find_item(menu, flags, key)
 }
 
 /// The modifiers a menu item's key equivalent can name.
