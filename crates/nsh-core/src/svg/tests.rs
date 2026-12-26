@@ -1419,4 +1419,88 @@ mod as_drawing {
         assert!(matches!(drawing("<html/>"), Err(Error::Invalid(_))));
         assert!(drawing("not xml").is_err());
     }
+
+    /// A shared `userSpaceOnUse` `<clipPath>` referenced across `<use>` groups
+    /// is deduplicated via `Arc<[PathOp]>`, bounded by `MAX_PATH_OPS`, and
+    /// accounted for by `drawings::cost()`.
+    #[test]
+    fn svg_drawing_dedups_and_bounds_shared_clip_path_ops_and_cache_cost() {
+        use std::sync::Arc;
+
+        use rustc_hash::FxHashSet;
+
+        use crate::canvas::PathOp;
+
+        let make_dag = |segments: usize, levels: usize| -> String {
+            let mut d = String::from("M0 0");
+            for i in 0..segments {
+                let x = (i % 10) + 1;
+                d.push_str(&format!(" L{x} 1"));
+            }
+            let mut defs = format!(
+                r##"<clipPath id="c"><path d="{d}"/></clipPath><g id="g0" clip-path="url(#c)"><rect width="5" height="5"/></g>"##
+            );
+            for level in 1..=levels {
+                let prev = level - 1;
+                defs.push_str(&format!(
+                    r##"<g id="g{level}"><use href="#g{prev}"/><use href="#g{prev}"/><use href="#g{prev}"/></g>"##
+                ));
+            }
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs>{defs}</defs><use href="#g{levels}"/></svg>"##
+            )
+        };
+
+        // 2,000 segments × 3^5 (243) groups = ~486k emitted PathOps (within 1M cap):
+        // succeeds, deduplicates all 243 clips onto one shared `Arc<[PathOp]>`,
+        // and reports accurate cache cost including the `PathOp` bytes.
+        let within_cap = make_dag(2_000, 5);
+        let d = drawing(&within_cap).unwrap();
+        let clip_paths: Vec<_> = d
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Clip(Some(p), _) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clip_paths.len(), 243);
+        let unique_ptrs: FxHashSet<usize> = clip_paths
+            .iter()
+            .map(|p| Arc::as_ptr(p) as *const () as usize)
+            .collect();
+        assert_eq!(
+            unique_ptrs.len(),
+            1,
+            "shared clipPath should share one Arc<[PathOp]>"
+        );
+        let expected_clip_bytes = clip_paths[0].len() * std::mem::size_of::<PathOp>();
+        let reported_cost = super::super::drawings::cost(&d);
+        assert!(
+            reported_cost >= expected_clip_bytes,
+            "cache cost {reported_cost} must include clip PathOp bytes {expected_clip_bytes}"
+        );
+
+        // A single large unshared path's `PathOp` storage is also counted in `cost()`.
+        let mut big_d = String::from("M0 0");
+        for i in 0..20_000 {
+            big_d.push_str(&format!(" L{} 1", (i % 10) + 1));
+        }
+        let single_big = drawing(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="{big_d}"/></svg>"##
+        ))
+        .unwrap();
+        let single_path_bytes = 20_001 * std::mem::size_of::<PathOp>();
+        let single_cost = super::super::drawings::cost(&single_big);
+        assert!(
+            single_cost >= single_path_bytes,
+            "cache cost {single_cost} must include path bytes {single_path_bytes}"
+        );
+
+        // 10,000 segments × 3^5 (243) groups = 2.43M emitted PathOps (> 1M cap):
+        // rejected with `Error::TooManyNodes` instead of blowing memory/replay budget.
+        let over_cap = make_dag(10_000, 5);
+        let err = drawing(&over_cap).unwrap_err();
+        assert!(matches!(err, Error::TooManyNodes), "{err}");
+    }
 }
