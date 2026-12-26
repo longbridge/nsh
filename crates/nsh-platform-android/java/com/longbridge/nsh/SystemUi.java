@@ -399,7 +399,7 @@ final class SystemUi {
     private static android.widget.EditText textField(AlertDialog.Builder b, Activity activity, String input,
             String placeholder, boolean selectAll, int textColor, int hintColor) {
         android.content.Context context = b.getContext();
-        android.widget.EditText field = new android.widget.EditText(context);
+        android.widget.EditText field = new ClipEditText(context);
         field.setSingleLine(true);
         // Not full screen in landscape: the alert stays in sight, as the app's inputs do (InputBox).
         field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE

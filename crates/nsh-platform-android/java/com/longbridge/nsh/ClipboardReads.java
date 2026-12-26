@@ -70,23 +70,24 @@ final class ClipboardReads {
      * but never of a URI that is not {@link #readable} ({@code own}: the app's authorities); null for none.
      */
     static CharSequence text(Context context, ClipData.Item item, Set<String> own) {
+        if (item.getText() != null) return item.getText();
         Uri uri = item.getUri();
-        if (item.getText() != null || uri == null) return item.coerceToText(context);
-        String scheme = uri.getScheme();
+        String scheme = uri == null ? null : uri.getScheme();
         if ("file".equals(scheme) || "android.resource".equals(scheme)) return null;
-        if (!"content".equals(scheme)) return uri.toString();
-        if (!readable(context, uri, own)) return null;
+        if (uri != null && !"content".equals(scheme)) return uri.toString();
+        if (uri != null && !readable(context, uri, own)) return null;
         try {
+            // Another app's provider, or its intent, whose extras may not unpack.
             return item.coerceToText(context);
-        } catch (RuntimeException e) {
-            android.util.Log.w("nsh", "a clip item's provider failed", e);
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            android.util.Log.w("nsh", "cannot read a clip item's text", e);
             return null;
         }
     }
 
     /**
      * The text of {@code clip} without the items the app does not read, a line each as a paste has them; null when it
-     * has none of those, so that an EditText, which opens any URI, may take the clip itself.
+     * has none of those, so that an EditText, which asks any URI's provider for its text, may take the clip itself.
      */
     static String textIfRefused(Context context, ClipData clip) {
         Set<String> own = null;

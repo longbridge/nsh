@@ -182,7 +182,7 @@ final class InputBox extends FrameLayout implements Node {
         this.mounter = mounter;
         this.id = id;
         setBackground(decor);
-        edit = new EditText(context) {
+        edit = new ClipEditText(context) {
             @Override
             protected void onAttachedToWindow() {
                 super.onAttachedToWindow();
@@ -268,7 +268,8 @@ final class InputBox extends FrameLayout implements Node {
                         && FileDrops.offersFiles(event.getClipDescription())) {
                     return false;
                 }
-                // A drop another app makes: TextView would open any URI in it, the app's private files' included.
+                // A drop another app makes: TextView inserts the text of a URI whose provider streams it, which may be
+                // one of the app's own.
                 if (event.getAction() == android.view.DragEvent.ACTION_DROP && event.getLocalState() == null
                         && event.getClipData() != null) {
                     String kept = ClipboardReads.textIfRefused(getContext(), event.getClipData());
@@ -294,31 +295,21 @@ final class InputBox extends FrameLayout implements Node {
                 if (Build.VERSION.SDK_INT < 31) {
                     android.content.ClipData clip = ClipboardReads.clip(getContext());
                     boolean reported = clip != null && pasted(clip);
-                    if (reported) {
-                        if (!pasteInserts) {
-                            done = true;
-                        } else if (holdsUris(clip)) {
-                            // As `receiveContent` does from Android 12 on: the files were
-                            // reported, and only the text goes in, never a file's content.
-                            String t = textWithoutUris(clip);
+                    if (!pasteInserts) {
+                        // `pasteBehavior="report"`, with or without a listener.
+                        done = true;
+                    } else if (clip != null) {
+                        // As `InputContent.receive` does from Android 12 on: of files that were
+                        // reported only the text goes in, never a file's content.
+                        String t = reported && holdsUris(clip) ? textWithoutUris(clip)
+                                : ClipboardReads.textIfRefused(getContext(), clip);
+                        if (t != null) {
                             if (!t.isEmpty()) insertText(t);
-                            done = true;
-                        }
-                    } else if (clip != null && pasteInserts) {
-                        String kept = ClipboardReads.textIfRefused(getContext(), clip);
-                        if (kept != null) {
-                            if (!kept.isEmpty()) insertText(kept);
                             done = true;
                         }
                     }
                 }
-                try {
-                    if (!done) done = super.onTextContextMenuItem(item);
-                } catch (SecurityException e) {
-                    // As in `ClipboardReads.clip`: TextView reads the clipboard again itself.
-                    android.util.Log.w("nsh", "cannot paste", e);
-                    done = true;
-                }
+                if (!done) done = super.onTextContextMenuItem(item);
                 // TextView ends its toolbar when an edit changes the text, so
                 // a paste of text closes it; one whose content was taken
                 // without inserting anything (an image `onPaste` received,
@@ -493,7 +484,7 @@ final class InputBox extends FrameLayout implements Node {
             android.content.ClipData.Item item = clip.getItemAt(i);
             android.net.Uri uri = item.getUri();
             if (uri == null) {
-                CharSequence t = item.coerceToText(getContext());
+                CharSequence t = ClipboardReads.text(getContext(), item, own);
                 if (t != null) text.append(t);
                 continue;
             }
@@ -548,7 +539,7 @@ final class InputBox extends FrameLayout implements Node {
         for (int i = 0; i < clip.getItemCount(); i++) {
             android.content.ClipData.Item item = clip.getItemAt(i);
             if (item.getUri() != null) continue;
-            CharSequence t = item.coerceToText(getContext());
+            CharSequence t = ClipboardReads.text(getContext(), item, null);
             if (t != null) text.append(t);
         }
         return text.toString();
