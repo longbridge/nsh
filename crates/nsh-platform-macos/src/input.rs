@@ -2302,7 +2302,7 @@ fn pick_in_node(view: &NshView, p: (f32, f32)) -> Option<Hit> {
     }
     if pe != PointerEvents::BoxOnly {
         // Leaves (#2066) are its only children when it has them.
-        if !view.leaf_children().is_empty() {
+        if view.has_leaves() {
             return pick_children(view, p).or_else(own);
         }
         // Hosted views and children in their AppKit order, topmost first:
@@ -2333,12 +2333,17 @@ fn pick_in_node(view: &NshView, p: (f32, f32)) -> Option<Hit> {
 fn pick_children(view: &NshView, p: (f32, f32)) -> Option<Hit> {
     let cp = into_container(view, p);
     // Leaves among child views (cells in a row, #3807): all of them, in
-    // their order, not the leaves alone.
+    // their order, not the leaves alone. What is raised above one comes
+    // before it.
     if let Some(all) = view.mixed_children() {
-        return all
-            .iter()
-            .rev()
-            .find_map(|child| into_child(child, cp).and_then(|c| pick_in(child, c)));
+        let raised = view.raised();
+        return all.iter().rev().find_map(|child| {
+            raised
+                .iter()
+                .filter(|(_, anchor)| std::ptr::eq(&**anchor, child.ns()))
+                .find_map(|(sub, _)| native_hit(view, sub, p))
+                .or_else(|| into_child(child, cp).and_then(|c| pick_in(child, c)))
+        });
     }
     let leaves = view.leaf_children();
     if !leaves.is_empty() {

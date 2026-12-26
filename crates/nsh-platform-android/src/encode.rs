@@ -358,6 +358,7 @@ pub(crate) fn encode(
                 pull_value,
                 keyboard_dismiss,
                 mirrored,
+                list,
             } => {
                 e.int(SCROLL_CONFIG);
                 e.int(id as i32);
@@ -378,6 +379,7 @@ pub(crate) fn encode(
                     pull_value,
                     keyboard_dismiss,
                     mirrored,
+                    list,
                 });
             }
             MountItem::ScrollContent { id, size } => {

@@ -1115,6 +1115,9 @@ pub enum MountItem {
         /// the scroll view and each of its cells (so the list's offsets
         /// stay left to right).
         mirrored: bool,
+        /// A list's: it recycles its cells, and hides the spare ones and
+        /// those it left behind through their props.
+        list: bool,
     },
     /// Set the scrollable content size.
     ScrollContent {

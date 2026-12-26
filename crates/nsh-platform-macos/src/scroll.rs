@@ -3323,6 +3323,10 @@ pub(crate) fn autoscroll(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
 /// defers [`front_sticky`] to the end of the batch).
 pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]) -> bool {
     let has_sticky = !cells.is_empty();
+    if has_sticky {
+        // Pinning moves their views, and keeps them above the others'.
+        view.materialize_leaves();
+    }
     let old = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {

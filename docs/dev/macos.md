@@ -171,10 +171,13 @@ before each redirect and cancels one the grant does not allow, reporting it to t
 
 - **One view per node, with pure-leaf `CALayer` boxing.** Each node is an `NshView` (`view.rs`, a flipped,
   layer-backed `NSView` subclass holding the node's `ViewState`), except plain non-interactive leaf `Text`s and
-  default-prop plain `View`s inside a parent that holds only leaf children (`takes_leaves`), which render directly as
-  sublayers (`cell_box`) without inserting an `NSView` (deferring both backing layers and
+  default-prop plain `View`s inside a parent that holds only leaf children (`takes_leaves`: a plain
+  `View`), or inside a scroll view (not one with sticky cells, a list's, or one whose children are all views), which render
+  directly as sublayers (`cell_box`) without inserting an `NSView` (deferring both backing layers and
   `setTranslatesAutoresizingMaskIntoConstraints(false)` / `_NSViewLayoutAux` until a view is actually attached;
-  mixing with a non-leaf sibling materializes them together in z-order). A box draws a solid background, one corner
+  in a plain `View`, mixing with a non-leaf sibling materializes them together in z-order; in a scroll view the leaves stay
+  leaves around it, and a leaf and a view next to each other have a `zPosition` each, as AppKit puts the views' layers on
+  top at the same one: `insert_in_scroll`, `stack_child`). A box draws a solid background, one corner
   radius, and one solid side or two facing ones around square corners (`decor::BoxBorder`: a plain layer per side), so a row
   with a rule stays a box. Styles come after their `Insert` in a batch: `Mounter::begin_batch` reads them first, so
   that a view or text a leaf's layer cannot show goes in as a view at once. A text that only hears the mouse coming and

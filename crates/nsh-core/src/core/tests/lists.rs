@@ -149,7 +149,15 @@ fn list_renders_window_and_recycles_cells() {
             },
         ],
     );
-    c.commit();
+    let batch = c.commit().unwrap();
+    assert!(batch.items.iter().any(|i| matches!(
+        i,
+        MountItem::ScrollConfig {
+            id: 2,
+            list: true,
+            ..
+        }
+    )));
     let (mut next_id, mut cells) = (100, Vec::new());
     // Estimated 50 pt rows: the viewport, its screen of overscan and the
     // one the start leaves empty above it = 25 rows.

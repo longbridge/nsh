@@ -1033,6 +1033,7 @@ mod tests {
                 pull_value: None,
                 keyboard_dismiss: Default::default(),
                 mirrored: false,
+                list: false,
             },
             MountItem::ScrollContent {
                 id: SCROLL,
@@ -1287,6 +1288,7 @@ mod tests {
                     pull_value: None,
                     keyboard_dismiss: Default::default(),
                     mirrored: false,
+                    list: false,
                 },
                 MountItem::ScrollContent {
                     id: SCROLL,

@@ -1067,7 +1067,7 @@ thread_local! {
 /// grown by `overflow` points. Unsure (no layer, no tree in common, a
 /// filter, a tree too large to look through): yes.
 fn behind(changed: &NshView, reader: &NshView, overflow: f32) -> bool {
-    match (changed.ns().layer(), reader.ns().layer()) {
+    match (changed.made_layer(), reader.ns().layer()) {
         (Some(changed), Some(reader)) => layer_behind(&changed, &reader, overflow),
         _ => true,
     }

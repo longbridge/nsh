@@ -177,6 +177,8 @@ mod scroll_indicator_hold;
 #[cfg(target_os = "macos")]
 mod scroll_indicator_layout;
 #[cfg(target_os = "macos")]
+mod scroll_rows;
+#[cfg(target_os = "macos")]
 mod scroll_thumb_cursor;
 #[cfg(target_os = "macos")]
 mod scroll_thumb_press;
@@ -698,6 +700,7 @@ fn main() {
                 overlay_menu_bar::run();
                 overlay_open_focus::run();
                 zoom::run();
+                scroll_rows::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
                 deleted_tracking::run();

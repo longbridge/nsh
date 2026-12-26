@@ -786,6 +786,7 @@ mod tests {
             pull_value: None,
             keyboard_dismiss: Default::default(),
             mirrored: false,
+            list: false,
         });
         a.scrolled(4, point(px(0.0), px(12.0)));
         assert_eq!(a.value(2), 12.0);
@@ -820,6 +821,7 @@ mod tests {
             pull_value: None,
             keyboard_dismiss: Default::default(),
             mirrored: false,
+            list: false,
         });
         for y in [0.0, 200.0, 190.0] {
             a.scrolled(

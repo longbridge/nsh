@@ -55,6 +55,9 @@ pub(crate) struct Mounter {
     /// The views the batch being applied deletes
     /// ([`Mounter::begin_batch`]).
     deleting: FxHashSet<NodeId>,
+    /// The lists of the batch being applied: their cells go in before their
+    /// configuration comes.
+    lists: FxHashSet<NodeId>,
     /// The views the batch being applied removed and has not put back: one
     /// JS still refers to is deleted later.
     removed: FxHashSet<NodeId>,
@@ -155,6 +158,7 @@ impl Mounter {
             sights: RefCell::default(),
             planned_sights: RefCell::default(),
             deleting: FxHashSet::default(),
+            lists: FxHashSet::default(),
             removed: FxHashSet::default(),
             batching: Cell::new(false),
             drawn: RefCell::default(),
@@ -421,6 +425,7 @@ impl Mounter {
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
         crate::view::begin_bare_leaves();
+        crate::view::await_restacks();
         self.selection_dirty.set(
             items
                 .iter()
@@ -442,6 +447,8 @@ impl Mounter {
         });
         crate::view::VIEW_IDS.with_borrow_mut(|ids| {
             ids.clear();
+            let mut animated = crate::view::ANIMATED_IDS.take();
+            animated.clear();
             let mut texts = rustc_hash::FxHashSet::default();
             for item in items {
                 let (id, view) = match item {
@@ -452,14 +459,23 @@ impl Mounter {
                         texts.insert(*id);
                         continue;
                     }
-                    MountItem::ViewStyle { id, style } => (
-                        id,
-                        if texts.contains(id) {
-                            !crate::decor::bare_style(style)
-                        } else {
-                            !crate::decor::boxable_style(style)
-                        },
-                    ),
+                    MountItem::ViewStyle { id, style } => {
+                        if style.transition.is_some() || style.animation.is_some() {
+                            animated.insert(*id);
+                        }
+                        (
+                            id,
+                            if texts.contains(id) {
+                                !crate::decor::bare_style(style)
+                            } else {
+                                !crate::decor::boxable_style(style)
+                            },
+                        )
+                    }
+                    MountItem::AnimationBindings { id, bindings } if !bindings.is_empty() => {
+                        animated.insert(*id);
+                        continue;
+                    }
                     MountItem::Events { id, events } => (
                         id,
                         if texts.contains(id) {
@@ -492,13 +508,21 @@ impl Mounter {
                     ids.insert(*id);
                 }
             }
+            crate::view::ANIMATED_IDS.set(animated);
         });
         self.deleting.clear();
-        self.deleting
-            .extend(items.iter().filter_map(|item| match item {
-                MountItem::Delete { id } => Some(*id),
-                _ => None,
-            }));
+        self.lists.clear();
+        for item in items {
+            match item {
+                MountItem::Delete { id } => {
+                    self.deleting.insert(*id);
+                }
+                MountItem::ScrollConfig { id, list: true, .. } => {
+                    self.lists.insert(*id);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Shows the texts `rasters` painted again out of sparse atlases
@@ -537,6 +561,7 @@ impl Mounter {
         self.unfocused.get_mut().clear();
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
         crate::view::VIEW_IDS.with_borrow_mut(|ids| ids.clear());
+        crate::view::ANIMATED_IDS.with_borrow_mut(|ids| ids.clear());
         if !self.dirty_sticky.is_empty() {
             for id in self.dirty_sticky.drain() {
                 if let Some(view) = self.views.get(&id) {
@@ -551,6 +576,7 @@ impl Mounter {
         self.show_moved(rasters);
         self.draw_shown();
         crate::view::dress_shown_leaves();
+        crate::view::restack_scrolls();
         // The engine thread may still paint the pictures just shown: they
         // are done before anything below, or Core Animation's commit, reads
         // them. A text it could not paint draws here.
@@ -650,6 +676,7 @@ impl Mounter {
                 match kind {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
+                    ViewKind::Scroll if self.lists.contains(id) => view.hold_views(),
                     ViewKind::Image => crate::image::create(&view),
                     ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
                         crate::native::create(surface, &view)

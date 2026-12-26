@@ -169,37 +169,37 @@ pub(crate) fn with_leaves(
     }
     if let Some(all) = view.mixed_children() {
         // In their order: the AppKit children that are views of its
-        // children go where those are.
-        let kids: Vec<Retained<AnyObject>> = children.iter().flat_map(|c| c.iter()).collect();
-        let mut out: Vec<Retained<AnyObject>> = Vec::with_capacity(kids.len() + all.len());
-        let mut used = vec![false; kids.len()];
-        for child in &all {
-            let ns: &NSView = child.ns();
-            if child.is_leaf_layer() {
-                list(child, &mut out);
-                continue;
+        // children go where those are. Each is looked up once, as a scroll
+        // view may have thousands.
+        let key = |v: &NSView| std::ptr::from_ref(v);
+        let mut inside: std::collections::HashMap<*const NSView, Vec<Retained<AnyObject>>> = all
+            .iter()
+            .filter(|c| !c.is_leaf_layer())
+            .map(|c| (key(c.ns()), Vec::new()))
+            .collect();
+        let mut rest = Vec::new();
+        for kid in children.iter().flat_map(|c| c.iter()) {
+            let mut at = kid
+                .downcast_ref::<NSView>()
+                .map(Message::retain)
+                .or_else(|| text_spans::owner(&kid));
+            while let Some(v) = at.take_if(|v| !inside.contains_key(&key(v))) {
+                at = crate::view::superview(&v);
             }
-            for (i, k) in kids.iter().enumerate() {
-                if used[i] {
-                    continue;
-                }
-                let inside = k
-                    .downcast_ref::<NSView>()
-                    .map(Message::retain)
-                    .or_else(|| text_spans::owner(k))
-                    .is_some_and(|v| v.isDescendantOf(ns));
-                if inside {
-                    used[i] = true;
-                    out.push(k.clone());
-                }
+            match at.and_then(|v| inside.get_mut(&key(&v))) {
+                Some(kids) => kids.push(kid),
+                None => rest.push(kid),
             }
         }
-        out.extend(
-            kids.iter()
-                .zip(used)
-                .filter(|(_, u)| !u)
-                .map(|(k, _)| k.clone()),
-        );
+        let mut out: Vec<Retained<AnyObject>> = Vec::with_capacity(all.len() + rest.len());
+        for child in &all {
+            if child.is_leaf_layer() {
+                list(child, &mut out);
+            } else if let Some(kids) = inside.remove(&key(child.ns())) {
+                out.extend(kids);
+            }
+        }
+        out.extend(rest);
         return Some(NSArray::from_retained_slice(&out));
     }
     let leaves = view.leaf_children();
@@ -506,13 +506,20 @@ const MAX_NAME: usize = 1000;
 
 /// Appends the texts and labels of `view`'s content to `out`.
 fn gather_name(view: &NSView, out: &mut String) {
-    let leaves = NshView::from_ns(view)
-        .map(|v| v.leaf_children())
-        .unwrap_or_default();
-    let leaves = leaves
-        .iter()
-        .map(|l| AsRef::<NSView>::as_ref(l.ns()).retain());
-    for child in view.subviews().iter().chain(leaves) {
+    let ours = NshView::from_ns(view);
+    let ns = |v: &NshView| v.ns().retain();
+    let children: Vec<_> = match ours.as_ref().and_then(NshView::mixed_children) {
+        // Leaves among child views, in their order.
+        Some(all) => all.iter().map(ns).collect(),
+        None => {
+            let leaves = ours.map(|v| v.leaf_children()).unwrap_or_default();
+            view.subviews()
+                .iter()
+                .chain(leaves.iter().map(ns))
+                .collect()
+        }
+    };
+    for child in children {
         if out.len() >= MAX_NAME {
             return;
         }
