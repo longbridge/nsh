@@ -70,8 +70,16 @@ pub fn main() -> std::process::ExitCode {
 /// development host.
 #[cfg(target_os = "macos")]
 fn development_dir() -> Option<std::ffi::OsString> {
+    development_variable("NSH_APP_DIR")
+}
+
+/// The environment variable `name`, in a debug build. A release build has
+/// none: whoever launches a packaged app does not choose the code or the
+/// resources it runs.
+#[cfg(target_os = "macos")]
+fn development_variable(name: &str) -> Option<std::ffi::OsString> {
     if cfg!(debug_assertions) {
-        std::env::var_os("NSH_APP_DIR")
+        std::env::var_os(name)
     } else {
         None
     }
@@ -153,10 +161,9 @@ fn setup(
     // a build that opens with it however it is launched (the Dock, Finder,
     // Spotlight pass no arguments).
     options.fps = std::env::args().any(|arg| arg == "--fps") || monitor_in_info_plist();
-    // NSH_CHUNK_DIR: the directory `import()` loads chunks from — the
-    // app's own runtime-delivered modules (the bundle's resources are
-    // read-only).
-    options.chunks = std::env::var_os("NSH_CHUNK_DIR").map(std::path::PathBuf::from);
+    // NSH_CHUNK_DIR: the directory `import()` loads the chunks of a split
+    // bundle from (`nsh build --split`), to try one in the packaged layout.
+    options.chunks = development_variable("NSH_CHUNK_DIR").map(std::path::PathBuf::from);
     install_logger(
         developing,
         &options.app_id,
@@ -206,4 +213,17 @@ fn monitor_in_info_plist() -> bool {
 pub fn main() -> std::process::ExitCode {
     eprintln!("nsh-macos-app is the executable of packaged macOS apps; build it on macOS");
     std::process::ExitCode::FAILURE
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #[test]
+    fn only_a_debug_build_reads_development_variables() {
+        // PATH stands for any variable the environment has set.
+        assert!(std::env::var_os("PATH").is_some());
+        assert_eq!(
+            super::development_variable("PATH").is_some(),
+            cfg!(debug_assertions)
+        );
+    }
 }

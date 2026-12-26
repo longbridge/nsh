@@ -364,11 +364,12 @@ Writes a split bundle (`native-pipeline.md`, "Split bundles"): `bundle.js` / `.m
 package`, `publish`, the dev server) the bundle holds the whole app.
 
 Hosts serve a chunk the bundle does not hold through `MountSink::load_chunk` (`AppOptions::chunks` on macOS):
-`nsh-macos-host --bundle <path>` reads it from the bundle's directory, the packaged macOS runner from
-`NSH_CHUNK_DIR` (a writable directory an app fills with its own delivered modules — the bundle's resources are
-read-only). File reads run on a global dispatch queue and reply through the requesting engine's
-`EngineControl`, keeping AppKit responsive and replies tied to that engine across app reloads. Chunks always load
-as source: files can be replaced, so bytecode only comes from an app's signed resources (`Bundle::read`).
+`nsh-macos-host --bundle <path>` reads it from the bundle's directory, a debug build of the packaged macOS runner
+from `NSH_CHUNK_DIR`. A release build ignores the variable, as it does `NSH_APP_DIR`: `nsh package` puts the whole app
+in one bundle, and code delivered later comes as a signed package (`signed-packages.md`). File reads run on a global
+dispatch queue and reply through the requesting engine's `EngineControl`, keeping AppKit responsive and replies tied
+to that engine across app reloads. Chunks always load as source: files can be replaced, so bytecode only comes from
+an app's signed resources (`Bundle::read`).
 
 ## Headless runs
 
