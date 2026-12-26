@@ -1412,6 +1412,40 @@ fn what_a_left_cell_showed_goes_together() {
     }
 }
 
+/// The rows that stay as their list scrolls are sent to where they showed
+/// and on to their place only by an animation that moves frames.
+#[test]
+fn a_fade_sends_no_frames_to_the_rows_that_stay() {
+    let moving = crate::LayoutAnimation::EASE_IN_EASE_OUT;
+    let fading = crate::LayoutAnimation {
+        update: None,
+        ..moving
+    };
+    for (animation, sent) in [(moving, 2), (fading, 0)] {
+        let (mut c, _) = list_following_its_end(false);
+        let stays = cell_showing(&c, 2, 95);
+        c.begin_mount_turn();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: ROOT_ID,
+                    command: Command::LayoutAnimation(animation),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Splice(100, 0, 1),
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(scrolled(&batch, 0.0), 50.0);
+        let frames = batch.items.iter();
+        let frames = frames.filter(|m| matches!(m, MountItem::Frame { id, .. } if *id == stays));
+        assert_eq!(frames.count(), sent);
+    }
+}
+
 #[test]
 fn list_cells_unbound_before_they_are_placed_are_hidden() {
     let mut c = core();

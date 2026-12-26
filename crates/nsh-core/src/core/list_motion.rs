@@ -210,6 +210,10 @@ impl<M: TextEngine> Core<M> {
         };
         let motion = &mut self.list_motion;
         motion.appeared.extend(placed.new.iter().copied());
+        // Without an `update` every frame applies at once as it is.
+        if layout.update.is_none() {
+            return;
+        }
         let total = {
             let s = motion.scrolled.entry(list).or_insert(0.0);
             *s += scrolled;
