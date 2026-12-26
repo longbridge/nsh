@@ -3293,8 +3293,7 @@ fn traits(view: &AnyObject, config: &InputConfig) {
     }
 }
 
-/// Spelling underlines and suggestions: `Default` when unset (iOS checks
-/// spelling by default), `Yes`/`No` when set, and never on a sink or password.
+/// iOS checks spelling by default when unset.
 fn spell_checking_type(config: &InputConfig, sink: bool) -> UITextSpellCheckingType {
     if sink || !config.checks_spelling(Os::Ios) {
         UITextSpellCheckingType::No
