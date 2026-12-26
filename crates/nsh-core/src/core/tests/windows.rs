@@ -2896,10 +2896,9 @@ fn scroll_views_follow_their_windows_smooth_wheel() {
 #[test]
 fn scroll_views_follow_the_smooth_wheel_of_the_window_they_come_to() {
     use crate::desktop::{DesktopCommand, OpenWindow, WindowAttributes};
-    let smooth = |on: bool| {
-        let mut attributes = WindowAttributes::default();
-        attributes.smooth_wheel = Some(on);
-        attributes
+    let smooth = |on: bool| WindowAttributes {
+        smooth_wheel: Some(on),
+        ..Default::default()
     };
     let create = |id: NodeId, tag: Tag| Op::Create { id, tag };
     let insert = |parent: NodeId, child: NodeId| Op::Insert {
