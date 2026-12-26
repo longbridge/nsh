@@ -771,6 +771,13 @@ struct LeavingScreen {
 }
 
 /// Applies mount batches to UIKit views. Main thread only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnimSource {
+    Batch,
+    Tick,
+    Gesture,
+}
+
 pub(crate) struct Mounter {
     /// By node id. Ids only grow, so a `Vec` indexed by id would grow with
     /// every view the app ever made; the table frees a page of ids once its
@@ -795,6 +802,20 @@ pub(crate) struct Mounter {
     /// Reusable scratch buffers for [`Mounter::apply_animations`].
     anim_scratch_nodes: Vec<nsh_core::animation::NodeId>,
     anim_scratch_views: Vec<NodeId>,
+    /// Active custom `ContextMenu` preview views mapped to the animation nodes
+    /// updated by ticks or batches; each binding flushes once its own driving
+    /// animation or snap settles (tracked via `preview_drivers_epoch`).
+    preview_anim_nodes:
+        rustc_hash::FxHashMap<NodeId, rustc_hash::FxHashSet<nsh_core::animation::NodeId>>,
+    /// Active preview views mapped to animation nodes driven continuously by
+    /// scroll/pan/transform gestures; flushed only when the gesture ends so
+    /// unrelated mount batches during scrolling never snapshot per frame.
+    preview_gesture_nodes:
+        rustc_hash::FxHashMap<NodeId, rustc_hash::FxHashSet<nsh_core::animation::NodeId>>,
+    /// Reusable scratch set of preview views that changed during [`Mounter::apply_animations`].
+    preview_changed_views: rustc_hash::FxHashSet<NodeId>,
+    preview_drivers_epoch: u64,
+    preview_anim_scratch: nsh_core::animation::ReachScratch,
     /// Image views waiting for their frame before loading.
     pending_images: Vec<NodeId>,
     /// The display scale images were last requested at.
@@ -1023,6 +1044,11 @@ impl Mounter {
             dirty_sticky_anim: rustc_hash::FxHashSet::default(),
             anim_scratch_nodes: Vec::new(),
             anim_scratch_views: Vec::new(),
+            preview_anim_nodes: rustc_hash::FxHashMap::default(),
+            preview_gesture_nodes: rustc_hash::FxHashMap::default(),
+            preview_changed_views: rustc_hash::FxHashSet::default(),
+            preview_drivers_epoch: 0,
+            preview_anim_scratch: nsh_core::animation::ReachScratch::default(),
             pending_images: Vec::new(),
             image_scale: 0.0,
             animator: Animator::new(&target),
@@ -1153,10 +1179,14 @@ impl Mounter {
 
     fn apply_batch(&mut self, batch: MountBatch) {
         let initial_inputs = initial_input_layouts(&batch.items);
+        let track_preview = crate::system_context_menu::has_active_preview();
         let mut animation_changed = false;
         let mut backdrop_changed = false;
         for item in batch.items {
             backdrop_changed = backdrop_changed || self.affects_backdrop(&item);
+            if track_preview {
+                self.mark_preview_dirty(&item);
+            }
             animation_changed |= self.apply_item(item, &initial_inputs);
         }
         if !self.dirty_sticky.is_empty() {
@@ -1181,11 +1211,21 @@ impl Mounter {
             self.animated_backdrop = None;
             self.backdrop_waiting = None;
         }
+        let mut preview_anim_updated = false;
         if animation_changed {
-            self.apply_animations();
+            preview_anim_updated = self.apply_animations(AnimSource::Batch);
         }
         self.lay_out_untransformed();
-        self.report_finished();
+        let finished_flushed = self.report_finished();
+        if !track_preview || !crate::system_context_menu::has_active_preview() {
+            self.clear_preview_anim_tracking();
+        } else if !finished_flushed
+            && (preview_anim_updated
+                || (!self.preview_anim_nodes.is_empty()
+                    && self.animator.drivers_epoch() != self.preview_drivers_epoch))
+        {
+            self.flush_settled_preview_anim_nodes(false);
+        }
         self.start_image_loads();
         for (_, area) in &self.areas {
             area.batch_applied();
@@ -1200,6 +1240,78 @@ impl Mounter {
         }
         if backdrop_changed {
             self.follow_background();
+        }
+        if track_preview {
+            crate::system_context_menu::flush_dirty_previews();
+        }
+    }
+
+    fn mark_preview_dirty(&self, item: &MountItem) {
+        match *item {
+            MountItem::Appearance { .. } | MountItem::LayoutDirection { .. } => {
+                crate::system_context_menu::mark_all_dirty();
+            }
+            MountItem::Insert { parent, child, .. } => {
+                if let Some(s) = self.slot(parent) {
+                    crate::system_context_menu::mark_view_dirty(s.native.view());
+                }
+                if let Some(s) = self.slot(child) {
+                    crate::system_context_menu::mark_view_dirty(s.native.view());
+                }
+            }
+            MountItem::Remove { id }
+            | MountItem::Delete { id }
+            | MountItem::Frame { id, .. }
+            | MountItem::ViewStyle { id, .. }
+            | MountItem::Text { id, .. }
+            | MountItem::Image { id, .. }
+            | MountItem::ScrollConfig { id, .. }
+            | MountItem::ScrollContent { id, .. }
+            | MountItem::ScrollBy { id, .. }
+            | MountItem::ScrollBehavior { id, .. }
+            | MountItem::StickyCells { id, .. }
+            | MountItem::Refreshing { id, .. }
+            | MountItem::Canvas { id, .. }
+            | MountItem::Shader { id, .. }
+            | MountItem::GpuView { id, .. }
+            | MountItem::ShaderTransition { id, .. }
+            | MountItem::ShaderInput { id }
+            | MountItem::AnimationBindings { id, .. }
+            | MountItem::Input { id, .. }
+            | MountItem::InputValue { id, .. }
+            | MountItem::InputContent { id, .. }
+            | MountItem::NativeProps { id, .. }
+            | MountItem::Component { id, .. }
+            | MountItem::ComponentPropSlots { id, .. }
+            | MountItem::ComponentProps { id, .. }
+            | MountItem::Command { id, .. } => {
+                if let Some(s) = self.slot(id) {
+                    crate::system_context_menu::mark_view_dirty(s.native.view());
+                }
+            }
+            MountItem::ViewProps { id, .. } => {
+                if let Some(s) = self.slot(id)
+                    && matches!(s.native, Native::Input(_))
+                {
+                    crate::system_context_menu::mark_view_dirty(s.native.view());
+                }
+            }
+            MountItem::TreeOrder(_)
+            | MountItem::Create { .. }
+            | MountItem::TrackStates { .. }
+            | MountItem::ProjectStates { .. }
+            | MountItem::FrameFrom { .. }
+            | MountItem::FrameContent { .. }
+            | MountItem::Overflow { .. }
+            | MountItem::Events { .. }
+            | MountItem::Keymap(_)
+            | MountItem::NavShader { .. }
+            | MountItem::Gestures { .. }
+            | MountItem::AccessibilityLabel { .. }
+            | MountItem::LayoutAnimation(_)
+            | MountItem::Animation(_)
+            | MountItem::ScreenConfig { .. }
+            | MountItem::ModalConfig { .. } => {}
         }
     }
 
@@ -1686,6 +1798,7 @@ impl Mounter {
                 }
             }
             MountItem::Remove { id } => {
+                self.forget_preview_anim_view(id);
                 if let Some(s) = self.slot_mut(id) {
                     s.parent = None;
                 }
@@ -1702,6 +1815,7 @@ impl Mounter {
                 }
             }
             MountItem::Delete { id } => {
+                self.forget_preview_anim_view(id);
                 // A focused view removed with its node leaves no first
                 // responder; the root takes the keys back once the removal
                 // is done and no other view took the focus.
@@ -2164,10 +2278,12 @@ impl Mounter {
                 {
                     self.target.scroll_applied(id);
                     let o = scroll.contentOffset();
-                    scroll.setContentOffset(CGPoint::new(
-                        o.x + dx.0 as CGFloat,
-                        o.y + dy.0 as CGFloat,
-                    ));
+                    self.target.with_discrete_scroll(|| {
+                        scroll.setContentOffset(CGPoint::new(
+                            o.x + dx.0 as CGFloat,
+                            o.y + dy.0 as CGFloat,
+                        ));
+                    });
                 }
             }
             MountItem::StickyCells { id, cells } => {
@@ -2194,6 +2310,7 @@ impl Mounter {
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 let mtm = self.mtm;
+                let target = self.target.clone();
                 if let Some(s) = self.slot_mut(id)
                     && let Native::Scroll(scroll) = &s.native
                 {
@@ -2253,7 +2370,7 @@ impl Mounter {
                         } else {
                             offset.y = start(scroll);
                         }
-                        scroll.setContentOffset(offset);
+                        target.with_discrete_scroll(|| scroll.setContentOffset(offset));
                     }
                     // The indicators' insets by the same change, keeping the
                     // keyboard's room (`set_bottom_inset`) in the bottom one.
@@ -2372,6 +2489,7 @@ impl Mounter {
                     .slot_mut(id)
                     .map(|s| std::mem::replace(&mut s.bindings, bindings));
                 if let Some(old) = old {
+                    self.forget_preview_anim_view(id);
                     // Properties no longer animated fall back to the static style.
                     self.unlink_anim_view_nodes(id, &old);
                     if let Some(s) = self.views.get(id as usize) {
@@ -4420,6 +4538,7 @@ impl Mounter {
                             s.decor.set_image(Some((&decoded.image, natural)), 0.0);
                             s.image_shown = true;
                             s.image_can_sharpen = decoded.can_sharpen;
+                            crate::system_context_menu::view_changed(s.native.view());
                         }
                         if first_load {
                             self.image_event(id, Ok(&decoded));
@@ -4452,6 +4571,7 @@ impl Mounter {
                             let natural =
                                 decoded.natural_points(s.image_options.placeholder.as_ref());
                             s.decor.set_image(Some((&decoded.image, natural)), 0.0);
+                            crate::system_context_menu::view_changed(s.native.view());
                         }
                     }
                     Request::Pending => {
@@ -4577,7 +4697,10 @@ impl Mounter {
             {
                 // Canvas images are requested at their natural size.
                 match (&result, key.strip_prefix("0@")) {
-                    (Ok(decoded), Some(uri)) => view.set_image(uri.into(), decoded.image.clone()),
+                    (Ok(decoded), Some(uri)) => {
+                        view.set_image(uri.into(), decoded.image.clone());
+                        crate::system_context_menu::view_changed(view);
+                    }
                     (Err(message), _) => log::warn!("canvas image failed: {message}"),
                     _ => {}
                 }
@@ -4600,6 +4723,7 @@ impl Mounter {
                     s.poster_key = None;
                     if let (Native::Video(v), Ok(decoded)) = (&mut s.native, &result) {
                         v.show_poster(decoded.image.clone(), mode);
+                        crate::system_context_menu::view_changed(&v.view);
                     }
                 }
                 if let Err(message) = &result {
@@ -4618,6 +4742,7 @@ impl Mounter {
                 if let (Ok(decoded), false) = (&result, s.image_shown) {
                     let natural = decoded.natural_points(s.image_options.placeholder.as_ref());
                     s.decor.set_image(Some((&decoded.image, natural)), 0.0);
+                    crate::system_context_menu::view_changed(s.native.view());
                 }
                 continue;
             }
@@ -4630,7 +4755,12 @@ impl Mounter {
                 Ok(decoded) => {
                     // A refinement keeps the displayed image until its sharper
                     // replacement is ready, without another JS load cycle.
-                    let fade = if first_load {
+                    // An active context menu preview is captured with
+                    // `drawViewHierarchyInRect:afterScreenUpdates:YES` right
+                    // after this decode; skipping the fade avoids snapshotting
+                    // an invisible start frame.
+                    let in_preview = crate::system_context_menu::contains_view(s.native.view());
+                    let fade = if first_load && !in_preview {
                         s.image_options.fade_ms.unwrap_or(0.0) as f64 / 1000.0
                     } else {
                         0.0
@@ -4639,6 +4769,9 @@ impl Mounter {
                     s.decor.set_image(Some((&decoded.image, natural)), fade);
                     s.image_shown = true;
                     s.image_can_sharpen = decoded.can_sharpen;
+                    if in_preview {
+                        crate::system_context_menu::view_changed(s.native.view());
+                    }
                     if first_load {
                         self.image_event(id, Ok(decoded));
                     }
@@ -5276,7 +5409,8 @@ impl Mounter {
                     if at_top {
                         let mut offset = scroll.contentOffset();
                         offset.y = -scroll.adjustedContentInset().top;
-                        scroll.setContentOffset(offset);
+                        self.target
+                            .with_discrete_scroll(|| scroll.setContentOffset(offset));
                     }
                 }
             } else if let Some(scroll) = first_scroll_view(&screen.view)
@@ -5290,7 +5424,8 @@ impl Mounter {
                 if at_top {
                     let mut offset = scroll.contentOffset();
                     offset.y = -scroll.contentInset().top;
-                    scroll.setContentOffset(offset);
+                    self.target
+                        .with_discrete_scroll(|| scroll.setContentOffset(offset));
                 }
             }
             screen.controller.follow_large_title();
@@ -6988,17 +7123,20 @@ impl Mounter {
                     }
                 }
             }
-            self.apply_animations();
+            self.apply_animations(AnimSource::Gesture);
         }
-        if matches!(
+        let ended = matches!(
             state,
             UIGestureRecognizerState::Ended | UIGestureRecognizerState::Cancelled
-        ) && events.contains(EventKind::PanEnd)
-        {
+        );
+        if ended && events.contains(EventKind::PanEnd) {
             self.control
                 .dispatch_event(id, EventKind::PanEnd, payload(self));
         }
         self.report_finished();
+        if ended {
+            self.flush_preview_gesture_nodes();
+        }
     }
 
     /// A pinch (`rotation` false, `amount` the scale) or a two-finger
@@ -7056,16 +7194,19 @@ impl Mounter {
                 start * amount as f32
             };
             self.animator.set(n, value);
-            self.apply_animations();
+            self.apply_animations(AnimSource::Gesture);
         }
-        if matches!(
+        let ended = matches!(
             state,
             UIGestureRecognizerState::Ended | UIGestureRecognizerState::Cancelled
-        ) && events.contains(end_event)
-        {
+        );
+        if ended && events.contains(end_event) {
             self.control.dispatch_event(id, end_event, payload());
         }
         self.report_finished();
+        if ended {
+            self.flush_preview_gesture_nodes();
+        }
     }
 
     /// JS waits for a display frame (`requestAnimationFrame`).
@@ -7555,15 +7696,15 @@ impl Mounter {
         }
     }
 
-    pub(crate) fn scrolled(&mut self, id: NodeId, offset: CGPoint) {
+    pub(crate) fn scrolled(&mut self, id: NodeId, offset: CGPoint, discrete: bool) {
         let start = self.fps.is_some().then(Instant::now);
-        self.follow_scroll(id, offset);
+        self.follow_scroll(id, offset, discrete);
         if let (Some(fps), Some(start)) = (&self.fps, start) {
             fps.scrolled(start.elapsed());
         }
     }
 
-    fn follow_scroll(&mut self, id: NodeId, offset: CGPoint) {
+    fn follow_scroll(&mut self, id: NodeId, offset: CGPoint, discrete: bool) {
         self.pin_sticky(id);
         // Shader and GPU views scrolled back into sight render what fell
         // due.
@@ -7599,9 +7740,32 @@ impl Mounter {
                 fed = true;
             }
         }
+        let mut preview_anim_updated = false;
+        let mut finished_flushed = false;
         if fed {
-            self.apply_animations();
-            self.report_finished();
+            let source = if discrete {
+                AnimSource::Batch
+            } else {
+                AnimSource::Gesture
+            };
+            preview_anim_updated = self.apply_animations(source);
+            finished_flushed = self.report_finished();
+        }
+        if discrete {
+            if crate::system_context_menu::has_active_preview() {
+                if let Some(s) = self.slot(id) {
+                    crate::system_context_menu::view_changed(s.native.view());
+                }
+                if !finished_flushed
+                    && (preview_anim_updated
+                        || (!self.preview_anim_nodes.is_empty()
+                            && self.animator.drivers_epoch() != self.preview_drivers_epoch))
+                {
+                    self.flush_settled_preview_anim_nodes(true);
+                }
+            } else {
+                self.clear_preview_anim_tracking();
+            }
         }
     }
 
@@ -7616,6 +7780,14 @@ impl Mounter {
         {
             self.sharpen_zoomed_images(&zoom);
         }
+        if crate::system_context_menu::has_active_preview() {
+            if let Some(s) = self.slot(id) {
+                crate::system_context_menu::view_changed(s.native.view());
+            }
+            self.flush_preview_gesture_nodes();
+        } else {
+            self.clear_preview_anim_tracking();
+        }
     }
 
     /// Display link frame.
@@ -7623,9 +7795,10 @@ impl Mounter {
         let start = self.fps.is_some().then(Instant::now);
         let changed = self.animator.tick();
         if changed {
-            self.apply_animations();
+            self.apply_animations(AnimSource::Tick);
         }
         self.report_finished();
+        self.check_preview_anim_epoch();
         if let (Some(fps), Some(start)) = (&self.fps, start) {
             fps.ticked(start.elapsed(), changed);
         }
@@ -7736,19 +7909,32 @@ impl Mounter {
                 self.dirty_sticky_anim.extend(lists.iter().copied());
             }
         }
-        self.anim_scratch_nodes.clear();
     }
 
-    fn apply_animations(&mut self) {
+    fn clear_preview_anim_tracking(&mut self) {
+        self.preview_anim_nodes.clear();
+        self.preview_gesture_nodes.clear();
+        self.preview_changed_views.clear();
+    }
+
+    fn forget_preview_anim_view(&mut self, id: NodeId) {
+        self.preview_anim_nodes.remove(&id);
+        self.preview_gesture_nodes.remove(&id);
+    }
+
+    fn apply_animations(&mut self, source: AnimSource) -> bool {
         self.sync_dirty_animations();
         if self.dirty_animated.is_empty() && self.dirty_sticky_anim.is_empty() {
-            return;
+            self.anim_scratch_nodes.clear();
+            return false;
         }
         let pictured = self.shaders.pictured();
+        let previewing = crate::system_context_menu::has_active_preview();
         let backdrop_id = self.animated_backdrop.map(|(id, _)| id);
         let mut backdrop_dirty = false;
         self.anim_scratch_views.clear();
         self.anim_scratch_views.extend(self.dirty_animated.drain());
+        self.preview_changed_views.clear();
         for &id in &self.anim_scratch_views {
             if Some(id) == backdrop_id {
                 backdrop_dirty = true;
@@ -7766,18 +7952,57 @@ impl Mounter {
                     .set_args(id, s.applied.shader_args.iter().copied());
                 changed = true;
             }
-            if changed && pictured {
-                self.shaders.ui_changed(s.native.view());
+            if changed {
+                if pictured {
+                    self.shaders.ui_changed(s.native.view());
+                }
+                if previewing {
+                    let already_tracked = self.preview_anim_nodes.contains_key(&id)
+                        || self.preview_gesture_nodes.contains_key(&id);
+                    if already_tracked || crate::system_context_menu::contains_view(s.native.view())
+                    {
+                        self.preview_changed_views.insert(id);
+                    }
+                }
             }
-            // GPU views' renderers get their bound props' changes.
+            // GPU views renderers get their bound props changes.
             self.gpu.animated(id, &s.bindings, &self.animator);
-            // Components get their bound props' changes (no view borrowed while
+            // Components get their bound props changes (no view borrowed while
             // they run but their own slot).
             if let Native::Component(host) = &mut s.native {
                 host.push(&s.bindings, &self.animator);
             }
         }
+        let mut preview_anim_updated = false;
+        if !self.preview_changed_views.is_empty() {
+            let is_gesture = source == AnimSource::Gesture;
+            for &node in &self.anim_scratch_nodes {
+                if let Some(views) = self.anim_node_views.get(&node) {
+                    for &id in views {
+                        if self.preview_changed_views.contains(&id) {
+                            if is_gesture {
+                                self.preview_gesture_nodes
+                                    .entry(id)
+                                    .or_default()
+                                    .insert(node);
+                            } else {
+                                self.preview_anim_nodes.entry(id).or_default().insert(node);
+                                if let Some(nodes) = self.preview_gesture_nodes.get_mut(&id) {
+                                    nodes.remove(&node);
+                                    if nodes.is_empty() {
+                                        self.preview_gesture_nodes.remove(&id);
+                                    }
+                                }
+                                preview_anim_updated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            self.preview_changed_views.clear();
+        }
         self.anim_scratch_views.clear();
+        self.anim_scratch_nodes.clear();
         // Sticky cells whose animated offset changed follow it.
         if !self.dirty_sticky_anim.is_empty() {
             self.anim_scratch_views
@@ -7791,12 +8016,117 @@ impl Mounter {
         if backdrop_dirty && let Some((id, previous)) = self.animated_backdrop {
             self.follow_animated_background(id, previous);
         }
+        preview_anim_updated
     }
 
-    fn report_finished(&mut self) {
+    fn check_preview_anim_epoch(&mut self) {
+        if !crate::system_context_menu::has_active_preview() {
+            self.clear_preview_anim_tracking();
+            return;
+        }
+        if !self.preview_anim_nodes.is_empty()
+            && self.animator.drivers_epoch() != self.preview_drivers_epoch
+        {
+            self.flush_settled_preview_anim_nodes(true);
+        }
+    }
+
+    fn flush_settled_preview_anim_nodes(&mut self, schedule_now: bool) {
+        self.preview_drivers_epoch = self.animator.drivers_epoch();
+        if self.preview_anim_nodes.is_empty() {
+            return;
+        }
+        if !crate::system_context_menu::has_active_preview() {
+            self.clear_preview_anim_tracking();
+            return;
+        }
+        let candidates: rustc_hash::FxHashSet<_> = self
+            .preview_anim_nodes
+            .values()
+            .flat_map(|nodes| nodes.iter().copied())
+            .collect();
+        let mut active = rustc_hash::FxHashSet::default();
+        self.animator.collect_animating_nodes(
+            &candidates,
+            &mut active,
+            &mut self.preview_anim_scratch,
+        );
+        let mut settled_views = Vec::new();
+        self.preview_anim_nodes.retain(|&view_id, nodes| {
+            let before = nodes.len();
+            nodes.retain(|node| active.contains(node));
+            if nodes.len() < before {
+                settled_views.push(view_id);
+            }
+            !nodes.is_empty()
+        });
+        for view_id in settled_views {
+            if let Some(s) = self.views.get(view_id as usize) {
+                if schedule_now {
+                    crate::system_context_menu::view_changed(s.native.view());
+                } else {
+                    crate::system_context_menu::mark_view_dirty(s.native.view());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn flush_preview_gesture_nodes(&mut self) {
+        if self.preview_gesture_nodes.is_empty() {
+            return;
+        }
+        if !crate::system_context_menu::has_active_preview() {
+            self.clear_preview_anim_tracking();
+            return;
+        }
+        let drained = std::mem::take(&mut self.preview_gesture_nodes);
+        let candidates: rustc_hash::FxHashSet<_> = drained
+            .values()
+            .flat_map(|nodes| nodes.iter().copied())
+            .collect();
+        let mut active = rustc_hash::FxHashSet::default();
+        self.animator.collect_animating_nodes(
+            &candidates,
+            &mut active,
+            &mut self.preview_anim_scratch,
+        );
+        let mut settled_views = Vec::new();
+        let mut handed_off = false;
+        for (view_id, nodes) in drained {
+            let mut any_settled = false;
+            for anim_node in nodes {
+                if active.contains(&anim_node) {
+                    self.preview_anim_nodes
+                        .entry(view_id)
+                        .or_default()
+                        .insert(anim_node);
+                    handed_off = true;
+                } else {
+                    any_settled = true;
+                }
+            }
+            if any_settled {
+                settled_views.push(view_id);
+            }
+        }
+        if handed_off {
+            self.preview_drivers_epoch = self.animator.drivers_epoch();
+        }
+        for view_id in settled_views {
+            if let Some(s) = self.views.get(view_id as usize) {
+                crate::system_context_menu::view_changed(s.native.view());
+            }
+        }
+    }
+
+    fn report_finished(&mut self) -> bool {
         let finished = self.animator.take_finished();
         if !finished.is_empty() {
+            self.flush_settled_preview_anim_nodes(true);
             self.control.animations_finished(finished);
+            true
+        } else {
+            false
         }
     }
 }
@@ -9971,5 +10301,586 @@ mod tests {
             "other",
         );
         assert_eq!(carried([1.0; 4]), None);
+    }
+
+    /// Active custom context menu previews refresh when text changes, when
+    /// their size changes (updating `preferredContentSize`), and when an async
+    /// image finishes loading (skipping fade-in so the snapshot is opaque),
+    /// and stop refreshing as soon as dismissal starts or the controller is
+    /// released.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn context_menu_preview_refreshes_on_text_size_image_and_stops_on_dismiss() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            AttributedText, Bounds, ImageOptions, ImageSource, MountBatch, ResizeMode,
+            ResolvedTextStyle, Size, TextEngine, platform::CONTEXT_MENU_COMPONENT, prelude::*,
+        };
+        use objc2::msg_send;
+        use objc2_ui_kit::UIWindow;
+        use std::sync::Arc;
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        let mtm = MainThreadMarker::new().expect(
+            "UIKit views need the main thread: run this test from a UIKit main-thread harness, not a plain `cargo test` thread",
+        );
+
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        #[allow(deprecated)]
+        let window = UIWindow::initWithFrame(
+            UIWindow::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(390.0, 844.0)),
+        );
+        let root = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(390.0, 844.0)),
+        );
+        window.addSubview(&root);
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            root,
+            &engine,
+            shared,
+            None,
+            Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let (wrapper_id, component_id, holder_id, preview_id, text_id, image_id, outside_id) =
+            (10, 11, 12, 13, 14, 15, 16);
+        let bounds = |w: f32, h: f32| {
+            Bounds::new(
+                nsh_core::geometry::point(px(0.0), px(0.0)),
+                Size::new(px(w), px(h)),
+            )
+        };
+        let text_engine = crate::text::CoreTextEngine::default();
+        let text_item = |label: &str| {
+            let mut text = AttributedText::default();
+            text.push(label, ResolvedTextStyle::default());
+            let prepared = text_engine.prepare(&text);
+            let layout = text_engine.layout(&prepared, Size::new(px(180.0), px(20.0)));
+            MountItem::Text {
+                id: text_id,
+                text: Arc::new(text),
+                layout,
+                content: bounds(180.0, 20.0),
+            }
+        };
+
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: wrapper_id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: component_id,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Create {
+                    id: holder_id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: preview_id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: text_id,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Create {
+                    id: image_id,
+                    kind: ViewKind::Image,
+                },
+                MountItem::Create {
+                    id: outside_id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: wrapper_id,
+                    before: None,
+                },
+                MountItem::Insert {
+                    parent: wrapper_id,
+                    child: component_id,
+                    before: None,
+                },
+                MountItem::Insert {
+                    parent: wrapper_id,
+                    child: holder_id,
+                    before: None,
+                },
+                MountItem::Insert {
+                    parent: holder_id,
+                    child: preview_id,
+                    before: None,
+                },
+                MountItem::Insert {
+                    parent: preview_id,
+                    child: text_id,
+                    before: None,
+                },
+                MountItem::Insert {
+                    parent: preview_id,
+                    child: image_id,
+                    before: None,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: outside_id,
+                    before: None,
+                },
+                MountItem::Component {
+                    id: component_id,
+                    name: CONTEXT_MENU_COMPONENT.into(),
+                },
+                MountItem::Frame {
+                    id: preview_id,
+                    frame: bounds(200.0, 80.0),
+                },
+                MountItem::Frame {
+                    id: text_id,
+                    frame: bounds(180.0, 20.0),
+                },
+                MountItem::Frame {
+                    id: image_id,
+                    frame: bounds(40.0, 40.0),
+                },
+                MountItem::Frame {
+                    id: outside_id,
+                    frame: bounds(100.0, 40.0),
+                },
+                text_item("Loading..."),
+            ],
+        });
+
+        let container = mounter
+            .slot(component_id)
+            .expect("component slot")
+            .native
+            .view()
+            .retain();
+        let controller = crate::system_context_menu::test_build_preview(&container, mtm)
+            .expect("preview controller built");
+        assert!(crate::system_context_menu::has_active_preview());
+        assert_eq!(controller.preferredContentSize(), CGSize::new(200.0, 80.0));
+        let image_view = controller.view().expect("controller image view");
+        let current_image = || -> Option<Retained<objc2_ui_kit::UIImage>> {
+            // SAFETY: `image_view` is a UIImageView owned by `controller`.
+            unsafe { msg_send![&*image_view, image] }
+        };
+        let initial_image = current_image().expect("initial snapshot image");
+
+        // 1. Changes outside the preview holder do not mark the preview dirty.
+        mounter.apply(MountBatch {
+            items: vec![MountItem::Frame {
+                id: outside_id,
+                frame: bounds(120.0, 40.0),
+            }],
+        });
+        let (dirty, queued, g1) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(!dirty && !queued);
+
+        // 2. Text change inside the preview queues a refresh and swaps the snapshot image.
+        mounter.apply(MountBatch {
+            items: vec![text_item("Loaded details")],
+        });
+        let (dirty, queued, g_text) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(dirty && queued && g_text == g1);
+        crate::system_context_menu::test_refresh_now(&container, g_text);
+        let after_text = current_image().expect("refreshed text snapshot");
+        assert!(!std::ptr::eq(&*initial_image, &*after_text));
+        assert_eq!(controller.preferredContentSize(), CGSize::new(200.0, 80.0));
+
+        // 3. Size change updates preferredContentSize and snapshots at the new dimensions.
+        mounter.apply(MountBatch {
+            items: vec![MountItem::Frame {
+                id: preview_id,
+                frame: bounds(240.0, 160.0),
+            }],
+        });
+        let (dirty, queued, g_size) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(dirty && queued && g_size == g1);
+        crate::system_context_menu::test_refresh_now(&container, g_size);
+        let after_size = current_image().expect("resized snapshot");
+        assert!(!std::ptr::eq(&*after_text, &*after_size));
+        assert_eq!(controller.preferredContentSize(), CGSize::new(240.0, 160.0));
+        // SAFETY: plain getter on a valid UIImage.
+        assert_eq!(unsafe { after_size.size() }, CGSize::new(240.0, 160.0));
+
+        // 4. Async image load inside the preview skips fade-in and refreshes the snapshot.
+        let options = ImageOptions {
+            fade_ms: Some(250.0),
+            ..Default::default()
+        };
+        mounter.apply(MountBatch {
+            items: vec![MountItem::Image {
+                id: image_id,
+                source: Some(ImageSource {
+                    uri: "test://preview.png".into(),
+                    size: None,
+                    scales: Default::default(),
+                    data: None,
+                }),
+                resize_mode: ResizeMode::Cover,
+                options,
+            }],
+        });
+        let (_, queued_before_decode, g_img_req) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        if queued_before_decode {
+            crate::system_context_menu::test_refresh_now(&container, g_img_req);
+        }
+        let key = mounter
+            .slot(image_id)
+            .and_then(|s| s.image_key.clone())
+            .expect("pending image key");
+        let req_id = mounter
+            .images
+            .inflight_id(&key)
+            .expect("inflight request id");
+        let decoded = crate::image::DecodedImage::from_test_image(after_size.clone(), 40, 40);
+        mounter.image_loaded(req_id, &key, Ok(decoded));
+        let (dirty, queued, g_loaded) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(dirty && queued && g_loaded == g1);
+        // Verify no fade CATransition was attached to the preview image layer.
+        let img_layer = mounter.slot(image_id).unwrap().native.view().layer();
+        let has_fade = |layer: &CALayer| -> bool {
+            let key = objc2_foundation::ns_string!("fade");
+            // SAFETY: querying Core Animation layer state on the main thread.
+            unsafe {
+                if layer.animationForKey(key).is_some() {
+                    return true;
+                }
+                layer.sublayers().is_some_and(|list| {
+                    list.iter().any(|child| {
+                        child.animationForKey(key).is_some()
+                            || child
+                                .sublayers()
+                                .is_some_and(|g| g.iter().any(|l| l.animationForKey(key).is_some()))
+                    })
+                })
+            }
+        };
+        assert!(
+            !has_fade(&img_layer),
+            "fade animation must be skipped inside active preview"
+        );
+        crate::system_context_menu::test_refresh_now(&container, g_loaded);
+        let after_image = current_image().expect("snapshot after image load");
+        assert!(!std::ptr::eq(&*after_size, &*after_image));
+
+        // 4b. Same-view Animated.loop + finite Animated.timing, scroll+unrelated batch isolation,
+        // and diffClamp({ snap: true }) settling via drivers_epoch.
+        let both_id: NodeId = 105;
+        let snap_id: NodeId = 106;
+        let scroll_id: NodeId = 107;
+        let mut translate_y_transform = nsh_core::Transform::IDENTITY;
+        translate_y_transform.push(nsh_core::TransformKind::TranslateY, 0.0);
+        let translate_y_style = ViewStyle {
+            transform: translate_y_transform,
+            ..ViewStyle::default()
+        };
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: both_id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Frame {
+                    id: both_id,
+                    frame: bounds(40.0, 20.0),
+                },
+                MountItem::Insert {
+                    parent: preview_id,
+                    child: both_id,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: snap_id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Frame {
+                    id: snap_id,
+                    frame: bounds(40.0, 20.0),
+                },
+                MountItem::Insert {
+                    parent: preview_id,
+                    child: snap_id,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: scroll_id,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Frame {
+                    id: scroll_id,
+                    frame: bounds(80.0, 40.0),
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: scroll_id,
+                    before: None,
+                },
+                MountItem::Animation(nsh_core::animation::AnimationOp::CreateValue {
+                    node: 1,
+                    value: 0.2,
+                }),
+                MountItem::Animation(nsh_core::animation::AnimationOp::CreateValue {
+                    node: 2,
+                    value: 0.0,
+                }),
+                MountItem::Animation(nsh_core::animation::AnimationOp::CreateValue {
+                    node: 3,
+                    value: 0.0,
+                }),
+                MountItem::Animation(nsh_core::animation::AnimationOp::CreateDiffClamp {
+                    node: 4,
+                    input: 3,
+                    min: nsh_core::animation::Operand::Const(0.0),
+                    max: nsh_core::animation::Operand::Const(100.0),
+                    snap: true,
+                }),
+                MountItem::ViewStyle {
+                    id: both_id,
+                    style: Box::new(translate_y_style.clone()),
+                },
+                MountItem::ViewStyle {
+                    id: snap_id,
+                    style: Box::new(translate_y_style),
+                },
+                MountItem::AnimationBindings {
+                    id: both_id,
+                    bindings: vec![
+                        (nsh_core::animation::AnimationProp::Opacity, 1),
+                        (nsh_core::animation::AnimationProp::Transform(0), 2),
+                    ],
+                },
+                MountItem::AnimationBindings {
+                    id: snap_id,
+                    bindings: vec![(nsh_core::animation::AnimationProp::Transform(0), 4)],
+                },
+                MountItem::ScrollConfig {
+                    id: scroll_id,
+                    horizontal: false,
+                    scrollbar_visible: true,
+                    replaced: false,
+                    scroll_value: Some(3),
+                    pull_value: None,
+                    keyboard_dismiss: Default::default(),
+                    mirrored: false,
+                },
+                MountItem::Animation(nsh_core::animation::AnimationOp::StartComposite {
+                    animation: 10,
+                    key: 1,
+                    spec: nsh_core::animation::Composite::Loop {
+                        child: Box::new(nsh_core::animation::Composite::Run {
+                            node: 1,
+                            driver: nsh_core::animation::Driver::Timing {
+                                to: 1.0,
+                                duration_ms: 400.0,
+                                easing: nsh_core::animation::Easing::Linear,
+                                delay_ms: 0.0,
+                                frame_rate: None,
+                            },
+                        }),
+                        iterations: None,
+                        reset: true,
+                    },
+                }),
+                MountItem::Animation(nsh_core::animation::AnimationOp::Start {
+                    node: 2,
+                    animation: 20,
+                    driver: nsh_core::animation::Driver::Timing {
+                        to: 12.0,
+                        duration_ms: 200.0,
+                        easing: nsh_core::animation::Easing::Linear,
+                        delay_ms: 0.0,
+                        frame_rate: None,
+                    },
+                }),
+            ],
+        });
+        let (_, queued_anim_mount, g_anim_mount) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        if queued_anim_mount {
+            crate::system_context_menu::test_refresh_now(&container, g_anim_mount);
+        }
+        let tick_anim = |mounter: &mut Mounter, now: f64| {
+            if mounter.animator.tick_at(now) {
+                mounter.apply_animations(AnimSource::Tick);
+            }
+            mounter.report_finished();
+            mounter.check_preview_anim_epoch();
+        };
+        tick_anim(&mut mounter, 0.0);
+        tick_anim(&mut mounter, 1.0 / 60.0);
+        tick_anim(&mut mounter, 0.10);
+        let (dirty, queued, _) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(
+            !dirty && !queued,
+            "running animations must not snapshot every frame"
+        );
+        // Finite translateY completes at 0.25s: refreshes once even though opacity loop stays on same view.
+        tick_anim(&mut mounter, 0.25);
+        let (dirty, queued, g_settled) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(
+            dirty && queued,
+            "settled finite animation on same view must refresh once"
+        );
+        crate::system_context_menu::test_refresh_now(&container, g_settled);
+        // Endless loop continues with zero snapshots.
+        tick_anim(&mut mounter, 0.45);
+        tick_anim(&mut mounter, 0.65);
+        let (dirty, queued, _) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(
+            !dirty && !queued,
+            "endless Animated.loop must not queue snapshots"
+        );
+        // Interactive scrolling outside the preview + unrelated mount batch must not snapshot mid-scroll.
+        mounter.follow_scroll(scroll_id, CGPoint::new(0.0, 80.0), false);
+        mounter.apply(MountBatch {
+            items: vec![MountItem::Frame {
+                id: outside_id,
+                frame: bounds(60.0, 20.0),
+            }],
+        });
+        let (dirty, queued, _) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(
+            !dirty && !queued,
+            "follow_scroll + unrelated batch must not snapshot mid-scroll"
+        );
+        assert!(mounter.preview_gesture_nodes.contains_key(&snap_id));
+        // Scroll end hands off diffClamp snap to preview_anim_nodes without snapshotting mid-snap;
+        // snap completion refreshes once via drivers_epoch.
+        mounter.scroll_ended(scroll_id);
+        let (dirty, queued, _) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(
+            !dirty && !queued,
+            "scroll_ended starting a diffClamp snap must wait for the snap to settle"
+        );
+        tick_anim(&mut mounter, 2.0);
+        tick_anim(&mut mounter, 2.0 + 1.0 / 60.0);
+        tick_anim(&mut mounter, 2.10);
+        let (dirty, queued, _) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(
+            !dirty && !queued,
+            "settling diffClamp snap must not snapshot mid-flight"
+        );
+        tick_anim(&mut mounter, 2.25);
+        let (dirty, queued, g_snap) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(
+            dirty && queued,
+            "diffClamp snap completion must refresh via drivers_epoch"
+        );
+        crate::system_context_menu::test_refresh_now(&container, g_snap);
+        // Non-animated programmatic scrollTo emits no ScrollEnd on iOS: discrete scroll refreshes immediately
+        // (scroll_value advances 80 -> 120 so diffClamp moves 0 -> 40 after snapping to 0).
+        mounter.follow_scroll(scroll_id, CGPoint::new(0.0, 120.0), true);
+        let (dirty, queued, g_discrete_scroll) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(
+            dirty && queued,
+            "non-animated programmatic scroll from outside preview must refresh immediately"
+        );
+        crate::system_context_menu::test_refresh_now(&container, g_discrete_scroll);
+        assert!(!mounter.preview_anim_nodes.contains_key(&snap_id));
+        // Discrete AnimationOp::Set on a view sharing an endless loop refreshes once while loop stays silent.
+        mounter.apply(MountBatch {
+            items: vec![MountItem::Animation(
+                nsh_core::animation::AnimationOp::Set {
+                    node: 2,
+                    value: 24.0,
+                },
+            )],
+        });
+        let (dirty, queued, g_discrete_set) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(
+            dirty && queued,
+            "discrete AnimationOp::Set on preview binding must refresh once"
+        );
+        crate::system_context_menu::test_refresh_now(&container, g_discrete_set);
+        assert!(
+            mounter
+                .preview_anim_nodes
+                .get(&both_id)
+                .is_some_and(|n| n.len() == 1 && n.contains(&1))
+        );
+        tick_anim(&mut mounter, 2.45);
+        tick_anim(&mut mounter, 2.65);
+        let (dirty, queued, _) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(
+            !dirty && !queued,
+            "endless loop must stay silent after discrete scroll and Set refreshes"
+        );
+        let after_image = current_image().expect("snapshot after animations and snap settled");
+
+        // 5. Dismissal while content changes cancels queued refreshes and ignores new updates.
+        mounter.apply(MountBatch {
+            items: vec![text_item("Changing right before dismiss")],
+        });
+        let (_, queued_before_dismiss, g_stale) =
+            crate::system_context_menu::test_refresh_state(&container).unwrap();
+        assert!(queued_before_dismiss);
+        crate::system_context_menu::test_clear_active_preview(&container);
+        assert!(!crate::system_context_menu::has_active_preview());
+        mounter.apply(MountBatch {
+            items: vec![
+                text_item("Mutated during dismissal"),
+                MountItem::Frame {
+                    id: preview_id,
+                    frame: bounds(300.0, 260.0),
+                },
+            ],
+        });
+        crate::system_context_menu::test_refresh_now(&container, g_stale);
+        assert_eq!(controller.preferredContentSize(), CGSize::new(240.0, 160.0));
+        assert!(std::ptr::eq(&*after_image, &*current_image().unwrap()));
+
+        // 6. Releasing the preview controller without willEnd self-prunes tracking.
+        objc2::rc::autoreleasepool(|_| {
+            let transient = crate::system_context_menu::test_build_preview(&container, mtm)
+                .expect("rebuilt preview");
+            assert!(crate::system_context_menu::has_active_preview());
+            drop(transient);
+        });
+        assert!(!crate::system_context_menu::has_active_preview());
+
+        drop(controller);
+        drop(mounter);
+        drop(engine);
     }
 }
