@@ -218,6 +218,7 @@ text("Made with ")
 | `textDecorationColor`、`textDecorationStyle` | 颜色；`"solid"`、`"double"`、`"dotted"`、`"dashed"`、`"wavy"` | `.text_decoration_color(..)`、`.text_decoration_wavy()` 等 |
 | `textDecorationThickness`、`textUnderlineOffset` | 点或 `"auto"`（粗细还可以是 `"from-font"`） | `.text_decoration_thickness(px(..))`、`.underline_offset(px(..))` |
 | `textShadow` | CSS 的 `text-shadow`，字形后面的阴影：`"2px 2px 4px rgb(0 0 0 / 0.6)"`（偏移、模糊、颜色），或以数字写出的各层，`[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`；多层按最宽的一层绘制 | `.text_shadow([TextShadow { .. }])`、`.text_shadow_sm()` 等、`.text_shadow_color(..)` |
+| `textShadowLayers` | 与 `textShadow` 的写法相同，但绘制全部阴影，第一层在最上面：`"-1px 0 #16345e, 1px 0 #16345e, 0 3px 6px #0009"` | `.text_shadow_layers([TextShadow { … }])` |
 | `fontVariant` | OpenType 特性：`["tabular-nums"]`、`"small-caps"`、`"oldstyle-nums"`、`"lining-nums"`、`"proportional-nums"` | `.tabular_nums()`、`.small_caps()`、`.oldstyle_nums()`、`.lining_nums()`、`.proportional_nums()` |
 | `fontFeatureSettings`、`fontVariationSettings` | CSS 文本：按标签设置 OpenType 特性（`"'liga' off"`），以及可变字体的轴（`"'GRAD' 150, 'wdth' 75"`）；见[字体](./fonts.md#可变字体) | `.font_feature_settings(..)`、`.font_variation_settings(..)` |
 | `writingDirection` | `"auto"`、`"ltr"`、`"rtl"`：段落的基础方向 | `.writing_direction(WritingDirection::Rtl)` |

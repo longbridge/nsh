@@ -412,8 +412,10 @@ pub struct AttributedText {
     /// Lines never wrap (`whitespace-nowrap`): measured at their natural
     /// width, overflowing the box.
     pub no_wrap: bool,
-    /// Shadow behind the whole block (drawing only, not layout).
+    /// The block's shadow, or the widest of its layers. Drawing only.
     pub shadow: Option<TextShadow>,
+    /// Explicit `textShadowLayers`, topmost first. When unset, draw [`Self::shadow`].
+    pub shadow_layers: Option<Arc<[TextShadow]>>,
     /// Nested `<text>` spans that take presses (they may nest).
     pub links: Vec<TextLink>,
     /// Where links of [`links`](Self::links) go: the `href` of their span
@@ -840,6 +842,13 @@ impl AttachmentCopyText {
 }
 
 impl AttributedText {
+    /// Shadows to draw behind this block, topmost first as in CSS.
+    pub fn shadows(&self) -> &[TextShadow] {
+        self.shadow_layers
+            .as_deref()
+            .unwrap_or(self.shadow.as_slice())
+    }
+
     /// Whether the text was made selectable (`userSelect: "text"`, `select-text`).
     pub fn is_selectable(&self) -> bool {
         self.selectable == Some(true)
@@ -1383,6 +1392,7 @@ impl AttributedText {
             ellipsize,
             no_wrap,
             shadow,
+            shadow_layers,
             links,
             writing_direction,
             rtl,
@@ -1401,6 +1411,7 @@ impl AttributedText {
             && ellipsize == &other.ellipsize
             && no_wrap == &other.no_wrap
             && shadow == &other.shadow
+            && shadow_layers == &other.shadow_layers
             && links == &other.links
             && writing_direction == &other.writing_direction
             && rtl == &other.rtl
@@ -1478,6 +1489,7 @@ impl AttributedText {
             ellipsize,
             no_wrap,
             shadow,
+            shadow_layers,
             links,
             writing_direction,
             rtl,
@@ -1498,6 +1510,7 @@ impl AttributedText {
             && ellipsize == &other.ellipsize
             && no_wrap == &other.no_wrap
             && shadow == &other.shadow
+            && shadow_layers == &other.shadow_layers
             && links == &other.links
             && writing_direction == &other.writing_direction
             && rtl == &other.rtl

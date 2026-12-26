@@ -518,6 +518,75 @@ fn shadow_layers_without_a_color_are_the_text_color() {
 }
 
 #[test]
+fn text_shadow_layers_keep_css_order_and_only_the_widest_by_default() {
+    let mut c = core();
+    apply(&mut c, text_block(2, "Title"));
+    let mut draw = |key: &str, value: &str| {
+        c.apply(style_op(
+            2,
+            &[
+                ("color", StyleValue::Str("#123456")),
+                (key, StyleValue::Str(value)),
+            ],
+        ))
+        .unwrap();
+        text_item(&c.commit().unwrap()).unwrap()
+    };
+
+    let shadows = "-1px 0, 2px 3px 4px blue, 1px 0 currentColor";
+    let single = draw("textShadow", shadows);
+    assert_eq!(single.shadows().len(), 1);
+    let layers = draw("textShadowLayers", shadows);
+    assert_eq!(layers.shadow, single.shadow);
+    assert_eq!(layers.shadows().len(), 3);
+    assert_eq!(layers.shadows()[0].color, Color(0x1234_56ff));
+    assert_eq!(layers.shadows()[1], single.shadow.unwrap());
+    assert_eq!(layers.shadows()[2].color, Color(0x1234_56ff));
+    let scaled = layers.ui_scaled(2.0);
+    assert_eq!(scaled.shadows()[0].offset_x, px(-2.0));
+    assert_eq!(scaled.shadows()[1].radius, px(8.0));
+    assert_eq!(layers.shadows()[0].offset_x, px(-1.0));
+
+    // Changing only a narrow layer must still send the platform new text.
+    let changed = draw(
+        "textShadowLayers",
+        "-2px 0, 2px 3px 4px blue, 1px 0 #123456",
+    );
+    assert_eq!(changed.shadows()[0].offset_x, px(-2.0));
+    assert_eq!(changed.shadows()[0].color, Color(0x1234_56ff));
+    assert_eq!(draw("textShadow", shadows).shadows(), single.shadows());
+    assert!(draw("textShadowLayers", "none").shadows().is_empty());
+}
+
+#[test]
+fn rust_text_shadow_layers_replace_a_preset() {
+    use crate::{element::Root, prelude::*};
+
+    #[component]
+    fn Title() -> impl IntoElement {
+        let left = crate::TextShadow {
+            offset_x: px(-2.0),
+            color: crate::Color::BLACK,
+            ..Default::default()
+        };
+        let right = crate::TextShadow {
+            offset_x: px(2.0),
+            ..left
+        };
+        text("Title")
+            .text_shadow_md()
+            .text_shadow_layers([left, right])
+    }
+
+    let mut c = core();
+    c.mount_root(&Root::new::<Title>(|| ()));
+    let title = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(title.shadows().len(), 2);
+    assert_eq!(title.shadows()[0].offset_x, px(-2.0));
+    assert_eq!(title.shadows()[1].offset_x, px(2.0));
+}
+
+#[test]
 fn current_color_written_out_follows_the_text_color() {
     // `backgroundColor: "currentColor"` over a class's background, and a
     // gradient from it: the inherited text color, again when it changes.

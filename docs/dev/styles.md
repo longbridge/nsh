@@ -33,7 +33,8 @@
   Liquid Glass on iOS 26 / macOS 26, NSH's own glass material on Android 13, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
   glass on iOS 26, macOS 26 and Android 13), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, NSH's press response on Android 13 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
   its content by default as the platforms' text views do, beside `direction`, the layout's), `textAlignVertical` (where
-  text shorter than its `<Text>` box sits); value forms past CSS's:
+  text shorter than its `<Text>` box sits), `textShadowLayers` (CSS's full shadow list, distinct from the
+  single shadow `textShadow` draws); value forms past CSS's:
   `transform` lists, `translate` / `scale` pairs, shadows' layers (`{ x, y, blur, spread, color, inset }`),
   `pointerEvents`' `box-none` (class `pointer-events-box-none`) / `box-only` (React Native's, for the view alone), `textOverflow`'s `ellipsis-start` /
   `ellipsis-middle` (where a clamped text is cut), `textAlign`'s `auto` (React Native's: the text's natural side, by its
@@ -260,7 +261,7 @@
   those that read it. A style
   that sets a border or an outline width and not its color does the same (`StyleDecl::CurrentColor`, applied before
   the classes by `StylePatch::apply_defaults`; such a node is styled as one with classes, and again when its inherited
-  color changes). So does a style's `boxShadow` / `textShadow` layer that names no color (`StyleDecl::CurrentColor(BoxShadow)`, the layers in `Pending`, filled in by `Style::apply_current_color` once the node's text color is known),
+  color changes). So does a style's `boxShadow` / `textShadow` / `textShadowLayers` layer that names no color (`StyleDecl::CurrentColor(BoxShadow)`, the layers in `Pending`, filled in by `Style::apply_current_color` once the node's text color is known),
   and a `filter`'s `drop-shadow()` without a color (CSS's default). `currentColor` written out takes the text color too,
   in a style or an arbitrary class value (`bg-[currentColor]` is `bg-current`): a color property set to it last
   (`Pending::current_colors`; `color: currentColor` is the inherited color), or a value that writes it inside (a
@@ -380,7 +381,7 @@
   and `blur`, applied while decoding); iOS texts draw no gradients or inset shadows; Android has no backdrop blur, `blur` or
   `drop-shadow` before API 31; Linux and GPUI draw no backdrop filter, GPUI no `blur()` or `mixBlendMode`; iOS, macOS and Android draw one `drop-shadow()`,
   the widest of the chain's (the last of equals; the web, Linux, Windows and GPUI draw every layer a class or
-  style gives); a text shadow is one layer everywhere (`text-shadow-*` keep the theme's widest); a text's `color`
+  style gives); a text's `color`
   transitions (`transition-colors`) on every backend when the whole text is one color before and after (a text of
   several colors, and spans with their own `transition`, take the new colors at once).
 - **View styles**: `backgroundColor`, `borderWidth` / `borderColor` (also per side: `borderTopWidth`, `borderLeftColor`, ...),
@@ -410,7 +411,8 @@
   decides on colliding physical sides (`Pending::logical_overrides`, consumed by `apply_direction`), and classes keep
   "later wins". `outlineStyle: "none"` hides the outline whatever the width, and the `animation*` timing keys apply with
   or before `animationName` (`Style::pending` keeps them); `transition*` keys already combine in any order (`transitionProperty` defaults to `all`). Text adds `textShadow` (CSS's `text-shadow`; several layers draw as the widest, as
-  `text-shadow-*` do),
+  `text-shadow-*` do), `textShadowLayers` (same input, but draws every layer behind the block, first on top;
+  platforms read `AttributedText::shadows()` in CSS order, while `shadow` and the style readout keep the widest),
   `fontVariant` (OpenType `smcp` / `onum` / `lnum` / `tnum` / `pnum`: CoreText feature settings, `Paint.setFontFeatureSettings`)
   and `writingDirection`.
   On Apple everything is drawn by Core Animation, escalating only as needed (`crates/nsh-platform-ios/src/decor.rs`

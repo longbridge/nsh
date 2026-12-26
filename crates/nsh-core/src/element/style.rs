@@ -445,6 +445,7 @@ pub(crate) enum Declaration {
     InsetRing(Bits),
     /// Text shadows of the element's own.
     TextShadows(TextLayers),
+    TextShadowLayers(TextLayers),
     /// One step of the transform the styles compose (CSS's order:
     /// translate, rotate, scale, then the 3D rotations and skews).
     Transform(TransformKind, Bits),
@@ -619,6 +620,9 @@ impl Declaration {
             Declaration::RingInset => part(out, Part::RingInset),
             Declaration::InsetRing(w) => part(out, Part::InsetRing(w.0)),
             Declaration::TextShadows(layers) => part(out, Part::TextShadow(layers.0.clone())),
+            Declaration::TextShadowLayers(layers) => {
+                part(out, Part::TextShadowLayers(layers.0.clone()))
+            }
             Declaration::Transform(kind, v) => {
                 let v = v.0;
                 let parts: &[Part] = match kind {
@@ -4439,8 +4443,8 @@ pub trait Styled: Sized {
         self
     }
 
-    /// The text shadow's color: of a preset or of [`Styled::text_shadow`]'s
-    /// layers (an opaque color keeps their alpha).
+    /// The text shadow's color: of a preset, [`Styled::text_shadow`] or
+    /// [`Styled::text_shadow_layers`] (an opaque color keeps their alpha).
     fn text_shadow_color(mut self, color: impl Into<AdaptiveColor>) -> Self {
         let color = color.into();
         self.style()
@@ -4454,6 +4458,14 @@ pub trait Styled: Sized {
         let layers: Arc<[crate::TextShadow]> = layers.into_iter().collect();
         self.style()
             .push(Declaration::TextShadows(TextLayers(layers)));
+        self
+    }
+
+    /// Draw every shadow behind the text block, first on top as in CSS.
+    /// Use instead of [`Self::text_shadow`] to keep more than the widest.
+    fn text_shadow_layers(mut self, layers: impl IntoIterator<Item = crate::TextShadow>) -> Self {
+        let layers = TextLayers(layers.into_iter().collect());
+        self.style().push(Declaration::TextShadowLayers(layers));
         self
     }
 

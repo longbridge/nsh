@@ -1140,6 +1140,118 @@ fn walk(path: &CGPath, to_pixels: CGAffineTransform, out: &mut Vec<Element>) -> 
     walk.count <= MAX_ELEMENTS
 }
 
+/// Shadows behind a block of Core Text in y-up text space, topmost first
+/// in `text`. Paint its visible glyphs and decorations into one mask:
+/// hard shadows share it and blurring a layer never blurs another shadow
+/// or adds a copy of the foreground. The caller paints the foreground.
+pub fn text_layers(
+    cx: &CGContext,
+    text: &nsh_core::AttributedText,
+    size: nsh_core::Size<nsh_core::Points>,
+    color: Option<nsh_core::Color>,
+    draw: impl FnOnce(&CGContext),
+) {
+    let alpha = color.map_or(1.0, |c| c.to_f64().3);
+    if alpha == 0.0 {
+        return;
+    }
+    // Leave room for overhangs. Keep even a very long line's mask and its
+    // widest blur within the pixel budget, without scaling the foreground.
+    let em = text
+        .spans
+        .iter()
+        .map(|s| CGFloat::from(s.style.font_size.0))
+        .fold(0.0, CGFloat::max);
+    let width = CGFloat::from(size.width.0) + 2.0 * em;
+    let height = CGFloat::from(size.height.0) + 2.0 * em;
+    let blur = text
+        .shadows()
+        .iter()
+        .map(|s| CGFloat::from(s.radius.0))
+        .fold(0.0, CGFloat::max);
+    let c = Some(cx);
+    let m = CGContext::ctm(c);
+    let pixels = (width + 3.0 * blur) * (height + 3.0 * blur);
+    let scale =
+        m.a.hypot(m.b)
+            .min((MAX_PIXELS as CGFloat / pixels).sqrt())
+            .min(16384.0 / (width.max(height) + 3.0 * blur));
+    if scale <= 0.0 {
+        return;
+    }
+    let pad = (em * scale).ceil();
+    let w = (CGFloat::from(size.width.0) * scale).ceil() + 2.0 * pad;
+    let h = (CGFloat::from(size.height.0) * scale).ceil() + 2.0 * pad;
+    let Some(glyphs) = alpha_context(w as usize, h as usize) else {
+        return;
+    };
+    CGContext::set_text_matrix(Some(&glyphs), CGContext::text_matrix(c));
+    CGContext::translate_ctm(Some(&glyphs), pad, pad);
+    CGContext::scale_ctm(Some(&glyphs), scale, scale);
+    draw(&glyphs);
+    let Some(mask) = coverage(&glyphs) else {
+        return;
+    };
+    drop(glyphs);
+    CGContext::save_g_state(c);
+    CGContext::scale_ctm(c, 1.0 / scale, 1.0 / scale);
+    for shadow in text.shadows().iter().rev() {
+        let (r, g, b, a) = shadow.color.to_f64();
+        if a == 0.0 {
+            continue;
+        }
+        let blur = CGFloat::from(shadow.radius.0) * scale;
+        let edge = if blur > 0.0 { margin(blur) } else { 0.0 };
+        let image = if blur > 0.0 {
+            let Some(image) = blur_mask(&mask, w, h, blur, edge) else {
+                continue;
+            };
+            image
+        } else {
+            mask.clone()
+        };
+        let x = CGFloat::from(shadow.offset_x.0) * scale - pad - edge;
+        let y = -CGFloat::from(shadow.offset_y.0) * scale - pad - edge;
+        let size = CGSize::new(w + 2.0 * edge, h + 2.0 * edge);
+        CGContext::set_fill_color_with_color(c, Some(&CGColor::new_srgb(r, g, b, a * alpha)));
+        fill_mask(cx, CGRect::new(CGPoint::new(x, y), size), &image);
+    }
+    CGContext::restore_g_state(c);
+}
+
+fn blur_mask(
+    mask: &CGImage,
+    w: CGFloat,
+    h: CGFloat,
+    blur: CGFloat,
+    edge: CGFloat,
+) -> Option<CFRetained<CGImage>> {
+    let layer = alpha_context((w + 2.0 * edge) as usize, (h + 2.0 * edge) as usize)?;
+    // As for a canvas shape, cast from outside the bitmap.
+    let away = w + 2.0 * edge;
+    let opaque = CGColor::new_srgb(0.0, 0.0, 0.0, 1.0);
+    CGContext::set_shadow_with_color(Some(&layer), CGSize::new(away, 0.0), blur, Some(&opaque));
+    let rect = CGRect::new(CGPoint::new(edge - away, edge), CGSize::new(w, h));
+    CGContext::draw_image(Some(&layer), rect, Some(mask));
+    coverage(&layer)
+}
+
+fn alpha_context(w: usize, h: usize) -> Option<CFRetained<CGContext>> {
+    // SAFETY: a null data pointer makes Core Graphics allocate the bitmap:
+    // 8-bit alpha alone, no color space.
+    unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            w,
+            h,
+            8,
+            w,
+            None,
+            CGImageAlphaInfo::Only.0,
+        )
+    }
+}
+
 /// The shadow of filling `elements` (device pixels) with `shape`'s bands
 /// shortened, moved by `at`, alone in a `size` pixel image.
 #[allow(clippy::too_many_arguments)]
@@ -1152,19 +1264,7 @@ fn blurred(
     blur: f64,
 ) -> Option<CFRetained<CGImage>> {
     let (w, h) = (size.0 as usize, size.1 as usize);
-    // SAFETY: a null data pointer makes Core Graphics allocate the bitmap:
-    // 8-bit alpha alone, no color space.
-    let cx = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            w,
-            h,
-            8,
-            w,
-            None,
-            CGImageAlphaInfo::Only.0,
-        )
-    }?;
+    let cx = alpha_context(w, h)?;
     let c = Some(&*cx);
     // The shape is filled left of the image, its shadow cast back onto it:
     // the image holds the shadow's coverage alone, which the shadow's color
@@ -1197,6 +1297,14 @@ fn blurred(
     } else {
         CGContext::fill_path(c);
     }
+    coverage(&cx)
+}
+
+/// An 8-bit alpha bitmap painted by the caller, as a coverage mask.
+fn coverage(cx: &CGContext) -> Option<CFRetained<CGImage>> {
+    use objc2_core_graphics::{CGBitmapContextGetHeight, CGBitmapContextGetWidth};
+    let c = Some(cx);
+    let (w, h) = (CGBitmapContextGetWidth(c), CGBitmapContextGetHeight(c));
     let row = CGBitmapContextGetBytesPerRow(c);
     let pixels = CGBitmapContextGetData(c) as *const u8;
     if pixels.is_null() || row < w {
@@ -1639,6 +1747,45 @@ mod tests {
                 set_enabled(true);
             }
         }
+    }
+
+    #[test]
+    fn text_layers_share_only_coverage_and_paint_first_on_top() {
+        use nsh_core::{AttributedText, Color, Points, Size, TextShadow};
+
+        let layer = |x, y, blur, rgba| TextShadow {
+            offset_x: Points(x),
+            offset_y: Points(y),
+            radius: Points(blur),
+            color: Color(rgba),
+        };
+        let soft = layer(40.0, -4.0, 2.0, 0x00ff_00ff);
+        let text = AttributedText {
+            shadow: Some(soft),
+            shadow_layers: Some(Arc::from([
+                layer(16.0, 4.0, 0.0, 0xff00_00ff),
+                layer(20.0, 4.0, 0.0, 0x0000_ffff),
+                soft,
+            ])),
+            ..Default::default()
+        };
+        let cx = bitmap_context(64, 24).unwrap();
+        let size = Size::new(Points(12.0), Points(24.0));
+        text_layers(&cx, &text, size, None, |mask| {
+            let ink = CGRect::new(CGPoint::new(2.0, 8.0), CGSize::new(8.0, 8.0));
+            CGContext::fill_rect(Some(mask), ink);
+        });
+        let bytes = CGBitmapContextGetData(Some(&cx)).cast::<u8>();
+        // SAFETY: bitmap_context owns 64 × 24 BGRA pixels, top row first.
+        let pixels = unsafe { std::slice::from_raw_parts(bytes, 64 * 24 * 4) };
+        let at = |x: usize, y: usize| {
+            let i = ((23 - y) * 64 + x) * 4;
+            &pixels[i..i + 4]
+        };
+        assert_eq!(at(6, 12), [0, 0, 0, 0]); // No foreground.
+        assert_eq!(at(23, 8), [0, 0, 255, 255]); // Red over blue.
+        assert_eq!(at(28, 8), [255, 0, 0, 255]);
+        assert!(at(46, 16)[1] > 200); // Soft green, shifted up.
     }
 
     #[test]

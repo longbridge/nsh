@@ -500,6 +500,7 @@ selectable texts take it too.
 | Key | Type | Rust | Description |
 |---|---|---|---|
 | `textShadow` | `string \| TextShadowLayer[]` | `.text_shadow([TextShadow { … }])`, `.text_shadow_sm()`, `.text_shadow_color(c)` | CSS's `text-shadow`: offsets, blur and color (`"0 1px 2px rgb(0 0 0 / 0.3)"`), or its layers as numbers, `[{ x, y, blur, color }]`; several layers drawn as the widest one; a layer without a color is drawn in the text color; `"none"`. |
+| `textShadowLayers` | `string \| TextShadowLayer[]` | `.text_shadow_layers([TextShadow { … }])` | Use instead of `textShadow` to draw every layer behind the text block. The first is on top. A layer without a color uses the text color. `"none"` clears all layers. |
 
 ```tsx tabs
 <Text style={{ textShadow: "0 1px 2px rgb(0 0 0 / 0.3)" }}>Title</Text>

@@ -247,6 +247,7 @@ baseline. A view without text (an image, a colored box) stands on its bottom edg
 | `textDecorationColor`, `textDecorationStyle` | Color; `"solid"`, `"double"`, `"dotted"`, `"dashed"`, `"wavy"` | `.text_decoration_color(..)`, `.text_decoration_wavy()`, ... |
 | `textDecorationThickness`, `textUnderlineOffset` | Points, or `"auto"` (thickness also `"from-font"`) | `.text_decoration_thickness(px(..))`, `.underline_offset(px(..))` |
 | `textShadow` | CSS's `text-shadow`, a shadow behind the glyphs: `"2px 2px 4px rgb(0 0 0 / 0.6)"` (offsets, blur, color), or its layers as numbers, `[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`; several layers draw as the widest | `.text_shadow([TextShadow { .. }])`, `.text_shadow_sm()`, ..., `.text_shadow_color(..)` |
+| `textShadowLayers` | Like `textShadow`, but draws every layer, first on top: `"-1px 0 #16345e, 1px 0 #16345e, 0 3px 6px #0009"` | `.text_shadow_layers([TextShadow { … }])` |
 | `fontVariant` | OpenType features: `["tabular-nums"]`, `"small-caps"`, `"oldstyle-nums"`, `"lining-nums"`, `"proportional-nums"` | `.tabular_nums()`, `.small_caps()`, `.oldstyle_nums()`, `.lining_nums()`, `.proportional_nums()` |
 | `fontFeatureSettings`, `fontVariationSettings` | CSS text: OpenType features by tag (`"'liga' off"`), and the axes of a variable font (`"'GRAD' 150, 'wdth' 75"`); see [Fonts](./fonts.md#variable-fonts) | `.font_feature_settings(..)`, `.font_variation_settings(..)` |
 | `writingDirection` | `"auto"`, `"ltr"`, `"rtl"`: the base direction of the paragraph | `.writing_direction(WritingDirection::Rtl)` |

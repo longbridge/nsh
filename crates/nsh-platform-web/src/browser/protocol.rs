@@ -529,8 +529,10 @@ fn decode_style<'js>(
         if value.is_undefined() {
             continue;
         }
-        if (key == "boxShadow" || key == "textShadow")
-            && let Some(layers) = value.as_array()
+        if matches!(
+            key.as_str(),
+            "boxShadow" | "textShadow" | "textShadowLayers"
+        ) && let Some(layers) = value.as_array()
         {
             // The structured form: the same layers as the string's.
             match shadow_list(&key, &layers) {
@@ -627,8 +629,8 @@ fn decode_style<'js>(
     Ok((style, patch))
 }
 
-/// `boxShadow` / `textShadow` as a list of layers (`{ x, y, blur, spread,
-/// color, inset }`; a text shadow has no spread and no inset), written as
+/// `boxShadow`, `textShadow` or `textShadowLayers` as a list of layers
+/// (`{ x, y, blur, spread, color, inset }`; no spread or inset on text), written as
 /// the CSS the string form takes, so both forms mean the same (a layer
 /// without a color is the text color). A field of the wrong kind drops the
 /// whole value.

@@ -1062,6 +1062,8 @@ struct Node {
 struct Rare {
     /// The `style` prop as written, applied over the class styles.
     inline_style: StylePatch,
+    /// A text block that draws more than one shadow.
+    shadow_layers: Option<Arc<[crate::TextShadow]>>,
     /// `verticalAlign`: where it sits in its line as an attachment, or
     /// how far a span's baseline is shifted; most nodes keep the default.
     vertical_align: crate::style::VerticalAlign,
@@ -1191,6 +1193,7 @@ impl Default for Rare {
     fn default() -> Self {
         Self {
             inline_style: StylePatch::default(),
+            shadow_layers: None,
             vertical_align: crate::style::VerticalAlign::Baseline,
             image: None,
             component: None,

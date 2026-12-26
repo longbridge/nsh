@@ -385,9 +385,14 @@ style id:text-shadow-alpha textShadowRadius 0
 style id:text-shadow-layers textShadowColor #0000ffff
 style id:text-shadow-layers textShadowOffset width=3 height=4
 style id:text-shadow-layers textShadowRadius 5
+# Opting into drawing every layer keeps the single-shadow readout.
+style id:text-shadow-all textShadowColor #0000ffff
+style id:text-shadow-all textShadowOffset width=3 height=4
+style id:text-shadow-all textShadowRadius 5
 nostyle id:text-shadow-none textShadowColor
 covers [styles] boxShadow
 covers [styles] textShadow
+covers [styles] textShadowLayers
 # paint-text
 tap id:case-paint-text
 expect Plain

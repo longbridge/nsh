@@ -1015,7 +1015,38 @@ impl TextView {
             (content.origin.y.0 + content.size.height.0) as CGFloat,
         );
         CGContext::scale_ctm(c, 1.0, -1.0);
-        if let Some(shadow) = self.ivars().text.borrow().as_ref().and_then(|t| t.shadow) {
+        let color = self
+            .ivars()
+            .color
+            .get()
+            .or_else(|| Some(self.ivars().transition.borrow().value()?.0));
+        let attributed = self.ivars().text.borrow();
+        let draw = |cx: &CGContext| {
+            let c = Some(cx);
+            let hidden = attributed.as_ref().filter(|t| t.has_hidden());
+            for line in &text.lines {
+                // Nothing of a hidden run is drawn.
+                let clipped = hidden.is_some_and(|t| clip_hidden(cx, line, t));
+                CGContext::set_text_position(c, line.origin.x, line.origin.y);
+                // SAFETY: a valid line and context.
+                unsafe { line.line.draw(cx) };
+                if text.strikethrough {
+                    draw_decorations(cx, line);
+                }
+                if clipped {
+                    CGContext::restore_g_state(c);
+                }
+            }
+        };
+        if let Some(t) = attributed.as_ref().filter(|t| t.shadows().len() > 1) {
+            nsh_platform_apple::canvas_shadow::text_layers(
+                cx,
+                t,
+                content.size,
+                color.map(nsh_core::Color),
+                draw,
+            );
+        } else if let Some(shadow) = attributed.as_ref().and_then(|t| t.shadows().first()) {
             let (r, g, b, a) = shadow.color.to_f64();
             let color = UIColor::colorWithRed_green_blue_alpha(r, g, b, a);
             // The context is flipped: a positive offset must still go down.
@@ -1031,30 +1062,11 @@ impl TextView {
         // text (decorations too) drawn as is into a layer, then painted
         // over in the color where it drew, so its antialiasing stays;
         // the layer casts the shadow.
-        let color = self
-            .ivars()
-            .color
-            .get()
-            .or_else(|| Some(self.ivars().transition.borrow().value()?.0));
         if color.is_some() {
             // SAFETY: no auxiliary info.
             unsafe { CGContext::begin_transparency_layer(c, None) };
         }
-        let attributed = self.ivars().text.borrow();
-        let hidden = attributed.as_ref().filter(|t| t.has_hidden());
-        for line in &text.lines {
-            // Nothing of a hidden run is drawn.
-            let clipped = hidden.is_some_and(|t| clip_hidden(cx, line, t));
-            CGContext::set_text_position(c, line.origin.x, line.origin.y);
-            // SAFETY: a valid line and context.
-            unsafe { line.line.draw(cx) };
-            if text.strikethrough {
-                draw_decorations(cx, line);
-            }
-            if clipped {
-                CGContext::restore_g_state(c);
-            }
-        }
+        draw(cx);
         if let Some(color) = color {
             CGContext::set_blend_mode(c, objc2_core_graphics::CGBlendMode::SourceIn);
             CGContext::set_fill_color_with_color(

@@ -1802,7 +1802,7 @@ impl ViewStyle {
     };
 }
 
-/// A shadow behind text (`textShadow`, `text-shadow-*`).
+/// A shadow behind text (`textShadow`, `textShadowLayers`, `text-shadow-*`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TextShadow {
     /// Color.
@@ -2097,8 +2097,12 @@ pub(crate) struct Pending {
     /// The `boxShadow` layers (by index) that name no color: CSS's
     /// `currentColor`, filled in by [`Style::apply_current_color`].
     current_shadows: u64,
-    /// The `textShadow` names no color.
+    /// The widest text shadow names no color.
     current_text_shadow: bool,
+    /// `textShadowLayers` keeps the other layers too. Resolve omitted colors
+    /// after the cascade, without changing the parsed declaration.
+    text_layers: Option<Rc<[(TextShadow, bool)]>>,
+    text_layer_color: Color,
     /// The color properties set to `currentColor` last ([`current_bits`]),
     /// filled in by [`Style::apply_current_color`].
     current_colors: u16,
@@ -2143,6 +2147,21 @@ impl std::fmt::Debug for Pending {
 }
 
 impl Pending {
+    pub(crate) fn shadow_layers(&self) -> Option<Arc<[TextShadow]>> {
+        let layers = self.text_layers.as_ref()?;
+        Some(
+            layers
+                .iter()
+                .map(|&(mut shadow, named)| {
+                    if !named {
+                        shadow.color = self.text_layer_color;
+                    }
+                    shadow
+                })
+                .collect(),
+        )
+    }
+
     /// `animation` with the `animation*` values set.
     fn animation(&self, mut animation: KeyframeAnimation) -> KeyframeAnimation {
         if let Some(ms) = self.animation_duration {
@@ -2749,6 +2768,7 @@ style_keys! {
     FontVariationSettings = "fontVariationSettings": Text "string" "The values of a variable font's axes, as CSS writes them (`\"'GRAD' 150, 'wdth' 75\"`), or `normal` to reset.",
     FontVariant = "fontVariant": Text "FontVariantName[] | (string & {})" "OpenType number and letter forms: a list (`[\"tabular-nums\"]`), or CSS's names separated by spaces (`\"tabular-nums small-caps\"`).",
     TextShadow = "textShadow": Text "string | TextShadowLayer[]" "CSS's `text-shadow`: offsets, blur and color (`\"0 1px 2px rgb(0 0 0 / 0.3)\"`), several separated by commas, drawn as the widest one; or its layers (`[{ x: 0, y: 1, blur: 2, color: \"#0000004d\" }]`); a layer without a color is the text color; `\"none\"`.",
+    TextShadowLayers = "textShadowLayers": Text "string | TextShadowLayer[]" "Like `textShadow`, but draws every layer behind the block, first on top (`\"-1px 0 red, 1px 0 blue\"`). Use instead of `textShadow`.",
     TextTransform = "textTransform": Text "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
     TextAlign = "textAlign": Text "\"auto\" | \"left\" | \"center\" | \"right\" | \"justify\" | \"start\" | \"end\"" "`left` and `right` keep their sides in right-to-left layouts; `start` and `end` follow the direction.",
     TextIndent = "textIndent": Text "number | `${number}em`" "CSS's `text-indent`: how far the first line of every paragraph starts from the block's leading edge, in points or in `em` of the font size; a negative value is 0 (the first line does not hang into the margin on every platform the same way). Default 0.",
@@ -2904,6 +2924,8 @@ pub enum PropertyValue {
     FontVariationSettings(Option<FontVariationSettings>),
     /// `textShadow`: the widest layer and whether it names its color.
     TextShadow(Option<(TextShadow, bool)>),
+    /// `textShadowLayers`: each layer and whether it names its color.
+    TextShadowLayers(Rc<[(TextShadow, bool)]>),
     /// `textTransform`.
     TextTransform(Option<TextTransform>),
     /// `textAlign`, and whether it is physical (`left` / `right`).
@@ -3044,6 +3066,7 @@ impl std::hash::Hash for PropertyValue {
             V::TextShadow(s) => s
                 .map(|(s, b)| (s.color, s.offset_x, s.offset_y, s.radius, b))
                 .hash(state),
+            V::TextShadowLayers(l) => l.len().hash(state),
             V::TextTransform(t) => t.hash(state),
             V::TextAlign(a, b) => (a.as_ref().map(discriminant), b).hash(state),
             V::Shadows(l) => l.len().hash(state),
@@ -3200,14 +3223,24 @@ impl StylePatch {
         }
         if matches!(
             key,
-            StyleKey::BoxShadow | StyleKey::TextShadow | StyleKey::Filter
+            StyleKey::BoxShadow
+                | StyleKey::TextShadow
+                | StyleKey::TextShadowLayers
+                | StyleKey::Filter
         ) {
             // Its layers (`drop-shadow()`s) without a color are the text
             // color's: as a width's.
             let colorless = match key {
                 StyleKey::BoxShadow => style.pending.current_shadows != 0,
                 StyleKey::Filter => style.pending.current_drop_shadows != 0,
-                _ => style.pending.current_text_shadow,
+                _ => {
+                    style.pending.current_text_shadow
+                        || style
+                            .pending
+                            .text_layers
+                            .as_ref()
+                            .is_some_and(|layers| layers.iter().any(|(_, named)| !named))
+                }
             };
             if colorless {
                 self.insert_current_color(key);
@@ -3308,7 +3341,10 @@ impl StylePatch {
                 // A shadow's colorless layers take the color once the
                 // style is in place ([`Style::apply_current_color`]).
                 StyleDecl::CurrentColor(
-                    StyleKey::BoxShadow | StyleKey::TextShadow | StyleKey::Filter,
+                    StyleKey::BoxShadow
+                    | StyleKey::TextShadow
+                    | StyleKey::TextShadowLayers
+                    | StyleKey::Filter,
                 ) => {}
                 StyleDecl::CurrentColor(key) => style.set_color(*key, current),
                 _ => {}
@@ -3323,7 +3359,10 @@ impl StylePatch {
         // A side's color is set by its own key or by `borderColor`.
         let set = |k: StyleKey| match k {
             // A colorless shadow layer reads it for as long as it is there.
-            StyleKey::BoxShadow | StyleKey::TextShadow | StyleKey::Filter => false,
+            StyleKey::BoxShadow
+            | StyleKey::TextShadow
+            | StyleKey::TextShadowLayers
+            | StyleKey::Filter => false,
             StyleKey::OutlineColor | StyleKey::BorderColor => self.sets(k),
             _ => self.sets(k) || self.sets(StyleKey::BorderColor),
         };
@@ -3556,6 +3595,7 @@ fn defers_current_color(key: StyleKey) -> bool {
             | StyleKey::BackdropFilter
             | StyleKey::BoxShadow
             | StyleKey::TextShadow
+            | StyleKey::TextShadowLayers
     ) || current_bits(key).is_some()
 }
 
@@ -4374,18 +4414,21 @@ impl StyleKey {
                 None => None,
                 Some(s) => Some(FontVariant::parse(s).ok_or(StyleError::InvalidValue)?),
             }),
-            K::TextShadow => {
+            K::TextShadow | K::TextShadowLayers => {
                 let layers = match keyword(value)? {
                     None => Vec::new(),
                     Some(s) => crate::css::text_shadows(s).ok_or(StyleError::InvalidValue)?,
                 };
-                // One text shadow natively: the widest layer stands for all,
-                // as the classes' does.
-                PropertyValue::TextShadow(
-                    layers
-                        .into_iter()
-                        .max_by(|a, b| a.0.radius.0.total_cmp(&b.0.radius.0)),
-                )
+                if self == K::TextShadowLayers {
+                    PropertyValue::TextShadowLayers(layers.into())
+                } else {
+                    // As for the classes, the widest layer stands for all.
+                    PropertyValue::TextShadow(
+                        layers
+                            .into_iter()
+                            .max_by(|a, b| a.0.radius.0.total_cmp(&b.0.radius.0)),
+                    )
+                }
             }
             K::NumberOfLines => PropertyValue::NumberOfLines(match value {
                 StyleValue::Null => None,
@@ -4681,6 +4724,9 @@ impl Style {
                 }
             });
         }
+        if self.pending.text_layers.is_some() {
+            self.pending.text_layer_color = current;
+        }
         if self.pending.current_text_shadow {
             self.text.shadow_color = Some(current);
         }
@@ -4917,6 +4963,14 @@ impl Style {
         )
     }
 
+    fn set_text_shadow(&mut self, widest: Option<(TextShadow, bool)>) {
+        self.pending.current_text_shadow = widest.is_some_and(|(_, colored)| !colored);
+        let widest = widest.map(|(s, _)| s);
+        self.text.shadow_color = widest.map(|s| s.color);
+        self.text.shadow_offset = widest.map(|s| point(s.offset_x, s.offset_y));
+        self.text.shadow_radius = widest.map(|s| s.radius);
+    }
+
     /// Sets one property.
     pub fn set_key(&mut self, key: StyleKey, value: StyleValue<'_>) -> Result<(), StyleError> {
         let value = key.parse_value(value)?;
@@ -4931,9 +4985,15 @@ impl Style {
         use StyleKey as K;
         if !self.pending.current_values.is_empty() {
             let longhands = key.longhands();
-            self.pending
-                .current_values
-                .retain(|(k, _)| *k != key && !longhands.contains(k));
+            self.pending.current_values.retain(|(k, _)| {
+                // Both spellings set the same text shadow.
+                *k != key
+                    && !longhands.contains(k)
+                    && !matches!(
+                        (key, *k),
+                        (K::TextShadow, K::TextShadowLayers) | (K::TextShadowLayers, K::TextShadow)
+                    )
+            });
         }
         match value {
             V::Default => return self.apply_value(key, &key.default_value()),
@@ -5261,11 +5321,17 @@ impl Style {
                 self.text.font_variation_settings = *v
             }
             (K::TextShadow, V::TextShadow(v)) => {
-                self.pending.current_text_shadow = v.is_some_and(|(_, colored)| !colored);
-                let widest = v.map(|(s, _)| s);
-                self.text.shadow_color = widest.map(|s| s.color);
-                self.text.shadow_offset = widest.map(|s| point(s.offset_x, s.offset_y));
-                self.text.shadow_radius = widest.map(|s| s.radius);
+                self.pending.text_layers = None;
+                self.set_text_shadow(*v);
+            }
+            (K::TextShadowLayers, V::TextShadowLayers(layers)) => {
+                // The existing single-shadow properties still read the widest.
+                let widest = layers
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| a.0.radius.0.total_cmp(&b.0.radius.0));
+                self.pending.text_layers = (layers.len() > 1).then(|| layers.clone());
+                self.set_text_shadow(widest);
             }
             (K::TextTransform, V::TextTransform(v)) => self.text.transform = *v,
             (K::TextAlign, V::TextAlign(align, physical)) => {

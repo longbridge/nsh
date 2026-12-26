@@ -51,8 +51,8 @@ export type BoxShadowLayer = {
   inset?: boolean;
 };
 
-/** One layer of `textShadow`: offsets and blur in points; `color` the text
- * color when unset. */
+/** One layer of `textShadow` or `textShadowLayers`: offsets and blur in points;
+ * `color` defaults to the text color. */
 export type TextShadowLayer = { x: number; y: number; blur?: number; color?: ColorValue };
 
 /** `start` / `end` (and `self-start` / `self-end`, by the item's own

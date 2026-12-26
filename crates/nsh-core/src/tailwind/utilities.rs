@@ -16,7 +16,7 @@ use crate::{
         BoxShadow, ColorStop, Filter, Gradient, GradientKind, GradientSize, KeyframeAnimation,
         Keyframes, Transition, TransitionProps,
     },
-    geometry::{DefiniteLength, Length, Points, REM_SIZE, Size, deg, percentage, point, px},
+    geometry::{DefiniteLength, Length, Points, REM_SIZE, Size, deg, percentage, px},
     props::PointerEvents,
     style::{
         Color, EllipsizeMode, FontVariant, LineHeight, PropertyValue, Style, StyleDecl, StyleKey,
@@ -120,6 +120,7 @@ pub(crate) enum Part {
     /// A keyframe animation with its own timing.
     Animation(KeyframeAnimation),
     TextShadow(Arc<[TextShadow]>),
+    TextShadowLayers(Arc<[TextShadow]>),
     TextShadowColor(Color),
     TextShadowAlpha(f32),
 }
@@ -472,7 +473,8 @@ pub(crate) struct Parts {
     delay: Option<f32>,
     transition_none: bool,
     animate: Option<Option<KeyframeAnimation>>,
-    text_shadow: Option<Arc<[TextShadow]>>,
+    /// The layers and whether to draw all of them.
+    text_shadow: Option<(Arc<[TextShadow]>, bool)>,
     text_shadow_color: Option<Color>,
     text_shadow_alpha: Option<f32>,
     /// `w-screen` and friends, resolved against the window.
@@ -508,7 +510,9 @@ impl Parts {
                 touched::TRANSITION
             }
             Animate(_) | Animation(_) => touched::ANIMATE,
-            TextShadow(_) | TextShadowColor(_) | TextShadowAlpha(_) => touched::TEXT_SHADOW,
+            TextShadow(_) | TextShadowLayers(_) | TextShadowColor(_) | TextShadowAlpha(_) => {
+                touched::TEXT_SHADOW
+            }
         };
         self.transform_parts |= match &part {
             TranslateX(_) | TranslateY(_) | TranslateNone => transform_part::TRANSLATE,
@@ -614,7 +618,8 @@ impl Parts {
             }
             Animate(k) => self.animate = Some(k.map(preset)),
             Animation(a) => self.animate = Some(Some(a)),
-            TextShadow(layers) => self.text_shadow = Some(layers),
+            TextShadow(layers) => self.text_shadow = Some((layers, false)),
+            TextShadowLayers(layers) => self.text_shadow = Some((layers, true)),
             TextShadowColor(c) => self.text_shadow_color = Some(c),
             TextShadowAlpha(a) => self.text_shadow_alpha = Some(a),
         }
@@ -845,38 +850,36 @@ impl Parts {
         if let Some(k) = self.animate.filter(|_| has(touched::ANIMATE)) {
             style.view.animation = k;
         }
-        if let Some(layers) = self
+        if let Some((layers, all)) = self
             .text_shadow
             .as_ref()
             .filter(|_| has(touched::TEXT_SHADOW))
         {
-            // One text shadow natively: the widest layer stands for all.
-            let mut shadow = layers
-                .iter()
-                .copied()
-                .max_by(|a, b| a.radius.0.total_cmp(&b.radius.0));
-            let color = self
-                .text_shadow_color
-                .map(|c| mixed(c, self.text_shadow_alpha.unwrap_or(1.0)));
-            if let (Some(s), Some(c)) = (shadow.as_mut(), color) {
-                s.color = c;
-            }
-            match shadow {
-                Some(s) => {
-                    style.text.shadow_color = Some(s.color);
-                    style.text.shadow_offset = Some(point(s.offset_x, s.offset_y));
-                    style.text.shadow_radius = Some(s.radius);
-                }
-                None => {
-                    style.text.shadow_color = None;
-                    style.text.shadow_offset = None;
-                    style.text.shadow_radius = None;
+            let mut layers = layers.to_vec();
+            if let Some(color) = self.text_shadow_color {
+                let color = mixed(color, self.text_shadow_alpha.unwrap_or(1.0));
+                for layer in &mut layers {
+                    layer.color = color;
                 }
             }
-            props.text_shadows = Some(match color {
-                Some(color) => layers.iter().map(|l| TextShadow { color, ..*l }).collect(),
-                None => layers.to_vec(),
-            });
+            if *all {
+                let values = layers.iter().map(|&s| (s, true)).collect();
+                let _ = style.apply_value(
+                    StyleKey::TextShadowLayers,
+                    &PropertyValue::TextShadowLayers(values),
+                );
+            } else {
+                // For text-shadow utilities the widest layer stands for all.
+                let widest = layers
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| a.radius.0.total_cmp(&b.radius.0));
+                let _ = style.apply_value(
+                    StyleKey::TextShadow,
+                    &PropertyValue::TextShadow(widest.map(|s| (s, true))),
+                );
+            }
+            props.text_shadows = Some(layers);
         }
     }
 }

@@ -267,7 +267,12 @@ fn prepare_options(
         EllipsizeMode::Clip => 3,
     };
     let density = engine.density.get();
-    let shadow = text.shadow;
+    // A single shadow uses TextPaint as before. TextBox draws a stack
+    // from the unshadowed layout, including decorations and hidden runs.
+    let shadow = match text.shadows() {
+        [one] => Some(one),
+        _ => None,
+    };
     let strut = text.paragraph_strut_or_first();
     // Offset, width, height, `verticalAlign` (0 baseline, 1 text top,
     // 2 text bottom, 3 middle), how far below its top its own

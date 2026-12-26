@@ -39,6 +39,7 @@ fn existing_attachment_literals_and_engines_remain_compatible() {
         ellipsize: Default::default(),
         no_wrap: false,
         shadow: None,
+        shadow_layers: None,
         links: Vec::new(),
         link_hrefs: Vec::new(),
         test_ids: Vec::new(),

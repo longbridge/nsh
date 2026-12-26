@@ -2948,6 +2948,7 @@ pub(crate) fn draw_clipped_background(
         // `color: transparent` would leave nothing of them.
         let mut text = (*drawn.text).clone();
         text.shadow = None;
+        text.shadow_layers = None;
         for span in &mut text.spans {
             span.style.color = nsh_core::Color(0x000000ff);
         }
@@ -3055,13 +3056,19 @@ fn build(
         return None;
     }
     let snapshot = gtk::Snapshot::new();
-    if let Some(shadow) = text.shadow {
-        snapshot.push_shadow(&[gsk::Shadow::new(
-            crate::decor::rgba(shadow.color),
-            shadow.offset_x.0,
-            shadow.offset_y.0,
-            shadow.radius.0,
-        )]);
+    let shadow = |s: &nsh_core::TextShadow| {
+        gsk::Shadow::new(
+            crate::decor::rgba(s.color),
+            s.offset_x.0,
+            s.offset_y.0,
+            s.radius.0,
+        )
+    };
+    match text.shadows() {
+        [] => {}
+        [one] => snapshot.push_shadow(&[shadow(one)]),
+        // One mask for all layers. GSK paints them back to front.
+        layers => snapshot.push_shadow(&layers.iter().rev().map(shadow).collect::<Vec<_>>()),
     }
     let default = ResolvedTextStyle::default();
     let px = device_pixel();
@@ -3189,7 +3196,7 @@ fn build(
             }
         },
     );
-    if text.shadow.is_some() {
+    if !text.shadows().is_empty() {
         snapshot.pop();
     }
     snapshot.to_node()
@@ -5235,6 +5242,37 @@ mod tests {
             // And far from all of the box.
             assert!(green < tw * th / 2, "{green} of {}", tw * th);
             window.destroy();
+        });
+    }
+
+    #[test]
+    fn text_shadows_share_one_glyph_mask_and_reach_both_sides() {
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            let mut t = text(&[("Text", ResolvedTextStyle::default())]);
+            let left = nsh_core::TextShadow {
+                color: Color::BLACK,
+                offset_x: Points(-8.0),
+                ..Default::default()
+            };
+            t.shadow_layers = Some(Arc::from([
+                left,
+                nsh_core::TextShadow {
+                    offset_x: Points(6.0),
+                    ..left
+                },
+            ]));
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let content = Bounds::new(nsh_core::geometry::point(Points::ZERO, Points::ZERO), size);
+            let node = build(&t, layout.downcast::<LinuxLayout>().unwrap(), content).unwrap();
+            let bounds = node.bounds();
+            let shadow = node.downcast::<gsk::ShadowNode>().unwrap();
+            let child = shadow.child();
+            assert_ne!(child.node_type(), gsk::RenderNodeType::ShadowNode);
+            assert_eq!(bounds.x(), child.bounds().x() - 8.0);
+            assert_eq!(bounds.width(), child.bounds().width() + 14.0);
         });
     }
 

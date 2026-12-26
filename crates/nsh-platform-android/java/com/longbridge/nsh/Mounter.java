@@ -611,6 +611,12 @@ final class Mounter {
                     View v = views.get(b.getInt());
                     Object layout = objects[b.getInt()];
                     float x = b.getFloat(), y = b.getFloat(), w = b.getFloat(), h = b.getFloat();
+                    int layers = b.getInt();
+                    TextBox.Shadow[] shadows = layers == 0 ? null : new TextBox.Shadow[layers];
+                    for (int i = 0; i < layers; i++) {
+                        shadows[i] = new TextBox.Shadow(b.getInt(), b.getFloat() * density,
+                                b.getFloat() * density, b.getFloat() * density);
+                    }
                     int links = b.getInt();
                     int[] linkData = new int[links * 3];
                     long[] linkEvents = new long[links];
@@ -646,7 +652,7 @@ final class Mounter {
                         TextBox t = (TextBox) v;
                         t.setCopyTexts(copyAt, copyTexts);
                         t.setSelectable(selectable == 1, selectable == 0, selectionColor);
-                        t.setLayout((Layout) layout, x * density, y * density, w * density, h * density);
+                        t.setLayout((Layout) layout, x * density, y * density, w * density, h * density, shadows);
                         t.recolor(uniform, uniformColor, effects.get(t.id));
                         t.setLinks(linkData, linkEvents, linkStops);
                         // The link with the keyboard focus is gone: as this batch ends, the focus leaves its text.

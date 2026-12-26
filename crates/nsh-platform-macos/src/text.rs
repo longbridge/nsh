@@ -2677,10 +2677,11 @@ fn ink_margins(old: &AttributedText, new: &AttributedText) -> (CGFloat, CGFloat)
         below = below.max(AA + reach);
         above = above.max(AA + thickness * 3.0);
     }
-    if let Some(shadow) = new.shadow {
+    let ink = (above, below);
+    for shadow in new.shadows() {
         let blur = shadow.radius.0.max(0.0) * 2.0;
-        above += blur + (-shadow.offset_y.0).max(0.0);
-        below += blur + shadow.offset_y.0.max(0.0);
+        above = above.max(ink.0 + blur + (-shadow.offset_y.0).max(0.0));
+        below = below.max(ink.1 + blur + shadow.offset_y.0.max(0.0));
     }
     (above as CGFloat, below as CGFloat)
 }
@@ -2705,10 +2706,11 @@ pub(super) fn paint_margins(text: &AttributedText) -> (CGFloat, CGFloat) {
         }
     }
     let mut right = (max_font * 0.35).max(4.0);
-    if let Some(shadow) = text.shadow {
+    let ink = (right, below);
+    for shadow in text.shadows() {
         let blur = shadow.radius.0.max(0.0) * 3.0;
-        right += blur + shadow.offset_x.0.max(0.0);
-        below += blur + shadow.offset_y.0.max(0.0);
+        right = right.max(ink.0 + blur + shadow.offset_x.0.max(0.0));
+        below = below.max(ink.1 + blur + shadow.offset_y.0.max(0.0));
     }
     (right as CGFloat, below as CGFloat)
 }
@@ -3151,7 +3153,18 @@ fn paint(
         (content.origin.y.0 + content.size.height.0) as CGFloat,
     );
     CGContext::scale_ctm(c, 1.0, -1.0);
-    if let Some(shadow) = attributed.shadow {
+    let draw = |cx: &CGContext| {
+        let mut stretches = Stretches::new(attributed);
+        for line in &text.lines {
+            draw_glyphs(cx, line, &mut stretches);
+            if text.strikethrough {
+                draw_decorations(cx, line, &mut stretches);
+            }
+        }
+    };
+    if attributed.shadows().len() > 1 {
+        nsh_platform_apple::canvas_shadow::text_layers(cx, attributed, content.size, color, draw);
+    } else if let [shadow] = attributed.shadows() {
         // Shadow offsets are in the layer's base space, which is y up under
         // AppKit's flipped context: a positive offset must still go down.
         CGContext::set_shadow_with_color(
@@ -3169,13 +3182,7 @@ fn paint(
         // SAFETY: no auxiliary info.
         unsafe { CGContext::begin_transparency_layer(c, None) };
     }
-    let mut stretches = Stretches::new(attributed);
-    for line in &text.lines {
-        draw_glyphs(cx, line, &mut stretches);
-        if text.strikethrough {
-            draw_decorations(cx, line, &mut stretches);
-        }
-    }
+    draw(cx);
     if let Some(color) = color {
         CGContext::set_blend_mode(c, objc2_core_graphics::CGBlendMode::SourceIn);
         CGContext::set_fill_color_with_color(c, Some(&cg_color(color)));
@@ -4935,6 +4942,29 @@ mod tests {
     use nsh_core::{AttributedText, Points, ResolvedTextStyle, Size, TextEngine, VerticalAlign};
 
     use super::CoreTextEngine;
+
+    #[test]
+    fn text_shadows_extend_each_edge_independently() {
+        use nsh_core::TextShadow;
+
+        let up = TextShadow {
+            radius: Points(2.0),
+            offset_y: Points(-6.0),
+            ..Default::default()
+        };
+        let down = TextShadow {
+            offset_x: Points(11.0),
+            offset_y: Points(9.0),
+            ..Default::default()
+        };
+        let text = AttributedText {
+            shadow: Some(up),
+            shadow_layers: Some([up, down].into()),
+            ..Default::default()
+        };
+        assert_eq!(super::ink_margins(&text, &text), (12.0, 11.0));
+        assert_eq!(super::paint_margins(&text), (15.0, 11.0));
+    }
 
     #[test]
     fn a_translucent_selection_color_is_drawn_as_written() {

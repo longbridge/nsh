@@ -417,6 +417,7 @@ pub(super) struct StyleRecord<L, V, X> {
     pub(super) layout: L,
     pub(super) view: V,
     pub(super) text: X,
+    pub(super) shadow_layers: Option<Arc<[crate::TextShadow]>>,
     pub(super) paint: Option<Rc<PaintStyle>>,
     pub(super) animated: Vec<(AnimationProp, crate::animation::NodeId)>,
     /// A sticky box's insets, taken out of its layout.

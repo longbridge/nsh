@@ -498,6 +498,7 @@ CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏�
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
 | `textShadow` | `string \| TextShadowLayer[]` | `.text_shadow([TextShadow { … }])`、`.text_shadow_sm()`、`.text_shadow_color(c)` | CSS 的 `text-shadow`：偏移、模糊和颜色（`"0 1px 2px rgb(0 0 0 / 0.3)"`），也可以用数字写出各层，`[{ x, y, blur, color }]`；多层用逗号分隔，按最宽的一层绘制；没写颜色的层使用文字颜色；`"none"`。 |
+| `textShadowLayers` | `string \| TextShadowLayer[]` | `.text_shadow_layers([TextShadow { … }])` | 用它替代 `textShadow` 即可在文字后方绘制全部阴影，第一层在最上面。未指定颜色的层使用文字颜色。`"none"` 清除所有层。 |
 
 ```tsx tabs
 <Text style={{ textShadow: "0 1px 2px rgb(0 0 0 / 0.3)" }}>Title</Text>

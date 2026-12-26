@@ -5214,7 +5214,7 @@ pub(crate) struct DrawnText {
     /// The part of a selectable view's selection in this text (UTF-16,
     /// `start < end`), which [`crate::selectable_view`] sets.
     pub(crate) area_range: Cell<Option<(u32, u32)>>,
-    /// The text shadow's effect, cached for the recording's settings.
+    /// Blurred text shadow effects, cached for the recording's settings.
     shadow: RefCell<Option<CachedShadow>>,
     /// Cached `paint_overflow` keyed by `(frame.width.to_bits(), frame.height.to_bits())`
     /// so repeated draw and damage queries stay O(1).
@@ -5228,7 +5228,7 @@ struct CachedShadow {
     generation: u64,
     scale: f32,
     text_params: Option<IDWriteRenderingParams>,
-    effect: ID2D1Effect,
+    effects: Box<[Option<ID2D1Effect>]>,
 }
 
 /// `Text`: a text view's content changed.
@@ -6387,13 +6387,13 @@ fn decoration_overflow(state: &ViewState) -> TextOverflow {
     let Some(drawn) = &state.text else {
         return TextOverflow::default();
     };
-    let shadow = drawn.text.shadow.filter(|s| !s.color.is_transparent());
+    let shadows = drawn.text.shadows();
     let has_decoration = drawn.text.spans.iter().any(|s| {
         !s.style.hidden
             && s.start < s.end
             && (s.style.decoration.underline || s.style.decoration.line_through)
     });
-    if shadow.is_none() && !has_decoration {
+    if !has_decoration && shadows.iter().all(|s| s.color.is_transparent()) {
         return TextOverflow::default();
     }
     let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
@@ -6488,7 +6488,8 @@ fn decoration_overflow(state: &ViewState) -> TextOverflow {
         }
     }
 
-    if let Some(shadow) = shadow {
+    let decorations = out;
+    for shadow in shadows.iter().filter(|s| !s.color.is_transparent()) {
         // `draw_shadow` uses `CLSID_D2D1Shadow` with `sigma = radius / 2.0`,
         // whose 3-sigma Gaussian kernel reaches `1.5 * radius` (matching
         // `decor::outset`), plus 1 pt for linear-filter and snapping AA.
@@ -6509,12 +6510,11 @@ fn decoration_overflow(state: &ViewState) -> TextOverflow {
                 0.0
             }
         };
-        // Shadow paints both glyphs and decorations, so its reach stacks on
-        // top of any decoration overflow.
-        out.left += side(blur - dx);
-        out.top += side(blur - dy);
-        out.right += side(blur + dx);
-        out.bottom += side(blur + dy);
+        // Each shadow includes the decorations, but not the other shadows.
+        out.left = out.left.max(decorations.left + side(blur - dx));
+        out.top = out.top.max(decorations.top + side(blur - dy));
+        out.right = out.right.max(decorations.right + side(blur + dx));
+        out.bottom = out.bottom.max(decorations.bottom + side(blur + dy));
     }
 
     TextOverflow {
@@ -6606,9 +6606,11 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         px: 1.0 / scale,
     };
     let deco = decoration_reach(drawn, layout);
-    if let Some(shadow) = drawn.text.shadow
-        && !shadow.color.is_transparent()
-    {
+    // The first shadow in CSS order is closest to the glyphs.
+    for (index, shadow) in drawn.text.shadows().iter().enumerate().rev() {
+        if shadow.color.is_transparent() {
+            continue;
+        }
         if shadow.radius <= Points::ZERO {
             painter.paint_clipped(
                 &drawn.text,
@@ -6620,7 +6622,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
                 deco,
             );
         } else {
-            draw_shadow(cx, &res, drawn, layout, shadow);
+            draw_shadow(cx, &res, drawn, layout, index);
         }
     }
     // An animated color, or a transition of the text's color, over the
@@ -6668,8 +6670,9 @@ fn draw_shadow(
     res: &Resources,
     drawn: &DrawnText,
     layout: &WinLayout,
-    shadow: nsh_core::TextShadow,
+    index: usize,
 ) {
+    let shadows = drawn.text.shadows();
     let generation = crate::gfx::generation();
     let scale = cx.scale.max(0.01);
     let mut cache = drawn.shadow.borrow_mut();
@@ -6690,7 +6693,7 @@ fn draw_shadow(
         // SAFETY: COM calls on live objects; the recorder's BeginDraw is
         // closed by its EndDraw and its target unset.
         let made = unsafe {
-            (|| -> windows::core::Result<ID2D1Effect> {
+            (|| -> windows::core::Result<Box<[Option<ID2D1Effect>]>> {
                 let list = res.recorder.CreateCommandList()?;
                 res.recorder.SetTarget(&list);
                 res.recorder.SetTextRenderingParams(cx.text_params.as_ref());
@@ -6707,35 +6710,45 @@ fn draw_shadow(
                 res.recorder.SetTarget(None);
                 ended?;
                 list.Close()?;
-                let effect = cx.dc.CreateEffect(&CLSID_D2D1Shadow)?;
-                effect.SetInput(0, &list, true);
-                // CSS blur radii are twice the standard deviation.
-                let sigma = shadow.radius.0 / 2.0;
-                effect.SetValue(
-                    D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32,
-                    D2D1_PROPERTY_TYPE_FLOAT,
-                    &sigma.to_le_bytes(),
-                )?;
-                let D2D1_COLOR_F { r, g, b, a } = crate::render::color_f(shadow.color);
-                let mut bytes = [0u8; 16];
-                for (i, v) in [r, g, b, a].into_iter().enumerate() {
-                    bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                // All blurred layers read the same glyph mask. Keep a distinct
+                // effect per layer so recorded draws retain their color and blur.
+                let mut effects = Vec::with_capacity(shadows.len());
+                for shadow in shadows {
+                    if shadow.radius <= Points::ZERO || shadow.color.is_transparent() {
+                        effects.push(None);
+                        continue;
+                    }
+                    let effect = cx.dc.CreateEffect(&CLSID_D2D1Shadow)?;
+                    effect.SetInput(0, &list, true);
+                    // CSS blur radii are twice the standard deviation.
+                    let sigma = shadow.radius.0 / 2.0;
+                    effect.SetValue(
+                        D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32,
+                        D2D1_PROPERTY_TYPE_FLOAT,
+                        &sigma.to_le_bytes(),
+                    )?;
+                    let D2D1_COLOR_F { r, g, b, a } = crate::render::color_f(shadow.color);
+                    let mut bytes = [0u8; 16];
+                    for (i, v) in [r, g, b, a].into_iter().enumerate() {
+                        bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    effect.SetValue(
+                        D2D1_SHADOW_PROP_COLOR.0 as u32,
+                        D2D1_PROPERTY_TYPE_VECTOR4,
+                        &bytes,
+                    )?;
+                    effects.push(Some(effect));
                 }
-                effect.SetValue(
-                    D2D1_SHADOW_PROP_COLOR.0 as u32,
-                    D2D1_PROPERTY_TYPE_VECTOR4,
-                    &bytes,
-                )?;
-                Ok(effect)
+                Ok(effects.into_boxed_slice())
             })()
         };
         match made {
-            Ok(effect) => {
+            Ok(effects) => {
                 *cache = Some(CachedShadow {
                     generation,
                     scale,
                     text_params: cx.text_params.clone(),
-                    effect,
+                    effects,
                 });
             }
             Err(err) => {
@@ -6744,10 +6757,16 @@ fn draw_shadow(
             }
         }
     }
-    let Some(cached) = &*cache else { return };
+    let Some(effect) = cache
+        .as_ref()
+        .and_then(|cached| cached.effects[index].as_ref())
+    else {
+        return;
+    };
+    let shadow = shadows[index];
     // SAFETY: COM calls between BeginDraw and EndDraw.
     unsafe {
-        if let Ok(output) = cached.effect.GetOutput() {
+        if let Ok(output) = effect.GetOutput() {
             cx.dc.DrawImage(
                 &output,
                 Some(&Vector2 {

@@ -821,7 +821,7 @@ fn decode_style<'js>(
         let text = key.to_js_string()?.to_cstring()?;
         let name = String::from_utf8_lossy(c_bytes(&text));
         let key: &str = &name;
-        if (key == "boxShadow" || key == "textShadow")
+        if matches!(key, "boxShadow" | "textShadow" | "textShadowLayers")
             && let Some(layers) = value.as_array()
         {
             // The structured form: the same layers as the string's.
@@ -951,8 +951,8 @@ fn decode_style<'js>(
     Ok(patch)
 }
 
-/// `boxShadow` / `textShadow` as a list of layers (`{ x, y, blur, spread,
-/// color, inset }`; a text shadow has no spread and no inset), written as
+/// `boxShadow`, `textShadow` or `textShadowLayers` as a list of layers
+/// (`{ x, y, blur, spread, color, inset }`; no spread or inset on text), written as
 /// the CSS the string form takes, so both forms mean the same (a layer
 /// without a color is the text color). A field of the wrong kind drops the
 /// whole value.
@@ -1861,6 +1861,10 @@ mod tests {
             drawn("{ textShadow: [{ x: 0, y: 1, blur: 2, color: 'red' }] }"),
             drawn("{ textShadow: '0 1px 2px red' }")
         );
+        assert_eq!(
+            style("{ textShadowLayers: [{ x: -1, y: 0 }, { x: 1, y: 0, color: 'red' }] }"),
+            style("{ textShadowLayers: '-1px 0, 1px 0 red' }")
+        );
         assert_eq!(drawn("{ boxShadow: [] }"), drawn("{ boxShadow: 'none' }"));
         // A field of the wrong kind drops the whole value.
         for wrong in [
@@ -1868,6 +1872,7 @@ mod tests {
             "{ boxShadow: [{ x: 1 }] }",
             "{ boxShadow: [{ x: 1, y: 1, offsetX: 2 }] }",
             "{ textShadow: [{ x: 1, y: 1, spread: 2 }] }",
+            "{ textShadowLayers: [{ x: 1, y: 1, inset: true }] }",
         ] {
             assert_eq!(style(wrong), style("{}"), "{wrong}");
         }

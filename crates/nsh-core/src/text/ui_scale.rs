@@ -79,7 +79,11 @@ impl AttributedText {
             span.style = span.style.ui_scaled(s);
         }
         text.paragraph_strut = text.paragraph_strut.map(|style| style.ui_scaled(s));
-        if let Some(shadow) = text.shadow.as_mut() {
+        let layers = text
+            .shadow_layers
+            .iter_mut()
+            .flat_map(std::sync::Arc::make_mut);
+        for shadow in text.shadow.iter_mut().chain(layers) {
             shadow.offset_x *= s;
             shadow.offset_y *= s;
             shadow.radius *= s;

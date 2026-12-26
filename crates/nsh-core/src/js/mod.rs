@@ -218,6 +218,7 @@ mod tests {
         for (name, ts) in [
             ("boxShadow", "string | BoxShadowLayer[]"),
             ("textShadow", "string | TextShadowLayer[]"),
+            ("textShadowLayers", "string | TextShadowLayer[]"),
             ("gridTemplateColumns", "string"),
             ("transform", "string | TransformStep[]"),
             ("rotate", "string | number | AnimatedNode"),

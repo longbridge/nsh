@@ -2612,20 +2612,34 @@ fn flatten(path: &sk::Path, to: impl Fn(f32, f32) -> Pt, px_per_pt: f32, out: &m
     end(&mut contour, out);
 }
 
-/// Draws a text view's text shadow (view coordinates set on `cx`): before
+/// Draws a text view's shadows (view coordinates set on `cx`): before
 /// the view's content is clipped to its bounds, as a shadow spreads past
 /// them.
 pub(crate) fn draw_shadow(cx: &mut DrawCx<'_>, state: &ViewState) {
     let Some(drawn) = &state.text else { return };
-    let Some(shadow) = drawn.text.shadow else {
+    let shadows = drawn.text.shadows();
+    if shadows.is_empty() || cx.culled() {
         return;
-    };
+    }
     let Some(layout) = drawn.layout.downcast::<GpuiLayout>() else {
         return;
     };
-    if shadow.color.0 & 0xff == 0 || layout.glyphs.is_empty() || cx.culled() {
+    if layout.glyphs.is_empty() {
         return;
     }
+    for shadow in shadows.iter().rev() {
+        if !shadow.color.is_transparent() {
+            draw_shadow_layer(cx, drawn, layout, shadow);
+        }
+    }
+}
+
+fn draw_shadow_layer(
+    cx: &mut DrawCx<'_>,
+    drawn: &DrawnText,
+    layout: &GpuiLayout,
+    shadow: &nsh_core::TextShadow,
+) {
     let (ox, oy) = (
         drawn.content.origin.x.0 + shadow.offset_x.0,
         drawn.content.origin.y.0 + shadow.offset_y.0,

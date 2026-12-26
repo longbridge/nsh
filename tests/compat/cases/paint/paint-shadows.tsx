@@ -40,6 +40,9 @@ function App() {
       <Text testID="text-shadow-layers" style={{ textShadow: "0 1px 1px red, 3px 4px 5px blue" }}>
         Layered
       </Text>
+      <Text testID="text-shadow-all" style={{ textShadowLayers: "0 1px 1px red, 3px 4px 5px blue" }}>
+        Both layers
+      </Text>
       <Text testID="text-shadow-none" style={{ textShadow: "none" }}>
         Plain text
       </Text>

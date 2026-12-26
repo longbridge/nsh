@@ -2,7 +2,10 @@ package com.longbridge.nsh;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.text.Layout;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -82,7 +85,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private boolean overlaps = true;
 
     private boolean overlaps(Layout layout) {
-        if (decorated || android.os.Build.VERSION.SDK_INT < 29 || layout.getPaint().getShadowLayerRadius() > 0) {
+        if (decorated || shadows != null || android.os.Build.VERSION.SDK_INT < 29
+                || layout.getPaint().getShadowLayerRadius() > 0) {
             return true;
         }
         CharSequence text = layout.getText();
@@ -98,6 +102,21 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** Accessibility from the app's properties, if any. */
     A11y a11y;
     private Layout layout;
+    /** Two or more layers, topmost first; a lone shadow stays on the layout's TextPaint. */
+    private Shadow[] shadows;
+
+    static final class Shadow {
+        final int color;
+        final float x, y, radius;
+
+        Shadow(int color, float x, float y, float radius) {
+            this.color = color;
+            this.x = x;
+            this.y = y;
+            this.radius = radius;
+        }
+    }
+
     private float contentX, contentY, contentWidth, contentHeight;
     /** How far down the text draws: the content box, or the last line a line limit shows if that is higher. */
     private float shownHeight;
@@ -632,13 +651,14 @@ final class TextBox extends android.view.ViewGroup implements Node {
         return linkEvents[link];
     }
 
-    void setLayout(Layout layout, float x, float y, float width, float height) {
+    void setLayout(Layout layout, float x, float y, float width, float height, Shadow[] shadows) {
         boolean changed = this.layout == null || !android.text.TextUtils.equals(this.layout.getText(), layout.getText());
         // New text: the selection's offsets mean nothing in it.
         if (changed && own != null) own.clear();
         if (changed && mounter.selectedArea != null) mounter.selectedArea.textChanged(this);
         boolean told = changed && this.layout != null;
         this.layout = layout;
+        this.shadows = shadows;
         this.contentX = x;
         this.contentY = y;
         this.contentWidth = width;
@@ -704,7 +724,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private float[] measureInk(int shown) {
         if (android.os.Build.VERSION.SDK_INT < 29) return null;
         android.text.TextPaint base = layout.getPaint();
-        if (base.getShadowLayerRadius() > 0) return null;
+        if (shadows != null || base.getShadowLayerRadius() > 0) return null;
         CharSequence text = layout.getText();
         android.text.Spanned spanned = text instanceof android.text.Spanned ? (android.text.Spanned) text : null;
         int length = text.length();
@@ -792,6 +812,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (!cut) {
             y1 = Math.max(y1, contentY + layout.getLineTop(layout.getLineCount())) + em;
         }
+        if (shadows != null) {
+            for (Shadow shadow : shadows) {
+                float reach = shadow.radius * 3 + em;
+                if (x1 + shadow.x + reach > rx0 && x0 + shadow.x - reach < rx1
+                        && y1 + shadow.y + reach > ry0 && y0 + shadow.y - reach < ry1) return true;
+            }
+        }
         return x1 > rx0 && x0 < rx1 && y1 > ry0 && y0 < ry1;
     }
 
@@ -827,6 +854,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
             decor.drawClippedBackground(canvas);
             canvas.restoreToCount(saved);
         }
+        if (shadows != null) drawShadows(canvas);
         if (colored || transitioning) {
             // An animated `color`, or a transition of the text's color: the
             // text drawn as is into a layer, then painted over in the color
@@ -1007,6 +1035,51 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** Clips to the lines shown when they are cut ({@link #cut}): at {@link #shownHeight}, an em above the box. */
     private void clipShown(Canvas canvas) {
         canvas.clipRect(0, -layout.getPaint().getTextSize(), Math.max(contentWidth, layout.getWidth()), shownHeight);
+    }
+
+    /**
+     * Paint the glyphs' coverage once. Hard shadows (e.g. an outline) share that mask; a soft one blurs
+     * it in software, since a hardware canvas ignores BlurMaskFilter. Neither paints a foreground copy.
+     */
+    private void drawShadows(Canvas canvas) {
+        int alpha = colored ? color >>> 24 : transitioning ? transitionColor >>> 24 : 255;
+        if (alpha == 0) return;
+        float em = (float) Math.ceil(layout.getPaint().getTextSize());
+        float width = Math.max(contentWidth, layout.getWidth()) + 2 * em;
+        float height = shownHeight + 2 * em;
+        float blur = 0;
+        for (Shadow shadow : shadows) blur = Math.max(blur, shadow.radius);
+        // Even long, unwrapped lines and large blurs fit a texture. Only the mask loses resolution.
+        int side = Math.min(4096, Math.min(canvas.getMaximumBitmapWidth(), canvas.getMaximumBitmapHeight()));
+        float scale = Math.min(1, (side - 8) / (Math.max(width, height) + 4 * blur));
+        Bitmap mask = Bitmap.createBitmap(Math.max(1, (int) Math.ceil(width * scale)),
+                Math.max(1, (int) Math.ceil(height * scale)), Bitmap.Config.ALPHA_8);
+        Canvas coverage = new Canvas(mask);
+        coverage.scale(scale, scale);
+        coverage.translate(em, em);
+        drawText(coverage);
+        Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        int[] shift = new int[2];
+        int saved = canvas.save();
+        if (cut) clipShown(canvas);
+        canvas.scale(1 / scale, 1 / scale);
+        for (int i = shadows.length - 1; i >= 0; i--) {
+            Shadow s = shadows[i];
+            if ((s.color >>> 24) == 0) continue;
+            Bitmap layer = mask;
+            float x = (s.x - em) * scale, y = (s.y - em) * scale;
+            if (s.radius > 0) {
+                paint.setMaskFilter(new BlurMaskFilter(s.radius * scale, BlurMaskFilter.Blur.NORMAL));
+                layer = mask.extractAlpha(paint, shift);
+                paint.setMaskFilter(null);
+                x += shift[0];
+                y += shift[1];
+            }
+            paint.setColor(s.color);
+            paint.setAlpha(((s.color >>> 24) * alpha + 127) / 255);
+            canvas.drawBitmap(layer, x, y, paint);
+        }
+        canvas.restoreToCount(saved);
     }
 
     /** The glyphs and their decorations, clipped to the lines shown. */

@@ -398,6 +398,7 @@ impl<M: TextEngine> Core<M> {
             // must ellipsize at the box (`truncate`).
             no_wrap: max_lines == 0 && no_wrap.unwrap_or(false),
             shadow: node.text_style.shadow(),
+            shadow_layers: node.rare().shadow_layers.clone(),
             selectable,
             selection_color: node
                 .rare()

@@ -158,6 +158,7 @@ impl<M: TextEngine> Core<M> {
                 animated,
                 sticky,
                 perspective,
+                shadow_layers: pending.shadow_layers(),
                 object_fit: pending.object_fit,
                 wants_fixed: pending.fixed_position,
                 env: pending.env,
@@ -188,6 +189,7 @@ impl<M: TextEngine> Core<M> {
                 animated: Vec::new(),
                 sticky: resolved.sticky,
                 perspective: resolved.perspective,
+                shadow_layers: resolved.shadow_layers.clone(),
                 object_fit: resolved.object_fit,
                 wants_fixed: resolved.wants_fixed,
                 env: crate::style::EnvEdges::default(),
@@ -216,6 +218,7 @@ impl<M: TextEngine> Core<M> {
             sticky,
             perspective,
             object_fit,
+            shadow_layers,
             wants_fixed,
             env,
             z_index,
@@ -360,7 +363,8 @@ impl<M: TextEngine> Core<M> {
         let font_size_changed = !text_same
             && (node.text_style.font_size != text.get().font_size
                 || node.text_style.font_size_em != text.get().font_size_em);
-        let text_changed = !text_same || span_drawing_changed;
+        let layers_changed = node.rare().shadow_layers != shadow_layers;
+        let text_changed = !text_same || span_drawing_changed || layers_changed;
         // What its children inherit as `currentColor`.
         let passed_color = |node: &Node, text: &TextStyle| text.color.or(node.inherits.color);
         let color_passed =
@@ -383,6 +387,9 @@ impl<M: TextEngine> Core<M> {
             && node.view_style.transform.ops().is_empty() != new_view.transform.ops().is_empty();
         view.install(&mut node.view_style);
         text.install(&mut node.text_style);
+        if layers_changed {
+            node.set_rare(shadow_layers, |r| &mut r.shadow_layers);
+        }
         if paint_changed {
             node.set_rare(paint, |r| &mut r.paint);
         }

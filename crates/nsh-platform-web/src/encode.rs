@@ -967,7 +967,7 @@ fn resize_mode(m: ResizeMode) -> &'static str {
 /// element, drawn in one color.
 fn text_css(
     style: &nsh_core::ResolvedTextStyle,
-    shadow: Option<&nsh_core::TextShadow>,
+    shadows: &[nsh_core::TextShadow],
     inherit_color: bool,
 ) -> String {
     let mut css = format!("font:{};", css_font(style));
@@ -1031,17 +1031,26 @@ fn text_css(
         }
         _ => "",
     });
-    if let Some(s) = shadow
-        && !s.color.is_transparent()
-    {
-        let _ = write!(
-            css,
-            "text-shadow:{}px {}px {}px {};",
-            s.offset_x.0,
-            s.offset_y.0,
-            s.radius.0,
-            css_color(s.color)
-        );
+    let mut layers = shadows
+        .iter()
+        .filter(|s| !s.color.is_transparent())
+        .peekable();
+    if layers.peek().is_some() {
+        css.push_str("text-shadow:");
+        for (i, s) in layers.enumerate() {
+            if i != 0 {
+                css.push(',');
+            }
+            let _ = write!(
+                css,
+                "{}px {}px {}px {}",
+                s.offset_x.0,
+                s.offset_y.0,
+                s.radius.0,
+                css_color(s.color)
+            );
+        }
+        css.push(';');
     }
     css
 }
@@ -1263,7 +1272,7 @@ fn input_json(c: &InputConfig) -> String {
 /// placeholder's color (`--ph`), the caret's and the selection's
 /// (`--nsh-selection`).
 fn field_css(c: &InputConfig) -> String {
-    let mut css = text_css(&c.style, None, false);
+    let mut css = text_css(&c.style, &[], false);
     // `Left` and `Right` come already flipped for the node's direction;
     // `Auto` is the direction's start, as on the other platforms: right in
     // a right-to-left layout (`Justify`, never spread in a field, too). The
@@ -1597,7 +1606,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     .map(|(i, s)| {
                         let css = format!(
                             "{}line-height:{}px;",
-                            text_css(&s.style, text.shadow.as_ref(), color.is_some()),
+                            text_css(&s.style, text.shadows(), color.is_some()),
                             s.ascent + s.descent
                         );
                         out.class(*id, Part::Text(i), &css)
@@ -2786,17 +2795,17 @@ mod tests {
         style.font_variant = nsh_core::FontVariant(nsh_core::FontVariant::TABULAR_NUMS);
         style.font_feature_settings =
             nsh_core::FontFeatureSettings::parse("\"tnum\" off, \"ss01\" 2").unwrap();
-        let css = text_css(&style, None, false);
+        let css = text_css(&style, &[], false);
         assert!(css.contains(
             "font-variant-numeric:tabular-nums;font-feature-settings:\"ss01\" 2, \"tnum\" 0;"
         ));
         style.font_feature_settings = Default::default();
         // The shorthand resets the features; normal doesn't need a separate
         // property in every run's class.
-        assert!(!text_css(&style, None, false).contains("font-feature-settings:"));
+        assert!(!text_css(&style, &[], false).contains("font-feature-settings:"));
         style.font_variant = nsh_core::FontVariant(nsh_core::FontVariant::SMALL_CAPS);
         style.font_feature_settings = nsh_core::FontFeatureSettings::new(&[(*b"smcp", 0)]).unwrap();
-        let css = text_css(&style, None, false);
+        let css = text_css(&style, &[], false);
         assert!(!css.contains("small-caps"));
         assert!(css.contains("font-feature-settings:\"smcp\" 0;"));
     }
@@ -2804,11 +2813,11 @@ mod tests {
     #[test]
     fn font_variations_follow_the_font() {
         let mut style = nsh_core::ResolvedTextStyle::default();
-        assert!(!text_css(&style, None, false).contains("font-variation-settings:"));
+        assert!(!text_css(&style, &[], false).contains("font-variation-settings:"));
         style.font_variation_settings =
             nsh_core::FontVariationSettings::parse("'wdth' 75, 'GRAD' 150").unwrap();
         assert!(
-            text_css(&style, None, false)
+            text_css(&style, &[], false)
                 .contains("font-variation-settings:\"GRAD\" 150, \"wdth\" 75;")
         );
     }
@@ -2884,7 +2893,7 @@ mod tests {
                     font_smoothing,
                     ..Default::default()
                 },
-                None,
+                &[],
                 false,
             )
         };
@@ -2898,9 +2907,35 @@ mod tests {
         );
         assert!(!css(None).contains("font-smoothing"));
         assert_eq!(
-            text_css(&nsh_core::ResolvedTextStyle::default(), None, false),
+            text_css(&nsh_core::ResolvedTextStyle::default(), &[], false),
             css(None),
         );
+    }
+
+    #[test]
+    fn a_runs_text_shadows_keep_css_layer_order() {
+        let first = nsh_core::TextShadow {
+            color: Color(0xff0000ff),
+            offset_x: Points(-2.0),
+            ..Default::default()
+        };
+        let last = nsh_core::TextShadow {
+            color: Color(0x0000ffff),
+            offset_y: Points(3.0),
+            radius: Points(4.0),
+            ..Default::default()
+        };
+        let style = nsh_core::ResolvedTextStyle::default();
+        let hidden = nsh_core::TextShadow {
+            color: Color::TRANSPARENT,
+            ..first
+        };
+        let css = text_css(&style, &[first, hidden, last], true);
+        assert!(
+            css.ends_with("text-shadow:-2px 0px 0px #ff0000,0px 3px 4px #0000ff;"),
+            "{css}"
+        );
+        assert!(!text_css(&style, &[hidden], false).contains("text-shadow:"));
     }
 
     #[test]

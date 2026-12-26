@@ -8684,7 +8684,7 @@ mod tests {
             r - g > 15 && r - b > 15
         };
 
-        let render_case = |shadow: TextShadow, overflow_hidden: bool| {
+        let render_case = |shadows: &[TextShadow], overflow_hidden: bool| {
             let style = ResolvedTextStyle {
                 font_size: Points(20.0),
                 color: Color::BLACK,
@@ -8697,7 +8697,11 @@ mod tests {
                     end: label.encode_utf16().count() as u32,
                     style,
                 }],
-                shadow: Some(shadow),
+                shadow: shadows
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| a.radius.0.total_cmp(&b.radius.0)),
+                shadow_layers: (shadows.len() > 1).then(|| shadows.into()),
                 ..Default::default()
             });
             let prepared = engine.prepare(&text);
@@ -8734,7 +8738,7 @@ mod tests {
             offset_y: Points(10.0),
             radius: Points::ZERO,
         };
-        let (px, (fx0, fy0, fx1, fy1)) = render_case(pos_shadow, false);
+        let (px, (fx0, fy0, fx1, fy1)) = render_case(&[pos_shadow], false);
         let right_red = (fy0..size.1)
             .flat_map(|y| (fx1 + 2..size.0).map(move |x| (x, y)))
             .any(|(x, y)| is_red(&px, x, y));
@@ -8744,7 +8748,7 @@ mod tests {
         assert!(right_red, "expected unblurred text shadow right of frame");
         assert!(bottom_red, "expected unblurred text shadow below frame");
 
-        let (px_clipped, (fx0, fy0, fx1, fy1)) = render_case(pos_shadow, true);
+        let (px_clipped, (fx0, fy0, fx1, fy1)) = render_case(&[pos_shadow], true);
         let outside_red = (0..size.1)
             .flat_map(|y| (0..size.0).map(move |x| (x, y)))
             .any(|(x, y)| {
@@ -8762,7 +8766,7 @@ mod tests {
             offset_y: Points(-8.0),
             radius: Points(8.0),
         };
-        let (px, (fx0, fy0, fx1, fy1)) = render_case(neg_blurred, false);
+        let (px, (fx0, fy0, fx1, fy1)) = render_case(&[neg_blurred], false);
         let left_red = (0..fy1)
             .flat_map(|y| (0..fx0 - 2).map(move |x| (x, y)))
             .any(|(x, y)| is_red(&px, x, y));
@@ -8772,7 +8776,7 @@ mod tests {
         assert!(left_red, "expected blurred text shadow left of frame");
         assert!(top_red, "expected blurred text shadow above frame");
 
-        let (px_clipped, (fx0, fy0, fx1, fy1)) = render_case(neg_blurred, true);
+        let (px_clipped, (fx0, fy0, fx1, fy1)) = render_case(&[neg_blurred], true);
         let outside_red = (0..size.1)
             .flat_map(|y| (0..size.0).map(move |x| (x, y)))
             .any(|(x, y)| {
@@ -8782,6 +8786,45 @@ mod tests {
             !outside_red,
             "overflow: hidden must clip blurred text shadow"
         );
+
+        // The second blur needs its own color and its own overflow, even
+        // though both layers take the same glyphs as input.
+        let blue = TextShadow {
+            color: Color::rgba(0, 0, 255, 255),
+            radius: Points(3.0),
+            ..pos_shadow
+        };
+        let (px, (fx0, _, fx1, _)) = render_case(&[neg_blurred, blue], false);
+        assert!((0..size.1).any(|y| (0..fx0 - 2).any(|x| is_red(&px, x, y))));
+        assert!((0..size.1).any(|y| (fx1 + 2..size.0).any(|x| {
+            let i = ((y * size.0 + x) * 4) as usize;
+            px[i] > px[i + 2].saturating_add(15)
+        })));
+
+        // The first layer covers the second, even when one uses an effect
+        // and the other draws the glyphs directly.
+        for layer in [
+            blue,
+            TextShadow {
+                radius: Points::ZERO,
+                ..blue
+            },
+        ] {
+            let (red_first, _) = render_case(&[pos_shadow, layer], false);
+            let (blue_first, _) = render_case(&[layer, pos_shadow], false);
+            assert!(
+                red_first
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(blue_first.as_chunks::<4>().0)
+                    .any(|(a, b)| {
+                        a[2] > b[2].saturating_add(15) && b[0] > a[0].saturating_add(15)
+                    }),
+                "expected the top layer to change at radius {:?}",
+                layer.radius,
+            );
+        }
     }
 
     #[test]

@@ -249,6 +249,20 @@ pub(crate) fn encode(
                 ] {
                     e.float(v);
                 }
+                // A stack draws from one coverage mask in TextBox. A single
+                // shadow is already on the layout's TextPaint.
+                let shadows = text.shadows();
+                if shadows.len() > 1 {
+                    e.int(shadows.len() as i32);
+                    for shadow in shadows {
+                        e.int(argb(shadow.color));
+                        e.float(shadow.offset_x.0);
+                        e.float(shadow.offset_y.0);
+                        e.float(shadow.radius.0);
+                    }
+                } else {
+                    e.int(0);
+                }
                 // Pressable spans: start, end, node, events (four ints,
                 // lowest first), whether it is a stop of Tab.
                 e.int(text.links.len() as i32);
