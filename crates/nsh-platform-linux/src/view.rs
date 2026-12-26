@@ -280,25 +280,21 @@ impl ViewState {
     /// and of the subtrees that moved, and this node is in both whenever
     /// the text is (`phase` flips in the first snapshot after a
     /// [`NshView::changed`]). Glyphs in a tight line and underlines reach
-    /// past the frame by `above` and `below`, a text's shadow on every side
-    /// unless the view has a `clip`.
+    /// past the frame by `above` and `below`, a text's shadow by `shadow`
+    /// ([`crate::text::shadow_overflow`]).
     fn draw_overhang(
         &self,
         snapshot: &gtk::Snapshot,
         phase: bool,
         (above, below): (f32, f32),
-        clip: bool,
+        shadow: Option<[f32; 4]>,
     ) {
         if self.text.is_none() && self.input.is_none() {
             return;
         }
         // Any change of its bounds damages the old and the new ones.
         let m = TEXT_OVERHANG + if phase { 1.0 / 64.0 } else { 0.0 };
-        let [top, right, bottom, left] = if clip {
-            [0.0; 4]
-        } else {
-            crate::text::shadow_overflow(self).unwrap_or_default()
-        };
+        let [top, right, bottom, left] = shadow.unwrap_or_default();
         snapshot.append_color(
             &gtk::gdk::RGBA::TRANSPARENT,
             &graphene::Rect::new(
@@ -435,7 +431,9 @@ impl ViewState {
             }
         }
         // The filters go over the shadow: they reach past it.
-        if let Some(shadow) = crate::text::shadow_overflow(self) {
+        if let Some(shadow) = crate::text::shadow_overflow(self)
+            && !self.clips()
+        {
             m += shadow.into_iter().fold(0.0, f32::max);
         }
         m
@@ -677,7 +675,7 @@ impl Drop for ScaleScope {
 /// text node by the glyphs' unhinted ink, while the cairo renderer draws
 /// them hinted, with the baseline rounded to the pixel grid, a pixel or so
 /// beyond. Damage that follows the bounds misses those pixels.
-const TEXT_OVERHANG: f32 = 2.0;
+pub(crate) const TEXT_OVERHANG: f32 = 2.0;
 
 struct OrderedReadingChildren {
     ordered: Vec<glib::WeakRef<gtk::Widget>>,
@@ -878,7 +876,12 @@ mod imp {
             }
             let (above, below) = crate::text::vertical_overflow(&state);
             let clip = state.clips();
-            state.draw_overhang(snapshot, phase, (above, below), clip);
+            let shadow = if clip {
+                None
+            } else {
+                crate::text::shadow_overflow(&state)
+            };
+            state.draw_overhang(snapshot, phase, (above, below), shadow);
             let soft = crate::decor::soft_shadows(obj.upcast_ref(), &state);
             crate::decor::draw_background(snapshot, &state, soft, obj.upcast_ref());
             // A continuous-cornered clip is drawn in pieces from a node of
@@ -909,7 +912,7 @@ mod imp {
             crate::shader::draw(snapshot, &state);
             crate::gpu::draw(snapshot, &state);
             crate::decor::draw_text_background(snapshot, &state);
-            crate::text::draw(snapshot, &state, cut);
+            crate::text::draw(snapshot, &state, cut.zip(shadow));
             // The surface's own scale, fractional ones included.
             let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);
