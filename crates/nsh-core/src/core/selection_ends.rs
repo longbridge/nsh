@@ -10,8 +10,12 @@
 //! gets by listing the cell's texts as the platforms list an area's
 //! ([`list_texts`]). Rows of lists the runtime does not hold (a Rust
 //! component's) go by their index.
+//!
+//! It also has every text of the view, which the platform does not while
+//! scroll views cull their content: a copy and the reported text take the
+//! rest from here ([`Core::area_texts`]).
 
-use std::{ops::Range, sync::Arc};
+use std::sync::Arc;
 
 use super::{Core, Key, Kind, LeafContext, NO_KEY};
 use crate::{
@@ -19,13 +23,15 @@ use crate::{
     geometry::{Bounds, Point, Points, point},
     ops::NodeId,
     selection::{
-        END_FIELDS, ITEM_FIELDS, ListItemKey, ListedText, SelectionTexts, TextPosition, TextTree,
-        copy_offset, list_texts,
+        ALL, AreaTexts, END_FIELDS, ITEM_FIELDS, ListItemKey, ListedText, SelectionModel,
+        SelectionTexts, TextPosition, TextTree, copy_offset, list_texts,
     },
     text::TextEngine,
 };
 
-/// The core's nodes as the views a backend lists texts from.
+/// The core's nodes as the views a backend lists texts from: what the
+/// platforms hide, or show elsewhere than in their parent (an overlay, a
+/// fixed view), is not among them.
 struct Nodes<'a, M: TextEngine>(&'a Core<M>);
 
 impl<M: TextEngine> TextTree for Nodes<'_, M> {
@@ -33,7 +39,8 @@ impl<M: TextEngine> TextTree for Nodes<'_, M> {
 
     fn hidden(&self, &key: &Key) -> bool {
         let node = &self.0.nodes[key as usize];
-        node.layout.is_none()
+        node.layout
+            .is_none_or(|layout| self.0.layout.displays_none(layout))
             || node.view_style.hidden
             || node.spare
             || node.hidden_in_text
@@ -62,6 +69,10 @@ impl<M: TextEngine> TextTree for Nodes<'_, M> {
             self.0.nodes[key as usize]
                 .children
                 .iter()
+                .filter(|&&child| {
+                    let child = &self.0.nodes[child as usize];
+                    !child.is_overlay() && !child.kind.is_root()
+                })
                 .map(|&child| (child, self.0.nodes[child as usize].frame)),
         );
     }
@@ -74,52 +85,6 @@ impl<M: TextEngine> TextTree for Nodes<'_, M> {
             let (x, y) = self.0.content_offset(node, s);
             (point(Points(x / zoom), Points(y / zoom)), zoom)
         })
-    }
-}
-
-/// The texts of one list cell, as a selectable view's backend lists them.
-struct CellTexts {
-    listed: Vec<ListedText<Key>>,
-    ids: Vec<u64>,
-    continues: Vec<bool>,
-}
-
-impl SelectionTexts for CellTexts {
-    fn len(&self) -> usize {
-        self.listed.len()
-    }
-
-    fn content(&self, i: usize) -> &str {
-        &self.listed[i].text.text
-    }
-
-    fn copied(&self, i: usize, range: Range<u32>) -> String {
-        self.listed[i].text.copied_text(range)
-    }
-
-    fn attributed(&self, i: usize) -> Option<&AttributedText> {
-        Some(&self.listed[i].text)
-    }
-
-    fn frame(&self, i: usize) -> Bounds<Points> {
-        self.listed[i].frame
-    }
-
-    // Only copies are made of these texts: nothing hit-tests them.
-    fn offset_at(&self, _: usize, _: Point<Points>) -> u32 {
-        0
-    }
-
-    fn key(&self, i: usize) -> u64 {
-        self.ids[i]
-    }
-
-    fn continues(&self, i: usize) -> bool {
-        self.continues[i]
-    }
-
-    fn marker(&self, i: usize) -> Option<&str> {
-        self.listed[i].marker.as_deref()
     }
 }
 
@@ -139,18 +104,7 @@ impl<M: TextEngine> Core<M> {
         let EventPayload::Map(fields) = payload else {
             return;
         };
-        let number = |fields: &[(&str, PayloadValue)], key: &str| {
-            fields.iter().find_map(|(k, v)| match v {
-                PayloadValue::Number(n) if *k == key && *n >= 0.0 => Some(*n),
-                _ => None,
-            })
-        };
-        let ends = END_FIELDS.map(|(node, offset)| {
-            Some((
-                number(fields, node)? as NodeId,
-                number(fields, offset)? as u32,
-            ))
-        });
+        let ends = end_nodes(fields);
         fields.retain(|(k, _)| {
             !END_FIELDS
                 .iter()
@@ -164,6 +118,121 @@ impl<M: TextEngine> Core<M> {
             };
             fields.push((key, PayloadValue::Str(name)));
             fields.push((offset, PayloadValue::Number(f64::from(item_offset))));
+        }
+    }
+
+    /// Texts `listed` under a view, as a selection reads them.
+    fn texts_in(&self, listed: Vec<ListedText<Key>>) -> AreaTexts {
+        let continues = listed
+            .iter()
+            .map(|t| {
+                self.nodes[t.view as usize]
+                    .props
+                    .as_ref()
+                    .is_some_and(|p| p.continues_text)
+            })
+            .collect();
+        let listed = listed
+            .into_iter()
+            .map(|t| ListedText {
+                view: self.nodes[t.view as usize].id,
+                text: t.text,
+                origin: t.origin,
+                zoom: t.zoom,
+                frame: t.frame,
+                hit_frame: t.hit_frame,
+                marker: t.marker,
+            })
+            .collect();
+        AreaTexts { listed, continues }
+    }
+
+    /// Every text of selectable view `area` when its platform lacks some:
+    /// texts far from the viewport have no native view (`cull.rs`), and a
+    /// copy made of the mounted ones would leave them out. `None` when all
+    /// are mounted, or a [document](crate::selection::SelectionDocument)
+    /// has the area's lines. The rows of a virtual list that are not
+    /// rendered are no texts yet, and are left out.
+    #[doc(hidden)]
+    pub fn area_texts(&self, area: NodeId) -> Option<AreaTexts> {
+        let key = self.key(area).ok()?;
+        let props = self.nodes[key as usize].props.as_ref();
+        if props.is_some_and(|p| p.selection_document.is_some()) {
+            return None;
+        }
+        let listed = list_texts(&Nodes(self), &key);
+        listed
+            .iter()
+            .any(|t| !self.nodes[t.view as usize].created)
+            .then(|| self.texts_in(listed))
+    }
+
+    /// Whether some content may have no native view for being far from its
+    /// scroll view's viewport: only then may [`Core::area_texts`] know more
+    /// than the platform.
+    #[doc(hidden)]
+    pub fn culls_now(&self) -> bool {
+        !self.culling.is_empty()
+    }
+
+    /// Asks for the rows of the `<Each>`s in `area` that wait as
+    /// placeholders ([`Core::ask_row`]), their views staying culled: they
+    /// have no text until they are rendered. Whether any still waits.
+    #[doc(hidden)]
+    pub fn ask_area_rows(&mut self, area: NodeId) -> bool {
+        let Ok(area) = self.key(area) else {
+            return false;
+        };
+        let mut waits = false;
+        let mut stack = vec![area];
+        while let Some(key) = stack.pop() {
+            if self.nodes[key as usize].placeholder {
+                waits = true;
+                self.ask_row(key);
+            } else {
+                stack.extend_from_slice(&self.nodes[key as usize].children);
+            }
+        }
+        waits
+    }
+
+    /// Completes the `text` and `start` of selectable view `area`'s
+    /// `onSelectionChange`, which its platform made of the mounted texts,
+    /// when others of the area are selected too ([`Core::area_texts`]).
+    /// The engine calls it before [`Core::name_selection_ends`].
+    #[doc(hidden)]
+    pub fn complete_selection(&self, area: NodeId, payload: &mut EventPayload) {
+        let EventPayload::Map(fields) = payload else {
+            return;
+        };
+        let [Some((anchor, from)), Some((focus, to))] = end_nodes(fields) else {
+            return;
+        };
+        let Some(texts) = self.area_texts(area) else {
+            return;
+        };
+        let mut model = SelectionModel::new();
+        if to == ALL {
+            model.select_all(&texts);
+        } else {
+            let at = |node| texts.listed.iter().position(|t| t.view == node);
+            let (Some(anchor), Some(focus)) = (at(anchor), at(focus)) else {
+                return;
+            };
+            model.select_range(
+                &texts,
+                TextPosition::new(anchor, from),
+                TextPosition::new(focus, to),
+            );
+        }
+        for (key, value) in fields {
+            match *key {
+                "text" => *value = PayloadValue::Str(model.text(&texts)),
+                "start" => {
+                    *value = PayloadValue::Number(f64::from(model.start_offset(&texts)));
+                }
+                _ => {}
+            }
         }
     }
 
@@ -210,29 +279,23 @@ impl<M: TextEngine> Core<M> {
     /// the list item cell `cell` shows: its texts listed as a selectable
     /// view's backend lists them.
     fn offset_in_item(&self, cell: Key, text: NodeId, offset: u32) -> Option<u32> {
-        let listed = list_texts(&Nodes(self), &cell);
-        let ids: Vec<u64> = listed
-            .iter()
-            .map(|t| u64::from(self.nodes[t.view as usize].id))
-            .collect();
-        let continues = listed
-            .iter()
-            .map(|t| {
-                self.nodes[t.view as usize]
-                    .props
-                    .as_ref()
-                    .is_some_and(|p| p.continues_text)
-            })
-            .collect();
-        let texts = CellTexts {
-            listed,
-            ids,
-            continues,
-        };
-        let at = texts.ids.iter().position(|&k| k == u64::from(text))?;
+        let texts = self.texts_in(list_texts(&Nodes(self), &cell));
+        let at = texts.listed.iter().position(|t| t.view == text)?;
         let len = utf16_len(texts.content(at));
         Some(copy_offset(&texts, TextPosition::new(at, offset.min(len))))
     }
+}
+
+/// The text node and the offset of each end a platform reported
+/// ([`END_FIELDS`]).
+fn end_nodes(fields: &[(&'static str, PayloadValue)]) -> [Option<(NodeId, u32)>; 2] {
+    let number = |key: &str| {
+        fields.iter().find_map(|(k, v)| match v {
+            PayloadValue::Number(n) if *k == key && *n >= 0.0 => Some(*n),
+            _ => None,
+        })
+    };
+    END_FIELDS.map(|(node, offset)| Some((number(node)? as NodeId, number(offset)? as u32)))
 }
 
 fn utf16_len(text: &str) -> u32 {

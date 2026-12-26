@@ -76,6 +76,7 @@ use nsh_core::{
     PayloadValue, TextEngine,
     element::{JsEvent, header::MenuLifetime},
     platform::content_type,
+    selection::AreaTexts,
     time::Instant,
 };
 pub use nsh_core::{
@@ -2219,12 +2220,47 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 /// once): a task that keeps waking itself leaves the engine busy.
 const MAX_FLUSH_ROUNDS: usize = 64;
 
+/// How long a copy waits for the engine ([`EngineControl::selection_copy`]).
+#[cfg(not(target_arch = "wasm32"))]
+const AREA_TEXTS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How many turns wait for the rows of a selection to be rendered: one that
+/// fails to render waits for good.
+const AREA_ROW_ROUNDS: u32 = 8;
+
+/// Where the answer of a [`Message::AreaTexts`] goes.
+type AreaReply = std::sync::mpsc::Sender<Option<AreaTexts>>;
+
+/// What waits for the rows of a selectable view with everything selected to
+/// be rendered ([`nsh_core::Core::ask_area_rows`]).
+#[derive(Default)]
+struct AreaWaits {
+    /// Copies ([`Message::AreaTexts`]).
+    copies: Vec<(NodeId, bool, AreaReply)>,
+    /// Views' `onSelectionChange`s, whose text would lack the rows: the
+    /// last one of each.
+    selections: Vec<(NodeId, EventPayload)>,
+    /// The turns waited so far.
+    rounds: u32,
+}
+
+impl AreaWaits {
+    fn is_empty(&self) -> bool {
+        self.copies.is_empty() && self.selections.is_empty()
+    }
+}
+
 enum Message {
     TrayMenu(u32, Box<dyn FnOnce() + Send>),
     Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
+    /// All the texts of a selectable view, for a copy; with the flag, those
+    /// of rows not rendered yet too. Without a reply it only renders them.
+    AreaTexts(NodeId, bool, Option<AreaReply>),
+    /// Rows asked for a selection may be rendered now ([`AreaWaits`]).
+    AreaRows,
     ContentCulling(bool),
     InputScroll(NodeId, Point<Points>, Size<Points>, Size<Points>),
     InputComposing(NodeId, Option<String>),
@@ -2505,6 +2541,9 @@ pub struct EngineControl {
     /// The input modality last sent ([`Self::set_input_modality`]), shared
     /// by every clone: 0 none, else 1 + the modality.
     modality: Arc<std::sync::atomic::AtomicU8>,
+    /// Some content has no native view ([`nsh_core::Core::culls_now`]), as
+    /// of the last turn.
+    culls: Arc<std::sync::atomic::AtomicBool>,
     /// What cleans a download's staging directory when the engine is gone
     /// and an event cannot be delivered: the platform's last stop
     /// acknowledgement goes here.
@@ -2572,6 +2611,49 @@ impl EngineControl {
     /// the last call's; none releases them.
     pub fn keep_rendered(&self, nodes: Vec<NodeId>) {
         let _ = self.tx.send(Message::Kept(nodes));
+    }
+
+    /// Everything in selectable view `area` was selected: the rows of its
+    /// `<Each>`s that wait to come near are rendered (their native views
+    /// still wait), so that a copy has their text
+    /// ([`Self::selection_copy`]).
+    #[doc(hidden)]
+    pub fn selected_all(&self, area: NodeId) {
+        let _ = self.tx.send(Message::AreaTexts(area, true, None));
+    }
+
+    /// The copy, as text and HTML, of selection `model` of selectable view
+    /// `area` when the platform has no view for some of its texts: scroll
+    /// views make those near their viewport only ([`Core::area_texts`]).
+    /// `None` when it has them all and makes the copy itself, or when the
+    /// engine did not answer within [`AREA_TEXTS_TIMEOUT`]: the platform's
+    /// thread waits for it here.
+    ///
+    /// [`Core::area_texts`]: nsh_core::Core::area_texts
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn selection_copy(
+        &self,
+        area: NodeId,
+        model: &nsh_core::selection::SelectionModel,
+    ) -> Option<(String, Option<String>)> {
+        if !self.culls.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.tx
+            .send(Message::AreaTexts(area, model.is_all(), Some(reply)))
+            .ok()?;
+        match answer.recv_timeout(AREA_TEXTS_TIMEOUT) {
+            Ok(texts) => model.copy_in(&texts?),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                log::warn!(
+                    "the app was busy: only the part of the selection near the viewport is copied"
+                );
+                None
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+        }
     }
 
     /// Whether scroll views make the native views of their content as it
@@ -3004,9 +3086,11 @@ impl Engine {
         let (tx, rx) = crossbeam_channel::unbounded();
         let modality = Arc::default();
         let downloads = nsh_core::webview::downloads::DownloadCleanup::new();
+        let culls = Arc::<std::sync::atomic::AtomicBool>::default();
         setup(&EngineControl {
             tx: tx.clone(),
             modality: Arc::clone(&modality),
+            culls: culls.clone(),
             downloads: downloads.clone(),
         });
         let engine_tx = tx.clone();
@@ -3014,6 +3098,7 @@ impl Engine {
         let engine_stop = stop.clone();
         let quit_listeners = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let engine_quit_listeners = quit_listeners.clone();
+        let engine_culls = culls.clone();
         let host = config.host.clone();
         let engine_downloads = downloads.clone();
         // Taken before `config` moves onto the thread. The hook runs after a
@@ -3034,6 +3119,7 @@ impl Engine {
                         (engine_tx, rx),
                         engine_stop,
                         engine_quit_listeners,
+                        engine_culls,
                         engine_downloads,
                         resources,
                     )
@@ -3054,6 +3140,7 @@ impl Engine {
             control: EngineControl {
                 tx,
                 modality,
+                culls,
                 downloads,
             },
             thread: Some(thread),
@@ -3175,6 +3262,7 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     messages: (Sender<Message>, Receiver<Message>),
     stop: Arc<std::sync::atomic::AtomicBool>,
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
+    culls: Arc<std::sync::atomic::AtomicBool>,
     downloads: nsh_core::webview::downloads::DownloadCleanup,
     resources: LaunchResources,
 ) {
@@ -3199,6 +3287,8 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     };
     driver.state.core.set_download_cleanup(downloads);
     driver.quit_listeners = quit_listeners;
+    driver.culls = culls;
+    driver.sync_culls();
     driver.sync_quit_listeners();
     drive(&mut driver, &rx);
     driver.quit(&rx);
@@ -3302,6 +3392,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         let control = EngineControl {
             tx: tx.clone(),
             modality: Arc::default(),
+            culls: Arc::default(),
             downloads: downloads.clone(),
         };
         setup(&control);
@@ -3598,6 +3689,8 @@ struct Driver<M: TextEngine + 'static> {
     active_extension_trials: std::collections::HashMap<String, Arc<updates::ExtensionTrial>>,
     /// Tells the dropping [`Engine`] whether the app has quit listeners.
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
+    /// [`EngineControl::culls`].
+    culls: Arc<std::sync::atomic::AtomicBool>,
     /// The quit listeners run ([`Driver::quit`]): frames are not submitted
     /// any more.
     quitting: bool,
@@ -3926,6 +4019,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             js_tokens,
             js_appearance,
             frame_requested: false,
+            area_waits: AreaWaits::default(),
             leftover_turns: 0,
             frame_turn: false,
             frames_seen: false,
@@ -4022,6 +4116,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
             active_extension_trials: std::collections::HashMap::new(),
             quit_listeners: Arc::default(),
+            culls: Arc::default(),
             quitting: false,
         };
         let eval_us = match &config.app {
@@ -4861,6 +4956,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             apply_environment(script, state, env);
         }
         let turn_start = state.trace.then(Instant::now);
+        settle_area_waits(script, state);
         state.dispatch_touch_move(script);
         if state
             .next_mouse_move()
@@ -4942,6 +5038,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         state.run_on_main_thread(&**sink);
         self.after_submit();
         self.sync_quit_listeners();
+        self.sync_culls();
     }
 
     /// What follows a frame's submission, at the start as after each turn:
@@ -4966,6 +5063,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         state.net.pump(script, &mut state.core);
         state.load_chunks(script, &**sink);
         state.request_frame(script, &**sink);
+        // Once the rows this turn rendered are laid out.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !state.area_waits.is_empty() {
+            let _ = self.trial_tx.send(Message::AreaRows);
+        }
         self.check_stopped();
     }
 
@@ -4973,6 +5075,14 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn sync_quit_listeners(&self) {
         self.quit_listeners.store(
             self.state.core.has_quit_listeners(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Tells the platform whether some content has no native view now.
+    fn sync_culls(&self) {
+        self.culls.store(
+            self.state.core.culls_now(),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -5296,6 +5406,8 @@ struct State<M: TextEngine> {
     app_environment: HostEnvironment,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
+    /// What waits for the rows of a selection.
+    area_waits: AreaWaits,
     /// Commits in a row that ended with work left over
     /// ([`State::work_left_over`]); 0 once one ends with none.
     leftover_turns: u32,
@@ -6800,6 +6912,39 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
     }
 }
 
+/// Answers what waits for the rows of a selection, once they are rendered.
+fn settle_area_waits<M: TextEngine>(script: Option<&Script>, state: &mut State<M>) {
+    if state.area_waits.is_empty() {
+        state.area_waits.rounds = 0;
+        return;
+    }
+    let areas = state
+        .area_waits
+        .copies
+        .iter()
+        .map(|&(a, rows, _)| (a, rows));
+    let selections = state.area_waits.selections.iter().map(|&(a, _)| (a, true));
+    let areas: Vec<_> = areas.chain(selections).collect();
+    let mut waits = false;
+    for (area, rows) in areas {
+        waits |= rows && state.core.ask_area_rows(area);
+    }
+    if waits && state.area_waits.rounds < AREA_ROW_ROUNDS {
+        state.area_waits.rounds += 1;
+        return;
+    }
+    for (area, _, reply) in std::mem::take(&mut state.area_waits.copies) {
+        let _ = reply.send(state.core.area_texts(area));
+    }
+    for (area, payload) in std::mem::take(&mut state.area_waits.selections) {
+        let message = Message::Event(area, EventKind::SelectionChange, payload, None);
+        // It was counted as it came.
+        state.events_handled -= 1;
+        handle_in_app_points(script, state, message, true);
+    }
+    state.area_waits.rounds = 0;
+}
+
 /// Notifies every view a key transition reaches, from one platform event:
 /// `id` and its enabled ancestors within its window (the core decides the
 /// path). Rust component listeners and JS listeners each hear it once; a
@@ -6883,6 +7028,18 @@ fn handle<M: TextEngine>(
 ) -> bool {
     let ui_scale = state.core.ui_scale();
     to_app_points(&mut message, ui_scale, &mut state.screen);
+    handle_in_app_points(script, state, message, false)
+}
+
+/// [`handle`] for a message in the app's points; `replayed`: an event that
+/// waited in [`AreaWaits`].
+fn handle_in_app_points<M: TextEngine>(
+    script: Option<&Script>,
+    state: &mut State<M>,
+    message: Message,
+    replayed: bool,
+) -> bool {
+    let ui_scale = state.core.ui_scale();
     match message {
         Message::TrayMenu(id, ready) => {
             let payload = EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]);
@@ -6952,6 +7109,18 @@ fn handle<M: TextEngine>(
             // lists go by their index.
             if event == EventKind::SelectionChange {
                 state.core.input_selected(id, &payload);
+                let waits = &mut state.area_waits;
+                waits.selections.retain(|&(of, _)| of != id);
+                // The text of rows not rendered yet is selected too.
+                if !replayed
+                    && waits.rounds < AREA_ROW_ROUNDS
+                    && nsh_core::selection::reports_all(&payload)
+                    && state.core.ask_area_rows(id)
+                {
+                    state.area_waits.selections.push((id, payload));
+                    return true;
+                }
+                state.core.complete_selection(id, &mut payload);
                 state.core.locate_selection(id, &mut payload);
                 state.core.name_selection_ends(&mut payload, |list, index| {
                     script.map_or(nsh_core::selection::ListItemKey::NotMine, |s| {
@@ -7047,6 +7216,13 @@ fn handle<M: TextEngine>(
         }
         Message::KeyScrolled(id, key_move) => state.core.key_scrolled(id, key_move),
         Message::Kept(nodes) => state.core.set_kept(&nodes),
+        Message::AreaTexts(area, rows, reply) => match reply {
+            Some(reply) => state.area_waits.copies.push((area, rows, reply)),
+            None => {
+                state.core.ask_area_rows(area);
+            }
+        },
+        Message::AreaRows => {}
         Message::ContentCulling(enabled) => {
             state.core.set_content_culling(enabled);
             if let Some(script) = script {
@@ -8164,6 +8340,7 @@ mod download_cleanup_tests {
         let control = EngineControl {
             tx,
             modality: Arc::default(),
+            culls: Arc::default(),
             downloads: cleanup.clone(),
         };
         drop(rx);

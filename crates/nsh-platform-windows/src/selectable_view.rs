@@ -368,6 +368,30 @@ impl Current {
         }
     }
 
+    /// What a copy of the selection takes, as text and HTML (`None` without
+    /// one). The engine makes it when some of the area's texts have no view
+    /// (`EngineControl::selection_copy`).
+    fn copied(&self) -> Option<(String, Option<String>)> {
+        if self.model.is_empty() {
+            return None;
+        }
+        let mut copy = None;
+        if let Some(surface) = Surface::by_key(self.surface) {
+            surface.control(|c| copy = c.selection_copy(self.area.id(), &self.model));
+        }
+        Some(copy.unwrap_or_else(|| {
+            let owned;
+            let texts = match self.cached_texts.as_ref() {
+                Some(cached) => cached,
+                None => {
+                    owned = Texts::of(&self.area);
+                    &owned
+                }
+            };
+            (self.model.text(texts), self.model.html(texts))
+        }))
+    }
+
     /// Hands each text its part of the selection.
     fn apply(&mut self, texts: &Texts) {
         if let Some(nodes) = self.kept.changed(&self.model) {
@@ -927,17 +951,7 @@ fn copy(surface: u64, area: Option<&NshView>) {
     let Some(current) = take(surface, area) else {
         return;
     };
-    let copied = (!current.model.is_empty()).then(|| {
-        let owned;
-        let texts = match current.cached_texts.as_ref() {
-            Some(cached) => cached,
-            None => {
-                owned = Texts::of(&current.area);
-                &owned
-            }
-        };
-        (current.model.text(texts), current.model.html(texts))
-    });
+    let copied = current.copied();
     put(current, false);
     // A selection of hidden characters only copies nothing.
     if let Some((text, html)) = copied.filter(|(t, _)| !t.is_empty()) {
@@ -952,17 +966,7 @@ fn copy(surface: u64, area: Option<&NshView>) {
 /// The selected text of `area`, if it is current and has a selection.
 fn selected_text(surface: u64, area: Option<&NshView>) -> Option<String> {
     let current = take(surface, area)?;
-    let text = (!current.model.is_empty()).then(|| {
-        let owned;
-        let texts = match current.cached_texts.as_ref() {
-            Some(cached) => cached,
-            None => {
-                owned = Texts::of(&current.area);
-                &owned
-            }
-        };
-        current.model.text(texts)
-    });
+    let text = current.copied().map(|(text, _)| text);
     // A selection of hidden characters only copies nothing.
     let text = text.filter(|t| !t.is_empty());
     put(current, false);
@@ -985,6 +989,9 @@ fn select_all(surface: u64, area: &NshView) {
     let texts = Texts::of(area);
     if current.model.select_all(&texts) {
         current.apply(&texts);
+    }
+    if let Some(surface) = Surface::by_key(surface) {
+        surface.control(|c| c.selected_all(area.id()));
     }
     put(current, true);
 }

@@ -45,6 +45,10 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private static native String nativeText(long handle, SelectableView area);
 
+    private static native String nativeCopy(long handle, long host, int id);
+
+    private static native void nativeSelectedAll(long host, int id);
+
     private static native int[] nativeEnds(long handle, SelectableView area);
 
     private static native int nativeStart(long handle, SelectableView area);
@@ -644,8 +648,15 @@ final class SelectableView implements SelectionHandle.Owner {
     private boolean gesture(int kind, float x, float y) {
         if (handle == 0) return false;
         boolean changed = nativeGesture(handle, this, frames(), kind, x, y);
+        if (kind == SELECT_ALL && mounter.handle() != 0) nativeSelectedAll(mounter.handle(), id);
         if (changed) update();
         return changed;
+    }
+
+    /** The selected text, as a copy takes it: from the engine when some of the area's texts have no view. */
+    private String copied() {
+        String copy = mounter.handle() != 0 ? nativeCopy(handle, mounter.handle(), id) : null;
+        return copy != null ? copy : nativeText(handle, this);
     }
 
     private int[] bounds() {
@@ -986,7 +997,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     return true;
                 }
                 if (itemId == android.R.id.copy) {
-                    String copied = nativeText(handle, SelectableView.this);
+                    String copied = copied();
                     if (copied != null && !copied.isEmpty()) SystemUi.setClipboard(view.getContext(), copied);
                     clear();
                     return true;
@@ -997,7 +1008,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     return true;
                 }
                 if (itemId == android.R.id.shareText) {
-                    SystemUi.shareText(view.getContext(), nativeText(handle, SelectableView.this));
+                    SystemUi.shareText(view.getContext(), copied());
                     clear();
                     return true;
                 }
@@ -1005,7 +1016,7 @@ final class SelectableView implements SelectionHandle.Owner {
                 if (process != null && android.content.Intent.ACTION_PROCESS_TEXT.equals(process.getAction())) {
                     android.content.Context context = view.getContext();
                     android.content.Intent send = new android.content.Intent(process)
-                            .putExtra(android.content.Intent.EXTRA_PROCESS_TEXT, nativeText(handle, SelectableView.this))
+                            .putExtra(android.content.Intent.EXTRA_PROCESS_TEXT, copied())
                             .putExtra(android.content.Intent.EXTRA_PROCESS_TEXT_READONLY, true);
                     if (SystemUi.activity(context) == null) {
                         send.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);

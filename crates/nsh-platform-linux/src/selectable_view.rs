@@ -797,17 +797,23 @@ fn selected(
     html: bool,
 ) -> Option<(NshView, String, Option<String>)> {
     let area = view_of(surface, id)?;
-    let texts = collect(&area);
     let (text, html) = {
         let areas = surface.selection.areas.borrow();
         let model = &areas.get(&id)?.model;
         if model.is_empty() {
             return None;
         }
-        (
-            model.text(&texts),
-            html.then(|| model.html(&texts)).flatten(),
-        )
+        // The engine makes the copy when some of the area's texts have no
+        // view (`EngineControl::selection_copy`).
+        let mut copy = None;
+        surface.control(|c| copy = c.selection_copy(id, model));
+        copy.unwrap_or_else(|| {
+            let texts = collect(&area);
+            (
+                model.text(&texts),
+                html.then(|| model.html(&texts)).flatten(),
+            )
+        })
     };
     // A selection of hidden characters only copies nothing.
     if text.is_empty() {
@@ -818,7 +824,11 @@ fn selected(
 
 /// Whether selectable view `area` has a selection to copy.
 pub(crate) fn has_selection(surface: &Surface, area: &NshView) -> bool {
-    selected_text(surface, area.state().id).is_some()
+    // Of the mounted texts: asked on every menu and focus change.
+    let areas = surface.selection.areas.borrow();
+    areas
+        .get(&area.state().id)
+        .is_some_and(|a| !a.model.is_empty() && !a.model.text(&collect(area)).is_empty())
 }
 
 /// Copies area `id`'s selection to the clipboard.
@@ -843,6 +853,7 @@ fn select_all(surface: &Rc<Surface>, id: NodeId) {
         .borrow_mut()
         .get_mut(&id)
         .is_some_and(|a| a.model.select_all(&texts));
+    surface.control(|c| c.selected_all(id));
     if changed {
         select(surface, id, &area, &texts);
     }

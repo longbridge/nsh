@@ -269,7 +269,8 @@ punctuation after it (a sentence's `foo.`) stays out, and so do operators (`a=b`
   code) marks the later parts with `.continues_text(true)`; a copy then gives the line whole, with no line break where
   it was cut, and a triple click selects all of its parts. [`DiffView`](./diff-view.md) does this for its wrapped lines.
 - **Lists**: in a virtualized [List](./list.md), a selection covers the rows that are mounted; rows recycled out of
-  view leave it.
+  view leave it. After Select All, rows that come into view are selected too. Every other scrolled page, `<Each>` rows
+  included, is selected and copied whole, the parts far out of view too.
 
 ## Related
 

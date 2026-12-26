@@ -4066,7 +4066,7 @@ pub(crate) fn write_selection(
 ) -> bool {
     // A selectable view's selection also goes as HTML, keeping its bold,
     // italic and links in a rich text editor.
-    let Some((text, html)) = surface.selection.area.copy().or_else(|| {
+    let Some((text, html)) = surface.selection.area.copy(surface).or_else(|| {
         surface
             .selection
             .with_range()
@@ -4092,7 +4092,7 @@ pub(crate) fn write_selection(
 
 /// The selected text of the surface, if any.
 pub(crate) fn selection_text(surface: &crate::surface::Surface) -> Option<String> {
-    surface.selection.area.text().or_else(|| {
+    surface.selection.area.text(surface).or_else(|| {
         surface
             .selection
             .with_range()

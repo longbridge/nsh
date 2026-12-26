@@ -486,22 +486,25 @@ impl AreaSelection {
 
     /// The selected text, as a copy gives it (`None` without a selection,
     /// or one of hidden characters only).
-    pub(crate) fn text(&self) -> Option<String> {
-        let active = self.active.borrow();
-        let active = active.as_ref().filter(|a| !a.model.is_empty())?;
-        let texts = collect(&active.area()?);
-        Some(active.model.text(&texts)).filter(|t| !t.is_empty())
+    pub(crate) fn text(&self, surface: &Surface) -> Option<String> {
+        self.copy(surface).map(|(text, _)| text)
     }
 
     /// The selected text and its HTML ([`SelectionModel::html`]: with
     /// bold, italic or links), as a copy puts them on the pasteboard
-    /// (`None` as [`Self::text`]).
-    pub(crate) fn copy(&self) -> Option<(String, Option<String>)> {
+    /// (`None` as [`Self::text`]). The engine makes it when some of the
+    /// area's texts have no view (`EngineControl::selection_copy`).
+    pub(crate) fn copy(&self, surface: &Surface) -> Option<(String, Option<String>)> {
         let active = self.active.borrow();
         let active = active.as_ref().filter(|a| !a.model.is_empty())?;
-        let texts = collect(&active.area()?);
-        let text = active.model.text(&texts);
-        (!text.is_empty()).then(|| (text, active.model.html(&texts)))
+        let area = active.area()?;
+        let mut copy = None;
+        surface.control(|c| copy = c.selection_copy(area.id(), &active.model));
+        let copy = copy.unwrap_or_else(|| {
+            let texts = collect(&area);
+            (active.model.text(&texts), active.model.html(&texts))
+        });
+        Some(copy).filter(|(text, _)| !text.is_empty())
     }
 
     /// Selects every text of the area last pressed (Cmd+A). False without
@@ -516,6 +519,7 @@ impl AreaSelection {
         };
         let texts = collect(&area);
         active.model.select_all(&texts);
+        surface.control(|c| c.selected_all(area.id()));
         active.show(surface, &texts);
         // `report` borrows the area again.
         drop(guard);

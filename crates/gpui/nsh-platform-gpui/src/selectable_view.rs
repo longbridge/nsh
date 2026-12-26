@@ -609,7 +609,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, kind: PointerKind, x: f32, y: f32) 
                     return (false, None);
                 }
                 let text = (!a.model.is_empty())
-                    .then(|| AreaTexts::of(&a.area).map(|texts| a.model.text(&texts)))
+                    .then(|| copied(a))
                     .flatten();
                 (true, text)
             });
@@ -811,7 +811,23 @@ fn select_all(surface: u64, area: &NshView) {
         if a.model.select_all(&texts) {
             highlight(&mut a.highlighted, &a.model, &texts);
         }
+        if let Some(surface) = Surface::by_key(surface) {
+            surface.control(|c| c.selected_all(area.id()));
+        }
     });
+}
+
+/// The selected text of `a`, as a copy gives it. The engine makes it when
+/// some of the area's texts have no view (`EngineControl::selection_copy`).
+fn copied(a: &Active) -> Option<String> {
+    let mut copy = None;
+    if let Some(surface) = Surface::by_key(a.surface) {
+        surface.control(|c| copy = c.selection_copy(a.area.id(), &a.model));
+    }
+    match copy {
+        Some((text, _)) => Some(text),
+        None => Some(a.model.text(&AreaTexts::of(&a.area)?)),
+    }
 }
 
 /// The selected text of the active area of `surface`, if any is selected.
@@ -821,8 +837,7 @@ fn selected_text(surface: u64) -> Option<String> {
         if a.model.is_empty() {
             return None;
         }
-        let texts = AreaTexts::of(&a.area)?;
-        Some(a.model.text(&texts)).filter(|t| !t.is_empty())
+        copied(a).filter(|t| !t.is_empty())
     })
 }
 
