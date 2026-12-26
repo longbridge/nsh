@@ -982,16 +982,27 @@ pub fn ends_paragraph(unit: u16) -> bool {
         .is_some_and(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::B)
 }
 
+/// The last UTF-16 unit of the characters `range` of `string`.
+fn last_unit(string: &CFAttributedString, range: CFRange) -> Option<u16> {
+    let end = range.location + range.length;
+    let chars = string.string()?;
+    (end > range.location.max(0) && end <= chars.length())
+        // SAFETY: an index within the string.
+        .then(|| unsafe { chars.character_at_index(end - 1) })
+}
+
 /// Whether the characters `range` of `string` end with a paragraph
 /// separator ([`ends_paragraph`]; not U+2028, which breaks a line inside
 /// its paragraph).
 pub fn line_ends_paragraph(string: &CFAttributedString, range: CFRange) -> bool {
-    let end = range.location + range.length;
-    end > range.location.max(0)
-        && string.string().is_some_and(|chars| {
-            // SAFETY: an index within the string.
-            end <= chars.length() && ends_paragraph(unsafe { chars.character_at_index(end - 1) })
-        })
+    last_unit(string, range).is_some_and(ends_paragraph)
+}
+
+/// Whether the characters `range` of `string` end with a mandatory line
+/// break (one that [`segment_content_end`] finds). Reads one character,
+/// however long the text is.
+pub fn line_ends_at_break(string: &CFAttributedString, range: CFRange) -> bool {
+    last_unit(string, range).is_some_and(|unit| hard_break_set().is_character_member(unit))
 }
 
 /// UTF-16 end of the mandatory-break segment starting at `start` (the
@@ -1053,28 +1064,6 @@ pub fn trimmed_line_width(line: &CTLine) -> CGFloat {
         )
     };
     w - unsafe { line.trailing_whitespace_width() }
-}
-
-/// Whether a last line starting at `start` is cut in `Tail` mode right before
-/// another paragraph: the case where `clamped_last_line` draws that paragraph
-/// (without trailing whitespace) followed by an ellipsis rather than cutting
-/// across text. `measure` uses this to measure that line with its ellipsis.
-pub fn cuts_before_paragraph(
-    source: &CFAttributedString,
-    start: CFIndex,
-    ellipsize: nsh_core::EllipsizeMode,
-) -> bool {
-    if ellipsize != nsh_core::EllipsizeMode::Tail {
-        return false;
-    }
-    let len = source.length();
-    let start_c = start.clamp(0, len);
-    let seg_end = segment_content_end(source, start_c);
-    let chars = source.string();
-    // SAFETY: `seg_end` and `seg_end + 1` read only below `len`.
-    let unit = |i: CFIndex| chars.as_ref().map(|c| unsafe { c.character_at_index(i) });
-    let crlf = seg_end + 1 < len && unit(seg_end) == Some(0x0d) && unit(seg_end + 1) == Some(0x0a);
-    seg_end + if crlf { 2 } else { 1 } < len
 }
 
 /// The last line of a text cut by `numberOfLines` or the box's height, shared
@@ -4600,6 +4589,13 @@ mod hard_break_clamp_tests {
             let s = attributed(&format!("abc{sep}def"));
             assert_eq!(segment_content_end(&s, 0), 3, "{sep:?}");
             assert_eq!(segment_content_end(&s, 3), 3, "from break {sep:?}");
+            let line = |length| CFRange {
+                location: 0,
+                length,
+            };
+            let break_end = 3 + sep.encode_utf16().count() as CFIndex;
+            assert!(line_ends_at_break(&s, line(break_end)), "{sep:?}");
+            assert!(!line_ends_at_break(&s, line(3)), "before {sep:?}");
         }
         let plain = attributed("no breaks here");
         assert_eq!(segment_content_end(&plain, 2), 14);
