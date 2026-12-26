@@ -1388,7 +1388,7 @@ fn start_viewed(texts: &[&str], paragraph: Arc<dyn NodeView>) -> (Headless, Edit
 
 /// How far the sink's bottom is from text `t`'s (the sink sits on the
 /// caret's line), and the top of `t`.
-pub(super) fn sink_off(app: &Headless, t: &str) -> (f32, Points) {
+fn sink_off(app: &Headless, t: &str) -> (f32, Points) {
     use nsh_core::ViewKind;
 
     let nodes = app.screen().layout_nodes();
