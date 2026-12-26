@@ -827,9 +827,10 @@ Full screen is a space of the system's that the user's screen would switch to, s
 headless window fills its screen instead, with AppKit's notifications and style, and returns to its frame.
 It implies `--background`. AppKit gives the keyboard to no window of an app in the background, except a panel that does
 not activate it (an overlay's), which a press on a field in it makes key over the app in front. So NSH's panels cannot
-become key there (`window::in_background`). Code that asks for a window's level by number uses `headless::shown_level`,
-which gives the level the window would have on the screen. Check a change with a window list taken while the app runs
-(`CGWindowListCopyWindowInfo`): no window of the host may have a layer at or above `kCGDesktopWindowLevel`.
+become key there (`window::run_in_background`). Code that asks for a window's level by number uses
+`headless::shown_level`, which gives the level the window would have on the screen. Check a change with a window list
+taken while the app runs (`CGWindowListCopyWindowInfo`): no window of the host may have a layer at or above
+`kCGDesktopWindowLevel`.
 
 Tests run while the screen is locked (an agent can run them while the user is away), as they run unlocked: nothing
 the agent does goes through the window server's input or screen capture. Input is posted to the

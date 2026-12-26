@@ -243,8 +243,8 @@ impl NshWindow {
 
 define_class!(
     /// A panel, popup or overlay of NSH's: an `NSPanel`, with its key status
-    /// set by `focusable` (a borderless panel cannot be key by default). In
-    /// a background app it is never key ([`in_background`]).
+    /// set by `focusable` (a borderless panel cannot be key by default). An
+    /// app run in the background never has it key ([`run_in_background`]).
     #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]
@@ -256,7 +256,7 @@ define_class!(
     impl NshPanel {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key(&self) -> bool {
-            self.ivars().focusable.get() && !in_background(self.mtm())
+            self.ivars().focusable.get() && !run_in_background()
         }
 
         #[unsafe(method(canBecomeMainWindow))]
@@ -2499,28 +2499,26 @@ pub(crate) fn screens_changed(surface: &Surface) {
 
 thread_local! {
     /// The window that has the keyboard while the app runs in the
-    /// background (`AppOptions::background`, `nsh test`'s): no window of an
-    /// app that never activates is key, so the app keeps which one would
-    /// be, the one the test agent's keys go to.
+    /// background (`AppOptions::background`, `nsh test`'s): AppKit makes
+    /// no window of an app that never activates key, so the app keeps
+    /// which one would be, the one the test agent's keys go to.
     static BACKGROUND_KEY: RefCell<Option<objc2::rc::Weak<NSWindow>>> = const { RefCell::new(None) };
     /// Whether the app runs in the background ([`in_background`]), once
     /// known: told by [`set_activation_policy`] or asked of AppKit once.
     static BACKGROUND: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Whether [`crate::run_app`] runs the app in the background
+    /// ([`run_in_background`]).
+    static RUN_IN_BACKGROUND: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether the app runs in the background: it never activates, and none of
-/// its windows has the keyboard. AppKit sees to that, but for a
-/// non-activating panel: a press makes it key over the app in front (an
-/// overlay's, a press on a field in it), and what the user types there goes
-/// to the panel. So NSH's ([`NshPanel`], an overlay's in `popup.rs`) say
-/// they cannot become key then.
-///
-/// AppKit asks Launch Services for the policy on every call (a round trip
-/// to another process, 0.5 ms and more): a background app's display link
-/// asked it on every frame ([`is_key`], from [`link_root`]), so it is asked
-/// once and kept. Only [`crate::run_app`] makes an app Prohibited, and it
-/// says so ([`set_activation_policy`]).
-pub(crate) fn in_background(mtm: MainThreadMarker) -> bool {
+/// Whether the app runs in the background: it never activates, and AppKit
+/// gives none of its windows the keyboard. AppKit asks Launch Services for
+/// the policy on every call (a round trip to another process, 0.5 ms and
+/// more): a background app's display link asked it on every frame
+/// ([`is_key`], from [`link_root`]), so it is asked once and kept. Only
+/// [`crate::run_app`] makes an app Prohibited, and it says so
+/// ([`set_activation_policy`]).
+fn in_background(mtm: MainThreadMarker) -> bool {
     BACKGROUND.with(|b| {
         *b.get().get_or_insert_with(|| {
             NSApplication::sharedApplication(mtm).activationPolicy()
@@ -2610,18 +2608,30 @@ fn launched_by_launch_services() -> bool {
     unsafe { libc::getppid() == 1 }
 }
 
-/// The app was given an activation policy: it runs in the background when
-/// that is `Prohibited` ([`in_background`]).
+/// Whether [`crate::run_app`] runs the app in the background
+/// (`AppOptions::background`). AppKit gives the keyboard to one kind of
+/// window of such an app: a panel that does not activate it becomes key over
+/// the app in front as a field in it is pressed, and takes what the user
+/// types there. So NSH's panels ([`NshPanel`], an overlay's in `popup.rs`)
+/// say that they cannot become key.
+///
+/// Not for every app [`in_background`]: one that embeds NSH's views chose
+/// its policy itself, and may give its panels the keyboard.
+pub(crate) fn run_in_background() -> bool {
+    RUN_IN_BACKGROUND.get()
+}
+
+/// [`crate::run_app`] gave the app an activation policy: it runs in the
+/// background when that is `Prohibited` ([`in_background`],
+/// [`run_in_background`]).
 pub(crate) fn set_activation_policy(policy: objc2_app_kit::NSApplicationActivationPolicy) {
-    BACKGROUND.with(|b| {
-        b.set(Some(
-            policy == objc2_app_kit::NSApplicationActivationPolicy::Prohibited,
-        ))
-    });
+    let background = policy == objc2_app_kit::NSApplicationActivationPolicy::Prohibited;
+    BACKGROUND.set(Some(background));
+    RUN_IN_BACKGROUND.set(background);
 }
 
 /// Whether `window` takes the keyboard when it is shown, focused or pressed
-/// (`focusable`); in a background app, whether it would.
+/// (`focusable`); in an app run in the background, whether it would.
 fn takes_keyboard(window: &NSWindow) -> bool {
     match window.downcast_ref::<NshPanel>() {
         Some(panel) => panel.ivars().focusable.get(),
