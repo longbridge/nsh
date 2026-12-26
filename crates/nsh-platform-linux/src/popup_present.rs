@@ -11,7 +11,7 @@
 //! that same queue is answered in GDK's loop, and a few answers in a row
 //! without a `configure` tell that none comes. The popup is then hidden, as
 //! GDK does itself for `popup_done`, which ends the loop. A placed popup
-//! costs two requests more, and no wait.
+//! costs one request more, and no wait.
 //!
 //! Only there: other compositors answer for hidden windows too, and may do
 //! so late. Mutter's popup waits for the last frame of its parent, which the
@@ -52,6 +52,7 @@ struct Api {
     version: unsafe extern "C" fn(*mut Proxy) -> u32,
     add_listener: unsafe extern "C" fn(*mut Proxy, *const Listener, *mut c_void) -> c_int,
     destroy: unsafe extern "C" fn(*mut Proxy),
+    dispatch_pending: unsafe extern "C" fn(*mut Proxy, *mut c_void) -> c_int,
     wl_display: unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay) -> *mut Proxy,
     wl_surface: unsafe extern "C" fn(*mut gdk::ffi::GdkSurface) -> *mut Proxy,
 }
@@ -74,11 +75,12 @@ impl Api {
     }
 
     fn load(display: &gdk::Display) -> Option<Api> {
-        /// The function `name` of `lib` as a `T`.
-        unsafe fn sym<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
+        /// The function `name` as a `T`. Not through `dlopen`, which takes
+        /// longer for GTK than a popup takes to open.
+        unsafe fn sym<T: Copy>(name: &CStr) -> Option<T> {
             // SAFETY: the caller names a function of type `T`.
             unsafe {
-                let p = libc::dlsym(lib, name.as_ptr());
+                let p = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
                 (!p.is_null()).then(|| std::mem::transmute_copy::<*mut c_void, T>(&p))
             }
         }
@@ -88,28 +90,24 @@ impl Api {
         // SAFETY: libwayland's and GDK's own signatures; the libraries stay
         // loaded.
         unsafe {
-            let lib = libc::dlopen(c"libwayland-client.so.0".as_ptr(), libc::RTLD_NOW);
-            let gtk = libc::dlopen(c"libgtk-4.so.1".as_ptr(), libc::RTLD_NOW);
-            if lib.is_null() || gtk.is_null() {
-                return None;
-            }
             let has: unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay, *const c_char) -> c_int =
-                sym(gtk, c"gdk_wayland_display_query_registry")?;
+                sym(c"gdk_wayland_display_query_registry")?;
             if has(display.as_ptr(), WLROOTS.as_ptr()) == 0 {
                 return None;
             }
             Some(Api {
-                callback_interface: sym(lib, c"wl_callback_interface")?,
-                create_wrapper: sym(lib, c"wl_proxy_create_wrapper")?,
-                destroy_wrapper: sym(lib, c"wl_proxy_wrapper_destroy")?,
-                set_queue: sym(lib, c"wl_proxy_set_queue")?,
-                queue: sym(lib, c"wl_proxy_get_queue"),
-                request: sym(lib, c"wl_proxy_marshal_flags")?,
-                version: sym(lib, c"wl_proxy_get_version")?,
-                add_listener: sym(lib, c"wl_proxy_add_listener")?,
-                destroy: sym(lib, c"wl_proxy_destroy")?,
-                wl_display: sym(gtk, c"gdk_wayland_display_get_wl_display")?,
-                wl_surface: sym(gtk, c"gdk_wayland_surface_get_wl_surface")?,
+                callback_interface: sym(c"wl_callback_interface")?,
+                create_wrapper: sym(c"wl_proxy_create_wrapper")?,
+                destroy_wrapper: sym(c"wl_proxy_wrapper_destroy")?,
+                set_queue: sym(c"wl_proxy_set_queue")?,
+                queue: sym(c"wl_proxy_get_queue"),
+                request: sym(c"wl_proxy_marshal_flags")?,
+                version: sym(c"wl_proxy_get_version")?,
+                add_listener: sym(c"wl_proxy_add_listener")?,
+                destroy: sym(c"wl_proxy_destroy")?,
+                dispatch_pending: sym(c"wl_display_dispatch_queue_pending")?,
+                wl_display: sym(c"gdk_wayland_display_get_wl_display")?,
+                wl_surface: sym(c"gdk_wayland_surface_get_wl_surface")?,
             })
         }
     }
@@ -148,6 +146,8 @@ struct Asked {
     was_mapped: bool,
     /// The display, for requests answered on the popup's queue.
     display: *mut Proxy,
+    /// The display itself, and the popup's queue.
+    queue: (*mut Proxy, *mut c_void),
     /// The request not answered yet.
     callback: Cell<*mut Proxy>,
     answers: Cell<u32>,
@@ -163,7 +163,7 @@ impl Asked {
         // SAFETY: a Wayland display and a surface of it, alive with `popup`.
         // The wrapper sends the display's requests, for answers on the
         // popup's queue.
-        let wrapper = unsafe {
+        let (wrapper, queue) = unsafe {
             let display = (api.wl_display)(display.as_ptr());
             let surface = (api.wl_surface)(popup.as_ptr());
             if display.is_null() || surface.is_null() {
@@ -175,13 +175,14 @@ impl Asked {
                 return None;
             }
             (api.set_queue)(wrapper, queue);
-            wrapper
+            (wrapper, (display, queue))
         };
         let asked = Box::new(Asked {
             api,
             popup: popup.clone(),
             was_mapped: popup.is_mapped(),
             display: wrapper,
+            queue,
             callback: Cell::new(ptr::null_mut()),
             answers: Cell::new(0),
             refused: Cell::new(false),
@@ -230,6 +231,10 @@ unsafe extern "C" fn answered(asked: *mut c_void, callback: *mut Proxy, _: u32) 
     asked.callback.set(ptr::null_mut());
     // SAFETY: the callback answered, its one event.
     unsafe { (asked.api.destroy)(callback) };
+    // The `configure` most often came along, right behind this answer.
+    // SAFETY: GDK's queue, which GDK dispatches just now; libwayland allows
+    // it from a handler.
+    unsafe { (asked.api.dispatch_pending)(asked.queue.0, asked.queue.1) };
     // Configured.
     if asked.popup.is_mapped() && !asked.was_mapped {
         return;
