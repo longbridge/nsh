@@ -4723,6 +4723,48 @@ test("a paused WebSocket holds its events, in order, until the engine resumes it
   }
 });
 
+test("a WebSocket whose peer keeps sending while the app does not read is closed", async () => {
+  const { player } = fakePlayer();
+  let socket;
+  const saved = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    protocol = "";
+    closed = 0;
+    constructor() { socket = this; }
+    close() { this.closed++; }
+  };
+  const kinds = [];
+  player.wasm.nsh_websocket_event = (id, kind, p, l, code) => {
+    kinds.push(kind === 4 ? `4:${code}` : `${kind}`);
+    if (kinds.length === 1) player.websocketPause(id, true);
+    return -1;
+  };
+  try {
+    player.wasm.nsh_alloc = () => 0;
+    player.wasm.memory.buffer = new ArrayBuffer(16 * 1024 * 1024);
+    for (const [data, count] of [[new ArrayBuffer(8 * 1024 * 1024), 8], ["a".repeat(4 * 1024 * 1024), 8], ["", 262145]]) {
+      kinds.length = 0;
+      player.websocketStart(1, { url: "ws://example.test/", protocols: [] });
+      socket.onopen();
+      let held = 0;
+      while (socket.onmessage && held <= count) { socket.onmessage({ data }); held++; }
+      assert.equal(held, count, "messages until the socket closed");
+      assert.equal(socket.closed, 1);
+      assert.equal(player.websockets.get(1).nshHold.events.length, count + 1);
+      // The app reads again: what came first, then the error and the end.
+      player.websocketPause(1, false);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(player.websockets.get(1).nshHold.events.length, 0);
+      assert.deepEqual(kinds.slice(-3), [typeof data === "string" ? "1" : "2", "3", "4:1008"]);
+      assert.equal(kinds.length, count + 2);
+      player.websocketCancel(1);
+    }
+  } finally {
+    clearTimeout(player.timer);
+    globalThis.WebSocket = saved;
+  }
+});
+
 test("an AudioPlayer the user resumes outside the app reports playing", async (t) => {
   const original = globalThis.Audio;
   t.after(() => { globalThis.Audio = original; });
@@ -12214,8 +12256,10 @@ test("Shift+F10 and the Menu key on a focused link inside a ContextMenu's trigge
 
 test("a web view's relative URL is the site's where the page names its base", () => {
   const savedLocation = globalThis.location;
+  const savedDocument = globalThis.document;
   // Opened at one of the app's routes, below the site's base.
   globalThis.location = { href: "https://a.test/apps/x/a/b", origin: "https://a.test" };
+  globalThis.document = { baseURI: "https://a.test/apps/x/a/b" };
   try {
     const { player } = fakePlayer();
     const frame = fakeElement("iframe");
@@ -12233,9 +12277,20 @@ test("a web view's relative URL is the site's where the page names its base", ()
     player.siteBase = null;
     assert.equal(load("help/index.html"), "help/index.html");
     assert.equal(el._webUrl, "help/index.html");
+    // Web pages of other sites keep their origin; what has the player's origin, or would take it, does not.
+    const keepsOrigin = (url) => { load(url); return frame.getAttribute("sandbox").includes("allow-same-origin"); };
+    for (const base of [null, "https://a.test/apps/x/"]) {
+      player.siteBase = base;
+      assert.equal(keepsOrigin("https://b.test/doc"), true);
+      assert.equal(keepsOrigin("http://a.test/doc"), true);
+      for (const url of ["https://a.test/doc", "/doc", "doc", "about:blank", "about:srcdoc", "data:text/html,a", "blob:https://a.test/1"]) {
+        assert.equal(keepsOrigin(url), false, url);
+      }
+    }
   } finally {
     if (savedLocation === undefined) delete globalThis.location;
     else globalThis.location = savedLocation;
+    globalThis.document = savedDocument;
   }
 });
 
