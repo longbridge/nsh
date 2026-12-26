@@ -3454,11 +3454,9 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         return zoom_to(surface, view, scale, center, animated);
     }
     let (target, animated) = {
-        let mut state = view.state_mut();
+        let state = view.state();
         let lims = limits(&state);
-        let Some(s) = state.scroll.as_mut() else {
-            return;
-        };
+        let Some(s) = &state.scroll else { return };
         let inset = s.behavior.content_inset.map(|v| v.0);
         let p = pos(s);
         let (target, animated) = match *command {
@@ -3481,11 +3479,15 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
             }
             _ => return,
         };
-        s.applied = s.applied.wrapping_add(1);
-        s.live.report = true;
         (clamp(target, lims), animated)
     };
+    // Before the scroll counts as applied: the end of a glide tells where
+    // that one was.
     interrupt(surface, view);
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.applied = s.applied.wrapping_add(1);
+        s.live.report = true;
+    }
     if animated {
         animate_to(surface, view, target, ANIMATION, false, true);
         report(surface, view);

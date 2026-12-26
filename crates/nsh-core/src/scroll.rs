@@ -1894,7 +1894,7 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
         let center = center.map(|c| Offset::new(c.x.0, c.y.0));
         return zoom_to(host, scale, center, animated);
     }
-    let Some(Some((target, animated))) = host.scroll_mut(|s, size| {
+    let Some(Some((target, animated))) = host.scroll(|s, size| {
         let range = s.range(size);
         let inset = s.behavior.content_inset;
         let (target, animated) = match *command {
@@ -1919,13 +1919,17 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
             }
             _ => return None,
         };
-        s.applied = s.applied.wrapping_add(1);
-        s.live.report = true;
         Some((target.clamp(range), animated))
     }) else {
         return;
     };
+    // Before the scroll counts as applied: the end of a glide tells where
+    // that one was.
     interrupt(host);
+    host.scroll_mut(|s, _| {
+        s.applied = s.applied.wrapping_add(1);
+        s.live.report = true;
+    });
     if animated {
         animate_to(host, target, ANIMATION, false, true);
     } else {
@@ -3922,6 +3926,27 @@ mod tests {
                 "ScrollDragEnd",
                 "ScrollEnd"
             ]
+        );
+    }
+
+    #[test]
+    fn a_jump_out_of_a_glide_reports_only_where_it_goes() {
+        let host = TestHost::new(scroll_state((300.0, 5000.0), false));
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -50.0));
+        drag_end(&host, 0.0, -2000.0);
+        host.tick(50.0);
+        host.log.take();
+        // The core takes an offset with the jump's count for the jump's own.
+        let to = Command::ScrollTo {
+            x: Points(0.0),
+            y: Points(4000.0),
+            animated: false,
+        };
+        command(&host, &to);
+        assert_eq!(
+            host.log.take(),
+            ["MomentumEnd", "scroll 0 4000", "ScrollEnd"]
         );
     }
 
