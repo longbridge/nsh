@@ -37,6 +37,9 @@ pub(crate) struct UpdaterConfig {
     pub(crate) channels: std::collections::BTreeMap<String, String>,
     /// The manifests' Ed25519 key (`nsh keygen`'s `.pub`).
     pub(crate) public_key: Option<String>,
+    /// Ids the app had before: apps installed under them update to this one.
+    #[serde(default)]
+    pub(crate) replaces: Vec<String>,
     /// Signed packages of the app's code the app runs over the air.
     pub(crate) packages: Option<PackagesConfig>,
 }
@@ -178,17 +181,20 @@ pub(crate) const SHIPPED_EXTENSIONS: &str = "extensions";
 /// Adds the configuration to the package's assets, where `nsh/updater` reads
 /// it on every platform, and the extension packages the app ships
 /// ([`SHIPPED_EXTENSIONS`] in `dir`, its `nsh.json`'s directory), each
-/// checked as the app will check it.
+/// checked as the app will check it. `manifest_id` is `nsh.json`'s id, which
+/// the app's manifests carry, when the package may have another (`id`).
 pub(crate) fn add_config(
     config: &AppConfig,
     id: &str,
+    manifest_id: Option<&str>,
     dir: &Path,
     out: &Path,
     built: &mut crate::build::Built,
 ) -> anyhow::Result<()> {
-    let Some(runtime) = runtime_config(config, id)? else {
+    let Some(mut runtime) = runtime_config(config, id)? else {
         return Ok(());
     };
+    runtime.manifest_id = manifest_id.filter(|m| *m != id).map(str::to_owned);
     fs::create_dir_all(out)?;
     let source = out.join(format!(".{CONFIG_ASSET}"));
     fs::write(&source, serde_json::to_vec(&runtime)?)?;
@@ -384,6 +390,7 @@ pub(crate) struct ManifestOptions<'a> {
     pub(crate) previous: &'a [PathBuf],
     pub(crate) previous_packages: &'a [PathBuf],
     pub(crate) base_url: Option<&'a str>,
+    pub(crate) channel: Option<&'a str>,
     pub(crate) out: &'a Path,
 }
 
@@ -681,6 +688,25 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
     let Some(runtime) = runtime_config(&config, &id)? else {
         bail!("nsh.json has no \"updater\"");
     };
+    if let Some(channel) = options.channel
+        && !runtime.channels.contains_key(channel)
+    {
+        let names: Vec<&str> = runtime.channels.keys().map(String::as_str).collect();
+        bail!(
+            "--channel {channel}: nsh.json's updater.channels has {}",
+            if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.join(", ")
+            }
+        );
+    }
+    if options.channel.is_some() && options.package.is_some() {
+        ui::warn(
+            "--package with --channel: apps look for packages (checkForPackage) in the default \
+             source only, which does not take this manifest",
+        );
+    }
     let version = version(&config);
     if let Some(warning) = drifting_urls(runtime.github.as_deref(), options.base_url) {
         ui::warn(warning);
@@ -763,6 +789,12 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
     }
     let mut manifest = Manifest::default();
     manifest.id = id;
+    manifest.replaces = config
+        .updater
+        .as_ref()
+        .map(|updater| updater.replaces.clone())
+        .unwrap_or_default();
+    manifest.channel = options.channel.map(str::to_owned);
     manifest.version = version.to_owned();
     manifest.notes = notes;
     manifest.localized_notes = localized_notes;
@@ -1032,6 +1064,7 @@ mod tests {
             previous: &[],
             previous_packages: &[],
             base_url: Some("https://github.com/owner/repo/releases/download/v1.3.0"),
+            channel: None,
             out: &out,
         })
         .unwrap();
@@ -1053,6 +1086,111 @@ mod tests {
             written.platforms.get("android").unwrap().url,
             "https://play.google.com/store/apps/details?id=com.example.app"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A manifest names the ids `nsh.json` says it replaces and the channel
+    /// it was made for, which installed apps check; without them it is what
+    /// it was before.
+    #[test]
+    fn a_manifest_says_what_it_replaces_and_its_channel() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-channel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("App.tsx"), "export default () => null;").unwrap();
+        let secret = nsh_package::SecretKey::generate().unwrap();
+        let key = dir.join("update.secret");
+        fs::write(&key, secret.to_base64()).unwrap();
+        let nsh_json = |id: &str, replaces: &str| {
+            let text = format!(
+                r#"{{ "id": "{id}", "version": "1.3.0", "updater": {{
+                    "url": "https://x.dev/latest.json", "publicKey": "{}", {replaces}
+                    "channels": {{ "beta": "https://x.dev/beta/latest.json" }} }} }}"#,
+                secret.public().to_base64()
+            );
+            fs::write(dir.join("nsh.json"), &text).unwrap();
+            serde_json::from_str::<AppConfig>(&text).unwrap()
+        };
+        let links = ["ios=https://apps.apple.com/app/id1".to_owned()];
+        let out = dir.join("out");
+        let write = |channel: Option<&str>| {
+            manifest(ManifestOptions {
+                archives: &[],
+                package: None,
+                entry: &dir,
+                key: Some(&key),
+                notes: &[],
+                links: &links,
+                previous: &[],
+                previous_packages: &[],
+                base_url: None,
+                channel,
+                out: &out,
+            })
+        };
+        let read = || {
+            (
+                fs::read(out.join(MANIFEST)).unwrap(),
+                fs::read(out.join(SIGNATURE)).unwrap(),
+            )
+        };
+
+        let old = nsh_json("com.acme.old", "");
+        let mut installed = runtime_config(&old, "com.acme.old").unwrap().unwrap();
+        installed.version = "1.2.0".into();
+        write(None).unwrap();
+        let (bytes, signature) = read();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(
+            !text.contains("replaces") && !text.contains("channel"),
+            "{text}"
+        );
+        let offers = |config: &Config, bytes: &[u8], signature: &[u8]| {
+            config
+                .check(bytes, Some(signature), "ios")
+                .map(|a| a.is_some())
+        };
+        assert!(offers(&installed, &bytes, &signature).unwrap());
+
+        write(Some("beta")).unwrap();
+        let (bytes, signature) = read();
+        assert!(offers(&installed, &bytes, &signature).is_err());
+        let beta = installed.channel("beta").unwrap();
+        assert!(offers(&beta, &bytes, &signature).unwrap());
+        let error = write(Some("nightly")).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "--channel nightly: nsh.json's updater.channels has beta"
+        );
+
+        nsh_json("com.acme.new", "");
+        write(None).unwrap();
+        let (bytes, signature) = read();
+        assert!(offers(&installed, &bytes, &signature).is_err());
+        nsh_json("com.acme.new", r#""replaces": ["com.acme.old"],"#);
+        write(None).unwrap();
+        let (bytes, signature) = read();
+        assert!(offers(&installed, &bytes, &signature).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The package says which id its manifests carry only when it has
+    /// another itself.
+    #[test]
+    fn a_package_with_another_id_keeps_the_id_of_its_manifests() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{ "version": "1.0.0", "updater": { "github": "a/b" } }"#)
+                .unwrap();
+        let dir = std::env::temp_dir().join(format!("nsh-updater-id-{}", std::process::id()));
+        let shipped = |id: &str| {
+            let mut built = crate::build::rust_root();
+            add_config(&config, id, Some("com.acme.my-app"), &dir, &dir, &mut built).unwrap();
+            Config::parse(&fs::read(&built.assets[0].source).unwrap()).unwrap()
+        };
+        assert_eq!(shipped("com.acme.my-app").manifest_id, None);
+        let android = shipped("com.acme.my_app");
+        assert_eq!(android.id, "com.acme.my_app");
+        assert_eq!(android.manifest_id.as_deref(), Some("com.acme.my-app"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1147,6 +1285,7 @@ mod tests {
             previous: &[],
             previous_packages: &[],
             base_url: Some("https://x.dev/r"),
+            channel: None,
             out: &out,
         };
         let delta = write_delta(&old, "1.0.0", &new, &bytes, &options)
@@ -1331,6 +1470,7 @@ mod tests {
             previous: &[],
             previous_packages: &[],
             base_url: Some("https://x.dev/r"),
+            channel: None,
             out: &out,
         };
         let mut names = Vec::new();
