@@ -18,7 +18,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Read as _,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -373,27 +373,17 @@ impl Fetch for Net {
             Origin::Git { url, .. } => {
                 let commit = candidate.commit.as_deref().context("a commit")?;
                 let repo = self.repository_with(url, commit)?;
-                let mut child = Command::new("git")
+                let mut archive = Command::new("git");
+                archive
                     .arg("-C")
                     .arg(&repo)
                     .args(["archive", "--format=tar", commit])
                     .args(&paths)
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .context("running git")?;
-                let stdout = child.stdout.take().expect("piped");
-                let unpacked = tar::Archive::new(stdout).unpack(&tmp);
-                let output = child.wait_with_output()?;
-                if !output.status.success() {
+                    .env("GIT_TERMINAL_PROMPT", "0");
+                if let Err(error) = unpack_output(&mut archive, &tmp) {
                     let _ = fs::remove_dir_all(&tmp);
-                    bail!(
-                        "git archive {commit}: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
+                    return Err(error.context(format!("git archive {commit} of {url}")));
                 }
-                unpacked.with_context(|| format!("unpacking {url} at {commit}"))?;
                 tmp.clone()
             }
             Origin::Path(_) => bail!("a directory is not installed"),
@@ -651,6 +641,40 @@ pub(crate) fn tag_version(tag: &str) -> Option<semver::Version> {
     semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
+/// Unpacks the tar `command` writes into `dir` as it comes.
+fn unpack_output(command: &mut Command, dir: &Path) -> anyhow::Result<()> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running git")?;
+    let stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let mut said = Vec::new();
+    // Both at once: it waits where either pipe is full.
+    let unpacked = std::thread::scope(|scope| {
+        scope.spawn(|| stderr.read_to_end(&mut said));
+        unpack_to_end(stdout, dir)
+    });
+    let status = child.wait()?;
+    let said = String::from_utf8_lossy(&said);
+    match unpacked {
+        Ok(()) if status.success() => Ok(()),
+        Ok(()) => bail!("{status}: {}", said.trim()),
+        // Not reading on ends the command too, with nothing to say.
+        Err(error) if said.trim().is_empty() => Err(error).context("unpacking it"),
+        Err(error) => bail!("{} (unpacking it: {error})", said.trim()),
+    }
+}
+
+/// Unpacks the tar `from` into `dir` and reads on to the end of `from`: `tar`
+/// stops at the archive's end marker, and `git archive` may still be writing
+/// the padding after it. Closing its pipe there would kill it.
+fn unpack_to_end(mut from: impl io::Read, dir: &Path) -> io::Result<()> {
+    tar::Archive::new(&mut from).unpack(dir)?;
+    io::copy(&mut from, &mut io::sink()).map(drop)
+}
+
 /// `sha256-<hex>` of `bytes`.
 fn checksum(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -717,6 +741,58 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].checksum.as_deref(), Some("sha256-aa"));
         assert!(list[1].yanked);
+    }
+
+    /// A tar of one file, `nsh.json`, padded to 10 KiB as `git archive` does.
+    fn padded_tar() -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, "nsh.json", &b"{}\n"[..])
+            .unwrap();
+        let mut tar = tar.into_inner().unwrap();
+        tar.resize(10 * 1024, 0);
+        tar
+    }
+
+    #[test]
+    fn a_tar_is_read_to_its_end() {
+        let dir = std::env::temp_dir().join(format!("nsh-fetch-tar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tar = padded_tar();
+        let mut from = &tar[..];
+        unpack_to_end(&mut from, &dir).unwrap();
+        assert_eq!(from.len(), 0, "left unread");
+        assert_eq!(fs::read(dir.join("nsh.json")).unwrap(), b"{}\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_command_says_is_read_as_its_tar_is_unpacked() {
+        let dir = std::env::temp_dir().join(format!("nsh-fetch-said-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.tar"), padded_tar()).unwrap();
+        let run = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).current_dir(&dir);
+            unpack_output(&mut command, &dir.join("out")).map_err(|e| format!("{e:#}"))
+        };
+        // More than a pipe holds, before the tar and after it.
+        let much = "head -c 2097152 /dev/zero >&2";
+        run(&format!("{much}; cat a.tar; {much}")).unwrap();
+        assert_eq!(fs::read(dir.join("out/nsh.json")).unwrap(), b"{}\n");
+        // A failure says why, or how it ended.
+        assert_eq!(
+            run("echo no such commit >&2; exit 3").unwrap_err(),
+            "exit status: 3: no such commit"
+        );
+        assert_eq!(run("exit 3").unwrap_err(), "exit status: 3: ");
+        let error = run("head -c 1024 /dev/urandom").unwrap_err();
+        assert!(error.starts_with("unpacking it: "), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
