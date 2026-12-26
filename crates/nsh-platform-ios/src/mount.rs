@@ -521,6 +521,36 @@ fn set_pan(view: &UIView, shift: CGFloat, motion: KeyboardMotion, mtm: MainThrea
     });
 }
 
+/// `rect` with the margin an input, or its caret, keeps from the keyboard.
+fn with_keyboard_margin(rect: CGRect) -> CGRect {
+    let margin = 12.0;
+    CGRect::new(
+        CGPoint::new(rect.origin.x, rect.origin.y - margin),
+        CGSize::new(rect.size.width, rect.size.height + 2.0 * margin),
+    )
+}
+
+/// The part of `input`'s caret that its box shows, in the coordinates of
+/// [`Input::view`]. None while text is selected (the end that moves may be
+/// the other one), where the input has scrolled the caret away, and for an
+/// editor's sink, whose editor scrolls to the caret it draws.
+fn shown_caret(input: &Input) -> Option<CGRect> {
+    let editor = input.editor_view();
+    if input.is_sink() || crate::input::selection(editor).is_none_or(|(a, b)| a != b) {
+        return None;
+    }
+    let caret = crate::input::caret(editor)?;
+    let shown = editor.frame();
+    let top = CGFloat::from(caret.top().0).max(shown.origin.y);
+    let bottom = CGFloat::from(caret.bottom().0).min(shown.origin.y + shown.size.height);
+    (top < bottom).then(|| {
+        CGRect::new(
+            CGPoint::new(caret.left().0.into(), top),
+            CGSize::new(caret.size.width.0.into(), bottom - top),
+        )
+    })
+}
+
 /// Sets the bottom inset of `scroll`'s content to `bottom` and of its
 /// vertical indicator to `indicator` (the app's own insets plus the room
 /// kept for the keyboard), and scrolls `reveal` (a rectangle in its
@@ -817,6 +847,9 @@ pub(crate) struct Mounter {
     mac_idiom: bool,
     /// The focused input.
     focused: Option<NodeId>,
+    /// Where the scroll view around the focused input last followed its
+    /// caret to ([`Mounter::follow_caret`]).
+    followed_caret: Cell<Option<(NodeId, CGRect)>>,
     /// Height of the software keyboard over the surface.
     keyboard: f32,
     /// How the keyboard last moved (`LayoutCurve::Keyboard`).
@@ -1052,6 +1085,7 @@ impl Mounter {
             mac_idiom: UIDevice::currentDevice(mtm).userInterfaceIdiom()
                 == UIUserInterfaceIdiom::Mac,
             focused: None,
+            followed_caret: Cell::new(None),
             keyboard: 0.0,
             keyboard_motion: KeyboardMotion {
                 start: f64::NEG_INFINITY,
@@ -1383,8 +1417,9 @@ impl Mounter {
         }
     }
 
-    /// Reports the focused input's caret if the batch moved it (the input
-    /// was laid out again: its text wraps elsewhere).
+    /// Follows the focused input's caret if the batch moved it (the input
+    /// was laid out again: it grew with its text, or the text wraps
+    /// elsewhere): keeps it in view and reports it.
     fn focused_caret_moved(&self) {
         let Some(id) = self.focused else { return };
         let Some(Slot {
@@ -1395,16 +1430,48 @@ impl Mounter {
         else {
             return;
         };
-        if !events.contains(EventKind::CaretMove) {
+        let listens = events.contains(EventKind::CaretMove);
+        if !listens && self.scroll_around(id).is_none() {
             return;
         }
         let view = input.editor_view();
         view.layoutIfNeeded();
-        let Some(caret) = crate::input::caret(view) else {
+        self.follow_caret(id);
+        if listens
+            && let Some(caret) = crate::input::caret(view)
+            && crate::input::caret_changed(view, caret)
+        {
+            self.input_event(id, EventKind::CaretMove, EventPayload::caret(caret));
+        }
+    }
+
+    /// Scrolls the scroll view around the focused input `id`, if any, to
+    /// the caret when it moved in what the input shows: the user typed or
+    /// put it elsewhere, or the input grew with its text. A text area
+    /// scrolls to its caret itself, but one as tall as its text has nothing
+    /// to scroll. The user scrolling the text area moves the caret too: the
+    /// page stays then.
+    pub(crate) fn follow_caret(&self, id: NodeId) {
+        if self.focused != Some(id) {
+            return;
+        }
+        let (Some(Native::Input(input)), Some((_, scroll))) =
+            (self.slot(id).map(|s| &s.native), self.scroll_around(id))
+        else {
             return;
         };
-        if crate::input::caret_changed(view, caret) {
-            self.input_event(id, EventKind::CaretMove, EventPayload::caret(caret));
+        let caret = shown_caret(input);
+        let shown = caret.map(|caret| (id, caret));
+        if self.followed_caret.replace(shown) == shown {
+            return;
+        }
+        let scrolled = (input.editor_view().downcast_ref::<UIScrollView>())
+            .is_some_and(|area| area.isDragging() || area.isDecelerating());
+        if let Some(caret) = caret
+            && !scrolled
+        {
+            let caret = input.view().convertRect_toView(caret, Some(&scroll));
+            scroll.scrollRectToVisible_animated(with_keyboard_margin(caret), false);
         }
     }
 
@@ -3368,11 +3435,16 @@ impl Mounter {
             }) => {
                 let editor = input.editor_view();
                 let rect = editor.convertRect_toView(editor.bounds(), Some(&scroll));
-                let margin = 12.0;
-                Some(CGRect::new(
-                    CGPoint::new(rect.origin.x, rect.origin.y - margin),
-                    CGSize::new(rect.size.width, rect.size.height + 2.0 * margin),
-                ))
+                let rect = with_keyboard_margin(rect);
+                let insets = scroll.adjustedContentInset();
+                let kept = insets.top + insets.bottom - scroll.contentInset().bottom;
+                let room = frame.size.height - kept - base - covered;
+                // One taller than what the keyboard leaves shows its caret.
+                let caret = (rect.size.height > room)
+                    .then(|| shown_caret(input))
+                    .flatten()
+                    .map(|caret| input.view().convertRect_toView(caret, Some(&scroll)));
+                Some(caret.map_or(rect, with_keyboard_margin))
             }
             _ => None,
         };
