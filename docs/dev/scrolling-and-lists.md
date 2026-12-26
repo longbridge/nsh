@@ -67,7 +67,8 @@
   while it shows, so a hidden one never takes clicks from the content under it, #5209). `scrollbar={false}` hides the
   indicator on either axis (the platforms' `scroll::config`; on the web `barShown`, in the desktop idiom): a mouse
   without a horizontal wheel moves a horizontal view with Shift + wheel, with the vertical wheel where nothing
-  around it scrolls vertically (`scroll_target`), and with the keys. A notched wheel moves as the platform's (at once
+  around it scrolls vertically (`scroll_target`), and with the keys, which pick their view as a wheel does
+  (`key_scroll_view`). A notched wheel moves as the platform's (at once
   on macOS and Linux, a short glide on Windows) unless the view sets `smoothWheel`: then each notch glides on
   Chromium's curve (`nsh_core::scroll::wheel_glide`; `wheel_smooth` for the shared backends, macOS's `scroll.rs` for
   its own), a run of notches one motion, except where notches step through snap points or pages, zoom, or the system
