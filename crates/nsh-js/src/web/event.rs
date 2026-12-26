@@ -132,16 +132,35 @@ fn target<'a>(cx: Ctx, v: Raw) -> R<std::cell::RefMut<'a, Target>> {
 }
 
 /// `performance.now()`.
-fn now(cx: Ctx) -> f64 {
+fn now(cx: Ctx) -> R<f64> {
     let g = js::global(cx);
-    js::get(cx, g.raw(), "performance")
+    match js::get(cx, g.raw(), "performance")
         .and_then(|p| js::invoke(cx, p.raw(), "now", &[]))
         .and_then(|n| js::to_number(cx, n.raw()))
-        .unwrap_or(0.0)
+    {
+        Ok(t) => Ok(t),
+        Err(js::Throw) => {
+            // Clear catchable exceptions so `new Event()` does not leave a
+            // dangling QuickJS exception on `cx`, but preserve uncatchable
+            // runtime interrupts.
+            let e = js::take_exception(cx);
+            // SAFETY: live value; check whether the exception is uncatchable.
+            if unsafe { rquickjs::qjs::JS_IsUncatchableError(e.raw()) } {
+                return Err(js::throw(cx, e));
+            }
+            Ok(0.0)
+        }
+    }
 }
 
-fn new_event_data(cx: Ctx, kind: String, bubbles: bool, cancelable: bool, composed: bool) -> Event {
-    Event {
+fn new_event_data(
+    cx: Ctx,
+    kind: String,
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+) -> R<Event> {
+    Ok(Event {
         kind,
         bubbles,
         cancelable,
@@ -155,9 +174,9 @@ fn new_event_data(cx: Ctx, kind: String, bubbles: bool, cancelable: bool, compos
         phase: 0,
         target: V::null(),
         current_target: V::null(),
-        time: now(cx),
+        time: now(cx)?,
         detail: V::null(),
-    }
+    })
 }
 
 /// An `EventInit`'s flags.
@@ -179,7 +198,7 @@ native!(
         }
         let kind = js::to_string(cx, args.get(0))?;
         let (bubbles, cancelable, composed) = event_init(cx, args.get(1))?;
-        let data = new_event_data(cx, kind, bubbles, cancelable, composed);
+        let data = new_event_data(cx, kind, bubbles, cancelable, composed)?;
         instance(cx, this, Class::Event, data)
     }
 );
@@ -192,7 +211,7 @@ native!(
         let kind = js::to_string(cx, args.get(0))?;
         let init = args.get(1);
         let (bubbles, cancelable, composed) = event_init(cx, init)?;
-        let mut data = new_event_data(cx, kind, bubbles, cancelable, composed);
+        let mut data = new_event_data(cx, kind, bubbles, cancelable, composed)?;
         if js::is_object(init) {
             data.detail = js::get(cx, init, "detail")?;
             if data.detail.is_undefined() {
@@ -535,7 +554,7 @@ pub(crate) fn fire(cx: Ctx, target_obj: Raw, kind: &str) -> R<bool> {
 /// A new trusted event `kind`, not dispatched yet.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn trusted(cx: Ctx, kind: &str) -> R<V> {
-    let mut data = new_event_data(cx, kind.to_owned(), false, false, false);
+    let mut data = new_event_data(cx, kind.to_owned(), false, false, false)?;
     data.trusted = true;
     instance(cx, js::UNDEFINED, Class::Event, data)
 }

@@ -2906,7 +2906,7 @@ impl Agent {
         layout.clipped = scrollers.iter().any(|&(scroller, _)| {
             self.native
                 .layout_bounds(scroller)
-                .is_some_and(|b| b.intersect(&bounds) != bounds)
+                .is_some_and(|b| crate::screen::cuts(&b, &bounds))
         });
         Ok(Some(layout))
     }
