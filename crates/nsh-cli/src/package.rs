@@ -1684,7 +1684,8 @@ impl AppConfig {
     /// A PNG as it is, an SVG rasterized into `dir` (`.nsh`), or an Icon
     /// Composer document: an `.icns` for AppKit, the document itself for iOS.
     /// Every reader of `nsh.json` `"icon"` goes through this (or
-    /// [`AppConfig::svg_icon_png`]), so an SVG works wherever a PNG does.
+    /// [`AppConfig::svg_icon_png`], or [`render_svg_icon`] for Android's
+    /// layers), so an SVG works wherever a PNG does.
     pub(crate) fn icon_file(
         &self,
         target: PackageTarget,
@@ -1723,16 +1724,10 @@ impl AppConfig {
         target: PackageTarget,
         dir: &Path,
     ) -> anyhow::Result<Option<PathBuf>> {
-        let Some(source) = self.icon(target).filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
-        }) else {
+        let Some(source) = self.icon(target).filter(|path| is_svg(path)) else {
             return Ok(None);
         };
-        let image = render_package_svg(
-            &fs::read(source).with_context(|| format!("read {}", source.display()))?,
-        )
-        .with_context(|| format!("rasterize app icon {}", source.display()))?;
+        let image = render_svg_icon(source)?;
         fs::create_dir_all(dir)?;
         let path = dir.join(format!("icon-{}.png", format!("{target:?}").to_lowercase()));
         let mut file =
@@ -2496,6 +2491,18 @@ impl Drop for PackageIconPng {
     }
 }
 
+/// Whether an icon's file is an SVG, by its name.
+pub(crate) fn is_svg(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+}
+
+/// The SVG icon at `path`, drawn 1024 pixels a side.
+pub(crate) fn render_svg_icon(path: &Path) -> anyhow::Result<image::RgbaImage> {
+    render_package_svg(&fs::read(path).with_context(|| format!("read {}", path.display()))?)
+        .with_context(|| format!("rasterize app icon {}", path.display()))
+}
+
 // Draw on the square canvas the packagers expect, without stretching the
 // artwork. The renderer returns premultiplied RGBA, but PNG stores straight
 // alpha; don't darken translucent edges when the platform reads it back.
@@ -2526,7 +2533,8 @@ fn render_package_svg(bytes: &[u8]) -> anyhow::Result<image::RgbaImage> {
 }
 
 /// Checks the selected target's icon and rasterizes SVGs. Existing PNGs
-/// and Android adaptive layers still go to their original packagers.
+/// go to their original packagers, as Android's adaptive layers do, SVGs
+/// included.
 fn prepare_package_icon(
     config: &mut AppConfig,
     target: PackageTarget,
