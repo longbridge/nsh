@@ -5879,6 +5879,22 @@ mod tests {
             )
     }
 
+    /// Where the scroll view `selector` names is along its axis.
+    fn offset(app: &Headless, selector: &str) -> Points {
+        let Pick::One(id) = app
+            .screen()
+            .scroll_view(&Selector::parse(selector).unwrap())
+        else {
+            panic!("one {selector}");
+        };
+        let scroll = app.screen().scroll(id).unwrap();
+        if scroll.horizontal {
+            scroll.x
+        } else {
+            scroll.y
+        }
+    }
+
     #[test]
     fn a_content_inset_is_room_to_scroll_into() {
         let start = |os| {
@@ -5905,8 +5921,8 @@ mod tests {
         ] {
             let mut app = start(os);
             // The content starts after the room before it.
-            app.wait_for(&format!("Card at {card}")).unwrap();
-            app.wait_for(&format!("List at {list}")).unwrap();
+            assert_eq!(offset(&app, "id:card"), px(card), "{os:?}");
+            assert_eq!(offset(&app, "id:list"), px(list), "{os:?}");
             assert_eq!(first_row(&app), px(40.0), "{os:?}");
             app.scroll("id:card", px(80.0)).unwrap();
             app.wait_for(&format!("Card at {}", card + 80.0)).unwrap();
@@ -5971,19 +5987,28 @@ mod tests {
             config.environment.os = os;
             let mut app = Headless::start(config).unwrap();
             app.first_render().unwrap();
-            let at = |app: &mut Headless, y: f32| app.wait_for(&format!("At {y}")).unwrap();
-            at(&mut app, small);
+            // Where the page is, and the offset `onScroll` told last.
+            let at = |app: &mut Headless, y: f32, told: f32| {
+                app.settle();
+                assert_eq!(offset(app, "id:page"), px(y), "{os:?}");
+                assert!(app.shows(&format!("At {told}")), "{os:?}: {told}");
+            };
+            // UIKit tells of an offset it moves; elsewhere the next scroll
+            // does.
+            let ios = |moved: f32, last: f32| if os == Os::Ios { moved } else { last };
+            at(&mut app, small, ios(small, 0.0));
             // A page at its start stays there.
             app.press("Header").unwrap();
-            at(&mut app, grown);
+            at(&mut app, grown, ios(grown, 0.0));
             app.press("Header").unwrap();
-            at(&mut app, small);
+            at(&mut app, small, ios(small, 0.0));
             app.scroll("id:page", px(140.0)).unwrap();
-            at(&mut app, small + 140.0);
+            let scrolled = small + 140.0;
+            at(&mut app, scrolled, scrolled);
             app.press("Header").unwrap();
-            at(&mut app, then);
+            at(&mut app, then, scrolled);
             app.press("Header").unwrap();
-            at(&mut app, small + 140.0);
+            at(&mut app, scrolled, scrolled);
         }
     }
 

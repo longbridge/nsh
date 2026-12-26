@@ -199,6 +199,9 @@ pub struct Screen {
     /// content's new end), whose offset the engine is told
     /// ([`Screen::take_scrolled`]), as a platform reports it.
     scrolled: Vec<NodeId>,
+    /// Scroll views whose content, viewport or `contentInset` the batch
+    /// being applied changed ([`Screen::pull_back`]).
+    resized: Vec<NodeId>,
     /// Screens a back popped natively, until the app removes them.
     popped: HashSet<NodeId>,
     /// Modals a back closed natively, until the app removes them.
@@ -803,6 +806,9 @@ impl Screen {
         for item in &batch.items {
             self.apply_item(item);
         }
+        for id in std::mem::take(&mut self.resized) {
+            self.pull_back(id);
+        }
         self.place_headers();
         self.auto_focus();
     }
@@ -942,8 +948,11 @@ impl Screen {
                 view.sheet = SheetState::configured(view.sheet.take(), config);
             }
             MountItem::Frame { id, frame } => {
-                self.nodes.entry(*id).or_default().frame = *frame;
-                self.pull_back(*id);
+                let view = self.nodes.entry(*id).or_default();
+                view.frame = *frame;
+                if view.scroll.is_some() {
+                    self.resized.push(*id);
+                }
             }
             MountItem::ViewStyle { id, style } => {
                 let view = self.nodes.entry(*id).or_default();
@@ -968,6 +977,7 @@ impl Screen {
                     scroll.behavior = (**behavior).clone();
                 }
                 self.start_moved(*id, start);
+                self.resized.push(*id);
             }
             MountItem::Events { id, events } => self.nodes.entry(*id).or_default().events = *events,
             MountItem::ViewProps { id, props } => {
@@ -1082,7 +1092,7 @@ impl Screen {
                 if let Some(scroll) = self.scroll_mut(*id) {
                     scroll.content = Some(*size);
                 }
-                self.pull_back(*id);
+                self.resized.push(*id);
             }
             MountItem::StickyCells { id, cells } => {
                 if let Some(scroll) = self.scroll_mut(*id) {
@@ -4786,31 +4796,34 @@ impl Screen {
     /// Scroll view `id`'s `contentInset` changed, its first offset having
     /// been `was`. One at its start stays there; any other, a pulled one
     /// included, stays as far from it as it was, its content moving with the
-    /// room before it, or keeps its offset, as UIKit's do.
+    /// room before it, or keeps its offset, as UIKit's do. UIKit reports an
+    /// offset it moves; the others tell the new one with the next scroll.
     fn start_moved(&mut self, id: NodeId, was: Points) {
         let (start, _) = self.scroll_range(id);
-        let keeps = self.os == Some(Os::Ios);
-        if start != was
-            && let Some(scroll) = self.scroll_mut(id)
-        {
-            let at = if scroll.horizontal {
-                &mut scroll.x
-            } else {
-                &mut scroll.y
-            };
-            if !keeps || *at == was {
-                *at += start - was;
-                self.moved(id);
-            }
+        let ios = self.os == Some(Os::Ios);
+        let Some(scroll) = self.scroll_mut(id).filter(|_| start != was) else {
+            return;
+        };
+        let at = if scroll.horizontal {
+            &mut scroll.x
+        } else {
+            &mut scroll.y
+        };
+        if !ios {
+            *at += start - was;
+        } else if *at == was {
+            *at = start;
+            self.moved(id);
         }
-        self.pull_back(id);
     }
 
-    /// Scroll view `id`'s content or viewport changed: an offset past the
-    /// new end comes back to it and is reported, as the platforms' scroll
-    /// views do (UIKit adjusts the offset as the content size changes, the
-    /// desktops clamp what they report), so the rows that remain show. A
-    /// pull past the start is the finger's and stays.
+    /// Scroll view `id`'s content, viewport or `contentInset` changed: an
+    /// offset past the new end comes back to it and is reported, as the
+    /// platforms' scroll views do (UIKit adjusts the offset as the content
+    /// size changes, the desktops clamp what they report), so the rows that
+    /// remain show. Once the whole batch is applied: what takes room from the
+    /// end may come with content that adds as much. A pull past the start is
+    /// the finger's and stays.
     fn pull_back(&mut self, id: NodeId) {
         let (_, end) = self.scroll_range(id);
         let Some(scroll) = self.scroll_mut(id) else {
@@ -5938,6 +5951,41 @@ mod tests {
         screen.apply(&batch(vec![content(2000.0)]));
         assert_eq!(screen.scroll(2).unwrap().y, Points(-40.0));
         assert!(screen.take_scrolled().is_empty());
+    }
+
+    #[test]
+    fn room_taken_from_the_end_may_come_with_content() {
+        let below = |bottom: f32| MountItem::ScrollBehavior {
+            id: 2,
+            behavior: Box::new(nsh_core::ScrollBehavior {
+                content_inset: nsh_core::EdgeInsets {
+                    bottom: Points(bottom),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        };
+        let content = |height: f32| MountItem::ScrollContent {
+            id: 2,
+            size: Size::new(Points(390.0), Points(height)),
+        };
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Scroll),
+            frame(2, 0.0, 0.0, 390.0, 800.0),
+            below(40.0),
+            content(1000.0),
+        ]));
+        screen.scroll_mut(2).unwrap().y = Points(240.0);
+        // A row takes the place of the room, in one batch: still the end.
+        screen.apply(&batch(vec![below(0.0), content(1040.0)]));
+        assert_eq!(screen.scroll(2).unwrap().y, Points(240.0));
+        assert!(screen.take_scrolled().is_empty());
+        // The room goes alone.
+        screen.apply(&batch(vec![below(40.0), content(1000.0)]));
+        screen.apply(&batch(vec![below(0.0)]));
+        assert_eq!(screen.scroll(2).unwrap().y, Points(200.0));
+        assert_eq!(screen.take_scrolled(), [2]);
     }
 
     #[test]
