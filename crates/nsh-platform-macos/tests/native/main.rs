@@ -27,6 +27,8 @@ mod caret_report;
 #[cfg(target_os = "macos")]
 mod clamped_scroll;
 #[cfg(target_os = "macos")]
+mod closed_popup_coords;
+#[cfg(target_os = "macos")]
 mod component_focus;
 #[cfg(target_os = "macos")]
 mod cut_text;
@@ -280,6 +282,8 @@ fn main() {
         {
             if std::env::var_os("NSH_CARET_REPORT_CHECK_ONLY").is_some() {
                 caret_report::run();
+            } else if std::env::var_os("NSH_CLOSED_POPUP_COORDS_CHECK_ONLY").is_some() {
+                closed_popup_coords::run();
             } else if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
             } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
@@ -712,6 +716,7 @@ fn main() {
                 screen_density::run();
                 scroll_hover::run();
                 tooltip_hover::run();
+                closed_popup_coords::run();
                 cut_text::run();
                 tooltip_panel_reuse::run();
                 transition_hover::run();
