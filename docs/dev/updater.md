@@ -140,7 +140,11 @@ trusted paths and update configuration (`Bundle::updater_config`: `nsh/updater` 
 `nsh-updater.json`, never the package's), and its own declared capabilities granted at most what the shipped app
 declares (`Policy::granted`). Its assets are its own (extracted to `updates/packages/<id>/<identity>/assets`, by the
 package's identity, so a package compressed or not shares them; the other
-packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shellInfo()` is the installed app
+packages' are removed at launch).
+`nsh/updater` finds no configuration in a package the host opened itself (`Bundle::from_package` with no
+`updater_config`), nor in a bundle iOS `loadBundle(at:)` loads from outside the app bundle or Android `loadBundleFile`
+loads (an empty `updater_config`), and those never go through the launcher. A Rust host that loads a bundle from
+outside its own resources sets an empty `Bundle::updater_config` itself. `runningPackage()` is `Bundle::package`. `shellInfo()` is the installed app
 (its shell): the shipped `nsh-updater.json`'s `version` and `build` (what `nsh package` also wrote as the iOS
 `CFBundleShortVersionString` / `CFBundleVersion`), the runtime's crate version, and `UpdaterHost::runs_packages`.
 

@@ -377,9 +377,11 @@ pub struct Bundle {
     pub package: Option<Arc<PackageInfo>>,
     /// The update configuration `nsh/updater` reads (`nsh-updater.json`,
     /// as `nsh package` wrote it), from the installed app's own resources;
-    /// `None`: the file among the app's assets, if any. A packaged app
-    /// running a newer package of its code sets the shipped one
-    /// (`updates::launch`).
+    /// `None`: the file among the app's assets, if any, except for a signed
+    /// package ([`Bundle::package`]), whose assets are not the installed
+    /// app's; empty: none, whatever the assets hold (code a host loads from
+    /// outside its own resources). A packaged app running a newer package
+    /// of its code sets the shipped one (`updates::launch`).
     pub updater_config: Option<Arc<[u8]>>,
     /// Told how the app fares, while it has not proved it runs: a package
     /// of a packaged app's code running for the first time
@@ -1388,9 +1390,14 @@ const _: () = assert!(
 impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     fn config(&self) -> Option<Vec<u8>> {
         if let Some(config) = &self.config {
-            return Some(config.to_vec());
+            return (!config.is_empty()).then(|| config.to_vec());
         }
-        // Only a package has it; a dev server answers nothing for it.
+        // A package the host opened itself is not the installed app: it has
+        // nothing to update, whatever its assets hold.
+        if self.running.is_some() {
+            return None;
+        }
+        // Only a packaged app has it; a dev server answers nothing for it.
         self.assets.as_ref()?.read("asset:/nsh-updater.json").ok()
     }
 
@@ -8425,6 +8432,37 @@ mod updater_range_tests {
             events.push("unsatisfiable".into());
         }
         Ok((events, body))
+    }
+
+    #[test]
+    fn only_the_installed_app_names_its_updater_configuration() {
+        use nsh_core::runtime::UpdaterHost;
+        struct Own;
+        impl Assets for Own {
+            fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+                assert_eq!(uri, "asset:/nsh-updater.json");
+                Ok(b"assets".to_vec())
+            }
+        }
+        let (_, mut host) = host_with(|_| Vec::new());
+        host.assets = Some(Arc::new(Own));
+        assert_eq!(host.config().as_deref(), Some(&b"assets"[..]));
+        // Loaded from outside the host's resources: none.
+        host.config = Some(Arc::from(&b""[..]));
+        assert_eq!(host.config(), None);
+        // A package the host opened: none.
+        host.config = None;
+        host.running = Some(Arc::new(PackageInfo {
+            id: "com.example.mini".into(),
+            name: "Mini".into(),
+            version: "1.0.0".into(),
+            build: 1,
+            sha256: String::new(),
+        }));
+        assert_eq!(host.config(), None);
+        // A package of the installed app's code: the shipped one.
+        host.config = Some(Arc::from(&b"shipped"[..]));
+        assert_eq!(host.config().as_deref(), Some(&b"shipped"[..]));
     }
 
     #[test]
