@@ -2140,4 +2140,145 @@ mod as_drawing {
         assert!(matches!(drawing("<html/>"), Err(Error::Invalid(_))));
         assert!(drawing("not xml").is_err());
     }
+
+    /// A shared `userSpaceOnUse` `<clipPath>` referenced across `<use>` groups
+    /// is deduplicated via `Arc<[PathOp]>`, bounded by `MAX_STORED` and `MAX_REPLAYED`, and
+    /// accounted for by `drawings::cost()`.
+    #[test]
+    fn svg_drawing_dedups_and_bounds_shared_clip_path_ops_and_cache_cost() {
+        use std::sync::Arc;
+
+        use rustc_hash::FxHashSet;
+
+        use crate::canvas::PathOp;
+
+        let make_dag = |segments: usize, levels: usize| -> String {
+            let mut d = String::from("M0 0");
+            for i in 0..segments {
+                let x = (i % 10) + 1;
+                d.push_str(&format!(" L{x} 1"));
+            }
+            let mut defs = format!(
+                r##"<clipPath id="c"><path d="{d}"/></clipPath><g id="g0" clip-path="url(#c)"><rect width="5" height="5"/></g>"##
+            );
+            for level in 1..=levels {
+                let prev = level - 1;
+                defs.push_str(&format!(
+                    r##"<g id="g{level}"><use href="#g{prev}"/><use href="#g{prev}"/><use href="#g{prev}"/></g>"##
+                ));
+            }
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs>{defs}</defs><use href="#g{levels}"/></svg>"##
+            )
+        };
+
+        // 2,000 segments × 3^5 (243) groups = ~486k emitted PathOps:
+        // succeeds, deduplicates all 243 clips onto one shared `Arc<[PathOp]>`,
+        // and reports accurate cache cost charging that shared clip exactly once.
+        let within_cap = make_dag(2_000, 5);
+        let d = drawing(&within_cap).unwrap();
+        let baseline_small_clip = drawing(&make_dag(1, 5)).unwrap();
+        let clip_paths: Vec<_> = d
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Clip(Some(p), _) => Some(p),
+                _ => None,
+            })
+            .collect();
+        let baseline_clip_paths: Vec<_> = baseline_small_clip
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Clip(Some(p), _) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clip_paths.len(), 243);
+        assert_eq!(d.ops.len(), baseline_small_clip.ops.len());
+        assert_eq!(d.ops.capacity(), baseline_small_clip.ops.capacity());
+        let unique_ptrs: FxHashSet<usize> = clip_paths
+            .iter()
+            .map(|p| Arc::as_ptr(p) as *const () as usize)
+            .collect();
+        assert_eq!(
+            unique_ptrs.len(),
+            1,
+            "shared clipPath should share one Arc<[PathOp]>"
+        );
+        let expected_clip_delta =
+            (clip_paths[0].len() - baseline_clip_paths[0].len()) * std::mem::size_of::<PathOp>();
+        let cost_delta =
+            super::super::drawings::cost(&d) - super::super::drawings::cost(&baseline_small_clip);
+        assert_eq!(
+            cost_delta, expected_clip_delta,
+            "shared clipPath should be charged once in cache cost (delta {cost_delta} vs {expected_clip_delta})"
+        );
+
+        // A single large unshared path's `PathOp` storage is also counted in `cost()`.
+        let mut big_d = String::from("M0 0");
+        for i in 0..20_000 {
+            big_d.push_str(&format!(" L{} 1", (i % 10) + 1));
+        }
+        let single_big = drawing(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="{big_d}"/></svg>"##
+        ))
+        .unwrap();
+        let single_path_bytes = 20_001 * std::mem::size_of::<PathOp>();
+        let single_cost = super::super::drawings::cost(&single_big);
+        assert!(
+            single_cost >= single_path_bytes,
+            "cache cost {single_cost} must include path bytes {single_path_bytes}"
+        );
+
+        // 10,000 segments x 243 groups replay 2.43M PathOps but store one
+        // clip path: drawn. 40,000 segments replay 9.7M: refused.
+        assert!(drawing(&make_dag(10_000, 5)).is_ok());
+        let err = drawing(&make_dag(40_000, 5)).unwrap_err();
+        assert!(matches!(err, Error::TooManyNodes), "{err}");
+
+        // `<use>` copies a path's segments: 6,000 x 243 store 1.46M. A fill and
+        // a stroke share one copy, and a stretched radial gradient stores only
+        // the transformed one: 3,000 x 243 store 729k either way.
+        let copied = |segments: usize, paint: &str| {
+            let d = "l1 1-1 2".repeat(segments / 2);
+            let mut defs = format!(
+                r##"<radialGradient id="rg"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient><g id="g0"><path d="M0 0{d}" {paint}/></g>"##
+            );
+            for level in 1..=5 {
+                let used = format!(r##"<use href="#g{}"/>"##, level - 1).repeat(3);
+                defs.push_str(&format!(r##"<g id="g{level}">{used}</g>"##));
+            }
+            drawing(&format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs>{defs}</defs><use href="#g5"/></svg>"##
+            ))
+        };
+        assert!(matches!(
+            copied(6_000, r##"fill="red""##),
+            Err(Error::TooManyNodes)
+        ));
+        assert!(copied(3_000, r##"fill="red" stroke="black""##).is_ok());
+        assert!(copied(3_000, r##"fill="url(#rg)""##).is_ok());
+    }
+
+    /// A large document that repeats nothing is drawn, however many segments
+    /// it writes out: the limit on stored segments grows with its length.
+    #[test]
+    fn svg_drawing_keeps_large_documents_without_repeats() {
+        let line = format!(r##"<path d="M0 0{}"/>"##, "l1 1-1 2".repeat(1_000));
+        let map = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><g fill="red" stroke="black">{}</g></svg>"##,
+            line.repeat(600)
+        );
+        let stored: usize = drawing(&map)
+            .unwrap()
+            .ops
+            .iter()
+            .map(|op| match op {
+                CanvasOp::Fill(Some(p), _) => p.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(stored > 1 << 20, "{stored}");
+    }
 }
