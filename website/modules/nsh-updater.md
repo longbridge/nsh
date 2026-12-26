@@ -60,8 +60,9 @@ that the app is up to date or that the check failed. It resolves once the prompt
 never rejects.
 
 The menu item works at any time. While another check runs (the one at startup, on a slow network), the prompt waits for
-it and then checks; choosing the item again meanwhile gives one answer. While an update downloads or installs, the
-prompt's window comes back to the front, or an alert says that an update is in progress.
+it and then checks; choosing the item again meanwhile gives one answer, and the extra calls resolve at once. While an
+update downloads or installs, the prompt's window comes back to the front, or an alert says that an update is in
+progress.
 
 ```tsx
 promptForUpdate({ quiet: true }); // at startup

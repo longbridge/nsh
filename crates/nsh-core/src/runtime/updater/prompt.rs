@@ -5,7 +5,7 @@
 //! set installs with [`set_update_presenter`]: the core cannot draw it.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::Future,
     path::{Path, PathBuf},
     rc::Rc,
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AppUpdate, UpdateProgress, native};
 use crate::{
-    element::{JsError, JsObject, Local, System},
+    element::{JsError, JsObject, Local, Locals, System},
     ops::{AlertDialogRequest, DialogButton, DialogButtonStyle},
     platform::{Idiom, Os},
 };
@@ -72,10 +72,18 @@ impl UpdatePromptOptions {
 /// spawn(prompt_for_update(UpdatePromptOptions::default()));
 /// ```
 pub fn prompt_for_update(options: UpdatePromptOptions) -> impl Future<Output = ()> + 'static {
-    let mut sys = System::default().with_updater(crate::element::updater_host());
+    // One state for the app's Rust prompts, as a VM's calls share theirs.
+    let locals = crate::element::global::<RustLocals>().with_untracked(|l| l.0.clone());
+    let mut sys = System::default()
+        .with_updater(crate::element::updater_host())
+        .with_locals(locals);
     sys.data_dir = crate::element::data_dir();
     run(sys, options)
 }
+
+/// The state [`prompt_for_update`]'s calls share.
+#[derive(Default)]
+struct RustLocals(Locals);
 
 /// What shows the prompt's window: `nsh-base`'s.
 type Presenter = Rc<dyn Fn(&UpdatePrompt) -> bool>;
@@ -182,59 +190,55 @@ fn message(e: JsError) -> String {
     }
 }
 
-/// The VM's prompts that have not ended.
+/// The app's prompts that have not ended.
 #[derive(Default)]
 struct Prompts {
-    /// Those that check now: their channel and whether they are quiet.
-    checking: RefCell<Vec<(Option<String>, bool)>>,
+    checking: RefCell<Vec<Rc<Checking>>>,
     /// The one whose update downloads or installs.
     updating: RefCell<Option<UpdatePrompt>>,
 }
 
 impl Local for Prompts {}
 
-/// A prompt that checks, until dropped.
+/// What a prompt that checks was asked.
 struct Checking {
-    prompts: Rc<Prompts>,
     channel: Option<String>,
     quiet: bool,
+    /// The user asked for this quiet check meanwhile: their own prompt
+    /// shows what there is.
+    superseded: Cell<bool>,
 }
 
-impl Checking {
+/// A prompt that checks, until dropped.
+struct Check(Rc<Prompts>, Rc<Checking>);
+
+impl Check {
     /// `None` when another prompt already checks `channel` and tells the
     /// user at least as much: one answer is enough, however often the user
     /// chose the menu item.
-    fn begin(prompts: Rc<Prompts>, channel: Option<String>, quiet: bool) -> Option<Checking> {
+    fn begin(prompts: Rc<Prompts>, channel: Option<String>, quiet: bool) -> Option<Check> {
         let mut checking = prompts.checking.borrow_mut();
-        if checking.iter().any(|(c, q)| *c == channel && (quiet || !q)) {
-            return None;
+        for other in checking.iter().filter(|other| other.channel == channel) {
+            if quiet || !other.quiet {
+                return None;
+            }
+            other.superseded.set(true);
         }
-        checking.push((channel.clone(), quiet));
-        drop(checking);
-        Some(Checking {
-            prompts,
+        let this = Rc::new(Checking {
             channel,
             quiet,
-        })
-    }
-
-    /// Whether the user asked for this quiet check meanwhile: the prompt
-    /// that waits for it shows what there is.
-    fn asked_meanwhile(&self) -> bool {
-        let checking = self.prompts.checking.borrow();
-        self.quiet && checking.iter().any(|(c, q)| *c == self.channel && !q)
+            superseded: Cell::new(false),
+        });
+        checking.push(this.clone());
+        drop(checking);
+        Some(Check(prompts, this))
     }
 }
 
-impl Drop for Checking {
+impl Drop for Check {
     fn drop(&mut self) {
-        let mut checking = self.prompts.checking.borrow_mut();
-        if let Some(at) = checking
-            .iter()
-            .position(|(c, q)| *c == self.channel && *q == self.quiet)
-        {
-            checking.remove(at);
-        }
+        let mut checking = self.0.checking.borrow_mut();
+        checking.retain(|other| !Rc::ptr_eq(other, &self.1));
     }
 }
 
@@ -325,7 +329,7 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
         return;
     }
     let prompts = sys.locals.get::<Prompts>();
-    let Some(checking) = Checking::begin(prompts.clone(), options.channel.clone(), quiet) else {
+    let Some(checking) = Check::begin(prompts.clone(), options.channel.clone(), quiet) else {
         return;
     };
     let (name, current) = native::shipped(&sys).await;
@@ -337,9 +341,9 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
         url: None,
     };
     let checked = native::check(sys.clone(), check).await;
-    let asked_meanwhile = checking.asked_meanwhile();
+    let superseded = checking.1.superseded.get();
     drop(checking);
-    if asked_meanwhile {
+    if superseded {
         return;
     }
     let update = match checked {

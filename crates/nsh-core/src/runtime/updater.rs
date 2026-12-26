@@ -780,6 +780,11 @@ mod native {
         }
     }
 
+    /// Refuses a download whose update a check meanwhile replaced.
+    fn changed() -> JsError {
+        JsError::Error("a check found that the update changed: check for it again".into())
+    }
+
     /// Whether an update downloads or installs now.
     pub(super) fn updating(sys: &System) -> bool {
         sys.locals.get::<Found>().1.get() == Some(Kind::Update)
@@ -1688,10 +1693,18 @@ mod native {
             return Err(aborted());
         }
         let found = sys.locals.get::<Found>();
+        let wanted = found.0.borrow().clone();
         let _operation = tokio::select! {
             operation = begin(&found, Kind::Update) => operation?,
             () = signal.wait() => return Err(aborted()),
         };
+        // The check it waited for may have found another update than the one
+        // the user accepted.
+        if let Some(wanted) = wanted
+            && !(found.0.borrow().as_ref()).is_some_and(|now| Rc::ptr_eq(now, &wanted))
+        {
+            return Err(changed());
+        }
         // A cancelled download whose transfer is still winding down (a
         // stalled body notices only at the host's timeout) holds the
         // partial file's lock: wait for it before starting again.
@@ -2012,8 +2025,16 @@ mod native {
         on_progress: Option<Callback<UpdateProgress>>,
     ) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
+        let wanted = found.2.borrow().clone();
         let _operation = begin(&found, Kind::Update).await?;
-        let pending = found.2.borrow().clone().ok_or_else(no_package)?;
+        let pending = found.2.borrow().clone();
+        // As in `download`: a check it waited for may have found another.
+        if let Some(wanted) = wanted
+            && !(pending.as_ref()).is_some_and(|p| p.available.sha256 == wanted.available.sha256)
+        {
+            return Err(changed());
+        }
+        let pending = pending.ok_or_else(no_package)?;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut work = std::pin::pin!(blocking(move || {
             let pending = &*pending;
@@ -3490,6 +3511,7 @@ mod native {
             /// The versions the prompt's window asked about.
             windows: Rc<RefCell<Vec<UpdatePrompt>>>,
             alerts: Rc<RefCell<Vec<String>>>,
+            runtime: Rc<crate::element::Runtime>,
         }
 
         impl Shown {
@@ -3543,7 +3565,7 @@ mod native {
         /// Runs `work` as a desktop app's tasks.
         fn in_app<F: Future<Output = ()>>(work: impl FnOnce(Shown) -> F) {
             let shown = Shown::default();
-            let runtime = crate::element::Runtime::default();
+            let runtime = shown.runtime.clone();
             runtime.set_services(shown.executor.clone());
             runtime.set_environment(crate::element::Environment {
                 os: crate::platform::Os::Linux,
@@ -3634,6 +3656,23 @@ mod native {
             });
         }
 
+        /// A Rust app's prompts share their state, as a VM's do.
+        #[test]
+        fn a_rust_apps_prompts_give_one_answer() {
+            in_app(async |shown| {
+                let (host, answer) = Slow::new();
+                shown.runtime.set_updater(Some(host));
+                let ask = || tokio::task::spawn_local(prompt_for_update(asks(None)));
+                let asked = [ask(), ask()];
+                shown.settle().await;
+                drop(answer);
+                shown
+                    .until(|| asked.iter().all(|asked| asked.is_finished()))
+                    .await;
+                assert_eq!(shown.alerts(), ["You're up to date!"]);
+            });
+        }
+
         /// While an update downloads there is nothing to check: the user
         /// gets the prompt that downloads it back, or hears about a download
         /// that has no window.
@@ -3659,6 +3698,30 @@ mod native {
             target_os = "macos",
             windows
         ))]
+        /// An update `host` serves, found by a check.
+        fn pending_from(host: Arc<dyn UpdaterHost>, dir: &TempDir) -> Rc<Pending> {
+            let dir = dir.path();
+            let root = dir.join("app");
+            let mut available = Available::default();
+            available.url = "https://x.dev/a.tar.gz".into();
+            Rc::new(Pending {
+                host,
+                available,
+                dir: dir.join("updates"),
+                archive: RefCell::new(None),
+                installation: nsh_updater::install::Installation::directory(
+                    &root,
+                    &root.join("App"),
+                )
+                .unwrap(),
+            })
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
         #[test]
         fn a_prompt_that_downloads_comes_back() {
             in_app(async |shown| {
@@ -3667,21 +3730,8 @@ mod native {
                 prompt::run(sys.clone(), asks(Some("beta"))).await;
                 let asked = shown.windows.borrow()[0].clone();
                 let dir = TempDir::new("prompt-downloads");
-                let root = dir.path().join("app");
                 let (host, answer) = Slow::new();
-                let mut available = Available::default();
-                available.url = "https://x.dev/a.tar.gz".into();
-                *sys.locals.get::<Found>().0.borrow_mut() = Some(Rc::new(Pending {
-                    host,
-                    available,
-                    dir: dir.path().join("updates"),
-                    archive: RefCell::new(None),
-                    installation: nsh_updater::install::Installation::directory(
-                        &root,
-                        &root.join("App"),
-                    )
-                    .unwrap(),
-                }));
+                *sys.locals.get::<Found>().0.borrow_mut() = Some(pending_from(host, &dir));
                 let download = tokio::task::spawn_local(asked.download(|_, _| {}));
                 shown.settle().await;
                 prompt::run(sys.clone(), asks(Some("beta"))).await;
@@ -3721,6 +3771,32 @@ mod native {
                 assert!(waits.now_or_never().unwrap().is_ok());
             }
             assert!(start(Kind::Check).unwrap().is_ok());
+        }
+
+        /// A download that waited for a check does not get what the check
+        /// put in the place of the update the user accepted.
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn a_download_refuses_an_update_a_check_replaced() {
+            use futures_util::FutureExt as _;
+
+            let dir = TempDir::new("replaced");
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+            *found.0.borrow_mut() =
+                Some(pending_from(Arc::new(Channels(Default::default())), &dir));
+            let check = begin(&found, Kind::Check).now_or_never().unwrap().unwrap();
+            let mut waits = Box::pin(download(sys.clone(), None, None));
+            assert!(waits.as_mut().now_or_never().is_none());
+            *found.0.borrow_mut() =
+                Some(pending_from(Arc::new(Channels(Default::default())), &dir));
+            drop(check);
+            let error = waits.now_or_never().unwrap().unwrap_err();
+            assert_eq!(error.message(), changed().message());
         }
 
         /// Cancelling a download that waits for a check ends it at once.
