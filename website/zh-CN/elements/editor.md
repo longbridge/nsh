@@ -210,6 +210,8 @@ keymap.bind({
 
 `search` 是要查找的内容：`{ query, caseSensitive?, wholeWord?, regex?, inSelection? }`。它的匹配项会被高亮，选区所在的那一项更醒目，`onSearchChange` 报告 `{ result }`，即 `{ count, current, error }`：匹配项的数量、选区所在的是哪一项（从 0 开始），以及正则表达式无效的原因。`findNext` 和 `findPrevious` 选中下一个和上一个匹配项，到头后绕回；`replace(text)` 替换当前匹配项并选中下一个，`replaceAll(text)` 把所有匹配项作为一次编辑替换，并返回 `{ count }`，即替换的数量。正则表达式的替换文本用 `$1` 和 `${name}` 引用它的分组。
 
+要逐行添加后缀，可以用 `regex: true` 搜索 `$`。光标位于行末时，调用 `replace("!")` 会在行末加上 `!`，然后把光标移到下一行的末尾。
+
 `inSelection` 只在它打开时选中的内容里查找（没有选中内容时为光标所在的行）：只要它保持打开，这个范围就一直保留，随编辑移动，选区从一个匹配项移到另一个时也不变。`findWithSelection`（macOS 上为 `cmd+e`）用 `onFindWithSelection` 报告选中的文本或光标处的单词，供查找栏作为查询内容。
 
 查找栏由应用自己实现：

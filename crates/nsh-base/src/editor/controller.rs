@@ -1623,7 +1623,7 @@ impl Ed {
     }
 
     pub(crate) fn replace_current(&self, with: &str) {
-        let outcome = {
+        let (outcome, was_empty) = {
             let mut st = self.st.borrow_mut();
             if st.options.read_only {
                 return;
@@ -1640,9 +1640,17 @@ impl Ed {
             let st = &mut *st;
             let text =
                 search::replacement(&st.buffer, range.clone(), &search, &mut st.compiled, with);
-            st.editing(1, |e| e.replace(vec![(range, text)]))
+            let was_empty = range.is_empty();
+            (st.editing(1, |e| e.replace(vec![(range, text)])), was_empty)
         };
         self.after(outcome);
+        // Inserting at an empty match leaves a caret. If the same boundary
+        // still matches there (e.g. `$` after appending a suffix), Find Next
+        // steps past it, but still takes a non-empty match at the caret.
+        if was_empty {
+            self.find(true);
+            return;
+        }
         // Advance from the end of the replaced range rather than calling
         // `find(true)`: when the replacement itself contains the query, the
         // selection spans the whole replacement so `current_match()` is `None`,

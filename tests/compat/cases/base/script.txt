@@ -5166,6 +5166,12 @@ expect Edits: 2:3-2:4=- 0:3-0:4=-
 # One edit for every match replaced.
 tap id:replace-all
 expect Edits: 2:0-2:3=quux 0:0-0:3=quux
+# Replacing $ twice adds a suffix to two successive lines.
+tap id:ends
+tap id:suffix
+expect Edits: 0:4-0:4=!
+tap id:suffix
+expect Edits: 1:3-1:3=!
 covers [nsh/base] Editor
 
 # base-diff
