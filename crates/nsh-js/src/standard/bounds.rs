@@ -12,8 +12,12 @@
 //! too; [`random_int`] takes its place. [`copy`] takes the place of
 //! `buffer.copy`, whose bytes may not overlap, and an HMAC with MD5, which
 //! LLRT does not have, throws before LLRT panics on it.
+//! [`random_fill_sync`], [`random_fill`] and [`random_values`] fill the range
+//! the engine has for their target.
 use std::ptr::NonNull;
 
+#[cfg(feature = "crypto")]
+use quickjs_jit_stdlib::context::CtxExtension as _;
 use quickjs_jit_stdlib::utils::bytes::ObjectBytes;
 use rquickjs::{
     ArrayBuffer, Class, Ctx, Exception, FromJs, Function, JsLifetime, Object, Result, Value,
@@ -23,7 +27,7 @@ use rquickjs::{
 };
 #[cfg(feature = "crypto")]
 use rquickjs::{
-    Module,
+    Module, Null,
     atom::PredefinedAtom,
     function::Opt,
     module::{Declarations, Exports, ModuleDef},
@@ -193,6 +197,24 @@ pub(super) struct View<'js> {
 }
 
 impl<'js> View<'js> {
+    /// Of a typed array, an `ArrayBuffer`, or an object with one as its
+    /// `buffer` (a `DataView`).
+    #[cfg(feature = "crypto")]
+    fn new(object: &Object<'js>) -> Result<Option<Self>> {
+        if typed_array(object).is_some() {
+            return range(object).map(Some);
+        }
+        Ok(match ObjectBytes::from_array_buffer(object)? {
+            Some(ObjectBytes::DataView(buffer, offset, length)) => Some(Self {
+                buffer,
+                offset,
+                length,
+                elements: 0,
+            }),
+            _ => None,
+        })
+    }
+
     /// Of a `Uint8Array`; `None` for other values.
     pub(super) fn of_bytes(value: &Value<'js>) -> Option<Result<Self>> {
         let object = value.as_object()?;
@@ -348,6 +370,100 @@ pub(super) fn capped<'js>(cx: &Ctx<'js>, value: Value<'js>) -> Value<'js> {
     }
 }
 
+/// Fills `size` bytes from `offset` of `target` (all from there without one)
+/// with random bytes. An object without a buffer is left as it is.
+#[cfg(feature = "crypto")]
+fn fill_random<'js>(
+    target: &Object<'js>,
+    offset: Option<usize>,
+    size: Option<usize>,
+) -> Result<()> {
+    let Some(view) = View::new(target)? else {
+        return Ok(());
+    };
+    let bytes = view.bytes()?;
+    let offset = offset.unwrap_or(0);
+    let rest = bytes.len().checked_sub(offset);
+    let Some(size) = rest.and_then(|rest| match size {
+        Some(size) => (size <= rest).then_some(size),
+        None => Some(rest),
+    }) else {
+        let message = "The value of \"offset\" or \"size\" is out of range";
+        return Err(out_of_range(target.ctx(), message));
+    };
+    let mut at = offset;
+    while at < offset + size {
+        let random =
+            quickjs_jit_stdlib::crypto::random_byte_array((offset + size - at).min(1 << 16));
+        // SAFETY: inside the bytes of a live buffer, as checked; no JS runs
+        // until they are filled.
+        unsafe {
+            let to = bytes.cast::<u8>().add(at);
+            std::ptr::copy_nonoverlapping(random.as_ptr(), to.as_ptr(), random.len());
+        }
+        at += random.len();
+    }
+    Ok(())
+}
+
+/// `crypto.randomFillSync(target[, offset[, size]])`.
+#[cfg(feature = "crypto")]
+fn random_fill_sync<'js>(
+    target: Object<'js>,
+    offset: Opt<usize>,
+    size: Opt<usize>,
+) -> Result<Object<'js>> {
+    fill_random(&target, offset.0, size.0)?;
+    Ok(target)
+}
+
+/// `crypto.randomFill(target[, offset, size], callback)`, where one number
+/// alone is the size, as LLRT has it. The callback gets the error of a range
+/// that cannot be filled.
+#[cfg(feature = "crypto")]
+fn random_fill<'js>(cx: Ctx<'js>, target: Object<'js>, args: Rest<Value<'js>>) -> Result<()> {
+    let mut args = args.0.into_iter().rev();
+    let Some(callback) = args.next().and_then(Value::into_function) else {
+        return Err(Exception::throw_message(&cx, "Callback required"));
+    };
+    let mut number = || Some(args.next()?.as_int()? as usize);
+    let (size, offset) = (number(), number());
+    cx.clone().spawn_exit(async move {
+        match fill_random(&target, offset, size) {
+            Ok(()) => callback.call::<_, ()>((Null, target)),
+            Err(_) => callback.call((cx.catch(),)),
+        }
+    })?;
+    Ok(())
+}
+
+/// `crypto.getRandomValues(array)`.
+#[cfg(feature = "crypto")]
+fn random_values<'js>(cx: Ctx<'js>, target: Object<'js>) -> Result<Object<'js>> {
+    let refused = |message, name| {
+        // The exception is pending in the context now.
+        crate::web::js::throw_dom(cx.as_raw().as_ptr(), message, name);
+        rquickjs::Error::Exception
+    };
+    let kind = typed_array(&target);
+    let floats = [
+        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT16,
+        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT32,
+        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT64,
+    ];
+    let view = View::new(&target)?;
+    if view.is_some() && kind.is_none_or(|kind| floats.contains(&kind)) {
+        let message = "getRandomValues requires an integer TypedArray";
+        return Err(refused(message, "TypeMismatchError"));
+    }
+    if view.is_some_and(|view| view.length > 0x10000) {
+        let message = "The requested length exceeds 65,536 bytes";
+        return Err(refused(message, "QuotaExceededError"));
+    }
+    fill_random(&target, None, None)?;
+    Ok(target)
+}
+
 /// `inner` behind the ceiling, as a function value.
 fn guarded<'js>(
     cx: &Ctx<'js>,
@@ -399,6 +515,9 @@ fn guard_random<'js>(cx: &Ctx<'js>, object: &Object<'js>) -> Result<()> {
         guarded(cx, random, "crypto.randomBytes", false)?,
     )?;
     object.set("randomInt", Func::from(random_int))?;
+    object.set("getRandomValues", Func::from(random_values))?;
+    object.set("randomFill", Func::from(random_fill))?;
+    object.set("randomFillSync", Func::from(random_fill_sync))?;
     let hmac = GuardedHmac(object.get("createHmac")?);
     let hmac = Class::instance(cx.clone(), hmac)?;
     hmac.prop(PredefinedAtom::Length, Property::from(2).configurable())?;
@@ -644,5 +763,104 @@ mod tests {
             ",
         );
         assert_eq!(wrong, "");
+    }
+
+    /// Random bytes fill the range the target has in its buffer now, and
+    /// nothing else.
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn random_bytes_stay_in_the_range_of_the_target() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r"
+            import { randomFillSync, randomFill, getRandomValues } from 'crypto';
+            const range = 'RangeError:ERR_OUT_OF_RANGE', refused = 'RangeError:ERR_OUT_OF_RANGE';
+            const tried = (f) => { try { return String(f()); } catch (e) { return `${e.name}:${e.code}`; } };
+            const wrong = globalThis.wrong = [];
+            const is = (what, got, expected) => { if (got !== expected) wrong.push(`${what}: ${got}, not ${expected}`); };
+            const detached = (view) => { view.buffer.transfer(); return view; };
+            const view = (byteOffset, byteLength) => ({ buffer: new ArrayBuffer(16), byteOffset, byteLength });
+            // Whether each 32 bytes are filled: all 0 by chance once in 2 ** 256.
+            const written = (buffer) => {
+              const bytes = new Uint8Array(buffer), parts = [];
+              for (let i = 0; i < bytes.length; i += 32) parts.push(bytes.subarray(i, i + 32).some(Boolean) ? 1 : 0);
+              return parts.join('');
+            };
+            const functions = {
+              randomFillSync: (target, then) => then(randomFillSync(target)),
+              getRandomValues: (target, then) => then(getRandomValues(target)),
+              global: (target, then) => then(crypto.getRandomValues(target)),
+              randomFill: (target, then) => randomFill(target, (e, filled) => then(e ? String(e) : filled)),
+            };
+            globalThis.calls = 0;
+            let expectedCalls = 0;
+            // Each digit is 32 bytes of the buffer, 128 when the array is made.
+            const arrays = [
+              // It follows the buffer: larger, smaller, the same.
+              [256, [], '11111111'], [64, [], '11'], [128, [], '1111'],
+              [256, [32], '01111111'], [64, [32], '01'], [128, [32], '0111'], [32, [32], '0'],
+              // It has a length of its own, in bytes.
+              [256, [32, 64], '01100000'], [96, [32, 64], '011'],
+            ];
+            for (const Type of [Uint8Array, Uint16Array, BigInt64Array, Buffer]) {
+              for (const [size, [offset, length], expected] of arrays) {
+                for (const [name, fill] of Object.entries(functions)) {
+                  const buffer = new ArrayBuffer(128, { maxByteLength: 512 });
+                  const target = Type === Buffer ? Buffer.from(buffer, offset ?? 0, length ?? 128 - (offset ?? 0))
+                    : new Type(buffer, offset, length && length / Type.BYTES_PER_ELEMENT);
+                  // `Buffer.from` gives the array a length.
+                  if (Type === Buffer && length === undefined && size !== 128) continue;
+                  buffer.resize(size);
+                  expectedCalls++;
+                  fill(target, (filled) => {
+                    calls++;
+                    is(`${name} ${Type.name} ${size} ${offset} ${length}`, written(buffer), expected);
+                    is(`${name} result`, filled === target, true);
+                  });
+                }
+              }
+            }
+            // A `length` that says one element more than there are.
+            for (const [name, fill] of Object.entries(functions)) {
+              const all = new Uint8Array(96);
+              const target = Object.defineProperty(all.subarray(0, 64), 'length', { value: 65 });
+              expectedCalls++;
+              fill(target, () => { calls++; is(`${name} longer`, `${written(all)} ${all[64]}`, '110 0'); });
+            }
+            for (const [f, expected] of [
+              [() => randomFillSync(view(0, 17)), range],
+              [() => randomFillSync(view(16, 1)), range],
+              [() => randomFill(view(0, 17), (e) => { globalThis.outside = e; }), 'undefined'],
+              [() => randomFillSync(view(4, 12)).byteLength, '12'],
+              [() => { const d = new DataView(new ArrayBuffer(96), 32); randomFillSync(d); return written(d.buffer); }, '011'],
+              [() => { const b = new ArrayBuffer(64); return randomFillSync(b) === b && written(b); }, '11'],
+              [() => { const u = new Uint16Array(64); randomFillSync(u.subarray(16), 32, 32); return written(u.buffer); }, '0010'],
+              [() => { const u = new Uint8Array(new SharedArrayBuffer(64)); randomFillSync(u); return written(u.buffer); }, '11'],
+              [() => randomFillSync(new Uint8Array(8), 9), refused],
+              [() => randomFillSync(new Uint8Array(8), 4, 5), refused],
+              [() => randomFillSync(new Uint8Array(new ArrayBuffer(8), 0, 4), 2, 3), refused],
+              [() => randomFillSync(new Uint8Array(8), 8, 0).length, '8'],
+              [() => randomFillSync(new Uint8Array(8), 'a'), 'TypeError:undefined'],
+              [() => randomFillSync(detached(new Uint8Array(8))), 'TypeError:undefined'],
+              [() => getRandomValues(detached(new Uint16Array(8))), 'TypeError:undefined'],
+              [() => randomFill(detached(new Uint8Array(8)), (e) => { globalThis.gone = e; }), 'undefined'],
+              [() => typeof randomFillSync({}), 'object'],
+              [() => getRandomValues(new Uint8Array(65536)).length, '65536'],
+              [() => getRandomValues(new Uint8Array(65537)), 'QuotaExceededError:22'],
+              [() => getRandomValues(new Float32Array(4)), 'TypeMismatchError:17'],
+              [() => written(randomFillSync(new Uint8Array(65536 * 2 + 32)).buffer), '1'.repeat(4097)],
+            ]) is(f, tried(f), expected);
+            randomFill(new Uint8Array(8), 9, 1, (e) => { globalThis.refusal = e; });
+            globalThis.expectedCalls = expectedCalls;
+            ",
+        )
+        .unwrap();
+        host.run_jobs();
+        host.eval_script(
+            "wrong",
+            "if (wrong.length || calls !== expectedCalls || !(refusal instanceof RangeError) || !(gone instanceof TypeError) || !(outside instanceof RangeError)) \
+             throw Error(`${wrong.join(' | ')} calls ${calls} of ${expectedCalls}, ${refusal}, ${gone}, ${outside}`); true",
+        )
+        .unwrap();
     }
 }
