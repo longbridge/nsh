@@ -627,6 +627,24 @@ fn a_deleted_flat_node_takes_what_is_kept_of_it_out_of_the_host() {
 }
 
 #[test]
+fn a_flat_node_deleted_in_the_batch_that_creates_it_keeps_nothing() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let items = vec![
+        create(6, ViewKind::View),
+        create(7, ViewKind::Text),
+        insert(6, 7, None),
+        insert(2, 6, None),
+        MountItem::Delete { id: 6 },
+        MountItem::Delete { id: 7 },
+    ];
+    assert_eq!(
+        show(&run(&mut f, items)),
+        ["create 7", "insert 7 in 2", "delete 7"]
+    );
+}
+
+#[test]
 fn a_modal_under_a_flat_node_keeps_its_window_frame() {
     // A Sheet declared inside a row (a flat node at 20, 30): its modal root is
     // placed against the window, not the host, so the row's offset is not

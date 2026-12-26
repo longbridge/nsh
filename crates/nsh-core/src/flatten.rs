@@ -127,11 +127,15 @@ impl Flattener {
     /// Rewrite `batch` in place for the platform.
     pub fn rewrite(&mut self, batch: &mut MountBatch) {
         let (flat, around_buttons) = self.choose(&batch.items);
+        // What the batch both creates and deletes is not known yet.
+        let mut passing: FxHashSet<NodeId> = FxHashSet::default();
         for item in &batch.items {
-            if let MountItem::Delete { id } = item
-                && let Some(node) = self.nodes.get_mut(id)
-            {
-                node.deleting = true;
+            if let MountItem::Delete { id } = item {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.deleting = true;
+                } else {
+                    passing.insert(*id);
+                }
             }
         }
         let items = std::mem::take(&mut batch.items);
@@ -143,7 +147,7 @@ impl Flattener {
             }
         }
         for item in items {
-            self.apply(item, &flat, &mut out);
+            self.apply(item, &flat, &passing, &mut out);
         }
         batch.items = out;
     }
@@ -214,7 +218,13 @@ impl Flattener {
         (flat, around_buttons)
     }
 
-    fn apply(&mut self, item: MountItem, flat: &FxHashSet<NodeId>, out: &mut Vec<MountItem>) {
+    fn apply(
+        &mut self,
+        item: MountItem,
+        flat: &FxHashSet<NodeId>,
+        passing: &FxHashSet<NodeId>,
+        out: &mut Vec<MountItem>,
+    ) {
         match item {
             MountItem::Create { id, kind } => {
                 let is_flat = flat.contains(&id);
@@ -228,7 +238,7 @@ impl Flattener {
                         frame: None,
                         overflow: None,
                         sent: None,
-                        deleting: false,
+                        deleting: passing.contains(&id),
                     },
                 );
                 if !is_flat {
