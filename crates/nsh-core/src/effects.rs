@@ -910,8 +910,8 @@ pub(crate) fn cut_stops(
 }
 
 /// `a` mixed with `b` by `t` (0: `a`) with premultiplied alpha, as CSS
-/// interpolates gradients: a fade to transparent keeps its hue.
-fn mix(a: Color, b: Color, t: f32) -> Color {
+/// interpolates colors: a fade to transparent keeps its hue.
+pub(crate) fn mix(a: Color, b: Color, t: f32) -> Color {
     let channel = |c: Color, shift: u32| ((c.0 >> shift) & 0xff) as f32;
     let (alpha_a, alpha_b) = (channel(a, 0), channel(b, 0));
     let alpha = alpha_a + (alpha_b - alpha_a) * t;
