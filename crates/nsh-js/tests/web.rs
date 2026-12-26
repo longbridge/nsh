@@ -70,6 +70,32 @@ fn lazy_globals_resolve_and_can_be_replaced() {
     );
 }
 
+/// The classes are made on the first use of any, which may come after the
+/// app replaced what they are made from: they take the intrinsics.
+#[test]
+fn lazy_globals_survive_replaced_intrinsics() {
+    for replace in [
+        "globalThis.Promise = null",
+        "Object.defineProperty(globalThis, 'Promise', { get() { throw new Error('no') } })",
+        "Array.prototype.values = () => { throw new Error('no') }",
+    ] {
+        let host = Host::new().unwrap();
+        assert_eq!(
+            run(
+                &host,
+                &format!(
+                    "{replace};
+                    let first; try {{ first = typeof Event }} catch (e) {{ first = String(e) }}
+                    const out = [first, typeof Event, new Event('x').type, new URL('https://a.b/c').host,
+                      [...new Headers([['a', 'b']]).keys()].join()].join(' ');"
+                )
+            ),
+            "function function x a.b a",
+            "{replace}"
+        );
+    }
+}
+
 #[test]
 fn text_encoding_round_trips() {
     let host = Host::new().unwrap();

@@ -245,6 +245,8 @@ pub(crate) struct Web {
     ctors: Vec<V>,
     /// The intrinsic `Promise.prototype.then`.
     then: V,
+    /// The intrinsic `%IteratorPrototype%`.
+    iterator_proto: V,
     /// The intrinsic getters `js::view` reads a DataView with.
     data_view: Vec<V>,
     /// The intrinsic `WeakRef` constructor.
@@ -276,6 +278,7 @@ impl Web {
         self.protos.clear();
         self.ctors.clear();
         self.then = V::undefined();
+        self.iterator_proto = V::undefined();
         self.data_view.clear();
         self.weak_ref = V::undefined();
         self.weak_ref_deref = V::undefined();
@@ -485,7 +488,6 @@ pub(crate) fn abort_signal(cx: Ctx, signal: Raw) -> R<()> {
 
 /// The intrinsic `Promise.prototype.then`.
 pub(crate) fn intrinsic_then(cx: Ctx) -> R<V> {
-    build(cx)?;
     Ok(web(cx).then.clone_ref())
 }
 
@@ -628,11 +630,8 @@ fn build(cx: Ctx) -> R<()> {
     if web(cx).built {
         return Ok(());
     }
-    web(cx).built = true;
-    let g = js::global(cx);
-    let promise = js::get(cx, g.raw(), "Promise")?;
-    let promise_proto = js::get(cx, promise.raw(), "prototype")?;
-    let then = js::get(cx, promise_proto.raw(), "then")?;
+    // No app code runs below: what the classes take from the globals was
+    // saved by `install`. A failure (out of memory) leaves them unmade.
     let mut protos: Vec<Option<V>> = (0..CLASS_COUNT).map(|_| None).collect();
     let mut ctors: Vec<Option<V>> = (0..CLASS_COUNT).map(|_| None).collect();
     for spec in specs() {
@@ -641,20 +640,35 @@ fn build(cx: Ctx) -> R<()> {
         ctors[spec.class as usize] = Some(ctor);
     }
     // The iterators inherit `%IteratorPrototype%`'s helpers.
-    let array = js::new_array(cx, Vec::new())?;
-    let array_iterator = js::invoke(cx, array.raw(), "values", &[])?;
-    // SAFETY: live objects; the prototypes are borrowed.
-    unsafe {
-        let array_iterator_proto = V::own(cx, qjs::JS_GetPrototype(cx, array_iterator.raw()));
-        let iterator_proto = V::own(cx, qjs::JS_GetPrototype(cx, array_iterator_proto.raw()));
-        if let Some(p) = &protos[Class::Iterator as usize] {
-            qjs::JS_SetPrototype(cx, p.raw(), iterator_proto.raw());
-        }
+    let iterator_proto = web(cx).iterator_proto.clone_ref();
+    if let Some(p) = &protos[Class::Iterator as usize] {
+        // SAFETY: live objects.
+        unsafe { qjs::JS_SetPrototype(cx, p.raw(), iterator_proto.raw()) };
     }
     let w = web(cx);
     w.protos = protos.into_iter().map(Option::unwrap_or_default).collect();
     w.ctors = ctors.into_iter().map(Option::unwrap_or_default).collect();
+    w.built = true;
+    Ok(())
+}
+
+/// Saves the intrinsics [`build`] and [`intrinsic_then`] use, before app
+/// code can replace them.
+fn save_intrinsics(cx: Ctx) -> R<()> {
+    let g = js::global(cx);
+    let promise = js::get(cx, g.raw(), "Promise")?;
+    let promise_proto = js::get(cx, promise.raw(), "prototype")?;
+    let then = js::get(cx, promise_proto.raw(), "then")?;
+    let array = js::new_array(cx, Vec::new())?;
+    let array_iterator = js::invoke(cx, array.raw(), "values", &[])?;
+    // SAFETY: live objects; the prototypes are owned.
+    let iterator_proto = unsafe {
+        let array_iterator_proto = V::own(cx, qjs::JS_GetPrototype(cx, array_iterator.raw()));
+        V::own(cx, qjs::JS_GetPrototype(cx, array_iterator_proto.raw()))
+    };
+    let w = web(cx);
     w.then = then;
+    w.iterator_proto = iterator_proto;
     Ok(())
 }
 
@@ -918,6 +932,7 @@ pub(crate) fn forget_dropped_fetches(cx: Ctx) {
 /// (an app that uses none pays nothing).
 pub(crate) fn install(cx: Ctx) -> rquickjs::Result<()> {
     format::install(cx).map_err(|Throw| rquickjs::Error::Exception)?;
+    save_intrinsics(cx).map_err(|Throw| rquickjs::Error::Exception)?;
     let data_view = js::data_view_getters(cx).map_err(|Throw| rquickjs::Error::Exception)?;
     web(cx).data_view = data_view;
     let g = js::global(cx);
