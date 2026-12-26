@@ -6,8 +6,9 @@
 //! process-wide without this. The engine makes its context its thread's
 //! ([`EngineContext::enter`]) for its whole run, so module functions read
 //! it in the JS call, as ops and as `async` tasks (polled on that thread),
-//! and so do components. Work sent to other threads (`background`) does
-//! not see it: read it first and move the value there.
+//! and so do components. `blocking` takes it to its thread, for the work it
+//! runs there. `background` and threads the app starts do not see it: read
+//! it first and move the value there.
 
 use std::{
     any::{Any, TypeId},
@@ -104,18 +105,16 @@ impl Drop for EngineContextGuard {
 }
 
 /// The `T` the host gave the engine running this code
-/// ([`EngineContext::with`]); `None` without one, or off the engine's
-/// thread.
+/// ([`EngineContext::with`]), on the engine's thread and in the work it
+/// gives to `blocking`; `None` without one, or on another thread.
 pub fn engine_context<T: Send + Sync + 'static>() -> Option<Arc<T>> {
     CURRENT.with(|current| current.borrow().as_ref()?.get::<T>())
 }
 
-/// The engine's context on this thread, to move to another thread and
-/// [`EngineContext::enter`] there: `blocking` does this, so the work it
-/// runs off the engine thread still reads the host's values (per the
-/// module doc: read the context first, then move the value). `None`
-/// without one.
-pub fn current_context() -> Option<EngineContext> {
+/// The engine's context on this thread, which `blocking` enters on the
+/// thread it runs its work on; `None` without one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn current_context() -> Option<EngineContext> {
     CURRENT.with(|current| current.borrow().clone())
 }
 
@@ -165,10 +164,8 @@ mod tests {
         assert_eq!(engine_context::<u32>().as_deref(), Some(&7));
     }
 
-    /// `blocking` moves the context to its thread: the work reads the
-    /// host's values off the engine thread (nsh-elec-quote reads
-    /// `data_dir` in blocking module calls; without this it fell back to
-    /// an ephemeral directory).
+    /// `blocking` takes the context to its thread: the work reads the
+    /// host's values (`data_dir`) there.
     #[tokio::test]
     async fn blocking_sees_the_context_it_was_spawned_with() {
         let context = EngineContext::default().with(9_u32);
