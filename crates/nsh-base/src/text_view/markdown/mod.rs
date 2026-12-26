@@ -45,7 +45,7 @@ use super::{
     common::{self, Slugger},
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, Inline,
-        ListItem, Table, TableCell, inline_text,
+        ListItem, Table, TableCell, fill_row, inline_text,
     },
     extension::{ConversionId, ParseContext, ReadChildren},
     html,
@@ -73,6 +73,16 @@ pub(crate) fn parse_whole(parser: &Parser, source: &str) -> Document {
 /// [`parse_whole`] as part of conversion `conversion` (what plugins are
 /// told).
 fn parse_whole_in(parser: &Parser, source: &str, conversion: ConversionId) -> Document {
+    parse_whole_at(parser, source, conversion, 0)
+}
+
+/// [`parse_whole_in`] for a text inside `depth` levels of another.
+fn parse_whole_at(
+    parser: &Parser,
+    source: &str,
+    conversion: ConversionId,
+    depth: usize,
+) -> Document {
     let source = if source.contains('\r') {
         Cow::Owned(source.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
@@ -82,7 +92,7 @@ fn parse_whole_in(parser: &Parser, source: &str, conversion: ConversionId) -> Do
     let source = source.as_ref();
 
     let segments = if parser.extensions.iter().any(|e| e.container.is_some()) {
-        container::split(source, &parser.extensions)
+        container::split(source, &parser.extensions, depth)
     } else {
         vec![Segment::Markdown(0..source.len())]
     };
@@ -111,6 +121,7 @@ fn parse_whole_in(parser: &Parser, source: &str, conversion: ConversionId) -> Do
     }
 
     let mut converter = Converter::new(parser, &trees, conversion);
+    converter.depth = depth;
     let mut blocks = Vec::new();
     let mut next = 0;
     converter.segments(&segments, &trees, &mut next, &mut blocks);
@@ -599,7 +610,9 @@ impl<'a> Converter<'a> {
                 }
                 Segment::Container(container) => {
                     let mut children = Vec::new();
+                    self.depth += 1;
                     self.segments(&container.children, trees, next, &mut children);
+                    self.depth -= 1;
                     out.push(Block::Custom(CustomNode {
                         name: container.name.clone(),
                         attributes: container.attributes.clone(),
@@ -786,13 +799,13 @@ impl<'a> Converter<'a> {
             Node::Html(h) => {
                 if self.parser.options.html && !self.is_tag(&h.value) {
                     // `<US tech>` alone on its line: the lines it starts are
-                    // Markdown, the tag text.
+                    // Markdown, the tag text. They may start another such
+                    // line, so their depth goes on from this one's.
                     if self.depth < MAX_DEPTH {
-                        out.extend(
-                            self.parser
-                                .markdown(&format!("\\{}", h.value.trim_start()))
-                                .blocks,
-                        );
+                        let source = format!("\\{}", h.value.trim_start());
+                        let conversion = ConversionId::next();
+                        let read = parse_whole_at(self.parser, &source, conversion, self.depth);
+                        out.extend(read.blocks);
                     } else {
                         out.push(Block::Paragraph {
                             content: literal_lines(&h.value),
@@ -887,7 +900,8 @@ impl<'a> Converter<'a> {
         let rows = rows
             .map(|row| {
                 let mut cells = self.row(row);
-                cells.resize_with(width, TableCell::default);
+                cells.truncate(width);
+                fill_row(&mut cells, width);
                 cells
             })
             .collect();

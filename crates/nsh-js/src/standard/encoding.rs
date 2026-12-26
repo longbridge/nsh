@@ -4,7 +4,13 @@
 //! while decoding `latin1` and `ascii` through Windows-1252.
 //! Keep the original Buffer constructor, normalize `utf16be`, count UTF-16
 //! code units in `Buffer.byteLength`, and handle single-byte string encodings
-//! as one byte per UTF-16 code unit.
+//! as one byte per UTF-16 code unit. `Buffer.alloc` is filled here: LLRT
+//! divides by the fill's length, so a fill of no bytes (`Buffer.alloc(8, '')`)
+//! would panic and end the process.
+use quickjs_jit_stdlib::{
+    encoding::Encoder,
+    utils::{bytes::ObjectBytes, result::ResultExt},
+};
 use rquickjs::{
     Class, Ctx, FromJs, Function, IntoJs, JsLifetime, Object, Result, TypedArray, Value,
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
@@ -120,6 +126,81 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// `Buffer.alloc(size, fill[, encoding])` with text or bytes as its fill,
+/// repeated over the buffer; `None` for the calls that are LLRT's (another
+/// fill, or an encoding it refuses).
+fn alloc_filled<'js>(
+    alloc: &Function<'js>,
+    params: &Params<'_, 'js>,
+) -> Result<Option<Value<'js>>> {
+    let cx = params.ctx();
+    let Some(fill) = params
+        .arg(1)
+        .filter(|fill| fill.is_string() || fill.is_object())
+    else {
+        return Ok(None);
+    };
+    let label = match params.arg(2) {
+        None => None,
+        Some(label) => match label.as_string() {
+            Some(label) => Some(label.to_string()?),
+            None => return Ok(None),
+        },
+    };
+    let bytes = if let Some(text) = fill.as_string() {
+        let text = text.to_string()?;
+        ObjectBytes::Vec(match label.as_deref() {
+            None => text.into_bytes(),
+            Some(label) => match single_byte_encoding(label.trim_ascii()) {
+                Some(kind) => encode_single_byte(&text, kind),
+                None => Encoder::from_str(encoder_label(label))
+                    .and_then(|encoder| encoder.decode_from_string(text))
+                    .or_throw(cx)?,
+            },
+        })
+    } else if let Some(object) = fill.as_object() {
+        // An object without bytes fills nothing. Not LLRT's: it would read
+        // the object's `buffer` again and may find an empty one.
+        ObjectBytes::from_array_buffer(object)?.unwrap_or_else(|| ObjectBytes::Vec(Vec::new()))
+    } else {
+        return Ok(None);
+    };
+    let buffer: TypedArray<'js, u8> = alloc.call((params.arg(0),))?;
+    if let Some(raw) = buffer.as_raw() {
+        // SAFETY: the new buffer's own memory, which nothing else refers to
+        // yet; no JS runs until it is filled.
+        repeat(bytes.as_bytes(cx)?, unsafe { &mut *raw.as_ptr() });
+    }
+    Ok(Some(buffer.into_value()))
+}
+
+/// Writes `bytes` over and over until `target` is full; none leave it as is.
+fn repeat(bytes: &[u8], target: &mut [u8]) {
+    match bytes {
+        [] => {}
+        [byte] => target.fill(*byte),
+        _ => {
+            let mut filled = bytes.len().min(target.len());
+            target[..filled].copy_from_slice(&bytes[..filled]);
+            while filled < target.len() {
+                let more = filled.min(target.len() - filled);
+                target.copy_within(..more, filled);
+                filled += more;
+            }
+        }
+    }
+}
+
+/// The label LLRT knows for `label`.
+fn encoder_label(label: &str) -> &str {
+    let trimmed = label.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("utf16be") || trimmed.eq_ignore_ascii_case("utf-16be") {
+        "utf-16be"
+    } else {
+        label
+    }
+}
+
 struct Encoded<'js> {
     inner: Function<'js>,
     name: &'static str,
@@ -149,6 +230,12 @@ impl<'js> JsClass<'js> for Encoded<'js> {
     fn call<'a>(this: &JsCell<'js, Self>, params: Params<'a, 'js>) -> Result<Value<'js>> {
         let method = this.borrow();
         let cx = params.ctx();
+        if params.len() > 1
+            && method.name == "alloc"
+            && let Some(buffer) = alloc_filled(&method.inner, &params)?
+        {
+            return Ok(buffer);
+        }
         let mut args = Args::new(cx.clone(), params.len());
         args.this(params.this())?;
         // write(string[, offset[, length]][, encoding]) takes the first
@@ -181,20 +268,6 @@ impl<'js> JsClass<'js> for Encoded<'js> {
                                     inner_args.this(params.this())?;
                                     inner_args.push_arg(hex)?;
                                     inner_args.push_arg("hex")?;
-                                    return inner_args.apply(&method.inner);
-                                }
-                            }
-                            "alloc" => {
-                                if let Some(fill) = params.arg(1).and_then(Value::into_string) {
-                                    let bytes = encode_single_byte(&fill.to_string()?, kind);
-                                    let mut inner_args =
-                                        Args::new(cx.clone(), if bytes.is_empty() { 1 } else { 3 });
-                                    inner_args.this(params.this())?;
-                                    inner_args.push_arg(params.arg(0).expect("size argument"))?;
-                                    if !bytes.is_empty() {
-                                        inner_args.push_arg(to_hex(&bytes))?;
-                                        inner_args.push_arg("hex")?;
-                                    }
                                     return inner_args.apply(&method.inner);
                                 }
                             }

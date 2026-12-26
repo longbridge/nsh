@@ -1778,6 +1778,20 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     }
 }
 
+/// The typefaces `TextLayouts` gives changed (the system's bold text): texts
+/// and inputs are measured and sent again.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_fontsChanged(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    if let Some(control) = unsafe { host(handle) }.control() {
+        control.fonts_changed();
+    }
+}
+
 /// The software keyboard moved in the surface's window, and `environment`
 /// sent its height: once the engine handled that and posted the batches the
 /// app answered with, `NshView.keyboardSettled()` posts after them, so what

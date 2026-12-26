@@ -944,7 +944,8 @@ pub(crate) fn sync_visibility(surface: &Surface) {
         let may_have_swap = w.painting.get()
             || w.retry_armed.get()
             || w.swap.try_borrow().map_or(true, |s| s.is_some());
-        if !paintable && may_have_swap {
+        let has_composed = !w.closed.get() && w.composed.try_borrow().is_ok_and(|c| !c.is_empty());
+        if !paintable && (may_have_swap || has_composed) {
             to_release.push(w.clone());
         } else if paintable && !may_have_swap {
             to_invalidate.push(w.clone());
@@ -973,10 +974,11 @@ fn release_surface(window: &AppWindow) {
     };
     swap.take();
     drop(swap);
+    let web = window.web.borrow().upgrade();
     if let Some(c) = window.composition.as_ref() {
         c.release_surfaces();
     }
-    if let Some(web) = window.web.borrow().upgrade() {
+    if let Some(web) = web.as_ref() {
         web.release_surfaces();
     }
     crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
@@ -984,6 +986,19 @@ fn release_surface(window: &AppWindow) {
     window.prepared_size.set(None);
     window.damage.whole();
     window.invalid.set(false);
+    // Notify composed items (native components, web views) last, after the
+    // window's own surfaces and flags are torn down, so a re-entrant show
+    // from `placed(None)` cannot have its new surfaces detached behind it.
+    // Closing a window does not call `placed(None)` (`NativeComponent::placed`).
+    if !window.closed.get() {
+        crate::surface::composed_placed(
+            window.hwnd,
+            &window.composed,
+            web.as_deref(),
+            Vec::new(),
+            &[],
+        );
+    }
 }
 
 /// Drops swap chains and compositions for secondary app windows after a device
@@ -1236,6 +1251,22 @@ fn prepare(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     }
 }
 
+/// Converts an outer window rectangle to client pixel dimensions.
+fn client_pixels_from_outer(
+    mut outer: RECT,
+    frameless: bool,
+    frame_extents: (i32, i32, i32, i32),
+) -> (u32, u32) {
+    if !frameless {
+        let (left, top, right, bottom) = frame_extents;
+        outer.left += left;
+        outer.top += top;
+        outer.right -= right;
+        outer.bottom -= bottom;
+    }
+    rect_pixels(outer)
+}
+
 /// Draws and presents `window` at the size `frame` is about to give it
 /// *before* `SetWindowPos` grows the window (`WindowRequest::SetBounds`): the
 /// swap chain then already holds the big frame while the window is still
@@ -1260,18 +1291,20 @@ fn prepare_growth(
     if unsafe { IsZoomed(hwnd) }.as_bool() || crate::window::is_full_screen(hwnd) {
         return;
     }
-    let Some(mut rect) = crate::window_state::target_visible_rect(hwnd, frame) else {
+    let Some(outer) = crate::window_state::target_outer_rect_same_scale(hwnd, frame) else {
         return;
     };
     let frameless = crate::window::shell(hwnd).is_none_or(|s| s.attrs().frameless());
-    if !frameless {
-        let (left, top, right, bottom) = crate::window::frame_extents(hwnd);
-        rect.left += left;
-        rect.top += top;
-        rect.right -= right;
-        rect.bottom -= bottom;
-    }
-    prepare(surface, window, rect_pixels(rect));
+    let extents = if frameless {
+        (0, 0, 0, 0)
+    } else {
+        crate::window::frame_extents(hwnd)
+    };
+    prepare(
+        surface,
+        window,
+        client_pixels_from_outer(outer, frameless, extents),
+    );
 }
 
 struct PaintingGuard<'a>(&'a Cell<bool>);
@@ -4824,5 +4857,214 @@ pub(crate) mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn release_surface_unplaces_composed_items_on_app_window() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(
+                &self,
+                owner: HWND,
+                at: Option<&crate::compose::Placement>,
+                _clips: &[crate::compose::RoundedClip],
+            ) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct Cleanup<'a>(&'a Surface, HWND);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                close_all(self.0);
+                // SAFETY: destroying the test app host window.
+                let _ = unsafe { DestroyWindow(self.1) };
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _cleanup = Cleanup(surface, app.hwnd());
+        let sec_hwnd = open_test_window(surface, 98, None);
+        let sec = get(surface, 98).expect("test app window");
+        sec.show_state.set(ShowState::Opened);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        sec.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        // Even without a resident swap chain, hiding an opened app window
+        // unplaces its composed items once.
+        sync_visibility(surface);
+        assert_eq!(&*calls.borrow(), &[(sec_hwnd, false)]);
+        assert!(sec.composed.borrow().is_empty());
+
+        // Releasing again while hidden does not replay `placed(None)`.
+        release_surface(&sec);
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn closing_app_window_does_not_unplace_composed_items() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(
+                &self,
+                owner: HWND,
+                at: Option<&crate::compose::Placement>,
+                _clips: &[crate::compose::RoundedClip],
+            ) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct Cleanup<'a>(&'a Surface, HWND);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                close_all(self.0);
+                // SAFETY: destroying the test app host window.
+                let _ = unsafe { DestroyWindow(self.1) };
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _cleanup = Cleanup(surface, app.hwnd());
+        let _sec_hwnd = open_test_window(surface, 99, None);
+        let sec = get(surface, 99).expect("test app window");
+        sec.show_state.set(ShowState::Opened);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        sec.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        // `closed` hides the window before the app removes its root; neither
+        // the synchronous hide nor subsequent surface release or destruction
+        // may call `placed(None)`.
+        closed(surface, 99, WindowCloseCause::ClosePress);
+        sync_visibility(surface);
+        release_surface(&sec);
+        close_all(surface);
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn prepare_growth_resolves_visible_to_outer_to_client_and_skips_cross_scale() {
+        use nsh_core::desktop::{Display, DisplayId, WindowFrame};
+        use windows::Win32::Graphics::Gdi::HMONITOR;
+
+        use crate::window_state::{Screen, Screens, target_outer_rect_same_scale_in};
+
+        let make_screen = |id: u64,
+                           left: i32,
+                           top: i32,
+                           right: i32,
+                           bottom: i32,
+                           scale: f32,
+                           primary: bool| {
+            let native = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            Screen {
+                monitor: HMONITOR(id as usize as *mut _),
+                native,
+                work: native,
+                scale,
+                display: Display::new(DisplayId(id), Bounds::default(), Bounds::default(), primary),
+            }
+        };
+        let screens = Screens::layout(vec![
+            make_screen(1, 0, 0, 1920, 1080, 1.0, true),
+            make_screen(2, 1920, 0, 4800, 1620, 1.5, false),
+        ]);
+        let primary = &screens.0[0];
+        let current_visible = RECT {
+            left: 100,
+            top: 50,
+            right: 700,
+            bottom: 450,
+        };
+        let same_scale_grow = WindowFrame {
+            width: Some(nsh_core::Points(1000.0)),
+            height: Some(nsh_core::Points(700.0)),
+            ..Default::default()
+        };
+
+        // Hidden-titlebar window at 100% DPI: visible 1000x700 -> outer 1014x707
+        // -> client 1000x699 (not double-subtracted to 986x692).
+        let outer_hidden = target_outer_rect_same_scale_in(
+            &screens,
+            primary,
+            current_visible,
+            (7, 0, 7, 7),
+            &same_scale_grow,
+        )
+        .expect("same-scale grow resolves outer rect");
+        assert_eq!(
+            (
+                outer_hidden.right - outer_hidden.left,
+                outer_hidden.bottom - outer_hidden.top
+            ),
+            (1014, 707)
+        );
+        assert_eq!(
+            client_pixels_from_outer(outer_hidden, false, (7, 1, 7, 7)),
+            (1000, 699)
+        );
+
+        // Standard framed window: same outer 1014x707 minus (7, 31, 7, 7) -> client 1000x669.
+        assert_eq!(
+            client_pixels_from_outer(outer_hidden, false, (7, 31, 7, 7)),
+            (1000, 669)
+        );
+
+        // Frameless window: zero DWM margins and frame_extents ignored -> client 1000x700.
+        let outer_frameless = target_outer_rect_same_scale_in(
+            &screens,
+            primary,
+            current_visible,
+            (0, 0, 0, 0),
+            &same_scale_grow,
+        )
+        .expect("same-scale frameless grow resolves outer rect");
+        assert_eq!(
+            client_pixels_from_outer(outer_frameless, true, (7, 31, 7, 7)),
+            (1000, 700)
+        );
+
+        // Moving onto the 150% secondary monitor returns None so prepare_growth
+        // skips pre-rendering for cross-DPI moves.
+        let cross_scale_move = WindowFrame {
+            x: Some(nsh_core::Points(2100.0)),
+            y: Some(nsh_core::Points(100.0)),
+            width: Some(nsh_core::Points(1000.0)),
+            height: Some(nsh_core::Points(700.0)),
+            ..Default::default()
+        };
+        assert_eq!(
+            target_outer_rect_same_scale_in(
+                &screens,
+                primary,
+                current_visible,
+                (7, 0, 7, 7),
+                &cross_scale_move
+            ),
+            None
+        );
     }
 }

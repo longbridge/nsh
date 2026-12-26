@@ -253,6 +253,7 @@ public class NshView extends FrameLayout {
         super(context);
         density = getResources().getDisplayMetrics().density;
         TextLayouts.cacheDir = context.getCacheDir();
+        boldText();
         // Rust code's permission requests ask through the activity in front.
         Permissions.track(context);
         // What is kept only to draw faster goes under memory pressure and in the background.
@@ -1056,6 +1057,7 @@ public class NshView extends FrameLayout {
             mounter.destroyComponents();
             mounter.cancelAnimations();
             endShaders();
+            mounter.forgetViews();
         });
     }
 
@@ -1190,6 +1192,23 @@ public class NshView extends FrameLayout {
         firstLayoutInWindow = false;
     }
 
+    /** The {@link TextLayouts#weightAdjustment} this view's texts are laid out with. */
+    private int weightAdjustment;
+
+    /**
+     * Follows the user's bold text: laid out texts and inputs are laid out again, canvases drawn again. Read from the
+     * application's configuration, which every view of the process agrees on.
+     */
+    private void boldText() {
+        int next = TextLayouts.weightAdjustment(getContext().getApplicationContext().getResources().getConfiguration());
+        TextLayouts.weightAdjustment = next;
+        if (next == weightAdjustment) return;
+        weightAdjustment = next;
+        if (handle == 0) return;
+        Native.fontsChanged(handle);
+        mounter.fontsChanged();
+    }
+
     /**
      * Publishes the safe area and keyboard as the parts of the system bars
      * and the keyboard that overlap this view, like UIKit's safe area: an
@@ -1197,6 +1216,7 @@ public class NshView extends FrameLayout {
      */
     private void publishEnvironment(WindowInsets insets) {
         if (handle == 0) return;
+        boldText();
         float top = 0, right = 0, bottom = 0, left = 0, ime = 0;
         if (insets != null) {
             int[] bars = SafeInsets.from(this, insets);

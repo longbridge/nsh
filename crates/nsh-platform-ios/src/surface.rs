@@ -205,6 +205,13 @@ pub(crate) struct RootViewIvars {
     lifecycle: Cell<Lifecycle>,
     /// Last environment sent to the engine.
     environment: Cell<Option<Environment>>,
+    /// Whether the running app set its appearance. Until then one an app
+    /// before it left on the view is the system's to the engine, which does
+    /// not know of it.
+    appearance_set: Cell<bool>,
+    /// The scene whose traits it follows and the registration for them
+    /// ([`RootView::observe_scene_traits`]).
+    scene_traits: RefCell<Option<(Retained<UIWindowScene>, Retained<AnyObject>)>>,
     /// Its pixel ratio, for the text engine, which puts baselines on its
     /// device pixels. Set before the core hears of a new one: the core then
     /// prepares every text again.
@@ -304,20 +311,24 @@ define_class!(
         /// so this is how a VoiceOver user leaves it.
         #[unsafe(method(accessibilityPerformEscape))]
         fn accessibility_perform_escape(&self) -> bool {
-            let shared = self
-                .ivars()
-                .running
-                .borrow()
-                .as_ref()
-                .map(|r| r.mounter.clone());
-            let taken = shared.is_some_and(|shared| {
-                shared
-                    .get(self.mtm())
-                    .try_borrow()
-                    .is_ok_and(|m| m.as_ref().is_some_and(Mounter::escape))
-            });
-            // SAFETY: calling the superclass implementation.
-            taken || unsafe { msg_send![super(self), accessibilityPerformEscape] }
+            if crate::navigation::escape_modal(self) {
+                true
+            } else {
+                let shared = self
+                    .ivars()
+                    .running
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.mounter.clone());
+                let taken = shared.is_some_and(|shared| {
+                    shared
+                        .get(self.mtm())
+                        .try_borrow()
+                        .is_ok_and(|m| m.as_ref().is_some_and(Mounter::escape))
+                });
+                // SAFETY: calling the superclass implementation.
+                taken || unsafe { msg_send![super(self), accessibilityPerformEscape] }
+            }
         }
 
         #[unsafe(method(didMoveToWindow))]
@@ -326,6 +337,7 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
             // Another window may be another scene, in another state.
             self.ivars().lifecycle.set(self.scene_state());
+            self.observe_scene_traits();
             // Keys held through a window move lose their releases.
             if let Some(target) = self.target() {
                 target.keyboard().clear();
@@ -481,6 +493,8 @@ impl RootView {
             keyboard_guide_tracked: Cell::new(false),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
+            appearance_set: Cell::new(false),
+            scene_traits: RefCell::new(None),
             text_scale: DeviceScale::default(),
             host: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -621,6 +635,92 @@ impl RootView {
         let () = unsafe { msg_send![&**this, addInteraction: &*interaction] };
     }
 
+    /// Hears of the system's appearance from the window's scene, as UIKit
+    /// tells a view that forces a style of no change around it (from iOS 17
+    /// on; before, and on Mac Catalyst, whose scene takes the window's style,
+    /// the change is read as the app sets its appearance).
+    fn observe_scene_traits(&self) {
+        if let Some((scene, registration)) = self.ivars().scene_traits.take() {
+            // SAFETY: `registration` is the scene's own.
+            let () = unsafe { msg_send![&*scene, unregisterForTraitChanges: &*registration] };
+        }
+        let Some(scene) = self.window().and_then(|window| window.windowScene()) else {
+            return;
+        };
+        if cfg!(target_abi = "macabi")
+            || !scene.respondsToSelector(sel!(registerForTraitChanges:withHandler:))
+        {
+            return;
+        }
+        let Some(style) = AnyClass::get(c"UITraitUserInterfaceStyle") else {
+            return;
+        };
+        let weak = Weak::new(self);
+        let block = RcBlock::new(move |_: NonNull<AnyObject>, _: NonNull<AnyObject>| {
+            if let Some(view) = weak.load() {
+                view.publish_environment();
+            }
+        });
+        let traits = NSArray::from_slice(&[style.as_ref() as &AnyObject]);
+        // SAFETY: an array of trait classes and a handler of the documented
+        // signature, which the scene copies and calls on the main thread.
+        let registration: Retained<AnyObject> =
+            unsafe { msg_send![&*scene, registerForTraitChanges: &*traits, withHandler: &*block] };
+        self.ivars()
+            .scene_traits
+            .replace(Some((scene, registration)));
+    }
+
+    /// The system's color scheme as the surface follows it, under any
+    /// appearance the app forces, which the core resolves over it: in a
+    /// standalone app, whose window and controller are forced too
+    /// ([`crate::system::set_appearance`]), its scene's, whether or not the
+    /// view forces one now: its style is cleared before theirs, and its
+    /// traits are theirs until then. On Mac Catalyst a window's style reaches
+    /// its scene, so the screen's there; elsewhere the screen's change only
+    /// after the scene told of a new one. Around an embedded view, its
+    /// superview's.
+    fn system_scheme(&self) -> ColorScheme {
+        let forced = self.overrideUserInterfaceStyle() != UIUserInterfaceStyle::Unspecified;
+        let around = if forced && !self.ivars().appearance_set.get() {
+            None
+        } else if crate::app::RootController::for_surface(self).is_some() {
+            self.window().map(|window| match window.windowScene() {
+                Some(scene) if !cfg!(target_abi = "macabi") => {
+                    UITraitEnvironment::traitCollection(&*scene)
+                }
+                _ => UITraitEnvironment::traitCollection(&*window.screen()),
+            })
+        } else if forced {
+            self.superview().map(|view| view.traitCollection())
+        } else {
+            None
+        };
+        let traits = around.unwrap_or_else(|| self.traitCollection());
+        // SAFETY: a plain getter.
+        if unsafe { traits.userInterfaceStyle() } == UIUserInterfaceStyle::Dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }
+    }
+
+    /// The app sets its appearance, which `apply` gives the view: the
+    /// engine hears the system's from now on. UIKit tells a view that forces
+    /// a style of no change around it, so what changed meanwhile is read
+    /// again.
+    pub(crate) fn with_app_appearance(&self, apply: impl FnOnce()) {
+        self.ivars().appearance_set.set(true);
+        apply();
+        // From iOS 17 on a view's traits follow its styles later in the turn:
+        // read now, a style just cleared would pass for the system's.
+        if self.respondsToSelector(sel!(updateTraitsIfNeeded)) {
+            // SAFETY: a `UIView` method without arguments, checked above.
+            let () = unsafe { msg_send![self, updateTraitsIfNeeded] };
+        }
+        self.publish_environment();
+    }
+
     /// What JS sees through `windowSize()`, `safeArea()`, `keyboard()`...
     fn environment(&self) -> Environment {
         // Chinese and Japanese words for long presses (once per process).
@@ -628,10 +728,9 @@ impl RootView {
         let size = self.bounds().size;
         let (keyboard, keyboard_duration) = self.ivars().keyboard.get();
         // SAFETY: plain getters.
-        let (style, body, scale, horizontal, vertical) = unsafe {
+        let (body, scale, horizontal, vertical) = unsafe {
             let traits = self.traitCollection();
             (
-                traits.userInterfaceStyle(),
                 UIFont::preferredFontForTextStyle(UIFontTextStyleBody).pointSize(),
                 traits.displayScale(),
                 traits.horizontalSizeClass(),
@@ -657,11 +756,7 @@ impl RootView {
             title_bar: Edges::default(),
             keyboard_height: Points(keyboard.inset()),
             keyboard_duration,
-            color_scheme: if style == UIUserInterfaceStyle::Dark {
-                ColorScheme::Dark
-            } else {
-                ColorScheme::Light
-            },
+            color_scheme: self.system_scheme(),
             // The body text style is 17pt at the default size.
             font_scale: (body / 17.0) as f32,
             rtl: preferred_language_rtl(),
@@ -1230,6 +1325,7 @@ impl RootView {
         });
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
         crate::system::observe_shaders(&mounter);
+        self.ivars().appearance_set.set(false);
         #[allow(unused_mut)]
         let mut config = EngineConfig {
             app,
@@ -1654,6 +1750,18 @@ impl Surface {
     pub fn set_host_environment(&self, host: nsh_engine::HostEnvironment) {
         self.view.ivars().host.set(host);
         self.view.publish_environment();
+    }
+
+    /// The embedding app's appearance changed: a surface whose app forces its
+    /// own hears of no trait change, though the system's the app sees did.
+    pub(crate) fn host_appearance_changed(&self) {
+        self.view.publish_environment();
+    }
+
+    /// The color scheme the engine hears ([`RootView::system_scheme`]).
+    #[cfg(test)]
+    pub(crate) fn system_scheme(&self) -> ColorScheme {
+        self.view.system_scheme()
     }
 
     /// The embedding app's theme overrides (`nsh_base::theme_overrides`),

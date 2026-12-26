@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error, TimeoutError, sync_playwright
 
 # The pages the site's script fetches come when the test says so, or never.
 HOLD = """if (self === top) {
@@ -134,6 +134,12 @@ class Checks:
         # Not from within the call: the page may be loaded again.
         self.page.evaluate("(by) => void setTimeout(() => history.go(by))", by)
 
+    def arrive(self, by):
+        """Travels within the page, until the page knows: on a slow machine that takes longer than any fixed wait."""
+        self.page.evaluate("() => { self.told = false; addEventListener('popstate', () => (self.told = true), { once: true }); }")
+        self.travel(by)
+        self.page.wait_for_function("self.told")
+
     def release(self, path, comes=True):
         self.page.evaluate("([path, comes]) => comes ? held(path).resolve() : held(path).reject(new TypeError('Failed to fetch'))", [path, comes])
 
@@ -149,12 +155,24 @@ class Checks:
         want = {"path": path, "title": text("title"), "name": text("h1"), "wall": str(wall).lower(), "faded": 0, "moved": 0}
         for _ in range(20):
             # A slow machine is still on its way.
-            state = self.page.evaluate(STATE)
-            wrong = {key: (state[key], value) for key, value in want.items() if state[key] != value}
+            try:
+                state = self.page.evaluate(STATE)
+            except Error as error:
+                if "context was destroyed" not in str(error):
+                    raise
+                state = {}  # It is being loaded.
+            wrong = {key: (state.get(key), value) for key, value in want.items() if state.get(key) != value}
             if not wrong:
                 break
             self.page.wait_for_timeout(300)
         self.say(name, wrong)
+
+    def becomes(self, there, arg=None):
+        """Waits for `there`, which a slow machine gets to later, also in a page that is still being loaded."""
+        try:
+            self.page.wait_for_function(there, arg=arg, timeout=15000)
+        except TimeoutError:
+            pass
 
     def on_its_way(self):
         """A press, Back or Forward while a page is on its way: the last one counts."""
@@ -198,8 +216,8 @@ class Checks:
         self.close()
 
         waiting()
-        self.travel(-1)
-        self.page.wait_for_timeout(100)
+        # What fails before the page knows of Back is still wanted, and is left to the browser.
+        self.arrive(-1)
         self.release("/effects", comes=False)
         self.stands("the wall fails after the reader has gone back", here)
         self.close()
@@ -221,20 +239,19 @@ class Checks:
 
         page = self.open("/effects")
         self.hold(here), self.hold(other)
-        self.press(f'.effect-tile[data-effect="{one}"]')
+        # Not the first: the wall's rehearsal may have its page already.
+        self.press(f'.effect-tile[data-effect="{two}"]')
         page.wait_for_timeout(100)
         self.travel(-1)
         self.stands("Back while an effect is on its way", "/effects")
-        self.travel(1)
+        self.arrive(1)
         page.wait_for_timeout(600)
-        self.travel(-1)
-        self.press(f'.effect-tile[data-effect="{two}"]') if page.evaluate("location.pathname") == "/effects" else None
+        self.arrive(-1)
+        self.press(f'#main > .effects .effect-tile[data-effect="{one}"]')
         page.wait_for_timeout(100)
-        self.release(here, comes=False)
-        self.release(other)
-        page.wait_for_timeout(600)
-        path = page.evaluate("location.pathname").rstrip("/")
-        self.stands("an effect fails after the reader has gone elsewhere", path)
+        self.release(other, comes=False)
+        self.release(here)
+        self.stands("an effect fails after the reader has gone elsewhere", here)
         self.close()
 
         page = self.open("/effects")
@@ -277,6 +294,8 @@ class Checks:
         page.wait_for_timeout(200)
         self.travel(-1)
         self.stands("the Chinese wall that was scrolled", "/zh-CN/effects")
+        # The page shows before its script puts it there.
+        self.becomes("(left) => Math.abs(scrollY - left) <= 1", left)
         at = page.evaluate("scrollY")
         self.say("  at the place it was left", abs(at - left) > 1 and {"at": at, "left at": left})
         Site.direct = False
@@ -300,12 +319,12 @@ class Checks:
             return print("skip Next while an effect opens: there is one effect")
         page = self.open("/effects", viewport={"width": 390, "height": 844})
         self.press(".effect-tile")
-        page.wait_for_timeout(1200)
+        self.stands("an effect opens on a phone", f"/effects/{self.ids[0]}")
         self.travel(-1)
-        page.wait_for_timeout(1200)
-        covered = page.evaluate("""async (id) => {
+        self.stands("  Back to the wall", "/effects")
+        # All in one step: a slow machine is through with the way by the next frame.
+        covered = page.evaluate("""(id) => {
           document.querySelector(`#main > .effects .effect-tile[data-effect="${id}"]`).click();
-          await new Promise(requestAnimationFrame);
           const moving = document.getAnimations().filter((animation) => animation.effect.target?.closest?.('#main > .effect'));
           const link = document.querySelector('#main > .effect .effect__bar a[rel=next]');
           const { x, y, width, height } = link.getBoundingClientRect();
@@ -383,6 +402,7 @@ class Checks:
         page = self.open("/effects", **phone)
         page.wait_for_timeout(6000)
         self.say("the wall alone loads no player", list(Site.player))
+        self.becomes("!document.querySelector('.effects-rehearsal')")
         self.say("  nor does the rehearsal leave anything", page.locator(".effects-rehearsal").count())
         page.locator("#main > .effects h1").evaluate(touch)
         page.wait_for_timeout(1500)

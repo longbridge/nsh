@@ -27,7 +27,9 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Points,
     geometry::{Point, point},
-    selection::{KeptRows, SelectionDocument, SelectionModel, SelectionTexts, marker_of},
+    selection::{
+        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, expand_hit_frame, marker_of,
+    },
 };
 use rustc_hash::FxHashSet;
 
@@ -104,6 +106,8 @@ struct AreaText {
     to_root: Mat4,
     /// Its content box in the area's coordinates.
     frame: Bounds<Points>,
+    /// Its selection hit box in the area's coordinates.
+    hit_frame: Bounds<Points>,
     /// The list marker beside it (`selection::marker_of`).
     marker: Option<String>,
 }
@@ -136,6 +140,10 @@ impl SelectionTexts for AreaTexts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.texts[i].frame
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.texts[i].hit_frame
     }
 
     fn offset_at(&self, i: usize, p: Point<Points>) -> u32 {
@@ -225,11 +233,18 @@ fn collect(
             // A list marker, maybe: the next text's copy starts with it.
             *chrome = Some((drawn.text.text.to_string(), frame));
         } else {
+            let hit_frame = frame_in(
+                area,
+                m,
+                expand_hit_frame(drawn.content, s.props.selection_margins),
+            )
+            .unwrap_or(frame);
             out.push(AreaText {
                 view: view.clone(),
                 text: drawn.text.clone(),
                 to_root: *m,
                 frame,
+                hit_frame,
                 marker: marker_of(chrome.take().as_ref(), frame),
             });
         }
