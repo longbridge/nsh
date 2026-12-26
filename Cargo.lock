@@ -3702,6 +3702,7 @@ dependencies = [
  "ordered-float",
  "percent-encoding",
  "resvg",
+ "roxmltree 0.21.3",
  "rust-i18n",
  "rustc-hash 2.1.3",
  "rustls",
