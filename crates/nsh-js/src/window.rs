@@ -544,8 +544,9 @@ unsafe extern "C" fn ref_call(
             Err(e) => type_error(cx, &format!("WindowRef.setMode: {e}")),
         },
         "setBounds" => match bounds_arg(cx, a0) {
-            Ok(frame) => request(WindowRequest::SetBounds(frame)),
-            Err(e) => type_error(cx, &format!("WindowRef.setBounds: {e}")),
+            Some(Ok(frame)) => request(WindowRequest::SetBounds(frame)),
+            Some(Err(e)) => type_error(cx, &format!("WindowRef.setBounds: {e}")),
+            None => qjs::JS_EXCEPTION,
         },
         "setPlacement" => match decode::<WindowPlacement>(cx, a0) {
             Ok(p) => request(WindowRequest::SetPlacement(p)),
@@ -553,56 +554,83 @@ unsafe extern "C" fn ref_call(
         },
         "center" => {
             let display = get(cx, a0, c"display");
-            let display = if nullish(display) {
+            if unsafe { qjs::JS_IsException(display) } {
+                return qjs::JS_EXCEPTION;
+            }
+            let decoded = if nullish(display) {
                 Ok(None)
             } else {
                 decode(cx, display).map(Some)
             };
-            match display {
+            free(cx, display);
+            match decoded {
                 Ok(display) => request(WindowRequest::Center { display }),
                 Err(e) => type_error(cx, &format!("WindowRef.center: {e}")),
             }
         }
         "requestAttention" => {
             let critical = get(cx, a0, c"critical");
-            let critical = truthy(cx, critical);
-            request(WindowRequest::RequestAttention { critical })
+            if unsafe { qjs::JS_IsException(critical) } {
+                return qjs::JS_EXCEPTION;
+            }
+            let critical_flag = truthy(cx, critical);
+            free(cx, critical);
+            request(WindowRequest::RequestAttention {
+                critical: critical_flag,
+            })
         }
         "on" => on(cx, id, a0, arg(argc, argv, 1)),
         _ => UNDEFINED,
     }
 }
 
-/// `setBounds`' `{ origin?, size?, animated? }`.
-fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Result<WindowFrame, String> {
+/// `setBounds`' `{ origin?, size?, animated? }` (`None`: a JS exception is pending).
+fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Option<Result<WindowFrame, String>> {
     // SAFETY: an inline tag check.
     if !unsafe { qjs::JS_IsObject(v) } {
-        return Err("takes { origin?, size?, animated? }".into());
+        return Some(Err("takes { origin?, size?, animated? }".into()));
     }
-    let field = |object: JsValue, key: &CStr| -> Option<f64> {
+    let field = |object: JsValue, key: &CStr| -> Result<Option<f64>, ()> {
         let x = get(cx, object, key);
+        if unsafe { qjs::JS_IsException(x) } {
+            return Err(());
+        }
         let n = as_number(cx, x);
         free(cx, x);
-        n.filter(|n| n.is_finite())
+        Ok(n.filter(|n| n.is_finite()))
     };
     let origin = get(cx, v, c"origin");
+    if unsafe { qjs::JS_IsException(origin) } {
+        return None;
+    }
     let size = get(cx, v, c"size");
+    if unsafe { qjs::JS_IsException(size) } {
+        free(cx, origin);
+        return None;
+    }
     let animated = get(cx, v, c"animated");
-    let frame = WindowFrame {
-        x: field(origin, c"x").map(|x| Points(x as f32)),
-        y: field(origin, c"y").map(|y| Points(y as f32)),
-        width: field(size, c"width")
-            .filter(|w| *w > 0.0)
-            .map(|w| Points(w as f32)),
-        height: field(size, c"height")
-            .filter(|h| *h > 0.0)
-            .map(|h| Points(h as f32)),
-        animated: (!nullish(animated)).then(|| truthy(cx, animated)),
-    };
+    if unsafe { qjs::JS_IsException(animated) } {
+        free(cx, origin);
+        free(cx, size);
+        return None;
+    }
+    let result = (|| -> Result<WindowFrame, ()> {
+        Ok(WindowFrame {
+            x: field(origin, c"x")?.map(|x| Points(x as f32)),
+            y: field(origin, c"y")?.map(|y| Points(y as f32)),
+            width: field(size, c"width")?
+                .filter(|w| *w > 0.0)
+                .map(|w| Points(w as f32)),
+            height: field(size, c"height")?
+                .filter(|h| *h > 0.0)
+                .map(|h| Points(h as f32)),
+            animated: (!nullish(animated)).then(|| truthy(cx, animated)),
+        })
+    })();
     free(cx, origin);
     free(cx, size);
     free(cx, animated);
-    Ok(frame)
+    result.ok().map(Ok)
 }
 
 /// `WindowRef.state()` (owned; tracked).

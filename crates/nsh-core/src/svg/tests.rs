@@ -751,22 +751,29 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
 
 #[test]
 fn svg_safety_text_reference_spelling_matches_usvg() {
-    // usvg takes `xlink:href` before `href`, and its IRI parser ignores spaces
-    // around the `#id`. The walk must resolve the same references, or 100 uses
-    // of a 1000-character text lay out 100 000 characters uncounted.
+    // usvg takes `href` before `xlink:href`. A `tref` takes `xlink:href`
+    // first, then the first `href` in any namespace. The IRI parser ignores
+    // spaces around the `#id`. The walk must resolve the same references, or
+    // 100 uses of a 1000-character text lay out 100 000 characters uncounted.
     let text = "a".repeat(1000);
     let doc = |uses: &str| {
         format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><defs><text id="t">{text}</text><g id="e"/></defs>{uses}</svg>"##
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:x="urn:x" width="10" height="10"><defs><text id="t">{text}</text><g id="e"/></defs>{uses}</svg>"##
         )
     };
     for uses in [
         r##"<use href=" #t"/>"##.repeat(100),
         r##"<use href="#t "/>"##.repeat(100),
-        r##"<use href="#e" xlink:href="#t"/>"##.repeat(100),
+        r##"<use xlink:href="#e" href="#t"/>"##.repeat(100),
+        r##"<text><tref href="#e" xlink:href="#t"/></text>"##.repeat(100),
+        r##"<text><tref x:href="#t"/></text>"##.repeat(100),
+        r##"<text><tref x:href="#t" href="#e"/></text>"##.repeat(100),
     ] {
         assert_eq!(size(doc(&uses).as_bytes()), Err(Error::TooMuchText));
     }
+    // A `use` ignores an `href` in another namespace, so it copies nothing.
+    let ignored = r##"<use x:href="#t"/>"##.repeat(100);
+    assert!(size(doc(&ignored).as_bytes()).is_ok());
 }
 
 #[test]
@@ -1374,7 +1381,9 @@ fn svg_safety_references_in_a_document_are_limited() {
         ),
     ];
     for (doc, at) in docs.iter().zip(0..) {
-        assert_eq!(Nesting::of(&xml(doc).unwrap()), None, "{at}");
+        // Not with `xml`, which refuses the styles of one before this.
+        let xml = roxmltree::Document::parse(doc).unwrap();
+        assert_eq!(Nesting::of(&xml), None, "{at}");
         assert_eq!(
             size(doc.as_bytes()).err(),
             Some(Error::TooManyNodes),
