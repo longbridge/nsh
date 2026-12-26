@@ -349,3 +349,15 @@
   (shared patterns count each time they are drawn) is refused with an `svg::Error`. A panic in usvg or resvg is an
   `svg::Error` too (`catch_unwind`): the decoders run in GCD blocks and JNI functions, where an unwinding panic aborts.
   Android's decode threads also catch `OutOfMemoryError`, so a load that runs out of memory fails instead of hanging.
+  For a character the text's font lacks, usvg reads the character map of every installed face, for each piece of text
+  again. `svg/fonts.rs` picks the same face and remembers for the process what the faces have: the first searches
+  (as many as go through the faces four times), then an index of every face's characters (about 100 KB). A thread makes
+  the index, as that takes 25 to 60 ms and layout may be waiting for an inline SVG's size; until it is done, faces it
+  has not reached are read as before. When usvg is upgraded, compare it with `text/fontdb.rs` there.
+  usvg keeps the whole file of each face a document uses until the document is drawn. The faces of a collection, and the
+  documents in memory at once, share one copy of a file. Once a document holds 128 MB of files beside its largest one
+  (an emoji font may be more than that), the closest face it has stands in for one of another file, unless that is at
+  most 2 MB, and another file is read only for a character none of them has. For a cluster its fonts have only the first
+  character of (a letter with a mark, joined emoji), usvg tries every font with that character: up to 160 MB of files
+  are read for that and for the small ones, and a document may do it some fifty times. Then the rest of the cluster is
+  left out. On Apple's systems, whose fonts are larger, these are 320, 8 and 352 MB.
