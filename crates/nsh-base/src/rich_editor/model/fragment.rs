@@ -241,8 +241,15 @@ impl Fragment {
         node_start: usize,
         parent: Option<&Node>,
     ) {
-        let mut pos = 0;
-        for (i, child) in self.nodes().iter().enumerate() {
+        // The children that end before the range are passed by search where
+        // there is an index: reading a long document a block at a time would
+        // otherwise walk every block before each one.
+        let first = match &self.storage {
+            Storage::Indexed(indexed) => indexed.ends.partition_point(|&end| end <= from),
+            Storage::Small(_) => 0,
+        };
+        let mut pos = self.offset_at(first);
+        for (i, child) in self.nodes().iter().enumerate().skip(first) {
             if pos >= to {
                 break;
             }
@@ -586,6 +593,63 @@ mod tests {
             return (f.child_count(), f.size());
         }
         find_index_linear(f.children(), pos, round, f.size())
+    }
+
+    /// What [`Fragment::nodes_between`] visits, by scanning all children:
+    /// each node's position and index.
+    fn visited_reference(
+        f: &Fragment,
+        from: usize,
+        to: usize,
+        start: usize,
+        visited: &mut Vec<(usize, usize)>,
+    ) {
+        let mut pos = 0;
+        for (i, child) in f.iter().enumerate() {
+            let end = pos + child.node_size();
+            if pos < to && end > from {
+                visited.push((start + pos, i));
+                let inner = pos + 1;
+                visited_reference(
+                    child.content(),
+                    from.saturating_sub(inner),
+                    child.content().size().min(to.saturating_sub(inner)),
+                    start + inner,
+                    visited,
+                );
+            }
+            pos = end;
+        }
+    }
+
+    #[test]
+    fn indexed_nodes_between_visits_what_a_linear_scan_does() {
+        let s = schema();
+        let blocks: Vec<Node> = (0..40)
+            .map(|i| match i % 3 {
+                0 => n(&s, "horizontal_rule", vec![]),
+                1 => p(&s, vec![]),
+                _ => p(&s, vec![t(&s, &"x".repeat(i % 7 + 1))]),
+            })
+            .collect();
+        let indexed = Fragment::from(blocks.clone());
+        assert!(matches!(indexed.storage, Storage::Indexed(_)));
+        let small = Fragment::from(blocks[..INDEX_MIN_CHILDREN - 1].to_vec());
+        assert!(matches!(small.storage, Storage::Small(_)));
+        for f in [&indexed, &small] {
+            for from in 0..=f.size() + 2 {
+                for to in 0..=f.size() + 2 {
+                    let mut visited = Vec::new();
+                    f.nodes_between(from, to, &mut |_, pos, _, i| {
+                        visited.push((pos, i));
+                        true
+                    });
+                    let mut expected = Vec::new();
+                    visited_reference(f, from, to, 0, &mut expected);
+                    assert_eq!(visited, expected, "{from}..{to}");
+                }
+            }
+        }
     }
 
     #[test]
