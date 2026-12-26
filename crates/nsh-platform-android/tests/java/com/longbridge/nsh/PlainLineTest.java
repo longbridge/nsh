@@ -17,13 +17,15 @@ import java.util.Arrays;
 public final class PlainLineTest extends android.app.Instrumentation {
     /** Texts with no place to wrap, plain lines on any number of lines. */
     private static final String[] PLAIN = {"+1,234.56", "(-12.34%)", "A", "股", "AVATAR,To.fi", "naïvecafé", "e\u0301a\u030a",
-            "Привет,мир", "नमस्ते", "a\u00a0b", "3<4&&5>2", "€£¥₿→✓", "2026-12-26", "12/26", "15:30:00", "well-",
+            "Привет,мир", "नमस्ते", "a\u00a0b", "3<4&&5>2", "€£¥₿→✓", "2026-12-26", "12/26", "15:30:00", "well-", "—",
+            // One that wraps where {@code TextLayouts.wraps} does not look.
+            "ab|cd",
             // The longest there is ({@code PLAIN_EMS}).
             "Fourteen_chars"};
     /** Texts with a place to wrap, which are plain lines only on a single line. */
     private static final String[] WRAPS = {"Two words", "AVATAR To. fi", "腾讯控股 00700", "ＡＢＣ，１２３", "naïve café",
             "e\u0301 a\u030a", "Привет, мир", "ไทย", "ไทย ภาษา", "नमस्ते दु", "3 < 4 && 5 > 2", "€ £ ¥ ₿ → ✓", "100 shares", "买入",
-            "カナ", "한글", "BRK-B", "USD/HKD", "a\u2009b", "Fourteen chars", "八个汉字长的文字"};
+            "カナ", "한글", "BRK-B", "USD/HKD", "09:30–16:00", "a\u2009b", "Fourteen chars", "八个汉字长的文字"};
     private static final String[] RUNS = {"", "two\nlines", "a\tb", "مرحبا", "שלום 12", "OK 👍", "a\u200fb", "a\u2028b", "a\u200bb",
             // These cannot be cut either.
             " led, trailed ", "   ", "so\u00adft",
@@ -347,6 +349,11 @@ public final class PlainLineTest extends android.app.Instrumentation {
 
     private static String otherTexts() {
         for (String text : RUNS) if (!fromRuns(new Text(text))) return "\"" + text + "\" is a plain line";
+        for (String text : new String[] {" led, trailed ", "   ", "so\u00adft"}) {
+            Text t = new Text(text);
+            t.maxLines = 1;
+            if (!fromRuns(t)) return t + " is a plain line";
+        }
         for (String text : WRAPS) for (int lines = 0; lines < 3; lines++) for (int ellipsize = 0; ellipsize < 4; ellipsize++) {
             Text t = new Text(text);
             t.maxLines = lines;

@@ -690,7 +690,7 @@ Things that were found the hard way. Read the section of the area you change bef
   on, and a layout from such a builder breaks lines by the glyphs' ink, wider than the advances text is measured by
   ("Wor" / "k"): `TextLayouts` sets both to false on every builder (`examples/gallery/tests/text-bounds.test.tsx`, on a
   device with `--target android`).
-- **Android, plain lines**: a text in one style that fits its box on one line (most labels and numbers) is a
+- **Android, plain lines**: a text in one style that fits its box on one line (numbers, codes, single-line labels) is a
   `TextLayouts.PlainLine`: a `Layout` over the `String` with the style in its paint, without spans, `PrecomputedText`
   or line breaking. What a layout's text says must therefore not depend on its spans being there: check
   `instanceof Spanned`. A style that a run gets by a span needs its place in both; `PlainLineTest` compares the two.
