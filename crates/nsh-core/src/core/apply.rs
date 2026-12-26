@@ -523,9 +523,10 @@ impl<M: TextEngine> Core<M> {
                 id: crate::ROOT_ID,
                 command: Command::LayoutAnimation(animation),
             } => {
-                if self.layout_animates(&animation) {
-                    self.layout_animation = Some(animation);
-                }
+                // Without its phases when it does not play: a browser ends
+                // the app's `configureNext` with the batch it comes in.
+                let plays = self.layout_animates(&animation);
+                self.layout_animation = Some(if plays { animation } else { Default::default() });
                 Ok(())
             }
             // Sent to a node: the frames its change moves.

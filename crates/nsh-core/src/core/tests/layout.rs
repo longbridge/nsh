@@ -721,9 +721,13 @@ fn a_layout_animation_on_a_node_animates_the_frames_it_moves() {
     );
 }
 
-/// Whether a change of view 2's height animates with `curve`, asked for on
-/// view `target` (the root: the whole commit) with reduced motion.
-fn animates_with_reduced_motion(target: NodeId, curve: crate::LayoutCurve) -> bool {
+/// The layout animation a change of view 2's height comes with, asked for
+/// with `curve` on view `target` (the root: the whole commit) with reduced
+/// motion.
+fn animation_with_reduced_motion(
+    target: NodeId,
+    curve: crate::LayoutCurve,
+) -> Option<crate::LayoutAnimation> {
     let mut c = core();
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         reduce_motion: true,
@@ -767,19 +771,24 @@ fn animates_with_reduced_motion(target: NodeId, curve: crate::LayoutCurve) -> bo
         "{:?}",
         batch.items
     );
-    batch
-        .items
-        .iter()
-        .any(|m| matches!(m, MountItem::LayoutAnimation(_)))
+    batch.items.iter().find_map(|m| match m {
+        MountItem::LayoutAnimation(animation) => Some(*animation),
+        _ => None,
+    })
 }
 
 #[test]
 fn reduced_motion_changes_the_layout_at_once() {
     use crate::LayoutCurve::{EaseOut, Keyboard};
+    // The whole commit's still comes, without its phases: `onEnd` waits for
+    // it in a browser.
+    let empty = Some(crate::LayoutAnimation::default());
+    assert_eq!(animation_with_reduced_motion(ROOT_ID, EaseOut), empty);
+    assert_eq!(animation_with_reduced_motion(2, EaseOut), None);
     for target in [ROOT_ID, 2] {
-        assert!(!animates_with_reduced_motion(target, EaseOut), "{target}");
         // The keyboard still slides in, and what makes room for it along.
-        assert!(animates_with_reduced_motion(target, Keyboard), "{target}");
+        let animation = animation_with_reduced_motion(target, Keyboard);
+        assert!(animation.is_some_and(|a| a.update.is_some()), "{target}");
     }
 }
 
