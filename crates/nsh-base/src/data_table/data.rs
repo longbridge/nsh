@@ -225,9 +225,15 @@ impl DataTableRows {
         h.finish()
     }
 
+    #[inline]
+    fn fits_cell_budget(&self, total_columns: usize) -> bool {
+        total_columns
+            .checked_mul(self.len)
+            .is_some_and(|n| n <= MAX_TABLE_CELLS)
+    }
+
     fn check_cell_budget(&self, total_columns: usize) -> Result<(), PropError> {
-        let total_cells = total_columns.checked_mul(self.len);
-        if total_cells.is_none_or(|n| n > MAX_TABLE_CELLS) {
+        if !self.fits_cell_budget(total_columns) {
             return Err(PropError(format!(
                 "table data exceeds the maximum of {MAX_TABLE_CELLS} cells ({} rows × {total_columns} columns)",
                 self.len
@@ -417,25 +423,35 @@ impl DataTableRows {
                 }
             }
             RowCells::Object(cells) => {
-                // Pre-check all newly introduced columns before allocating any
-                // dense column vector, so a wide first row on a huge sparse
-                // array allocates zero column buffers before failing.
-                let new_cols = cells
-                    .iter()
-                    .filter(|(key, _)| !self.names.contains_key(key.as_str()))
-                    .count();
-                if new_cols > 0 {
-                    let total_columns = self
-                        .named
-                        .len()
-                        .checked_add(self.indexed.len())
-                        .and_then(|n| n.checked_add(new_cols))
-                        .ok_or_else(|| {
-                            PropError(format!(
-                                "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
-                            ))
-                        })?;
-                    self.check_cell_budget(total_columns)?;
+                // Fast path: if treating every field in this row as a new
+                // column still fits within the cell budget, skip the pre-scan
+                // so ordinary updates hash each field name only once.
+                let upper_bound_cols = self
+                    .named
+                    .len()
+                    .saturating_add(self.indexed.len())
+                    .saturating_add(cells.len());
+                if !self.fits_cell_budget(upper_bound_cols) {
+                    // Pre-check all newly introduced columns before allocating
+                    // any dense column vector, so a wide row on a large sparse
+                    // array allocates zero column buffers before failing.
+                    let new_cols = cells
+                        .iter()
+                        .filter(|(key, _)| !self.names.contains_key(key.as_str()))
+                        .count();
+                    if new_cols > 0 {
+                        let total_columns = self
+                            .named
+                            .len()
+                            .checked_add(self.indexed.len())
+                            .and_then(|n| n.checked_add(new_cols))
+                            .ok_or_else(|| {
+                                PropError(format!(
+                                    "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
+                                ))
+                            })?;
+                        self.check_cell_budget(total_columns)?;
+                    }
                 }
                 for (key, cell) in cells {
                     self.try_named_column(key)?[r] = cell.clone();
@@ -476,9 +492,9 @@ nsh_core::pooled_thread_local! {
 }
 
 impl RowCache {
-    /// The cells of `row`: kept ones when it is the same object as a row
-    /// read lately, else read (and kept when the host can keep it).
-    fn row(&mut self, row: JsIn<'_>) -> Result<Rc<RowCells>, PropError> {
+    /// Returns cached cells if `row` is the same object as a row read lately,
+    /// bumping its generation, or `None` on a miss.
+    fn get(&mut self, row: JsIn<'_>) -> Option<Rc<RowCells>> {
         let host = row.host();
         let key = row.raw().0;
         if let Some(cached) = self.rows.get_mut(&key) {
@@ -491,22 +507,28 @@ impl RowCache {
             });
             if same {
                 cached.read = self.generation;
-                return Ok(cached.cells.clone());
+                return Some(cached.cells.clone());
             }
             self.rows.remove(&key);
         }
-        let cells = Rc::new(RowCells::read(row)?);
-        if let Some(keep) = host.retain(row.raw()) {
-            self.rows.insert(
-                key,
-                CachedRow {
-                    keep,
-                    cells: cells.clone(),
-                    read: self.generation,
-                },
-            );
-        }
-        Ok(cells)
+        None
+    }
+
+    /// Retains `row` and its decoded `cells` when the host supports retention,
+    /// returning its cache key so a rejected table read can roll back newly
+    /// retained entries.
+    fn insert(&mut self, row: JsIn<'_>, cells: &Rc<RowCells>) -> Option<[u64; 2]> {
+        let keep = row.host().retain(row.raw())?;
+        let key = row.raw().0;
+        self.rows.insert(
+            key,
+            CachedRow {
+                keep,
+                cells: cells.clone(),
+                read: self.generation,
+            },
+        );
+        Some(key)
     }
 
     /// Lets go of rows no table was given in the last few reads.
@@ -539,20 +561,39 @@ impl JsValue for DataTableRows {
             if let Some(cache) = &mut cache {
                 cache.generation += 1;
             }
-            for r in 0..len {
-                let row = value.index(r)?;
-                let row = row.get();
-                let cells = match (row.kind(), &mut cache) {
-                    (JsKind::Array | JsKind::Object, Some(cache)) => cache.row(row)?,
-                    (JsKind::Array | JsKind::Object, None) => Rc::new(RowCells::read(row)?),
-                    _ => continue,
-                };
-                data.try_put(r, &cells)?;
-            }
+            let mut newly_inserted = Vec::new();
+            let result = (|| {
+                for r in 0..len {
+                    let row = value.index(r)?;
+                    let row = row.get();
+                    if !matches!(row.kind(), JsKind::Array | JsKind::Object) {
+                        continue;
+                    }
+                    if let Some(cache) = &mut cache
+                        && let Some(cells) = cache.get(row)
+                    {
+                        data.try_put(r, &cells)?;
+                        continue;
+                    }
+                    let cells = Rc::new(RowCells::read(row)?);
+                    data.try_put(r, &cells)?;
+                    if let Some(cache) = &mut cache
+                        && let Some(key) = cache.insert(row, &cells)
+                    {
+                        newly_inserted.push(key);
+                    }
+                }
+                Ok(data)
+            })();
             if let Some(cache) = &mut cache {
+                if result.is_err() {
+                    for key in newly_inserted {
+                        cache.rows.remove(&key);
+                    }
+                }
                 cache.evict();
             }
-            Ok(data)
+            result
         })
     }
 
@@ -787,6 +828,225 @@ mod tests {
             at_cap
                 .try_put(0, &RowCells::Array(vec![(0, Cell::Number(1.0))]))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn rejected_over_budget_reads_do_not_retain_or_block_row_cache_eviction() {
+        use nsh_core::{
+            JsonValue,
+            element::{ClassInstance, JsCall, JsRaw},
+        };
+
+        enum TestVal {
+            Undefined,
+            Number(f64),
+            SparseArray {
+                len: usize,
+                items: Vec<(usize, JsRaw)>,
+            },
+            Object(Vec<(String, JsRaw)>),
+        }
+
+        struct Kept(JsRaw);
+
+        impl CallbackHandle for Kept {
+            fn call_now(&self, _call: JsCall) {}
+            fn post(&self, _call: JsCall) {}
+            fn value(&self, _host: &dyn JsHost) -> Option<JsRaw> {
+                Some(self.0)
+            }
+        }
+
+        #[derive(Default)]
+        struct TestHost {
+            values: RefCell<Vec<TestVal>>,
+        }
+
+        impl TestHost {
+            fn put(&self, v: TestVal) -> JsRaw {
+                let mut values = self.values.borrow_mut();
+                let id = values.len() as u64;
+                values.push(v);
+                JsRaw([id, 0])
+            }
+
+            fn object(&self, fields: usize) -> JsRaw {
+                let entries = (0..fields)
+                    .map(|i| (format!("c{i}"), self.put(TestVal::Number(i as f64))))
+                    .collect();
+                self.put(TestVal::Object(entries))
+            }
+
+            fn sparse_array(&self, len: usize, items: Vec<(usize, JsRaw)>) -> JsRaw {
+                self.put(TestVal::SparseArray { len, items })
+            }
+        }
+
+        impl JsHost for TestHost {
+            fn kind(&self, v: JsRaw) -> JsKind {
+                match &self.values.borrow()[v.0[0] as usize] {
+                    TestVal::Undefined => JsKind::Undefined,
+                    TestVal::Number(_) => JsKind::Number,
+                    TestVal::SparseArray { .. } => JsKind::Array,
+                    TestVal::Object(_) => JsKind::Object,
+                }
+            }
+            fn bool(&self, _v: JsRaw) -> Option<bool> {
+                None
+            }
+            fn number(&self, v: JsRaw) -> Option<f64> {
+                match self.values.borrow()[v.0[0] as usize] {
+                    TestVal::Number(n) => Some(n),
+                    _ => None,
+                }
+            }
+            fn string(&self, _v: JsRaw) -> Option<String> {
+                None
+            }
+            fn bytes(&self, _v: JsRaw) -> Option<Vec<u8>> {
+                None
+            }
+            fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError> {
+                Ok(match self.values.borrow()[v.0[0] as usize] {
+                    TestVal::SparseArray { len, .. } => Some(len),
+                    _ => None,
+                })
+            }
+            fn index(&self, v: JsRaw, i: usize) -> Result<JsRaw, PropError> {
+                let found = match &self.values.borrow()[v.0[0] as usize] {
+                    TestVal::SparseArray { items, .. } => {
+                        items.iter().find(|(idx, _)| *idx == i).map(|(_, raw)| *raw)
+                    }
+                    _ => None,
+                };
+                Ok(found.unwrap_or_else(|| self.put(TestVal::Undefined)))
+            }
+            fn field(&self, v: JsRaw, key: &str) -> Result<JsRaw, PropError> {
+                let found = match &self.values.borrow()[v.0[0] as usize] {
+                    TestVal::Object(entries) => {
+                        entries.iter().find(|(k, _)| k == key).map(|(_, raw)| *raw)
+                    }
+                    _ => None,
+                };
+                Ok(found.unwrap_or_else(|| self.put(TestVal::Undefined)))
+            }
+            fn keys(&self, v: JsRaw) -> Result<Vec<String>, PropError> {
+                Ok(match &self.values.borrow()[v.0[0] as usize] {
+                    TestVal::Object(entries) => entries.iter().map(|(k, _)| k.clone()).collect(),
+                    _ => Vec::new(),
+                })
+            }
+            fn date(&self, _v: JsRaw) -> Option<f64> {
+                None
+            }
+            fn to_json(&self, _v: JsRaw) -> Result<JsonValue, PropError> {
+                Ok(JsonValue::Null)
+            }
+            fn describe(&self, _v: JsRaw) -> String {
+                "test".into()
+            }
+            fn style(&self, _v: JsRaw) -> Result<nsh_core::StylePatch, PropError> {
+                Ok(Default::default())
+            }
+            fn node(&self, _v: JsRaw) -> Option<nsh_core::NodeId> {
+                None
+            }
+            fn node_value(&self, _id: nsh_core::NodeId) -> JsRaw {
+                self.null()
+            }
+            fn instance(&self, _v: JsRaw) -> Option<Rc<dyn ClassInstance>> {
+                None
+            }
+            fn callback(&self, _v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
+                None
+            }
+            fn retain(&self, v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
+                Some(Rc::new(Kept(v)))
+            }
+            fn same_value(&self, a: JsRaw, b: JsRaw) -> bool {
+                a.0 == b.0
+            }
+            fn free(&self, _v: JsRaw) {}
+            fn undefined(&self) -> JsRaw {
+                self.put(TestVal::Undefined)
+            }
+            fn null(&self) -> JsRaw {
+                self.put(TestVal::Undefined)
+            }
+            fn new_bool(&self, _b: bool) -> JsRaw {
+                self.put(TestVal::Undefined)
+            }
+            fn new_number(&self, n: f64) -> JsRaw {
+                self.put(TestVal::Number(n))
+            }
+            fn new_string(&self, _s: &str) -> Result<JsRaw, PropError> {
+                Ok(self.put(TestVal::Undefined))
+            }
+            fn new_bytes(&self, _bytes: &[u8]) -> Result<JsRaw, PropError> {
+                Err(PropError("unused".into()))
+            }
+            fn new_date(&self, _millis: f64) -> Result<JsRaw, PropError> {
+                Err(PropError("unused".into()))
+            }
+            fn new_array(&self, _items: Vec<JsRaw>) -> Result<JsRaw, PropError> {
+                Err(PropError("unused".into()))
+            }
+            fn new_object(&self) -> Result<JsRaw, PropError> {
+                Err(PropError("unused".into()))
+            }
+            fn set_field(
+                &self,
+                _object: JsRaw,
+                _key: &str,
+                _value: JsRaw,
+            ) -> Result<(), PropError> {
+                Err(PropError("unused".into()))
+            }
+            fn json(&self, _value: &JsonValue) -> Result<JsRaw, PropError> {
+                Err(PropError("unused".into()))
+            }
+            fn wrap(&self, _instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
+                Err(PropError("unused".into()))
+            }
+            fn arg(&self, _index: usize) -> JsRaw {
+                self.put(TestVal::Undefined)
+            }
+            fn this(&self) -> JsRaw {
+                self.put(TestVal::Undefined)
+            }
+            fn construct(&self, _instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
+                Err(PropError("unused".into()))
+            }
+        }
+
+        ROWS.with(|c| {
+            let mut c = c.borrow_mut();
+            c.rows.clear();
+            c.generation = 0;
+        });
+
+        let host = TestHost::default();
+        // Seed the row cache with one valid row so we also verify eviction runs on failures.
+        let valid_row = host.object(2);
+        let valid_table = host.sparse_array(1, vec![(0, valid_row)]);
+        DataTableRows::from_js(JsIn::new(&host, valid_table)).unwrap();
+        assert_eq!(ROWS.with(|c| c.borrow().rows.len()), 1);
+
+        // Consecutive rejected tables (<= CACHED_ROWS_MAX rows, with a small
+        // row 0 that succeeds before row 1 pushes columns over MAX_TABLE_CELLS)
+        // must neither retain newly read rows nor block eviction of older ones.
+        for _ in 0..=CACHED_READS {
+            let ok_first_row = host.object(1);
+            let wide_second_row = host.object(200);
+            let over_budget =
+                host.sparse_array(10_000, vec![(0, ok_first_row), (1, wide_second_row)]);
+            assert!(DataTableRows::from_js(JsIn::new(&host, over_budget)).is_err());
+        }
+        assert_eq!(
+            ROWS.with(|c| c.borrow().rows.len()),
+            0,
+            "rejected over-budget reads must roll back newly cached rows and still evict stale entries"
         );
     }
 }
