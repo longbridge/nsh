@@ -63,7 +63,7 @@ use nsh_core::{
     web_resource::AppPage,
     webview::{WebViewOperation, WebViewRequest},
 };
-use nsh_engine::{Access, App, EngineControl, Policy};
+use nsh_engine::{Access, App, EngineControl};
 use nsh_platform_apple::web_download;
 use objc2::{
     DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -313,15 +313,10 @@ impl NativeState {
         *self.asset_base.borrow_mut() = base;
     }
 
-    /// `app` is about to start: its web views are limited to what its
-    /// policy grants.
+    /// `app` is about to start: its web views are limited to what it may
+    /// reach.
     pub(crate) fn set_app(&self, app: &App) {
-        let access = match app {
-            App::Js(bundle) => bundle.policy.access(),
-            // Native code reaches what the platform allows.
-            App::Rust(_) => Policy::default().access(),
-        };
-        *self.access.borrow_mut() = Some(Arc::new(access));
+        *self.access.borrow_mut() = Some(Arc::new(app.access()));
     }
 
     /// What the running app may reach (all before an app starts): what
@@ -685,9 +680,9 @@ struct SpareWeb {
 
 /// Warms WebKit's process-wide state once per process, at idle moments
 /// after `surface`'s app started, when the app may show web views: its
-/// capabilities declare `webview`. An app without that grant (or one
-/// whose policy restricts nothing, a Rust app's, which says nothing about
-/// web views) never loads WebKit for it.
+/// capabilities declare `webview`. An app without that grant (or without
+/// a declaration, which says nothing about web views) never loads WebKit
+/// for it; nor does a Rust app, which the caller leaves out.
 pub(crate) fn warm_web_later(surface: &Surface) {
     thread_local! {
         static SCHEDULED: Cell<bool> = const { Cell::new(false) };
@@ -3477,7 +3472,7 @@ mod tests {
     #[test]
     fn a_web_view_opens_only_files_in_the_folder_it_was_given() {
         let dir = "/tmp/opened/7f/";
-        let native = Policy::default().access();
+        let native = nsh_engine::Policy::default().access();
         let go = |loaded: Option<&str>, url: &str| {
             navigation_allowed(Some(&native), None, loaded, true, url)
         };

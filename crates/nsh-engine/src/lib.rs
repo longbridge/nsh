@@ -270,6 +270,22 @@ impl App {
         }
     }
 
+    /// What the app may reach: a JS app its policy's grant, a Rust app what
+    /// its root declares (`nsh.json` `capabilities`); either without a
+    /// declaration what an app without one reaches. The engine and the
+    /// platforms' web views and image loads all check this one.
+    #[doc(hidden)]
+    pub fn access(&self) -> Access {
+        match self {
+            App::Rust(root) => Policy {
+                declared: root.capabilities_ref().cloned(),
+                ..Policy::default()
+            }
+            .access(),
+            App::Js(bundle) => bundle.policy.access(),
+        }
+    }
+
     /// The main window's launch options (`nsh.json` `"window"`): a JS app's
     /// bundle's ([`Bundle::main_window`]), a Rust app's root's
     /// ([`nsh_core::element::Root::main_window`]). Runners open the main
@@ -3628,7 +3644,7 @@ struct LaunchResources {
 
 impl LaunchResources {
     fn open(config: &EngineConfig) -> Self {
-        let access = Arc::new(app_access(&config.app));
+        let access = Arc::new(config.app.access());
         let bundle_paths = match &config.app {
             App::Js(bundle) => Some(bundle_system_paths(config, bundle)),
             App::Rust(_) => None,
@@ -7439,20 +7455,6 @@ fn release_spare_ops(ops: &mut Vec<Op>) {
     }
 }
 
-/// What `app` may reach: a JS app its policy's grant, a Rust app what its
-/// root declares (`nsh.json` `capabilities`); either without a declaration
-/// what an app without one reaches.
-fn app_access(app: &App) -> Access {
-    match app {
-        App::Js(bundle) => bundle.policy.access(),
-        App::Rust(root) => Policy {
-            declared: root.capabilities_ref().cloned(),
-            ..Policy::default()
-        }
-        .access(),
-    }
-}
-
 /// The roots local media files are read under, as `fs/promises` reads
 /// files (where the platform has a file system for apps: the native OSes).
 fn media_files_with(
@@ -7493,6 +7495,34 @@ fn media_files_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rust_app_reaches_what_its_root_declares() {
+        use nsh_core::{
+            access::{Access, Capabilities, WebMedia},
+            element::{IntoElement, Root, component, view},
+        };
+
+        #[component]
+        fn Empty() -> impl IntoElement {
+            view()
+        }
+        let app = |root| super::App::Rust(root);
+        // Without a declaration, what any app without one reaches.
+        assert_eq!(app(Root::of::<Empty>()).access(), Access::all());
+        let declared = Capabilities::from_json(&serde_json::json!({
+            "webview": { "hosts": ["example.com"], "media": ["camera"] }
+        }))
+        .unwrap();
+        let access = app(Root::of::<Empty>().capabilities(declared)).access();
+        assert!(access.allows_webview("https://example.com/"));
+        assert!(!access.allows_webview("https://example.org/"));
+        assert!(access.allows_web_media(WebMedia::Camera));
+        assert!(!access.allows_web_media(WebMedia::Microphone));
+        // One without `webview` shows none.
+        let access = app(Root::of::<Empty>().capabilities(Capabilities::default())).access();
+        assert!(!access.allows_webviews());
+    }
+
     #[test]
     fn desktop_launch_belongs_only_to_the_standalone_engine() {
         use nsh_core::element::desktop::launch;
