@@ -5313,7 +5313,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "chrono",
  "html5ever 0.27.0",
@@ -5345,7 +5345,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-bundler"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "dunce",
  "log",
@@ -5358,7 +5358,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -5400,7 +5400,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-dev"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "base64 0.22.1",
  "dunce",
@@ -5412,7 +5412,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "block2 0.6.2",
  "crossbeam-channel",
@@ -5441,7 +5441,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-gpu"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "js-sys",
  "log",
@@ -5455,7 +5455,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-gpui-host"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "log",
  "nsh-base",
@@ -5466,11 +5466,11 @@ dependencies = [
 
 [[package]]
 name = "nsh-i18n"
-version = "0.11.1"
+version = "0.11.2"
 
 [[package]]
 name = "nsh-js"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -5495,7 +5495,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -5507,7 +5507,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-package"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5521,7 +5521,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-apple"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "block2 0.6.2",
  "cc",
@@ -5546,7 +5546,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-gpui"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "accesskit_consumer",
  "anyhow",
@@ -5591,7 +5591,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-testing"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
@@ -5607,7 +5607,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-updater"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

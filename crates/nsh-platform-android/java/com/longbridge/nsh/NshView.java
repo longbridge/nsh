@@ -526,7 +526,8 @@ public class NshView extends FrameLayout {
      * Runs a JS bundle written by `nsh build` (`bundle.js`); assets come from
      * `assets/` next to it. Bytecode only loads from the APK's own assets
      * ({@link #loadAssetBundle}) or a signed package ({@link #runPackage}):
-     * files can be replaced, and QuickJS does not validate bytecode.
+     * files can be replaced, and QuickJS does not validate bytecode. It
+     * runs as it is and takes no updates through {@code nsh/updater}.
      *
      * @param file the bundle
      * @return false (reported to the error listener) if it cannot be read

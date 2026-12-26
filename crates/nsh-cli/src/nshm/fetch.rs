@@ -155,7 +155,14 @@ impl Net {
             fs::create_dir_all(repo.parent().expect("a repository has a parent"))?;
             git(
                 None,
-                &["clone", "--bare", "--quiet", url, &repo.to_string_lossy()],
+                &[
+                    "clone",
+                    "--bare",
+                    "--quiet",
+                    "--",
+                    url,
+                    &repo.to_string_lossy(),
+                ],
             )
             .with_context(|| format!("cloning {url}"))?;
         }
@@ -812,6 +819,19 @@ mod tests {
             let mut offline = Net::new(f.cache.clone());
             assert_eq!(resolve_git_rev(&mut offline, &f.url, &rev).unwrap(), commit);
         }
+        fs::remove_dir_all(&f.base).unwrap();
+    }
+
+    /// A repository's address is one, however it starts.
+    #[test]
+    fn an_address_starting_with_a_dash_is_the_repository() {
+        let Some(f) = git_fixture("dash") else {
+            return;
+        };
+        let err = Net::new(f.cache.clone())
+            .repository("--no-tags")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("'--no-tags'"), "{err:#}");
         fs::remove_dir_all(&f.base).unwrap();
     }
 
