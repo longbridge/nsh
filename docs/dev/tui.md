@@ -809,7 +809,8 @@ scroll view, and the sticky cells draw and take the pointer after the other chil
 innermost first. A reveal leaves a fully visible target in place. When vertical scrolling is needed, it centers
 the target in the viewport, clamped to the content limits, keeping it away from app overlays at the edges.
 Horizontal reveals and targets too large to center retain the core's reveal margin (16 points, capped at a
-quarter of the viewport) and favor the target's start when it does not fit.
+quarter of the viewport, and at half of what a target that fits leaves free) and favor the target's start when it
+does not fit.
 Paging and endpoint keys act on the innermost Scroll around focus, or around the search point
 when a plain-text match holds it. With neither in a Scroll, they use the first Scroll in the active focus scope.
 Paging moves focus to the visible control nearest its old relative row in the viewport (relative column
