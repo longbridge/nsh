@@ -26,7 +26,10 @@ public final class PlainLineTest extends android.app.Instrumentation {
     /** Longer ones, which are plain lines where they are cut on their only line. */
     private static final String[] CUT = {"A name of twenty letters or more", "长桥证券（香港）有限公司 02588", "Cache layer for the  catalogue",
             "WAVE To. AVATAR fi ffl Ty", "a\u00a0b\u00a0c no\u00a0break", "Привет, мир и все остальные", "ภาษาไทย ที่ยาวกว่ากล่อง", "नमस्ते दुनिया कैसे हो",
-            "1,234,567.89 USD (+12.34%)", "e\u0301 a\u030a e\u0301 a\u030a e\u0301 a\u030a", "Supercalifragilisticexpialidocious"};
+            "1,234,567.89 USD (+12.34%)", "e\u0301 a\u030a e\u0301 a\u030a e\u0301 a\u030a", "Supercalifragilisticexpialidocious",
+            "   Hello world", "❤\ufe0f ✓\ufe0f 1234567890",
+            // The longest there are ({@code CUT_LENGTH}).
+            "Sixty-four characters with spaces between the words, to the last", "六十四个汉字".repeat(10) + "到此为止"};
     private static final int[] ALIGNS = {TextLayouts.ALIGN_AUTO, TextLayouts.ALIGN_LEFT, TextLayouts.ALIGN_CENTER,
             TextLayouts.ALIGN_RIGHT};
 
@@ -259,45 +262,62 @@ public final class PlainLineTest extends android.app.Instrumentation {
     /** Whether a plain line cuts {@code t} where it does not fit. */
     private static boolean cuts(Text t) {
         char last = t.text.charAt(t.text.length() - 1);
-        return t.maxLines == 1 && t.ellipsize == 0 && last != ' ' && t.text.indexOf('\u00ad') < 0;
+        return t.maxLines == 1 && t.ellipsize == 0 && t.text.length() <= 64 && t.text.indexOf('\u00ad') < 0
+                && !Character.isWhitespace(last) && !Character.isSpaceChar(last);
     }
 
     private static String cut() {
         java.util.List<String> texts = new java.util.ArrayList<>(Arrays.asList(PLAIN));
         texts.addAll(Arrays.asList(CUT));
         int all = 0, spaces = 0;
-        for (String text : texts) for (int style = 0; style < 6; style++) {
+        for (String text : texts) for (int style = 0; style < 7; style++) {
             Text t = new Text(text);
             t.maxLines = 1;
             t.align = ALIGNS[style % 4];
             if (!cuts(t)) continue;
             // Sizes that are whole pixels and that are not, an ellipsis of another size than the text's.
-            t.size = new float[] {15, 12, 17.3f, 9.5f, 13, 28}[style];
-            t.density = new float[] {2.625f, 3, 2.75f, 2, 3.5f, 2.625f}[style];
+            t.size = new float[] {15, 12, 17.3f, 9.5f, 13, 28, 14}[style];
+            t.density = new float[] {2.625f, 3, 2.75f, 2, 3.5f, 2.625f, 3}[style];
             t.lineHeight = style == 1 ? 0 : t.size * 1.47f;
             if (style == 2) t.flags = 1;
             if (style == 3) t.weight = 700;
             if (style == 4) t.features = "'tnum' 1";
             if (style == 5) t.shadow = 3;
+            if (style == 6) {
+                t.family = "serif";
+                t.strutSize = 18;
+                t.strutLineHeight = 30;
+            }
             Object plain = t.prepare(false), runs = t.prepare(true);
-            int natural = Math.round(width(TextLayouts.measure(plain, Float.NaN)) * t.density);
-            // Every width in pixels, from none to one less than the text's.
-            for (int w = 0; w < natural; w++) {
+            long whole = TextLayouts.measure(plain, Float.NaN), wholeRuns = TextLayouts.measure(runs, Float.NaN);
+            if (whole != wholeRuns) return t + ": measures " + size(whole) + ", not " + size(wholeRuns);
+            int natural = Math.round(width(whole) * t.density);
+            // Every width in pixels, from none to the text's own, where it is whole. Of a long text the ends and a part.
+            for (int w = 0; w <= natural; w += natural > 600 && w > 100 && w < natural - 100 ? 11 : 1) {
                 float box = w / t.density;
                 long size = TextLayouts.measure(plain, box), expected = TextLayouts.measure(runs, box);
                 if (size != expected) return t + ": measures " + size(size) + " in " + w + " px, not " + size(expected);
                 Layout a = (Layout) TextLayouts.layout(plain, box, 100), b = (Layout) TextLayouts.layout(runs, box, 100);
                 if (a instanceof StaticLayout) return t + ": is not a plain line in " + w + " px";
+                // In the box it measures it may be cut again. The first is still there, and what it measures.
+                Object inner = TextLayouts.layout(plain, width(size), 100);
+                if (w < natural && (TextLayouts.layout(plain, box, 100) != a || TextLayouts.layout(plain, width(size), 100) != inner)) {
+                    return t + ": laid out again in " + w + " px";
+                }
+                if (TextLayouts.measure(plain, box) != size) return t + ": measures otherwise the second time in " + w + " px";
                 int start = a.getEllipsisStart(0), count = a.getEllipsisCount(0);
                 if (start != b.getEllipsisStart(0) || count != b.getEllipsisCount(0)) {
                     return t + ": cut at " + start + " (" + count + ") in " + w + " px, not at " + b.getEllipsisStart(0) + " ("
                             + b.getEllipsisCount(0) + ")";
                 }
                 if (!a.getText().toString().equals(b.getText().toString())) return t + ": shows " + a.getText() + " in " + w + " px";
-                all++;
-                if (text.charAt(start) == ' ') spaces++;
-                if (w % 7 != style) continue;
-                String problem = compare(t, a, b, box, w % 3 == 0);
+                if (w < natural) {
+                    all++;
+                    if (text.charAt(start) == ' ') spaces++;
+                }
+                // The narrowest boxes too: at the right and in the middle the ellipsis sticks out of them.
+                if (w > 1 && w % 7 != style) continue;
+                String problem = compare(t, a, b, box, w < 2 || w % 3 == 0);
                 if (problem != null) return problem + ", in " + w + " px";
             }
         }
@@ -324,6 +344,18 @@ public final class PlainLineTest extends android.app.Instrumentation {
             if (style == 10) t.shift = 4;
             if (style == 11) t.attachments = new float[] {0, 10, 10, 0, -1, 0};
             if (!fromRuns(t)) return "style " + style + " is a plain line";
+        }
+        // Texts too long to be plain lines but for being cut.
+        String letters = "A text of sixty-five characters, one more than a plain line cuts.";
+        Text cut = new Text(letters.substring(1));
+        cut.maxLines = 1;
+        if (letters.length() != 65 || fromRuns(cut)) return "a text of 64 characters is not cut";
+        for (int style = 0; style < 9; style++) {
+            Text t = new Text(style == 0 ? letters : style < 5 ? "A name of twenty letters" + " \u00a0\u3000\u2003".charAt(style - 1)
+                    : style == 5 ? "A name of twenty let\u00adters" : "A name of twenty letters");
+            t.maxLines = style == 6 ? 2 : 1;
+            t.ellipsize = style > 6 ? style - 6 : 0;
+            if (!fromRuns(t)) return t + " is a plain line";
         }
         // Two runs, and one that ends before the text.
         int[] run = {0, 9, 400, 0, 0xff203040, 0, -1, -1, 0, 0, 0, -1}, two = Arrays.copyOf(run, 24);

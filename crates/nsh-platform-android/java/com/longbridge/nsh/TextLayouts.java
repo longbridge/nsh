@@ -865,12 +865,12 @@ final class TextLayouts {
      * ({@link #cuts}).
      */
     private static final int PLAIN_EMS = 8;
-    /** The most characters of a text a plain line cuts itself: cutting measures each. */
+    /** The most characters of a text a plain line cuts itself: each one's advance is kept for it. */
     private static final int CUT_LENGTH = 64;
 
     /**
-     * Whether {@link Plain#cut} cuts a text of one line with an end ellipsis as {@code StaticLayout} does. That lets
-     * whitespace at the end of a line stick out of it, and may put a hyphen where a soft one is.
+     * Whether {@link Plain#cut} can cut a text of one line with an end ellipsis. Left to {@code StaticLayout}: a text
+     * that ends in whitespace, which it lets stick out of the line, and one with a soft hyphen, where it may break.
      */
     private static boolean cuts(String text) {
         int length = text.length();
@@ -890,7 +890,7 @@ final class TextLayouts {
     private static boolean plain(String text, int[] ints, float[] floats, int align, float indent,
                                  float[] attachments, boolean cuts) {
         int length = text.length();
-        // The estimate below lets none this long through.
+        // The estimate below lets none this long through, and one that is cut has its own limit.
         if (length == 0 || (!cuts && length > 2 * PLAIN_EMS)) return false;
         if (ints.length != SPAN_INTS || ints[0] != 0 || ints[1] < length) return false;
         // Spans draw decorations, a background, hidden text, variable font axes, letter spacing and a baseline shift.
@@ -909,7 +909,7 @@ final class TextLayouts {
             }
             // Hangul, kana and ideographs are an em wide. Symbols above U+1100 count as one too: at worst a text that
             // would fit is laid out from its runs.
-            ems += c >= 0x1100 ? 1 : 0.55f;
+            if (!cuts) ems += c >= 0x1100 ? 1 : 0.55f;
         }
         return cuts || ems <= PLAIN_EMS;
     }
@@ -938,16 +938,16 @@ final class TextLayouts {
         final float fontSize;
         private final int height, descent;
         /** Where its ellipsis is, up to the text's end; the text's length when it has none. */
-        private final int cut;
+        private final int ellipsisStart;
         private PlainLine opaque;
 
         PlainLine(CharSequence text, TextPaint paint, float fontSize, int width, Alignment alignment, int height,
-                  int descent, int cut) {
+                  int descent, int ellipsisStart) {
             super(text, paint, width, alignment, 1, 0);
             this.fontSize = fontSize;
             this.height = height;
             this.descent = descent;
-            this.cut = cut;
+            this.ellipsisStart = ellipsisStart;
         }
 
         /** With {@link #drawCoverage}'s paint. */
@@ -957,7 +957,8 @@ final class TextLayouts {
                 paint.set(getPaint());
                 paint.setColor(0xff000000);
                 paint.clearShadowLayer();
-                opaque = new PlainLine(getText(), paint, fontSize, getWidth(), getAlignment(), height, descent, cut);
+                opaque = new PlainLine(getText(), paint, fontSize, getWidth(), getAlignment(), height, descent,
+                        ellipsisStart);
             }
             return opaque;
         }
@@ -971,8 +972,8 @@ final class TextLayouts {
         @Override public Directions getLineDirections(int line) { return LEFT_TO_RIGHT; }
         @Override public int getTopPadding() { return 0; }
         @Override public int getBottomPadding() { return 0; }
-        @Override public int getEllipsisStart(int line) { return cut < getText().length() ? cut : 0; }
-        @Override public int getEllipsisCount(int line) { return getText().length() - cut; }
+        @Override public int getEllipsisStart(int line) { return ellipsisStart < getText().length() ? ellipsisStart : 0; }
+        @Override public int getEllipsisCount(int line) { return getText().length() - ellipsisStart; }
     }
 
     /**
@@ -990,15 +991,18 @@ final class TextLayouts {
         final int natural;
         final long size;
         private final float lineHeightPx;
-        private final boolean cuts;
+        /** The advance of each character, for {@link #cut}; null where it does not cut. */
+        private final float[] advances;
         private java.util.function.Supplier<Prepared> prepare;
         private Prepared runs;
         private PlainLine line;
-        /** Its characters' advances and its ellipsis's, once it is cut. */
-        private float[] advances;
-        private float ellipsis;
-        /** The last {@link #cut}. */
-        private PlainLine cut;
+        /** Its ellipsis's advance, once it is cut. */
+        private float ellipsis = Float.NaN;
+        /** The last two lines {@link #cut} made: of the box it is measured in, and of the one it is laid out in. */
+        private PlainLine[] cutLines;
+        /** Their {@link #measure}, taken before the UI thread has them: measuring a {@code Layout} writes to it. */
+        private long[] cutSizes;
+        private int nextCut;
 
         Plain(String text, TextPaint paint, float fontSize, Layout.Alignment alignment, int height, int descent,
               float lineHeightPx, float density, boolean cuts, java.util.function.Supplier<Prepared> prepare) {
@@ -1010,9 +1014,18 @@ final class TextLayouts {
             this.descent = descent;
             this.lineHeightPx = lineHeightPx;
             this.density = density;
-            this.cuts = cuts;
             this.prepare = prepare;
-            natural = (int) Math.ceil(paint.measureText(text));
+            if (cuts) {
+                // What it is cut by. Its width is their sum, so that one number says whether it fits and where it is cut.
+                advances = new float[text.length()];
+                paint.getTextWidths(text, advances);
+                float total = 0;
+                for (float advance : advances) total += advance;
+                natural = (int) Math.ceil(total);
+            } else {
+                advances = null;
+                natural = (int) Math.ceil(paint.measureText(text));
+            }
             size = size(natural, height, 1, lineHeightPx, density);
         }
 
@@ -1026,41 +1039,41 @@ final class TextLayouts {
             return line;
         }
 
-        /**
-         * Its line in a box less than {@link #natural} wide, cut with an ellipsis where {@code StaticLayout} cuts it
-         * ({@code calculateEllipsis}) and {@link Prepared#build} moves the cut to; null when its runs have to be laid out.
-         */
-        PlainLine cut(int widthPx) {
-            if (!cuts) return null;
-            int box = Math.max(0, widthPx), length = text.length();
-            if (cut != null && cut.getWidth() == box) return cut;
-            if (advances == null) {
-                // Measuring changes a paint for a moment, and the UI thread may be drawing with this one.
+        /** Where {@link #cutLines} has its line in a box less than {@link #natural} wide; -1 when its runs are laid out. */
+        private int cut(int widthPx) {
+            if (advances == null) return -1;
+            int box = Math.max(0, widthPx);
+            if (cutLines == null) {
+                cutLines = new PlainLine[2];
+                cutSizes = new long[2];
+            }
+            for (int i = 0; i < cutLines.length; i++) if (cutLines[i] != null && cutLines[i].getWidth() == box) return i;
+            int slot = nextCut;
+            nextCut = 1 - nextCut;
+            PlainLine line = cutLine(box);
+            cutLines[slot] = line;
+            cutSizes[slot] = size((int) Math.ceil(Math.min(line.getLineWidth(0), box)), height, 1, lineHeightPx, density);
+            return slot;
+        }
+
+        /** Cuts where {@code StaticLayout} does ({@code calculateEllipsis}) and {@link Prepared#build} moves the cut to. */
+        private PlainLine cutLine(int box) {
+            if (Float.isNaN(ellipsis)) {
+                // Measuring changes a paint for a moment, and the UI thread may be drawing with this one. The ellipsis
+                // is measured in the size asked for, and drawn in the whole one.
                 TextPaint measure = new TextPaint(paint);
-                advances = new float[length];
-                measure.getTextWidths(text, advances);
-                // The ellipsis is measured in the size asked for, and drawn in the whole one.
                 measure.setTextSize(fontSize);
                 ellipsis = measure.measureText("\u2026");
             }
-            float total = 0;
-            for (float advance : advances) total += advance;
-            // Its advances fit where its whole width, up to a pixel more, does not.
-            if (total <= box) return null;
+            int length = text.length(), at = 0;
             float sum = 0;
-            int at = 0;
             while (at < length && advances[at] + sum + ellipsis <= box) sum += advances[at++];
             while (at > 0 && isSpace(text.charAt(at - 1))) at--;
             // As `Layout` hands out a cut text: as long as it was.
             char[] shown = text.toCharArray();
             shown[at] = '\u2026';
             java.util.Arrays.fill(shown, at + 1, length, '\ufeff');
-            return cut = new PlainLine(new String(shown), paint, fontSize, box, alignment, height, descent, at);
-        }
-
-        /** The {@link #measure} of {@code cut}. */
-        long cutSize(PlainLine cut) {
-            return size((int) Math.ceil(Math.min(cut.getLineWidth(0), cut.getWidth())), height, 1, lineHeightPx, density);
+            return new PlainLine(new String(shown), paint, fontSize, box, alignment, height, descent, at);
         }
 
         Prepared runs() {
@@ -1286,8 +1299,8 @@ final class TextLayouts {
             Plain plain = (Plain) prepared;
             int width = Float.isNaN(maxWidthDp) ? plain.natural : toPixels(maxWidthDp, plain.density, false);
             if (width >= plain.natural) return plain.size;
-            PlainLine cut = plain.cut(width);
-            if (cut != null) return plain.cutSize(cut);
+            int cut = plain.cut(width);
+            if (cut >= 0) return plain.cutSizes[cut];
             prepared = plain.runs();
         }
         Prepared p = (Prepared) prepared;
@@ -1345,8 +1358,8 @@ final class TextLayouts {
             Plain plain = (Plain) prepared;
             int width = toPixels(widthDp, plain.density, true);
             if (width >= plain.natural) return plain.line(width);
-            PlainLine cut = plain.cut(width);
-            if (cut != null) return cut;
+            int cut = plain.cut(width);
+            if (cut >= 0) return plain.cutLines[cut];
             prepared = plain.runs();
         }
         Prepared p = (Prepared) prepared;
