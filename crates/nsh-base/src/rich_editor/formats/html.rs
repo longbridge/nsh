@@ -721,8 +721,10 @@ fn propagate_colgroup_widths(el: &mut DomElement, left: &mut usize) {
                         let width = c
                             .attr("width")
                             .and_then(|w| w.trim().parse::<f64>().ok())
-                            .filter(|w| *w > 0.0 && w.is_finite());
-                        col_widths.push(width.map(|w| w.min(MAX_COL_WIDTH).to_string()));
+                            .filter(|w| w.is_finite())
+                            .map(|w| (w.min(MAX_COL_WIDTH) * 100.0).round() / 100.0)
+                            .filter(|w| *w > 0.0);
+                        col_widths.push(width.map(|w| w.to_string()));
                     }
                 }
             }
