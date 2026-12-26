@@ -202,7 +202,8 @@ fn bridge() -> impl IntoElement {
 
 来自主机的下载只有在响应来自被授予的主机时才会被保存（在 iOS、macOS 和 Linux 上指经过所有重定向之后）；否则
 `onDownload` 报告 `failed`，`code` 为 `"ERR_ACCESS_DENIED"`。在 iOS 和 macOS 上，指向未被授予的主机的重定向在发出请求
-之前就会被取消。页面自身内容（`data:` 和 `blob:` URL）的下载不来自任何主机，照常保存。
+之前就会被取消。web view 的 `allowOrigin` 和 `allowNavigation` 对下载同样有效：设置了 `allowNavigation` 时，文件所在的主机也要写进去。
+页面自身内容（`data:` 和 `blob:` URL）的下载不来自任何主机，照常保存。
 
 ```json
 {
