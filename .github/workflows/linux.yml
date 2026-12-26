@@ -200,6 +200,9 @@ jobs:
           # An open overlay's popup the compositor took down shows again with
           # the window's focus.
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_the_compositor -- --nocapture
+          # An overlay or menu opened while its window is in sway's
+          # scratchpad blocks nothing and shows with the window.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_opened -- --ignored --nocapture
 
       # The tests above linked it already, for the ones that run it
       # (`crates/nsh-cli/tests`): with other packages or none of the tests'

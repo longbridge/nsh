@@ -3168,51 +3168,15 @@ mod tests {
     #[test]
     #[ignore = "requires sway"]
     fn a_token_is_the_only_activation_on_wayland() {
-        use std::os::unix::fs::PermissionsExt;
-
-        const LOG: &str = "NSH_TEST_ACTIVATION_LOG";
         const NAME: &str = "window::tests::a_token_is_the_only_activation_on_wayland";
-        if std::env::var_os(LOG).is_some() {
+        let Some(requests) = crate::gtk_test::in_sway(NAME) else {
             return activate_hidden_and_shown();
-        }
-        let dir = std::env::temp_dir().join(format!("nsh-activation-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // The sockets' folder too, which must be the user's alone.
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (config, log) = (dir.join("config"), dir.join("log"));
-        let exe = std::env::current_exe().unwrap();
-        std::fs::write(
-            &config,
-            format!(
-                "exec '\"{}\" --exact {NAME} --ignored --nocapture 2> \"${LOG}\"; swaymsg exit'\n",
-                exe.display()
-            ),
-        )
-        .unwrap();
-        let sway = std::process::Command::new("timeout")
-            .args(["60", "sway", "-c"])
-            .arg(&config)
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .envs([
-                ("WLR_BACKENDS", "headless"),
-                ("WLR_RENDERER", "pixman"),
-                ("WLR_LIBINPUT_NO_DEVICES", "1"),
-                ("GDK_BACKEND", "wayland"),
-                ("GSK_RENDERER", "cairo"),
-                ("WAYLAND_DEBUG", "client"),
-            ])
-            .env("XDG_RUNTIME_DIR", &dir)
-            .env(LOG, &log)
-            .output()
-            .expect("sway runs");
-        let requests = std::fs::read_to_string(&log).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
+        };
         for step in ["hidden", "shown"] {
             let sent: Vec<&str> = requests
                 .split_once(&format!("[{step}]\n"))
                 .and_then(|(_, rest)| rest.split_once("[end]\n"))
-                .unwrap_or_else(|| panic!("no step {step}: {sway:?}\n{requests}"))
+                .unwrap_or_else(|| panic!("no step {step}:\n{requests}"))
                 .0
                 .lines()
                 .filter(|l| l.contains("get_activation_token(") || l.contains(".activate("))

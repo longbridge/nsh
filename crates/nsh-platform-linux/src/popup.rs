@@ -28,15 +28,22 @@
 //! ([`root_point`]). The popover does not take the keyboard (it is not
 //! `autohide`), so the window keeps it.
 //!
-//! A popup shows only while its window does, from the frame after the
-//! window mapped ([`watch`]). GTK maps a popover by waiting for the
-//! compositor to place it, in a loop that serves nothing else, and a
-//! compositor may leave a popup of a window it does not show yet without an
-//! answer (sway does): a popover still visible as its window mapped again,
-//! or one opened while it was hidden, blocked the app for good. The overlay
-//! stays open to the core meanwhile, and gets its popup back with the
-//! window. GTK's own menus wait for that frame too ([`popup_menu`]), and
-//! close with their window ([`close_menus`]).
+//! A popup opens only while its window shows. GTK maps a popover by waiting
+//! for the compositor to place it, in a loop that serves nothing else, and a
+//! compositor may leave a popup of a window it does not show without an
+//! answer: sway does before the window's first frame and while the window is
+//! in the scratchpad, and the app was blocked until the window showed again,
+//! or for good. The overlay stays open to the core meanwhile, and gets its
+//! popup with the window.
+//!
+//! An unmapped window shows no popups ([`watch`]). For a mapped one, Wayland
+//! tells the client nothing that every compositor sends (sway neither marks
+//! a window in the scratchpad `suspended` nor takes it off its output), but
+//! a compositor asks for new frames only of a window it shows. The window
+//! with the focus shows; in any other, and in one that just mapped, a popup
+//! waits until the compositor answered a frame of the window ([`wait`]), a
+//! frame or two while it shows. GTK's own menus wait the same way
+//! ([`popup_menu`]), and close with their window ([`close_menus`]).
 //!
 //! The compositor may also take a popup down by itself: sway does as the
 //! window loses the focus, to another workspace included. That closes no
@@ -95,6 +102,9 @@ thread_local! {
     /// The shadow rooms a style was given to the display for
     /// ([`shadow_class`]).
     static SHADOWS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+    /// The root views of this thread waiting for their windows to show
+    /// ([`Waiting`]), whose drawing [`mark_frame`] follows.
+    static PROOFS: RefCell<Vec<Proof>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A surface's overlays shown beyond their windows.
@@ -106,18 +116,27 @@ pub(crate) struct Popups {
     /// The toplevels with a popup open, whose focus is watched
     /// ([`watch_focus`]), with the handler.
     watched: RefCell<Vec<(glib::WeakRef<gtk::Window>, glib::SignalHandlerId)>>,
-    /// The mapped root views whose window has not drawn since they mapped.
-    undrawn: RefCell<Vec<Undrawn>>,
+    /// The mapped root views whose window is not known to show.
+    waiting: RefCell<Vec<Waiting>>,
 }
 
-/// A root view waiting for its window's first frame.
-struct Undrawn {
+/// A mapped root view with popups or menus waiting for its window to show
+/// ([`wait`]).
+struct Waiting {
     root: glib::WeakRef<NshView>,
     /// The window's frame clock, with the `after-paint` handler waiting.
     clock: gdk::FrameClock,
     handler: glib::SignalHandlerId,
     /// GTK's own menus opened meanwhile ([`popup_menu`]).
     menus: Vec<gtk::Popover>,
+}
+
+/// How far a window is to a frame the compositor answered: GDK draws no
+/// window again before the compositor took its last frame (`wl_surface.frame`),
+/// so one drawn twice shows.
+struct Proof {
+    root: glib::WeakRef<NshView>,
+    drawn: Rc<Cell<u32>>,
 }
 
 impl Popups {
@@ -127,70 +146,58 @@ impl Popups {
         gdk::Display::default().is_some_and(|d| d.is_composited())
     }
 
-    /// Whether `root`'s window shows, so the compositor places its popups.
-    fn drawn(&self, root: &NshView) -> bool {
-        root.is_mapped()
-            && !self
-                .undrawn
-                .borrow()
-                .iter()
-                .any(|u| u.root.upgrade().as_ref() == Some(root))
+    /// Whether `root`'s window is known to show, so the compositor places
+    /// its popups. One that is mapped without starts to wait for it.
+    fn shown(&self, surface: &Rc<Surface>, root: &NshView) -> bool {
+        if !root.is_mapped() || self.waits(root) {
+            return false;
+        }
+        let active = root
+            .root()
+            .and_downcast::<gtk::Window>()
+            .is_some_and(|w| w.is_active());
+        if active || !root.display().backend().is_wayland() {
+            return true;
+        }
+        wait(surface, root, false);
+        false
     }
 
-    /// No longer waits for `root`'s first frame: the menus that did.
+    /// Whether `root` waits for its window to show.
+    fn waits(&self, root: &NshView) -> bool {
+        self.waiting
+            .borrow()
+            .iter()
+            .any(|w| w.root.upgrade().as_ref() == Some(root))
+    }
+
+    /// No longer waits for `root`'s window: the menus that did.
     fn forget(&self, root: &NshView) -> Vec<gtk::Popover> {
+        PROOFS.with_borrow_mut(|p| {
+            p.retain(|p| p.root.upgrade().is_some_and(|r| &r != root));
+        });
         let gone = self
-            .undrawn
+            .waiting
             .borrow_mut()
-            .extract_if(.., |u| u.root.upgrade().is_none_or(|r| &r == root))
+            .extract_if(.., |w| w.root.upgrade().is_none_or(|r| &r == root))
             .collect::<Vec<_>>();
         let mut menus = Vec::new();
-        for u in gone {
-            u.clock.disconnect(u.handler);
-            menus.extend(u.menus);
+        for w in gone {
+            w.clock.disconnect(w.handler);
+            menus.extend(w.menus);
         }
         menus
     }
 }
 
 /// Follows `root`, a root view of `surface`: its overlays' popups show once
-/// its window drew a frame, and hide with it.
+/// its window does, and hide with it.
 pub(crate) fn watch(surface: &Rc<Surface>, root: &NshView) {
     let weak = Rc::downgrade(surface);
     root.connect_map(move |root| {
-        let (Some(surface), Some(clock)) = (weak.upgrade(), root.frame_clock()) else {
-            return;
-        };
-        surface.popups.forget(root);
-        let (weak, view) = (weak.clone(), root.downgrade());
-        // Mapped during a frame (a batch taken before the paint), that one
-        // still ends, with nothing drawn for the window as mapped now.
-        let mapped_in = clock.frame_counter();
-        let handler = clock.connect_after_paint(move |clock| {
-            let (Some(surface), Some(root)) = (weak.upgrade(), view.upgrade()) else {
-                return;
-            };
-            // Nor does a frame before the compositor configured the window.
-            let configured = root
-                .native()
-                .and_then(|n| n.surface())
-                .is_some_and(|s| s.is_mapped());
-            if clock.frame_counter() == mapped_in || !configured {
-                root.queue_draw();
-                return;
-            }
-            let menus = surface.popups.forget(&root);
-            show_popups(&root);
-            for menu in menus {
-                popup_menu(&surface, &menu);
-            }
-        });
-        surface.popups.undrawn.borrow_mut().push(Undrawn {
-            root: root.downgrade(),
-            clock,
-            handler,
-            menus: Vec::new(),
-        });
+        if let Some(surface) = weak.upgrade() {
+            wait(&surface, root, true);
+        }
     });
     let weak = Rc::downgrade(surface);
     root.connect_unmap(move |root| {
@@ -201,6 +208,95 @@ pub(crate) fn watch(surface: &Rc<Surface>, root: &NshView) {
             surface.popups.forget(root).iter().for_each(dismiss);
         }
     });
+}
+
+/// Waits for `root`'s window, which `mapped` just now or before, to show:
+/// then its overlays' popups do, and the menus opened meanwhile.
+fn wait(surface: &Rc<Surface>, root: &NshView, mapped: bool) {
+    let Some(clock) = root.frame_clock() else {
+        return;
+    };
+    surface.popups.forget(root);
+    // X11 has no such answer to wait for: a frame drawn is enough there.
+    let drawn = root.display().backend().is_wayland().then(|| {
+        let drawn = Rc::new(Cell::new(0));
+        PROOFS.with_borrow_mut(|p| {
+            p.push(Proof {
+                root: root.downgrade(),
+                drawn: drawn.clone(),
+            });
+        });
+        drawn
+    });
+    // Mapped during a frame (a batch taken before the paint), that one
+    // still ends, with nothing drawn for the window as mapped now.
+    let mapped_in = mapped.then(|| clock.frame_counter());
+    // The frames drawn before the first that counts, and the last seen.
+    let (before, seen) = (Cell::new(0), Cell::new(0));
+    let (weak, view) = (Rc::downgrade(surface), root.downgrade());
+    let handler = clock.connect_after_paint(move |clock| {
+        let (Some(surface), Some(root)) = (weak.upgrade(), view.upgrade()) else {
+            return;
+        };
+        // Nor does a frame before the compositor configured the window.
+        let configured = root
+            .native()
+            .and_then(|n| n.surface())
+            .is_some_and(|s| s.is_mapped());
+        if Some(clock.frame_counter()) == mapped_in || !configured {
+            if let Some(drawn) = &drawn {
+                before.set(drawn.get());
+                seen.set(drawn.get());
+            }
+            root.queue_draw();
+            return;
+        }
+        if let Some(drawn) = &drawn {
+            let n = drawn.get();
+            if n < before.get() + 2 {
+                // Once a frame: a window that does not show draws none,
+                // though its clock may tick for its popups.
+                if seen.replace(n) != n {
+                    root.queue_draw();
+                }
+                return;
+            }
+            // Takes the dot off ([`mark_frame`]).
+            if n % 2 == 1 {
+                root.queue_draw();
+            }
+        }
+        let menus = surface.popups.forget(&root);
+        show_popups(&root);
+        for menu in menus {
+            menu.popup();
+        }
+    });
+    surface.popups.waiting.borrow_mut().push(Waiting {
+        root: root.downgrade(),
+        clock,
+        handler,
+        menus: Vec::new(),
+    });
+    root.queue_draw();
+}
+
+/// As `root`, a root view, draws into its window: counts the frame while it
+/// waits for the window to show ([`wait`]), and makes it one the compositor
+/// must take. GTK commits no frame with nothing changed in it, and would draw
+/// the next one without an answer: a dot of the least alpha GTK draws, on in
+/// every other frame, is a change.
+pub(crate) fn mark_frame(root: &NshView, snapshot: &gtk::Snapshot) {
+    let drawn = PROOFS.with_borrow(|p| {
+        let proof = p.iter().find(|p| p.root.upgrade().as_ref() == Some(root))?;
+        Some(proof.drawn.replace(proof.drawn.get() + 1))
+    });
+    if drawn.is_some_and(|n| n % 2 == 0) {
+        snapshot.append_color(
+            &gdk::RGBA::new(0.0, 0.0, 0.0, 1.0 / 255.0),
+            &graphene::Rect::new(0.0, 0.0, 1.0, 1.0),
+        );
+    }
 }
 
 /// The open popups of `root`'s overlays.
@@ -221,34 +317,40 @@ fn show_popups(root: &NshView) {
     }
 }
 
-/// Shows `menu`, one of GTK's own, in its window: as the window draws its
-/// first frame when it just mapped, and not at all in a hidden one, where it
+/// Shows `menu`, one of GTK's own, in its window: as the window shows when
+/// that is not known yet ([`wait`]), and not at all in a hidden one, where it
 /// closes at once.
-pub(crate) fn popup_menu(surface: &Surface, menu: &gtk::Popover) {
-    let mut undrawn = surface.popups.undrawn.borrow_mut();
-    let waiting = undrawn
-        .iter_mut()
-        .find(|u| u.root.upgrade().is_some_and(|root| menu.is_ancestor(&root)));
-    if let Some(waiting) = waiting {
-        waiting.menus.push(menu.clone());
+pub(crate) fn popup_menu(surface: &Rc<Surface>, menu: &gtk::Popover) {
+    if !menu.parent().is_some_and(|parent| parent.is_mapped()) {
+        dismiss(menu);
         return;
     }
-    drop(undrawn);
-    if menu.parent().is_some_and(|parent| parent.is_mapped()) {
-        menu.popup();
-    } else {
-        dismiss(menu);
+    let root = std::iter::once(surface.root.clone())
+        .chain(crate::window::roots(surface).into_iter().map(|(_, r)| r))
+        .find(|root| menu.is_ancestor(root));
+    if let Some(root) = root
+        && !surface.popups.shown(surface, &root)
+    {
+        let mut waiting = surface.popups.waiting.borrow_mut();
+        if let Some(waiting) = waiting
+            .iter_mut()
+            .find(|w| w.root.upgrade().as_ref() == Some(&root))
+        {
+            waiting.menus.push(menu.clone());
+            return;
+        }
     }
+    menu.popup();
 }
 
 /// Closes `menu` ([`popup_menu`]), shown or still waiting for its window.
 pub(crate) fn close_menu(surface: &Surface, menu: &gtk::Popover) {
     let waited = surface
         .popups
-        .undrawn
+        .waiting
         .borrow_mut()
         .iter_mut()
-        .any(|u| u.menus.extract_if(.., |m| m == menu).count() > 0);
+        .any(|w| w.menus.extract_if(.., |m| m == menu).count() > 0);
     if waited {
         dismiss(menu);
     } else {
@@ -458,8 +560,8 @@ fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view: &NshView) 
     OPEN.with_borrow_mut(|o| o.push(popup.clone()));
     watch_focus(surface, root);
     place(&popup);
-    // Else as the window draws its first frame ([`watch`]).
-    if surface.popups.drawn(root) {
+    // Else as the window shows ([`wait`]).
+    if surface.popups.shown(surface, root) {
         popover.popup();
     }
     // The window no longer draws it.
@@ -993,8 +1095,8 @@ fn watch_focus(surface: &Rc<Surface>, root: &NshView) {
                 return;
             };
             for (_, root) in open_roots(&surface, &window) {
-                // Else as the window draws its first frame ([`watch`]).
-                if surface.popups.drawn(&root) {
+                // Else as the window shows ([`wait`]).
+                if surface.popups.shown(&surface, &root) {
                     show_popups(&root);
                 }
             }
@@ -1196,7 +1298,7 @@ mod tests {
             window.set_visible(false);
             close(&surface, &popups_of(&surface.root)[0]);
             window.set_visible(true);
-            assert!(wait_until(|| surface.popups.drawn(&surface.root)));
+            assert!(wait_until(|| !surface.popups.waits(&surface.root)));
             assert!(!popover.get_visible());
             window.destroy();
         });
@@ -1240,6 +1342,84 @@ mod tests {
         });
     }
 
+    /// sway answers for no popup of a window in its scratchpad: opened there,
+    /// an overlay and a menu show with the window, and block nothing before.
+    #[test]
+    #[ignore = "requires sway"]
+    fn a_popup_opened_in_the_scratchpad_waits_for_its_window() {
+        const NAME: &str = "popup::tests::a_popup_opened_in_the_scratchpad_waits_for_its_window";
+        if let Some(log) = gtk_test::in_sway(NAME) {
+            let steps: Vec<&str> = log.lines().filter(|l| l.starts_with("[step]")).collect();
+            assert_eq!(
+                steps,
+                [
+                    "[step] first: waited true, shown true",
+                    "[step] again: waited true, shown true",
+                    "[step] menu: waited true, shown true",
+                ],
+                "{log}"
+            );
+            return;
+        }
+        fn sway(command: &str) {
+            let done = std::process::Command::new("swaymsg").arg(command).output();
+            assert!(done.expect("swaymsg runs").status.success(), "{command}");
+        }
+        fn settle(ms: u64) {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        // What `open` opens in a window sent to the scratchpad. The window
+        // comes back by itself, so a blocked `open` returns too, late.
+        fn step(name: &str, open: impl FnOnce() -> gtk::Popover) {
+            sway("[title=nsh-popup] move scratchpad");
+            settle(300);
+            let back = std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                sway("[title=nsh-popup] scratchpad show");
+            });
+            let started = std::time::Instant::now();
+            let popover = open();
+            settle(500);
+            let waited = started.elapsed().as_millis() < 1500 && !popover.get_visible();
+            back.join().expect("the window comes back");
+            let shown = wait_until(|| popover.is_mapped());
+            eprintln!("[step] {name}: waited {waited}, shown {shown}");
+            popover.popdown();
+            settle(100);
+        }
+        gtk::init().expect("a Wayland display");
+        let (surface, window, popover) = with_popup();
+        window.set_title(Some("nsh-popup"));
+        assert!(wait_until(|| popover.is_mapped()));
+        close(&surface, &popups_of(&surface.root)[0]);
+        let overlay = || {
+            open(
+                &surface,
+                ROOT_ID,
+                &surface.root,
+                &gtk_test::view(&surface, 2),
+            );
+            let popup = popups_of(&surface.root).pop().expect("the popup");
+            popup.popover.clone()
+        };
+        step("first", overlay);
+        close(&surface, &popups_of(&surface.root)[0]);
+        // The window keeps its size now, with nothing new to draw.
+        step("again", overlay);
+        close(&surface, &popups_of(&surface.root)[0]);
+        step("menu", || {
+            let menu = gtk::Popover::new();
+            menu.set_child(Some(&gtk::Label::new(Some("Copy"))));
+            menu.set_parent(&surface.root);
+            popup_menu(&surface, &menu);
+            menu
+        });
+    }
+
     #[test]
     fn a_menu_closes_with_its_window() {
         gtk_test::run(|| {
@@ -1266,7 +1446,7 @@ mod tests {
             window.set_visible(true);
             popup_menu(&surface, &menu);
             close_menu(&surface, &menu);
-            assert!(wait_until(|| surface.popups.drawn(&surface.root)));
+            assert!(wait_until(|| !surface.popups.waits(&surface.root)));
             assert_eq!((menu.get_visible(), closed.get()), (false, 3));
             window.set_visible(false);
             // Its window hides before the first frame.

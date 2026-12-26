@@ -8,7 +8,11 @@ use std::{
     cell::RefCell,
     panic::{self, AssertUnwindSafe},
     rc::Rc,
-    sync::{OnceLock, mpsc},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -141,6 +145,56 @@ pub(crate) fn show(surface: &Surface) -> gtk::Window {
     window.set_child(Some(&surface.root));
     window.present();
     window
+}
+
+/// Runs the test `name` (an ignored one) again as a client of a headless
+/// sway of its own, and returns what it wrote to its error output, the
+/// requests it sent included (`WAYLAND_DEBUG`). `None` in that client, which
+/// then does its part.
+pub(crate) fn in_sway(name: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const LOG: &str = "NSH_TEST_SWAY_LOG";
+    if std::env::var_os(LOG).is_some() {
+        return None;
+    }
+    // A short path: a socket's holds 107 bytes.
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nsh-sway-{}-{run}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The sockets' folder too, which must be the user's alone.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (config, log) = (dir.join("config"), dir.join("log"));
+    let exe = std::env::current_exe().unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "exec '\"{}\" --exact {name} --ignored --nocapture 2> \"${LOG}\"; swaymsg exit'\n",
+            exe.display()
+        ),
+    )
+    .unwrap();
+    let sway = std::process::Command::new("timeout")
+        .args(["60", "sway", "-c"])
+        .arg(&config)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .envs([
+            ("WLR_BACKENDS", "headless"),
+            ("WLR_RENDERER", "pixman"),
+            ("WLR_LIBINPUT_NO_DEVICES", "1"),
+            ("GDK_BACKEND", "wayland"),
+            ("GSK_RENDERER", "cairo"),
+            ("WAYLAND_DEBUG", "client"),
+        ])
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env(LOG, &log)
+        .output()
+        .expect("sway runs");
+    let written = std::fs::read_to_string(&log);
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(written.unwrap_or_else(|_| panic!("the client did not run: {sway:?}")))
 }
 
 /// A theme in the user's `~/.config/gtk-4.0/gtk.css`, at the priority GTK
