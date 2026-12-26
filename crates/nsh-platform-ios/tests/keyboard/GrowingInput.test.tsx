@@ -29,6 +29,19 @@ test("the keyboard coming up leaves the caret of a long input in sight", async (
   expect(app.shows("text:caret:clear")).toBe(true);
 });
 
+test("the page follows the caret a selection collapses to", async () => {
+  const app = await open("./GrowingInput.tsx");
+  await app.press("id:long");
+  await app.waitFor("text:keyboard:up lines:60");
+  await app.wait(800);
+  await app.scroll("id:page", -300);
+  await app.press("id:all");
+  await app.wait(300);
+  expect(app.shows("text:caret:covered")).toBe(true);
+  await app.press("id:end");
+  await app.waitFor("text:caret:clear");
+});
+
 test("a text area that scrolls leaves the page around it where it is", async () => {
   const app = await open("./GrowingInput.tsx");
   await app.press("id:boxed");

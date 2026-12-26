@@ -531,15 +531,14 @@ fn with_keyboard_margin(rect: CGRect) -> CGRect {
 }
 
 /// The part of `caret`, where it is in the text of `input`, that the box of
-/// the input shows, in the coordinates of [`Input::view`]. None while text is
-/// selected (the end that moves may be the other one), where the input has
-/// scrolled the caret away, and for an editor's sink, whose editor scrolls to
-/// the caret it draws.
+/// the input shows, in the coordinates of [`Input::view`]. None where the
+/// input has scrolled the caret away, and for an editor's sink, whose editor
+/// scrolls to the caret it draws.
 fn shown_caret(input: &Input, caret: CGRect) -> Option<CGRect> {
-    let editor = input.editor_view();
-    if input.is_sink() || crate::input::selection(editor).is_none_or(|(a, b)| a != b) {
+    if input.is_sink() {
         return None;
     }
+    let editor = input.editor_view();
     let caret = editor.convertRect_toView(caret, Some(input.view()));
     let shown = editor.frame();
     let top = caret.origin.y.max(shown.origin.y);
@@ -1474,7 +1473,14 @@ impl Mounter {
         else {
             return;
         };
-        let Some(caret) = crate::input::caret_in_text(input.editor_view()) else {
+        let editor = input.editor_view();
+        if crate::input::selects_text(editor) {
+            // Either end may be the one that moves, so the page stays. It
+            // follows the caret this collapses to, wherever that is.
+            self.followed_caret.set(None);
+            return;
+        }
+        let Some(caret) = crate::input::caret_in_text(editor) else {
             return;
         };
         let Some(shown) = shown_caret(input, caret) else {
@@ -3452,7 +3458,7 @@ impl Mounter {
                 let kept = insets.top + insets.bottom - scroll.contentInset().bottom;
                 let room = frame.size.height - kept - base - covered;
                 // One taller than what the keyboard leaves shows its caret.
-                let caret = (rect.size.height > room)
+                let caret = (rect.size.height > room && !crate::input::selects_text(editor))
                     .then(|| shown_caret(input, crate::input::caret_in_text(editor)?))
                     .flatten()
                     .map(|caret| input.view().convertRect_toView(caret, Some(&scroll)));

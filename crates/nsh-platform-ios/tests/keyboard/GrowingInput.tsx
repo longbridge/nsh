@@ -7,9 +7,10 @@ const HEADER = 140;
  * the content's height back): the note has nothing to scroll, so only the
  * page can keep the caret above the software keyboard. "Edit in a box" gives
  * the note a height of its own, taller than what the keyboard leaves of the
- * page, where its text scrolls too. The header, which stays, says whether the
- * caret is in sight: from where the note is in the page, how far the page is
- * scrolled and where the caret is in the note. */
+ * page, where its text scrolls too. "All" selects the text, and "End" puts
+ * the caret at its end. The header, which stays, says whether the caret is in
+ * sight: from where the note is in the page, how far the page is scrolled and
+ * where the caret is in the note. */
 function App() {
   const draft = signal("");
   const height = signal(0);
@@ -46,6 +47,12 @@ function App() {
             }}
           >
             <Text>Edit in a box</Text>
+          </View>
+          <View testID="all" onPress={() => note.setSelection(0, draft().length)}>
+            <Text>All</Text>
+          </View>
+          <View testID="end" onPress={() => note.setSelection(draft().length)}>
+            <Text>End</Text>
           </View>
         </View>
       </View>

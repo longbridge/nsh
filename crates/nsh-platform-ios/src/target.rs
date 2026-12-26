@@ -1136,13 +1136,14 @@ impl EventTarget {
         let Some(caret) = input::caret(view) else {
             return;
         };
-        if !input::caret_changed(view, caret) {
-            return;
-        }
+        let moved = input::caret_changed(view, caret);
         let id = view.tag() as NodeId;
         self.with_mounter(move |m| {
+            // Also where it did not move: a selection collapsed to its end.
             m.follow_caret(id, false);
-            m.input_event(id, EventKind::CaretMove, EventPayload::caret(caret));
+            if moved {
+                m.input_event(id, EventKind::CaretMove, EventPayload::caret(caret));
+            }
         });
     }
 

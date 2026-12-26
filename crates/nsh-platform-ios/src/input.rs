@@ -2228,6 +2228,11 @@ pub(crate) fn selection(view: &UIView) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether text of an input view is selected, rather than a caret in it.
+pub(crate) fn selects_text(view: &UIView) -> bool {
+    selection(view).is_none_or(|(start, end)| start != end)
+}
+
 /// Whether an input view's text is selected, all of it.
 fn selects_all(view: &UIView) -> bool {
     // SAFETY: UITextField and UITextView adopt UITextInput.
