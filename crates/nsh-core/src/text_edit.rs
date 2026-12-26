@@ -13,6 +13,7 @@
 use std::{
     mem::MaybeUninit,
     ops::Range,
+    str::Chars,
     sync::atomic::{Ordering, compiler_fence},
 };
 
@@ -468,29 +469,295 @@ fn prev_char(s: &str, at: usize) -> usize {
     s[..at].char_indices().next_back().map_or(0, |(i, _)| i)
 }
 
-/// Two consecutive characters in these ranges always have a boundary
-/// between them. Include punctuation so it doesn't send both itself and
-/// the preceding letter through the segmenter. Leave out marks such as
-/// U+3099 and U+309A (voicing kana), joiners and Hangul jamo.
+/// How a character joins its neighbors into a cluster (Unicode's extended
+/// grapheme cluster), for the text where this short look is enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Join {
+    /// Starts a cluster, except as the second part of a joined emoji.
+    Plain,
+    /// Joins what is before it: an accent, a vowel point, a variation
+    /// selector, an emoji modifier or tag.
+    Extend,
+    /// Joins what is before it too, but ends an emoji sequence: the vowel
+    /// AM of Thai and Lao.
+    Spacing,
+    /// U+200D: joins what is before it, and two emoji around it.
+    Joiner,
+    /// Half of a flag.
+    Region,
+    /// An invisible control: always alone.
+    Control,
+    /// The scripts of India, jamo and other rarer cases, where it depends
+    /// on more than the pair: ask the segmenter.
+    Ask,
+}
+
+/// The [`Join::Extend`] characters below U+20000, outside [`ASK`].
+const EXTEND: &[(u32, u32)] = &[
+    (0x0300, 0x036F),
+    (0x0483, 0x0489),
+    // Hebrew.
+    (0x0591, 0x05BD),
+    (0x05BF, 0x05BF),
+    (0x05C1, 0x05C2),
+    (0x05C4, 0x05C5),
+    (0x05C7, 0x05C7),
+    // Arabic.
+    (0x0610, 0x061A),
+    (0x064B, 0x065F),
+    (0x0670, 0x0670),
+    (0x06D6, 0x06DC),
+    (0x06DF, 0x06E4),
+    (0x06E7, 0x06E8),
+    (0x06EA, 0x06ED),
+    // Syriac, Thaana, NKo, Samaritan, Mandaic and more Arabic.
+    (0x0711, 0x0711),
+    (0x0730, 0x074A),
+    (0x07A6, 0x07B0),
+    (0x07EB, 0x07F3),
+    (0x07FD, 0x07FD),
+    (0x0816, 0x0819),
+    (0x081B, 0x0823),
+    (0x0825, 0x0827),
+    (0x0829, 0x082D),
+    (0x0859, 0x085B),
+    (0x0897, 0x089F),
+    (0x08CA, 0x08E1),
+    (0x08E3, 0x08FF),
+    // Thai and Lao.
+    (0x0E31, 0x0E31),
+    (0x0E34, 0x0E3A),
+    (0x0E47, 0x0E4E),
+    (0x0EB1, 0x0EB1),
+    (0x0EB4, 0x0EBC),
+    (0x0EC8, 0x0ECE),
+    // Ethiopic and Mongolian.
+    (0x135D, 0x135F),
+    (0x1885, 0x1886),
+    (0x18A9, 0x18A9),
+    // Marks for any letter.
+    (0x1AB0, 0x1ADD),
+    (0x1AE0, 0x1AEB),
+    (0x1DC0, 0x1DFF),
+    (0x200C, 0x200C),
+    (0x20D0, 0x20F0),
+    // Coptic, Tifinagh and Cyrillic.
+    (0x2CEF, 0x2CF1),
+    (0x2D7F, 0x2D7F),
+    (0x2DE0, 0x2DFF),
+    // Chinese tones and the voicing of kana.
+    (0x302A, 0x302F),
+    (0x3099, 0x309A),
+    // Cyrillic and Bamum.
+    (0xA66F, 0xA672),
+    (0xA674, 0xA67D),
+    (0xA69E, 0xA69F),
+    (0xA6F0, 0xA6F1),
+    // Hebrew, variation selectors, half marks, halfwidth voicing.
+    (0xFB1E, 0xFB1E),
+    (0xFE00, 0xFE0F),
+    (0xFE20, 0xFE2F),
+    (0xFF9E, 0xFF9F),
+    // Historic scripts of Europe, and skin tones.
+    (0x101FD, 0x101FD),
+    (0x102E0, 0x102E0),
+    (0x10376, 0x1037A),
+    (0x1F3FB, 0x1F3FF),
+];
+
+/// The characters below U+20000 that [`join`] looks at one by one: whole
+/// blocks of [`Join::Ask`], then controls and single characters.
+const ASK: &[(u32, u32)] = &[
+    // The scripts of India and Sri Lanka, Tibetan, Burmese, jamo, the
+    // scripts of the Philippines, Khmer, Mongolian's selectors, Limbu, the
+    // scripts of Indonesia, and more of all these.
+    (0x0900, 0x0DFF),
+    (0x0F00, 0x109F),
+    (0x1100, 0x11FF),
+    (0x1700, 0x17FF),
+    (0x180B, 0x180F),
+    (0x1900, 0x194F),
+    (0x1A00, 0x1AAF),
+    (0x1B00, 0x1C4F),
+    (0x1CD0, 0x1CFF),
+    (0xA800, 0xAB2F),
+    (0xABC0, 0xABFF),
+    (0xD7B0, 0xD7FF),
+    // Arabic number signs, which join the digit after them.
+    (0x0600, 0x0605),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    // Controls, the joiner and the vowel AM.
+    (0x00AD, 0x00AD),
+    (0x061C, 0x061C),
+    (0x0E33, 0x0E33),
+    (0x0EB3, 0x0EB3),
+    (0x200B, 0x200B),
+    (0x200D, 0x200F),
+    (0x2028, 0x202E),
+    (0x2060, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF0, 0xFFFB),
+    // Historic scripts with marks, music, and the halves of flags.
+    (0x10A00, 0x11FFF),
+    (0x13400, 0x16FFF),
+    (0x1BC80, 0x1D3FF),
+    (0x1DA00, 0x1EFFF),
+    (0x1F1E6, 0x1F1FF),
+];
+
+/// [`EXTEND`] and [`ASK`] as bits, so that a look costs the same in every
+/// script: `rows` has the row of `special` (either list) and `extend` for
+/// each 64 characters. Row 0 is all plain, row 1 all [`ASK`].
+struct JoinTable {
+    rows: [u8; 2048],
+    special: [u64; JOIN_ROWS],
+    extend: [u64; JOIN_ROWS],
+}
+
+const JOIN_ROWS: usize = 64;
+
+static JOIN: JoinTable = {
+    const fn fill(t: &mut JoinTable, used: &mut u8, ranges: &[(u32, u32)], extend: bool) {
+        let mut i = 0;
+        while i < ranges.len() {
+            let (first, last) = (ranges[i].0 as usize, ranges[i].1 as usize);
+            let mut block = first / 64;
+            while block <= last / 64 {
+                let from = if first > block * 64 { first % 64 } else { 0 };
+                let to = if last < block * 64 + 63 {
+                    last % 64
+                } else {
+                    63
+                };
+                let bits = (u64::MAX >> (63 - (to - from))) << from;
+                if bits == u64::MAX && !extend {
+                    t.rows[block] = 1;
+                } else if t.rows[block] == 0 {
+                    *used += 1;
+                    t.rows[block] = *used;
+                }
+                let row = t.rows[block] as usize;
+                t.special[row] |= bits;
+                if extend {
+                    t.extend[row] |= bits;
+                }
+                block += 1;
+            }
+            i += 1;
+        }
+    }
+    let mut t = JoinTable {
+        rows: [0; 2048],
+        special: [0; JOIN_ROWS],
+        extend: [0; JOIN_ROWS],
+    };
+    let mut used = 1;
+    fill(&mut t, &mut used, EXTEND, true);
+    fill(&mut t, &mut used, ASK, false);
+    t
+};
+
+/// Whether `c` is [`Join::Plain`]. There is always a boundary between two
+/// such characters.
+#[inline(always)]
 fn plain(c: char) -> bool {
-    matches!(c as u32,
-        0..=0x02FF | 0x0370..=0x0482 | 0x048A..=0x052F | 0x0620..=0x064A
-        | 0x1E00..=0x200A | 0x2010..=0x2027 | 0x2030..=0x205F
-        | 0x20A0..=0x20BF | 0x2100..=0x2BFF | 0x3000..=0x3029
-        | 0x3030..=0x3098 | 0x309B..=0x9FFF | 0xAC00..=0xD7A3
-        | 0xFF01..=0xFF9D)
+    let c = c as usize;
+    if c < 0x20000 {
+        (JOIN.special[JOIN.rows[c / 64] as usize % JOIN_ROWS] >> (c % 64)) & 1 == 0
+    } else {
+        // Ideographs and private use.
+        !matches!(c, 0x40000..=0xEFFFF)
+    }
+}
+
+/// Whether `c` is one of [`EXTEND`].
+#[inline(always)]
+fn mark(c: char) -> bool {
+    let c = c as usize;
+    c < 0x20000 && (JOIN.extend[JOIN.rows[c / 64] as usize % JOIN_ROWS] >> (c % 64)) & 1 != 0
+}
+
+const JOINER: char = '\u{200D}';
+
+/// Half of a flag.
+#[inline(always)]
+fn region(c: char) -> bool {
+    matches!(c, '\u{1F1E6}'..='\u{1F1FF}')
+}
+
+/// How `c` joins its neighbors.
+#[inline(always)]
+fn join(c: char) -> Join {
+    if plain(c) {
+        Join::Plain
+    } else if mark(c) {
+        Join::Extend
+    } else {
+        match c as u32 {
+            _ if c == JOINER => Join::Joiner,
+            _ if region(c) => Join::Region,
+            0x0E33 | 0x0EB3 => Join::Spacing,
+            0x00AD | 0x061C | 0x200B..=0x206F | 0xFEFF..=0xFFFB => Join::Control,
+            0xE0020..=0xE007F | 0xE0100..=0xE01EF => Join::Extend,
+            _ => Join::Ask,
+        }
+    }
+}
+
+/// Whether U+200D surely joins `c` and another emoji.
+#[inline(always)]
+fn emoji(c: char) -> bool {
+    const FIRST: usize = 0x1F300;
+    static EMOJI: [u64; 32] = {
+        let mut rows = [0; 32];
+        let mut i = 0;
+        while i < 32 * 64 {
+            if matches!(FIRST + i,
+                0x1F300..=0x1F321 | 0x1F324..=0x1F393 | 0x1F39E..=0x1F3F0
+                | 0x1F3F3..=0x1F3F5 | 0x1F3F7..=0x1F3FA | 0x1F400..=0x1F4FD
+                | 0x1F4FF..=0x1F53D | 0x1F5E8 | 0x1F5FA..=0x1F64F
+                | 0x1F680..=0x1F6C5 | 0x1F90C..=0x1F93A | 0x1F93C..=0x1F945
+                | 0x1F947..=0x1F9FF | 0x1FA6E..=0x1FAFF)
+            {
+                rows[i / 64] |= 1 << (i % 64);
+            }
+            i += 1;
+        }
+        rows
+    };
+    match (c as usize).checked_sub(FIRST) {
+        Some(i) => i < 32 * 64 && (EMOJI[i / 64] >> (i % 64)) & 1 != 0,
+        None => matches!(c, '☠' | '♀' | '♂' | '⚕' | '⚖' | '⛓' | '✈' | '❤' | '⬛'),
+    }
+}
+
+/// Whether U+200D can join `c` and another emoji: more than [`emoji`] covers.
+fn maybe_emoji(c: char) -> bool {
+    matches!(c as u32, 0xA9 | 0xAE | 0x2000..=0x33FF | 0x1F000..=0x1FFFF)
 }
 
 /// True when `c` joins the character before it into one cluster: marks
 /// (accents, vowel signs, viramas), variation selectors, emoji modifiers
 /// and tags, and joiners.
+#[inline(always)]
 fn extends(c: char) -> bool {
-    if plain(c) {
-        return false;
+    mark(c) || (!plain(c) && joins_a_letter(c))
+}
+
+#[inline(never)]
+fn joins_a_letter(c: char) -> bool {
+    match join(c) {
+        Join::Extend | Join::Spacing | Join::Joiner => true,
+        Join::Plain | Join::Region | Join::Control => false,
+        Join::Ask => {
+            let mut pair = [b'a'; 5];
+            let len = 1 + c.encode_utf8(&mut pair[1..]).len();
+            std::str::from_utf8(&pair[..len]).is_ok_and(|pair| pair.graphemes(true).count() == 1)
+        }
     }
-    let mut pair = [b'a'; 5];
-    let len = 1 + c.encode_utf8(&mut pair[1..]).len();
-    std::str::from_utf8(&pair[..len]).is_ok_and(|pair| pair.graphemes(true).count() == 1)
 }
 
 /// The end of the cluster (Unicode's extended grapheme cluster) starting at
@@ -498,15 +765,95 @@ fn extends(c: char) -> bool {
 // Keep the fast path in the loops that scan a whole line, including web layout.
 #[inline(always)]
 pub fn next_cluster(s: &str, at: usize) -> usize {
-    let rest = &s[at..];
-    let mut chars = rest.chars();
+    let mut chars = s[at..].chars();
     let Some(first) = chars.next() else {
         return at;
     };
-    if first.is_control() || (plain(first) && chars.next().is_none_or(plain)) {
+    // By the iterator and not `len_utf8`: the next step waits for less.
+    let end = s.len() - chars.as_str().len();
+    match chars.next() {
+        Some(next) if !plain(first) => flag_end(s, at, first, next, chars),
+        Some(next) if !plain(next) => marks_end(s, at, first, next, chars),
+        _ => end,
+    }
+}
+
+/// [`next_cluster`] of a [`plain`] `first`, with the `next` character and the
+/// `rest` after it: most often a letter or an emoji with its marks.
+#[inline(never)]
+fn marks_end(s: &str, at: usize, first: char, next: char, mut rest: Chars) -> usize {
+    if first.is_control() {
         return at + first.len_utf8();
     }
-    at + rest.graphemes(true).next().map_or(0, str::len)
+    let mut c = next;
+    while mark(c) {
+        let end = s.len() - rest.as_str().len();
+        match rest.next() {
+            Some(next) if !plain(next) => c = next,
+            _ => return end,
+        }
+    }
+    cluster_end(s, at, first, c, rest)
+}
+
+/// [`next_cluster`] of a `first` that is not [`plain`]: most often a flag.
+#[inline(never)]
+fn flag_end(s: &str, at: usize, first: char, next: char, mut rest: Chars) -> usize {
+    if region(first) && region(next) {
+        let end = s.len() - rest.as_str().len();
+        return match rest.next() {
+            Some(c) if !plain(c) && !region(c) => cluster_end(s, at, '\0', c, rest),
+            _ => end,
+        };
+    }
+    match join(first) {
+        Join::Ask => segment_end(s, at),
+        Join::Control => at + first.len_utf8(),
+        _ if plain(next) => at + first.len_utf8(),
+        _ => cluster_end(s, at, '\0', next, rest),
+    }
+}
+
+/// The end of the cluster at `at` from its character `c` on, which is not
+/// [`plain`]. `base` is what a joiner would join to the emoji after it.
+#[inline(never)]
+fn cluster_end(s: &str, at: usize, mut base: char, mut c: char, mut rest: Chars) -> usize {
+    loop {
+        let end = s.len() - rest.as_str().len();
+        if c == JOINER {
+            match rest.next() {
+                None => return end,
+                Some(next) if emoji(next) && emoji(base) => base = next,
+                Some(next) if !plain(next) => {
+                    (base, c) = ('\0', next);
+                    continue;
+                }
+                Some(next) if maybe_emoji(next) && maybe_emoji(base) => {
+                    return segment_end(s, at);
+                }
+                Some(_) => return end,
+            }
+        } else if !mark(c) {
+            match join(c) {
+                Join::Spacing => base = '\0',
+                Join::Ask => return segment_end(s, at),
+                Join::Plain | Join::Region | Join::Control => return end - c.len_utf8(),
+                Join::Extend | Join::Joiner => {}
+            }
+        }
+        let end = s.len() - rest.as_str().len();
+        match rest.next() {
+            Some(next) if !plain(next) => c = next,
+            _ => return end,
+        }
+    }
+}
+
+/// The end of the cluster at `at` by all of Unicode's rules, which takes the
+/// longest.
+#[inline(never)]
+fn segment_end(s: &str, at: usize) -> usize {
+    at + s[at..].graphemes(true).next().map_or(0, str::len)
 }
 
 /// The start of the cluster ending at `at`.
@@ -536,12 +883,13 @@ enum Class {
     Punct,
 }
 
+/// The class of a character that does not [`extends`] another.
 fn class(c: char) -> Class {
     if c.is_whitespace() {
         Class::Space
     } else if is_ideograph(c) {
         Class::Ideograph
-    } else if c.is_alphanumeric() || c == '_' || c == '\'' || extends(c) {
+    } else if c.is_alphanumeric() || c == '_' || c == '\'' {
         Class::Word
     } else {
         Class::Punct
@@ -976,6 +1324,35 @@ mod tests {
         let syllable = "가\u{11a8}";
         assert_eq!(word_at(syllable, 0), (0, syllable.len()));
         assert_eq!(word_at(syllable, 3), (0, syllable.len()));
+    }
+
+    // `EXTEND`, `ASK` and `emoji` against the segmenter: a newer Unicode
+    // version in the crate that moves a character fails here.
+    #[test]
+    fn every_character_joins_as_the_segmenter_has_it() {
+        let mut s = String::new();
+        for c in ('\0'..'\u{20000}').chain('\u{E0000}'..'\u{E0200}') {
+            for context in [
+                ['a', c, 'b', c],
+                ['👩', '\u{200D}', c, '1'],
+                [c, '\u{200D}', '👩', c],
+                [c, '\u{301}', '\u{1F1E8}', c],
+            ] {
+                s.clear();
+                s.extend(context);
+                let mut at = 0;
+                while at < s.len() {
+                    let rest = &s[at..];
+                    // A line break's two characters are one each.
+                    let end = match rest.chars().next() {
+                        Some(first) if first.is_control() => first.len_utf8(),
+                        _ => rest.graphemes(true).next().map_or(0, str::len),
+                    };
+                    assert_eq!(next_cluster(&s, at), at + end, "{s:?} at {at}");
+                    at += end;
+                }
+            }
+        }
     }
 
     // Vowel signs and viramas of the scripts of India, and the vowels and

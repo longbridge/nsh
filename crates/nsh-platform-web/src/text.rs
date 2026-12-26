@@ -1105,24 +1105,50 @@ fn cluster_count(text: &str) -> usize {
 
 /// Advances one cluster from `pos` in `s`, returning `(next_byte, first_char, utf16_len)`.
 ///
-/// An ASCII character followed by a scalar below U+0300 stands alone.
-/// For other pairs use the core's fast path: a prepended mark such as
-/// U+0600 can join even an ASCII digit.
+/// Nothing below U+0300 (UTF-8 lead byte `< 0xCC`) joins the character before
+/// it, unless that one [`prepends`]: such a character is a cluster of its
+/// own, which plain ASCII and standalone BMP/CJK runs find without
+/// [`next_cluster`].
 #[inline]
 fn step_cluster(s: &str, pos: usize) -> Option<(usize, char, u32)> {
     let bytes = s.as_bytes();
     let &b = bytes.get(pos)?;
-    if b < 0x80 && bytes.get(pos + 1).is_none_or(|&n| n < 0xCC) {
+    let alone = |end: usize| bytes.get(end).is_none_or(|&n| n < 0xCC);
+    if b < 0x80 && alone(pos + 1) {
         return Some((pos + 1, b as char, 1));
     }
-    let c = s[pos..].chars().next()?;
-    let first_end = pos + c.len_utf8();
-    let next = next_cluster(s, pos);
-    if next <= first_end {
+    let mut chars = s[pos..].chars();
+    let c = chars.next()?;
+    // Below U+0600, as in French: two bytes, and nothing there prepends.
+    if (0xC2..0xD8).contains(&b) && alone(pos + 2) {
+        return Some((pos + 2, c, 1));
+    }
+    let first_end = s.len() - chars.as_str().len();
+    if alone(first_end) && !prepends(c) {
         return Some((first_end, c, c.len_utf16() as u32));
     }
-    let len = u32::try_from(s[pos..next].encode_utf16().count()).unwrap_or(0);
+    let (next, len) = step_joined(s, pos, first_end, c);
     Some((next, c, len))
+}
+
+/// [`step_cluster`]'s next byte and length where another character may join
+/// the first, apart so that the checks before it stay in the caller's loop.
+#[inline(never)]
+fn step_joined(s: &str, pos: usize, first_end: usize, c: char) -> (usize, u32) {
+    let next = next_cluster(s, pos);
+    let mut len = c.len_utf16();
+    if next > first_end {
+        len += s[first_end..next].chars().map(char::len_utf16).sum::<usize>();
+    }
+    (next, len as u32)
+}
+
+/// Whether `c` joins even an ASCII digit after it: the number signs of
+/// Arabic, and letters of a few scripts related to it or from India.
+#[inline]
+fn prepends(c: char) -> bool {
+    matches!(c as u32,
+        0x0600..=0x0605 | 0x06DD | 0x070F | 0x0890..=0x0D4E | 0x11000..=0x11FFF)
 }
 
 /// The end of the paragraph atom `from` is in: its break, or the end.
@@ -2886,4 +2912,29 @@ fn font_is_italic(font: &skrifa::FontRef<'_>) -> bool {
         || font
             .post()
             .is_ok_and(|post| post.italic_angle() != skrifa::raw::types::Fixed::ZERO)
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::{next_cluster, step_cluster};
+
+    // The checks before `next_cluster` leave nothing out.
+    #[test]
+    fn a_step_is_the_core_s_cluster() {
+        let mut s = String::new();
+        for c in '\0'..='\u{20000}' {
+            for context in [[c, '0', c], ['é', c, 'é'], ['👩', '\u{200D}', c]] {
+                s.clear();
+                s.extend(context);
+                let mut at = 0;
+                while let Some((next, first, len)) = step_cluster(&s, at) {
+                    assert_eq!(next, next_cluster(&s, at), "{s:?} at {at}");
+                    assert!(s[at..next].starts_with(first));
+                    assert_eq!(len as usize, s[at..next].encode_utf16().count());
+                    at = next;
+                }
+                assert_eq!(at, s.len());
+            }
+        }
+    }
 }
