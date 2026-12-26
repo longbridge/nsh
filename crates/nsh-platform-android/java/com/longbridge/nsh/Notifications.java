@@ -54,8 +54,11 @@ final class Notifications {
     private static final String EXTRA = "com.longbridge.nsh.NOTIFICATION";
     /** With {@link #EXTRA}, the id of the button pressed. */
     private static final String ACTION_EXTRA = "com.longbridge.nsh.NOTIFICATION_ACTION";
+    /** With {@link #EXTRA}, this installation's {@link #mark}, which only the intents of NSH's notifications carry. */
+    private static final String MARK_EXTRA = "com.longbridge.nsh.NOTIFICATION_MARK";
     private static final String PREFERENCES = "com.longbridge.nsh.notifications";
     private static final String ASKED = "asked";
+    private static final String MARK = "mark";
     /** The id of every notification, the app's id being its tag. */
     private static final int NOTIFICATION_ID = 1;
     /** The group of silent notifications, which has no summary to alert. */
@@ -166,7 +169,8 @@ final class Notifications {
     /**
      * Reports the press an activity's {@code intent} carries, if any: one of NSH's notifications to the app, one that
      * other code showed (an intent {@link ForeignIntents#isPress} takes for one) to the handler Rust code set
-     * ({@code notifications.rs}). UI thread.
+     * ({@code notifications.rs}). An intent that names a notification without this installation's {@link #mark} is no
+     * press: it opens the app and nothing more. UI thread.
      */
     static void handleIntent(Context context, Intent intent) {
         if (intent == null) return;
@@ -181,6 +185,12 @@ final class Notifications {
         intent.removeExtra(EXTRA);
         String action = stringExtra(intent, ACTION_EXTRA);
         intent.removeExtra(ACTION_EXTRA);
+        String mark = stringExtra(intent, MARK_EXTRA);
+        intent.removeExtra(MARK_EXTRA);
+        if (mark == null || !mark.equals(preferences(context).getString(MARK, null))) {
+            Log.w(TAG, "the activity's intent names a notification, but NSH did not make it");
+            return;
+        }
         // The system removes a notification that was pressed itself (`setAutoCancel`), not one whose button was.
         if (action != null) manager(context).cancel(id, NOTIFICATION_ID);
         pressed(id, action);
@@ -328,6 +338,20 @@ final class Notifications {
         return context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
     }
 
+    /**
+     * The random value the intents of this installation's notifications carry, made with the first one. It is kept, so
+     * a notification that outlives the process still opens the app with its press.
+     */
+    private static String mark(Context context) {
+        SharedPreferences preferences = preferences(context);
+        String mark = preferences.getString(MARK, null);
+        if (mark == null) {
+            mark = UUID.randomUUID().toString();
+            preferences.edit().putString(MARK, mark).apply();
+        }
+        return mark;
+    }
+
     @SuppressWarnings("deprecation")
     private static boolean show(Context context, String id, String title, String body, boolean silent, String sound,
             String[][] actions, Bitmap largeIcon) {
@@ -414,6 +438,7 @@ final class Notifications {
         if (launch == null) return null;
         launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         launch.putExtra(EXTRA, id);
+        launch.putExtra(MARK_EXTRA, mark(context));
         if (action != null) launch.putExtra(ACTION_EXTRA, action);
         return PendingIntent.getActivity(context, code, launch,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
