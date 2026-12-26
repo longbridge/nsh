@@ -241,10 +241,9 @@ fn guarded<T: Send>(
     caught(|| {
         let text = &*text_of(bytes)?;
         let doc = xml(text)?;
-        let nesting = Nesting::of(&doc);
-        if nesting.levels > MAX_LEVELS {
-            return Err(Error::TooManyNodes);
-        }
+        let nesting = Nesting::of(&doc)
+            .filter(|nesting| nesting.levels <= MAX_LEVELS)
+            .ok_or(Error::TooManyNodes)?;
         #[cfg(not(target_arch = "wasm32"))]
         if nesting.cyclic || nesting.levels > MAX_INLINE_LEVELS {
             return std::thread::scope(|scope| {

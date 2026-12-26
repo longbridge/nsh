@@ -1073,7 +1073,7 @@ fn on_gcd_worker(doc: String) -> Result<Size<Points>, Error> {
 }
 
 fn nesting(doc: &str) -> Nesting {
-    Nesting::of(&xml(doc).unwrap())
+    Nesting::of(&xml(doc).unwrap()).unwrap()
 }
 
 /// Whether `doc` is drawn on a stack of its own.
@@ -1353,6 +1353,49 @@ fn svg_safety_references_of_a_long_selector_list_are_limited() {
         rasterize(doc.as_bytes(), 9).err(),
         Some(Error::TooManyNodes)
     );
+}
+
+/// A few KB of a compressed document may hold millions of references, in an
+/// attribute, a stylesheet, or a list of classes, or millions of elements for
+/// one: following them all would take a gigabyte.
+#[test]
+fn svg_safety_references_in_a_document_are_limited() {
+    let many = 600_000;
+    let hashes = "#".repeat(many);
+    let distinct: String = (0..many).map(|i| format!("#{i:x}")).collect();
+    let docs = [
+        format!(r#"{OPEN}<g id="a" a="url{hashes}"/></svg>"#),
+        format!(r#"{OPEN}<g id="a" a="url{distinct}"/></svg>"#),
+        format!("{OPEN}<style>a{{b:url{distinct}}}</style></svg>"),
+        format!(r##"{OPEN}{}</svg>"##, r##"<use href="#a"/>"##.repeat(many)),
+        format!(
+            r##"{OPEN}<g mask="url(#a)"/>{}</svg>"##,
+            r#"<g id="a"/>"#.repeat(many / 2)
+        ),
+    ];
+    for (doc, at) in docs.iter().zip(0..) {
+        assert_eq!(Nesting::of(&xml(doc).unwrap()), None, "{at}");
+        assert_eq!(
+            size(doc.as_bytes()).err(),
+            Some(Error::TooManyNodes),
+            "{at}"
+        );
+    }
+    let doc = format!(
+        r##"{OPEN}<style>.a{{fill:url(#a)}}</style><g class="{}"/></svg>"##,
+        "a ".repeat(many)
+    );
+    let doc = xml(&doc).unwrap();
+    assert_eq!(Nesting::by_class(&doc, &Sheets::of(&doc)), None);
+
+    // A plot of 200 000 points and an export of 50 000 clip paths are drawn.
+    let point = r##"<use href="#p" style="fill:#1f77b4"/>"##.repeat(200_000);
+    let clips: String = (0..50_000)
+        .map(|i| format!(r##"<clipPath id="c{i}"/><g clip-path="url(#c{i})"/>"##))
+        .collect();
+    for content in [format!(r#"<path id="p"/>{point}"#), clips] {
+        assert!(!is_deep(&format!("{OPEN}{content}</svg>")));
+    }
 }
 
 /// `check_text` ignores the case of a property, where usvg does not.
