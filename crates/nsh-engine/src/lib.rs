@@ -7368,47 +7368,43 @@ fn keep_last_sets(
 ) {
     use nsh_core::{Command, MountItem};
     last.clear();
-    // Numbers the frame's layout animations, equal ones alike.
+    // The layout animations so far, equal ones once: frames go by which one
+    // they are under, from 1 (0 before any).
     let mut animations = Vec::new();
-    let mut number = |animation: &nsh_core::LayoutAnimation| {
-        let known = animations.iter().position(|a| a == animation);
-        1 + known.unwrap_or_else(|| {
-            animations.push(*animation);
-            animations.len() - 1
-        }) as u32
-    };
-    let mut before_focus = Vec::new();
-    let mut repeated = false;
-    let (mut under, mut numbers) = (0, 0);
+    let mut under = 0;
+    let mut replaced = Vec::new();
     for (k, item) in frame.iter().enumerate() {
         if let MountItem::LayoutAnimation(animation) = item {
-            under = number(animation);
-            numbers = numbers.max(under);
+            let known = animations.iter().position(|a| a == animation);
+            let at = known.unwrap_or_else(|| {
+                animations.push(*animation);
+                animations.len() - 1
+            });
+            under = at as u32 + 1;
         } else if let Some(key) = sets_whole(item, under) {
-            repeated |= last.insert(key, k).is_some();
+            replaced.extend(last.insert(key, k));
         } else if let MountItem::Command {
             id,
             command: Command::Focus | Command::FocusInPlace,
         } = *item
         {
-            // Its frame (under any layout animation), style and events: what a
-            // focus depends on.
-            let frames = (0..=numbers).map(|under| (0, id, under));
-            let sets = frames.chain([(2, id, 0), (4, id, 0)]);
-            before_focus.extend(sets.filter_map(|key| last.remove(&key)));
+            // Its frame (under any of them), style and events: what a focus
+            // depends on.
+            let frames = (0..=animations.len() as u32).map(|under| (0, id, under));
+            for key in frames.chain([(2, id, 0), (4, id, 0)]) {
+                last.remove(&key);
+            }
         }
     }
-    if !repeated {
+    if replaced.is_empty() {
         return;
     }
-    let (mut k, mut under) = (0, 0);
-    frame.retain(|item| {
+    replaced.sort_unstable();
+    let mut replaced = replaced.into_iter().peekable();
+    let mut k = 0;
+    frame.retain(|_| {
         k += 1;
-        if let MountItem::LayoutAnimation(animation) = item {
-            under = number(animation);
-        }
-        sets_whole(item, under)
-            .is_none_or(|key| last.get(&key) == Some(&(k - 1)) || before_focus.contains(&(k - 1)))
+        replaced.next_if_eq(&(k - 1)).is_none()
     });
 }
 
@@ -7977,20 +7973,27 @@ mod tests {
 
         // Frames of two rounds under one animation are of one move, with
         // what applied at once between them.
-        let mut frame = vec![animation(eased), at(4, 50.0)];
-        super::extend_frame(
-            &mut frame,
-            vec![animation(None), at(6, 0.0), animation(eased), at(4, 20.0)],
-        );
-        super::keep_last_sets(&mut frame, &mut Default::default());
-        let frames: Vec<_> = frame
-            .iter()
-            .filter_map(|m| match m {
-                MountItem::Frame { id, frame } => Some((*id, frame.origin.y.0)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(frames, [(6, 0.0), (4, 20.0)]);
+        let moved = |update| -> Vec<(u32, f32)> {
+            let mut frame = vec![animation(update), at(4, 50.0)];
+            let applied = [animation(None), at(6, 9.0), at(6, 0.0)];
+            super::extend_frame(&mut frame, applied.into());
+            super::extend_frame(&mut frame, vec![animation(update), at(4, 20.0)]);
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .filter_map(|m| match m {
+                    MountItem::Frame { id, frame } => Some((*id, frame.origin.y.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(moved(eased), [(6, 0.0), (4, 20.0)]);
+        // An app's `NaN` equals nothing: its frames are all kept.
+        let not_a_number = eased.map(|t| nsh_core::LayoutTransition {
+            duration_ms: f32::NAN,
+            ..t
+        });
+        assert_eq!(moved(not_a_number), [(4, 50.0), (6, 0.0), (4, 20.0)]);
     }
 
     #[test]
