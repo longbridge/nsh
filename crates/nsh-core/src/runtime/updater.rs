@@ -513,7 +513,8 @@ impl Updater {
     ) -> Later<()> {
         let options = options.unwrap_or_default();
         Later::new(async move {
-            prompt::run(sys, options).await;
+            let prompts = sys.locals.get();
+            prompt::run(sys, prompts, options).await;
             Ok::<_, JsError>(())
         })
     }
@@ -3585,6 +3586,12 @@ mod native {
                 .block_on(tokio::task::LocalSet::new().run_until(work(shown)));
         }
 
+        /// `promptForUpdate`, as the VM of `sys` calls it.
+        async fn prompt_in(sys: System, options: UpdatePromptOptions) {
+            let prompts = sys.locals.get();
+            prompt::run(sys, prompts, options).await;
+        }
+
         fn asks(channel: Option<&str>) -> UpdatePromptOptions {
             UpdatePromptOptions {
                 channel: channel.map(str::to_owned),
@@ -3613,7 +3620,7 @@ mod native {
                     let sys = System::default().with_updater(Some(host));
                     let startup = tokio::task::spawn_local(check(sys.clone(), checks(channel)));
                     shown.settle().await;
-                    let asked = tokio::task::spawn_local(prompt::run(sys, asks(channel)));
+                    let asked = tokio::task::spawn_local(prompt_in(sys, asks(channel)));
                     shown.settle().await;
                     assert_eq!(shown.alerts(), [""; 0]);
                     assert!(!startup.is_finished() && !asked.is_finished());
@@ -3634,12 +3641,12 @@ mod native {
                 let (host, answer) = Slow::new();
                 let sys = System::default().with_updater(Some(host.clone()));
                 let quiet = asks(Some("beta")).quiet(true);
-                let startup = tokio::task::spawn_local(prompt::run(sys.clone(), quiet.clone()));
+                let startup = tokio::task::spawn_local(prompt_in(sys.clone(), quiet.clone()));
                 shown.settle().await;
-                let asked = tokio::task::spawn_local(prompt::run(sys.clone(), asks(Some("beta"))));
+                let asked = tokio::task::spawn_local(prompt_in(sys.clone(), asks(Some("beta"))));
                 shown.settle().await;
                 for options in [asks(Some("beta")), quiet] {
-                    prompt::run(sys.clone(), options).await;
+                    prompt_in(sys.clone(), options).await;
                 }
                 assert_eq!(shown.windows(), [""; 0]);
                 drop(answer);
@@ -3651,12 +3658,12 @@ mod native {
                 // Two checks, each a manifest and its signature.
                 assert_eq!(host.channels.0.lock().unwrap().len(), 4);
                 // Nothing is left behind: the next one checks again.
-                shown.run(prompt::run(sys, asks(None))).await;
+                shown.run(prompt_in(sys, asks(None))).await;
                 assert_eq!(shown.alerts(), ["You're up to date!"]);
             });
         }
 
-        /// A Rust app's prompts share their state, as a VM's do.
+        /// A Rust app's calls give one answer too.
         #[test]
         fn a_rust_apps_prompts_give_one_answer() {
             in_app(async |shown| {
@@ -3684,9 +3691,9 @@ mod native {
                 let found = sys.locals.get::<Found>();
                 // The app's own download.
                 let download = begin(&found, Kind::Update).await.unwrap();
-                prompt::run(sys.clone(), asks(None).quiet(true)).await;
+                prompt_in(sys.clone(), asks(None).quiet(true)).await;
                 assert_eq!(shown.alerts(), [""; 0]);
-                shown.run(prompt::run(sys, asks(None))).await;
+                shown.run(prompt_in(sys, asks(None))).await;
                 assert_eq!(shown.alerts(), ["Update in Progress"]);
                 assert_eq!(shown.windows(), [""; 0]);
                 drop(download);
@@ -3727,14 +3734,14 @@ mod native {
             in_app(async |shown| {
                 let sys =
                     System::default().with_updater(Some(Arc::new(Channels(Default::default()))));
-                prompt::run(sys.clone(), asks(Some("beta"))).await;
+                prompt_in(sys.clone(), asks(Some("beta"))).await;
                 let asked = shown.windows.borrow()[0].clone();
                 let dir = TempDir::new("prompt-downloads");
                 let (host, answer) = Slow::new();
                 *sys.locals.get::<Found>().0.borrow_mut() = Some(pending_from(host, &dir));
                 let download = tokio::task::spawn_local(asked.download(|_, _| {}));
                 shown.settle().await;
-                prompt::run(sys.clone(), asks(Some("beta"))).await;
+                prompt_in(sys.clone(), asks(Some("beta"))).await;
                 assert_eq!(shown.windows(), ["1.1.0-beta.1"; 2]);
                 // Cancelled, it is no longer the one that downloads.
                 download.abort();
@@ -3742,9 +3749,7 @@ mod native {
                 shown.until(|| download.is_finished()).await;
                 let found = sys.locals.get::<Found>();
                 let _busy = begin(&found, Kind::Update).await.unwrap();
-                shown
-                    .run(prompt::run(sys.clone(), asks(Some("beta"))))
-                    .await;
+                shown.run(prompt_in(sys.clone(), asks(Some("beta")))).await;
                 assert_eq!(shown.windows().len(), 2);
                 assert_eq!(shown.alerts(), ["Update in Progress"]);
             });

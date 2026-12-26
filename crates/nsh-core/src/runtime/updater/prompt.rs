@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AppUpdate, UpdateProgress, native};
 use crate::{
-    element::{JsError, JsObject, Local, Locals, System},
+    element::{JsError, JsObject, Local, System},
     ops::{AlertDialogRequest, DialogButton, DialogButtonStyle},
     platform::{Idiom, Os},
 };
@@ -72,18 +72,17 @@ impl UpdatePromptOptions {
 /// spawn(prompt_for_update(UpdatePromptOptions::default()));
 /// ```
 pub fn prompt_for_update(options: UpdatePromptOptions) -> impl Future<Output = ()> + 'static {
-    // One state for the app's Rust prompts, as a VM's calls share theirs.
-    let locals = crate::element::global::<RustLocals>().with_untracked(|l| l.0.clone());
-    let mut sys = System::default()
-        .with_updater(crate::element::updater_host())
-        .with_locals(locals);
+    let mut sys = System::default().with_updater(crate::element::updater_host());
     sys.data_dir = crate::element::data_dir();
-    run(sys, options)
+    // Each call checks and downloads on its own, but together they give the
+    // user one answer.
+    let prompts = crate::element::global::<RustPrompts>().with_untracked(|p| p.0.clone());
+    run(sys, prompts, options)
 }
 
-/// The state [`prompt_for_update`]'s calls share.
+/// What [`prompt_for_update`]'s calls share.
 #[derive(Default)]
-struct RustLocals(Locals);
+struct RustPrompts(Rc<Prompts>);
 
 /// What shows the prompt's window: `nsh-base`'s.
 type Presenter = Rc<dyn Fn(&UpdatePrompt) -> bool>;
@@ -192,7 +191,7 @@ fn message(e: JsError) -> String {
 
 /// The app's prompts that have not ended.
 #[derive(Default)]
-struct Prompts {
+pub(super) struct Prompts {
     checking: RefCell<Vec<Rc<Checking>>>,
     /// The one whose update downloads or installs.
     updating: RefCell<Option<UpdatePrompt>>,
@@ -322,13 +321,12 @@ fn next(preferences: &Preferences, version: &str, can_install_on_quit: bool, qui
     }
 }
 
-pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
+pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePromptOptions) {
     let quiet = options.quiet.unwrap_or(false);
     if sys.updater.is_none() {
         log::info!("updater: the app does not update here: no prompt");
         return;
     }
-    let prompts = sys.locals.get::<Prompts>();
     let Some(checking) = Check::begin(prompts.clone(), options.channel.clone(), quiet) else {
         return;
     };
