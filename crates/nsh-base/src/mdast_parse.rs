@@ -141,12 +141,18 @@ impl<'a> Line<'a> {
 
     fn is_thematic_break(self) -> bool {
         let first = self.rest.as_bytes()[0];
-        matches!(first, b'-' | b'*' | b'_')
-            && self
-                .rest
-                .bytes()
-                .all(|b| b == first || b == b' ' || b == b'\t')
-            && self.rest.bytes().filter(|&b| b == first).count() >= 3
+        if !matches!(first, b'-' | b'*' | b'_') {
+            return false;
+        }
+        let mut count = 0;
+        for b in self.rest.bytes() {
+            if b == first {
+                count += 1;
+            } else if !matches!(b, b' ' | b'\t') {
+                return false;
+            }
+        }
+        count >= 3
     }
 
     /// Whether the line is a heading that starts with `#`s.
@@ -154,7 +160,9 @@ impl<'a> Line<'a> {
         if !self.rest.starts_with('#') {
             return false;
         }
-        let level = self.rest.bytes().take_while(|&b| b == b'#').count();
+        // No heading has seven.
+        let level = self.rest.bytes().take(7).take_while(|&b| b == b'#');
+        let level = level.count();
         options.constructs.heading_atx
             && (1..=6).contains(&level)
             && matches!(self.rest.as_bytes().get(level), None | Some(b' ' | b'\t'))
@@ -180,6 +188,15 @@ enum Open {
     Fence(u8, usize),
     Math(usize),
     Html(&'static str),
+}
+
+/// Whether `line` starts as an [`Open`] block, HTML or a heading does. Most
+/// lines do not, and need no closer look.
+fn may_start_block(line: &str) -> bool {
+    matches!(
+        line.as_bytes().first(),
+        Some(b'`' | b'~' | b'$' | b'<' | b'#' | b' ')
+    )
 }
 
 impl Open {
@@ -250,8 +267,40 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
     if constructs.frontmatter {
         at += frontmatter(&text[at..]);
     }
-    for full in text[at..].split_inclusive('\n') {
+    // No line before this offset opens a block.
+    let mut opener = at;
+    // The lines read since the last block, and how many it takes to look for
+    // the next one. Where that passes over little it takes more of them: to
+    // look between all the blocks of a list of code costs more than it saves.
+    let mut idle = 0;
+    let mut patience = 0;
+    let mut lines = text[at..].split_inclusive('\n');
+    loop {
+        if at >= opener && open.is_none() {
+            idle += 1;
+            if idle > patience {
+                // A list to find follows a block left open.
+                let Some(next) = next_opener(text, at, options) else {
+                    break;
+                };
+                patience = (patience * 2).max(4);
+                if let Some(reset) = last_reset(&text.as_bytes()[at..next + 1]) {
+                    if reset > 64 {
+                        patience = 4;
+                    }
+                    at += reset;
+                    lines = text[at..].split_inclusive('\n');
+                    items.clear();
+                    (apart, certain, html, bare) = (true, true, false, false);
+                }
+                opener = next + 1;
+                idle = 0;
+            }
+        }
         let start = at;
+        let Some(full) = lines.next() else {
+            break;
+        };
         at += full.len();
         let line = full.strip_suffix('\n').unwrap_or(full);
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -280,14 +329,19 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
         }
         let after = std::mem::replace(&mut apart, false) || ended;
         certain |= after && now.column == 0;
-        if !html
-            && now.column == 0
-            && !(certain && items.is_empty())
-            && (now.is_atx_heading(options) || Open::new(now.rest, options).is_some())
-        {
-            // It ends every paragraph and item.
-            items.clear();
-            certain = true;
+        if !html && now.column == 0 && may_start_block(now.rest) {
+            // Either ends every paragraph and item.
+            if let Some(block) = Open::new(now.rest, options) {
+                items.clear();
+                certain = true;
+                open = Some((block, 0));
+                idle = 0;
+                continue;
+            }
+            if now.is_atx_heading(options) {
+                items.clear();
+                certain = true;
+            }
         }
         if certain {
             let kept = items
@@ -328,11 +382,17 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
                 } else if now.column - base < 4 {
                     // No paragraph goes on after a rule or a heading's `---`.
                     apart = now.is_thematic_break();
-                    open = Open::new(now.rest, options).map(|block| (block, base));
-                    html = open.is_none() && starts_html(now.rest);
-                    certain = !html;
-                    // No paragraph goes on after a heading.
-                    apart |= now.is_atx_heading(options);
+                    if may_start_block(now.rest) {
+                        open = Open::new(now.rest, options).map(|block| (block, base));
+                        if open.is_some() {
+                            idle = 0;
+                        } else {
+                            html = starts_html(now.rest);
+                            certain = !html;
+                            // No paragraph goes on after a heading.
+                            apart = now.is_atx_heading(options);
+                        }
+                    }
                 }
                 if certain {
                     continue;
@@ -341,12 +401,96 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
             items.clear();
         }
         let content = strip_containers(line);
-        if open.is_none() && Open::new(content, options).is_some() {
-            break;
+        if may_start_block(content) {
+            if open.is_none() && Open::new(content, options).is_some() {
+                break;
+            }
+            html = html || starts_html(content);
         }
-        html = html || starts_html(content);
     }
     breaks
+}
+
+/// The start of the first line from `at`, a line's start, that may start an
+/// [`Open`] block in any container. Texts have few, so this looks for the
+/// characters these start with.
+fn next_opener(text: &str, mut at: usize, options: &ParseOptions) -> Option<usize> {
+    loop {
+        let hit = at + find_opener(&text.as_bytes()[at..])?;
+        let before = &text.as_bytes()[at..hit];
+        at += before
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |end| end + 1);
+        let end = text[hit..].find('\n').map(|end| hit + end + 1);
+        // What is before the block on its line: containers' markers.
+        let odd = text[at..hit].bytes().find(|b| {
+            !matches!(
+                b,
+                b' ' | b'\t' | b'>' | b'-' | b'*' | b'+' | b'.' | b')' | b'0'..=b'9'
+            )
+        });
+        let opens = match odd {
+            None => {
+                let line = &text[hit..end.unwrap_or(text.len())];
+                // A long one is not read twice for its end.
+                line.len() > 1000
+                    || Open::new(line.trim_end_matches(['\r', '\n']), options).is_some()
+            }
+            // A footnote's label may hold any of the characters.
+            Some(b'[') => strip_containers(&text[at..hit]).starts_with("[^"),
+            Some(_) => false,
+        };
+        if opens {
+            return Some(at);
+        }
+        at = end?;
+    }
+}
+
+/// The first `` ` ``, `~`, `$` or `<` in `text`.
+fn find_opener(text: &[u8]) -> Option<usize> {
+    let is_opener = |b: u8| (b == b'`') | (b == b'~') | (b == b'$') | (b == b'<');
+    let mut at = 0;
+    // Without an early exit in a chunk, this is a few instructions for each.
+    while let Some(chunk) = text[at..].first_chunk::<32>() {
+        if chunk.iter().fold(0, |any, &b| any | is_opener(b) as u8) != 0 {
+            break;
+        }
+        at += 32;
+    }
+    text[at..]
+        .iter()
+        .position(|&b| is_opener(b))
+        .map(|hit| at + hit)
+}
+
+/// The start of the last line of `text` that follows a blank one and is not
+/// indented: it ends every paragraph, item and HTML before it.
+fn last_reset(text: &[u8]) -> Option<usize> {
+    let mut end = text.len();
+    while end > 3 {
+        let from = end.saturating_sub(33);
+        let part = &text[from..end];
+        let is_blank = |a: u8, b: u8| (a == b'\n') & ((b == b'\n') | (b == b'\r'));
+        let any = match part.first_chunk::<33>() {
+            Some(part) => (0..32).fold(0, |any, i| any | is_blank(part[i], part[i + 1]) as u8) != 0,
+            None => true,
+        };
+        if any {
+            for at in (from + 2..end).rev() {
+                if text[at - 1] == b'\n'
+                    && (text[at - 2] == b'\n' || text[..at].ends_with(b"\n\r\n"))
+                    && !matches!(text[at], b' ' | b'\t' | b'\n' | b'\r')
+                {
+                    return Some(at);
+                }
+            }
+        }
+        // A blank line and the start after it may be in two parts.
+        end = if from == 0 { 0 } else { from + 3 };
+    }
+    None
 }
 
 /// Where the front matter `text` starts with ends (0 without one, or with
@@ -700,6 +844,48 @@ mod tests {
         for line in ["<!-- c", "<script>", "<?php", "<pre>a"] {
             let text = format!("- a\n{line}\n```\nx\n```\n- ```\n1. z");
             assert!(list_breaks(&text, &options()).is_empty(), "{text:?}");
+        }
+    }
+
+    /// What is far from an open block is passed over, wherever the text is
+    /// cut to look for it.
+    #[test]
+    fn a_list_far_from_what_is_before_it() {
+        let list = "2. ```\n- z\n";
+        for before in [
+            "a\n\n",
+            "- a `b` <b>c</b>\n- $d\n\n",
+            "<div>\n- a\n\n",
+            "a\r\n- b\r\n\r\n",
+            "```\n2. c\n\n- d\n```\n\n",
+        ] {
+            for length in 0..70 {
+                let text = format!("{}\n{before}{list}", "a".repeat(length));
+                let breaks = list_breaks(&text, &options());
+                assert_eq!(breaks, [text.len() - 4], "{text:?}");
+            }
+        }
+        // The lines from the last one that starts over still count.
+        for (between, found) in [("- b", true), ("\n  a", true), ("a", false)] {
+            let text = format!("<div>\n\n{}{between}\n1. ```\n- z\n", "- a\n".repeat(20));
+            let breaks = list_breaks(&text, &options());
+            assert_eq!(!breaks.is_empty(), found, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn lines_that_may_open_a_block() {
+        for (text, found) in [
+            ("a\n```\n", Some(2)),
+            ("a `b`\n> - ~~~\r\n", Some(6)),
+            ("1. <!-- a -->\n\t$$\n", Some(14)),
+            ("- [^a]: ```", Some(0)),
+            ("a\n[^`<]: - <!--", Some(2)),
+            ("a ```\n``` b`\n``\n$ a\n$$ a $$\n", None),
+            ("<b>a</b>\n<pre>a</pre>\n<p>\n<", None),
+            ("[a](`b`)\n[`", None),
+        ] {
+            assert_eq!(next_opener(text, 0, &options()), found, "{text:?}");
         }
     }
 
