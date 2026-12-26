@@ -3096,6 +3096,30 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
     }
+
+    /// Stops the app while the headless host keeps its final state for
+    /// inspection. Test harness plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __quit(&mut self) {
+        // A batch can ask to quit in the turn that registered a listener,
+        // before the engine thread has published its listener flag.
+        self.shutdown(true);
+    }
+
+    fn shutdown(&mut self, wait_for_listeners: bool) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if wait_for_listeners {
+            self.host.request_shutdown(&self.control.tx);
+            let deadline = Instant::now() + QUIT_TIMEOUT + QUIT_GRACE;
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.host.shutdown(&self.control.tx, &self.stop);
+        let _ = thread.join();
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3104,22 +3128,10 @@ impl Drop for Engine {
         // Dropped on the platform's main thread: a script still running is
         // aborted rather than waited for, after the app's quit listeners
         // had their time (GPUI's shutdown waits for its quit observers so).
-        if self
-            .quit_listeners
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            self.host.request_shutdown(&self.control.tx);
-            let deadline = Instant::now() + QUIT_TIMEOUT + QUIT_GRACE;
-            while self.thread.as_ref().is_some_and(|t| !t.is_finished())
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        self.host.shutdown(&self.control.tx, &self.stop);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown(
+            self.quit_listeners
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
     }
 }
 

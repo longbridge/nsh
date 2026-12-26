@@ -462,7 +462,7 @@ pub struct Headless {
     /// engine: what their ends set off (a sheet that leaves once its slide
     /// out ends) is work it has not run yet when the report goes.
     reported: u64,
-    /// The app left (`process.exit`, `Command::ExitApp`): no more batches
+    /// The app left (`process.exit` or a desktop quit): no more batches
     /// come, and waits end.
     exited: bool,
     /// Why the manual clock can no longer be trusted: a move the engine
@@ -1671,6 +1671,10 @@ impl Headless {
             observer(&self.step, batch);
         }
         self.react();
+        if self.windows.as_ref().is_some_and(windows::Windows::quit) {
+            self.exited = true;
+            self.engine.__quit();
+        }
     }
 
     /// Does what a platform does after a batch: reports where commands
@@ -1845,7 +1849,7 @@ impl Headless {
 
     /// Whether the app quit (`Application.quit()`, the Quit menu role, or
     /// the core quitting on the last window's close): the headless platform
-    /// records it, and the test process goes on.
+    /// runs the quit listeners, and the test process goes on.
     pub fn quit(&mut self) -> bool {
         self.catch_up();
         self.windows.as_ref().is_some_and(|windows| windows.quit())
