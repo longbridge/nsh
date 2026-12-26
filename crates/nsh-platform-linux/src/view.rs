@@ -675,7 +675,7 @@ impl Drop for ScaleScope {
 /// text node by the glyphs' unhinted ink, while the cairo renderer draws
 /// them hinted, with the baseline rounded to the pixel grid, a pixel or so
 /// beyond. Damage that follows the bounds misses those pixels.
-pub(crate) const TEXT_OVERHANG: f32 = 2.0;
+const TEXT_OVERHANG: f32 = 2.0;
 
 struct OrderedReadingChildren {
     ordered: Vec<glib::WeakRef<gtk::Widget>>,
@@ -912,7 +912,7 @@ mod imp {
             crate::shader::draw(snapshot, &state);
             crate::gpu::draw(snapshot, &state);
             crate::decor::draw_text_background(snapshot, &state);
-            crate::text::draw(snapshot, &state, cut.zip(shadow));
+            crate::text::draw(snapshot, &state, cut.filter(|_| shadow.is_some()));
             // The surface's own scale, fractional ones included.
             let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);

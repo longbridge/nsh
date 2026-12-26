@@ -2809,8 +2809,8 @@ pub(crate) struct DrawnText {
     pub(crate) layout: TextLayout,
     /// The render node, built on first draw.
     node: OnceCell<Option<gsk::RenderNode>>,
-    /// `node` with some of its glyphs cut ([`draw_past`]).
-    cut: OnceCell<Box<CutText>>,
+    /// Where a `node` with a shadow paints ([`draw_shadowed`]).
+    shadowed: OnceCell<Box<Shadowed>>,
     /// The glyphs in opaque colors, the mask of `backgroundClip: "text"`,
     /// built on first draw.
     mask: OnceCell<Option<gsk::RenderNode>>,
@@ -2851,7 +2851,7 @@ pub(crate) fn set(
         content,
         layout: layout.clone(),
         node: OnceCell::new(),
-        cut: OnceCell::new(),
+        shadowed: OnceCell::new(),
         mask: OnceCell::new(),
         selection_rects: RefCell::new(Vec::new()),
         selection,
@@ -2977,10 +2977,10 @@ pub(crate) fn draw_clipped_background(
     }
 }
 
-/// Draws the text. For one with a shadow, `cut` is the clip of the view's
-/// own content, the innermost one of `snapshot`, and the
-/// [`shadow_overflow`]; `None` if the view clips its shadow too.
-pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<(Edges, [f32; 4])>) {
+/// Draws the text. `cut` is the clip of the view's own content, the
+/// innermost one of `snapshot`; `None` if the text has no shadow, or the
+/// view clips that too.
+pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edges>) {
     let Some(drawn) = &state.text else { return };
     if drawn.text.has_backgrounds()
         && let Some(layout) = drawn.layout.downcast::<LinuxLayout>()
@@ -3024,10 +3024,8 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<(Edg
     });
     let Some(node) = node else { return };
     match cut {
-        Some((cut, reach)) if !fits(drawn.content, reach, cut) => {
-            draw_past(snapshot, state, drawn, node, cut)
-        }
-        _ => append(snapshot, state, node),
+        Some(cut) => draw_shadowed(snapshot, state, drawn, node, cut),
+        None => append(snapshot, state, node),
     }
 }
 
@@ -3038,57 +3036,57 @@ fn rect([left, top, right, bottom]: Edges) -> graphene::Rect {
     graphene::Rect::new(left, top, right - left, bottom - top)
 }
 
-/// Whether text laid out in `content` paints nothing past `cut`, its shadow
-/// included.
-fn fits(content: Bounds<Points>, [top, right, bottom, left]: [f32; 4], cut: Edges) -> bool {
-    // What glyphs may reach past their layout.
-    let slack = crate::view::TEXT_OVERHANG;
-    let (x, y) = (content.origin.x.0, content.origin.y.0);
-    cut[0] <= x - left - slack
-        && cut[1] <= y - top - slack
-        && cut[2] >= x + content.size.width.0 + right + slack
-        && cut[3] >= y + content.size.height.0 + bottom + slack
+fn edges(r: &graphene::Rect) -> Edges {
+    let (x, y) = (r.x(), r.y());
+    [x, y, x + r.width(), y + r.height()]
 }
 
-/// A text whose view hides some of its glyphs, but not its shadow.
-struct CutText {
+/// Where a text with a shadow paints.
+struct Shadowed {
+    /// The bounds of its glyphs and their shadow.
+    all: Edges,
     /// The bounds of its glyphs, a point or two wider for their edges'
     /// antialiasing, and at whole points: a clip at a part of one would move
     /// the shadow by it.
     glyphs: Edges,
-    /// The last cut through them, and the node with it.
+    /// The last cut through the glyphs, and the node with it.
     last: RefCell<Option<(Edges, gsk::RenderNode)>>,
 }
 
 /// Draws `node`, the glyphs of `drawn` with their shadow, which reaches past
 /// `cut`, as in a browser. A cut that hides glyphs goes around them, inside
 /// the shadow: a line it hides casts none.
-fn draw_past(
+fn draw_shadowed(
     snapshot: &gtk::Snapshot,
     state: &ViewState,
     drawn: &DrawnText,
     node: &gsk::RenderNode,
     cut: Edges,
 ) {
-    let Some(shadowed) = node.downcast_ref::<gsk::ShadowNode>() else {
-        return append(snapshot, state, node);
-    };
-    let text = drawn.cut.get_or_init(|| {
-        let b = shadowed.child().bounds().inset_r(-1.0, -1.0);
-        let (x, y) = (b.x(), b.y());
-        Box::new(CutText {
+    let Shadowed { all, glyphs, last } = &**drawn.shadowed.get_or_init(|| {
+        let glyphs = node
+            .downcast_ref::<gsk::ShadowNode>()
+            .map_or_else(|| node.clone(), |shadow| shadow.child());
+        let [x0, y0, x1, y1] = edges(&glyphs.bounds());
+        Box::new(Shadowed {
+            all: edges(&node.bounds()),
             glyphs: [
-                x.floor(),
-                y.floor(),
-                (x + b.width()).ceil(),
-                (y + b.height()).ceil(),
+                (x0 - 1.0).floor(),
+                (y0 - 1.0).floor(),
+                (x1 + 1.0).ceil(),
+                (y1 + 1.0).ceil(),
             ],
             last: RefCell::new(None),
         })
     });
+    if cut[0] <= all[0] && cut[1] <= all[1] && cut[2] >= all[2] && cut[3] >= all[3] {
+        return append(snapshot, state, node);
+    }
+    let Some(shadowed) = node.downcast_ref::<gsk::ShadowNode>() else {
+        return append(snapshot, state, node);
+    };
     // Only the edges that hide about a point of the glyphs or more: a view its
     // text's size cuts nothing, and may grow without a new node.
-    let glyphs = text.glyphs;
     let hides = [
         cut[0] > glyphs[0] + 2.0,
         cut[1] > glyphs[1] + 2.0,
@@ -3102,7 +3100,7 @@ fn draw_past(
         append(snapshot, state, node);
     } else {
         let inner = std::array::from_fn(|i| if hides[i] { cut[i] } else { glyphs[i] });
-        let mut last = text.last.borrow_mut();
+        let mut last = last.borrow_mut();
         if last.as_ref().is_none_or(|(of, _)| *of != inner) {
             let clipped = gsk::ClipNode::new(shadowed.child(), &rect(inner));
             let node = gsk::ShadowNode::new(clipped, &[shadowed.shadow(0)]);
@@ -5485,6 +5483,15 @@ mod tests {
             let one = shadowed("MgM", up, Some(frame), |_| {});
             let under = shadowed("MgM\nMgM", up, Some(frame), |_| {});
             assert!(painted(|s| one.draw(s)) == painted(|s| under.draw(s)));
+            // Nor inside the padding of a taller view, which its shadow
+            // would fit in.
+            let pad = |s: &mut ViewState| {
+                s.text.as_mut().unwrap().content.origin.y = Points(30.0);
+            };
+            let near = blue_shadow(0.0, -20.0, 0.0);
+            let padded = shadowed("MgM", near, Some((120.0, 100.0)), pad);
+            let hiding = shadowed("MgM\nMgM", near, Some((120.0, 100.0)), pad);
+            assert!(painted(|s| padded.draw(s)) == painted(|s| hiding.draw(s)));
             // Until the view grows, with the same text.
             let tall = (120.0, 120.0);
             two.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, tall.0, tall.1);
