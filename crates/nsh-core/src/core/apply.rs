@@ -371,6 +371,10 @@ impl<M: TextEngine> Core<M> {
                 if event == EventKind::Layout && enabled && !before.contains(event) {
                     self.report_frame(key);
                 }
+                if event == EventKind::SelectionChange && enabled != before.contains(event) {
+                    // A listener that comes later heard nothing.
+                    self.whole_selection = None;
+                }
                 if event == EventKind::Drop && enabled != before.contains(event) {
                     self.drop_listened(id, enabled);
                 }

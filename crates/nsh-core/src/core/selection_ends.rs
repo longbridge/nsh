@@ -199,11 +199,10 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let (low, high) = (at_a.min(at_f), at_a.max(at_f));
-        // Cells are among a list's children in no order.
-        let between = if self.nodes[around as usize].list.is_some() {
-            &children[..]
-        } else {
-            &children[low + 1..high]
+        let order = self.child_order(around);
+        let between = match order {
+            ChildOrder::Unknown => &children[..],
+            _ => &children[low + 1..high],
         };
         for &child in between {
             if child != a && child != f && self.walk_shown(child, visit) {
@@ -211,7 +210,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // Beside each end, what comes after the first and before the last.
-        let anchor_first = (at_a < at_f) != self.stacks_up(around);
+        let anchor_first = (at_a < at_f) != (order == ChildOrder::Reversed);
         for (path, after) in [(&anchor, anchor_first), (&focus, !anchor_first)] {
             for level in shared..path.len() {
                 let Some(&inner) = path.get(level + 1) else {
@@ -224,12 +223,14 @@ impl<M: TextEngine> Core<M> {
                 let Some(at) = node.children.iter().position(|&c| c == inner) else {
                     return;
                 };
-                let beside = if node.list.is_some() {
-                    &node.children[..]
-                } else if after != self.stacks_up(path[level]) {
-                    &node.children[at + 1..]
-                } else {
-                    &node.children[..at]
+                let inside = match order {
+                    ChildOrder::Unknown => ChildOrder::Unknown,
+                    _ => self.child_order(path[level]),
+                };
+                let beside = match inside {
+                    ChildOrder::Unknown => &node.children[..],
+                    _ if after != (inside == ChildOrder::Reversed) => &node.children[at + 1..],
+                    _ => &node.children[..at],
                 };
                 for &child in beside {
                     if child != inner && self.walk_shown(child, visit) {
@@ -276,14 +277,60 @@ impl<M: TextEngine> Core<M> {
         Some(path)
     }
 
-    /// Whether the last child of `key` shows above the first
-    /// (`flex-direction: column-reverse`): the texts are listed that way.
-    fn stacks_up(&self, key: Key) -> bool {
-        let children = &self.nodes[key as usize].children;
-        let frame = |child: Option<&Key>| child.map(|&c| self.nodes[c as usize].frame);
-        frame(children.first())
-            .zip(frame(children.last()))
-            .is_some_and(|(first, last)| last.top() < first.top() && last.bottom() <= first.top())
+    /// How the texts in the children of `key` are listed
+    /// ([`crate::selection::reading_order`]), as far as their frames tell
+    /// without looking for the texts in them.
+    fn child_order(&self, key: Key) -> ChildOrder {
+        let node = &self.nodes[key as usize];
+        // Cells are among a list's children in no order.
+        if node.list.is_some() {
+            return ChildOrder::Unknown;
+        }
+        // A long column culling looked at.
+        if let Some(super::cull::Column::Stacked {
+            horizontal: false, ..
+        }) = self.columns.get(&key)
+        {
+            return ChildOrder::Mount;
+        }
+        let tree = Nodes(self);
+        let shown = node.children.iter().filter(|&&key| {
+            let child = &self.nodes[key as usize];
+            // What is placed behind the others (a background) says nothing
+            // unless it has a text.
+            let placed = |layout| self.layout.style(layout).position == taffy::Position::Absolute;
+            !child.is_overlay()
+                && !child.kind.is_root()
+                && !tree.hidden(&key)
+                && (!child.layout.is_some_and(placed)
+                    || self.walk_shown(key, &mut |key| {
+                        let node = &self.nodes[key as usize];
+                        node.kind == Kind::Text || node.placeholder
+                    }))
+        });
+        let mut previous: Option<(Points, Points)> = None;
+        let (mut down, mut up) = (true, true);
+        // What all of them share of a row.
+        let (mut top, mut bottom) = (f32::NEG_INFINITY, f32::INFINITY);
+        for &child in shown {
+            let frame = self.nodes[child as usize].frame;
+            let at = (frame.top(), frame.bottom());
+            if let Some(previous) = previous {
+                // Two that overlap are listed as mounted, and so are two
+                // with the same top.
+                down &= previous.0 <= at.0 && previous.1 <= at.1;
+                up &= at.1 <= previous.0 && at.0 < previous.0;
+            }
+            (top, bottom) = (top.max(at.0.0), bottom.min(at.1.0));
+            previous = Some(at);
+        }
+        if down || top < bottom {
+            ChildOrder::Mount
+        } else if up {
+            ChildOrder::Reversed
+        } else {
+            ChildOrder::Unknown
+        }
     }
 
     /// Whether some content may have no native view for being far from its
@@ -486,6 +533,17 @@ impl<M: TextEngine> Core<M> {
     }
 }
 
+/// The order a view's children are listed in ([`Core::child_order`]).
+#[derive(Clone, Copy, PartialEq)]
+enum ChildOrder {
+    /// As they are mounted.
+    Mount,
+    /// The last first (`flex-direction: column-reverse`).
+    Reversed,
+    /// Any, as with children placed absolutely or in lines that wrap.
+    Unknown,
+}
+
 /// What a view whose texts are all selected last reported, some of them
 /// with no native view ([`Core::complete_selection`]).
 #[derive(Debug)]
@@ -521,7 +579,7 @@ fn utf16_len(text: &str) -> u32 {
 mod tests {
     use super::*;
     use crate::{
-        StyleValue, TextLayout,
+        EventKind, StyleValue, TextLayout,
         geometry::{Size, px},
         ops::{Op, Tag},
         selection::end_fields,
@@ -532,6 +590,7 @@ mod tests {
     const HEADER: NodeId = 2;
     const SCROLL: NodeId = 3;
     const SECTIONS: u32 = 60;
+    const NONE: &[(&str, StyleValue<'_>)] = &[("display", StyleValue::Str("none"))];
 
     struct Fixed;
 
@@ -595,8 +654,10 @@ mod tests {
     }
 
     /// A header, and a scroll view of sections of three texts each, stacked
-    /// down, up or in a row.
-    fn page(direction: &str) -> Core<Fixed> {
+    /// down, up or in a row, among children that are hidden. With `mixed`,
+    /// some sections wrap up or have a child with no height, and the last
+    /// child shows above all others.
+    fn page(direction: &str, mixed: bool) -> Core<Fixed> {
         let mut c = Core::new(Fixed, Size::new(px(400.0), px(300.0)));
         create(&mut c, ROOT, HEADER, &[]);
         create_text(&mut c, HEADER, 900);
@@ -610,20 +671,52 @@ mod tests {
             &mut c,
             SCROLL,
             4,
-            &[("flexDirection", StyleValue::Str(direction))],
+            &[
+                ("flexDirection", StyleValue::Str(direction)),
+                ("paddingTop", StyleValue::Number(16.0)),
+            ],
         );
         for section in 0..SECTIONS {
             let direction = ["column", "column-reverse", "row"][section as usize % 3];
+            let wrap = ["nowrap", "wrap-reverse"][section as usize / 3 % 2 * usize::from(mixed)];
             create(
                 &mut c,
                 4,
                 100 + section,
-                &[("flexDirection", StyleValue::Str(direction))],
+                &[
+                    ("flexDirection", StyleValue::Str(direction)),
+                    ("flexWrap", StyleValue::Str(wrap)),
+                    ("width", StyleValue::Number(100.0)),
+                    ("paddingTop", StyleValue::Number(8.0)),
+                ],
             );
+            let extra = 300 + section * 2;
+            if section % 4 == 1 {
+                create(&mut c, 100 + section, extra, NONE);
+            }
             for n in 0..3 {
                 create_text(&mut c, 100 + section, text_id(section, n));
+                // A line with no height that has a label.
+                if mixed && n == 1 && section % 4 == 3 {
+                    let line = [("height", StyleValue::Number(0.0))];
+                    create(&mut c, 100 + section, extra, &line);
+                    create_text(&mut c, extra, text_id(section, 3));
+                }
+            }
+            if section % 4 == 2 {
+                create(&mut c, 100 + section, extra + 1, NONE);
             }
         }
+        // Mounted last, a header above everything, and a view that is hidden.
+        if mixed {
+            let top = [
+                ("position", StyleValue::Str("absolute")),
+                ("top", StyleValue::Number(0.0)),
+            ];
+            create(&mut c, 4, 200, &top);
+            create_text(&mut c, 200, text_id(SECTIONS, 0));
+        }
+        create(&mut c, 4, 201, NONE);
         let _ = c.commit();
         c
     }
@@ -638,13 +731,19 @@ mod tests {
     /// at.
     #[test]
     fn a_selection_lacks_only_texts_between_its_ends() {
-        for direction in ["column", "column-reverse"] {
-            let mut c = page(direction);
+        for (direction, mixed) in [
+            ("column", false),
+            ("column", true),
+            ("column-reverse", false),
+            ("column-reverse", true),
+        ] {
+            let mut c = page(direction, mixed);
             for y in [0.0, 700.0, 1500.0] {
                 scroll_to(&mut c, y);
                 let area = c.key(SCROLL).unwrap();
                 let listed = list_texts(&Nodes(&c), &area);
-                assert_eq!(listed.len(), 3 * SECTIONS as usize);
+                let more = usize::from(mixed) * (1 + SECTIONS as usize / 4);
+                assert_eq!(listed.len(), 3 * SECTIONS as usize + more);
                 let made = |i: usize| c.nodes[listed[i].view as usize].created;
                 assert!((0..listed.len()).any(made));
                 assert!(!(0..listed.len()).all(made));
@@ -659,12 +758,19 @@ mod tests {
                                 looked.extend(listed.iter().position(|t| t.view == key));
                                 false
                             });
+                            // More only where the frames of children do
+                            // not tell their order.
                             looked.sort_unstable();
-                            assert!(looked.iter().copied().eq(i..=j), "{i}..={j}: {looked:?}");
-                            assert_eq!(
-                                c.area_texts(SCROLL, Reach::Between(ends)).is_some(),
-                                !(i..=j).all(made),
+                            assert!(
+                                if mixed {
+                                    (i..=j).all(|i| looked.contains(&i))
+                                } else {
+                                    looked.iter().copied().eq(i..=j)
+                                },
+                                "{i}..={j}: {looked:?}"
                             );
+                            let lacks = c.area_texts(SCROLL, Reach::Between(ends)).is_some();
+                            assert_eq!(lacks, !looked.iter().copied().all(made));
                         }
                     }
                 }
@@ -691,19 +797,57 @@ mod tests {
         (payload, told)
     }
 
-    /// Everything selected, a scroll step reports other mounted ends: its
-    /// listener heard that text already, which is not made again. A text
-    /// that changes, comes or goes is told.
-    #[test]
-    fn scrolling_does_not_make_the_whole_text_again() {
-        let mut c = page("column");
-        let text = |payload: &EventPayload| match payload {
+    fn listen(enabled: bool) -> Op {
+        Op::Listen {
+            id: SCROLL,
+            event: EventKind::SelectionChange,
+            enabled,
+        }
+    }
+
+    fn text(payload: &EventPayload) -> String {
+        match payload {
             EventPayload::Map(fields) => match &fields[0].1 {
                 PayloadValue::Str(text) => text.clone(),
                 _ => panic!("no text"),
             },
             _ => panic!("no fields"),
-        };
+        }
+    }
+
+    /// The text a scroll view's listener is told is the page's as it is laid
+    /// out: texts far from the viewport are estimated (`cull.rs`), and wrap
+    /// anew once measured.
+    #[test]
+    fn a_scroll_that_lays_texts_out_anew_tells_the_new_text() {
+        let mut c = page("column", true);
+        c.apply(listen(true)).unwrap();
+        let _ = c.commit();
+        let ends = [text_id(0, 0), text_id(4, 0)];
+        let mut before = String::new();
+        let mut changes = 0;
+        for step in 0..12 {
+            scroll_to(&mut c, step as f32 * 100.0);
+            let (payload, told) = report(&mut c, ends);
+            let mut model = SelectionModel::new();
+            let texts = c.area_texts(SCROLL, Reach::All).unwrap();
+            model.select_all(&texts);
+            assert_eq!(text(&payload), model.text(&texts), "step {step}");
+            assert_eq!(told, text(&payload) == before, "step {step}");
+            changes += usize::from(!told);
+            before = text(&payload);
+        }
+        assert!(changes > 1, "some step measured a text");
+    }
+
+    /// Everything selected, a scroll step reports other mounted ends: its
+    /// listener heard that text already, which is not made again. A text
+    /// that changes, comes or goes is told.
+    #[test]
+    fn scrolling_does_not_make_the_whole_text_again() {
+        let mut c = page("column", false);
+        c.apply(listen(true)).unwrap();
+        let _ = c.commit();
         let (payload, told) = report(&mut c, [text_id(0, 0), text_id(4, 0)]);
         assert!(!told);
         let whole = text(&payload);
@@ -716,9 +860,9 @@ mod tests {
         for step in 1..8 {
             scroll_to(&mut c, step as f32 * 100.0);
             let (payload, told) = report(&mut c, [text_id(step, 0), text_id(step + 4, 0)]);
-            assert!(told, "step {step}");
             assert_eq!(text(&payload), whole);
             assert_eq!(made(&c), before, "it is the text made first");
+            assert!(told, "step {step}: {payload:?}");
         }
         // Another view's text.
         c.apply(Op::SetText {
@@ -749,6 +893,14 @@ mod tests {
         let (payload, told) = report(&mut c, [text_id(2, 0), text_id(4, 0)]);
         assert!(!told);
         assert!(!text(&payload).contains(&text_id(SECTIONS - 1, 0).to_string()));
+        // A listener that comes later heard nothing.
+        let ends = [text_id(2, 0), text_id(4, 0)];
+        assert!(report(&mut c, ends).1);
+        c.apply(listen(false)).unwrap();
+        let _ = c.commit();
+        c.apply(listen(true)).unwrap();
+        let _ = c.commit();
+        assert!(!report(&mut c, ends).1);
         // A range ends it.
         let mut range = EventPayload::Map(end_fields([(1000, 0), (1000, 2)]).to_vec());
         c.complete_selection(SCROLL, &mut range);
