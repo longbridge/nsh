@@ -724,7 +724,7 @@ impl Headless {
         } else {
             screen.set_native_header(false);
         }
-        screen.set_keeps_offsets(environment.os == Os::Ios);
+        screen.set_os(environment.os);
         if windows.is_some() {
             // The app host's root is not a user window.
             screen.set_window_hidden(ROOT_ID, true);
@@ -5881,25 +5881,59 @@ mod tests {
 
     #[test]
     fn a_content_inset_is_room_to_scroll_into() {
-        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Insets>())).unwrap();
-        app.first_render().unwrap();
-        // The content starts after the room before it.
-        app.wait_for("Card at -80").unwrap();
-        app.wait_for("List at -40").unwrap();
-        app.scroll("id:card", px(80.0)).unwrap();
-        app.wait_for("Card at 0").unwrap();
-        app.scroll("id:card", px(1000.0)).unwrap();
-        app.wait_for("Card at 60").unwrap();
-        app.wheel("id:card", point(px(-1000.0), px(0.0))).unwrap();
-        app.wait_for("Card at -80").unwrap();
+        let start = |os| {
+            let mut config = EngineConfig::new(crate::windowed_root::<Insets>());
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app
+        };
+        // How far below the top of its list the first row is.
+        let first_row = |app: &Headless| {
+            let top = |selector: &str| match app.screen().view(&Selector::parse(selector).unwrap())
+            {
+                Pick::One(id) => app.screen().bounds_in_root(id).unwrap().top(),
+                _ => panic!("one {selector}"),
+            };
+            top("Row 0") - top("id:list")
+        };
+        // Offsets count from the content, on Android from the room before it.
+        for (os, card, list) in [
+            (Os::MacOs, -80.0, -40.0),
+            (Os::Ios, -80.0, -40.0),
+            (Os::Android, 0.0, 0.0),
+        ] {
+            let mut app = start(os);
+            // The content starts after the room before it.
+            app.wait_for(&format!("Card at {card}")).unwrap();
+            app.wait_for(&format!("List at {list}")).unwrap();
+            assert_eq!(first_row(&app), px(40.0), "{os:?}");
+            app.scroll("id:card", px(80.0)).unwrap();
+            app.wait_for(&format!("Card at {}", card + 80.0)).unwrap();
+            app.scroll("id:card", px(1000.0)).unwrap();
+            app.wait_for(&format!("Card at {}", card + 140.0)).unwrap();
+            app.wheel("id:card", point(px(-1000.0), px(0.0))).unwrap();
+            app.wait_for(&format!("Card at {card}")).unwrap();
+        }
         // A pull starts at the first offset, and the list goes back to it.
-        app.drag("Row 2", point(px(0.0), px(30.0)), DragOptions::default())
-            .unwrap();
-        assert!(app.shows("Refreshes 0"));
-        app.drag("Row 2", point(px(0.0), px(300.0)), DragOptions::default())
-            .unwrap();
-        app.wait_for("Refreshes 1").unwrap();
-        app.wait_for("List at -40").unwrap();
+        for (os, list) in [(Os::Ios, -40.0), (Os::Android, 0.0)] {
+            let mut app = start(os);
+            app.drag("Row 2", point(px(0.0), px(30.0)), DragOptions::default())
+                .unwrap();
+            assert!(app.shows("Refreshes 0"));
+            app.drag("Row 2", point(px(0.0), px(300.0)), DragOptions::default())
+                .unwrap();
+            app.wait_for("Refreshes 1").unwrap();
+            app.wait_for(&format!("List at {list}")).unwrap();
+        }
+        // The browser host keeps no such room.
+        let mut app = start(Os::Web);
+        assert_eq!(first_row(&app), Points::ZERO);
+        let error = app.scroll("id:card", px(80.0)).unwrap_err();
+        assert!(
+            error.contains("cannot scroll by 80: it is at 0 of 0"),
+            "{error}"
+        );
     }
 
     /// A page under a header that grows from 40 to 90 points.
@@ -5926,27 +5960,30 @@ mod tests {
 
     #[test]
     fn a_changed_content_inset_moves_the_offset_as_the_platform_does() {
-        for (os, then) in [
-            (Os::MacOs, "At 50"),
-            (Os::Android, "At 50"),
-            (Os::Ios, "At 100"),
+        // The start under the small header and under the grown one, and
+        // where a page scrolled 140 points from it is as the header grows.
+        for (os, small, grown, then) in [
+            (Os::MacOs, -40.0, -90.0, 50.0),
+            (Os::Ios, -40.0, -90.0, 100.0),
+            (Os::Android, 0.0, 0.0, 140.0),
         ] {
             let mut config = EngineConfig::new(crate::windowed_root::<UnderHeader>());
             config.environment.os = os;
             let mut app = Headless::start(config).unwrap();
             app.first_render().unwrap();
-            app.wait_for("At -40").unwrap();
+            let at = |app: &mut Headless, y: f32| app.wait_for(&format!("At {y}")).unwrap();
+            at(&mut app, small);
             // A page at its start stays there.
             app.press("Header").unwrap();
-            app.wait_for("At -90").unwrap();
+            at(&mut app, grown);
             app.press("Header").unwrap();
-            app.wait_for("At -40").unwrap();
+            at(&mut app, small);
             app.scroll("id:page", px(140.0)).unwrap();
-            app.wait_for("At 100").unwrap();
+            at(&mut app, small + 140.0);
             app.press("Header").unwrap();
-            app.wait_for(then).unwrap();
+            at(&mut app, then);
             app.press("Header").unwrap();
-            app.wait_for("At 100").unwrap();
+            at(&mut app, small + 140.0);
         }
     }
 

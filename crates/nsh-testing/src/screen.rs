@@ -20,6 +20,7 @@ use nsh_core::{
     element::{ClipboardItem, PropEnum},
     input::{HitArea, hit_area},
     keymap::Keystroke,
+    platform::Os,
 };
 
 use crate::selector::{Matcher, Selector, TextMatch};
@@ -298,9 +299,9 @@ pub struct Screen {
     /// `header_view`; `Some(false)` on desktop/web/TUI: mounts `header_view`
     /// and ignores `left`/`right`/`title`; `None`: platform unspecified).
     native_header: Option<bool>,
-    /// A `contentInset` that changes leaves the offset of a scroll view that
-    /// is not at its start alone (iOS).
-    keeps_offsets: bool,
+    /// The platform whose scroll views it models, which differ in where the
+    /// room `contentInset` keeps is; `None`: unspecified.
+    os: Option<Os>,
     /// The header items of each screen, from its options.
     headers: HashMap<NodeId, ScreenHeader>,
     /// Under a system bar: the text the bar shows as each screen's title
@@ -1846,7 +1847,7 @@ impl Screen {
             );
             let mut content = bounds.origin;
             if let Some(scroll) = &view.scroll {
-                content -= Point::new(scroll.x, scroll.y);
+                content -= self.content_offset(scroll);
             }
             let listed = view.kind.filter(|_| id != ROOT && self.on_screen(own));
             if let Some(kind) = listed {
@@ -1972,7 +1973,7 @@ impl Screen {
             };
             let mut content = bounds.origin;
             if let Some(scroll) = &view.scroll {
-                content -= Point::new(scroll.x, scroll.y);
+                content -= self.content_offset(scroll);
                 inner = if scroll.locked {
                     inner.within(bounds)
                 } else if inner.shows(&bounds) {
@@ -2093,10 +2094,9 @@ impl Screen {
         self.native_header = Some(native_header);
     }
 
-    /// Whether a scroll view away from its start keeps its offset when its
-    /// `contentInset` changes, as UIKit's do.
-    pub(crate) fn set_keeps_offsets(&mut self, keeps: bool) {
-        self.keeps_offsets = keeps;
+    /// Its scroll views are `os`'s.
+    pub(crate) fn set_os(&mut self, os: Os) {
+        self.os = Some(os);
     }
 
     /// The platform draws `bar` over its stacks' screens and places their
@@ -3932,7 +3932,7 @@ impl Screen {
             };
             origin += p.frame.origin + self.sticky_shift_of(parent);
             if let Some(scroll) = &p.scroll {
-                origin -= nsh_core::Point::new(scroll.x, scroll.y);
+                origin -= self.content_offset(scroll);
             }
             if p.kind == Some(ViewKind::Modal) {
                 break;
@@ -3979,7 +3979,7 @@ impl Screen {
                 .and_then(|parent| self.nodes.get(&parent))
                 .and_then(|parent| parent.scroll.as_ref())
         {
-            local += Point::new(scroll.x, scroll.y);
+            local += self.content_offset(scroll);
         }
         match self.transform(child) {
             Some(m) => unproject(&m, local),
@@ -4027,7 +4027,7 @@ impl Screen {
             return Some(at);
         };
         if let Some(scroll) = &outer.scroll {
-            at -= Point::new(scroll.x, scroll.y);
+            at -= self.content_offset(scroll);
         }
         self.point_in_root(parent, at)
     }
@@ -4742,10 +4742,10 @@ impl Screen {
         out
     }
 
-    /// The first and last offsets scroll view `id` rests at along its axis:
-    /// from the room `contentInset` keeps before its content to where the
-    /// content's end and the room after it are in the frame (unbounded
-    /// while the content's size is not known).
+    /// The first and last offsets scroll view `id` rests at along its axis,
+    /// as its platform counts them: from the room `contentInset` keeps before
+    /// its content to where the content's end and the room after it are in
+    /// the frame (unbounded while the content's size is not known).
     pub(crate) fn scroll_range(&self, id: NodeId) -> (Points, Points) {
         let Some(view) = self.nodes.get(&id) else {
             return Default::default();
@@ -4761,19 +4761,36 @@ impl Screen {
             let content = scroll.content.map(|c| c.height);
             (inset.top, inset.bottom, frame.height, content)
         };
-        // Not `-before`: that is `-0` without a `contentInset`.
-        let start = Points::ZERO - before;
-        let end = content.map_or(Points(f32::INFINITY), |c| c + after - viewport);
+        let (start, room) = match self.os {
+            // The room is padding in its scroll views, which count from there.
+            Some(Os::Android) => (Points::ZERO, before + after),
+            // The browser host keeps none.
+            Some(Os::Web) => (Points::ZERO, Points::ZERO),
+            // Not `-before`: that is `-0` without a `contentInset`.
+            _ => (Points::ZERO - before, after),
+        };
+        let end = content.map_or(Points(f32::INFINITY), |c| c + room - viewport);
         (start, end.max(start))
+    }
+
+    /// The point of its content that `scroll` shows at its top left corner:
+    /// its offset, less the room Android counts in that.
+    fn content_offset(&self, scroll: &Scroll) -> Point<Points> {
+        let offset = Point::new(scroll.x, scroll.y);
+        if self.os != Some(Os::Android) {
+            return offset;
+        }
+        let room = scroll.behavior.content_inset;
+        offset - Point::new(room.left, room.top)
     }
 
     /// Scroll view `id`'s `contentInset` changed, its first offset having
     /// been `was`. One at its start stays there; any other, a pulled one
     /// included, stays as far from it as it was, its content moving with the
-    /// room before it, or keeps its offset ([`Screen::set_keeps_offsets`]).
+    /// room before it, or keeps its offset, as UIKit's do.
     fn start_moved(&mut self, id: NodeId, was: Points) {
         let (start, _) = self.scroll_range(id);
-        let keeps = self.keeps_offsets;
+        let keeps = self.os == Some(Os::Ios);
         if start != was
             && let Some(scroll) = self.scroll_mut(id)
         {
@@ -5930,9 +5947,9 @@ mod tests {
                 ..Default::default()
             }),
         };
-        for (keeps, then) in [(false, -110.0), (true, -60.0)] {
+        for (os, then) in [(Os::MacOs, -110.0), (Os::Ios, -60.0)] {
             let mut screen = Screen::default();
-            screen.set_keeps_offsets(keeps);
+            screen.set_os(os);
             screen.apply(&batch(vec![
                 create(2, ViewKind::Scroll),
                 frame(2, 0.0, 0.0, 390.0, 800.0),
