@@ -522,7 +522,7 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeCopy(
     // SAFETY: Java passes its live handles, on the UI thread.
     let (area, host) = unsafe { (area(handle), crate::host::host(host)) };
     host.control()
-        .and_then(|control| control.selection_copy(id as NodeId, &area.model))
+        .and_then(|control| control.selection_copy(id as nsh_core::NodeId, &area.model))
         .and_then(|(text, _)| env.new_string(text).ok())
         .map_or(std::ptr::null_mut(), |s| s.into_raw())
 }
@@ -538,7 +538,7 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeSelectedAll(
 ) {
     // SAFETY: Java passes its live handle.
     if let Some(control) = unsafe { crate::host::host(host) }.control() {
-        control.selected_all(id as NodeId);
+        control.selected_all(id as nsh_core::NodeId);
     }
 }
 
