@@ -26,8 +26,8 @@ The module can be imported on every platform:
 | Platform | `checkForUpdate` | `downloadUpdate`, `installAndRestart`, `installOnQuit` | Packages |
 | --- | --- | --- | --- |
 | macOS, Windows, Linux (packaged) | Checks the source | Download and replace the app | Check, download, `restartToPackage` restarts into it |
-| Android (packaged `.apk`) | Checks the source (`android-<arch>`, falling back to `android`) | `downloadUpdate` and `installAndRestart` download, verify and open the system APK installer (`installOnQuit` rejects) | Check and download; the package runs from the next start |
-| iOS, Android (`.aab` / `--link`) | Checks the source; `url` is the store link (`nsh update-manifest --link`) | Reject: send the user to `url` | Check and download; the package runs from the next start |
+| Android (packaged `.apk`) | Checks the source (`android-<arch>`, falling back to `android`) | `downloadUpdate` and `installAndRestart` download, verify and open the system APK installer (`installOnQuit` rejects) | Check, download, `restartToPackage` runs it in the app's place |
+| iOS, Android (`.aab` / `--link`) | Checks the source; `url` is the store link (`nsh update-manifest --link`) | Reject: send the user to `url` | Check, download, `restartToPackage` runs it in the app's place |
 | Web, development runs, apps without `"updater"` | Resolves `null` | Reject | `checkForPackage` resolves `null`, `runningPackage()` is `null`, `shellInfo()` has no `version` |
 
 It needs no capability: `capabilities.network` does not apply, since the app's code cannot choose where these requests
@@ -288,10 +288,12 @@ leaves nothing behind).
 function restartToPackage(): Promise<void>;
 ```
 
-On macOS, Windows and Linux, this restarts the app into the downloaded package as `Application.restart()` does.
-The promise settles only on failure. With the updater enabled, a missing package gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`.
-Call `downloadPackage()` first. On iOS and Android, a downloaded package runs at the next start and this call rejects
-with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
+Restarts the app into the downloaded package. This run ends as when the user quits the app, so the promise settles only
+on failure. On macOS, Windows and Linux the app starts again as `Application.restart()` does. On iOS and Android, where
+an app cannot start itself, the package takes this run's place in the same process and view: the app begins at its first
+screen, what it stored stays and what it only had in memory is gone. The first run is a [trial](#at-the-next-start)
+either way. With the updater enabled, a missing package gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`: call `downloadPackage()`
+first.
 
 ### runningPackage
 
@@ -341,8 +343,8 @@ import { checkForPackage, downloadPackage, restartToPackage } from "nsh/updater"
 const found = await checkForPackage();
 if (found) {
   await downloadPackage();
-  // Desktop: restart now. iOS and Android: it runs from the next start.
-  await restartToPackage().catch(() => {});
+  // It runs from the next start. Restart into it now, once the user says so:
+  await restartToPackage();
 }
 ```
 

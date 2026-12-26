@@ -334,6 +334,10 @@ pub struct Bundle {
     /// Path to a sibling `bundle.js.map` recorded by [`Bundle::read_trusted`]
     /// and read lazily only if stack trace symbolication needs it.
     pub(crate) source_map_path: Option<std::path::PathBuf>,
+    /// The file [`Bundle::read_trusted`] read the code from, which
+    /// [`updates::Launcher`] reads again.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    pub(crate) path: Option<std::path::PathBuf>,
     /// What the code may do.
     pub policy: Policy,
     /// What relative request URLs resolve against (the page's URL on the
@@ -393,6 +397,12 @@ pub struct Bundle {
     /// ([`host_profile()`]) runs none of its code and reports why.
     #[cfg(feature = "js-core")]
     pub(crate) requirements: Option<Arc<nsh_package::Requirements>>,
+    /// What launches the app again ([`Bundle::launcher`]).
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    pub(crate) launcher: Option<Arc<updates::Launcher>>,
+    /// What runs the app's launcher in this bundle's place
+    /// ([`Bundle::with_relaunch`]).
+    relaunch: Option<Relaunch>,
     #[cfg(feature = "js-core")]
     coverage: Option<CoverageSink>,
 }
@@ -586,6 +596,16 @@ impl Policy {
     }
 }
 
+/// [`Bundle::with_relaunch`].
+#[derive(Clone)]
+struct Relaunch(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Relaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Relaunch")
+    }
+}
+
 /// The code of a bundle.
 #[derive(Debug, Clone)]
 pub enum BundleCode {
@@ -616,6 +636,8 @@ impl Bundle {
             code: BundleCode::Bytecode(bytes),
             source_map: None,
             source_map_path: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
             policy: Policy::default(),
@@ -635,6 +657,9 @@ impl Bundle {
             unloaded_extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             requirements: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            launcher: None,
+            relaunch: None,
         }
     }
 
@@ -644,6 +669,8 @@ impl Bundle {
             code: BundleCode::Source(code),
             source_map: None,
             source_map_path: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
             policy: Policy::default(),
@@ -663,6 +690,9 @@ impl Bundle {
             unloaded_extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             requirements: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            launcher: None,
+            relaunch: None,
         }
     }
 
@@ -750,6 +780,27 @@ impl Bundle {
     pub fn with_base_url(mut self, url: impl Into<Arc<str>>) -> Self {
         self.base_url = Some(url.into());
         self
+    }
+
+    /// How the platform's view runs its launcher again in this app's place,
+    /// for a platform whose apps cannot start themselves again (iOS,
+    /// Android): called on the main thread for `restartToPackage`, it stops
+    /// this app's engine first and then picks what runs, as the updates of a
+    /// running app are its engine's. Without it a downloaded package runs
+    /// from the app's next start.
+    #[doc(hidden)]
+    pub fn with_relaunch(mut self, relaunch: impl Fn() + Send + Sync + 'static) -> Self {
+        self.relaunch = Some(Relaunch(Arc::new(relaunch)));
+        self
+    }
+
+    /// What picked this bundle ([`updates::launch`]), to pick again in the
+    /// same process; `None` when the app takes no updates or its shipped
+    /// bundle came from no file.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[doc(hidden)]
+    pub fn launcher(&self) -> Option<Arc<updates::Launcher>> {
+        self.launcher.clone()
     }
 
     /// Replaces the policy.
@@ -850,6 +901,10 @@ impl Bundle {
         bundle.system_paths.plugin_dir = nsh_core::access::canonicalize(path)?
             .parent()
             .map(std::path::Path::to_path_buf);
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        {
+            bundle.path = Some(path.to_owned());
+        }
         Ok(bundle)
     }
 }
@@ -1253,6 +1308,8 @@ struct UpdaterOverNetwork {
     config: Option<Arc<[u8]>>,
     /// [`Bundle::package`].
     running: Option<Arc<PackageInfo>>,
+    /// [`Bundle::with_relaunch`].
+    relaunch: Option<Relaunch>,
     /// The run's extensions ([`ExtensionStates`]).
     extensions: ExtensionStates,
     /// [`Bundle::policy`]: what an extension may declare at most.
@@ -1327,6 +1384,7 @@ impl UpdaterOverNetwork {
             assets,
             config: bundle.updater_config.clone(),
             running: bundle.package.clone(),
+            relaunch: bundle.relaunch.clone(),
             extensions,
             policy: Some(bundle.policy.clone()),
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -1346,6 +1404,7 @@ impl UpdaterOverNetwork {
             assets: Some(assets?),
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             // A Rust app takes no packages of its code.
@@ -1388,6 +1447,10 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
 
     fn runs_packages(&self) -> bool {
         cfg!(all(feature = "js-core", not(target_arch = "wasm32")))
+    }
+
+    fn relaunch(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.relaunch.as_ref().map(|relaunch| relaunch.0.clone())
     }
 
     #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -8363,6 +8426,7 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -8418,6 +8482,7 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -8692,6 +8757,7 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]

@@ -12,8 +12,9 @@
 //! Packages (`checkForPackage`, `downloadPackage`, `restartToPackage`,
 //! `runningPackage`): a newer build of the app's code, signed and verified
 //! against the roots in `nsh.json`, which the app's launcher runs at its
-//! next start (`nsh_engine::updates`). They update the code on every
-//! platform with a launcher that runs them, iOS and Android included.
+//! next start (`nsh_engine::updates`), or at once after `restartToPackage`.
+//! They update the code on every platform with a launcher that runs them,
+//! iOS and Android included.
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
 use std::{
@@ -182,6 +183,16 @@ pub trait UpdaterHost: Send + Sync + 'static {
     ) -> Result<PackageVersion, String> {
         let _ = (file, updates, id, roots, newer_than);
         Err("this host runs no extensions".into())
+    }
+
+    /// Runs the app's launcher again in this process, in place of the
+    /// running app: what `restartToPackage` calls, on the platform's main
+    /// thread, where an app cannot start itself again (iOS, Android). It
+    /// stops this engine, then runs what a start would. `None` (the
+    /// default): a downloaded package runs from the app's next start.
+    #[doc(hidden)]
+    fn relaunch(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        None
     }
 
     /// What the app offers the packages it runs (its runtime, the Rust nshm
@@ -557,12 +568,14 @@ impl Updater {
         Later::new(native::download_package(sys, on_progress))
     }
 
-    /// Restarts the app into the downloaded package as
-    /// `Application.restart()` does: this run quits and the app starts
-    /// again, so the promise settles only on failure. With the updater
-    /// enabled, rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no
-    /// downloaded package. On iOS and Android, a downloaded package runs at
-    /// the next start and this call rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
+    /// Restarts the app into the downloaded package: this run ends as when
+    /// the user quits the app, then the package's starts, so the promise
+    /// settles only on failure. On desktops the app starts again as
+    /// `Application.restart()` does. On iOS and Android, where an app cannot
+    /// start itself, the package takes this run's place in the same process
+    /// and view: the app's state is gone, what it stored stays, and it
+    /// begins at its first screen. With the updater enabled, rejects with
+    /// `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no downloaded package.
     pub(crate) fn restart_to_package(sys: System) -> Later<()> {
         Later::new(native::restart_to_package(sys))
     }
@@ -2289,7 +2302,7 @@ mod native {
         if !downloaded {
             return Err(not_downloaded("downloadPackage"));
         }
-        restart_into_package().await
+        restart_into_package(&sys).await
     }
 
     /// Where installed extensions are under the app's updates directory, as
@@ -2482,14 +2495,37 @@ mod native {
         result
     }
 
-    /// As `Application.restart()`: the app's launcher runs the package
-    /// when it starts again.
+    /// Ends this run and starts the app's launcher, which runs the package:
+    /// in this process where the host has a way ([`UpdaterHost::relaunch`]),
+    /// else as `Application.restart()`.
+    async fn restart_into_package(sys: &System) -> Result<(), JsError> {
+        let Some(relaunch) = sys.updater.as_ref().and_then(|host| host.relaunch()) else {
+            return restart_app().await;
+        };
+        // The main thread gets to this after the engine's turn. Another app
+        // may have replaced this one by then, which dropped this future.
+        let running = Arc::new(());
+        let run = Arc::downgrade(&running);
+        crate::element::run_on_main_thread(move || {
+            if run.strong_count() > 0 {
+                relaunch();
+            }
+        })
+        .await
+        .map_err(|err| JsError::Error(format!("cannot restart into the package: {err}")))?;
+        // It stopped this engine.
+        std::future::pending::<()>().await;
+        drop(running);
+        Ok(())
+    }
+
+    /// As `Application.restart()`.
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows
     ))]
-    async fn restart_into_package() -> Result<(), JsError> {
+    async fn restart_app() -> Result<(), JsError> {
         crate::element::desktop::restart();
         std::future::pending().await
     }
@@ -2499,9 +2535,9 @@ mod native {
         target_os = "macos",
         windows
     )))]
-    async fn restart_into_package() -> Result<(), JsError> {
+    async fn restart_app() -> Result<(), JsError> {
         Err(JsError::Error(
-            "an app cannot restart itself here: the package runs from the app's next start".into(),
+            "this app cannot restart itself: the package runs from its next start".into(),
         )
         .with_code(codes::UNAVAILABLE))
     }
