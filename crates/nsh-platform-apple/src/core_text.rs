@@ -1055,6 +1055,36 @@ pub fn trimmed_line_width(line: &CTLine) -> CGFloat {
     w - unsafe { line.trailing_whitespace_width() }
 }
 
+/// `line` cut to `width` with `token` where `CTLineCreateTruncatedLine` cuts
+/// it, but never drawn wider than `width`. CoreText looks for the cut as if
+/// the text ended there, where the system font sets a fullwidth mark (`，`,
+/// `。`) of a Chinese or Japanese text half as wide, then draws the mark
+/// whole before the token: the cut moves back until the line fits with it.
+pub fn truncated_line(
+    line: &CTLine,
+    width: CGFloat,
+    kind: objc2_core_text::CTLineTruncationType,
+    token: &CTLine,
+) -> Option<CFRetained<CTLine>> {
+    let mut limit = width;
+    // SAFETY: valid lines.
+    let mut cut = unsafe { line.truncated_line(limit, kind, Some(token)) }?;
+    loop {
+        let over = trimmed_line_width(&cut) - width;
+        if over <= 0.01 {
+            return Some(cut);
+        }
+        // At least a point at a time, so it takes few steps.
+        limit -= over.max(1.0);
+        // SAFETY: valid lines.
+        match unsafe { line.truncated_line(limit, kind, Some(token)) } {
+            Some(shorter) => cut = shorter,
+            // Too narrow for the token alone.
+            None => return Some(cut),
+        }
+    }
+}
+
 /// Whether a last line starting at `start` is cut in `Tail` mode right before
 /// another paragraph: the case where `clamped_last_line` draws that paragraph
 /// (without trailing whitespace) followed by an ellipsis rather than cutting
@@ -1130,11 +1160,9 @@ pub fn clamped_last_line(
         let Some(kind) = kind else {
             return Some(rest);
         };
-        // SAFETY: valid line and token index.
-        return unsafe {
-            let token = ellipsis_token(source, attr_index);
-            rest.truncated_line(width, kind, Some(&token))
-        };
+        // SAFETY: valid token index.
+        let token = unsafe { ellipsis_token(source, attr_index) };
+        return truncated_line(&rest, width, kind, &token);
     }
 
     let mut trim_end = seg_end;
@@ -1167,9 +1195,7 @@ pub fn clamped_last_line(
             ellipsis_token(source, idx),
         )
     };
-    // SAFETY: valid line and token.
-    if let Some(cut) =
-        unsafe { base.truncated_line(width, CTLineTruncationType::End, Some(&token)) }
+    if let Some(cut) = truncated_line(&base, width, CTLineTruncationType::End, &token)
         && line_has_ellipsis_token(&cut)
     {
         return Some(cut);
@@ -1248,12 +1274,7 @@ pub fn clamped_last_line(
     if jw <= width {
         return Some(joined);
     }
-    // SAFETY: valid line and token.
-    unsafe {
-        joined
-            .truncated_line(width, CTLineTruncationType::End, Some(&token))
-            .or(Some(joined))
-    }
+    truncated_line(&joined, width, CTLineTruncationType::End, &token).or(Some(joined))
 }
 
 /// A strong right-to-left character (Hebrew, Arabic and the scripts near
@@ -2762,6 +2783,63 @@ mod tests {
             at_word_end >= 20 && inside >= 20,
             "{at_word_end} cuts at a word's end, {inside} inside one: the widths prove nothing"
         );
+    }
+
+    /// A line cut after a fullwidth mark is not drawn past its width, and
+    /// still shows every character that fits.
+    #[test]
+    fn a_line_cut_after_a_fullwidth_mark_fits_its_width() {
+        use objc2_core_text::{CTLineTruncationType, kCTLanguageAttributeName};
+
+        // In Chinese whatever the machine's language is: the marks are as
+        // wide everywhere in an English text.
+        let chinese = CFString::from_static_str("zh-Hans");
+        let line = |text: &str| {
+            let attr = attributed(text);
+            let whole = CFRange {
+                location: 0,
+                length: attr.length(),
+            };
+            // SAFETY: valid attributed string and range; a font and a
+            // language for their keys.
+            unsafe {
+                let s = Some(&*attr);
+                let font = system_font();
+                for (key, value) in [
+                    (kCTFontAttributeName, font.as_ref()),
+                    (kCTLanguageAttributeName, chinese.as_ref()),
+                ] {
+                    CFMutableAttributedString::set_attribute(s, whole, Some(key), Some(value));
+                }
+                CTLine::with_attributed_string(&attr)
+            }
+        };
+        let rest = line("收到，谢谢。你的帮助：我们明天见！");
+        let token = line("\u{2026}");
+        for kind in [
+            CTLineTruncationType::End,
+            CTLineTruncationType::Start,
+            CTLineTruncationType::Middle,
+        ] {
+            for quarter in 60..1000 {
+                let width = f64::from(quarter) / 4.0;
+                // Too narrow for the token: no line.
+                let Some(shown) = truncated_line(&rest, width, kind, &token) else {
+                    continue;
+                };
+                let drawn = trimmed_line_width(&shown);
+                assert!(drawn <= width + 0.01, "{kind:?}: {drawn}pt in {width}pt");
+            }
+        }
+        // Without room for the whole mark, the two characters before it stay.
+        let without_mark = trimmed_line_width(&line("收到\u{2026}"));
+        let with_mark = trimmed_line_width(&line("收到，\u{2026}"));
+        for (width, glyphs) in [(without_mark, 3), (with_mark - 0.25, 3), (with_mark, 4)] {
+            let shown = truncated_line(&rest, width + 0.01, CTLineTruncationType::End, &token)
+                .expect("wider than the token");
+            // SAFETY: valid line.
+            assert_eq!(unsafe { shown.glyph_count() }, glyphs, "{width}pt");
+        }
     }
 
     #[test]
