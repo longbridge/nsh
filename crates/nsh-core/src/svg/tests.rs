@@ -751,8 +751,8 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
 
 #[test]
 fn svg_safety_text_reference_spelling_matches_usvg() {
-    // usvg takes `xlink:href` before `href`, and its IRI parser ignores spaces
-    // around the `#id`. The walk must resolve the same references, or 100 uses
+    // usvg takes `href` before `xlink:href`, whatever their order, and its IRI
+    // parser ignores spaces around the `#id`. The walk must resolve the same references, or 100 uses
     // of a 1000-character text lay out 100 000 characters uncounted.
     let text = "a".repeat(1000);
     let doc = |uses: &str| {
@@ -763,7 +763,8 @@ fn svg_safety_text_reference_spelling_matches_usvg() {
     for uses in [
         r##"<use href=" #t"/>"##.repeat(100),
         r##"<use href="#t "/>"##.repeat(100),
-        r##"<use href="#e" xlink:href="#t"/>"##.repeat(100),
+        r##"<use href="#t" xlink:href="#e"/>"##.repeat(100),
+        r##"<use xlink:href="#e" href="#t"/>"##.repeat(100),
     ] {
         assert_eq!(size(doc(&uses).as_bytes()), Err(Error::TooMuchText));
     }
@@ -780,6 +781,31 @@ fn svg_safety_text_tref_does_not_stop_at_a_cycle() {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><g id="A">{text}<text x="0" y="9"><tref href="#A"/></text></g></defs>{uses}</svg>"##
     );
     assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+}
+
+#[test]
+fn svg_safety_text_in_a_cycle_is_bounded() {
+    // `a` leads to `b` and `b` back to `a`. What is counted for `b` inside `a`
+    // stops at `a`; that is not what `b` lays out where it is used itself.
+    let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(1000));
+    let b = r##"<g id="b"><use href="#a"/></g>"##;
+    for a in [
+        format!(
+            r##"<filter id="f"><feImage href="#b"/></filter><g id="a">{text}<rect filter="url(#f)"/></g>"##
+        ),
+        format!(
+            r##"<mask id="m"><use href="#b"/></mask><g id="a">{text}<rect mask="url(#m)"/></g>"##
+        ),
+        format!(
+            r##"<clipPath id="c"><use href="#b"/></clipPath><g id="a">{text}<rect clip-path="url(#c)"/></g>"##
+        ),
+    ] {
+        let doc = format!(
+            r##"{OPEN}<defs>{a}{b}</defs><use href="#a"/>{}</svg>"##,
+            r##"<use href="#b"/>"##.repeat(100)
+        );
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{a}");
+    }
 }
 
 #[test]
