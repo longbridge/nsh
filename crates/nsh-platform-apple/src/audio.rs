@@ -1557,7 +1557,12 @@ mod tests {
         let speaker = Speaker::default();
         // No output device here.
         speaker.sounds.loads().engine_asked = true;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while HEARD.lock().unwrap().len() < 4 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a load never answered"
+            );
             match commands.recv_timeout(Duration::from_millis(20)) {
                 Ok(next) => command(&speaker, &engine.control(), &next, None),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}

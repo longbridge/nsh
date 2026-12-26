@@ -64,6 +64,8 @@ use crate::{
     view::{NshView, ViewState},
 };
 
+pub(crate) mod stated;
+
 /// Reads `asset:/…` files for the engine (fonts), on the engine thread.
 pub(crate) struct AssetReader(pub(crate) Option<AssetBase>);
 
@@ -253,11 +255,6 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
     }
 }
 
-/// The most a still image takes decoded, at 4 bytes a pixel: over a photo
-/// of 200 megapixels. A file tells its size in a few bytes, and GDK makes
-/// all of it.
-const MAX_STILL_BYTES: u64 = 1 << 30;
-
 /// Decodes an encoded image at `target` (any thread): SVG with the shared
 /// rasterizer, GIF and WebP with the `image` crate (every frame of
 /// animations; WebP with the feature `webp`), an image that shrinks with
@@ -276,11 +273,8 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             Err(e) => log::debug!("image: not decoded as an animation: {e}"),
         }
     }
-    if let Some(Natural::Pixels(w, h)) = target.natural.or_else(|| Natural::of(bytes))
-        && u64::from(w).saturating_mul(u64::from(h)) > MAX_STILL_BYTES / 4
-    {
-        return Err(format!("an image of {w} × {h} pixels is too large"));
-    }
+    // Of these bytes: `target` may remember what the URL gave before.
+    stated::check(bytes)?;
     let shrinks = matches!(target.natural, Some(Natural::Pixels(w, h)) if longest < w.max(h));
     if shrinks && let Ok(image) = image::load_from_memory(bytes) {
         let (w, h) = (image.width(), image.height());
@@ -2108,8 +2102,14 @@ mod tests {
             png.extend([8, 2, 0, 0, 0]);
             png
         };
-        // Shown at its own size, small, and with its size not known yet.
-        for natural in [Some(Natural::Pixels(65_535, 65_535)), None] {
+        // Its size known, not known yet, and remembered of what its URL gave
+        // before: a small image, an SVG.
+        for natural in [
+            Some(Natural::Pixels(65_535, 65_535)),
+            None,
+            Some(Natural::Pixels(10, 10)),
+            Some(Natural::Vector(size(Points(10.0), Points(10.0)))),
+        ] {
             for longest in [200, 65_535] {
                 let target = Target {
                     natural,

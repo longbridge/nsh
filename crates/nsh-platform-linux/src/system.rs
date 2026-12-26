@@ -1872,7 +1872,7 @@ fn set_clipboard_image(uri: &str) {
         log::warn!("Clipboard.writeImage: not a base64 data: URI");
         return;
     };
-    match gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
+    match crate::image::stated::texture(&bytes) {
         Ok(texture) => {
             if let Some(display) = gdk::Display::default() {
                 display.clipboard().set_texture(&texture);

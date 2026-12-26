@@ -678,6 +678,8 @@ mod tests {
             decode(bytes, ImageFormat::Gif, 64, true, rgba).map(|d| d.unwrap().natural)
         };
         assert_eq!(read(&claims(1, 1)), Ok((1, 1)));
+        // 400 MB, which the decoder's own limit lets through.
+        assert!(read(&claims(10_000, 1)).is_err());
         // 16 GiB each: of the canvas, and of a frame over a small one.
         assert!(read(&claims(u16::MAX, 1)).is_err());
         assert!(read(&claims(1, u16::MAX)).is_err());
@@ -685,6 +687,38 @@ mod tests {
         let mut strip = claims(64, 1);
         strip[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
         assert_eq!(read(&strip), Ok((65_535, 64)));
+    }
+
+    #[cfg(feature = "animation")]
+    #[test]
+    fn a_webp_canvas_too_large_is_refused_before_it_is_made() {
+        // A frame of 16 × 16 pixels on a canvas `side` a side.
+        let webp = |side: u32| {
+            let mut still = Vec::new();
+            image::codecs::webp::WebPEncoder::new_lossless(&mut still)
+                .encode(&[255; 16 * 16 * 4], 16, 16, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            let chunk = |name: &[u8], body: &[u8]| {
+                [name, &(body.len() as u32).to_le_bytes(), body].concat()
+            };
+            let side = &(side - 1).to_le_bytes()[..3];
+            let frame = [
+                &[0, 0, 0, 0, 0, 0, 15, 0, 0, 15, 0, 0, 100, 0, 0, 0],
+                &still[12..],
+            ];
+            let body = [
+                b"WEBP".to_vec(),
+                chunk(b"VP8X", &[&[2, 0, 0, 0], side, side].concat()),
+                chunk(b"ANIM", &[0; 6]),
+                chunk(b"ANMF", &frame.concat()),
+            ];
+            chunk(b"RIFF", &body.concat())
+        };
+        let read = |side| {
+            decode(&webp(side), ImageFormat::WebP, 64, true, rgba).map(|d| d.unwrap().natural)
+        };
+        assert_eq!(read(32), Ok((32, 32)));
+        assert!(read(10_000).is_err());
     }
 
     #[test]
