@@ -6,6 +6,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+use dispatch2::MainThreadBound;
 use nsh_engine::{App, AppError, AppErrorKind, Bundle, Root};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_core_foundation::CGRect;
@@ -27,6 +28,12 @@ pub(crate) struct Inner {
     /// Hosts the surface and, in development, overlays above it.
     pub(crate) container: Retained<UIView>,
     state: RefCell<State>,
+    /// This view, for the app's launcher to run in it again
+    /// ([`Inner::relaunch`]). After `state`: the engine's thread, which
+    /// shares it, has ended when the last of it goes, here on the main
+    /// thread.
+    #[cfg_attr(not(feature = "js"), allow(dead_code))]
+    this: std::sync::Arc<MainThreadBound<Weak<Inner>>>,
 }
 
 /// Receives the app's errors as text.
@@ -63,8 +70,9 @@ impl AppView {
         );
         crate::register_app_components(&options.components);
         AppView {
-            inner: Rc::new(Inner {
+            inner: Rc::new_cyclic(|this| Inner {
                 container,
+                this: std::sync::Arc::new(MainThreadBound::new(this.clone(), mtm)),
                 state: RefCell::new(State {
                     surface: None,
                     options,
@@ -97,6 +105,14 @@ impl AppView {
     /// the running app.
     pub fn run(&self, root: Root) {
         Inner::load(&self.inner, App::Rust(root));
+    }
+
+    /// Stops the running app. The app's launcher picks what runs next only
+    /// after it: the updates are the running app's until then, as its trial
+    /// ends with its engine and its package's files may go.
+    #[cfg(feature = "js")]
+    pub(crate) fn stop(&self) {
+        self.inner.stop();
     }
 
     /// Hands `url`, a link the system opened the standalone app with, to
@@ -378,7 +394,50 @@ impl Inner {
         }
     }
 
+    /// [`AppView::stop`].
+    #[cfg(feature = "js")]
+    fn stop(&self) {
+        self.reconfigure(|_| {});
+    }
+
+    /// Runs what the app's launcher picks now in place of the running app
+    /// (`restartToPackage`).
+    #[cfg(feature = "js")]
+    fn relaunch(this: &Rc<Inner>, launcher: &nsh_engine::updates::Launcher) {
+        this.stop();
+        let launch = match launcher.launch() {
+            Ok(launch) => launch,
+            Err(err) => {
+                let message = format!("cannot read the app's bundle again: {err}");
+                log::error!("{message}");
+                let error = AppError::new(AppErrorKind::Load, &message);
+                return Rc::clone(this).report(&error);
+            }
+        };
+        this.reconfigure(|options| {
+            options.asset_base = Some(crate::AssetBase::Directory(launch.assets));
+        });
+        Inner::load(this, App::Js(launch.bundle));
+    }
+
     pub(crate) fn load(this: &Rc<Inner>, app: App) {
+        // A launched app can be launched again in this view.
+        #[cfg(feature = "js")]
+        let app = match app {
+            App::Js(bundle) => App::Js(match bundle.launcher() {
+                Some(launcher) => {
+                    let view = this.this.clone();
+                    bundle.with_relaunch(move || {
+                        let mtm = MainThreadMarker::new().expect("called on the main thread");
+                        if let Some(view) = view.get(mtm).upgrade() {
+                            Inner::relaunch(&view, &launcher);
+                        }
+                    })
+                }
+                None => bundle,
+            }),
+            app => app,
+        };
         let mut state = this.state.borrow_mut();
         if let Some(surface) = &state.surface {
             return surface.reload(app);

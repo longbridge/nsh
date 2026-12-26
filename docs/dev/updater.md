@@ -132,8 +132,8 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    process crash tells nothing, nor does an engine or a main thread that hangs (the task never runs), so the file
    stays and the next launch goes back.
 7. With the updater enabled, `restartToPackage` rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no
-   `next.nshpkg`. With a package ready, it restarts as `Application.restart()` on the desktop. iOS and Android
-   reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and the package runs at the next cold start.
+   `next.nshpkg`. With a package ready, it restarts as `Application.restart()` on the desktop. On iOS and Android the
+   platform's view launches again in place (Decisions, **Restarting in place**).
 
 A package runs as the installed app: the shipped app's id (a package of another id is refused), URL schemes,
 trusted paths and update configuration (`Bundle::updater_config`: `nsh/updater` reads the shipped
@@ -201,6 +201,26 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is
   checked before the swap; after it the app is the new one, whether or not it starts.
+- **Restarting in place** is `restartToPackage` on iOS and Android, where no app can start itself again. The view runs
+  its launcher once more in the same process, and what the desktops get from one process ending before the next starts
+  comes from the order:
+  1. The view stops the running engine: the quit listeners run, storage is written, its thread is joined
+     (`Engine`'s `Drop`). Stopped on purpose, a package on trial has passed it and becomes `current.nshpkg`.
+  2. Only then the launcher picks what runs (`updates::launch`, `package_to_run`), so `next.nshpkg` gets a trial of its
+     own. Picked first, the launch would take the running trial for a crash and delete it, and the engine stopped after
+     it would accept the new package's file, untried, under the old one's receipt. The launch also removes the
+     extracted assets the old engine reads. For the same reason the embedding API's `nsh_app_load_bundle` and
+     `NshView.loadAssetBundle` stop a running app before they pick.
+  3. The view loads it, as when any app replaces another there: a new engine, a new VM, the links and notifications
+     that arrive go to it.
+
+  The core asks for it through `UpdaterHost::relaunch`, which the engine has from the bundle (`Bundle::with_relaunch`,
+  set by the view that loads it) and calls as a main-thread task. A task that comes after its app was replaced does
+  nothing. iOS launches again from what `updates::launch` got (`updates::Launcher`: the shipped bundle's file is read
+  again, its policy kept), Android from the APK's directory (`NshView.relaunch`). A host that launched nothing, such as
+  a development host, has none, and `restartToPackage` rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. What is the process's stays:
+  linked nshm keep their statics, as when a view loads another app. Until the new app's first frame the view shows its
+  background.
 - **Installing on quit** stages now and swaps at exit, rather than doing the whole install at exit: everything that can
   refuse the update (the archive, the id, the executable, `codesign`) refuses while the app can still say so, and
   quitting only renames, so it adds no visible delay. The swap runs in the runner after its run loop returns, not in a
@@ -253,5 +273,6 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   app's code update on every native platform.
 - Android does not support `installOnQuit` (the system package installer requires interactive confirmation) or zstd
   delta patches for signed APKs.
-- No in-process reload into a downloaded package: it runs from the next start (`restartToPackage` on the desktop).
+- A package that fails after a restart in place leaves the view as a failed start does: the app goes back at its next
+  start, not at once.
 - Downgrades are refused by the version check; a signed manifest of an older version is therefore harmless.

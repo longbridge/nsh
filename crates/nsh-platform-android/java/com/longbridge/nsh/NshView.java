@@ -210,6 +210,8 @@ public class NshView extends FrameLayout {
     private volatile File[] extensionAssets;
     /** The same of the extensions the app installed while it runs, which come first; or null. */
     private volatile File[] installedExtensionAssets;
+    /** The directory of the APK whose app {@link #loadAssetBundle} launched last, for {@link #relaunch}. */
+    private String launched;
     private TextView status;
     private View errorView;
 
@@ -594,6 +596,7 @@ public class NshView extends FrameLayout {
      * @return false (reported to the error listener) if it cannot be read
      */
     public boolean loadAssetBundle(String dir) {
+        launched = dir;
         try {
             byte[] code = Net.readAll(getContext().getAssets().open(dir + "/bundle.nshc"));
             // Null when the app declares no capabilities / has no id.
@@ -618,6 +621,15 @@ public class NshView extends FrameLayout {
             reportLoadError("cannot read the app bundle: " + e);
             return false;
         }
+    }
+
+    /**
+     * Launches the app {@link #loadAssetBundle} runs again, in its place: its {@code restartToPackage}. Called by native
+     * code in a function that app ran on the UI thread, so no other app has been loaded since.
+     */
+    @SuppressWarnings("unused") // by native code
+    void relaunch() {
+        loadAssetBundle(launched);
     }
 
     /**

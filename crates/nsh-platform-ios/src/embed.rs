@@ -152,7 +152,7 @@ pub unsafe extern "C" fn nsh_app_load_bundle(app: *mut NshApp, path: *const c_ch
         };
         let bundle = read.map_err(|err| format!("cannot read bundle {}: {err}", path.display()))?;
         let dir = path.parent().unwrap_or(Path::new(""));
-        let (bundle, assets) = launch(bundle, dir, app.view.support_dir().as_deref());
+        let (bundle, assets) = launch(&app.view, bundle, dir);
         app.view.set_asset_base(Some(AssetBase::Directory(assets)));
         app.view.load(bundle);
         Ok(())
@@ -163,13 +163,18 @@ pub unsafe extern "C" fn nsh_app_load_bundle(app: *mut NshApp, path: *const c_ch
 /// updater configuration (`assets/nsh-updater.json`), the packaged apps'
 /// launcher picks a newer signed package it downloaded
 /// (`nsh_engine::updates::launch`: next, trying, current, on trial until it
-/// proves healthy); otherwise the bundle and `dir/assets`, as before.
-fn launch(bundle: Bundle, dir: &Path, support_dir: Option<&Path>) -> (Bundle, std::path::PathBuf) {
+/// proves healthy); otherwise the bundle and `dir/assets`, as before. The
+/// app running in `view` stops before the launcher picks
+/// ([`AppView::stop`]).
+fn launch(view: &AppView, bundle: Bundle, dir: &Path) -> (Bundle, std::path::PathBuf) {
     let assets = dir.join("assets");
     if !assets.join("nsh-updater.json").is_file() {
         return (bundle, assets);
     }
-    let launch = nsh_engine::updates::launch(bundle, dir, support_dir, &crate::host_profile());
+    view.stop();
+    let support_dir = view.support_dir();
+    let launch =
+        nsh_engine::updates::launch(bundle, dir, support_dir.as_deref(), &crate::host_profile());
     (launch.bundle, launch.assets)
 }
 

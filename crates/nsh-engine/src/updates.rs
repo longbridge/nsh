@@ -208,6 +208,10 @@ pub fn launch(
         shipped.system_paths.installed_assets = Some(assets.clone());
     }
     let access = access(config.as_deref(), support_dir, resources);
+    let launcher = config
+        .is_some()
+        .then(|| Launcher::of(&mut shipped, resources, support_dir, host))
+        .flatten();
     let mut launch = match run_package(&mut shipped, config, support_dir, host, access) {
         Some(run) => Launch {
             bundle: run.bundle,
@@ -250,7 +254,61 @@ pub fn launch(
             trial
         });
     }
+    launch.bundle.launcher = launcher;
     launch
+}
+
+/// [`launch`] again in the process that launched the app, for a platform
+/// whose apps cannot start themselves again ([`Bundle::with_relaunch`]).
+/// The engine that runs is stopped before: its trial ends with it, and the
+/// files a launch replaces are its package's.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Launcher {
+    /// The shipped bundle as [`launch`] got it, without its code, which a
+    /// running app needs no second copy of.
+    shipped: Bundle,
+    path: PathBuf,
+    resources: PathBuf,
+    support_dir: Option<PathBuf>,
+    host: HostProfile,
+}
+
+impl Launcher {
+    /// `None` for a bundle that was not read from a file.
+    fn of(
+        shipped: &mut Bundle,
+        resources: &Path,
+        support_dir: Option<&Path>,
+        host: &HostProfile,
+    ) -> Option<Arc<Launcher>> {
+        let path = shipped.path.clone()?;
+        let code = std::mem::replace(&mut shipped.code, BundleCode::Source(String::new()));
+        let without_code = shipped.clone();
+        shipped.code = code;
+        Some(Arc::new(Launcher {
+            shipped: without_code,
+            path,
+            resources: resources.to_owned(),
+            support_dir: support_dir.map(Path::to_owned),
+            host: host.clone(),
+        }))
+    }
+
+    /// Picks what runs now, as [`launch`] does at a start.
+    pub fn launch(&self) -> std::io::Result<Launch> {
+        // SAFETY: whoever read this file into the bundle this launcher is of
+        // answered for it ([`Bundle::read_trusted`]).
+        let read = unsafe { Bundle::read_trusted(&self.path) }?;
+        let mut shipped = self.shipped.clone();
+        shipped.code = read.code;
+        Ok(launch(
+            shipped,
+            &self.resources,
+            self.support_dir.as_deref(),
+            &self.host,
+        ))
+    }
 }
 
 /// What a launch may change in the app's updates.
