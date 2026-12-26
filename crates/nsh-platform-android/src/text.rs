@@ -2,7 +2,7 @@
 //! `TextLayouts.prepare` builds the styled text once per content,
 //! `measure` lays it out at any width, `layout` makes the final
 //! `StaticLayout` that the UI thread only draws (a `PlainLine` for a line in
-//! one style that fits). Hit testing (`hitTest`, `caretRect`, `rangeRects`)
+//! one style that fits or is cut). Hit testing (`hitTest`, `caretRect`, `rangeRects`)
 //! asks that layout too, with the code the UI thread's selection, links and
 //! test agent call directly.
 
