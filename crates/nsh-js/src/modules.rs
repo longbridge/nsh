@@ -997,7 +997,11 @@ impl rquickjs::loader::Resolver for Resolver {
         if let Some(name) = crate::standard::normalize(name) {
             return Ok(name.to_owned());
         }
-        Ok(normalize_chunk(base, name))
+        let name = normalize_chunk(base, name);
+        if crate::standard::is_wrapped(&name) {
+            return Err(rquickjs::Error::new_resolving(base, name));
+        }
+        Ok(name)
     }
 }
 

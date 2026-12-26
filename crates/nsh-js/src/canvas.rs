@@ -204,6 +204,8 @@ pub(crate) struct Canvases {
     classes: Cell<Option<Classes>>,
     /// Prototypes (owned): context, path, gradient.
     protos: Cell<[JsValue; 3]>,
+    /// `__av` (owned), read of every object argument.
+    node_key: Cell<qjs::JSAtom>,
     /// `OffscreenCanvas`'s class and prototype.
     offscreen: offscreen::OffscreenClass,
     /// The class and prototype of what `measureText` returns.
@@ -215,6 +217,7 @@ impl Default for Canvases {
         Canvases {
             classes: Cell::new(None),
             protos: Cell::new([UNDEFINED; 3]),
+            node_key: Cell::new(qjs::JS_ATOM_NULL),
             offscreen: Default::default(),
             metrics: Default::default(),
         }
@@ -230,6 +233,8 @@ impl Canvases {
             // SAFETY: owned values; no JS runs from here on.
             unsafe { qjs::JS_FreeValue(raw, p) };
         }
+        // SAFETY: the owned atom; freeing the null one does nothing.
+        unsafe { qjs::JS_FreeAtom(raw, self.node_key.replace(qjs::JS_ATOM_NULL)) };
     }
 }
 
@@ -252,6 +257,9 @@ fn canvases<'a>(cx: *mut JsContext) -> &'a Canvases {
 /// What a context, a path or a gradient holds.
 struct Recording {
     out: Vec<Rec>,
+    /// Paths: what the SVG data in `out` counts for in [`append_path`], kept
+    /// as it is added so that a long path is not read again on every call.
+    svg_values: usize,
     /// Animated values the recording uses (owned): kept with the view.
     used: Vec<JsValue>,
     /// Contexts: the drawing state (the properties' values, owned, for the
@@ -326,17 +334,21 @@ unsafe extern "C" fn recording_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark:
 }
 
 /// The recording of a context, path or gradient `v` (null for anything
-/// else).
-fn recording_ptr(cx: *mut JsContext, v: JsValue) -> *mut Recording {
+/// else), and whether it is a context's.
+fn recording_of(cx: *mut JsContext, v: JsValue) -> (*mut Recording, bool) {
     let c = classes(cx);
+    let mut class = 0;
     // SAFETY: reading the class and opaque of a live value.
-    unsafe {
-        let class = qjs::JS_GetClassID(v);
-        if class != c.context && class != c.path && class != c.gradient {
-            return ptr::null_mut();
-        }
-        qjs::JS_GetOpaque(v, class) as *mut Recording
+    let recording = unsafe { qjs::JS_GetAnyOpaque(v, &mut class) };
+    if class != c.context && class != c.path && class != c.gradient {
+        return (ptr::null_mut(), false);
     }
+    (recording.cast(), class == c.context)
+}
+
+/// [`recording_of`], of whichever kind.
+fn recording_ptr(cx: *mut JsContext, v: JsValue) -> *mut Recording {
+    recording_of(cx, v).0
 }
 
 /// [`recording_ptr`] as a reference, for code that neither runs JS nor
@@ -379,6 +391,7 @@ fn classes(cx: *mut JsContext) -> Classes {
         };
         // Set before the members: they look the classes up.
         cv.classes.set(Some(classes));
+        cv.node_key.set(qjs::JS_NewAtom(cx, c"__av".as_ptr()));
         let set = |obj: JsValue, name: &str, f: JsValue| {
             let k = CString::new(name).unwrap_or_default();
             qjs::JS_SetPropertyStr(cx, obj, k.as_ptr(), f);
@@ -477,12 +490,23 @@ fn classes(cx: *mut JsContext) -> Classes {
 
 /// A new object of `class` with an empty recording (owned).
 fn new_recording(cx: *mut JsContext, class: qjs::JSClassID) -> JsValue {
+    recording_with(cx, class, Vec::new(), 0)
+}
+
+/// A new object of `class` whose recording starts as `out` (owned).
+fn recording_with(
+    cx: *mut JsContext,
+    class: qjs::JSClassID,
+    out: Vec<Rec>,
+    svg_values: usize,
+) -> JsValue {
     // SAFETY: an object of a canvas class owning its recording.
     unsafe {
         let obj = qjs::JS_NewObjectClass(cx, class);
         if !qjs::JS_IsException(obj) {
             let data = Box::into_raw(Box::new(Recording {
-                out: Vec::new(),
+                out,
+                svg_values,
                 used: Vec::new(),
                 state: DrawState::default(),
                 stack: Vec::new(),
@@ -517,6 +541,26 @@ fn rc_str(cx: *mut JsContext, v: JsValue) -> Rc<str> {
     }
 }
 
+/// `v` (borrowed), no object, as a record: runs no JS.
+#[inline]
+fn primitive(cx: *mut JsContext, v: JsValue) -> Rec {
+    // SAFETY: inline checks and reads of a live value.
+    unsafe {
+        let tag = qjs::JS_VALUE_GET_TAG(v);
+        if tag == qjs::JS_TAG_INT {
+            Rec::Num(qjs::JS_VALUE_GET_INT(v) as f64)
+        } else if qjs::JS_TAG_IS_FLOAT64(tag) {
+            Rec::Num(qjs::JS_VALUE_GET_FLOAT64(v))
+        } else if qjs::JS_IsString(v) {
+            Rec::Str(rc_str(cx, v))
+        } else if tag == qjs::JS_TAG_BOOL {
+            Rec::Bool(qjs::JS_VALUE_GET_BOOL(v))
+        } else {
+            Rec::Null
+        }
+    }
+}
+
 /// What one call's arguments may hold in [`to_rec`]: arrays of
 /// [`crate::dom::MAX_ARRAY_ITEMS`] items in all.
 fn items_budget() -> i64 {
@@ -527,6 +571,7 @@ fn items_budget() -> i64 {
 /// to `used` (owned dups). `budget` is the array items left to read of
 /// [`crate::dom::MAX_ARRAY_ITEMS`] ([`items_budget`]), nested arrays counted
 /// together: an array nested in itself multiplies its length at each level.
+/// A path or a gradient in it reads as nothing ([`record_args`] reads those).
 fn to_rec(
     cx: *mut JsContext,
     v: JsValue,
@@ -536,28 +581,13 @@ fn to_rec(
 ) -> Rec {
     // SAFETY: inline checks and reads of a live value; values got are freed.
     unsafe {
-        let tag = qjs::JS_VALUE_GET_TAG(v);
-        if tag == qjs::JS_TAG_INT {
-            return Rec::Num(qjs::JS_VALUE_GET_INT(v) as f64);
+        if !qjs::JS_IsObject(v) {
+            return primitive(cx, v);
         }
-        if qjs::JS_TAG_IS_FLOAT64(tag) {
-            return Rec::Num(qjs::JS_VALUE_GET_FLOAT64(v));
-        }
-        if qjs::JS_IsString(v) {
-            return Rec::Str(rc_str(cx, v));
-        }
-        if tag == qjs::JS_TAG_BOOL {
-            return Rec::Bool(qjs::JS_VALUE_GET_BOOL(v));
-        }
-        if !qjs::JS_IsObject(v) || depth > 8 {
+        if depth > 8 {
             return Rec::Null;
         }
-        // A path's or a gradient's recording, as it is now.
-        if let Some(r) = recording_ptr(cx, v).as_ref() {
-            used.extend(r.used.iter().map(|&u| qjs::JS_DupValue(cx, u)));
-            return Rec::List(Rc::new(r.out.clone()));
-        }
-        let nv = qjs::JS_GetPropertyStr(cx, v, c"__av".as_ptr());
+        let nv = qjs::JS_GetProperty(cx, v, canvases(cx).node_key.get());
         if qjs::JS_IsNumber(nv) {
             let mut n = 0f64;
             qjs::JS_ToFloat64(cx, &mut n, nv);
@@ -618,48 +648,109 @@ fn record_args(
     arg: impl Fn(usize) -> JsValue,
     default: impl Fn(usize) -> Option<Rec>,
 ) -> JsValue {
-    let Some(r) = recording(cx, this) else {
+    let (recording, draws) = recording_of(cx, this);
+    // SAFETY: the object owns its recording; no JS runs while it is borrowed.
+    let Some(r) = (unsafe { recording.as_mut() }) else {
         return throw_not_recording(cx);
     };
     if r.closed {
         return UNDEFINED;
     }
-    let mut used = Vec::new();
-    let mut budget = items_budget();
-    let mut convert = |i| {
+    if len == 0 {
+        record_code(cx, r, code);
+        return UNDEFINED;
+    }
+    // SAFETY: inline tag checks.
+    if (0..len).any(|i| unsafe { qjs::JS_IsObject(arg(i)) }) {
+        // SAFETY: a live object's recording, borrowed no more.
+        return unsafe { record_objects(cx, recording, draws, code, len, arg, default) };
+    }
+    let start = r.out.len();
+    r.out.reserve(len + 1);
+    r.out.push(Rec::Num(code as f64));
+    r.out.extend((0..len).map(|i| {
         let v = arg(i);
         if is_undefined(v)
             && let Some(default) = default(i)
         {
             return default;
         }
-        to_rec(cx, v, &mut used, 0, &mut budget)
-    };
+        primitive(cx, v)
+    }));
+    offscreen::recorded(cx, r, start);
+    UNDEFINED
+}
+
+/// [`record_args`] when an argument is an object, on `recording` (which
+/// `draws` when it is a context's).
+///
+/// # Safety
+///
+/// `recording` belongs to a live object, and nothing borrows it.
+#[inline(never)]
+unsafe fn record_objects(
+    cx: *mut JsContext,
+    recording: *mut Recording,
+    draws: bool,
+    code: i32,
+    len: usize,
+    arg: impl Fn(usize) -> JsValue,
+    default: impl Fn(usize) -> Option<Rec>,
+) -> JsValue {
     // Reading an object may run JS (a getter), which may record on the same
-    // context: its arguments are converted before the recording is borrowed.
-    // Most calls have none, and write theirs straight into it.
-    // SAFETY: inline tag checks.
-    if !(0..len).any(|i| unsafe { qjs::JS_IsObject(arg(i)) }) {
-        let start = r.out.len();
-        r.out.reserve(len + 1);
-        r.out.push(Rec::Num(code as f64));
-        for i in 0..len {
-            r.out.push(convert(i));
+    // context: they are read before the recording is borrowed. Most calls have
+    // one, kept out of the list to allocate nothing for it.
+    let (mut first, mut more, mut used) = (None, Vec::new(), Vec::new());
+    let mut budget = items_budget();
+    for v in (0..len).map(&arg) {
+        // SAFETY: an inline tag check.
+        if !unsafe { qjs::JS_IsObject(v) } {
+            continue;
         }
-        offscreen::recorded(cx, r, start);
-        return UNDEFINED;
+        let (from, context) = recording_of(cx, v);
+        // SAFETY: a live object's recording, only read here.
+        let rec = match unsafe { from.as_ref() } {
+            None => to_rec(cx, v, &mut used, 0, &mut budget),
+            // Only a context draws with a path or a gradient (as it is now),
+            // given as an argument itself. Recorded anywhere else they would
+            // nest as deep as the app likes, and freeing them recurses.
+            Some(from) if draws && !context => {
+                let dup = |&v: &JsValue| unsafe { qjs::JS_DupValue(cx, v) };
+                used.extend(from.used.iter().map(dup));
+                Rec::List(Rc::new(from.out.clone()))
+            }
+            Some(_) => Rec::Null,
+        };
+        match first {
+            None => first = Some(rec),
+            Some(_) => more.push(rec),
+        }
     }
-    let converted: Vec<Rec> = (0..len).map(convert).collect();
-    // Looked up again: that JS may have closed it.
-    let Some(r) = recording(cx, this).filter(|r| !r.closed) else {
+    // SAFETY: per the contract; no JS runs from here on.
+    let r = unsafe { &mut *recording };
+    // That JS may have closed it.
+    if r.closed {
         free_values(cx, used);
         return UNDEFINED;
-    };
+    }
+    r.used.append(&mut used);
+    let mut objects = first.into_iter().chain(more);
     let start = r.out.len();
     r.out.reserve(len + 1);
     r.out.push(Rec::Num(code as f64));
-    r.out.extend(converted);
-    r.used.append(&mut used);
+    r.out.extend((0..len).map(|i| {
+        let v = arg(i);
+        // SAFETY: an inline tag check.
+        if unsafe { qjs::JS_IsObject(v) } {
+            objects.next().unwrap_or(Rec::Null)
+        } else if is_undefined(v)
+            && let Some(default) = default(i)
+        {
+            default
+        } else {
+            primitive(cx, v)
+        }
+    }));
     offscreen::recorded(cx, r, start);
     UNDEFINED
 }
@@ -667,6 +758,16 @@ fn record_args(
 /// [`record_args`] of `args`, without defaults.
 fn record(cx: *mut JsContext, this: JsValue, code: i32, args: &[JsValue]) -> JsValue {
     record_args(cx, this, code, args.len(), |i| args[i], |_| None)
+}
+
+/// [`record`] without arguments, on a recording already looked up.
+fn record_code(cx: *mut JsContext, r: &mut Recording, code: i32) {
+    if r.closed {
+        return;
+    }
+    let start = r.out.len();
+    r.out.push(Rec::Num(code as f64));
+    offscreen::recorded(cx, r, start);
 }
 
 fn free_values(cx: *mut JsContext, values: impl IntoIterator<Item = JsValue>) {
@@ -716,19 +817,24 @@ unsafe extern "C" fn record_method(
     )
 }
 
-/// Property `magic`'s name, code (`None`: hand-written) and initial value.
-fn property_of(magic: c_int) -> (&'static str, Option<i32>, Rec) {
+/// Property `magic`'s name and code (`None`: hand-written).
+fn property_of(magic: c_int) -> (&'static str, Option<i32>) {
     let s = specs();
     match s.properties.get(magic as usize) {
-        Some(p) => (p.name, Some(p.code), literal(p.initial)),
-        None => {
-            let name = OWN_PROPERTIES[magic as usize - s.properties.len()];
-            let initial = match name {
-                "fillStyle" | "strokeStyle" => Rec::Str("#000".into()),
-                _ => Rec::Num(0.0),
-            };
-            (name, None, initial)
-        }
+        Some(p) => (p.name, Some(p.code)),
+        None => (OWN_PROPERTIES[magic as usize - s.properties.len()], None),
+    }
+}
+
+/// Property `magic`'s value until it is set (parsed: only for a read of it).
+fn initial_of(magic: c_int) -> Rec {
+    let s = specs();
+    match s.properties.get(magic as usize) {
+        Some(p) => literal(p.initial),
+        None => match OWN_PROPERTIES[magic as usize - s.properties.len()] {
+            "fillStyle" | "strokeStyle" => Rec::Str("#000".into()),
+            _ => Rec::Num(0.0),
+        },
     }
 }
 
@@ -750,11 +856,11 @@ unsafe extern "C" fn property_get(
     magic: c_int,
     _data: *mut JsValue,
 ) -> JsValue {
-    let (name, _, initial) = property_of(magic);
+    let (name, _) = property_of(magic);
     match recording(cx, this).and_then(|r| r.state.get(name)) {
         // SAFETY: a dup of the kept value.
         Some(v) => unsafe { qjs::JS_DupValue(cx, v) },
-        None => rec_to_js(cx, &initial),
+        None => rec_to_js(cx, &initial_of(magic)),
     }
 }
 
@@ -780,7 +886,7 @@ unsafe extern "C" fn property_set(
     magic: c_int,
     _data: *mut JsValue,
 ) -> JsValue {
-    let (name, code, _) = property_of(magic);
+    let (name, code) = property_of(magic);
     let value = arg(argc, argv, 0);
     let Some(r) = recording(cx, this) else {
         return throw_not_recording(cx);
@@ -846,6 +952,16 @@ fn at(args: &[JsValue], i: usize) -> JsValue {
 }
 
 fn number(cx: *mut JsContext, v: JsValue) -> f64 {
+    // SAFETY: inline checks and reads of a live value.
+    unsafe {
+        let tag = qjs::JS_VALUE_GET_TAG(v);
+        if tag == qjs::JS_TAG_INT {
+            return qjs::JS_VALUE_GET_INT(v) as f64;
+        }
+        if qjs::JS_TAG_IS_FLOAT64(tag) {
+            return qjs::JS_VALUE_GET_FLOAT64(v);
+        }
+    }
     let mut n = 0f64;
     // SAFETY: converting a live value (a throwing `valueOf` gives NaN).
     if unsafe { qjs::JS_ToFloat64(cx, &mut n, v) } < 0 {
@@ -892,52 +1008,77 @@ native!(
     }
 );
 
-/// Appends path `from`'s recording to path `to`'s.
-fn append_path(cx: *mut JsContext, to: JsValue, from: JsValue) {
-    let src = recording_ptr(cx, from);
-    // SAFETY: the source is read and its values dup'd before the target is
-    // borrowed (they may be the same path).
-    let (ops, used) = match unsafe { src.as_ref() } {
-        Some(r) => {
-            let used: Vec<JsValue> = r
-                .used
-                .iter()
-                .map(|&u| unsafe { qjs::JS_DupValue(cx, u) })
-                .collect();
-            (r.out.clone(), used)
-        }
-        None => return,
+/// The most values (operations and their numbers) a path may hold after
+/// another was added to it, in an app without a lower `max_canvas_ops`:
+/// 200 MB of them. A path added to itself doubles, in Rust memory the heap
+/// limit does not cover, and an allocation that fails ends the process.
+const MAX_PATH_VALUES: usize = 1 << 23;
+
+#[cold]
+fn throw_path_too_long(cx: *mut JsContext, values: usize, max: usize) -> JsValue {
+    let message = CString::new(format!(
+        "a Path2D cannot take the path added to it: {values} values (limit {max})"
+    ))
+    .unwrap_or_default();
+    // SAFETY: throws on a live context; `%s` keeps the message literal.
+    unsafe { qjs::JS_ThrowRangeError(cx, c"%s".as_ptr(), message.as_ptr()) }
+}
+
+/// Appends path `from`'s recording to path `to`'s (`undefined`), or throws
+/// when they are too long together. Anything but a path adds nothing.
+fn append_path(cx: *mut JsContext, to: *mut Recording, from: JsValue) -> JsValue {
+    // SAFETY: both objects are alive and own their recordings (null when
+    // `from` is no path), and nothing here runs JS. They may be the same path:
+    // they are only read until the limit is checked.
+    let from: *mut Recording = unsafe { qjs::JS_GetOpaque(from, classes(cx).path) }.cast();
+    let (Some(source), Some(target)) = (unsafe { from.as_ref() }, unsafe { to.as_ref() }) else {
+        return UNDEFINED;
     };
-    match recording(cx, to) {
-        Some(r) => {
-            r.out.extend(ops);
-            r.used.extend(used);
-        }
-        None => free_values(cx, used),
+    let max = dom::max_canvas_ops(cx).min(MAX_PATH_VALUES);
+    let values = target.out.len() + target.svg_values + source.out.len() + source.svg_values;
+    // The animated values count too: one operation may hold many.
+    let longest = values.max(target.used.len() + source.used.len());
+    if longest > max {
+        return throw_path_too_long(cx, longest, max);
     }
+    let dup = |&v: &JsValue| unsafe { qjs::JS_DupValue(cx, v) };
+    if ptr::eq(from, to) {
+        // SAFETY: as above; the only reference from here on.
+        let path = unsafe { &mut *to };
+        path.out.extend_from_within(..);
+        path.svg_values *= 2;
+        let used: Vec<JsValue> = path.used.iter().map(dup).collect();
+        path.used.extend(used);
+    } else {
+        // SAFETY: as above, and not `source`.
+        let target = unsafe { &mut *to };
+        target.out.extend_from_slice(&source.out);
+        target.svg_values += source.svg_values;
+        target.used.extend(source.used.iter().map(dup));
+    }
+    UNDEFINED
 }
 
 native!(
     /// `addPath(path)`: appends `path`'s subpaths.
     add_path,
-    |cx, this, a| {
-        append_path(cx, this, at(a, 0));
-        UNDEFINED
-    }
+    |cx, this, a| append_path(cx, recording_ptr(cx, this), at(a, 0))
 );
 
 native!(save, |cx, this, _a| {
-    if let Some(r) = recording(cx, this) {
-        // SAFETY: dups for the saved state.
-        let copy = r
-            .state
-            .0
-            .iter()
-            .map(|&(k, v)| (k, unsafe { qjs::JS_DupValue(cx, v) }));
-        let copy = DrawState(copy.collect());
-        r.stack.push(copy);
-    }
-    record(cx, this, CV_SAVE, &[])
+    let Some(r) = recording(cx, this) else {
+        return throw_not_recording(cx);
+    };
+    // SAFETY: dups for the saved state.
+    let copy = r
+        .state
+        .0
+        .iter()
+        .map(|&(k, v)| (k, unsafe { qjs::JS_DupValue(cx, v) }));
+    let copy = DrawState(copy.collect());
+    r.stack.push(copy);
+    record_code(cx, r, CV_SAVE);
+    UNDEFINED
 });
 
 native!(restore, |cx, this, _a| {
@@ -948,8 +1089,9 @@ native!(restore, |cx, this, _a| {
         return UNDEFINED;
     };
     let old = std::mem::replace(&mut r.state, saved);
+    record_code(cx, r, CV_RESTORE);
     free_values(cx, old.0.into_iter().map(|(_, v)| v));
-    record(cx, this, CV_RESTORE, &[])
+    UNDEFINED
 });
 
 native!(reset_transform, |cx, this, _a| {
@@ -962,26 +1104,30 @@ native!(reset_transform, |cx, this, _a| {
     )
 });
 
-/// The numbers of array `v` (anything else: none).
-fn numbers(cx: *mut JsContext, v: JsValue) -> Vec<f64> {
-    let mut out = Vec::new();
+/// The numbers of array `v` (anything else: none), as JS numbers: they own
+/// nothing, so dropping them is freeing them.
+fn numbers(cx: *mut JsContext, v: JsValue) -> Vec<JsValue> {
     // SAFETY: reads of a live array; items are freed.
     unsafe {
-        if qjs::JS_IsArray(v) {
-            let mut len: i64 = 0;
-            qjs::JS_GetLength(cx, v, &mut len);
-            for i in 0..len.clamp(0, 1 << 16) {
-                let item = qjs::JS_GetPropertyInt64(cx, v, i);
-                out.push(number(cx, item));
-                qjs::JS_FreeValue(cx, item);
-            }
+        if !qjs::JS_IsArray(v) {
+            return Vec::new();
         }
+        let mut len: i64 = 0;
+        qjs::JS_GetLength(cx, v, &mut len);
+        let len = len.clamp(0, 1 << 16);
+        // Room for the second half `getLineDash` adds to an odd count.
+        let mut out = Vec::with_capacity((len + len % 2 * len) as usize);
+        for i in 0..len {
+            let item = qjs::JS_GetPropertyInt64(cx, v, i);
+            out.push(new_number(number(cx, item)));
+            qjs::JS_FreeValue(cx, item);
+        }
+        out
     }
-    out
 }
 
-fn number_array(cx: *mut JsContext, values: &[f64]) -> JsValue {
-    let mut items: Vec<JsValue> = values.iter().map(|&n| new_number(n)).collect();
+/// A JS array of `items`, from [`numbers`].
+fn number_array(cx: *mut JsContext, mut items: Vec<JsValue>) -> JsValue {
     // SAFETY: the array takes the items.
     unsafe { qjs::JS_NewArrayFrom(cx, items.len() as c_int, items.as_mut_ptr()) }
 }
@@ -990,7 +1136,7 @@ native!(
     /// `setLineDash(segments)`: a copy is kept for `getLineDash`.
     set_line_dash,
     |cx, this, a| {
-        let copy = number_array(cx, &numbers(cx, at(a, 0)));
+        let copy = number_array(cx, numbers(cx, at(a, 0)));
         if let Some(r) = recording(cx, this) {
             keep(cx, r, "lineDash", copy);
         }
@@ -1013,7 +1159,7 @@ native!(
         if d.len() % 2 == 1 {
             d.extend_from_within(..);
         }
-        number_array(cx, &d)
+        number_array(cx, d)
     }
 );
 
@@ -1030,14 +1176,8 @@ fn fill_like(cx: *mut JsContext, this: JsValue, code: i32, a: &[JsValue]) -> JsV
     } else {
         (qjs::JS_NULL, at(a, 0))
     };
-    if is_undefined(rule) {
-        let nonzero = new_string(cx, "nonzero");
-        let out = record(cx, this, code, &[path, nonzero]);
-        free_values(cx, [nonzero]);
-        out
-    } else {
-        record(cx, this, code, &[path, rule])
-    }
+    // Without a rule it reads as the default, `nonzero`.
+    record(cx, this, code, &[path, rule])
 }
 
 native!(fill, |cx, this, a| fill_like(cx, this, CV_FILL, a));
@@ -1136,14 +1276,16 @@ fn point_in(cx: *mut JsContext, this: JsValue, a: &[JsValue], stroke: bool) -> J
         number(cx, at(rest, 0)) as f32,
         number(cx, at(rest, 1)) as f32,
     );
-    let rule = match dom::string_arg(cx, at(rest, 2)).as_deref() {
-        Some("evenodd") => FillRule::EvenOdd,
-        _ => FillRule::NonZero,
+    let rule = at(rest, 2);
+    // Left out, it needs no string to compare.
+    let even_odd = !is_undefined(rule) && dom::with_str(cx, rule, |s| s == "evenodd") == Some(true);
+    let rule = if even_odd {
+        FillRule::EvenOdd
+    } else {
+        FillRule::NonZero
     };
     let path = path.and_then(|p| {
-        let mut used = Vec::new();
-        let rec = to_rec(cx, p, &mut used, 0, &mut items_budget());
-        free_values(cx, used);
+        let rec = Rec::List(Rc::new(recording(cx, p)?.out.clone()));
         let list = RecList(Rc::new(vec![Rec::Num(CV_STROKE as f64), rec]));
         match decode(&list, 0, 2).ok()?.ops.pop()? {
             CanvasOp::Stroke(path) => path,
@@ -1174,15 +1316,11 @@ native!(is_point_in_stroke, |cx, this, a| point_in(
 /// numbers of `a`: its recording is `[kind, ...geometry, stops]`, the
 /// stops list filled by `addColorStop`.
 fn gradient(cx: *mut JsContext, kind: f64, a: &[JsValue], count: usize) -> JsValue {
-    let c = classes(cx);
-    let g = new_recording(cx, c.gradient);
-    let geometry: Vec<Rec> = (0..count).map(|i| Rec::Num(number(cx, at(a, i)))).collect();
-    if let Some(r) = recording(cx, g) {
-        r.out.push(Rec::Num(kind));
-        r.out.extend(geometry);
-        r.out.push(Rec::List(Rc::new(Vec::new())));
-    }
-    g
+    let mut out = Vec::with_capacity(count + 2);
+    out.push(Rec::Num(kind));
+    out.extend((0..count).map(|i| Rec::Num(number(cx, at(a, i)))));
+    out.push(Rec::List(Rc::new(Vec::new())));
+    recording_with(cx, classes(cx).gradient, out, 0)
 }
 
 native!(linear_gradient, |cx, _this, a| gradient(cx, 0.0, a, 4));
@@ -1280,20 +1418,29 @@ unsafe extern "C" fn path_2d(
     argv: *mut JsValue,
 ) -> JsValue {
     let c = classes(cx);
-    let path = new_recording(cx, c.path);
     let from = arg(argc, argv, 0);
     // SAFETY: an inline tag check.
     if unsafe { qjs::JS_IsString(from) } {
         let source = rc_str(cx, from);
-        if let Some(r) = recording(cx, path) {
-            r.out.push(Rec::Num(CV_SVG_PATH as f64));
-            r.out.push(Rec::Svg(Rc::new(SvgPath {
-                source,
-                parsed: OnceCell::new(),
-            })));
+        // One value however long, but decoding a path of several segments
+        // copies what each parsed to. A number of it is about four bytes.
+        let svg_values = source.len() / 4;
+        let svg = Rec::Svg(Rc::new(SvgPath {
+            source,
+            parsed: OnceCell::new(),
+        }));
+        let out = vec![Rec::Num(CV_SVG_PATH as f64), svg];
+        return recording_with(cx, c.path, out, svg_values);
+    }
+    let path = new_recording(cx, c.path);
+    // SAFETY: as above.
+    if unsafe { qjs::JS_IsObject(from) } {
+        let added = append_path(cx, recording_ptr(cx, path), from);
+        // SAFETY: a tag check; the path is owned here.
+        if unsafe { qjs::JS_IsException(added) } {
+            free_values(cx, [path]);
+            return added;
         }
-    } else if is_path(cx, from) {
-        append_path(cx, path, from);
     }
     path
 }
@@ -1561,7 +1708,7 @@ pub(crate) const EXPORTS: &[Item] = &[
             r#" {
   #private;
   constructor(path?: Path2D | string);
-  /** Appends `path`'s subpaths. */
+  /** Appends `path`'s subpaths. Throws a `RangeError` when the two are too long together. */
   addPath(path: Path2D): void;
 }
 export interface Path2D extends CanvasPath {}"#,
@@ -1708,3 +1855,142 @@ export interface CanvasProps extends ViewProps {
   draw: (cx: CanvasRenderingContext2D, size: CanvasSize) => void;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::js::Limits;
+
+    use crate::{Host, HostOptions};
+
+    fn run(source: &str) {
+        let host = Host::with_options(HostOptions {
+            limits: Limits {
+                max_canvas_ops: 1_000,
+                ..Limits::default()
+            },
+            ..HostOptions::default()
+        })
+        .unwrap();
+        host.eval_source(source).unwrap();
+    }
+
+    /// A path added to itself doubles, in memory the heap limit does not
+    /// cover: past the limit it throws and stays as it was.
+    #[test]
+    fn a_path_added_to_itself_stops_at_the_limit() {
+        run(r#"
+            import { createAnimatedValue, Path2D } from "nsh";
+            const refused = (f) => {
+              try { f(); } catch (e) { return e instanceof RangeError && /limit 1000/.test(String(e)); }
+              return false;
+            };
+            const doubled = (p) => {
+              for (let i = 0; i < 12; i++) {
+                if (refused(() => p.addPath(p))) return i;
+              }
+              throw Error("never refused");
+            };
+            const path = new Path2D();
+            path.lineTo(1, 2);
+            // 3 values: 768 after eight times.
+            if (doubled(path) !== 8) throw Error("refused at the wrong size");
+            // Still a path, that takes what fits.
+            const small = new Path2D("M0 0 L1 1");
+            path.addPath(small);
+            if (refused(() => new Path2D(path))) throw Error("a copy that fits");
+            for (let i = 0; i < 100; i++) path.lineTo(i, i);
+            if (!refused(() => new Path2D(path))) throw Error("a copy over the limit");
+            // SVG data counts by its length: 203 values here.
+            if (doubled(new Path2D("M0 0" + "h1".repeat(400))) !== 2) throw Error("SVG data is not counted");
+            // The animated values a path keeps are more than its own values.
+            const moving = createAnimatedValue(0);
+            const animated = new Path2D();
+            animated.lineTo(Array(600).fill(moving), 0);
+            if (doubled(animated) !== 0) throw Error("kept too many animated values");
+        "#);
+    }
+
+    /// Batching many shapes into one path reads only the path added: reading
+    /// the whole path each time took seconds for a chart's worth of them.
+    #[test]
+    fn adding_many_paths_to_one_takes_linear_time() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { Path2D } from "nsh";
+            const shape = new Path2D("M0 0");
+            for (let i = 0; i < 4; i++) shape.lineTo(i, i);
+            const adds = (count) => {
+              const path = new Path2D();
+              const start = performance.now();
+              for (let i = 0; i < count; i++) path.addPath(shape);
+              return performance.now() - start;
+            };
+            // The best of three each. 16 times the calls: 16 times as long,
+            // or 256 when each reads the path so far.
+            const best = (count) => Math.min(adds(count), adds(count), adds(count));
+            const [few, many] = [best(2_000), best(32_000)];
+            if (many > few * 80) throw Error(`2,000 adds: ${few} ms, 32,000: ${many} ms`);
+        "#,
+        )
+        .unwrap();
+    }
+
+    /// A path or a context holds no recording but the paths and gradients a
+    /// context draws with: one recorded into the next nested as deep as the
+    /// app liked, and freeing it ran the stack out.
+    #[test]
+    fn recordings_do_not_nest() {
+        run(r#"
+            import { OffscreenCanvas, Path2D } from "nsh";
+            let path = new Path2D();
+            for (let i = 0; i < 100_000; i++) {
+              const next = new Path2D();
+              next.lineTo(path, 0);
+              path = next;
+            }
+            path = null;
+            const context = () => new OffscreenCanvas(1, 1).getContext("2d");
+            let cx = context();
+            for (let i = 0; i < 20_000; i++) {
+              const next = context();
+              next.fillRect(cx, 0, 1, 1);
+              cx = next;
+            }
+            cx = null;
+        "#);
+    }
+
+    /// What the calls written for speed answer: defaults of properties never
+    /// set, a dash's second half, a rule left out, saved states.
+    #[test]
+    fn state_and_hit_tests_answer_as_in_canvas() {
+        run(r##"
+            import { OffscreenCanvas, Path2D } from "nsh";
+            const cx = new OffscreenCanvas(9, 9).getContext("2d");
+            const is = (got, want) => {
+              if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+            };
+            is([cx.lineWidth, cx.fillStyle, cx.shadowOffsetX], [1, "#000", 0]);
+            cx.lineWidth = 3;
+            cx.save();
+            cx.lineWidth = 5;
+            cx.fillStyle = "red";
+            cx.restore();
+            cx.restore();
+            is([cx.lineWidth, cx.fillStyle], [3, "#000"]);
+            cx.setLineDash([1, 2.5, { valueOf: () => 4 }]);
+            is(cx.getLineDash(), [1, 2.5, 4, 1, 2.5, 4]);
+            cx.setLineDash([1, 2]);
+            is(cx.getLineDash(), [1, 2]);
+            cx.setLineDash([]);
+            is(cx.getLineDash(), []);
+            // A square in a square, drawn the same way around.
+            const path = new Path2D("M0 0H8V8H0Z M2 2H6V6H2Z");
+            is(cx.isPointInPath(path, 4, 4), true);
+            is(cx.isPointInPath(path, 4, 4, "nonzero"), true);
+            is(cx.isPointInPath(path, 4, 4, "evenodd"), false);
+            is(cx.isPointInPath(path, "1", 1, "evenodd"), true);
+        "##);
+    }
+}

@@ -27,7 +27,7 @@ use rquickjs::{
 };
 #[cfg(feature = "crypto")]
 use rquickjs::{
-    Module, Null,
+    Null,
     atom::PredefinedAtom,
     function::Opt,
     module::{Declarations, Exports, ModuleDef},
@@ -536,13 +536,7 @@ impl ModuleDef for CryptoModule {
     }
 
     fn evaluate<'js>(cx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let (inner, done) = Module::declare_def::<quickjs_jit_stdlib::crypto::CryptoModule, _>(
-            cx.clone(),
-            "nsh:crypto-llrt",
-        )?
-        .eval()?;
-        done.finish::<()>()?;
-        let default: Object = inner.namespace()?.get("default")?;
+        let default = super::wrapped::<quickjs_jit_stdlib::crypto::CryptoModule>(cx, "crypto")?;
         guard_random(cx, &default)?;
         for key in default.keys::<String>() {
             let key = key?;

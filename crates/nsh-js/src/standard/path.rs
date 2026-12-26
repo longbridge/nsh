@@ -1,7 +1,7 @@
 //! Browser paths use POSIX syntax and the virtual working directory `/`.
 //! Pure operations remain upstream's; only cwd-dependent calls are adapted.
 use rquickjs::{
-    Ctx, Module, Object, Result, Value,
+    Ctx, Result, Value,
     function::{Func, Rest},
     module::{Declarations, Exports, ModuleDef},
 };
@@ -39,13 +39,7 @@ impl ModuleDef for PathModule {
     }
 
     fn evaluate<'js>(cx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let (inner, ready) = Module::declare_def::<quickjs_jit_stdlib::path::PathModule, _>(
-            cx.clone(),
-            "nsh:path-portable",
-        )?
-        .eval()?;
-        ready.finish::<()>()?;
-        let default: Object = inner.namespace()?.get("default")?;
+        let default = super::wrapped::<quickjs_jit_stdlib::path::PathModule>(cx, "path")?;
         default.set("resolve", Func::from(resolve))?;
         default.set("relative", Func::from(relative))?;
         for name in default.keys::<String>() {

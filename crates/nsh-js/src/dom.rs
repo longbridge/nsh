@@ -215,6 +215,13 @@ fn dom<'a>(cx: *mut JsContext) -> &'a Dom {
     unsafe { &(*crate::state::state(cx)).dom }
 }
 
+/// The most values a canvas may record ([`Limits::max_canvas_ops`]).
+///
+/// [`Limits::max_canvas_ops`]: nsh_core::js::Limits::max_canvas_ops
+pub(crate) fn max_canvas_ops(cx: *mut JsContext) -> usize {
+    dom(cx).shared.limits.max_canvas_ops
+}
+
 /// Whether a plain app root mounts in the host surface.
 pub(crate) fn inline_root(cx: *mut JsContext) -> bool {
     dom(cx).inline_root
