@@ -1148,6 +1148,8 @@ Things that were found the hard way. Read the section of the area you change bef
   (`bridge` on Linux and Android). Such a script must run once in a window: `document.open()` runs it again, in WebKit
   and in Android's WebView, with whatever the page replaced by then.
   WebKit's `requestMediaCapturePermissionForOrigin:` names the page's origin, not that of the frame asking.
+  So does WebView2's `PermissionRequested`: listen to every frame's own (`web_frame.rs` in `nsh-platform-windows`), and
+  answer with `SavesInProfile` off, or the first grant is kept and no later request raises the event.
 - **Android, letter spacing at line edges**: Minikin puts half the letter spacing on each side of a glyph, so a line starts half a
   spacing in and is as wide as its advances with all their spacing. From API 35 on, a `StaticLayout` over plain spans and `TextView`
   start at the first glyph and leave out the spacing at the line's edges; one over a `PrecomputedText` still does not. NSH draws text
