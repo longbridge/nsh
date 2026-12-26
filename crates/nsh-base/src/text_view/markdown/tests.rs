@@ -1762,7 +1762,7 @@ fn deep_containers_and_unknown_tags_are_read_as_text() {
             assert_eq!(depth(&doc.blocks), 32);
 
             // The levels of both count together.
-            let mixed = format!("{}<x>\\n", ":::note\\n".repeat(20)).repeat(20);
+            let mixed = format!("{}<x>\n", ":::note\n".repeat(20)).repeat(20);
             assert!(depth(&notes.markdown(&mixed).blocks) <= 32);
 
             let headings = |n: usize| {

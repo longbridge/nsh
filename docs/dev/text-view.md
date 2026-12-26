@@ -397,7 +397,9 @@ paragraphs), collapses whitespace as a browser does except in `<pre>`, skips wha
 metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
 `display: none`, such as KaTeX's HTML beside its MathML), and reads GitHub's own markup back (alerts, task list
 checkboxes, `<math>` with a TeX annotation, `language-*` classes of code). Depth is bounded (256) and `colspan` too
-(64): the input is untrusted.
+(64): the input is untrusted. For the same reason a table's short row (Markdown's too) is filled up with 64 empty
+cells at most: one that misses more stays short, and shows the rest as one empty cell (`placed_cells`). Copied as
+Markdown, a short header is filled up: a header with fewer cells than the line under it is no table.
 
 Text colors are read where rich text editors write them (Tiptap's `textStyle`, which `RichEditor` writes too): a
 `<span>` whose style has a `color`, or a `<font>` with a `color` style or attribute (the style first, as a browser
