@@ -4217,7 +4217,14 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, clicked: &crate::v
         menu.addItem(&item);
     };
     let text = selected
-        .then(|| selection_text(surface))
+        .then(|| {
+            surface.selection.area.mounted_text().or_else(|| {
+                surface
+                    .selection
+                    .with_range()
+                    .and_then(|v| selected_text(&v))
+            })
+        })
         .flatten()
         .filter(|t| !t.trim().is_empty());
     // Look Up (dictionary, Wikipedia, Siri Knowledge), the same panel as

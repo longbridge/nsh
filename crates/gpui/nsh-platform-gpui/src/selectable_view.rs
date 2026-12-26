@@ -608,9 +608,14 @@ pub(crate) fn pointer(surface: &Rc<Surface>, kind: PointerKind, x: f32, y: f32) 
                 if !g.dragging {
                     return (false, None);
                 }
-                let text = (!a.model.is_empty())
-                    .then(|| copied(a))
-                    .flatten();
+                // Only Linux takes the text (`set_primary`): making it may
+                // wait for the engine.
+                let text = (!a.model.is_empty()).then(|| {
+                    cfg!(target_os = "linux")
+                        .then(|| copied(a))
+                        .flatten()
+                        .unwrap_or_default()
+                });
                 (true, text)
             });
             if ended_drag {

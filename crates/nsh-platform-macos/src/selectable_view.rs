@@ -490,6 +490,15 @@ impl AreaSelection {
         self.copy(surface).map(|(text, _)| text)
     }
 
+    /// The selected text of the views there are: what a menu's title
+    /// shows, without waiting for the engine ([`Self::copy`]).
+    pub(crate) fn mounted_text(&self) -> Option<String> {
+        let active = self.active.borrow();
+        let active = active.as_ref().filter(|a| !a.model.is_empty())?;
+        let text = active.model.text(&collect(&active.area()?));
+        Some(text).filter(|t| !t.is_empty())
+    }
+
     /// The selected text and its HTML ([`SelectionModel::html`]: with
     /// bold, italic or links), as a copy puts them on the pasteboard
     /// (`None` as [`Self::text`]). The engine makes it when some of the

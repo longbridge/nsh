@@ -152,30 +152,35 @@ fn select_all_takes_the_rows_with_no_view_yet() {
     }
 }
 
-/// A selection by the mouse whose middle has no view any more, only its
-/// ends, copies the middle too.
+/// A selection by the mouse whose middle has no view, only its ends, takes
+/// the middle too: also `<Each>` rows a jump of the scroll bar passed, which
+/// were never rendered. The rows after it stay unrendered.
 #[test]
-fn a_copy_has_the_rows_that_lost_their_view() {
-    let mut app = open(Kind::Rows);
-    app.drag(
-        "text:row 001",
-        point(px(20.0), px(0.0)),
-        nsh_testing::DragOptions::default(),
-    )
-    .unwrap();
-    for _ in 0..5 {
-        scroll_by(&mut app, 1000.0);
+fn a_range_takes_the_rows_between_its_ends() {
+    for kind in [Kind::Rows, Kind::Each] {
+        let mut app = open(kind);
+        app.drag(
+            "text:row 001",
+            point(px(20.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        scroll_by(&mut app, 5000.0);
+        assert!(!app.shows("row 060"), "the rows between have no view");
+        app.hold_keys("shift", true).unwrap();
+        app.drag(
+            "text:row 126",
+            point(px(20.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.hold_keys("shift", false).unwrap();
+        // From the end of row 1 to the end of row 126.
+        assert_eq!(copied(&mut app), all()[2..=126]);
+        assert!(
+            app.shows("Heard 125 to row 126"),
+            "{:?}",
+            app.screen().texts()
+        );
     }
-    assert!(!app.shows("row 060"), "the rows between went");
-    app.hold_keys("shift", true).unwrap();
-    app.drag(
-        "text:row 126",
-        point(px(20.0), px(0.0)),
-        nsh_testing::DragOptions::default(),
-    )
-    .unwrap();
-    app.hold_keys("shift", false).unwrap();
-    let copied = copied(&mut app);
-    // From the end of row 1 to the end of row 126.
-    assert_eq!(copied, all()[2..=126]);
 }

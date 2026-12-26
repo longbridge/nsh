@@ -23,7 +23,7 @@ use crate::{
     geometry::{Bounds, Point, Points, point},
     ops::NodeId,
     selection::{
-        ALL, AreaTexts, END_FIELDS, ITEM_FIELDS, ListItemKey, ListedText, SelectionModel,
+        ALL, AreaTexts, END_FIELDS, ITEM_FIELDS, ListItemKey, ListedText, Reach, SelectionModel,
         SelectionTexts, TextPosition, TextTree, copy_offset, list_texts,
     },
     text::TextEngine,
@@ -176,24 +176,42 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Asks for the rows of the `<Each>`s in `area` that wait as
-    /// placeholders ([`Core::ask_row`]), their views staying culled: they
-    /// have no text until they are rendered. Whether any still waits.
+    /// placeholders ([`Core::ask_row`]) where a selection of `reach` takes
+    /// them, their views staying culled: they have no text until they are
+    /// rendered. Whether any still waits.
     #[doc(hidden)]
-    pub fn ask_area_rows(&mut self, area: NodeId) -> bool {
+    pub fn ask_area_rows(&mut self, area: NodeId, reach: Reach) -> bool {
+        if self.placeholders.is_empty() {
+            return false;
+        }
         let Ok(area) = self.key(area) else {
             return false;
         };
-        let mut waits = false;
+        let mut rows = Vec::new();
+        // How many of the two ends the walk, in document order, passed.
+        let mut passed = 0;
         let mut stack = vec![area];
         while let Some(key) = stack.pop() {
-            if self.nodes[key as usize].placeholder {
-                waits = true;
-                self.ask_row(key);
-            } else {
-                stack.extend_from_slice(&self.nodes[key as usize].children);
+            let node = &self.nodes[key as usize];
+            if let Reach::Between(ends) = reach {
+                passed += ends.iter().filter(|&&e| e == u64::from(node.id)).count();
+                if passed == ends.len() {
+                    break;
+                }
+            }
+            if !node.placeholder {
+                stack.extend(node.children.iter().rev());
+            } else if reach == Reach::All || passed > 0 {
+                rows.push(key);
             }
         }
-        waits
+        if matches!(reach, Reach::Between(ends) if passed < ends.len()) {
+            return false;
+        }
+        for &row in &rows {
+            self.ask_row(row);
+        }
+        !rows.is_empty()
     }
 
     /// Completes the `text` and `start` of selectable view `area`'s

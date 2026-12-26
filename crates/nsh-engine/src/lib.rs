@@ -76,7 +76,7 @@ use nsh_core::{
     PayloadValue, TextEngine,
     element::{JsEvent, header::MenuLifetime},
     platform::content_type,
-    selection::AreaTexts,
+    selection::{AreaTexts, Reach},
     time::Instant,
 };
 pub use nsh_core::{
@@ -2231,12 +2231,12 @@ const AREA_ROW_ROUNDS: u32 = 8;
 /// Where the answer of a [`Message::AreaTexts`] goes.
 type AreaReply = std::sync::mpsc::Sender<Option<AreaTexts>>;
 
-/// What waits for the rows of a selectable view with everything selected to
-/// be rendered ([`nsh_core::Core::ask_area_rows`]).
+/// What waits for the rows of a selectable view that are selected to be
+/// rendered ([`nsh_core::Core::ask_area_rows`]).
 #[derive(Default)]
 struct AreaWaits {
     /// Copies ([`Message::AreaTexts`]).
-    copies: Vec<(NodeId, bool, AreaReply)>,
+    copies: Vec<(NodeId, Reach, AreaReply)>,
     /// Views' `onSelectionChange`s, whose text would lack the rows: the
     /// last one of each.
     selections: Vec<(NodeId, EventPayload)>,
@@ -2256,9 +2256,9 @@ enum Message {
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
-    /// All the texts of a selectable view, for a copy; with the flag, those
-    /// of rows not rendered yet too. Without a reply it only renders them.
-    AreaTexts(NodeId, bool, Option<AreaReply>),
+    /// All the texts of a selectable view, for a copy, once the rows the
+    /// selection takes are rendered. Without a reply it only renders them.
+    AreaTexts(NodeId, Reach, Option<AreaReply>),
     /// Rows asked for a selection may be rendered now ([`AreaWaits`]).
     AreaRows,
     ContentCulling(bool),
@@ -2619,7 +2619,7 @@ impl EngineControl {
     /// ([`Self::selection_copy`]).
     #[doc(hidden)]
     pub fn selected_all(&self, area: NodeId) {
-        let _ = self.tx.send(Message::AreaTexts(area, true, None));
+        let _ = self.tx.send(Message::AreaTexts(area, Reach::All, None));
     }
 
     /// The copy, as text and HTML, of selection `model` of selectable view
@@ -2640,9 +2640,10 @@ impl EngineControl {
         if !self.culls.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
+        let reach = model.reach()?;
         let (reply, answer) = std::sync::mpsc::channel();
         self.tx
-            .send(Message::AreaTexts(area, model.is_all(), Some(reply)))
+            .send(Message::AreaTexts(area, reach, Some(reply)))
             .ok()?;
         match answer.recv_timeout(AREA_TEXTS_TIMEOUT) {
             Ok(texts) => model.copy_in(&texts?),
@@ -6922,12 +6923,14 @@ fn settle_area_waits<M: TextEngine>(script: Option<&Script>, state: &mut State<M
         .area_waits
         .copies
         .iter()
-        .map(|&(a, rows, _)| (a, rows));
-    let selections = state.area_waits.selections.iter().map(|&(a, _)| (a, true));
+        .map(|&(area, reach, _)| (area, reach));
+    let selections = state.area_waits.selections.iter();
+    let selections =
+        selections.filter_map(|(area, p)| Some((*area, nsh_core::selection::reported_reach(p)?)));
     let areas: Vec<_> = areas.chain(selections).collect();
     let mut waits = false;
-    for (area, rows) in areas {
-        waits |= rows && state.core.ask_area_rows(area);
+    for (area, reach) in areas {
+        waits |= state.core.ask_area_rows(area, reach);
     }
     if waits && state.area_waits.rounds < AREA_ROW_ROUNDS {
         state.area_waits.rounds += 1;
@@ -7114,8 +7117,8 @@ fn handle_in_app_points<M: TextEngine>(
                 // The text of rows not rendered yet is selected too.
                 if !replayed
                     && waits.rounds < AREA_ROW_ROUNDS
-                    && nsh_core::selection::reports_all(&payload)
-                    && state.core.ask_area_rows(id)
+                    && nsh_core::selection::reported_reach(&payload)
+                        .is_some_and(|reach| state.core.ask_area_rows(id, reach))
                 {
                     state.area_waits.selections.push((id, payload));
                     return true;
@@ -7216,10 +7219,10 @@ fn handle_in_app_points<M: TextEngine>(
         }
         Message::KeyScrolled(id, key_move) => state.core.key_scrolled(id, key_move),
         Message::Kept(nodes) => state.core.set_kept(&nodes),
-        Message::AreaTexts(area, rows, reply) => match reply {
-            Some(reply) => state.area_waits.copies.push((area, rows, reply)),
+        Message::AreaTexts(area, reach, reply) => match reply {
+            Some(reply) => state.area_waits.copies.push((area, reach, reply)),
             None => {
-                state.core.ask_area_rows(area);
+                state.core.ask_area_rows(area, reach);
             }
         },
         Message::AreaRows => {}

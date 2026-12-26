@@ -319,10 +319,15 @@ impl SelectionModel {
         self.bounds().is_none_or(|(start, end)| start == end)
     }
 
-    /// Everything is selected ([`Self::select_all`]).
+    /// Which texts of the area are selected ([`Reach`]). `None` without a
+    /// selection, or with one in a [document](SelectionTexts::document),
+    /// which has its lines itself.
     #[doc(hidden)]
-    pub fn is_all(&self) -> bool {
-        self.all
+    pub fn reach(&self) -> Option<Reach> {
+        if self.all {
+            return Some(Reach::All);
+        }
+        Some(Reach::Between([self.keys[0]?, self.keys[1]?]))
     }
 
     /// A pointer press at `point`: one click puts the anchor there (nothing
@@ -521,13 +526,15 @@ impl SelectionModel {
             return self.clear();
         }
         let last = texts.len() - 1;
+        let was_all = self.all;
         let changed = self.select_range(
             texts,
             TextPosition::new(0, 0),
             TextPosition::new(last, utf16_len(texts.content(last))),
         );
         self.all = true;
-        changed
+        // A drag over all that is mounted selects less.
+        changed || !was_all
     }
 
     /// Clears the selection.
@@ -1209,17 +1216,38 @@ pub fn end_fields(ends: [(u64, u32); 2]) -> [(&'static str, crate::PayloadValue)
 #[doc(hidden)]
 pub const ALL: u32 = i32::MAX as u32;
 
-/// Whether an `onSelectionChange` payload from a platform reports that
-/// everything is selected ([`SelectionModel::ends`]).
+/// Which texts of an area a selection takes: also those with no native
+/// view, and the rows not rendered yet (`Core::ask_area_rows`).
 #[doc(hidden)]
-pub fn reports_all(payload: &crate::EventPayload) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reach {
+    /// All of them ([`SelectionModel::select_all`]).
+    All,
+    /// From one of these texts ([`SelectionTexts::key`]) to the other, in
+    /// either order.
+    Between([u64; 2]),
+}
+
+/// The [`Reach`] of the selection a platform's `onSelectionChange` payload
+/// reports ([`SelectionModel::ends`]); `None` when nothing is selected.
+#[doc(hidden)]
+pub fn reported_reach(payload: &crate::EventPayload) -> Option<Reach> {
     let crate::EventPayload::Map(fields) = payload else {
-        return false;
+        return None;
     };
-    let offset = END_FIELDS[1].1;
-    fields.iter().any(
-        |(k, v)| matches!(v, crate::PayloadValue::Number(n) if *k == offset && *n == f64::from(ALL)),
-    )
+    let number = |key: &str| {
+        fields.iter().find_map(|(k, v)| match v {
+            crate::PayloadValue::Number(n) if *k == key => Some(*n),
+            _ => None,
+        })
+    };
+    let [(anchor, _), (focus, offset)] = END_FIELDS;
+    let ends = [number(anchor)? as u64, number(focus)? as u64];
+    Some(if number(offset)? == f64::from(ALL) {
+        Reach::All
+    } else {
+        Reach::Between(ends)
+    })
 }
 
 /// The payload keys of an end as listeners take it: the item's key and the
@@ -3736,7 +3764,12 @@ mod tests {
             Keyed(Fake::new(&frames), keys.collect())
         };
         let mut model = SelectionModel::new();
-        model.select_all(&texts(3..5));
+        // Dragging over all there is does not select what comes later.
+        model.select_range(&texts(3..5), pos(0, 0), pos(1, 5));
+        assert_eq!(model.reach(), Some(Reach::Between([3, 4])));
+        assert!(model.select_all(&texts(3..5)), "it selects more");
+        assert_eq!(model.reach(), Some(Reach::All));
+        assert!(!model.select_all(&texts(3..5)));
         assert_eq!(model.ends(&texts(3..5)), Some([(3, 0), (4, ALL)]));
         // Rows 5 and 6 come into view, then 1 and 2.
         assert!(model.texts_changed(&texts(3..7)));
