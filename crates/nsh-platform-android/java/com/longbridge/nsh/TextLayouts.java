@@ -486,8 +486,8 @@ final class TextLayouts {
         final int maxLines;
         final TextUtils.TruncateAt ellipsize;
         final float density;
-        /** How far each paragraph's first line starts in, in pixels. */
-        final float indent;
+        /** How far each paragraph's first line starts in, in pixels: its leading margin, which is whole. */
+        final int indent;
         /** The paragraph's line height in pixels (its strut's), or 0. */
         float lineHeightPx;
         /** Natural width (px), computed once. */
@@ -511,7 +511,7 @@ final class TextLayouts {
 
         Prepared(CharSequence text, TextPaint paint, Layout.Alignment alignment, boolean justify,
                  boolean endAligned, int maxLines, TextUtils.TruncateAt ellipsize, float density,
-                 float indent, TextDirectionHeuristic direction) {
+                 int indent, TextDirectionHeuristic direction) {
             this.direction = direction;
             this.text = text;
             this.paint = paint;
@@ -543,9 +543,19 @@ final class TextLayouts {
                 // spacing (`tracking-tight`) makes a line wider than its sum
                 // of advances, and text laid out at that sum wraps.
                 // The first line's margin has to fit beside the text too.
-                desired = (int) Math.ceil(w + negativeSpacing() + (text.length() > 0 ? indent : 0));
+                desired = wholeWidth(w + (text.length() > 0 ? indent : 0));
             }
             return desired;
+        }
+
+        /**
+         * The whole pixels a line of {@code advances} takes with {@link #negativeSpacing} added back. The sum is often a
+         * whole number that float rounding puts slightly lower or higher. Rounded up from the lower one, the line would
+         * not fit: a thousandth of a pixel is added first.
+         */
+        int wholeWidth(float advances) {
+            float spacing = negativeSpacing();
+            return (int) Math.ceil(spacing > 0 ? advances + spacing + 1e-3f : advances);
         }
 
         /** The largest negative letter spacing of any run, as positive px. */
@@ -1008,7 +1018,7 @@ final class TextLayouts {
             measured = PrecomputedText.create(s, params);
         }
         Prepared prepared = new Prepared(measured, paint, alignment, align == ALIGN_JUSTIFY, endAligned, maxLines,
-                truncate, density, Math.max(0.0f, indent) * density, direction);
+                truncate, density, margin, direction);
         if (owner != null) owner.prepared = prepared;
         if (text.length() > 0) prepared.lineHeightPx = Math.max(0, strutLineHeight * density);
         return prepared;
@@ -1065,7 +1075,7 @@ final class TextLayouts {
         // The negative letter spacing `desired()` adds back is not in the
         // lines' widths: without it the box is too narrow for the line, and
         // the final layout breaks it.
-        float w = (float) Math.ceil(Math.min(max + p.negativeSpacing(), width)) / p.density;
+        float w = Math.min(p.wholeWidth(max), width) / p.density;
         int top = layout.getLineTop(lines);
         // Lines all on the line height's grid (`linePixels`): the exact
         // height, as a view of `lines` times the line height, which the
