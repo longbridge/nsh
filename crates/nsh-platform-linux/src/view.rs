@@ -280,15 +280,25 @@ impl ViewState {
     /// and of the subtrees that moved, and this node is in both whenever
     /// the text is (`phase` flips in the first snapshot after a
     /// [`NshView::changed`]). Glyphs in a tight line and underlines reach
-    /// past the frame by `above` and `below`.
-    fn draw_overhang(&self, snapshot: &gtk::Snapshot, phase: bool, (above, below): (f32, f32)) {
+    /// past the frame by `above` and `below`, a text's shadow on every side
+    /// unless the view has a `clip`.
+    fn draw_overhang(
+        &self,
+        snapshot: &gtk::Snapshot,
+        phase: bool,
+        (above, below): (f32, f32),
+        clip: bool,
+    ) {
         if self.text.is_none() && self.input.is_none() {
             return;
         }
         // Any change of its bounds damages the old and the new ones.
         let m = TEXT_OVERHANG + if phase { 1.0 / 64.0 } else { 0.0 };
-        // A text's shadow reaches past it on every side.
-        let [top, right, bottom, left] = crate::text::shadow_overflow(self).unwrap_or_default();
+        let [top, right, bottom, left] = if clip {
+            [0.0; 4]
+        } else {
+            crate::text::shadow_overflow(self).unwrap_or_default()
+        };
         snapshot.append_color(
             &gtk::gdk::RGBA::TRANSPARENT,
             &graphene::Rect::new(
@@ -867,10 +877,10 @@ mod imp {
                 self.damage.set((phase, false));
             }
             let (above, below) = crate::text::vertical_overflow(&state);
-            state.draw_overhang(snapshot, phase, (above, below));
+            let clip = state.clips();
+            state.draw_overhang(snapshot, phase, (above, below), clip);
             let soft = crate::decor::soft_shadows(obj.upcast_ref(), &state);
             crate::decor::draw_background(snapshot, &state, soft, obj.upcast_ref());
-            let clip = state.clips();
             // A continuous-cornered clip is drawn in pieces from a node of
             // what it clips ([`crate::decor::append_clipped`]), not as a
             // path mask over all of it.
