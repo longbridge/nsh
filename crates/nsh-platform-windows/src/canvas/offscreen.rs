@@ -257,7 +257,7 @@ fn unpremultiply(pixels: &mut [u8]) {
 
 /// Straight BGRA `pixels` encoded as PNG with WIC (COM initialized on the
 /// calling thread).
-fn encode_png(pixels: &[u8], width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
+pub(crate) fn encode_png(pixels: &[u8], width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
     // SAFETY: COM calls on objects made here; `pixels` holds `height`
     // rows of `width * 4` bytes, and `out` is `size` bytes long.
     unsafe {

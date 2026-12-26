@@ -4599,6 +4599,61 @@ fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
     with_com_mta(|| decode_png_to_dib(png))
 }
 
+/// A BMP file as a PNG one, far smaller and taken wherever pictures are (web
+/// services refuse BMP); `None` if WIC cannot read it.
+fn bmp_to_png(bmp: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppBGRA;
+    with_com_mta(|| {
+        // SAFETY: `bmp` outlives the source, which drops here; `pixels` holds
+        // `h` rows of `stride` bytes.
+        unsafe {
+            let source = decode_picture(bmp, &GUID_WICPixelFormat32bppBGRA)?;
+            let (mut w, mut h) = (0, 0);
+            source.GetSize(&mut w, &mut h).ok()?;
+            let (_, _, stride, size, _) = dib_buffer_layout(w, h)?;
+            let mut pixels = Vec::new();
+            pixels.try_reserve_exact(size as usize).ok()?;
+            pixels.resize(size as usize, 0);
+            source
+                .CopyPixels(std::ptr::null(), stride, &mut pixels)
+                .ok()?;
+            crate::canvas::encode_png(&pixels, w, h).ok()
+        }
+    })
+}
+
+/// The first frame of the encoded picture `bytes` in the pixel format
+/// `format` (COM initialized on this thread).
+///
+/// # Safety
+///
+/// `bytes` must outlive the source: it reads them as its pixels are asked for.
+unsafe fn decode_picture(
+    bytes: &[u8],
+    format: &windows::core::GUID,
+) -> Option<windows::Win32::Graphics::Imaging::IWICBitmapSource> {
+    use windows::Win32::{
+        Graphics::Imaging::{
+            CLSID_WICImagingFactory, IWICImagingFactory, WICConvertBitmapSource,
+            WICDecodeMetadataCacheOnDemand,
+        },
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    };
+    // SAFETY: COM calls on objects made here; the caller keeps `bytes`
+    // longer than the source that reads them.
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        WICConvertBitmapSource(format, &frame).ok()
+    }
+}
+
 fn dib_buffer_layout(w: u32, h: u32) -> Option<(i32, i32, u32, u32, usize)> {
     if w == 0 || h == 0 {
         return None;
@@ -4617,26 +4672,11 @@ fn dib_buffer_layout(w: u32, h: u32) -> Option<(i32, i32, u32, u32, usize)> {
 }
 
 fn decode_png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
-    use windows::Win32::{
-        Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
-            IWICImagingFactory, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
-        },
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
-    };
-    // SAFETY: COM is initialized on this thread; `png` outlives the WIC stream
-    // and decoder, and all COM objects drop before returning.
+    use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppPBGRA;
+    // SAFETY: `png` outlives the source, which drops here; `dib` holds the
+    // rows after its header.
     unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let stream = wic.CreateStream().ok()?;
-        stream.InitializeFromMemory(png).ok()?;
-        let decoder = wic
-            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-            .ok()?;
-        let frame = decoder.GetFrame(0).ok()?;
-        let source: IWICBitmapSource =
-            WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
+        let source = decode_picture(png, &GUID_WICPixelFormat32bppPBGRA)?;
         let (mut w, mut h) = (0, 0);
         source.GetSize(&mut w, &mut h).ok()?;
         let (width_i32, height_i32, stride, image_size, total) = dib_buffer_layout(w, h)?;
@@ -5038,7 +5078,8 @@ pub(crate) fn clipboard_has_image() -> bool {
 }
 
 /// Picks the first registered image format whose bytes decode as a recognized
-/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB` as BMP.
+/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB` as PNG
+/// (as BMP if it cannot be converted).
 fn select_clipboard_image(
     formats: &[u32],
     read: impl Fn(u32) -> Option<Vec<u8>>,
@@ -5049,10 +5090,13 @@ fn select_clipboard_image(
         .copied()
         .filter(|&format| format != 0)
         .find_map(|format| read(format).filter(|bytes| clipboard::Image::sniff(bytes).is_some()))
-        .or_else(|| dib().and_then(|dib| bmp_file(&dib)))
+        .or_else(|| {
+            let bmp = bmp_file(&dib()?)?;
+            Some(bmp_to_png(&bmp).unwrap_or(bmp))
+        })
 }
 
-/// The clipboard's image: an encoded image format, else its bitmap as a BMP file.
+/// The clipboard's image: an encoded image format, else its bitmap as a PNG file.
 pub(crate) fn clipboard_image() -> Option<Vec<u8>> {
     use windows::Win32::System::Ole::CF_DIB;
     select_clipboard_image(&registered_image_formats(), clipboard_bytes, || {
@@ -5302,7 +5346,7 @@ mod tests {
         // Minimal valid 1x1 GIF89a header (recognized by Image::sniff).
         let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
 
-        // Corrupt image/jpeg alongside a valid CF_DIB must fall back to BMP.
+        // Corrupt image/jpeg alongside a valid CF_DIB must fall back to it, as PNG.
         let jpeg_fmt = formats[3];
         let gif_fmt = formats[4];
         let picked = select_clipboard_image(
@@ -5310,9 +5354,12 @@ mod tests {
             |fmt| (fmt == jpeg_fmt).then(|| b"not a jpeg".to_vec()),
             || Some(dib.clone()),
         )
-        .expect("fallback to CF_DIB BMP");
-        assert_eq!(&picked[..2], b"BM");
-        assert_eq!(clipboard::image_size(&picked), Some((2, 1)));
+        .expect("fallback to CF_DIB");
+        let image = clipboard::Image::sniff(&picked).expect("recognized image");
+        assert_eq!(image.mime, "image/png");
+        assert_eq!((image.width, image.height), (2, 1));
+        // The opaque white pixels, whatever their unused fourth byte says.
+        assert_eq!(png_to_dib(&picked).expect("a readable PNG")[40..], [255; 8]);
 
         // Corrupt image/jpeg alongside a valid later encoded format (image/gif)
         // skips the corrupt format and returns the valid encoded image before DIB.
