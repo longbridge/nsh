@@ -92,6 +92,64 @@ fn open_ahead(cache: Retained<NSURLCache>) {
     });
 }
 
+/// How much of a response is stored, as far as it is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// Nothing (`cache: "no-store"`).
+    Nothing,
+    /// In memory only: the request went with credentials, or the response
+    /// sets a cookie.
+    InMemory,
+    /// What the server allows: it went without.
+    Allowed,
+    /// The thread that made the request is looking at the cookies kept for
+    /// its URL ([`MemoryOnly::look`]).
+    Looking,
+    /// Not known: a redirect led it to another URL, or nobody looked.
+    Unknown,
+}
+
+impl Keep {
+    /// Of a request just made with `method` and `headers`, with the kept
+    /// cookies if `cookies`. [`Keep::Looking`] asks for
+    /// [`MemoryOnly::look`].
+    pub fn new(method: &str, headers: &[(String, String)], store: bool, cookies: bool) -> Self {
+        let named = |name: &str| {
+            ["authorization", "cookie", "proxy-authorization"]
+                .iter()
+                .any(|credential| name.eq_ignore_ascii_case(credential))
+        };
+        if !store {
+            Self::Nothing
+        } else if headers.iter().any(|(name, _)| named(name)) {
+            Self::InMemory
+        } else if !cookies {
+            Self::Allowed
+        } else if method == "GET" {
+            Self::Looking
+        } else {
+            // The cache keeps answers to GETs only: it does not ask.
+            Self::Unknown
+        }
+    }
+
+    /// The request was redirected.
+    pub fn redirected(&mut self) {
+        if matches!(self, Self::Allowed | Self::Looking) {
+            *self = Self::Unknown;
+        }
+    }
+
+    /// The response's head is here.
+    pub fn answered(&mut self, headers: &[(String, String)]) {
+        if *self != Self::Nothing
+            && (headers.iter()).any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        {
+            *self = Self::InMemory;
+        }
+    }
+}
+
 /// Which responses the sessions of one configuration keep in memory only.
 pub struct MemoryOnly {
     /// The stores of the sessions, at hand: asking a session for its
@@ -121,43 +179,65 @@ impl MemoryOnly {
         }
     }
 
-    /// What a session stores of `proposed`, the answer of `task`: in memory
-    /// only when the request went with credentials or the response sets a
-    /// cookie, so neither they nor what they gave access to are written to
+    /// What [`Keep::Looking`] comes to for a request for `url`. It takes a
+    /// microsecond or two: the thread that made the request asks once the
+    /// request is on its way, so the response does not wait for it, and the
+    /// answer is about the cookies it went with.
+    pub fn look(&self, url: &NSURL) -> Keep {
+        match self.has_cookies(url) {
+            true => Keep::InMemory,
+            false => Keep::Allowed,
+        }
+    }
+
+    /// Whether cookies are kept for `url`.
+    fn has_cookies(&self, url: &NSURL) -> bool {
+        (self.cookies.as_ref())
+            .and_then(|cookies| cookies.cookiesForURL(url))
+            .is_some_and(|cookies| !cookies.is_empty())
+    }
+
+    /// What a session stores of `proposed`, the answer of `task`, where
+    /// `keep` is what is known. What a request with credentials gets stays in
+    /// memory, so neither they nor what they gave access to are written to
     /// the disk (an entry keeps the request's headers beside the response).
     pub fn to_store(
         &self,
         task: &NSURLSessionDataTask,
         proposed: &NSCachedURLResponse,
-    ) -> Retained<NSCachedURLResponse> {
-        let Some(request) = task.currentRequest() else {
-            return in_memory(proposed);
+        keep: Keep,
+    ) -> Option<Retained<NSCachedURLResponse>> {
+        let signed_in = match keep {
+            Keep::Nothing => return None,
+            Keep::InMemory => true,
+            Keep::Allowed => false,
+            Keep::Looking | Keep::Unknown => self.is_signed_in(task, proposed),
         };
-        let url = request.URL();
-        let signed_in = self.is_signed_in(&request, url.as_deref(), proposed);
+        let url = || task.currentRequest().and_then(|request| request.URL());
         let mut urls = self.urls.lock().unwrap_or_else(|e| e.into_inner());
-        if signed_in {
-            urls.extend(url.map(|url| url.hash()));
-        } else if urls.is_empty() || url.is_none_or(|url| !urls.contains(&url.hash())) {
-            return proposed.retain();
-        }
+        let known = if signed_in {
+            url().is_some_and(|url| !urls.insert(url.hash()))
+        } else if urls.is_empty() || url().is_some_and(|url| !urls.contains(&url.hash())) {
+            return Some(proposed.retain());
+        } else {
+            true
+        };
         drop(urls);
         // An entry in memory does not replace one on the disk, which would
-        // answer again once the memory's is gone.
-        if let Some(cache) = &self.cache {
+        // answer again once the memory's is gone. From then on, none of the
+        // URL is written there.
+        if !known && let Some(cache) = &self.cache {
             cache.removeCachedResponseForDataTask(task);
         }
-        in_memory(proposed)
+        Some(in_memory(proposed))
     }
 
-    /// Whether `request`, for `url`, went with credentials, or was answered
-    /// with a cookie.
-    fn is_signed_in(
-        &self,
-        request: &NSURLRequest,
-        url: Option<&NSURL>,
-        proposed: &NSCachedURLResponse,
-    ) -> bool {
+    /// Whether `task`'s request went with credentials, or was answered with
+    /// a cookie: asked of the task itself.
+    fn is_signed_in(&self, task: &NSURLSessionDataTask, proposed: &NSCachedURLResponse) -> bool {
+        let Some(request) = task.currentRequest() else {
+            return true;
+        };
         let named = [
             ns_string!("Authorization"),
             ns_string!("Cookie"),
@@ -168,9 +248,7 @@ impl MemoryOnly {
             .any(|name| request.valueForHTTPHeaderField(name).is_some())
             // The session adds the cookies it keeps without showing them.
             || (request.HTTPShouldHandleCookies()
-                && (self.cookies.as_ref().zip(url))
-                    .and_then(|(cookies, url)| cookies.cookiesForURL(url))
-                    .is_some_and(|cookies| !cookies.is_empty()))
+                && request.URL().is_some_and(|url| self.has_cookies(&url)))
             || (proposed.response().downcast_ref::<NSHTTPURLResponse>()).is_some_and(|http| {
                 http.valueForHTTPHeaderField(ns_string!("Set-Cookie"))
                     .is_some()

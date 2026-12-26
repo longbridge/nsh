@@ -487,7 +487,7 @@ impl AppView {
     }
 
     /// Where the apps loaded from now on keep their caches (the images they
-    /// downloaded) and how much each keeps. The running app keeps the
+    /// downloaded and the HTTP cache of their `fetch`) and how much each keeps. The running app keeps the
     /// caches it was loaded with.
     pub fn set_cache(&self, cache: nsh_engine::CacheOptions) {
         self.options.borrow_mut().cache = cache;

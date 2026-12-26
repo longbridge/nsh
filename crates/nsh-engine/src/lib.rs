@@ -1698,6 +1698,14 @@ pub trait Network: Send + Sync + 'static {
     ) -> Box<dyn FetchTask> {
         self.fetch(request, events)
     }
+
+    /// How the images of an app on this stack download, when not as the
+    /// process's do: with the cookies of its `fetch`.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn image_transport(&self) -> Option<Arc<dyn nsh_core::image::loader::Transport>> {
+        None
+    }
 }
 
 /// Reads the app's bundled files (`asset:/…` URIs): from the app's
@@ -3810,8 +3818,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             media_files,
             // The same cache as the platform's ([`Engine::image_cache`]).
             disk: resources.image_cache,
-            // The platform's, if it set one ([`nsh_core::image::loader::set_transport`]).
-            transport: None,
+            // `None`: the platform's, if it set one
+            // ([`nsh_core::image::loader::set_transport`]).
+            transport: (config.network.as_ref()).and_then(|network| network.image_transport()),
         };
         #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
         core.set_image_context(image_context.clone());

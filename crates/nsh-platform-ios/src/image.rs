@@ -312,9 +312,16 @@ pub(crate) struct ImageLoader {
     files: std::sync::Arc<nsh_core::access::MediaFiles>,
     /// The disk cache remote images go through.
     disk: Option<DiskCache>,
+    /// Remote images download in it: the process's, or an embedded app's.
+    session: Retained<NSURLSession>,
 }
 
 impl ImageLoader {
+    /// Downloads in `session` from now on, with its cookies.
+    pub(crate) fn download_with(&mut self, session: Retained<NSURLSession>) {
+        self.session = session;
+    }
+
     /// Where `asset:/` URIs resolve.
     pub(crate) fn asset_base(&self) -> Option<&AssetBase> {
         self.asset_base.as_ref()
@@ -347,6 +354,7 @@ impl ImageLoader {
             access,
             files,
             disk,
+            session: NSURLSession::sharedSession(),
         }
     }
 
@@ -522,6 +530,7 @@ impl ImageLoader {
                 None
             }
             Some(Source::Url(url)) => Some(crate::image::download(
+                &self.session,
                 id,
                 &url,
                 uri.to_owned(),
@@ -602,6 +611,7 @@ impl ImageLoader {
             return;
         };
         let task = crate::image::download(
+            &self.session,
             id,
             &url,
             uri.to_owned(),
@@ -1157,10 +1167,12 @@ fn cache_headers(response: &NSHTTPURLResponse) -> CacheHeaders {
     CacheHeaders::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
-/// Downloads `url` with `headers` (a revalidation's conditions), through
+/// Downloads `url` in `session` with `headers` (a revalidation's conditions), through
 /// `cache` when there is one, reporting progress and then
 /// [`LoadEvent::Bytes`].
+#[allow(clippy::too_many_arguments)]
 fn download(
+    session: &NSURLSession,
     id: u64,
     url: &NSURL,
     uri: String,
@@ -1194,7 +1206,7 @@ fn download(
             &NSString::from_str(name),
         );
     }
-    let task = NSURLSession::sharedSession().dataTaskWithRequest(&request);
+    let task = session.dataTaskWithRequest(&request);
     // The task keeps its delegate until it completes.
     task.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     task.resume();

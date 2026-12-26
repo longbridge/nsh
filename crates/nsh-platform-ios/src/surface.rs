@@ -1320,11 +1320,13 @@ impl RootView {
         }
         let access = Arc::new(app.access());
         let cache = system_cache(self.ivars().options.cache.clone());
-        let network = match &app {
-            App::Js(bundle) if !crate::app::RootController::runs(self) => {
-                crate::net::embedded_network(EmbeddedApp::new(bundle.app_id.as_deref(), &cache))
+        let (network, images) = match &app {
+            App::Js(bundle) if !self.ivars().options.own_app => {
+                let app = EmbeddedApp::new(bundle.app_id.as_deref(), &cache);
+                let (network, images) = crate::net::embedded_network(app);
+                (network, Some(images))
             }
-            _ => crate::net::network(),
+            _ => (crate::net::network(), None),
         };
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
         crate::system::observe_shaders(&mounter);
@@ -1435,6 +1437,9 @@ impl RootView {
             access,
             self.ivars().options.components.clone(),
         );
+        if let Some(session) = images {
+            installed.images.download_with(session);
+        }
         installed.watch_scrolls(self.ivars().options.scroll_watchers.clone());
         if self.ivars().options.handoff {
             installed.hand_off();
@@ -1601,6 +1606,9 @@ pub struct SurfaceOptions {
     /// viewport (true, the default), or all of it
     /// ([`Surface::set_content_culling`]).
     pub content_culling: bool,
+    /// Its apps are the one this process runs ([`crate::run_app`]), not
+    /// embedded in another: they share the process's cookies and HTTP cache.
+    pub(crate) own_app: bool,
 }
 
 impl Default for SurfaceOptions {
@@ -1620,6 +1628,7 @@ impl Default for SurfaceOptions {
             fps: false,
             handoff: false,
             content_culling: true,
+            own_app: false,
         }
     }
 }

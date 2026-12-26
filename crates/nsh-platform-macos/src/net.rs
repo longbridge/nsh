@@ -17,10 +17,11 @@ use std::{
     },
 };
 
+use nsh_core::image::loader::Transport;
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
-use nsh_platform_apple::http_store::{self, EmbeddedApp, MemoryOnly};
+use nsh_platform_apple::http_store::{self, EmbeddedApp, Keep, MemoryOnly};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
     rc::{Retained, autoreleasepool},
@@ -33,7 +34,7 @@ use objc2_foundation::{
     NSURLSessionDataTask, NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
     NSURLSessionTaskDelegate,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 /// The network stack of the process's own app, and of the Rust code compiled
 /// into it.
@@ -45,7 +46,7 @@ pub(crate) fn network() -> Arc<dyn Network> {
 }
 
 /// The network stack of an app embedded in this process: the same one each
-/// time it runs.
+/// time it runs. Its images download with the cookies of its `fetch`.
 pub(crate) fn embedded_network(app: EmbeddedApp) -> Arc<dyn Network> {
     static NETWORKS: OnceLock<Mutex<FxHashMap<EmbeddedApp, Arc<UrlSessionNetwork>>>> =
         OnceLock::new();
@@ -63,18 +64,18 @@ const BODY_BUFFER: usize = 64 << 10;
 /// session to the next, its identifier.
 type TaskKey = (u32, usize);
 
-/// What the delegate reports to.
-type Tasks = Mutex<FxHashMap<TaskKey, FetchEvents>>;
+/// A task under way: what the delegate reports to, and how much of its
+/// response is stored.
+struct Reporting {
+    events: FetchEvents,
+    keep: Keep,
+}
+
+type Tasks = Mutex<FxHashMap<TaskKey, Reporting>>;
 
 fn tasks() -> &'static Tasks {
     static TASKS: OnceLock<Tasks> = OnceLock::new();
     TASKS.get_or_init(Tasks::default)
-}
-
-/// Tasks whose response must not be stored (`cache: "no-store"`).
-fn no_store() -> &'static Mutex<FxHashSet<TaskKey>> {
-    static NO_STORE: OnceLock<Mutex<FxHashSet<TaskKey>>> = OnceLock::new();
-    NO_STORE.get_or_init(Mutex::default)
 }
 
 /// The `NSURLRequest` policy for a Fetch cache mode. `no-cache` reloads:
@@ -96,12 +97,14 @@ fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
     let key = (session, task.taskIdentifier());
     let mut tasks = tasks().lock().expect("tasks");
     let done = matches!(event, FetchEvent::End | FetchEvent::Failed(_));
-    if let Some(events) = tasks.get_mut(&key) {
-        events(event);
+    if let Some(task) = tasks.get_mut(&key) {
+        if let FetchEvent::Head(head) = &event {
+            task.keep.answered(&head.headers);
+        }
+        (task.events)(event);
     }
     if done {
         tasks.remove(&key);
-        no_store().lock().expect("no store").remove(&key);
     }
 }
 
@@ -110,6 +113,10 @@ struct UrlSessionNetwork {
     follow: Session,
     /// Stops at redirects (`redirect: "manual"`).
     manual: Session,
+    /// What both store.
+    memory_only: Arc<MemoryOnly>,
+    /// Whether it is an embedded app's.
+    embedded: bool,
 }
 
 /// A session and its number.
@@ -148,6 +155,8 @@ impl UrlSessionNetwork {
         Self {
             follow: session(true),
             manual: session(false),
+            memory_only,
+            embedded: app.is_some(),
         }
     }
 }
@@ -209,6 +218,11 @@ impl Network for UrlSessionNetwork {
     ) -> Box<dyn FetchTask> {
         autoreleasepool(|_| self.start(request, false, events))
     }
+
+    fn image_transport(&self) -> Option<Arc<dyn Transport>> {
+        self.embedded
+            .then(|| crate::image::transport(self.follow.session.clone()))
+    }
 }
 
 impl UrlSessionNetwork {
@@ -224,7 +238,10 @@ impl UrlSessionNetwork {
             return Box::new(Failed);
         };
         let ns = NSMutableURLRequest::requestWithURL(&url);
-        ns.setHTTPMethod(&NSString::from_str(&request.method));
+        // `GET` is what a request is made with.
+        if request.method != "GET" {
+            ns.setHTTPMethod(&NSString::from_str(&request.method));
+        }
         ns.setCachePolicy(cache_policy(request.cache));
         if !cookies {
             ns.setHTTPShouldHandleCookies(false);
@@ -257,20 +274,20 @@ impl UrlSessionNetwork {
         };
         let task = session.session.dataTaskWithRequest(&ns);
         let key = (session.number, task.taskIdentifier());
-        if request.cache == HttpCache::NoStore {
-            no_store().lock().expect("no store").insert(key);
-        }
-        let events = Arc::new(Mutex::new(events));
-        let reported = events.clone();
+        let store = request.cache != HttpCache::NoStore;
+        let keep = Keep::new(&request.method, &request.headers, store, cookies);
+        // The thread that writes a streamed body reports, too.
+        let writer = writer.map(|output| {
+            let shared = Arc::new(Mutex::new(std::mem::replace(&mut events, Box::new(|_| {}))));
+            let reported = shared.clone();
+            events = Box::new(move |e| (reported.lock().expect("events"))(e));
+            (output, shared)
+        });
         // Registered before the task starts: the delegate may report at once.
-        tasks().lock().expect("tasks").insert(
-            key,
-            Box::new(move |e| (reported.lock().expect("events"))(e)),
-        );
-        let body = writer.map(|output| {
+        (tasks().lock().expect("tasks")).insert(key, Reporting { events, keep });
+        let body = writer.map(|(output, events)| {
             let (tx, rx) = channel::<Option<Vec<u8>>>();
             let output = Output(output);
-            let events = events.clone();
             std::thread::Builder::new()
                 .name("nsh-net-body".into())
                 .spawn(move || write_body(&output, &rx, &events))
@@ -278,6 +295,14 @@ impl UrlSessionNetwork {
             tx
         });
         task.resume();
+        if keep == Keep::Looking {
+            let found = self.memory_only.look(&url);
+            if let Some(task) = tasks().lock().expect("tasks").get_mut(&key)
+                && task.keep == Keep::Looking
+            {
+                task.keep = found;
+            }
+        }
         Box::new(Task { task, key, body })
     }
 }
@@ -329,15 +354,16 @@ impl FetchTask for Failed {
 }
 
 /// The head of an HTTP response.
-fn head(response: &NSURLResponse, requested: Option<String>) -> Result<HttpHead, String> {
+fn head(response: &NSURLResponse, requested: Option<Retained<NSURL>>) -> Result<HttpHead, String> {
     let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() else {
         return Err("not an HTTP response".to_owned());
     };
-    let url = response
-        .URL()
-        .and_then(|u| u.absoluteString())
-        .map(|s| s.to_string())
-        .or(requested.clone())
+    let url = response.URL();
+    let redirected = (requested.as_ref().zip(url.as_ref())).is_some_and(|(r, url)| r != url);
+    let url = url
+        .or(requested)
+        .and_then(|url| url.absoluteString())
+        .map(|url| url.to_string())
         .unwrap_or_default();
     let (keys, values) = http.allHeaderFields().to_vecs();
     let headers = keys
@@ -353,18 +379,15 @@ fn head(response: &NSURLResponse, requested: Option<String>) -> Result<HttpHead,
         status: http.statusCode() as u16,
         // HTTP/2 and 3 have no reason phrases; browsers report "" too.
         status_text: String::new(),
-        redirected: requested.is_some_and(|r| r != url),
+        redirected,
         url,
         headers,
     })
 }
 
 /// The URL the task was made with.
-fn requested(task: &NSURLSessionTask) -> Option<String> {
-    task.originalRequest()
-        .and_then(|r| r.URL())
-        .and_then(|u| u.absoluteString())
-        .map(|s| s.to_string())
+fn requested(task: &NSURLSessionTask) -> Option<Retained<NSURL>> {
+    task.originalRequest()?.URL()
 }
 
 /// The delegate's state: which session it serves.
@@ -392,12 +415,16 @@ define_class!(
         fn will_redirect(
             &self,
             _session: &NSURLSession,
-            _task: &NSURLSessionTask,
+            task: &NSURLSessionTask,
             _response: &NSHTTPURLResponse,
             request: &NSURLRequest,
             completion: &block2::DynBlock<dyn Fn(*mut NSURLRequest)>,
         ) {
             let next = if self.ivars().follow {
+                let key = (self.ivars().session, task.taskIdentifier());
+                if let Some(task) = tasks().lock().expect("tasks").get_mut(&key) {
+                    task.keep.redirected();
+                }
                 request as *const NSURLRequest as *mut NSURLRequest
             } else {
                 std::ptr::null_mut()
@@ -462,8 +489,10 @@ define_class!(
             completion: &block2::DynBlock<dyn Fn(*mut NSCachedURLResponse)>,
         ) {
             let key = (self.ivars().session, task.taskIdentifier());
-            let store = !no_store().lock().expect("no store").contains(&key);
-            let response = store.then(|| self.ivars().memory_only.to_store(task, proposed));
+            // Not known: cancelled, or an image's ([`embedded_network`]).
+            let keep =
+                (tasks().lock().expect("tasks").get(&key)).map_or(Keep::Unknown, |task| task.keep);
+            let response = self.ivars().memory_only.to_store(task, proposed, keep);
             completion.call((response
                 .as_ref()
                 .map_or(std::ptr::null_mut(), |r| Retained::as_ptr(r).cast_mut()),));
@@ -499,10 +528,11 @@ mod tests {
         io::{BufRead, BufReader, Write},
         net::TcpListener,
         path::Path,
-        sync::atomic::AtomicUsize,
+        sync::atomic::{AtomicBool, AtomicUsize},
         time::{Duration, Instant},
     };
 
+    use nsh_core::image::loader::Get;
     use nsh_engine::{CacheLocation, CacheOptions};
 
     use super::*;
@@ -615,6 +645,43 @@ mod tests {
         assert_eq!(server.get(&*app(), "/3", &[], true), "/3 [app=1]");
         assert_eq!(server.get(&*other, "/4", &[], true), "/4 []");
         assert_eq!(server.get(&*host, "/5", &[], true), "/5 [host=1]");
+    }
+
+    #[test]
+    fn the_images_of_an_embedded_app_download_with_its_cookies() {
+        let server = Server::start();
+        let app = embedded("com.example.images", CacheLocation::Off);
+        server.get(&*app, "/set/app", &[], true);
+        let images = app.image_transport().expect("a transport of its own");
+        let image = images.get(Get {
+            url: &format!("{}/image", server.url),
+            headers: &[],
+            cached: true,
+            access: &nsh_engine::Access::all(),
+            cancelled: &AtomicBool::new(false),
+            progress: &mut |_, _| {},
+        });
+        assert_eq!(&image.unwrap().body[..], b"/image [app=1]");
+        // The process's own app's download as they always did.
+        assert!(network().image_transport().is_none());
+    }
+
+    /// The cookie a redirect sets counts for the response it leads to.
+    #[test]
+    fn a_redirect_that_signs_in_keeps_the_answer_off_the_disk() {
+        let mut keep = Keep::new("GET", &[], true, true);
+        assert_eq!(keep, Keep::Looking);
+        keep.redirected();
+        assert_eq!(keep, Keep::Unknown);
+        keep.answered(&[("set-cookie".into(), "a=1".into())]);
+        assert_eq!(keep, Keep::InMemory);
+        let token = [("authorization".into(), "Bearer x".into())];
+        let mut keep = Keep::new("GET", &token, true, false);
+        keep.redirected();
+        assert_eq!(keep, Keep::InMemory);
+        let mut keep = Keep::new("GET", &token, false, true);
+        keep.answered(&[("Set-Cookie".into(), "a=1".into())]);
+        assert_eq!(keep, Keep::Nothing);
     }
 
     #[test]
