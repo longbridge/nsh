@@ -3623,7 +3623,16 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     let Some(mut notes) = input.with_editor(Editor::take_notes) else {
         return false;
     };
-    if (notes.changed || notes.composition_end) && !notes.from_undo_redo {
+    let kept_typed = notes
+        .changed_by_timer
+        .is_some_and(|selection| undo_late_correction(input, selection));
+    if kept_typed {
+        notes.from_undo_redo = true;
+        input.mark_undone_spelling();
+    } else if (notes.changed || notes.composition_end)
+        && !notes.from_undo_redo
+        && notes.changed_by_timer.is_none()
+    {
         input.clear_undone_spelling();
     }
     let mut started = notes
@@ -4105,6 +4114,46 @@ fn checked_typed_edit(input: &InputState, typed: &str, edit: impl Fn()) -> bool 
         input.send(EM_UNDO, 0, 0);
     }
     corrected
+}
+
+/// Undoes the words RichEdit corrected from a timer of its own: its spelling
+/// service answers late after an IME's commit or on a busy machine, long after
+/// [`checked_typed_edit`] looked. `selection` is the one from before. Returns
+/// whether the text is as last reported again.
+fn undo_late_correction(input: &InputState, selection: (u32, u32)) -> bool {
+    if !keeps_typed(input) || input.is_composing() {
+        return false;
+    }
+    let typed = input.reported_text.borrow().clone();
+    if input.text() == typed {
+        return false;
+    }
+    let corrected = input.with_editor(Editor::raw_selection);
+    // Each word is an edit of its own; one tick has corrected few.
+    let mut undone = 0;
+    while undone < 8 && input.text() != typed && input.send(EM_UNDO, 0, 0).0.0 != 0 {
+        undone += 1;
+    }
+    let kept_typed = input.text() == typed;
+    if !kept_typed {
+        // Not only corrections: leave what RichEdit did.
+        for _ in 0..undone {
+            input.send(EM_REDO, 0, 0);
+        }
+    }
+    let selection = if kept_typed {
+        Some(selection)
+    } else {
+        corrected
+    };
+    if let Some((start, end)) = selection
+        && input.with_editor(Editor::raw_selection) != selection
+    {
+        input.send(EM_SETSEL, start as usize, end as isize);
+    }
+    // What the undo noted belongs to the change being handled.
+    input.with_editor(Editor::take_notes);
+    kept_typed
 }
 
 /// The characters (Unicode scalar values) of UTF-16 `units`; an unpaired
@@ -7569,6 +7618,112 @@ mod tests {
             "\u{200d}",
             5
         ));
+    }
+
+    #[test]
+    fn a_correction_from_a_timer_keeps_the_typed_word() {
+        if run_in_own_process(
+            "NSH_LATE_SPELLING_CORRECTION_ALONE",
+            "text_input::tests::a_correction_from_a_timer_keeps_the_typed_word",
+        ) {
+            return;
+        }
+        let (surface, view, input) = spelling_guard_fixture(19);
+        // The word is typed and reported; then RichEdit's timer corrects it.
+        let correct_late = |selection: (usize, usize)| {
+            value(&view, "recieve ", input.count.get());
+            process(&surface, &view, &input);
+            assert_eq!(*input.reported_text.borrow(), "recieve ");
+            input.send(EM_SETSEL, selection.0, selection.1 as isize);
+            input.with_editor(Editor::take_notes);
+            simulate_spelling_correction(&input);
+            assert_eq!(input.text(), "receive ");
+            input.with_editor(|e| e.note_timer_change((selection.0 as u32, selection.1 as u32)));
+            process(&surface, &view, &input)
+        };
+
+        for selection in [(8, 8), (3, 5)] {
+            let count = input.count.get();
+            assert!(!correct_late(selection), "nothing to report");
+            assert_eq!(input.text(), "recieve ");
+            assert_eq!(input.count.get(), count, "no onChangeText");
+            assert_eq!(
+                input.with_editor(Editor::raw_selection),
+                Some((selection.0 as u32, selection.1 as u32)),
+                "the selection is where the user left it"
+            );
+            assert!(!input.with_editor(Editor::has_notes).unwrap());
+            assert!(key(&surface, &spelling_guard_key(0x59, true)));
+            assert_eq!(input.text(), "recieve ", "redo leaves the word as typed");
+        }
+
+        // Two words corrected in one tick.
+        value(&view, "wrold recieve ", input.count.get());
+        process(&surface, &view, &input);
+        let correct = |start: usize, end: usize, word: &str| {
+            input.send(EM_SETSEL, start, end as isize);
+            replace_selection(&input, word);
+            input.send(EM_SETSEL, 14, 14);
+        };
+        input.with_editor(Editor::take_notes);
+        correct(0, 5, "world");
+        correct(6, 13, "receive");
+        assert_eq!(input.text(), "world receive ");
+        input.with_editor(|e| e.note_timer_change((14, 14)));
+        assert!(!process(&surface, &view, &input));
+        assert_eq!(input.text(), "wrold recieve ");
+        assert_eq!(input.with_editor(Editor::raw_selection), Some((14, 14)));
+
+        // A change the undo cannot take back whole stays, with its caret.
+        input.with_editor(Editor::take_notes);
+        correct(0, 5, "world");
+        input.send(richedit::EM_EMPTYUNDOBUFFER, 0, 0);
+        correct(6, 13, "receive");
+        input.with_editor(|e| e.note_timer_change((14, 14)));
+        assert!(process(&surface, &view, &input));
+        assert_eq!(input.text(), "world receive ");
+        assert_eq!(*input.reported_text.borrow(), "world receive ");
+        assert_eq!(input.with_editor(Editor::raw_selection), Some((14, 14)));
+
+        // With automatic corrections on, the correction stays.
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: true,
+                ..Default::default()
+            },
+        );
+        assert!(correct_late((8, 8)), "the correction is reported");
+        assert_eq!(input.text(), "receive ");
+    }
+
+    /// An edit the field has not taken when one of RichEdit's timers fires is
+    /// the user's, not the timer's.
+    #[test]
+    fn a_timer_leaves_an_edit_the_field_has_not_seen() {
+        if run_in_own_process(
+            "NSH_TIMER_BEFORE_NOTES_ALONE",
+            "text_input::tests::a_timer_leaves_an_edit_the_field_has_not_seen",
+        ) {
+            return;
+        }
+        const SPELLING_TIMER: u32 = 438;
+        let (surface, view, input) = spelling_guard_fixture(20);
+        value(&view, "recieve ", input.count.get());
+        process(&surface, &view, &input);
+        input.send(EM_SETSEL, 8, 8);
+        input.with_editor(Editor::take_notes);
+        replace_selection(&input, "ok");
+        let host = input
+            .with_editor(|e| {
+                e.start_timer(SPELLING_TIMER);
+                e.host_ptr()
+            })
+            .unwrap();
+        assert!(richedit::fire_timer_for_host(host, SPELLING_TIMER));
+        assert_eq!(input.text(), "recieve ok");
+        assert_eq!(*input.reported_text.borrow(), "recieve ok");
     }
 
     #[test]

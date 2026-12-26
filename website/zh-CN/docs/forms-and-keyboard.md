@@ -294,7 +294,7 @@ input()
 
 在 iOS 上，`.keyboard_appearance(KeyboardAppearance::Dark)`（TSX 的 `ios={{ keyboardAppearance: "dark" }}`；或浅色、默认）让键盘使用浅色或深色外观而不随系统外观变化，适合在浅色模式下运行的深色应用。Android 的键盘始终跟随系统主题。
 
-在 Android 上，关闭 `spellCheck` 会关闭键盘建议，键盘通常也随之停止自动更正。开启 `spellCheck` 而关闭 `autoCorrect` 时会保留键盘建议且不请求自动更正，但部分键盘仍可能自动更正多行输入框。在 Windows 上，关闭 `spellCheck` 也会关闭自动更正；开启 `spellCheck` 而关闭 `autoCorrect` 时只保留下划线，不会自动更正。
+在 Android 上，这两项都只是对键盘的请求：关闭 `spellCheck` 会请求键盘不提供建议，关闭 `autoCorrect` 则不请求自动更正。是否照做由键盘决定，Gboard 在这两种情况下都可能更正单词。在 Windows 上，关闭 `spellCheck` 也会关闭自动更正；开启 `spellCheck` 而关闭 `autoCorrect` 时只保留下划线，不会自动更正。
 
 自动填充（`.auto_fill(AutoFill::Email)`，TSX 的 `autoComplete`）告诉系统字段里装的是什么，系统就能提供已保存的姓名、地址、密码以及短信中的验证码。Rust 的 `AutoFill` 每种内容一个变体（`Name`、`GivenName`、`FamilyName`、`Email`、`Tel`、`Username`、`Password`、`NewPassword`、`OneTimeCode`、`StreetAddress`、`PostalCode`、`Country`、`CreditCardNumber`、`Url`、`Birthdate` 等，以及 `Off`）。TSX 接受以下取值：`"name"`、`"given-name"`、`"family-name"`、`"email"`、`"tel"`、`"username"`、`"current-password"`、`"new-password"`、`"one-time-code"`、`"street-address"`、`"postal-code"`、`"country"`、`"cc-number"`、`"cc-exp"`、`"cc-csc"`、`"url"`、`"birthdate-full"` 等，或 `"off"`。iOS 自己的名字（`"emailAddress"`、`"oneTimeCode"` 等）也可以用在 `autoComplete` 或 `ios={{ textContentType }}` 中。
 

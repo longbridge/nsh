@@ -225,6 +225,23 @@ fn try_tom_range_text(
     Some((text, story_len))
 }
 
+/// The selection of `services` as they keep it (`EM_EXGETSEL`).
+fn raw_selection_of(services: *mut c_void) -> (u32, u32) {
+    let mut range = CHARRANGE::default();
+    let handled = send_raw(
+        services,
+        EM_EXGETSEL,
+        WPARAM(0),
+        LPARAM(&mut range as *mut CHARRANGE as isize),
+    )
+    .is_some_and(|(hr, _)| hr == S_OK);
+    if handled {
+        (range.cpMin.max(0) as u32, range.cpMax.max(0) as u32)
+    } else {
+        (0, 0)
+    }
+}
+
 /// `EN_CHANGE`: the text changed.
 const EN_CHANGE: u32 = 0x0300;
 /// `EN_SELCHANGE`.
@@ -234,7 +251,7 @@ const EN_STARTCOMPOSITION: u32 = 0x0713;
 /// `EN_ENDCOMPOSITION` (RichEdit 8).
 const EN_ENDCOMPOSITION: u32 = 0x0714;
 /// `EM_EMPTYUNDOBUFFER`.
-const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
+pub(crate) const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
 
 /// What `msftedit.dll` gives: the factory and the interfaces' IIDs.
 struct Lib {
@@ -529,6 +546,9 @@ pub(crate) struct Notes {
     /// The text change came from `EM_UNDO` or `EM_REDO`, which must restore
     /// earlier text (including an over-length programmatic value) verbatim.
     pub(crate) from_undo_redo: bool,
+    /// The raw selection from before one of RichEdit's own timers changed the
+    /// text: its spelling service corrected a word after the edit was over.
+    pub(crate) changed_by_timer: Option<(u32, u32)>,
 }
 
 impl Notes {
@@ -541,6 +561,7 @@ impl Notes {
             && !self.composition_ended_unseen
             && self.composition_ended_span.is_none()
             && !self.from_undo_redo
+            && self.changed_by_timer.is_none()
     }
 }
 
@@ -813,6 +834,13 @@ impl Editor {
     #[cfg(test)]
     pub(crate) fn client_transform(&self) -> ClientTransform {
         self.host().client_transform.get()
+    }
+
+    /// Starts a timer as the services do, too late to fire by itself.
+    #[cfg(test)]
+    pub(crate) fn start_timer(&self, services_id: u32) {
+        // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
+        unsafe { tx_set_timer(self.host.cast_mut().cast(), services_id, 60_000) };
     }
 
     #[cfg(test)]
@@ -1174,19 +1202,7 @@ impl Editor {
     /// Current RichEdit selection as raw UTF-16 offsets via `EM_EXGETSEL`,
     /// without reading the document text.
     pub(crate) fn raw_selection(&self) -> (u32, u32) {
-        let mut range = CHARRANGE::default();
-        let handled = send_raw(
-            self.services.as_raw(),
-            EM_EXGETSEL,
-            WPARAM(0),
-            LPARAM(&mut range as *mut CHARRANGE as isize),
-        )
-        .is_some_and(|(hr, _)| hr == S_OK);
-        if handled {
-            (range.cpMin.max(0) as u32, range.cpMax.max(0) as u32)
-        } else {
-            (0, 0)
-        }
+        raw_selection_of(self.services.as_raw())
     }
 
     /// Sends the services a message: its result, and whether they handled
@@ -1248,6 +1264,15 @@ impl Editor {
     /// Whether RichEdit has notifications waiting to be delivered (`NOTES_LATER`).
     pub(crate) fn has_notes(&self) -> bool {
         !self.host().notes.get().is_empty()
+    }
+
+    /// Notes that one of RichEdit's own timers made the changes noted so far,
+    /// with `selection` before it: in the tests it corrects no spelling.
+    #[cfg(test)]
+    pub(crate) fn note_timer_change(&self, selection: (u32, u32)) {
+        let mut notes = self.host().notes.get();
+        notes.changed_by_timer = Some(selection);
+        self.host().notes.set(notes);
     }
 
     /// Takes the notifications since the last time.
@@ -2515,11 +2540,17 @@ impl Drop for HostRef {
 
 #[cfg(test)]
 pub(crate) fn fire_notes_timer_for_host(host_ptr: usize) -> bool {
+    fire_timer_for_host(host_ptr, NOTES_LATER)
+}
+
+/// Fires the timer that `host_ptr`'s services keep as `services_id`, if any.
+#[cfg(test)]
+pub(crate) fn fire_timer_for_host(host_ptr: usize, services_id: u32) -> bool {
     let sys_id = TIMERS
         .try_with(|t| {
             t.borrow()
                 .iter()
-                .find(|&&(_, h, re)| h as usize == host_ptr && re == NOTES_LATER)
+                .find(|&&(_, h, re)| h as usize == host_ptr && re == services_id)
                 .map(|&(sys, _, _)| sys)
         })
         .ok()
@@ -2527,7 +2558,7 @@ pub(crate) fn fire_notes_timer_for_host(host_ptr: usize) -> bool {
     let Some(sys_id) = sys_id else {
         return false;
     };
-    // SAFETY: dispatches the real registered `NOTES_LATER` timer callback.
+    // SAFETY: dispatches the real registered timer callback.
     unsafe { timer_proc(HWND::default(), WM_TIMER, sys_id, 0) };
     true
 }
@@ -2571,15 +2602,34 @@ unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
             if services.is_null() {
                 return;
             }
+            // The field takes an edit it has not seen yet first, so what this
+            // timer changes is told apart from it.
+            let notes = host.notes.get();
+            if notes.changed || notes.composition_end {
+                (host.after_timer)();
+                // Taking it may have replaced the editor or killed the timer.
+                let live = TIMERS
+                    .try_with(|t| t.borrow().iter().any(|e| e.0 == id))
+                    .unwrap_or(false);
+                if !live || host.services.get() != services {
+                    return;
+                }
+            }
             let services_ref = ITextServices2::from_raw_borrowed(&services)
                 .expect("services")
                 .clone();
+            let selection = raw_selection_of(services);
             send_raw(
                 services_ref.as_raw(),
                 WM_TIMER,
                 WPARAM(re_id as usize),
                 LPARAM(0),
             );
+            let mut notes = host.notes.get();
+            if notes.changed {
+                notes.changed_by_timer = Some(selection);
+                host.notes.set(notes);
+            }
             (host.after_timer)();
         }
     }));

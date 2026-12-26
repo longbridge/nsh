@@ -4258,10 +4258,9 @@ pub enum Prop {
     /// iOS (which underlines nothing while `autoCorrect` is off), and keeps
     /// AppKit's own state on macOS single-line fields. Linux ignores it
     /// and draws no underline. Passwords and read-only Windows fields never
-    /// check. On Android, spelling off turns keyboard suggestions off and
-    /// keyboards normally stop autocorrection with them; spelling on with
-    /// `autoCorrect` off keeps suggestions and does not request autocorrection,
-    /// though some keyboards may still correct multiline fields. On Windows,
+    /// check. On Android, spelling off asks the keyboard for no suggestions and
+    /// `autoCorrect` off does not ask it for autocorrection; the keyboard
+    /// decides, and Gboard may correct words in either case. On Windows,
     /// spelling off also stops autocorrection.
     #[prop(js = "spellCheck", on = INPUT)]
     SpellCheck(Option<bool>),
