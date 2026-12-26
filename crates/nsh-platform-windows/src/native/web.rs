@@ -33,7 +33,8 @@
 //! WebView2 is asynchronous: the environment (one per thread and profile
 //! folder, `%LOCALAPPDATA%\<app id>\WebView2`) and then the controller are
 //! made in the background, from the first props (`incognito` makes an
-//! InPrivate controller, whose website data stays in memory). Props and
+//! InPrivate controller, whose website data stays in memory, on a profile no
+//! other web view has open: [`PrivateProfile`]). Props and
 //! commands that come before the controller is ready wait for it
 //! ([`WebItem::ready`]). With MSVC the WebView2 loader is linked
 //! statically (`WebView2LoaderStatic.lib`), so apps do not ship
@@ -177,7 +178,10 @@ use webview2_com::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, POINT, RECT},
+        Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
+            POINT, RECT,
+        },
         Graphics::{DirectComposition::IDCompositionVisual2, Gdi::ScreenToClient},
         System::Com::CoCreateGuid,
         UI::{
@@ -419,6 +423,67 @@ impl PendingDownload {
     }
 }
 
+/// The WebView2 profile of one incognito web view, no other's while this
+/// lives.
+///
+/// InPrivate controllers of one profile share one store in memory, which goes
+/// with the last of them. So each incognito web view takes the first profile
+/// no other has open: the app's own, then `incognito-1`, `incognito-2`, ...
+/// A profile is taken again once its controller closed, so the folders
+/// WebView2 makes for the named ones (settings, no website data) are never
+/// more than the incognito web views that were open at once.
+///
+/// Every process and thread of an app shares the profile folder's browser
+/// process, so a profile is claimed with a named mutex: it exists as long as
+/// this does, and the system lets go of it when the process ends.
+struct PrivateProfile {
+    /// `None`: the app's own profile.
+    name: Option<String>,
+    claim: HANDLE,
+}
+
+impl PrivateProfile {
+    /// The first free profile of `folder`, `None` when the system gives no
+    /// claim.
+    fn claim(folder: &str) -> Option<Self> {
+        // A backslash separates namespaces in a mutex's name.
+        let folder = folder.replace('\\', "/").to_lowercase();
+        for index in 0.. {
+            let mutex = HSTRING::from(format!("Local\\nsh-incognito-{index}-{folder}"));
+            // SAFETY: default security, not owned, a valid name; the error is
+            // read before another call.
+            let (claim, error) = unsafe {
+                let claim =
+                    crate::linking::CreateMutexW(std::ptr::null(), BOOL(0), PCWSTR(mutex.as_ptr()));
+                (claim, GetLastError())
+            };
+            if claim.is_invalid() {
+                // One of a process this one may not open is taken too.
+                if error == ERROR_ACCESS_DENIED {
+                    continue;
+                }
+                log::warn!("web view: cannot claim an incognito profile: {error:?}");
+                return None;
+            }
+            let profile = PrivateProfile {
+                name: (index > 0).then(|| format!("incognito-{index}")),
+                claim,
+            };
+            if error != ERROR_ALREADY_EXISTS {
+                return Some(profile);
+            }
+        }
+        None
+    }
+}
+
+impl Drop for PrivateProfile {
+    fn drop(&mut self) {
+        // SAFETY: closes the handle this made and alone has.
+        let _ = unsafe { CloseHandle(self.claim) };
+    }
+}
+
 /// Keeps a closing page's controller open while a download it started can
 /// still write: `ICoreWebView2Controller::Close` stops the event handlers,
 /// and only a `StateChanged` event can prove a writer stopped. The last
@@ -426,6 +491,8 @@ impl PendingDownload {
 /// surface or page is held.
 struct ControllerHold {
     controller: ICoreWebView2Controller,
+    /// Dropped after the controller closed (`drop` below runs first).
+    _private_profile: Option<PrivateProfile>,
 }
 
 impl Drop for ControllerHold {
@@ -891,6 +958,8 @@ pub(crate) struct WebItem {
     composition: RefCell<Option<ICoreWebView2CompositionController>>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     webview: RefCell<Option<ICoreWebView2>>,
+    /// The profile of an `incognito` web view, until its controller closed.
+    private_profile: RefCell<Option<PrivateProfile>>,
     /// No web view can be made (no WebView2 runtime): a placeholder.
     failed: Cell<bool>,
     /// Its environment was asked for (with the first props).
@@ -995,6 +1064,7 @@ impl WebItem {
             composition: RefCell::new(None),
             controller: RefCell::new(None),
             webview: RefCell::new(None),
+            private_profile: RefCell::new(None),
             failed: Cell::new(false),
             started: Cell::new(false),
             closed: Cell::new(false),
@@ -1383,10 +1453,24 @@ impl WebItem {
                 );
             }
         };
+        let mut profile = None;
+        if private.is_some() {
+            let Some(surface) = self.surface.upgrade() else {
+                return;
+            };
+            profile = PrivateProfile::claim(&profile_folder(&surface.native.app_id.borrow()));
+            if profile.is_none() {
+                return self.unavailable("no profile of its own for an incognito web view");
+            }
+        }
+        let profile_name = profile.as_ref().and_then(|p| p.name.as_deref());
+        let profile_name = profile_name.map(HSTRING::from);
         *self.env.borrow_mut() = Some(env);
         let weak = Rc::downgrade(self);
         let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
             move |result, controller| {
+                // Held here until the controller is the item's or closed.
+                let profile = profile;
                 let Some(item) = weak.upgrade().filter(|i| i.is_active()) else {
                     // The view went away meanwhile.
                     if let Some(c) =
@@ -1398,8 +1482,9 @@ impl WebItem {
                     return Ok(());
                 };
                 match (result, controller) {
-                    (Ok(()), Some(controller)) => item.ready(controller, parent),
+                    (Ok(()), Some(controller)) => item.ready(controller, parent, profile),
                     (result, _) => {
+                        drop(profile);
                         // If the view moved and rebound to a new host window
                         // while creation on `parent` was in flight (e.g. the
                         // old window was destroyed), retry creation on the new
@@ -1430,6 +1515,9 @@ impl WebItem {
                     .CreateCoreWebView2ControllerOptions()
                     .and_then(|options| {
                         options.SetIsInPrivateModeEnabled(true)?;
+                        if let Some(name) = &profile_name {
+                            options.SetProfileName(name)?;
+                        }
                         env10.CreateCoreWebView2CompositionControllerWithOptions(
                             parent, &options, &handler,
                         )
@@ -1497,11 +1585,13 @@ impl WebItem {
         Err(Some("WebView2 host moved repeatedly during initialization"))
     }
 
-    /// The controller is made: sets it up, applies what waited for it.
+    /// The controller is made (on `private_profile` when `incognito`): sets
+    /// it up, applies what waited for it.
     fn ready(
         self: &Rc<Self>,
         composition: ICoreWebView2CompositionController,
         created_parent: HWND,
+        private_profile: Option<PrivateProfile>,
     ) {
         let Ok(controller) = composition.cast::<ICoreWebView2Controller>() else {
             return self.unavailable("no WebView2 controller");
@@ -1621,6 +1711,7 @@ impl WebItem {
         let _ = (current_parent, attached_target);
         *self.composition.borrow_mut() = Some(composition);
         *self.controller.borrow_mut() = Some(controller);
+        *self.private_profile.borrow_mut() = private_profile;
         self.evaluations.set_web(Some(webview.clone()));
         *self.webview.borrow_mut() = Some(webview);
         self.paint_background();
@@ -3750,7 +3841,10 @@ impl WebItem {
                 log::warn!("web view: cannot detach a closing page's visual: {error}");
             }
         }
-        let hold = Rc::new(ControllerHold { controller });
+        let hold = Rc::new(ControllerHold {
+            controller,
+            _private_profile: self.private_profile.borrow_mut().take(),
+        });
         let mut kept = 0;
         for watch in watches {
             if !watch.terminal.get() {
@@ -3804,6 +3898,7 @@ impl WebItem {
             // (a watch that needs its events holds it already).
             let _ = unsafe { controller.Close() };
         }
+        self.private_profile.borrow_mut().take();
         // Its visuals leave the composition (gone with the last web view).
         self.portal.borrow_mut().take();
         if let Some(surface) = self.surface.upgrade() {
@@ -8210,6 +8305,229 @@ mod tests {
                 "WebView2 did not answer"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Runs the thread's messages until `done` gives a value.
+    fn pump_until<T>(what: &str, mut done: impl FnMut() -> Option<T>) -> T {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let mut msg = MSG::default();
+            // SAFETY: a message loop on the test's own thread.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            if let Some(value) = done() {
+                return value;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The JSON result of `script` in the page.
+    fn run_in_page(web: &WebItem, script: &str) -> String {
+        let page = web.webview.borrow().clone().expect("a live page");
+        let answer = Rc::new(RefCell::new(None));
+        let slot = answer.clone();
+        let handler =
+            webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |result, json| {
+                *slot.borrow_mut() = Some(result.map(|()| json));
+                Ok(())
+            }));
+        // SAFETY: a WebView2 call on the live page, on its thread.
+        unsafe { page.ExecuteScript(&HSTRING::from(script), &handler) }.expect("script");
+        pump_until("a script's result", || answer.borrow_mut().take()).expect("script result")
+    }
+
+    #[test]
+    fn incognito_profiles_are_free_again_when_their_web_view_closes() {
+        let folder = format!(r"C:\Test {}\WebView2", std::process::id());
+        let claim = || PrivateProfile::claim(&folder).expect("a profile");
+        let (first, second, third) = (claim(), claim(), claim());
+        assert_eq!(first.name, None);
+        assert_eq!(second.name.as_deref(), Some("incognito-1"));
+        assert_eq!(third.name.as_deref(), Some("incognito-2"));
+        // Another app's are its own, and another thread's claim counts.
+        let other = PrivateProfile::claim(&format!("{folder} other")).expect("a profile");
+        assert_eq!(other.name, None);
+        drop(second);
+        let again = std::thread::scope(|scope| {
+            let thread = scope.spawn(|| claim().name.clone());
+            thread.join().expect("claiming thread")
+        });
+        assert_eq!(again.as_deref(), Some("incognito-1"));
+        drop(first);
+        assert_eq!(claim().name, None);
+    }
+
+    /// Two incognito web views open at once have a store each, a closed
+    /// one's data is gone, and the app's own web views keep theirs (#8211).
+    #[test]
+    fn incognito_web_views_do_not_share_website_data() {
+        use std::io::{Read, Write};
+
+        use nsh_core::{MountBatch, MountItem, NativeProps, ROOT_ID, ViewKind};
+        use windows::Win32::{
+            System::Ole::{OleInitialize, OleUninitialize},
+            UI::WindowsAndMessaging::DestroyWindow,
+        };
+
+        const EMPTY: &str = r#"" / ""#;
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("server");
+        let url: Arc<str> = format!("http://{}/", server.local_addr().unwrap()).into();
+        std::thread::spawn(move || {
+            for stream in server.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let _ = stream.read(&mut [0; 4096]);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                          Content-Length: 9\r\nConnection: close\r\n\r\n<p>hi</p>",
+                    );
+                });
+            }
+        });
+
+        let app_id = format!("nsh-test-incognito-{}", std::process::id());
+        let folder = profile_folder(&app_id);
+        let folders = PathBuf::from(&folder);
+        std::thread::spawn(move || {
+            // SAFETY: the test's own thread, paired below.
+            unsafe { OleInitialize(None) }.expect("OLE");
+            if wait_for_environment(&folder).is_none() {
+                eprintln!("skipped: no WebView2 runtime");
+                clear_thread_cache();
+                // SAFETY: pairs the call above.
+                unsafe { OleUninitialize() };
+                return;
+            }
+            let app = crate::app::AppView::new(
+                None,
+                crate::AppOptions {
+                    app_id,
+                    ..Default::default()
+                },
+            )
+            .expect("app view");
+            let surface = app.surface().clone();
+            surface.record_events();
+            let open = |id: NodeId, incognito: bool| {
+                surface.apply_for_test(&MountBatch {
+                    items: vec![
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::WebView,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: crate::geom::rect(0.0, 0.0, 100.0, 80.0),
+                        },
+                        MountItem::NativeProps {
+                            id,
+                            props: NativeProps::WebView(Box::new(WebProps {
+                                source: WebSource::Uri(url.clone()),
+                                incognito,
+                                ..Default::default()
+                            })),
+                        },
+                    ],
+                });
+                let web = crate::native::web_item(&surface, id).expect("web item");
+                web.start(&surface);
+                pump_until("a page", || {
+                    assert!(!web.failed.get(), "no web view: {:?}", surface.take_events());
+                    web.webview.borrow().as_ref().map(|_| ())
+                });
+                pump_until("the page's load", || {
+                    let ready = "location.href + ' ' + document.readyState";
+                    (run_in_page(&web, ready) == format!("\"{url} complete\"")).then_some(())
+                });
+                web
+            };
+            let close = |web: Rc<WebItem>, id: NodeId| {
+                surface.apply_for_test(&MountBatch {
+                    items: vec![MountItem::Remove { id }, MountItem::Delete { id }],
+                });
+                web.close();
+                assert!(web.controller.borrow().is_none());
+            };
+            let read = |web: &WebItem| {
+                run_in_page(web, "document.cookie + ' / ' + (localStorage.mark ?? '')")
+            };
+            let write = |web: &WebItem, mark: &str| {
+                run_in_page(
+                    web,
+                    &format!(
+                        "document.cookie = 'mark={mark}; max-age=3600'; localStorage.mark = '{mark}'"
+                    ),
+                );
+                assert_eq!(read(web), format!("\"mark={mark} / {mark}\""));
+            };
+
+            let own = open(2, false);
+            write(&own, "own");
+            let a = open(3, true);
+            let b = open(4, true);
+            assert_eq!(read(&a), EMPTY, "the app's data in an incognito web view");
+            write(&a, "a");
+            assert_eq!(read(&b), EMPTY, "A's data in B");
+            write(&b, "b");
+            assert_eq!(read(&a), r#""mark=a / a""#, "B's data in A");
+
+            close(a, 3);
+            let c = open(5, true);
+            assert_eq!(read(&c), EMPTY, "data left for C");
+            assert_eq!(read(&b), r#""mark=b / b""#);
+            close(b, 4);
+            close(c, 5);
+            let d = open(6, true);
+            assert_eq!(read(&d), EMPTY, "data left for D");
+            close(d, 6);
+
+            // The app's own web views still share their data.
+            let other = open(7, false);
+            assert_eq!(read(&other), r#""mark=own / own""#);
+            close(own, 2);
+            close(other, 7);
+
+            // One folder more, for the one of two open at once.
+            let folders = std::fs::read_dir(Path::new(&folder).join("EBWebView"))
+                .expect("the profile folder")
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().contains("incognito"))
+                .count();
+            assert_eq!(folders, 1);
+
+            // SAFETY: destroys this test's own hidden host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+            drop(app);
+            drop(surface);
+            clear_thread_cache();
+            // SAFETY: pairs the call above; the environments are gone.
+            unsafe { OleUninitialize() };
+        })
+        .join()
+        .expect("WebView2 thread panicked");
+        // The browser process lets go of its files as it ends.
+        for _ in 0..50 {
+            let app = folders.parent().expect("the app's folder");
+            if !app.exists() || std::fs::remove_dir_all(app).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 

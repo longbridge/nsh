@@ -70,7 +70,11 @@ use crate::surface::Surface;
 // feature for the attributes, which are always null here.
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn CreateMutexW(attributes: *const std::ffi::c_void, owner: BOOL, name: PCWSTR) -> HANDLE;
+    pub(crate) fn CreateMutexW(
+        attributes: *const std::ffi::c_void,
+        owner: BOOL,
+        name: PCWSTR,
+    ) -> HANDLE;
 }
 
 /// `COPYDATASTRUCT::dwData` of a forwarded URL ("NSHL").

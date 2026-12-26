@@ -497,7 +497,7 @@ web view has and logs a warning. To switch, show a new web view. Each platform k
 |---|---|
 | iOS, macOS | A non-persistent `WKWebsiteDataStore` of its own. |
 | Linux | An ephemeral WebKit network session of its own. |
-| Windows | An InPrivate WebView2 controller. The incognito web views open at the same time share one store in memory, cleared when the last of them closes. |
+| Windows | An InPrivate WebView2 controller with a store of its own, in memory. |
 | Android | Cookies and web storage are the app's, shared by every web view and kept after it closes. An incognito web view loads without the HTTP cache and saves no form data. |
 | Web | The browser's storage for the page's origin, as for any `iframe`. |
 

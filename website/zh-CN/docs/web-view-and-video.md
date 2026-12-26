@@ -486,7 +486,7 @@ web_view("https://example.com/preview").incognito(true).flex_1()
 |---|---|
 | iOS、macOS | 自己的一份非持久 `WKWebsiteDataStore`。 |
 | Linux | 自己的一份临时 WebKit 网络会话。 |
-| Windows | InPrivate 模式的 WebView2 控制器。同时打开的 incognito 网页视图共用一份内存中的存储，最后一个关闭时清空。 |
+| Windows | InPrivate 模式的 WebView2 控制器，存储各自独立，只在内存中。 |
 | Android | cookie 和网页存储属于整个应用，所有网页视图共用，网页视图关闭后仍然保留。incognito 网页视图加载时不使用 HTTP 缓存，也不保存表单数据。 |
 | Web | 浏览器为页面所在源保存的存储，和任何 `iframe` 一样。 |
 
