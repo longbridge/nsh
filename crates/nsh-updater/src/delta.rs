@@ -35,13 +35,22 @@ const LEVEL: i32 = 19;
 /// The largest window a patch may need, 2 GiB (`--long=31`).
 const WINDOW_LOG_MAX: u32 = 31;
 
+/// The largest app, as a `.tar`, a desktop installs from a patch, as large
+/// as the largest window. `nsh update-manifest` writes no patch over it.
+pub const APP_PATCH_LIMIT: u64 = 1 << WINDOW_LOG_MAX;
+
+/// The window that reaches from the end of a result of `result` bytes to
+/// the start of its base of `base` bytes, as far as one may reach.
+fn window_log(base: u64, result: u64) -> u32 {
+    let span = base.saturating_add(result).max(1);
+    (64 - (span - 1).leading_zeros()).clamp(20, WINDOW_LOG_MAX)
+}
+
 /// Writes into `out` the patch that makes `result` from `base`.
 pub fn make(base: &[u8], result: &[u8], out: impl Write) -> Result<(), Error> {
-    let span = (base.len() + result.len()).max(1) as u64;
-    let window_log = (64 - (span - 1).leading_zeros()).clamp(20, WINDOW_LOG_MAX);
     let mut encoder = zstd::stream::write::Encoder::with_ref_prefix(out, LEVEL, base)?;
     encoder.long_distance_matching(true)?;
-    encoder.window_log(window_log)?;
+    encoder.window_log(window_log(base.len() as u64, result.len() as u64))?;
     encoder.set_pledged_src_size(Some(result.len() as u64))?;
     encoder.write_all(result)?;
     encoder.finish()?;
@@ -49,14 +58,37 @@ pub fn make(base: &[u8], result: &[u8], out: impl Write) -> Result<(), Error> {
 }
 
 /// Applies `patch` to `base` into `out`; fails unless what it wrote has the
-/// SHA-256 `result`.
+/// SHA-256 `result`. For a patch from the publisher itself: one a device
+/// downloaded goes through [`apply_within`].
 pub fn apply(base: &[u8], patch: impl Read, out: impl Write, result: &str) -> Result<(), Error> {
+    apply_within(base, patch, out, result, u64::MAX)
+}
+
+/// As [`apply`], for a patch that may make at most `limit` bytes
+/// ([`PACKAGE_PATCH_LIMIT`], [`APP_PATCH_LIMIT`]). A patch that
+/// makes more is refused where it passes `limit`, and one that asks for a
+/// larger window than [`make`] gives a result of `limit` bytes before
+/// anything is decompressed: a few bytes can ask for 2 GiB of memory.
+pub fn apply_within(
+    base: &[u8],
+    patch: impl Read,
+    out: impl Write,
+    result: &str,
+    limit: u64,
+) -> Result<(), Error> {
     let bad = |e: io::Error| Error::Download(format!("the patch does not apply: {e}"));
     let mut decoder = zstd::stream::read::Decoder::with_ref_prefix(io::BufReader::new(patch), base)
         .map_err(bad)?;
-    decoder.window_log_max(WINDOW_LOG_MAX).map_err(bad)?;
+    decoder
+        .window_log_max(window_log(base.len() as u64, limit))
+        .map_err(bad)?;
     let mut out = Hashing::new(out);
-    io::copy(&mut decoder, &mut out).map_err(bad)?;
+    io::copy(&mut decoder.by_ref().take(limit), &mut out).map_err(bad)?;
+    if decoder.read(&mut [0]).map_err(bad)? != 0 {
+        return Err(Error::Download(format!(
+            "the patch makes more than {limit} bytes"
+        )));
+    }
     let actual = out.finish()?;
     if actual != result.to_ascii_lowercase() {
         return Err(Error::Download(format!(
@@ -395,6 +427,46 @@ mod tests {
         }
         assert!(package_base(b"NSHP not a package".to_vec(), PACKAGE_PATCH_LIMIT).is_err());
         assert!(package_identity(b"NSHP not a package").is_err());
+    }
+
+    #[test]
+    fn a_patch_makes_no_more_than_its_limit() {
+        let base = b"base".repeat(1000);
+        // Compresses to a few kilobytes at most.
+        let result = vec![0u8; 8 << 20];
+        let sha = crate::sha256(&result);
+        let mut patch = Vec::new();
+        make(&base, &result, &mut patch).unwrap();
+        assert!(patch.len() < 10_000, "{} bytes", patch.len());
+
+        let size = result.len() as u64;
+        let mut out = Vec::new();
+        apply_within(&base, &patch[..], &mut out, &sha, size).unwrap();
+        assert_eq!(out, result);
+
+        let mut out = Vec::new();
+        let refused = apply_within(&base, &patch[..], &mut out, &sha, size - 1).unwrap_err();
+        assert!(refused.to_string().contains("makes more than"), "{refused}");
+        assert_eq!(out.len() as u64, size - 1);
+    }
+
+    /// A frame of a few bytes that asks for a window of 2 GiB: within
+    /// [`PACKAGE_PATCH_LIMIT`] it is refused before anything is allocated.
+    #[test]
+    fn a_patch_asks_for_no_larger_window_than_its_result_needs() {
+        // Magic, no content size, `window_log` 31, and one last raw block
+        // of a byte.
+        let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xA8, 0x09, 0x00, 0x00, b'A'];
+        let sha = crate::sha256(b"A");
+        let mut out = Vec::new();
+        assert!(apply_within(b"base", &frame[..], &mut out, &sha, PACKAGE_PATCH_LIMIT).is_err());
+        assert!(out.is_empty());
+
+        // 64 MiB is what the largest base and result need.
+        let largest = PACKAGE_PATCH_LIMIT;
+        assert_eq!(window_log(largest, largest), 26);
+        assert_eq!(window_log(0, 0), 20);
+        assert_eq!(window_log(u64::MAX, u64::MAX), WINDOW_LOG_MAX);
     }
 
     /// A package a newer `nsh` wrote, with a file kind this runtime does not

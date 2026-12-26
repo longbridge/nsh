@@ -1981,7 +1981,13 @@ mod native {
             let out_path = dir.join(format!("delta-{key}.tar"));
             let applied = (|| {
                 let out = BufWriter::new(fs::File::create(&out_path)?);
-                nsh_updater::delta::apply(&base, fs::File::open(&patch)?, out, &delta.result)
+                nsh_updater::delta::apply_within(
+                    &base,
+                    fs::File::open(&patch)?,
+                    out,
+                    &delta.result,
+                    nsh_updater::delta::APP_PATCH_LIMIT,
+                )
             })();
             let _ = fs::remove_file(&patch);
             if let Err(e) = applied {
@@ -2326,19 +2332,13 @@ mod native {
         let _lock = lock_part(&out)?;
         let staged = (|| {
             let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-            let mut capped = Capped {
-                inner: std::io::BufWriter::new(file),
-                left: limit,
-            };
+            let mut file = std::io::BufWriter::new(file);
             let patch_file = std::fs::File::open(&patch).map_err(|e| e.to_string())?;
-            nsh_updater::delta::apply(&base, patch_file, &mut capped, &delta.result)
+            nsh_updater::delta::apply_within(&base, patch_file, &mut file, &delta.result, limit)
                 .map_err(|e| e.to_string())?;
             // Verifying reads the new package whole: not beside the old one.
             drop(base);
-            let file = capped
-                .inner
-                .into_inner()
-                .map_err(|e| e.error().to_string())?;
+            let file = file.into_inner().map_err(|e| e.error().to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             drop(file);
             verify(&out).map_err(|e| format!("package refused: {e}"))?;
@@ -2365,29 +2365,6 @@ mod native {
             if keep.is_none_or(|keep| !rest.starts_with(&format!("{keep}."))) {
                 let _ = std::fs::remove_file(entry.path());
             }
-        }
-    }
-
-    /// A writer that refuses to write past `left` bytes.
-    struct Capped<W> {
-        inner: W,
-        left: u64,
-    }
-
-    impl<W: std::io::Write> std::io::Write for Capped<W> {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if buf.len() as u64 > self.left {
-                return Err(std::io::Error::other(
-                    "the patched package is over the size a patch makes",
-                ));
-            }
-            let n = self.inner.write(buf)?;
-            self.left -= n as u64;
-            Ok(n)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.inner.flush()
         }
     }
 

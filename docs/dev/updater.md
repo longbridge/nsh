@@ -31,7 +31,7 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    offers a patch from the running version on desktop it goes first: the installed app written as the patch's reference
    (`delta::base`: entries sorted, no modes, owners or times, so publisher and app write the same bytes) must hash to
    `base`, the patch downloads resumably as `delta-<result>.patch`, and what it makes, a `.tar` of the new app, must
-   hash to `result`; any failure logs and downloads the archive. `{ signal }` (`updater/abort.rs`) rejects at once with
+   hash to `result`, over at most `delta::APP_PATCH_LIMIT` (2 GiB); any failure logs and downloads the archive. `{ signal }` (`updater/abort.rs`) rejects at once with
    `AbortError` and lets the blocking transfer stop at its next chunk, retry wait or stall timeout, deleting its `.part`
    files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
@@ -100,7 +100,9 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    package (hash, size or verification failure) removes it. When the entry offers a patch from a package the device
    has, the patch downloads instead, is checked against the manifest and verified as a whole download; any failure
    downloads the whole package. `downloadExtension` does the same. Packages above a size bound, and a device on the
-   shipped bundle, download whole.
+   shipped bundle, download whole. A patch's hash comes from the manifest, which need not be signed, so
+   `delta::apply_within` also bounds what a patch may take: it stops at the bound (`PACKAGE_PATCH_LIMIT`), and refuses a
+   zstd window larger than the base and a result of that size need (64 MiB; a frame of 10 bytes can ask for 2 GiB).
 5. The launchers (`nsh-{macos,linux,windows,ios}-app`, Android's `AppActivity` through `Native.load`) call
    `nsh_engine::updates::launch` / `package_to_run` with the platform's host profile (`host_profile()`, from the UI
    sets it serves). A `trying.nshpkg` left by the last launch crashed: it is

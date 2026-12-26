@@ -438,17 +438,31 @@ fn write_delta(
             let sha = nsh_updater::delta::tree(&new, &mut tar)?;
             (tar, sha)
         };
+        let size = result.len() as u64;
+        if size > nsh_updater::delta::APP_PATCH_LIMIT {
+            return Ok(Err(size));
+        }
         let mut patch = Vec::new();
         nsh_updater::delta::make(&base, &result, &mut patch)?;
-        Ok((base_sha, result_sha, patch))
+        Ok(Ok((base_sha, result_sha, patch)))
     })();
     let _ = fs::remove_dir_all(&scratch);
-    let (base, result, patch) =
-        made.with_context(|| format!("a patch from {}", previous.display()))?;
+    let made = made.with_context(|| format!("a patch from {}", previous.display()))?;
     let file = archive
         .file_name()
         .and_then(|f| f.to_str())
         .context("the archive has no file name")?;
+    let (base, result, patch) = match made {
+        Ok(made) => made,
+        Err(size) => {
+            ui::warn(format!(
+                "no patch from {from} for {file}: devices patch apps of at most {} bytes \
+                 unpacked, this is {size}",
+                nsh_updater::delta::APP_PATCH_LIMIT
+            ));
+            return Ok(None);
+        }
+    };
     if patch.len() as u64 * 10 > bytes.len() as u64 * 9 {
         ui::plain(format!(
             "no patch from {from} for {file}: {} bytes, the archive {}",
