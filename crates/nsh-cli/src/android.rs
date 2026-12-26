@@ -358,7 +358,8 @@ pub(crate) struct Apk<'a> {
     /// The app may show notifications: `POST_NOTIFICATIONS` is declared.
     pub(crate) notifications: bool,
     /// Web pages may use the microphone and the camera
-    /// (`webview.media`): `RECORD_AUDIO` and `CAMERA` are declared.
+    /// (`webview.media`): `RECORD_AUDIO` with
+    /// `MODIFY_AUDIO_SETTINGS`, and `CAMERA` are declared.
     pub(crate) microphone: bool,
     pub(crate) camera: bool,
     /// Packaged APK with app self-updates configured (`nsh.json` `"updater"`):
@@ -1226,6 +1227,8 @@ fn nsh_builtin_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermissi
     for (declared, name) in [
         (apk.notifications, "POST_NOTIFICATIONS"),
         (apk.microphone, "RECORD_AUDIO"),
+        // A WebView finds no microphone without it, however the user answers.
+        (apk.microphone, "MODIFY_AUDIO_SETTINGS"),
         (apk.camera, "CAMERA"),
         (apk.request_install_packages, "REQUEST_INSTALL_PACKAGES"),
     ] {
@@ -3229,8 +3232,16 @@ mod tests {
             ..apk(false, false)
         });
         assert!(manifest.contains("android.permission.RECORD_AUDIO"));
+        assert!(manifest.contains("android.permission.MODIFY_AUDIO_SETTINGS"));
         assert!(!manifest.contains("android.permission.CAMERA"));
-        assert!(!manifest_of(&apk(false, false)).contains("RECORD_AUDIO"));
+        let camera = manifest_of(&super::Apk {
+            camera: true,
+            ..apk(false, false)
+        });
+        assert!(camera.contains("android.permission.CAMERA"));
+        for manifest in [camera, manifest_of(&apk(false, false))] {
+            assert!(!manifest.contains("_AUDIO"), "{manifest}");
+        }
     }
 
     #[test]

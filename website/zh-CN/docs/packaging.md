@@ -346,7 +346,7 @@ Android 12 及更高版本（`targetSdk` 31 及以上）的应用还会带上[�
 ### 权限
 
 manifest 会声明 NSH 自身功能需要的权限：`INTERNET`，[`network()`](./device-and-environment.md#网络) 用的 `ACCESS_NETWORK_STATE`，[通知](./sandbox-and-capabilities.md#notifications)用的 `POST_NOTIFICATIONS`，web view 的 `media`
-用的 `RECORD_AUDIO` 和 `CAMERA`，以及在 Android 13 之前让运行时注册的接收器只对应用自己开放的签名级权限
+用的 `RECORD_AUDIO`、`MODIFY_AUDIO_SETTINGS` 和 `CAMERA`，以及在 Android 13 之前让运行时注册的接收器只对应用自己开放的签名级权限
 `<package>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`（与 androidx 同名）。`android.permissions` 用来添加其他权限，供应用或扩展中直接调用 Android 的代码使用：不带点的名字是
 Android 自己的权限（`android.permission.<NAME>`），带点的名字按原样写入。
 
@@ -363,7 +363,7 @@ Android 自己的权限（`android.permission.<NAME>`），带点的名字按原
 }
 ```
 
-每一项可以是权限名称字符串，也可以是带 `name` 和可选 `<uses-permission>` 属性的对象：`maxSdkVersion`（`android:maxSdkVersion`，正整数 API 级别）与 `usesPermissionFlags`（`android:usesPermissionFlags`，例如 `"neverForLocation"`；NSH 校验标志位语法，打包时由 `aapt2` 对照目标 Android SDK 校验具体标志名）。`nsh.json` 里显式声明的权限优先于 crate 和 AAR 库（并可裁决它们之间的 `usesPermissionFlags` 冲突）；NSH 自身内置功能所需的权限（`INTERNET`、`ACCESS_NETWORK_STATE`，以及启用时的 `POST_NOTIFICATIONS`、`RECORD_AUDIO` 和 `CAMERA`）始终保持无条件声明。`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
+每一项可以是权限名称字符串，也可以是带 `name` 和可选 `<uses-permission>` 属性的对象：`maxSdkVersion`（`android:maxSdkVersion`，正整数 API 级别）与 `usesPermissionFlags`（`android:usesPermissionFlags`，例如 `"neverForLocation"`；NSH 校验标志位语法，打包时由 `aapt2` 对照目标 Android SDK 校验具体标志名）。`nsh.json` 里显式声明的权限优先于 crate 和 AAR 库（并可裁决它们之间的 `usesPermissionFlags` 冲突）；NSH 自身内置功能所需的权限（`INTERNET`、`ACCESS_NETWORK_STATE`，以及启用时的 `POST_NOTIFICATIONS`、`RECORD_AUDIO`、`MODIFY_AUDIO_SETTINGS` 和 `CAMERA`）始终保持无条件声明。`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
 申请。`nsh run --target android` 也会声明这些额外权限。
 
 ### 硬件特性
@@ -1381,7 +1381,7 @@ Android 上 `android.launchScreen` 用同样的键。打包时给应用生成一
 
 | 功能 | iOS 和 macOS | Android |
 |---|---|---|
-| 采集媒体的网页（[`capabilities.webview.media`](./sandbox-and-capabilities.md#webview)） | `NSMicrophoneUsageDescription`、`NSCameraUsageDescription`；macOS 上还有 entitlements `com.apple.security.device.audio-input` 和 `com.apple.security.device.camera` | `RECORD_AUDIO`、`CAMERA` |
+| 采集媒体的网页（[`capabilities.webview.media`](./sandbox-and-capabilities.md#webview)） | `NSMicrophoneUsageDescription`、`NSCameraUsageDescription`；macOS 上还有 entitlements `com.apple.security.device.audio-input` 和 `com.apple.security.device.camera` | `RECORD_AUDIO` 和 `MODIFY_AUDIO_SETTINGS`、`CAMERA` |
 | [`Notifications`](../modules/nsh.md#notifications)，应用授予 `notifications` 或没有声明 capabilities 时 | | `POST_NOTIFICATIONS` |
 
 应用安装的 [nshm](./nshm.md) 会加上它们的 feature 需要的条目：比如 `nsh-extra` 的 `speech` 会加上麦克风和语音识别的用途说明以及 `RECORD_AUDIO`。每个 Android 包还声明了 `INTERNET` 和 `ACCESS_NETWORK_STATE`。权限说明文字是应用第一次请求时系统显示的内容，应用可以在 `infoPlist` 中改用自己的措辞
