@@ -1743,8 +1743,8 @@ impl Headless {
                 EventPayload::file_answer(id, paths),
             );
         }
-        if self.screen.take_back_asked() {
-            self.go_back(false);
+        if let Some(window) = self.screen.take_back_asked() {
+            self.go_back_to(self.screen.back_target_in(window));
         }
         // A page's history follows its pages, dialogs and address.
         self.sync_history();
@@ -2454,7 +2454,7 @@ impl Headless {
         {
             return self.done();
         }
-        if !self.go_back(true) {
+        if !self.go_back() {
             return Err(format!(
                 "{}; {}",
                 failure::NOTHING_TO_GO_BACK_FROM,
@@ -2469,7 +2469,7 @@ impl Headless {
     /// `keyboard.press("escape")` that have already run them).
     pub(super) fn back_step(&mut self) -> Result<(), String> {
         self.step("back");
-        if !self.go_back(true) {
+        if !self.go_back() {
             return Err(format!(
                 "{}; {}",
                 failure::NOTHING_TO_GO_BACK_FROM,
@@ -2501,20 +2501,23 @@ impl Headless {
         self.done()
     }
 
-    /// Goes back as a platform does; false when nothing could. `ask`: the
+    /// Goes back as a platform does; false when nothing could. The
     /// root's back listener hears it first, outside dialogs (the overlays'
     /// `onCancel`, `BackHandler`; what none takes comes back as the app's
     /// `Command::Back`, which goes back without asking).
-    fn go_back(&mut self, ask: bool) -> bool {
+    fn go_back(&mut self) -> bool {
         let control = self.engine.control();
         let target = self.screen.back_target();
-        if ask
-            && !matches!(target, Back::Close { .. })
-            && self.screen.hears(ROOT_ID, EventKind::BackPress)
+        if !matches!(target, Back::Close { .. }) && self.screen.hears(ROOT_ID, EventKind::BackPress)
         {
             control.dispatch_event(ROOT_ID, EventKind::BackPress, EventPayload::None);
             return true;
         }
+        self.go_back_to(target)
+    }
+
+    fn go_back_to(&mut self, target: Back) -> bool {
+        let control = self.engine.control();
         match target {
             Back::Pop(screen) => {
                 // Platforms tell a page that listens of every back press.
@@ -6519,6 +6522,51 @@ mod tests {
         app.press_key("z").unwrap();
         assert_eq!(app.screen().input(field).map(|i| i.text.as_str()), Some(""));
         assert_eq!(app.screen().count("text:focuses 0"), Ok(1));
+    }
+
+    #[test]
+    fn an_auto_focused_input_keeps_the_focus_over_the_calls_before_it() {
+        // A menu's trigger given the focus back, then the field its choice
+        // made (#7994).
+        let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
+        app.first_render().unwrap();
+        let Pick::One(trigger) = app.screen().view(&Selector::parse("id:after").unwrap()) else {
+            panic!("one view after the region");
+        };
+        let field = 9001;
+        app.apply(&MountBatch {
+            items: vec![
+                MountItem::Command {
+                    id: trigger,
+                    command: Command::Focus,
+                },
+                MountItem::Create {
+                    id: field,
+                    kind: nsh_core::ViewKind::Input,
+                },
+                MountItem::Input {
+                    id: field,
+                    config: Box::new(nsh_core::InputConfig {
+                        auto_focus: true,
+                        ..Default::default()
+                    }),
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: field,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: field,
+                    frame: nsh_core::Bounds::new(
+                        nsh_core::Point::new(Points(0.0), Points(0.0)),
+                        nsh_core::Size::new(Points(120.0), Points(30.0)),
+                    ),
+                },
+            ],
+        });
+        assert_eq!(app.screen().focused(), Some(field));
+        assert_eq!(app.screen().key_focus(), None);
     }
 
     #[test]

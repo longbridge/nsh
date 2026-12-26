@@ -469,7 +469,7 @@ impl<M: TextEngine> Core<M> {
     /// The input `item` of the batch makes with `autoFocus`: it takes the
     /// focus as it appears, with no command. Later configs repeat the prop,
     /// so one made in `before`, the items ahead of it.
-    fn auto_focused_by(&self, item: &MountItem, before: &[MountItem]) -> Option<Key> {
+    pub(super) fn auto_focused_by(&self, item: &MountItem, before: &[MountItem]) -> Option<Key> {
         let MountItem::Input { id, config } = item else {
             return None;
         };
@@ -479,12 +479,17 @@ impl<M: TextEngine> Core<M> {
             .flatten()
     }
 
-    /// Whether `key` is an input that takes the focus and text at once. One
-    /// hidden or out of the tree does not: Android keeps the focus where it
-    /// is until the input shows, and it may never.
-    pub(super) fn takes_text_now(&self, mut key: Key) -> bool {
+    /// Whether `key` is an input that takes the focus and text at once.
+    pub(super) fn takes_text_now(&self, key: Key) -> bool {
         let input = self.nodes[key as usize].input.as_ref();
-        if !input.is_some_and(|input| input.config.editable) || self.out_of_window(key) {
+        input.is_some_and(|input| input.config.editable) && self.shows_now(key)
+    }
+
+    /// Whether `key` can take the focus at once, as far as it shows. One
+    /// hidden or out of the tree does not: Android keeps the focus where it
+    /// is until the view shows, and it may never.
+    pub(super) fn shows_now(&self, mut key: Key) -> bool {
+        if self.out_of_window(key) {
             return false;
         }
         // A popup or a dialog is not in the view the app put it in, so

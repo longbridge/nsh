@@ -227,6 +227,8 @@ pub struct ScrollBehavior {
     pub scrolls_to_top: bool,
     /// A mouse wheel's notches glide (`smoothWheel`).
     pub smooth_wheel: bool,
+    /// They scroll with momentum instead (`wheelMomentum`).
+    pub wheel_momentum: bool,
     /// Points a mouse wheel's line scrolls; 0 for the platform's own
     /// (`wheelLineHeight`).
     pub wheel_line_height: Points,
@@ -282,6 +284,7 @@ impl Default for ScrollBehavior {
             bounces: true,
             scrolls_to_top: true,
             smooth_wheel: false,
+            wheel_momentum: false,
             wheel_line_height: Points::ZERO,
             content_inset: EdgeInsets::default(),
             scrollbar_inset: EdgeInsets::default(),

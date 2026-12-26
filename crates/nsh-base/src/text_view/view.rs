@@ -1277,7 +1277,7 @@ impl Cx {
                 // Typeset, centered, scrolling sideways when wider than
                 // the view. In a text, as the one thing in its line, so a
                 // selection takes it in as it does an inline formula
-                // (#2121).
+                // (#2121), and a copy gives its source.
                 None if let Some(formula) = self.formula(tex, true) => self
                     .part(
                         scroll()
@@ -1296,6 +1296,7 @@ impl Cx {
                                                 .flex_row()
                                                 .align_middle()
                                                 .label(tex.clone())
+                                                .copy_text(format!("$$\n{tex}\n$$"))
                                                 .child(formula),
                                         ),
                                     ),
@@ -2078,17 +2079,7 @@ impl Cx {
             } else {
                 &[Part::TableCell]
             };
-            let mut placed = Vec::new();
-            let mut col = 0;
-            for cell in cells.iter() {
-                if col >= columns {
-                    break;
-                }
-                let span = cell.span().min(columns - col);
-                placed.push((col, span, cell.content.as_slice()));
-                col += span;
-            }
-            placed.extend((col..columns).map(|c| (c, 1, &[][..])));
+            let placed = super::document::placed_cells(cells, columns);
             let mut row = view().flex_row().child(bar("│ "));
             for (n, (c, span, content)) in placed.into_iter().enumerate() {
                 if n > 0 {
@@ -2251,17 +2242,7 @@ impl Cx {
             grid.push(self.grid_row_background(r, line));
             // Each cell where it starts, as wide as it spans; the columns no
             // cell covers (a short row) are empty cells.
-            let mut placed = Vec::new();
-            let mut col = 0;
-            for cell in cells.iter() {
-                if col >= columns {
-                    break;
-                }
-                let span = cell.span().min(columns - col);
-                placed.push((col, span, cell.content.as_slice()));
-                col += span;
-            }
-            placed.extend((col..columns).map(|c| (c, 1, &[][..])));
+            let placed = super::document::placed_cells(cells, columns);
             grid.extend(placed.into_iter().map(|(c, span, content)| {
                 let end = tail && r == last_row && c + span == columns;
                 let content = self.grid_content(content, &format!("{key}.{r}.{c}"), end, align(c));
@@ -2529,9 +2510,11 @@ impl Cx {
             }
             None => {
                 let t = self.paragraph(content, key, end);
+                // A stretched paragraph typesets at the final width before its animated
+                // frame gets there, clipping the last glyphs. Move the text box instead.
                 match align {
-                    ColumnAlign::Center => t.text_center(),
-                    ColumnAlign::Right => t.text_right(),
+                    ColumnAlign::Center => t.text_center().mx(auto()),
+                    ColumnAlign::Right => t.text_right().ml(auto()),
                     ColumnAlign::Left => t.text_left(),
                     ColumnAlign::None => t,
                 }

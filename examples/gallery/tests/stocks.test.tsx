@@ -237,3 +237,30 @@ test("a change that reads as zero takes neither color", () => {
   expect(percentTone(0.004)).toBe(percentTone(0));
   expect(percentTone(-0.006)).not.toBe(percentTone(0));
 });
+
+test("a stock's columns fill up beside each other, however many levels the book shows", async () => {
+  const app = await start(desktop);
+  await app.press("label:Orbex Freight");
+  await app.waitFor("Order book");
+  const height = (label: string) => app.layout(`label:${label}`)!.height;
+  const show = async (levels: string) => {
+    await app.press("label:Levels shown");
+    await app.press(levels);
+    await app.wait(600);
+  };
+  // A short book leaves the tape room for more trades.
+  await show("1 level");
+  expect(height("Depth chart")).toBeCloseTo(120, 0);
+  expect(height("Recent trades")).toBeGreaterThan(12 * 28);
+  // A long one is what the depth chart grows beside.
+  await show("10 levels");
+  expect(height("Recent trades")).toBeCloseTo(8 * 28, 0);
+  expect(height("Depth chart")).toBeGreaterThan(200);
+});
+
+test("a day before today moves about as far as today does", () => {
+  const reach = (candles: { h: number; l: number; c: number }[]) => candles.reduce((sum, m) => sum + (m.h - m.l) / m.c, 0) / candles.length;
+  const { stocks } = createMarket();
+  const ratio = stocks.map((s) => reach(sessionsBefore(s, 1, 60)) / reach(s.minutes()));
+  expect(ratio.reduce((a, b) => a + b, 0) / ratio.length).toBeGreaterThan(0.4);
+});

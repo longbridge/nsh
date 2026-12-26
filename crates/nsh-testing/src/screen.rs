@@ -232,8 +232,9 @@ pub struct Screen {
     /// What the app asked that only a real platform answers, since the
     /// last call.
     unsupported: Vec<&'static str>,
-    /// The app asked for a back (`Command::Back`, what no listener took).
-    back_asked: bool,
+    /// The window the app asked for a back in (`Command::Back`, what no
+    /// listener took), by its root.
+    back_asked: Option<NodeId>,
     /// A JS responder holds the touches and keeps native drags from
     /// starting (`SetJsResponder`'s `block`).
     js_block: bool,
@@ -399,6 +400,9 @@ struct View {
     /// soft-wrapped line's later parts): a copy joins them with nothing
     /// between.
     continues_text: bool,
+    /// Horizontal auto margins expanding a text view's selection hit box
+    /// (`ViewProps::selection_margins`).
+    selection_margins: (Points, Points),
     /// Every line a selectable view shows (`ViewProps::selection_document`).
     selection_document: Option<nsh_core::selection::SelectionDocument>,
     /// The line of it a text shows (`ViewProps::document_line`).
@@ -984,6 +988,7 @@ impl Screen {
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
                 view.continues_text = props.continues_text;
+                view.selection_margins = props.selection_margins;
                 view.selection_document
                     .clone_from(&props.selection_document);
                 view.document_line = props.document_line;
@@ -1233,7 +1238,7 @@ impl Screen {
                 self.file_requests.push((**request).clone());
                 self.file_answers.push((*id, (**request).clone()));
             }
-            Command::Back => self.back_asked = true,
+            Command::Back => self.back_asked = Some(id),
             Command::Desktop(desktop) => match &**desktop {
                 nsh_core::desktop::DesktopCommand::PopupMenu { items, .. } => {
                     self.menu = Some(items.clone());
@@ -2278,8 +2283,18 @@ impl Screen {
     /// screen, or asks it when it prevents going back;
     /// without one, the newest modal asks to close.
     pub(crate) fn back_target(&self) -> Back {
-        let attached = self.attached();
-        let modal = self.modals_among(&attached).last().copied();
+        self.back_target_among(&self.attached())
+    }
+
+    /// [`Screen::back_target`] in one window, by its root.
+    pub(crate) fn back_target_in(&self, window: NodeId) -> Back {
+        let mut attached = self.attached();
+        attached.retain(|id| self.window_of(*id) == window);
+        self.back_target_among(&attached)
+    }
+
+    fn back_target_among(&self, attached: &[NodeId]) -> Back {
+        let modal = self.modals_among(attached).last().copied();
         let can_go_back = |stack: NodeId| {
             let screens = self.screens(stack);
             screens.len() >= 2
@@ -2491,8 +2506,8 @@ impl Screen {
         self.window_sizes.remove(&id);
     }
 
-    /// Whether the app asked for a back since the last call.
-    pub(crate) fn take_back_asked(&mut self) -> bool {
+    /// The window the app asked for a back in since the last call.
+    pub(crate) fn take_back_asked(&mut self) -> Option<NodeId> {
         std::mem::take(&mut self.back_asked)
     }
 
@@ -3047,7 +3062,7 @@ impl Screen {
     pub(crate) fn area_texts(&self, area: NodeId) -> Vec<AreaText> {
         nsh_core::selection::list_texts(&AreaViews(self), &area)
             .into_iter()
-            .map(|t| (t.view, t.text, t.frame, t.marker))
+            .map(|t| (t.view, t.text, t.frame, t.hit_frame, t.marker))
             .collect()
     }
 
@@ -4971,6 +4986,7 @@ pub(crate) type AreaText = (
     NodeId,
     Arc<nsh_core::AttributedText>,
     Bounds<Points>,
+    Bounds<Points>,
     Option<String>,
 );
 
@@ -5000,6 +5016,13 @@ impl nsh_core::selection::TextTree for AreaViews<'_> {
                 out.push((child, Bounds::new(b.origin - origin, b.size)));
             }
         }
+    }
+
+    fn selection_margins(&self, id: &NodeId) -> (Points, Points) {
+        self.0
+            .nodes
+            .get(id)
+            .map_or((Points::ZERO, Points::ZERO), |v| v.selection_margins)
     }
 }
 
