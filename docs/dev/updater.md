@@ -35,7 +35,7 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    `AbortError` and lets the blocking transfer stop at its next chunk, retry wait or stall timeout, deleting its `.part`
    files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
-   - On desktop, unpacks next to the app (at most 8 GiB in 200,000 entries, `install::LIMITS`; permissions kept, but no
+   - On desktop, unpacks next to the app (at most 8 GiB, and 1,000,000 parts in the paths of its entries, `install::LIMITS`; permissions kept, but no
      set-user-ID, set-group-ID or sticky bit), checks the new app, swaps it in (or, on Windows when Restart
      Manager confirms that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
      once the app's windows and media engines have closed; locks held by another process or of unknown ownership reject
