@@ -52,6 +52,10 @@
 //! Events and their payloads are the iOS ones: `onLoadStart` and
 //! `onNavigationStateChange` when a navigation starts, `onLoad` and
 //! `onNavigationStateChange` when it completes, `onError` when it fails.
+//! The URL reported is that of the page shown: a navigation the page starts
+//! reports its own only once its page replaces the other
+//! (`ContentLoading`), and one that ends before that reports the page that
+//! stays, not loading anymore (`Loading`).
 //!
 //! - `source.html` with a `baseUrl` navigates to the base URL and answers
 //!   the top-level document request for that URL with the HTML
@@ -126,7 +130,7 @@ use nsh_core::{
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    CallDevToolsProtocolMethodCompletedHandler,
+    CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
     DownloadStartingEventHandler, FocusChangedEventHandler,
@@ -950,6 +954,11 @@ pub(crate) struct WebItem {
     /// The page of one of [`Self::page_schemes`] the app itself opened last,
     /// if it did: its pages may link to each other.
     app_page: RefCell<AppPage>,
+    /// The URLs the app itself asked for whose navigations have not started
+    /// yet, in order.
+    opening: RefCell<Vec<String>>,
+    /// The navigation reported with `onLoadStart` and not ended yet.
+    loading: RefCell<Option<Loading>>,
     /// Where the last frame put it.
     at: Cell<Option<Placement>>,
     /// The controller's bounds applied (window pixels; `None`: hidden).
@@ -1008,6 +1017,8 @@ impl WebItem {
             bridge_pending: Cell::new(false),
             pending_actions: RefCell::default(),
             defer_pending: Cell::new(0),
+            opening: RefCell::default(),
+            loading: RefCell::default(),
             flushing_pending: Cell::new(false),
             scripts: RefCell::default(),
             scroll_script: RefCell::default(),
@@ -1679,16 +1690,26 @@ impl WebItem {
             } else if !item.allows(&url, true) {
                 // SAFETY: as above.
                 let _ = unsafe { args.SetCancel(true) };
+                item.take_opening(&url);
                 item.navigation_refused(&url);
                 return Ok(());
             }
             item.on_top_level_navigation_starting(&url, nav_id);
             item.evaluations.navigated();
-            let mut state = navigation(&sender, true);
-            state.url = url;
-            item.emitter.emit(EventKind::LoadStart, || state.payload());
-            item.emitter
-                .emit(EventKind::NavigationStateChange, || state.payload());
+            item.on_load_started(nav_id, url, navigation(&sender, true));
+            Ok(())
+        }));
+        let weak = Rc::downgrade(self);
+        let committed = ContentLoadingEventHandler::create(Box::new(move |sender, args| {
+            let (Some(item), Some(sender), Some(args)) =
+                (weak.upgrade().filter(|item| item.is_active()), sender, args)
+            else {
+                return Ok(());
+            };
+            let mut nav_id = 0u64;
+            // SAFETY: a WebView2 call on the event's live object.
+            unsafe { args.NavigationId(&mut nav_id)? };
+            item.on_load_committed(nav_id, || navigation(&sender, true));
             Ok(())
         }));
         let weak = Rc::downgrade(self);
@@ -1711,6 +1732,9 @@ impl WebItem {
                 item.on_navigation_completed(nav_id, Ok(navigation(&sender, false)));
             } else {
                 item.on_navigation_completed(nav_id, Err(status.0));
+                if let Some(id) = nav_id {
+                    item.on_load_failed(id, || navigation(&sender, false));
+                }
             }
             Ok(())
         }));
@@ -1804,9 +1828,76 @@ impl WebItem {
             let _ = webview.add_PermissionRequested(&permission, &mut token);
             let _ = webview.add_NewWindowRequested(&popup, &mut token);
             let _ = webview.add_NavigationStarting(&starting, &mut token);
+            let _ = webview.add_ContentLoading(&committed, &mut token);
             let _ = webview.add_NavigationCompleted(&completed, &mut token);
             let _ = webview.add_WebMessageReceived(&message, &mut token);
             let _ = webview.add_ProcessFailed(&failed, &mut token);
+        }
+    }
+
+    /// Reports that navigation `id` to `url` started. `state` is that of the
+    /// page shown, which stays until the new one replaces it (and for good
+    /// when the navigation is cancelled or answers with no page), so its URL
+    /// is the one reported, as on the other platforms. Only a load the app
+    /// itself asked for reports the URL asked for, also while its redirects
+    /// are followed (WebView2 reports each as a start of the same id).
+    fn on_load_started(&self, id: Option<u64>, url: String, mut state: Navigation) {
+        let asked = match self.loading.take() {
+            Some(before) if id == Some(before.id) => before.asked,
+            _ => self.take_opening(&url).then_some(url),
+        };
+        if let Some(asked) = &asked {
+            state.url.clone_from(asked);
+        }
+        *self.loading.borrow_mut() = id.map(|id| Loading { id, asked });
+        self.emitter.emit(EventKind::LoadStart, || state.payload());
+        self.emitter
+            .emit(EventKind::NavigationStateChange, || state.payload());
+    }
+
+    /// The app itself asked for `url`, whose navigation starts later.
+    fn push_opening(&self, url: &str) {
+        let mut opening = self.opening.borrow_mut();
+        // Far more than ever wait: one that never starts does not add up.
+        if opening.len() == 16 {
+            opening.remove(0);
+        }
+        opening.push(url.to_owned());
+    }
+
+    /// Whether the navigation to `url` that starts is one the app asked for,
+    /// which it then waits for no more, nor for those asked for before it.
+    fn take_opening(&self, url: &str) -> bool {
+        let mut opening = self.opening.borrow_mut();
+        let at = opening.iter().position(|asked| same_address(asked, url));
+        if let Some(at) = at {
+            opening.drain(..=at);
+        }
+        at.is_some()
+    }
+
+    /// Whether `id` is the navigation under way.
+    fn is_loading(&self, id: u64) -> bool {
+        self.loading.borrow().as_ref().is_some_and(|l| l.id == id)
+    }
+
+    /// The page of navigation `id` replaced the one before it and is still
+    /// loading, perhaps for long: its URL is the current one from now on.
+    fn on_load_committed(&self, id: u64, state: impl FnOnce() -> Navigation) {
+        if self.is_loading(id) {
+            self.emitter
+                .emit(EventKind::NavigationStateChange, || state().payload());
+        }
+    }
+
+    /// Navigation `id` ended without loading its page: the page shown is
+    /// not loading anymore. One that another replaced reports nothing, since
+    /// that one is under way.
+    fn on_load_failed(&self, id: u64, state: impl FnOnce() -> Navigation) {
+        if self.is_loading(id) && self.is_active() {
+            self.loading.take();
+            self.emitter
+                .emit(EventKind::NavigationStateChange, || state().payload());
         }
     }
 
@@ -1820,6 +1911,9 @@ impl WebItem {
         }
         match result {
             Ok(state) => {
+                if navigation_id.is_some_and(|id| self.is_loading(id)) {
+                    self.loading.take();
+                }
                 self.emitter.emit(EventKind::Load, || state.payload());
                 self.emitter
                     .emit(EventKind::NavigationStateChange, || state.payload());
@@ -3054,6 +3148,14 @@ impl WebItem {
         *self.file.borrow_mut() = source_file_scope(source);
         // So is only the scheme of the page it opens.
         *self.app_page.borrow_mut() = AppPage::shown(source, &self.page_schemes.borrow());
+        let asked = match source {
+            WebSource::Uri(url) => Some(url),
+            WebSource::Html { base_url, .. } => base_url.as_ref(),
+            WebSource::None => None,
+        };
+        if let Some(asked) = asked {
+            self.push_opening(asked);
+        }
         // SAFETY: WebView2 calls on the live web view, on its thread.
         let result = unsafe {
             match source {
@@ -3098,6 +3200,9 @@ impl WebItem {
                 }
             }
         };
+        if result.is_err() && asked.is_some() {
+            self.opening.borrow_mut().pop();
+        }
         self.emit_navigation_result(result);
     }
 
@@ -3398,6 +3503,7 @@ impl WebItem {
                     if let Some(doc) = self.html.borrow_mut().as_mut() {
                         doc.disarm();
                     }
+                    self.opening.borrow_mut().clear();
                     webview.Stop()
                 }
                 Command::InjectJavaScript(js) => webview.ExecuteScript(&HSTRING::from(js), none),
@@ -3434,7 +3540,11 @@ impl WebItem {
         let prev_page = self
             .app_page
             .replace(AppPage::opened(src, &self.page_schemes.borrow()));
+        self.push_opening(src);
         let result = navigate();
+        if result.is_err() {
+            self.opening.borrow_mut().pop();
+        }
         if result.is_err() && !self.closed.get() && !self.closing.get() {
             *self.html.borrow_mut() = prev_html;
             *self.inline_html.borrow_mut() = prev_inline_html;
@@ -4927,6 +5037,22 @@ fn same_document(a: &str, b: &str) -> bool {
     normal_document_url(a) == normal_document_url(b)
 }
 
+/// Whether the app's `asked` is what WebView2 reports as `url`, which it
+/// writes in its own form (`file:///c:/My Docs/a.html` as
+/// `file:///C:/My%20Docs/a.html`), fragments aside.
+fn same_address(asked: &str, url: &str) -> bool {
+    let parsed = |url: &str| {
+        let mut url = url::Url::parse(url).ok()?;
+        url.set_fragment(None);
+        Some(url)
+    };
+    match (parsed(asked), parsed(url)) {
+        (Some(a), Some(b)) if a.scheme() == "file" => a.as_str().eq_ignore_ascii_case(b.as_str()),
+        (Some(a), Some(b)) => a == b,
+        _ => same_document(asked, url),
+    }
+}
+
 fn escape_webview_filter(uri: &str) -> String {
     let mut escaped = String::with_capacity(uri.len());
     for ch in uri.chars() {
@@ -4959,6 +5085,15 @@ fn scroll_style(enabled: bool) -> String {
          s.textContent = 'html, body {{ overflow: hidden !important; }}'; document.documentElement.appendChild(s); }} }} \
          if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})();"
     )
+}
+
+/// A navigation under way.
+#[derive(Debug)]
+struct Loading {
+    id: u64,
+    /// The URL the app itself asked for, when it did; `None` for a
+    /// navigation the page or the user started, reload and history included.
+    asked: Option<String>,
 }
 
 /// The page's navigation state, as `WebViewNavigation`.
@@ -5957,6 +6092,117 @@ mod tests {
 
         item.on_top_level_navigation_starting(base, Some(5));
         assert_eq!(take(&item, base, None).as_deref(), Some("<p>app</p>"));
+    }
+
+    /// The `url` and `loading` of the navigation events `item` sent.
+    fn navigations(surface: &Rc<Surface>) -> Vec<(EventKind, String, bool)> {
+        let of = |payload: &EventPayload, key: &str| match payload {
+            EventPayload::Map(map) => map
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, v)| v.clone()),
+            _ => None,
+        };
+        surface
+            .take_events()
+            .iter()
+            .map(|(_, kind, payload)| {
+                let Some(PayloadValue::Str(url)) = of(payload, "url") else {
+                    panic!("no url: {payload:?}")
+                };
+                let loading = of(payload, "loading") == Some(PayloadValue::Bool(true));
+                (*kind, url, loading)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_navigation_reports_the_page_shown_until_it_replaces_it() {
+        const SHOWN: &str = "https://app.example/";
+        const NEXT: &str = "https://other.example/next";
+        let (surface, item) = test_web_item();
+        set_events(
+            &surface,
+            &[
+                EventKind::LoadStart,
+                EventKind::Load,
+                EventKind::NavigationStateChange,
+            ],
+        );
+        let page = |url: &str, loading| Navigation {
+            url: url.into(),
+            loading,
+            ..Navigation::default()
+        };
+        let start = |url: &str| {
+            [EventKind::LoadStart, EventKind::NavigationStateChange]
+                .map(|kind| (kind, url.to_owned(), true))
+        };
+        let change =
+            |url: &str, loading| [(EventKind::NavigationStateChange, url.to_owned(), loading)];
+
+        // The page starts one and cancels it (or it has no page to show).
+        item.on_load_started(Some(1), NEXT.into(), page(SHOWN, true));
+        assert_eq!(navigations(&surface), start(SHOWN));
+        item.on_navigation_completed(Some(1), Err(14));
+        item.on_load_failed(1, || page(SHOWN, false));
+        assert_eq!(navigations(&surface), change(SHOWN, false));
+
+        // Another replaces one under way: only the last one ends the load.
+        item.on_load_started(Some(2), NEXT.into(), page(SHOWN, true));
+        item.on_load_started(Some(3), NEXT.into(), page(SHOWN, true));
+        navigations(&surface);
+        item.on_load_failed(2, || page(SHOWN, false));
+        assert_eq!(navigations(&surface), []);
+
+        // It replaces the page: its URL counts before it finished loading.
+        item.on_load_committed(3, || page(NEXT, true));
+        assert_eq!(navigations(&surface), change(NEXT, true));
+        item.on_navigation_completed(Some(3), Ok(page(NEXT, false)));
+        assert_eq!(navigations(&surface)[0].1, NEXT);
+        item.on_load_failed(3, || page(NEXT, false));
+        assert_eq!(navigations(&surface), []);
+    }
+
+    #[test]
+    fn a_load_the_app_asked_for_reports_its_url_at_once() {
+        const SHOWN: &str = "https://app.example/";
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::LoadStart]);
+        let shown = || Navigation {
+            url: SHOWN.into(),
+            ..Navigation::default()
+        };
+        let started = |id, url: &str| {
+            item.on_load_started(Some(id), url.into(), shown());
+            navigations(&surface).remove(0).1
+        };
+        item.push_opening("https://docs.example");
+        // One the page started just before.
+        assert_eq!(started(1, "https://other.example/"), SHOWN);
+        assert_eq!(started(2, "https://docs.example/"), "https://docs.example/");
+        // Its redirect: still the URL the app asked for.
+        assert_eq!(
+            started(2, "https://moved.example/"),
+            "https://docs.example/"
+        );
+        // The page's own, to the same URL.
+        assert_eq!(started(3, "https://docs.example/"), SHOWN);
+        assert_eq!(started(3, "https://moved.example/"), SHOWN);
+
+        // Twice the same before either starts, the second replacing the first.
+        let file = "file:///c:/My Docs/a.html";
+        item.push_opening(file);
+        item.push_opening(file);
+        let reported = "file:///C:/My%20Docs/a.html";
+        assert_eq!(started(4, reported), reported);
+        assert_eq!(started(5, reported), reported);
+        assert_eq!(started(6, reported), SHOWN);
+        // One asked for before the one that starts does not come later.
+        item.push_opening("https://a.example/");
+        item.push_opening("https://b.example/");
+        assert_eq!(started(7, "https://b.example/"), "https://b.example/");
+        assert_eq!(started(8, "https://a.example/"), SHOWN);
     }
 
     #[test]
