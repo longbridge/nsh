@@ -531,6 +531,42 @@ impl TableCell {
     }
 }
 
+/// The most empty cells a short row of a table is filled up with, or shown
+/// with. One wide row makes the others as wide, so a small text could ask for
+/// gigabytes of them: a row that misses more stays short, and shows what it
+/// misses as one empty cell.
+pub(super) const MAX_FILLED_CELLS: usize = 64;
+
+/// Fills `row` up to `columns` with empty cells, unless it misses more than
+/// [`MAX_FILLED_CELLS`].
+pub(super) fn fill_row(row: &mut Vec<TableCell>, columns: usize) {
+    let missing = columns.saturating_sub(row.iter().map(TableCell::span).sum());
+    if missing <= MAX_FILLED_CELLS {
+        row.extend(std::iter::repeat_with(TableCell::default).take(missing));
+    }
+}
+
+/// The cells of `row` in a table of `columns`: the column each starts at, how
+/// many it spans, and its content. The columns no cell covers (a short row)
+/// are empty cells, or one when they are more than [`MAX_FILLED_CELLS`].
+pub(super) fn placed_cells(row: &[TableCell], columns: usize) -> Vec<(usize, usize, &[Inline])> {
+    let mut placed = Vec::new();
+    let mut col = 0;
+    for cell in row {
+        if col >= columns {
+            break;
+        }
+        let span = cell.span().min(columns - col);
+        placed.push((col, span, cell.content.as_slice()));
+        col += span;
+    }
+    match columns - col {
+        missing if missing > MAX_FILLED_CELLS => placed.push((col, missing, &[])),
+        _ => placed.extend((col..columns).map(|c| (c, 1, &[][..]))),
+    }
+    placed
+}
+
 /// How a column of a [`Table`] aligns its cells.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
