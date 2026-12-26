@@ -29,6 +29,27 @@ const ANIMATIONS: &[&str] = &[
 /// at several sizes.
 const ICONS: &[&str] = &["com.microsoft.ico", "com.apple.icns", "com.microsoft.cur"];
 
+/// The most a picture may take while it decodes: over a photo of 200
+/// megapixels. A file tells its size in a few bytes, and what follows may be
+/// all zeros, compressed to nothing.
+pub const MAX_DECODED_BYTES: u64 = 1 << 30;
+
+/// Whether ImageIO would hold more than [`MAX_DECODED_BYTES`] of the file
+/// `bytes`, an image `size` pixels large, for a thumbnail of any size. It
+/// reads most files a part at a time, so those of any size show small, but
+/// makes all of a PNG that is interlaced, has a palette or less than 8 bits
+/// a sample.
+pub fn too_large_for_thumbnail(bytes: &[u8], (width, height): (u32, u32)) -> bool {
+    // The PNG's signature, then its header's depth, color type and
+    // interlacing.
+    let whole = bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && bytes.get(24..29).is_some_and(|header| {
+            let (depth, color, interlaced) = (header[0], header[1], header[4]);
+            depth < 8 || color == 3 || interlaced != 0
+        });
+    whole && u64::from(width) * u64::from(height) > MAX_DECODED_BYTES / 4
+}
+
 /// The indices of the images of `source` to decode: the frames of an
 /// animation (at most `max_frames`), or the one image of a still file
 /// (`still`).
@@ -238,6 +259,28 @@ mod tests {
     /// An `side` × `side` PNG.
     fn png(side: usize) -> Vec<u8> {
         encode(&image(side), ImageFormat::Png).unwrap()
+    }
+
+    #[test]
+    fn a_png_held_whole_is_refused_past_the_limit() {
+        let header = |depth: u8, color: u8, interlaced: u8| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\0\0\0\0\0".to_vec();
+            bytes.extend([depth, color, 0, 0, interlaced]);
+            bytes
+        };
+        let refused = |bytes: &[u8]| {
+            [16_384, 16_385].map(|side| too_large_for_thumbnail(bytes, (side, side)))
+        };
+        for whole in [header(1, 0, 0), header(8, 3, 0), header(8, 6, 1)] {
+            assert_eq!(refused(&whole), [false, true]);
+        }
+        for in_parts in [header(8, 0, 0), header(8, 6, 0), header(16, 2, 0)] {
+            assert_eq!(refused(&in_parts), [false, false]);
+        }
+        assert_eq!(refused(b"\xff\xd8\xff"), [false, false]);
+        assert_eq!(refused(&header(1, 0, 0)[..26]), [false, false]);
+        // An ordinary one ImageIO wrote.
+        assert!(!too_large_for_thumbnail(&png(4), (4, 4)));
     }
 
     /// Images `sides` pixels square, in that order, in one file of type
