@@ -32,7 +32,6 @@ mod app;
 mod blur;
 mod box_none;
 mod canvas;
-mod capture;
 mod chrome;
 mod decor;
 #[cfg(feature = "dev")]
@@ -99,7 +98,6 @@ pub use crate::{
         ActivationPolicy, AppOptions, AppSource, AppView, WindowDisplay, quit_app, run_app,
         set_components, set_ui_sets,
     },
-    capture::OffscreenSurface,
     image::AssetBase,
     native::{ComponentContext, ComponentFactory, Components, NativeComponent},
     presenting::{native_view, presenting_view},

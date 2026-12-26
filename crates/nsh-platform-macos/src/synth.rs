@@ -794,7 +794,16 @@ fn blank_drawn(image: &objc2_core_graphics::CGImage) -> bool {
         .all(|px| px[3] == 0 || px[..3] == [0, 0, 0])
 }
 
-use crate::capture::png;
+/// A bitmap encoded as a PNG.
+fn png(rep: &objc2_app_kit::NSBitmapImageRep) -> Result<Vec<u8>, String> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRepPropertyKey};
+    use objc2_foundation::NSDictionary;
+    let properties = NSDictionary::<NSBitmapImageRepPropertyKey, objc2::runtime::AnyObject>::new();
+    // SAFETY: an empty property dictionary is valid for PNG.
+    let data =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties) };
+    Ok(data.ok_or("cannot encode the picture")?.to_vec())
+}
 
 /// Renders the window's content in process (`cacheDisplayInRect:`), with
 /// its sheets and visible child windows (popups) drawn over it where they
@@ -835,7 +844,18 @@ fn drawn_content(
     window: &NSWindow,
 ) -> Result<(Retained<NSView>, Retained<objc2_app_kit::NSBitmapImageRep>), String> {
     let view = window.contentView().ok_or("the window has no content")?;
-    let rep = crate::capture::bitmap(window, None)?;
+    if let Some(layer) = view.layer() {
+        crate::surface::quiet(|| order_by_z(&layer));
+    }
+    let bounds = view.bounds();
+    let rep = view
+        .bitmapImageRepForCachingDisplayInRect(bounds)
+        .ok_or("cannot make a bitmap of the window")?;
+    // An in-process picture draws masked layers whole: the children of
+    // effects (shown through their shader's frames) stay out of it.
+    let hidden = crate::shader::hide_masked(window);
+    view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    hidden.iter().for_each(|c| c.setHidden(false));
     Ok((view, rep))
 }
 
@@ -872,6 +892,34 @@ fn draw_over(
     context.flushGraphics();
     NSGraphicsContext::restoreGraphicsState_class();
     Ok(())
+}
+
+/// Orders the sublayers of `layer` and its sublayers by their `zPosition`
+/// (keeping their order where it is equal), as Core Animation composites
+/// them: `cacheDisplayInRect:` draws sublayers in their order and ignores
+/// `zPosition`, so a decoration added before a layer it is above (a
+/// border's stroke before a gradient) would look covered in the shot. The
+/// window looks the same either way.
+pub(crate) fn order_by_z(layer: &objc2_quartz_core::CALayer) {
+    // SAFETY: the main thread reads the layer tree, which nothing else
+    // changes meanwhile.
+    let Some(sublayers) = (unsafe { layer.sublayers() }) else {
+        return;
+    };
+    let layers: Vec<Retained<objc2_quartz_core::CALayer>> = sublayers.to_vec();
+    let sorted = layers
+        .windows(2)
+        .all(|w| w[0].zPosition() <= w[1].zPosition());
+    if !sorted {
+        let mut by_z = layers.clone();
+        by_z.sort_by(|a, b| a.zPosition().total_cmp(&b.zPosition()));
+        for (i, l) in by_z.iter().enumerate() {
+            layer.insertSublayer_atIndex(l, i as u32);
+        }
+    }
+    for l in &layers {
+        order_by_z(l);
+    }
 }
 
 #[cfg(test)]
