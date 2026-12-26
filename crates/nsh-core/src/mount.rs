@@ -333,13 +333,18 @@ impl ScrollBehavior {
         self.snap_interval.0 > 0.0 || !self.snap_offsets.is_empty()
     }
 
-    /// Whether a touchpad scroll can move the view together with one that
-    /// scrolls across it ([`crate::input::touchpad_target`]): it stays where
-    /// the scroll leaves it, unlike one that snaps or pages, and has one
-    /// axis, unlike one that zooms.
+    /// What the view takes of a touchpad scroll
+    /// ([`crate::input::touchpad_target`]).
     #[doc(hidden)]
-    pub fn pans_freely(&self) -> bool {
-        !self.snaps() && !self.paging && !self.zooms()
+    pub fn scroll_share(&self) -> crate::input::ScrollShare {
+        use crate::input::ScrollShare;
+        if self.zooms() {
+            ScrollShare::Both
+        } else if self.snaps() || self.paging {
+            ScrollShare::Alone
+        } else {
+            ScrollShare::Axis
+        }
     }
 
     /// The snap point a fling ends at, as in React Native: `offset` is

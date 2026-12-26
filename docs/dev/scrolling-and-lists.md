@@ -86,11 +86,14 @@
   (columns in rows, a code block in a page) goes to two. The first view (`scroll_target`) keeps its axis to the end of
   the gesture; `nsh_core::input::CrossScroll` gives the other axis to the innermost view that was under the pointer
   when the gesture began, scrolls that way and can move, once the fingers move there by half as much. A scroll that
-  drifts by less moves nothing else, and views that snap, page or zoom never share a gesture (`pans_freely`). Each
+  drifts by less moves nothing else, and views that snap, page or zoom never share a gesture (`scroll_share`). Each
   view begins, glides and ends by itself, and fingers resting on the touchpad stop both glides. So components leave the
-  wheel to their scroll views instead of listening to `onWheel`, which would take it from the page around them. Linux,
-  Windows, macOS and GPUI; mouse notches go to one view, and iOS, Android and the web scroll as the system and the
-  browser do.
+  wheel to their scroll views instead of listening to `onWheel`, which would take it from the page around them. Where
+  one of the two shares no gesture (a row that swipes in a list, a list in a pager), it is one of theirs, and its first
+  event does not say whose: that of a vertical one may be a point sideways. Once the fingers moved `CROSS_SLOP` points,
+  the other view has it if they went that view's way (`CrossStep::turned`), with all they moved and at their speed. A
+  view that snaps or pages rests until then, and never moves by the other view's axis. Linux, Windows, macOS and GPUI;
+  mouse notches go to one view, and iOS, Android and the web scroll as the system and the browser do.
 - **Scroll bars of the app's own** (`nsh/base`'s `Scrollbar`, `docs/dev/components.md` "Scroll bars"): a view the
   app places that names a scroll view or a list (`scroll={ref}`), with its look (`class`, `thumbClass`) and `mode`;
   the target's own indicator off with `scrollbar={false}`. It follows the target through the core

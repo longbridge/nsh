@@ -66,8 +66,8 @@ use nsh_core::{
     geometry::{Point, Points, point},
     input::{
         self, AuxClickTracker, Candidate, ContextMenuTarget, CrossScroll, Gate, HitArea, PAN_SLOP,
-        PRESS_SLOP, TOUCHPAD_IDLE, VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, has_press,
-        laid_out, latch_holds, transforms,
+        PRESS_SLOP, ScrollShare, TOUCHPAD_IDLE, VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE,
+        has_press, laid_out, latch_holds, transforms,
     },
     platform::InputModality,
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
@@ -4447,13 +4447,7 @@ fn touchpad_target(
         point(Points(dx), Points(dy)),
         |v| v.state().scroll.as_ref().map(|s| s.horizontal),
         takes_delta,
-        |v| {
-            v.kind() == ViewKind::Scroll
-                && v.state()
-                    .scroll
-                    .as_ref()
-                    .is_some_and(|s| s.behavior.pans_freely())
-        },
+        |v| (v.state().scroll.as_ref()).map_or(ScrollShare::Alone, |s| s.behavior.scroll_share()),
     )
 }
 
@@ -4937,6 +4931,15 @@ fn gesture_event(
             })
         };
         if let Some((view, step)) = moved {
+            if let Some(next) = &step.turned {
+                let still = crate::scroll::Offset::default();
+                crate::scroll::wheel_end(surface, &view, still, time);
+                crate::scroll::wheel_begin(surface, next);
+                if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                    w.view = Some(next.clone());
+                }
+            }
+            let view = step.turned.unwrap_or(view);
             if step.own != Point::default() {
                 let (dx, dy) = (step.own.x.0, step.own.y.0);
                 crate::scroll::wheel(surface, &view, dx, dy, false, time);
