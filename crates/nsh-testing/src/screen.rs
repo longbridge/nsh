@@ -576,6 +576,14 @@ struct Span {
     end: u32,
 }
 
+/// Selectors and text queries follow transforms. Keyboard focus, like
+/// the desktop platforms' Tab order, follows layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Geometry {
+    Drawn,
+    Layout,
+}
+
 /// Where the views around a view let it show, in the root's points.
 #[derive(Debug, Clone, Copy)]
 enum Clip {
@@ -1878,12 +1886,12 @@ impl Screen {
     /// The views of [`Screen::attached`] a user sees, in tree order: those
     /// with an area that no view around them hides (`visibility: hidden`)
     /// or clips away (`overflow: hidden`, a scroll view the user cannot
-    /// scroll, the window) after transforms. A scroll view the user can
+    /// scroll, the window) in `geometry`. A scroll view the user can
     /// scroll shows all of its content: it scrolls into view. The views a
     /// platform places show where it puts them: modals over the window,
     /// screens in their stack, header items, input accessories and
     /// overlays shown beyond their window anywhere.
-    fn shown(&self) -> Vec<NodeId> {
+    fn shown(&self, geometry: Geometry) -> Vec<NodeId> {
         let mut out = Vec::new();
         let window = self.viewport.map_or(Clip::All, |size| {
             Clip::Within(Bounds::new(Point::default(), size))
@@ -1933,7 +1941,9 @@ impl Screen {
                 view.frame.size,
             );
             transforms.truncate(path.end);
-            if let Some(matrix) = Self::transform(view) {
+            if geometry == Geometry::Drawn
+                && let Some(matrix) = Self::transform(view)
+            {
                 transforms.push((frame.origin, matrix));
                 path.end += 1;
             }
@@ -2673,7 +2683,7 @@ impl Screen {
     /// The views on screen in the order a user's eyes find them: the
     /// topmost modal's first (the last presented), then the rest.
     fn by_layer(&self) -> Vec<NodeId> {
-        let attached = self.shown();
+        let attached = self.shown(Geometry::Drawn);
         let Some(&top) = self.modals_among(&attached).last() else {
             return attached;
         };
@@ -2748,7 +2758,7 @@ impl Screen {
     /// The texts on screen, in tree order (a scroll view's content in
     /// screen order).
     pub fn texts(&self) -> Vec<&str> {
-        self.shown()
+        self.shown(Geometry::Drawn)
             .into_iter()
             .filter_map(|id| self.nodes.get(&id)?.text.as_deref())
             .collect()
@@ -2787,7 +2797,7 @@ impl Screen {
     /// part of it.
     pub fn match_texts(&self, selector: &str) -> Result<Vec<String>, String> {
         let selector = Selector::parse(selector)?;
-        let shown: HashSet<NodeId> = self.shown().into_iter().collect();
+        let shown: HashSet<NodeId> = self.shown(Geometry::Drawn).into_iter().collect();
         Ok(self
             .resolve(&selector)
             .into_iter()
@@ -4364,7 +4374,7 @@ impl Screen {
     /// takes no input, as a platform's focused view that is no longer a
     /// stop; a disabled view of another window is not over it.
     pub(crate) fn accepts_key_focus(&self, id: NodeId) -> bool {
-        self.shown().contains(&id) && self.is_tab_stop(id)
+        self.shown(Geometry::Layout).contains(&id) && self.is_tab_stop(id)
     }
 
     /// The entries of view `id`'s transform native animations drive now
@@ -4485,7 +4495,7 @@ impl Screen {
     /// takes (those that take presses unless `focusable={false}`, and
     /// `focusable={true}` ones whether or not they do), shown and enabled.
     pub(crate) fn tab_stops(&self) -> Vec<NodeId> {
-        let shown: HashSet<NodeId> = self.shown().into_iter().collect();
+        let shown: HashSet<NodeId> = self.shown(Geometry::Layout).into_iter().collect();
         nsh_core::input::tab_order(
             ROOT,
             |&id| self.reading_children(id),
@@ -4523,7 +4533,7 @@ impl Screen {
     /// app's own, else the main window's): the desktops and the web keep
     /// Tab inside it, its views the only stops while it is shown.
     pub(crate) fn focus_scope(&self, window: NodeId) -> Option<NodeId> {
-        self.modals_among(&self.shown())
+        self.modals_among(&self.shown(Geometry::Layout))
             .into_iter()
             .rev()
             .find(|&id| self.window_of(id) == window)
@@ -4531,7 +4541,9 @@ impl Screen {
 
     /// The newest modal shown over any window (not a window's own root).
     pub(crate) fn newest_modal(&self) -> Option<NodeId> {
-        self.modals_among(&self.shown()).last().copied()
+        self.modals_among(&self.shown(Geometry::Layout))
+            .last()
+            .copied()
     }
 
     /// Whether view `id` is `scope` or inside it.
@@ -4583,7 +4595,7 @@ impl Screen {
         let point = self.bounds_in_root(id)?.center();
         // Topmost by how they are stacked, not by Tab's order (an
         // overlay's content is not last there).
-        self.shown().into_iter().rev().find(|stop| {
+        self.shown(Geometry::Layout).into_iter().rev().find(|stop| {
             stops.contains(stop)
                 && self
                     .bounds_in_root(*stop)
@@ -5352,7 +5364,7 @@ mod tests {
         }]));
         assert_eq!(screen.covering(8, at), None);
         assert!(!screen.receives_pointer(6));
-        let shown = screen.shown();
+        let shown = screen.shown(Geometry::Drawn);
         assert!(shown.contains(&4) && shown.contains(&8), "{shown:?}");
         assert!(!shown.contains(&6), "{shown:?}");
     }

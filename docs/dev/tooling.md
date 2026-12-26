@@ -406,15 +406,17 @@ error, never a bare string, so adding a prefix cannot change what an existing se
 written `text:tapped: solo`. `Screen::resolve` lists the matches where a user would look first: the top modal (the last one
 presented, wherever it is in the tree, for presses, Tab and backs too), then the rest in tree
 order below the root (a scroll view's content in the order it is on screen, as the platforms' Tab and
-screen readers take it: a list's recycled cells are not in their rows' order in the tree), of a stack only its top screen, and only the views that show (`Screen::shown`, as Playwright's
-visibility): with an area (a `display: none` view has none), outside `visibility: hidden` (`ViewStyle::hidden`), not
+screen readers take it: a list's recycled cells are not in their rows' order in the tree), of a stack only its top screen, and only the views that show
+(`Screen::shown`): with an area (a `display: none` view has none), outside `visibility: hidden` (`ViewStyle::hidden`), not
 clipped away by `overflow: hidden`, a scroll view the user cannot scroll (`ScrollBehavior::enabled`) or the window
 (`Screen::set_viewport`: the headless viewport; on a host the platform's, which `Agent::sync_viewport` tells the model
 before each step). A scroll view the user can scroll shows all of its content (scrolling brings it in), a modal shows
 over the window wherever it is in the tree, header items and input accessories wherever the platform puts them.
-`Screen::shown` checks each box and clip after applying the view's and its ancestors' transforms, regardless of
-`opacity`. It keeps the matrices on the current path and projects the four corners as `drawn_bounds_in_root` does.
-The start of scrollable content is measured along the scroll view's own axis.
+For selectors and `texts()`, `Screen::shown` checks each box and clip after applying the view's and its ancestors'
+transforms (`Geometry::Drawn`), regardless of `opacity`. It keeps the matrices on the current path and projects the
+four corners as `drawn_bounds_in_root` does. The start of scrollable content is measured along the scroll view's own
+axis. Tab and keyboard focus use the same walk without transforms (`Geometry::Layout`), as the desktops do: a
+drawer translated off screen keeps its Tab stops and a focused view in it still takes keys.
 The spans of a text that take presses (`AttributedText::links`: a nested
 `<Text onPress>`, a `TextView`'s links) are views of the model too (`Screen::set_spans`), inside their text view (or
 the span around them), found by their characters (`text:`, a bare string) and pressed as the platform presses them:
@@ -925,7 +927,9 @@ batch applied to a `Screen` once more on the main thread, in development hosts o
 
 The host's side is `nsh_testing::agent` (feature `agent`: no QuickJS, no network; the dev hosts link it). Its
 `Model` keeps the headless driver's `Screen`, fed every batch the surface applied and every error the app reported,
-so selectors resolve the same everywhere; the `Agent` takes each step on a thread of its own: it resolves the
+so selectors use the same rules. Headless, `Animator::show` also gives the model the current values of transforms
+driven by `Animated`. With `--target` the platform runs the animations and the model receives no per-frame values:
+it uses layout for those entries and still applies the other transforms. The `Agent` takes each step on a thread of its own: it resolves the
 selector on the model, scrolls the view into view when it is not (the innermost scroll view around it, inside the modal it is in, that
 hides it and can still move it, a gesture at a time: one already at the end a gesture would move it towards,
 `Native::scroll_room`, is not dragged past it, where a pull to refresh starts or a page sheet closes; a view under
