@@ -213,11 +213,7 @@ fn references(text: &str) -> usize {
 }
 
 /// Refuses the styles of a document that the CSS parser takes too much for.
-/// `ids` has the elements that a `<use>` copies.
-pub(super) fn check_css<'a>(
-    doc: &'a Document<'a>,
-    ids: &HashMap<&'a str, Node<'a, 'a>>,
-) -> Result<(), Error> {
+pub(super) fn check_css(doc: &Document<'_>) -> Result<(), Error> {
     let (mut rules, mut again, mut longest) = (0u64, 0u64, 0u64);
     let mut uses = false;
     for node in doc.descendants().filter(Node::is_element) {
@@ -252,7 +248,7 @@ pub(super) fn check_css<'a>(
     }
     // usvg makes no more elements than this.
     if uses && longest.saturating_mul(u64::from(layers::MAX_VISITS)) > MAX_REREAD {
-        check_copies(doc, ids)?;
+        check_copies(doc)?;
     }
     Ok(())
 }
@@ -267,10 +263,14 @@ fn style_cost(style: &str) -> u64 {
 /// Refuses the styles that uses copy, as the parser reads each again for every
 /// copy. This goes through the document as usvg does to copy them, so it ends
 /// where usvg would.
-fn check_copies<'a>(
-    doc: &'a Document<'a>,
-    ids: &HashMap<&'a str, Node<'a, 'a>>,
-) -> Result<(), Error> {
+fn check_copies<'a>(doc: &'a Document<'_>) -> Result<(), Error> {
+    // A `<use>` copies the first element with the id.
+    let mut ids: HashMap<&str, Node<'a, '_>> = HashMap::new();
+    for node in doc.descendants().filter(Node::is_element) {
+        if let Some(id) = node.attribute("id") {
+            ids.entry(id).or_insert(node);
+        }
+    }
     // Each is read once: an element may have many attributes, and long ones.
     let mut targets = HashMap::new();
     let mut target = |node: Node<'a, 'a>| {

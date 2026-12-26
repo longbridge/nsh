@@ -95,6 +95,17 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
             ),
         ),
         (
+            "a list where references nest deeply",
+            format!(
+                "<style>{}b{{{}}}</style>{}",
+                "a,".repeat(5_000),
+                "x:y;".repeat(5_000),
+                (0..10_000)
+                    .map(|i| format!("<pattern id='p{i}' fill='url(#p{})'/>", i + 1))
+                    .collect::<String>()
+            ),
+        ),
+        (
             "a list after an at-rule",
             format!(
                 "<style>@import x;{}b{{{}}}</style>{shape}",
