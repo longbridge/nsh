@@ -1088,7 +1088,8 @@ pub fn cuts_before_paragraph(
 ///   has no width: the line's own paragraph without its trailing whitespace.
 ///   `Tail` cuts it to `width`, or puts one `…` after it if it fits, as text
 ///   is left out either way: an empty line is a bare `…`, as with the
-///   browser's `-webkit-line-clamp`. `Clip` leaves it as it is.
+///   browser's `-webkit-line-clamp`. `Clip` leaves it as it is (`None` for an
+///   empty line, which stays as set).
 pub fn clamped_last_line(
     source: &CFAttributedString,
     typesetter: &objc2_core_text::CTTypesetter,
@@ -1145,32 +1146,29 @@ pub fn clamped_last_line(
     {
         trim_end -= 1;
     }
-    if ellipsize == nsh_core::EllipsizeMode::Clip {
+    // An empty line has no `base`: CoreText takes an empty range for all of
+    // the rest, which is the next paragraph.
+    let base = (trim_end > start_c).then(|| {
         // SAFETY: `start_c..trim_end` lies within `source`.
-        return Some(unsafe {
+        unsafe {
             typesetter.line(CFRange {
                 location: start_c,
                 length: trim_end - start_c,
             })
-        });
+        }
+    });
+    if ellipsize == nsh_core::EllipsizeMode::Clip {
+        return base;
     }
     // `Tail`: cut `base` (`start_c..trim_end`) to `width` with CoreText first;
     // when `base` is wider than the box it adds the token itself.
     let idx = attr_index.clamp(0, (len - 1).max(0));
-    // SAFETY: `start_c..trim_end` lies within `source` and `idx` below `len`.
-    let (base, token) = unsafe {
-        (
-            typesetter.line(CFRange {
-                location: start_c,
-                length: trim_end - start_c,
-            }),
-            ellipsis_token(source, idx),
-        )
-    };
+    // SAFETY: `idx` lies below `len`.
+    let token = unsafe { ellipsis_token(source, idx) };
     // SAFETY: valid line and token.
-    if let Some(cut) =
-        unsafe { base.truncated_line(width, CTLineTruncationType::End, Some(&token)) }
-        && line_has_ellipsis_token(&cut)
+    if let Some(cut) = base.and_then(|base| unsafe {
+        base.truncated_line(width, CTLineTruncationType::End, Some(&token))
+    }) && line_has_ellipsis_token(&cut)
     {
         return Some(cut);
     }
@@ -4590,6 +4588,17 @@ mod hard_break_clamp_tests {
                 assert!(a >= 0 && b <= 5, "space before break drawn: {a}..{b}");
             }
         }
+    }
+
+    #[test]
+    fn an_empty_cut_line_takes_nothing_of_the_next_paragraph() {
+        let s = attributed("First\n\nThird, a paragraph wider than its box");
+        // SAFETY: valid source.
+        let ts = unsafe { CTFramesetter::with_attributed_string(&s).typesetter() };
+        let cut = |ellipsize| clamped_last_line(&s, &ts, 6, ellipsize, 6, 60.0);
+        let info = runs_info(&cut(nsh_core::EllipsizeMode::Tail).unwrap());
+        assert!(info.len() == 1 && info[0].2, "only the ellipsis: {info:?}");
+        assert!(cut(nsh_core::EllipsizeMode::Clip).is_none());
     }
 
     #[test]
