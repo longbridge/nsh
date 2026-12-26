@@ -78,7 +78,8 @@ path (the SVG plus other operations) copies the cached segment into a new path f
 SVG again. Animated path arguments still decode for each drawing, because their slot indices belong to that drawing.
 The browser runtime's recorded SVG strings remain supported by the same decoder. A path may be added to itself, which
 doubles its recording in Rust memory the heap limit does not cover: `append_path` throws a `RangeError` past
-`max_canvas_ops` values or `MAX_PATH_VALUES`, the smaller, for the values (SVG data as a value per four bytes) and the animated values each. Only a context
+`max_canvas_ops` values or `MAX_PATH_VALUES`, the smaller, for the values (SVG data as a value per four bytes) and the animated values each.
+`Recording::svg_values` keeps the count of the SVG data, so that adding many paths to one stays linear. Only a context
 records a path or a gradient, given as an argument itself; a path given one reads nothing, so recordings never nest
 deeper than a drawing's paints and paths. This shares parsed geometry, not
 platform drawing resources such as `CGPath`.

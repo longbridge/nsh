@@ -636,7 +636,6 @@ fn record_args(
     if r.closed {
         return UNDEFINED;
     }
-    let context = r.context;
     let mut used = Vec::new();
     let mut budget = items_budget();
     let mut convert = |i| {
@@ -664,6 +663,7 @@ fn record_args(
     }
     // Only a context draws with a path or a gradient. Recorded into another
     // path they would nest as deep as the app likes, and freeing them recurses.
+    let context = r.context;
     let nests = |i| !context && !recording_ptr(cx, arg(i)).is_null();
     let converted: Vec<Rec> = (0..len)
         .map(|i| if nests(i) { Rec::Null } else { convert(i) })
