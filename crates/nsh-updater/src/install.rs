@@ -510,6 +510,10 @@ const LIMITS: Limits = Limits {
     parts: 1_000_000,
 };
 
+/// The most parts one path may have: far more than an app's, which go about
+/// ten deep.
+const MAX_DEPTH: usize = 64;
+
 impl Limits {
     /// Takes the entry at `path`, of `bytes` bytes, from what is left.
     fn take(&mut self, path: &[u8], bytes: u64) -> std::io::Result<()> {
@@ -517,6 +521,9 @@ impl Limits {
         let parts = path.split(|b| matches!(b, b'/' | b'\\'));
         // An entry without a name counts as well.
         let parts = parts.filter(|part| !part.is_empty()).count().max(1);
+        if parts > MAX_DEPTH {
+            return Err(std::io::Error::other("a path is too deep"));
+        }
         self.parts = self
             .parts
             .checked_sub(parts as u64)
@@ -2120,6 +2127,37 @@ mod tests {
             let (result, into) = unpacked("parts", parts);
             assert!(result.unwrap_err().to_string().contains("too many"));
             assert!(!into.join("App/zeros").exists());
+        }
+    }
+
+    #[test]
+    fn an_archive_with_a_too_deep_path_is_refused() {
+        let dir = TempDir::new();
+        for (extra, unpacks) in [(0, true), (1, false)] {
+            // `App/`, the directories and `f`.
+            let name = format!("App/{}f", "a/".repeat(MAX_DEPTH - 2 + extra));
+            let mut tar = tar::Builder::new(fs::File::create(dir.path().join("tar")).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(0);
+            tar.append_data(&mut header, &name, std::io::empty())
+                .unwrap();
+            tar.finish().unwrap();
+            let zip = fs::File::create(dir.path().join("zip")).unwrap();
+            let mut zip = zip::ZipWriter::new(zip);
+            zip.start_file(&name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.finish().unwrap();
+            for archive in ["tar", "zip"] {
+                let into = dir.path().join(format!("{archive}-{extra}"));
+                fs::create_dir(&into).unwrap();
+                let result = unpack(&dir.path().join(archive), &into, LIMITS);
+                assert_eq!(into.join(&name).exists(), unpacks, "{archive}");
+                match result {
+                    Ok(()) => assert!(unpacks),
+                    Err(e) => assert!(e.to_string().contains("too deep"), "{e}"),
+                }
+            }
         }
     }
 
