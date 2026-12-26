@@ -22,6 +22,7 @@
 //! looks active (the panel shares its parent's key state,
 //! `_sharesParentKeyState`, as a popover's window does).
 //! [`make_first_responder`] moves the focus within a window and its panels,
+//! [`focus_enters`] does as AppKit focuses a pressed input, and
 //! [`focus_window`] tells which of them holds it. The host hands the
 //! pointer's events to the window's root view, which picks among its
 //! overlays first ([`overlays_of`]) at the same point ([`event_point`]).
@@ -793,19 +794,36 @@ fn move_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> b
             .collect()
     });
     let has_key = owner.isKeyWindow() || group.iter().any(|w| w.isKeyWindow());
-    let from = focus_window(&owner);
-    if from != into {
-        from.makeFirstResponder(None);
-    }
-    OPEN.with_borrow(|o| {
-        for p in o.iter().filter(|p| p.owner == owner) {
-            p.focused.set(is_panel(&p.panel, &into));
-        }
-    });
+    move_focus(&owner, &into);
     if has_key && !into.isKeyWindow() {
         into.makeKeyWindow();
     }
     into.makeFirstResponder(responder)
+}
+
+/// The keyboard focus of `owner` and its panels moves to `into`, one of
+/// them: the window it leaves gives its first responder up.
+fn move_focus(owner: &NSWindow, into: &NSWindow) {
+    let from = focus_window(owner);
+    if &*from == into {
+        return;
+    }
+    from.makeFirstResponder(None);
+    OPEN.with_borrow(|o| {
+        for p in o.iter().filter(|p| &*p.owner == owner) {
+            p.focused.set(is_panel(&p.panel, into));
+        }
+    });
+}
+
+/// An input in `window` is about to become its first responder. AppKit
+/// makes a pressed one that itself, in its own window only: the focus moves
+/// there from the window or panel of the group that had it, as
+/// [`make_first_responder`] moves it.
+pub(crate) fn focus_enters(window: &NSWindow) {
+    if any_open() && !refocusing() {
+        move_focus(&key_window(window.retain()), window);
+    }
 }
 
 /// The root view whose overlay `window` (a panel) shows.

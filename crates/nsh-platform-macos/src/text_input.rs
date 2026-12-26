@@ -1735,6 +1735,9 @@ macro_rules! define_field {
                     if let Some(input) = &input {
                         input.focusing.set(true);
                     }
+                    if let Some(window) = self.window() {
+                        crate::popup::focus_enters(&window);
+                    }
                     // SAFETY: NSResponder's method, on the field.
                     let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
                     if let Some(input) = &input {
@@ -2283,6 +2286,9 @@ define_text_view!(
 
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
+            if let Some(window) = self.window() {
+                crate::popup::focus_enters(&window);
+            }
             // SAFETY: NSTextView's own method.
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok && let Some(cx) = self.ivars().get() {
