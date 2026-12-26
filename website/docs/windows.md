@@ -309,6 +309,9 @@ closes only that window, and closing the last one quits only when the app's quit
 | F11, Alt+F4 | Full screen for the window with the keyboard focus, if it can be resized and maximized; close the window (`nsh package` and `nsh run` apps) |
 | Ctrl+R, F5 | Reload the latest build (`nsh run`) |
 
+In selectable text and `RichEditor`, double-click a Chinese or Japanese word to select it. Windows uses its
+system dictionary: double-clicking 择 in 选择这一句话 selects 选择.
+
 Shortcuts work with any keyboard layout (on a Cyrillic or Greek one, Ctrl+C is the key that types C on a US layout).
 A return that commits an input method's composition (Chinese, Japanese, ...) never submits. `onKeyPress` reports
 what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escape"`; pasted text is not reported.
