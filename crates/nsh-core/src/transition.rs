@@ -1747,12 +1747,14 @@ fn filter_identity(f: Filter) -> Filter {
 
 /// An empty list matches any list. Otherwise each function must have
 /// the same kind in the same place, or the whole list changes at once.
+#[inline(always)]
 fn filters_change(a: &ViewStyle, b: &ViewStyle) -> bool {
-    use std::mem::discriminant;
     // Often the same style with another opacity or color.
-    if a.effects.as_ref().map(Arc::as_ptr) == b.effects.as_ref().map(Arc::as_ptr) {
-        return false;
-    }
+    a.effects.as_ref().map(Arc::as_ptr) != b.effects.as_ref().map(Arc::as_ptr) && lists_change(a, b)
+}
+
+fn lists_change(a: &ViewStyle, b: &ViewStyle) -> bool {
+    use std::mem::discriminant;
     match (filters(a), filters(b)) {
         ([], fs) | (fs, []) => fs.iter().any(|&f| f != filter_identity(f)),
         (a, b) => a != b && a.iter().map(discriminant).eq(b.iter().map(discriminant)),
