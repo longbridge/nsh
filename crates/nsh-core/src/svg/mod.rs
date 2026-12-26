@@ -1169,20 +1169,22 @@ fn property_value<'a, 'input>(
 }
 
 /// The id a `<use>`, `<tref>` or resource `href` refers to, when it is in
-/// this document. usvg takes `href` before `xlink:href`, but not for a
-/// `<tref>`, then parses the value as an IRI: spaces around it are ignored and
-/// the id runs to the first space.
+/// this document. usvg takes `href` before `xlink:href`; for a `<tref>` it takes
+/// `xlink:href` first, then the first `href` in any namespace. It parses the
+/// value as an IRI: spaces around it are ignored and the id runs to the first
+/// space.
 fn href<'a, 'input>(node: roxmltree::Node<'a, 'input>) -> Option<&'a str> {
-    let named = |namespace| {
-        let mut attributes = node.attributes();
-        attributes.find(|a| a.name() == "href" && a.namespace() == namespace)
+    let value = |namespace| {
+        node.attributes()
+            .find(|attribute| attribute.name() == "href" && attribute.namespace() == namespace)
+            .map(|attribute| attribute.value())
     };
     let value = if node.tag_name().name() == "tref" {
-        named(Some(XLINK_NS)).or_else(|| named(None))
+        value(Some(XLINK_NS)).or_else(|| node.attribute("href"))
     } else {
-        named(None).or_else(|| named(Some(XLINK_NS)))
-    };
-    iri(value?.value())
+        value(None).or_else(|| value(Some(XLINK_NS)))
+    }?;
+    iri(value)
 }
 
 fn iri(value: &str) -> Option<&str> {
