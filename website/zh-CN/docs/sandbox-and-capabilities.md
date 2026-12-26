@@ -229,6 +229,9 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 `com.apple.security.device.audio-input` / `com.apple.security.device.camera` 权利（entitlements），以及 Android 的
 `RECORD_AUDIO` / `CAMERA` 权限，应用会在页面第一次需要时请求它们。开发宿主（`nsh run`）为任何应用都带有这些用途说明。页面需要处于安全上下文（`https:` 或 `localhost`）才能使用 `getUserMedia`。
 
+页面里的 frame（带 `allow="camera; microphone"` 的 `iframe`）只有与页面同源，或来自 web view 可以显示的来源时才能采集：要嵌入会议服务的通话，
+请把它的主机写进 `hosts`。`allowOrigin` 和 `allowNavigation` 在这里与对页面一样有效。
+
 ```json
 { "capabilities": { "webview": { "hosts": ["phone.example.com"], "media": ["microphone"] } } }
 ```

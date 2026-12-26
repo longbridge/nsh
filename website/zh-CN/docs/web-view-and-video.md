@@ -197,7 +197,7 @@ pub fn browser() -> impl IntoElement {
 
 ### 页面与应用之间的消息
 
-页面通过 `window.nsh.postMessage(string)` 向应用发消息，应用收到 `on_message`（`onMessage`）。应用通过 ref 的 `post_message`（`postMessage(string)`）向页面发消息，页面在 `window` 上收到 `message` 事件。消息是字符串；结构化数据请发送 JSON。收到的消息要当作不可信的数据，检查后再处理：页面运行的任何脚本都能发消息，而在 Android 上，页面的每个 frame（包括 `iframe`）都有 `window.nsh`。
+页面通过 `window.nsh.postMessage(string)` 向应用发消息，应用收到 `on_message`（`onMessage`）。应用通过 ref 的 `post_message`（`postMessage(string)`）向页面发消息，页面在 `window` 上收到 `message` 事件。消息是字符串；结构化数据请发送 JSON。收到的消息要当作不可信的数据，检查后再处理：页面运行的任何脚本都能发消息。页面里的 frame（`iframe`）不能：需要告诉应用什么时，用 `parent.postMessage` 发给页面，由页面决定是否转发。在 Android 上，这需要系统 WebView 支持在文档开始时运行脚本（Android 9 及以上，且 WebView 保持更新）；在更旧的 WebView 上，frame 也能发消息。
 
 ```tsx tabs
 import { mount, signal, Text, View, WebView, type WebViewRef } from "nsh";

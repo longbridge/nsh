@@ -1737,7 +1737,7 @@ impl WebItem {
             Ok(())
         }));
         let weak = Rc::downgrade(self);
-        let permission = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+        let permission = PermissionRequestedEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else { return Ok(()) };
             let Some(item) = weak.upgrade().filter(|item| item.is_active()) else {
                 // SAFETY: a retained controller may only finish existing downloads.
@@ -1752,11 +1752,29 @@ impl WebItem {
                 // Other permissions keep WebView2's own handling.
                 _ => return Ok(()),
             };
-            let state = if item.allows_media(media) {
-                COREWEBVIEW2_PERMISSION_STATE_ALLOW
-            } else {
+            let (mut asking, mut page) = (PWSTR::null(), PWSTR::null());
+            // SAFETY: WebView2 calls on the event's live objects; the
+            // strings are taken over.
+            let (asking, page) = unsafe {
+                let asking = args.Uri(&mut asking).map(|()| take_pwstr(asking));
+                let page =
+                    sender.map(|page_of| page_of.Source(&mut page).map(|()| take_pwstr(page)));
+                (
+                    asking.unwrap_or_default(),
+                    page.and_then(Result::ok).unwrap_or_default(),
+                )
+            };
+            let state = if !item.allows_media(media) {
                 log::warn!(target: "js", "web view {} capture is not granted: add it to capabilities.webview.media", media.as_str());
                 COREWEBVIEW2_PERMISSION_STATE_DENY
+            } else if web_origin(&asking).is_none()
+                || web_origin(&asking) != web_origin(&page) && !item.allows(&asking, false)
+            {
+                // A frame of the page: it may show any site's document.
+                log::warn!(target: "js", "web view {} capture is refused for a frame of {asking}, which the web view may not show", media.as_str());
+                COREWEBVIEW2_PERMISSION_STATE_DENY
+            } else {
+                COREWEBVIEW2_PERMISSION_STATE_ALLOW
             };
             // SAFETY: as above.
             unsafe { args.SetState(state) }
@@ -4499,6 +4517,23 @@ fn navigation_allowed(
     access.allows_webview_with(url, origin)
 }
 
+/// The origin of `url`, its scheme and its host with the port, in lower case:
+/// WebView2 names the origin that asks for a permission as a URL
+/// (`https://example.com/`). `None` where it has none (`about:blank`).
+fn web_origin(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    let host = authority.rsplit('@').next()?.to_ascii_lowercase();
+    let port = match scheme.as_str() {
+        "http" => ":80",
+        "https" => ":443",
+        _ => "",
+    };
+    let host = host.strip_suffix(port).unwrap_or(&host).to_owned();
+    Some((scheme, host))
+}
+
 /// Whether `url` names content of the page itself (`data:`, `blob:`), which
 /// a download takes from the page rather than from a host.
 fn is_page_content(url: &str) -> bool {
@@ -6426,6 +6461,33 @@ mod tests {
             None,
             "data:text/html,<p>x</p>"
         ));
+    }
+
+    /// #8281: a frame of the page's own origin captures as the page does;
+    /// any other needs a grant.
+    #[test]
+    fn compares_origins() {
+        for (a, b) in [
+            ("https://a.test/", "https://a.test/meet?room=1#x"),
+            ("https://a.test:443/", "HTTPS://A.test"),
+            ("http://a.test/", "http://a.test:80/x"),
+            ("http://127.0.0.1:8302/", "http://127.0.0.1:8302/frame"),
+            ("app-assets://app/", "app-assets://app/index.html"),
+        ] {
+            assert_eq!(web_origin(a), web_origin(b), "{a} {b}");
+        }
+        for (a, b) in [
+            ("http://a.test/", "https://a.test/"),
+            ("https://a.test:8443/", "https://a.test/"),
+            ("https://b.a.test/", "https://a.test/"),
+            ("https://evil.test/", "https://evil.test@a.test/"),
+            ("https://evil.test/", "https://a.test/https://evil.test/"),
+        ] {
+            assert_ne!(web_origin(a), web_origin(b), "{a} {b}");
+        }
+        for url in ["", "null", "about:blank", "data:text/html,hi"] {
+            assert_eq!(web_origin(url), None, "{url}");
+        }
     }
 
     #[test]

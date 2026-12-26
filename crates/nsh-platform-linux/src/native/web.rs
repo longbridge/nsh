@@ -104,8 +104,32 @@ use crate::{decor::rgba, surface::Surface, view::NshView};
 /// The script message handler the bridge posts to.
 const HANDLER: &str = "nsh";
 
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`.
-const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.webkit.messageHandlers.nsh.postMessage(String(data)); } };";
+/// Lets pages talk to the app: `window.nsh.postMessage(data)`. WebKit gives
+/// every frame of a page the message handler and does not name the one that
+/// posts, so what the page posts starts with `token`. Only this script knows
+/// it: it runs in the page alone, and keeps the functions it hands the token
+/// to, which a page could otherwise replace to read it and use it later from
+/// a frame of another page.
+fn bridge(token: &str) -> String {
+    format!(
+        "(function () {{ 'use strict'; const handler = window.webkit.messageHandlers.{HANDLER}, post = handler.postMessage, \
+         apply = Reflect.apply, string = String, token = '{token}'; \
+         window.nsh = {{ postMessage: function (data) {{ apply(post, handler, [token + string(data)]); }} }}; }})();"
+    )
+}
+
+/// A web view's `token` of [`bridge`]: 128 bits no page can guess.
+fn bridge_token() -> Result<String, String> {
+    use std::{fmt::Write, io::Read};
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut bytes))
+        .map_err(|err| format!("no random numbers for the web view: {err}"))?;
+    Ok(bytes.iter().fold(String::new(), |mut token, byte| {
+        let _ = write!(token, "{byte:02x}");
+        token
+    }))
+}
 
 /// `scrollable: false`: the top document does not scroll.
 const NO_SCROLL: &str = "html, body { overflow: hidden !important; }";
@@ -246,6 +270,8 @@ impl DownloadState {
 pub(super) struct WebHost {
     web: WebView,
     content: UserContentManager,
+    /// What the page's messages start with ([`bridge`]).
+    token: String,
     /// The app's network session (cookies, downloads).
     session: NetworkSession,
     /// What the handlers share (replies, downloads).
@@ -297,6 +323,7 @@ impl WebHost {
             evaluations: std::cell::OnceCell::new(),
         });
         let content = UserContentManager::new()?;
+        let token = bridge_token()?;
         content.register_script_message_handler(HANDLER);
         let session = if incognito {
             NetworkSession::new_ephemeral()?
@@ -335,10 +362,14 @@ impl WebHost {
             })
         };
         let message = {
-            let shared = shared.clone();
-            content.connect_script_message_received(HANDLER, move |data| {
+            let (shared, token) = (shared.clone(), token.clone());
+            content.connect_script_message_received(HANDLER, move |message| {
+                // A frame of the page posted anything else.
+                let Some(data) = message.strip_prefix(&token) else {
+                    return;
+                };
                 shared.emit(EventKind::Message, || {
-                    EventPayload::Map(vec![("data", PayloadValue::Str(data))])
+                    EventPayload::Map(vec![("data", PayloadValue::Str(data.to_owned()))])
                 });
             })
         };
@@ -391,6 +422,7 @@ impl WebHost {
         Ok(WebHost {
             web,
             content,
+            token,
             session,
             shared,
             handlers,
@@ -431,7 +463,7 @@ impl WebHost {
         if scripts_changed {
             self.content.remove_all_scripts();
             let add = |source: &str, time| self.content.add_script(source, time);
-            add(BRIDGE, UserScriptInjectionTime::Start);
+            add(&bridge(&self.token), UserScriptInjectionTime::Start);
             if let Some(js) = &p.injected_js_before {
                 add(js, UserScriptInjectionTime::Start);
             }
@@ -648,8 +680,10 @@ fn is_download(decision: &ResponsePolicyDecision) -> bool {
         .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("attachment"))
 }
 
-/// The page's `getUserMedia` gets what the app's `webview.media` grants;
-/// WebKit's other permission requests keep its own handling.
+/// The page's `getUserMedia` gets what the app's `webview.media` grants, and
+/// so do its frames: [`decide_policy`] holds those to the hosts the web view
+/// may show, and WebKit does not say which one asks. WebKit's other permission
+/// requests keep its own handling.
 fn permission_request(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
     use nsh_core::access::WebMedia;
     let allows = |media| {
@@ -1365,6 +1399,62 @@ mod tests {
             // Nothing holds it once its last web view is gone, so WebKit
             // ends its network process.
             assert!(ended.upgrade().is_none());
+        });
+    }
+
+    /// #8282: a sandboxed frame reaches WebKit's message handler as the page
+    /// does, and what it posts is not taken for the page's. The page cannot
+    /// read what tells them apart.
+    #[test]
+    fn hears_the_page_and_not_its_frames() {
+        crate::gtk_test::run(|| {
+            let content = match UserContentManager::new() {
+                Ok(content) => content,
+                Err(err) => {
+                    eprintln!("{err}: skipped");
+                    return;
+                }
+            };
+            let token = bridge_token().unwrap();
+            assert_eq!(token.len(), 32);
+            assert_ne!(token, bridge_token().unwrap());
+            assert!(content.register_script_message_handler(HANDLER));
+            content.add_script(&bridge(&token), UserScriptInjectionTime::Start);
+            let heard = Rc::new(RefCell::new(Vec::new()));
+            content.connect_script_message_received(HANDLER, {
+                let heard = heard.clone();
+                move |message| heard.borrow_mut().push(message)
+            });
+            let session = NetworkSession::new_ephemeral().unwrap();
+            let web = WebView::new(&session, &content).unwrap();
+            // The page posts once its frame has, so its message is the last.
+            web.load_html(
+                "<!doctype html><script>const seen = [String(nsh.postMessage)];\
+                 webkit.messageHandlers.nsh.__proto__.postMessage = (m) => seen.push(m);\
+                 window.String = Reflect.apply = (...a) => seen.push(JSON.stringify(a));\
+                 addEventListener('message', (e) => nsh.postMessage(e.data + ' ' + seen.join()))</script>\
+                 <iframe sandbox='allow-scripts' srcdoc=\"<script>\
+                 window.webkit.messageHandlers.nsh.postMessage('forged');\
+                 parent.postMessage('bridge ' + typeof window.nsh, '*')</script>\"></iframe>",
+                None,
+            );
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let context = glib::MainContext::default();
+            while !heard.borrow().iter().any(|m| m.contains("bridge ")) {
+                assert!(
+                    std::time::Instant::now() < end,
+                    "the page never posted: {:?}",
+                    heard.borrow()
+                );
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let heard = heard.borrow();
+            assert_eq!(heard.len(), 2, "{heard:?}");
+            assert_eq!(heard[0], "forged");
+            let page = heard[1].strip_prefix(&token).expect("the page's own");
+            assert!(page.starts_with("bridge undefined "), "{page}");
+            assert!(!page.contains(&token), "{page}");
         });
     }
 
