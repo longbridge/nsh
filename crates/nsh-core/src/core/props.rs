@@ -1623,10 +1623,12 @@ impl<M: TextEngine> Core<M> {
                         ScrollProp::Bounces(on) => b.bounces = on,
                         ScrollProp::ScrollsToTop(on) => b.scrolls_to_top = on,
                         ScrollProp::SmoothWheel(on) => {
-                            scroll.smooth_wheel = on;
-                            b.smooth_wheel = on.unwrap_or(false);
-                            if on.is_none() {
+                            b.smooth_wheel = on == Some(true);
+                            if on.is_some() {
+                                node.prop_bits |= prop_bit::OWN_SMOOTH_WHEEL;
+                            } else {
                                 // The window's again.
+                                node.prop_bits &= !prop_bit::OWN_SMOOTH_WHEEL;
                                 self.smooth_stale |= self.smooth_windows;
                             }
                         }
@@ -1885,8 +1887,8 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::PAN;
             }
             Prop::PanEnabled(enabled) => {
-                if node.pan_enabled != enabled {
-                    node.pan_enabled = enabled;
+                if (node.prop_bits & prop_bit::PAN_DISABLED == 0) != enabled {
+                    node.prop_bits ^= prop_bit::PAN_DISABLED;
                     flags |= dirty::PAN | dirty::EVENTS;
                 }
             }

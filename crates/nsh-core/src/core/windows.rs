@@ -404,7 +404,8 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn follow_smooth_wheel(&mut self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
         // A list in its parent's viewport scrolls with the view around it.
-        if node.scroll.as_ref().is_none_or(|s| s.smooth_wheel.is_some())
+        if node.scroll.is_none()
+            || node.prop_bits & prop_bit::OWN_SMOOTH_WHEEL != 0
             || node.list.as_ref().is_some_and(|l| l.parent)
         {
             return false;

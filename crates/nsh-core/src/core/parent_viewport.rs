@@ -32,7 +32,7 @@
 use super::{
     Core, Key, Kind, NO_KEY, ScrollState, dirty,
     list::{Outer, PendingScroll, StickyRange, ignored, push_pending, replay},
-    scroll_axis_range,
+    prop_bit, scroll_axis_range,
 };
 use crate::{
     ListViewport,
@@ -898,7 +898,8 @@ impl<M: TextEngine> Core<M> {
             // window's `smoothWheel` is none of its own.
             let behavior = ScrollBehavior {
                 refresh_indicator: None,
-                smooth_wheel: scroll.smooth_wheel == Some(true),
+                smooth_wheel: scroll.behavior.smooth_wheel
+                    && node.prop_bits & prop_bit::OWN_SMOOTH_WHEEL != 0,
                 ..scroll.behavior.clone()
             };
             if behavior != ScrollBehavior::default()

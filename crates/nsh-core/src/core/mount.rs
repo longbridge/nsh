@@ -754,7 +754,7 @@ impl<M: TextEngine> Core<M> {
             }
             if flags & dirty::PAN != 0 {
                 let mut values = node.rare().gestures;
-                if !node.pan_enabled {
+                if node.prop_bits & prop_bit::PAN_DISABLED != 0 {
                     values.pan_x = None;
                     values.pan_y = None;
                 }
