@@ -39,6 +39,14 @@ pub(super) struct AllSelected {
     text: String,
 }
 
+#[cfg(test)]
+impl AllSelected {
+    /// Which text it holds, to tell one made again.
+    pub(super) fn text_ptr(&self) -> *const u8 {
+        self.text.as_ptr()
+    }
+}
+
 /// The core's nodes as the views a backend lists texts from: what the
 /// platforms hide, or show elsewhere than in their parent (an overlay, a
 /// fixed view), is not among them.

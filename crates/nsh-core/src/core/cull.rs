@@ -1705,6 +1705,90 @@ mod perf {
         );
     }
 
+    /// A culled column whose rows each say `row <i>` (node `1000 + i`), in
+    /// selectable view 5.
+    fn build_culled_texts(rows: u32) -> (Core<BenchText>, NodeId, NodeId) {
+        let (mut c, _, header_text, scroll, first_row) = build_culled_column(rows);
+        for i in 0..rows {
+            let (id, text) = (1000 + i, format!("row {i}"));
+            let row = Op::Insert {
+                parent: first_row + i,
+                child: id,
+                before: None,
+            };
+            apply(&mut c, vec![Op::CreateText { id, text }, row]);
+        }
+        let _ = c.commit();
+        (c, header_text, scroll)
+    }
+
+    /// Only the texts between a selection's ends say whether the platform
+    /// has all it takes, whatever else the page culls.
+    #[test]
+    fn a_selection_lacks_only_texts_between_its_ends() {
+        use crate::selection::{Reach, SelectionTexts};
+        let (mut c, _, scroll) = build_culled_texts(128);
+        let mounted = |c: &Core<BenchText>, i: u32| {
+            let key = c.key(1000 + i).unwrap();
+            c.nodes[key as usize].created
+        };
+        assert!(mounted(&c, 0) && !mounted(&c, 100));
+        let between = |a: u64, b: u64| Reach::Between([1000 + a, 1000 + b]);
+        assert!(c.area_texts(5, between(1, 3)).is_none());
+        assert!(c.area_texts(5, between(3, 1)).is_none());
+        assert!(c.area_texts(5, between(2, 2)).is_none());
+        let all = c.area_texts(5, Reach::All).expect("rows with no view");
+        assert_eq!((all.len(), all.content(100)), (128, "row 100"));
+        assert!(c.area_texts(5, between(1, 100)).is_some());
+        assert!(c.area_texts(5, between(100, 1)).is_some());
+
+        // The ends keep their views, the rows between them lose theirs.
+        c.set_kept(&[1001, 1100]);
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(3900.0)), 0);
+        let _ = c.commit();
+        assert!(mounted(&c, 100) && !mounted(&c, 60));
+        assert!(c.area_texts(5, between(1, 100)).is_some());
+        assert!(c.area_texts(5, between(99, 101)).is_none());
+    }
+
+    /// The reported text of a page with everything selected is made once,
+    /// not on each scroll, until the page changes.
+    #[test]
+    fn scrolling_does_not_make_the_whole_text_again() {
+        use crate::{EventPayload, PayloadValue, selection};
+        let (mut c, _, scroll) = build_culled_texts(128);
+        let report = |c: &mut Core<BenchText>| {
+            let mut fields = vec![
+                ("text", PayloadValue::Str("row 0".into())),
+                ("start", PayloadValue::Number(0.0)),
+            ];
+            fields.extend(selection::end_fields([(1000, 0), (1001, selection::ALL)]));
+            let mut payload = EventPayload::Map(fields);
+            c.complete_selection(5, &mut payload);
+            let EventPayload::Map(fields) = payload else {
+                unreachable!()
+            };
+            match &fields[0].1 {
+                PayloadValue::Str(text) => text.clone(),
+                _ => unreachable!(),
+            }
+        };
+        let whole = report(&mut c);
+        assert!(whole.starts_with("row 0\n") && whole.ends_with("row 127"));
+        let made = |c: &Core<BenchText>| c.all_selected.as_ref().unwrap().text_ptr();
+        let first = made(&c);
+        for y in [400.0, 1200.0, 2000.0] {
+            c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+            let _ = c.commit();
+            assert_eq!(report(&mut c), whole);
+            assert_eq!(made(&c), first, "made again at {y}");
+        }
+        let text = "changed".into();
+        apply(&mut c, vec![Op::SetText { id: 1127, text }]);
+        let _ = c.commit();
+        assert!(report(&mut c).ends_with("changed"));
+    }
+
     /// Verifies that unrelated ops and relayouts keep a long culled column's
     /// cached [`Column`] intact, while direct-child frame, structure, transform,
     /// and sticky changes invalidate it and match fresh scans.
