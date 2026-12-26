@@ -695,7 +695,7 @@ Things that were found the hard way. Read the section of the area you change bef
   or line breaking. What a layout's text says must therefore not depend on its spans being there: check
   `instanceof Spanned`. A style that a run gets by a span needs its place in both; `PlainLineTest` compares the two.
   `TextLayouts.plain` says which texts can be one. `prepareRuns` lays out the others, and a plain text whose box is
-  too narrow, unless it cuts itself. A text that cannot cut itself is not one when it may wrap: when it is long
+  too narrow, unless it cuts itself. A text that cannot cut itself is not one when it may not fit: when it is long
   (`PLAIN_EMS`) or has a place to break (`TextLayouts.wraps`). Its runs would be prepared once its box is known, on
   the engine thread alone, and not on the text workers with the others. A plain line's paint has the size drawn, in
   whole pixels; `onTextLayout`'s cap and x heights are of the size asked for (`fontSize`).

@@ -894,19 +894,21 @@ final class TextLayouts {
 
     /**
      * Whether a text may wrap at its character {@code i}: at a space, a soft hyphen, a hyphen or slash before a letter,
-     * a dash, or anywhere in the scripts that wrap without spaces. Rarer places, such as after {@code |} or before a
-     * letter after {@code !}, are not looked for: where a text wraps is up to {@code StaticLayout}, and this only says
-     * whose runs to prepare at once.
+     * a dash or {@code |}, or anywhere in the scripts that wrap without spaces. Rarer places, such as before a letter
+     * after {@code !}, are not looked for: where a text wraps is up to {@code StaticLayout}, and this only says whose
+     * runs to prepare at once.
      */
     private static boolean wraps(String text, int i) {
         char c = text.charAt(i);
         if (c == ' ' || c == '\u00ad' || (c >= 0x2000 && c <= 0x200a && c != 0x2007)) return true;
         if (c == '-' || c == '/') return i + 1 < text.length() && Character.isLetter(text.charAt(i + 1));
         // Dashes, before a digit too, but for the no-break hyphen.
-        if (c >= 0x2010 && c <= 0x2014 && c != 0x2011) return i + 1 < text.length();
+        if (c == '|' || (c >= 0x2010 && c <= 0x2014 && c != 0x2011)) return i + 1 < text.length();
+        // The baht sign is among Thai's letters.
+        if (c < 0x0e00 || c == 0x0e3f) return false;
         // Thai and Lao, Burmese, Hangul's letters, Khmer, then all from the ideographs up: kana, Hangul, their
         // punctuation, fullwidth forms and private use.
-        return ((c >= 0x0e00 && c <= 0x0eff) || (c >= 0x1000 && c <= 0x109f) || (c >= 0x1100 && c <= 0x11ff)
+        return (c <= 0x0eff || (c >= 0x1000 && c <= 0x109f) || (c >= 0x1100 && c <= 0x11ff)
                 || (c >= 0x1780 && c <= 0x17ff) || c >= 0x2e80) && text.length() > 1;
     }
 
@@ -938,7 +940,8 @@ final class TextLayouts {
             }
             if (cuts) continue;
             if (wraps(text, i)) return false;
-            // Symbols are up to an em wide: at worst a text that would fit is laid out from its runs.
+            // From U+1100 up are mostly symbols, up to an em wide: at worst a text that would fit is laid out from its
+            // runs.
             ems += c >= 0x1100 ? 1 : 0.55f;
         }
         return cuts || ems <= PLAIN_EMS;
