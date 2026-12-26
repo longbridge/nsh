@@ -12,11 +12,17 @@
   view is laid out larger than it was decoded for (a thumbnail that opens, a Markdown image whose box grows once its size
   is known) decodes again (iOS `Mounter::queue_sharper_image`, Android `Mounter.sharpenImage`): the one shown stays until
   then, and the app gets no load events for it. On Android an animated image is a new drawable and plays from its first
-  frame again, and one the decoder's budgets keep smaller than asked for (a long SVG) is not asked for again. Android's
+  frame again, and one the decoder's budgets keep smaller than asked for (a long SVG) is not asked for again. Its
+  decode threads have a stack of 8 MB (`Images.DECODE_STACK`), for an SVG as deeply nested as `nsh_core::svg` reads. Android's
   reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
-  baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
+  baked shadows and menu icons (`Caches.java`). A file's bitmaps are kept under its size, inode and modification time as
+  well (`Images.stamp`): a view that finds one shows it at once, a decode thread then looks at the file, and one written
+  again since replaces the picture without a fade or load events (`Mounter.imageChanged`). A file just decoded is looked at
+  once more, for one written while it was read. A view already showing a file
+  does not follow it, and a canvas, a placeholder or a notification that got the old picture keeps it; the next one gets
+  the new. Run the ARM64 device regression with
   `python3 crates/nsh-platform-android/tests/image-budget/run.py` (Android SDK 35, NDK, JDK 17 and the
   `aarch64-linux-android` Rust target; `ANDROID_SERIAL` selects a device). During development `asset:/path` goes through the dev
   server's `/assets/`; `nsh build` copies assets to `out/assets/`, `nsh package` puts them in the app. Cache keys include the decode
@@ -348,20 +354,42 @@
   nothing; the default resolver reads files and parses nested SVGs). `<text>` uses the system font database the
   platform's text engine uses, and raster `data:` images are decoded by resvg's `raster-images` feature. A nested SVG
   is refused rather than drawn because its tree and images would sit outside `MAX_BYTES` and the layer budget below.
+  `svg/limits.rs` checks the text before the XML and CSS parsers, which have no limits of their own, read it: XML
+  entities that repeat much text, elements of more than 1024 attributes, more than 64 namespace prefixes, stylesheets
+  whose rules copy their declarations for very many selectors, and styles so long that simplecss reads them again for
+  seconds, also where each `<use>` copies them. Its `Css` reads as simplecss 0.2 does and `check_copies` follows a
+  `<use>` as usvg does, so both must change with them. A text of up to 5 KB without an entity or a `<use>`, as most
+  icons are, cannot take the parsers far and skips this. What usvg takes to convert shared resources is not bounded.
   A document is at most `svg::MAX_BYTES` (16 MiB; a `.svgz` inflates that far and no further), its `<text>` is at
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
-  while parsing, before the layer estimate runs. The system font database is scanned only when a document actually
-  lays out text; an icon without `<text>` parses without it. A raster is at most
+  while parsing, before the layer estimate runs. usvg and resvg recurse into nested elements and references, and a
+  stack overflow ends the process, so `svg/nesting.rs` first bounds how deep: over 48 levels a document is drawn on a
+  thread with a stack for them (GCD workers have 512 KiB), over 32 Ki it is refused. The bound may count too much but
+  must never count too little: anything that could be a reference is one. The system font database is scanned only
+  when a document actually lays out text; an icon without `<text>` parses without it. A raster is at most
   `svg::MAX_SIDE` (8192) pixels a side and `svg::MAX_PIXELS` (16 Mi, 64 MiB of RGBA: a full-screen image on a 5K
   display fits) in all; a larger one is drawn smaller. resvg draws each isolated group (opacity, a mask, a clip path,
-  filters, a blend mode) into a layer of its own, up to 5 × the canvas each way, and nested layers live at once, so a
-  few hundred bytes of nested groups would take gigabytes: before drawing, `svg/layers.rs` walks the tree as resvg
-  0.46 draws it and adds up, along every nesting path, the layers, clip and mask pixmaps, filter regions (a pixmap per
-  primitive, not clamped), pattern tiles (not clamped) and each inline raster image's decoded area alive at once (a
+  filters, a blend mode) into a layer of its own, up to the canvas (with filters, about 5 × the canvas each way), and
+  nested layers live at once, so a few hundred bytes of nested groups would take gigabytes: before drawing,
+  `svg/layers.rs` walks the tree as resvg 0.51 draws it and adds up, along every nesting path, the layers, clip and
+  mask pixmaps, the buffers of each filter (as many as filtra's own plan of it, a row of the image for each row of a
+  convolve matrix), pattern tiles (not clamped) and each inline raster image's decoded area alive at once (a
   GIF's first frame, which may be larger than its logical screen, with its decoder buffers), and
   an SVG over `svg::MAX_LAYER_PIXELS` (64 Mi, four rasters' worth) or whose drawing visits more than a million nodes
   (shared patterns count each time they are drawn) is refused with an `svg::Error`. A panic in usvg or resvg is an
   `svg::Error` too (`catch_unwind`): the decoders run in GCD blocks and JNI functions, where an unwinding panic aborts.
   Android's decode threads also catch `OutOfMemoryError`, so a load that runs out of memory fails instead of hanging.
+  For a character the text's font lacks, usvg reads the character map of every installed face, for each piece of text
+  again. `svg/fonts.rs` picks the same face and remembers for the process what the faces have: the first searches
+  (as many as go through the faces four times), then an index of every face's characters (about 100 KB). A thread makes
+  the index, as that takes 25 to 60 ms and layout may be waiting for an inline SVG's size; until it is done, faces it
+  has not reached are read as before. When usvg is upgraded, compare it with `text/fontdb.rs` there.
+  usvg keeps the whole file of each face a document uses until the document is drawn. The faces of a collection, and the
+  documents in memory at once, share one copy of a file. Once a document holds 128 MB of files beside its largest one
+  (an emoji font may be more than that), the closest face it has stands in for one of another file, unless that is at
+  most 2 MB, and another file is read only for a character none of them has. For a cluster its fonts have only the first
+  character of (a letter with a mark, joined emoji), usvg tries every font with that character: up to 160 MB of files
+  are read for that and for the small ones, and a document may do it some fifty times. Then the rest of the cluster is
+  left out. On Apple's systems, whose fonts are larger, these are 320, 8 and 352 MB.
