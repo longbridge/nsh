@@ -505,6 +505,9 @@ struct ScrollState {
     /// ([`Core::cull_frames_in`]): the first its native view gets.
     culled_content: Option<Size<Points>>,
     behavior: ScrollBehavior,
+    /// Its own `smoothWheel`; `None` follows its window's, which
+    /// `behavior` then has ([`Core::follow_smooth_wheel`]).
+    smooth_wheel: Option<bool>,
     /// Minimum milliseconds between `onScroll` events.
     event_throttle_ms: f32,
     /// The zoom scale the platform reported.
@@ -563,6 +566,7 @@ impl Default for ScrollState {
             content_item: None,
             culled_content: None,
             behavior: ScrollBehavior::default(),
+            smooth_wheel: None,
             event_throttle_ms: 0.0,
             zoom: 1.0,
             offset: (0.0, 0.0),
@@ -2425,6 +2429,12 @@ pub struct Core<M: TextEngine> {
     /// the shown overlays' `key_parent` overrides are found again
     /// ([`Core::sync_key_parents`]).
     key_ancestry_dirty: bool,
+    /// A window has had `smoothWheel` on: until one has, no scroll view
+    /// looks for its window's.
+    smooth_windows: bool,
+    /// Scroll views may have another window's `smoothWheel`, or their
+    /// window's from before it changed ([`Core::sync_smooth_wheel`]).
+    smooth_stale: bool,
     /// Mount the states nodes show as parts of a control
     /// ([`MountItem::ProjectStates`]).
     mount_projected: bool,

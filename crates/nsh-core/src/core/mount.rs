@@ -74,6 +74,8 @@ impl<M: TextEngine> Core<M> {
         let has_attachments = self.attachment_blocks.contains(&key);
         let node = &mut self.nodes[key as usize];
         if node.created || node.layout.is_none() {
+            // Put back, or moved: maybe to another window.
+            self.smooth_stale |= self.smooth_windows;
             return;
         }
         let was_opaque_overlay = node.is_overlay();
@@ -449,6 +451,9 @@ impl<M: TextEngine> Core<M> {
             component.changed = component.props.iter().map(|(k, _)| k.clone()).collect();
             component.slots_changed.set(!component.slots.is_empty());
             flags |= dirty::COMPONENT;
+        }
+        if flags & dirty::SCROLL != 0 && self.smooth_windows && self.follow_smooth_wheel(key) {
+            flags |= dirty::SCROLL_BEHAVIOR;
         }
         flags
     }

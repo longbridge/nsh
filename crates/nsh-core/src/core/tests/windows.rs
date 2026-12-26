@@ -2790,3 +2790,187 @@ fn first_window_size_yields_to_restored_placement_and_still_consumes_override() 
         "restoring the first Normal window still consumes the override"
     );
 }
+
+/// A window's `smoothWheel` reaches the scroll views in it that do not set
+/// their own, also when it changes, and no other window's.
+#[test]
+fn scroll_views_follow_their_windows_smooth_wheel() {
+    use crate::desktop::{DesktopCommand, OpenWindow, WindowAttributes};
+    fn glides(batch: &MountBatch, id: NodeId) -> Option<bool> {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::ScrollBehavior { id: at, behavior } if *at == id => {
+                Some(behavior.smooth_wheel)
+            }
+            _ => None,
+        })
+    }
+    let open =
+        |node: NodeId, name: &str, smooth: Option<bool>, views: &[(NodeId, Option<bool>)]| {
+            let mut open = OpenWindow::default();
+            open.options.id = name.into();
+            open.options.attributes.smooth_wheel = smooth;
+            let mut ops = vec![
+                Op::Create {
+                    id: node,
+                    tag: Tag::Modal,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: node,
+                    before: None,
+                },
+                Op::Command {
+                    id: node,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                },
+            ];
+            for &(id, own) in views {
+                ops.push(Op::Create {
+                    id,
+                    tag: Tag::Scroll,
+                });
+                if own.is_some() {
+                    ops.push(Op::SetProp {
+                        id,
+                        prop: Prop::Scroll(ScrollProp::SmoothWheel(own)),
+                    });
+                }
+                ops.push(Op::Insert {
+                    parent: node,
+                    child: id,
+                    before: None,
+                });
+            }
+            ops
+        };
+    let set = |node: NodeId, smooth: bool| Op::Command {
+        id: node,
+        command: Command::Desktop(Box::new(DesktopCommand::SetAttributes(Box::new(
+            WindowAttributes {
+                smooth_wheel: Some(smooth),
+                ..Default::default()
+            },
+        )))),
+    };
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        ..Default::default()
+    });
+    apply(
+        &mut c,
+        open(2, "main", Some(true), &[(3, None), (4, Some(false))]),
+    );
+    apply(
+        &mut c,
+        open(5, "other", None, &[(6, None), (7, Some(true))]),
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(glides(&batch, 3), Some(true), "follows its window");
+    assert_ne!(glides(&batch, 4), Some(true), "keeps its own");
+    assert_eq!(glides(&batch, 6), None, "the other window does not");
+    assert_eq!(glides(&batch, 7), Some(true), "sets its own");
+
+    apply(&mut c, vec![set(2, false), set(5, true)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(glides(&batch, 3), Some(false));
+    assert_eq!(glides(&batch, 4), None);
+    assert_eq!(glides(&batch, 6), Some(true));
+    assert_eq!(glides(&batch, 7), None);
+
+    // Dropping its own, it follows its window again.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 7,
+            prop: Prop::Scroll(ScrollProp::SmoothWheel(None)),
+        }],
+    );
+    apply(&mut c, vec![set(5, false)]);
+    assert_eq!(glides(&c.commit().unwrap(), 7), Some(false));
+}
+
+/// A view follows the window it is in: one whose `smoothWheel` changed
+/// while the view was out of the tree, one it moves to (in a new view too),
+/// and one opened after its content was made (a plain root's).
+#[test]
+fn scroll_views_follow_the_smooth_wheel_of_the_window_they_come_to() {
+    use crate::desktop::{DesktopCommand, OpenWindow, WindowAttributes};
+    let smooth = |on: bool| WindowAttributes {
+        smooth_wheel: Some(on),
+        ..Default::default()
+    };
+    let create = |id: NodeId, tag: Tag| Op::Create { id, tag };
+    let insert = |parent: NodeId, child: NodeId| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let remove = |parent: NodeId, child: NodeId| Op::Remove { parent, child };
+    let open = |id: NodeId, name: &str, on: bool| {
+        let mut open = OpenWindow::default();
+        open.options.id = name.into();
+        open.options.attributes = smooth(on);
+        Op::Command {
+            id,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }
+    };
+    let set = |id: NodeId, on: bool| Op::Command {
+        id,
+        command: Command::Desktop(Box::new(DesktopCommand::SetAttributes(Box::new(smooth(
+            on,
+        ))))),
+    };
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        ..Default::default()
+    });
+    // Whether the platform's view 4 glides after `ops`.
+    let mut shown = false;
+    let mut after = |ops: Vec<Op>| {
+        apply(&mut c, ops);
+        for item in c.commit().map(|b| b.items).unwrap_or_default() {
+            match item {
+                MountItem::Create { id: 4, .. } => shown = false,
+                MountItem::ScrollBehavior { id: 4, behavior } => shown = behavior.smooth_wheel,
+                _ => {}
+            }
+        }
+        shown
+    };
+    // Content first, then the window around it.
+    assert!(after(vec![
+        create(2, Tag::Modal),
+        insert(ROOT_ID, 2),
+        create(3, Tag::View),
+        insert(2, 3),
+        create(4, Tag::Scroll),
+        insert(3, 4),
+        open(2, "main", true),
+    ]));
+    // Turned off, then on, while its panel is out of the tree.
+    after(vec![remove(2, 3)]);
+    after(vec![set(2, false)]);
+    assert!(!after(vec![insert(2, 3)]));
+    after(vec![remove(2, 3)]);
+    after(vec![set(2, true)]);
+    assert!(after(vec![insert(2, 3)]));
+    // To a window without it and back, the second time in a new view.
+    after(vec![
+        create(5, Tag::Modal),
+        insert(ROOT_ID, 5),
+        open(5, "panel", false),
+    ]);
+    assert!(!after(vec![insert(5, 3)]));
+    after(vec![remove(5, 3)]);
+    after(vec![create(6, Tag::View), insert(6, 3)]);
+    assert!(after(vec![insert(2, 6)]));
+    // Put back into a text, as an attachment of it.
+    after(vec![create(7, Tag::Text), insert(2, 7), remove(6, 3)]);
+    assert!(after(vec![insert(7, 3)]));
+    after(vec![remove(7, 3)]);
+    after(vec![set(2, false)]);
+    assert!(!after(vec![insert(7, 3)]));
+}

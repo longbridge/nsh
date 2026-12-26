@@ -163,6 +163,8 @@ impl<M: TextEngine> Core<M> {
             z_restacked: false,
             tab_places_stale: false,
             key_ancestry_dirty: false,
+            smooth_windows: false,
+            smooth_stale: false,
             mount_projected: false,
             batches: 0,
             retags: None,

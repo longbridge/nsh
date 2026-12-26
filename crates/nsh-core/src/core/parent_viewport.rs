@@ -345,6 +345,7 @@ impl<M: TextEngine> Core<M> {
                 (false, true) => dirty::VIEW | dirty::SCROLL | dirty::REFRESHING,
             };
             self.mark(key, flags);
+            self.smooth_stale |= !parent && self.smooth_windows;
         }
         if parent {
             self.warn_ignored(key);
@@ -893,9 +894,11 @@ impl<M: TextEngine> Core<M> {
             {
                 bits |= ignored::REFRESH;
             }
-            // The app's refresh indicator counts as refresh above.
+            // The app's refresh indicator counts as refresh above, and its
+            // window's `smoothWheel` is none of its own.
             let behavior = ScrollBehavior {
                 refresh_indicator: None,
+                smooth_wheel: scroll.smooth_wheel == Some(true),
                 ..scroll.behavior.clone()
             };
             if behavior != ScrollBehavior::default()
