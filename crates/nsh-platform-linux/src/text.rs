@@ -2807,9 +2807,10 @@ pub(crate) struct DrawnText {
     pub(crate) content: Bounds<Points>,
     /// The engine's layout of it.
     pub(crate) layout: TextLayout,
-    /// The render node, built on first draw, and whether the cut of a
-    /// shadowed text is inside it ([`draw`]).
-    node: Cell<Option<(bool, Option<gsk::RenderNode>)>>,
+    /// The render node, built on first draw.
+    node: OnceCell<Option<gsk::RenderNode>>,
+    /// `node` with its shadow, inside which a cut may be ([`draw_shadowed`]).
+    shadowed: Cell<Option<gsk::RenderNode>>,
     /// The glyphs in opaque colors, the mask of `backgroundClip: "text"`,
     /// built on first draw.
     mask: OnceCell<Option<gsk::RenderNode>>,
@@ -2849,7 +2850,8 @@ pub(crate) fn set(
         text: text.clone(),
         content,
         layout: layout.clone(),
-        node: Cell::new(None),
+        node: OnceCell::new(),
+        shadowed: Cell::new(None),
         mask: OnceCell::new(),
         selection_rects: RefCell::new(Vec::new()),
         selection,
@@ -3014,70 +3016,65 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<&gra
             );
         }
     }
-    // A shadow reaches past `cut`, as in a browser, so a shadowed text has it
-    // inside its node, around the glyphs: a line it hides casts none.
-    let shadow = drawn.text.shadow;
-    let cut = cut.filter(|_| shadow.is_some());
-    // Wrapped again, around the same glyphs, when the view's size changed and
-    // its text did not.
-    let current = |(inside, node): &(bool, Option<gsk::RenderNode>)| {
-        *inside == cut.is_some()
-            && (!inside || node.as_ref().is_none_or(|n| shadow_cut(n).as_ref() == cut))
+    let node = drawn.node.get_or_init(|| {
+        let layout = drawn.layout.downcast::<LinuxLayout>()?;
+        build(&drawn.text, layout, drawn.content)
+    });
+    let Some(node) = node else { return };
+    match drawn.text.shadow {
+        Some(shadow) => draw_shadowed(snapshot, state, drawn, node, shadow, cut),
+        None => append(snapshot, state, node),
+    }
+}
+
+/// Draws `glyphs`, the node of `drawn`, and their shadow. The shadow reaches
+/// past `cut`, as in a browser, so the cut goes around the glyphs instead: a
+/// line it hides casts none.
+fn draw_shadowed(
+    snapshot: &gtk::Snapshot,
+    state: &ViewState,
+    drawn: &DrawnText,
+    glyphs: &gsk::RenderNode,
+    shadow: nsh_core::TextShadow,
+    cut: Option<&graphene::Rect>,
+) {
+    // Glyphs inside it need none, whatever the view's size (GSK's bounds of
+    // them are a pixel wider).
+    let inner = cut.filter(|cut| !cut.inset_r(-1.0, -1.0).contains_rect(&glyphs.bounds()));
+    let current = |node: &gsk::RenderNode| {
+        let child = node.downcast_ref::<gsk::ShadowNode>().map(|n| n.child());
+        child.is_some_and(|child| match inner {
+            None => child.as_ptr() == glyphs.as_ptr(),
+            Some(cut) => {
+                child.as_ptr() != glyphs.as_ptr()
+                    && (child.downcast_ref::<gsk::ClipNode>()).is_some_and(|n| n.clip() == *cut)
+            }
+        })
     };
-    let node = match drawn.node.take() {
-        Some(built) if current(&built) => built.1,
-        built => {
-            let glyphs = match built {
-                Some((inside, node)) => node.and_then(|n| shadow_glyphs(&n, inside)),
-                None => drawn
-                    .layout
-                    .downcast::<LinuxLayout>()
-                    .and_then(|layout| build(&drawn.text, layout, drawn.content)),
-            };
-            glyphs.map(|mut node| {
-                if let Some(cut) = cut {
-                    node = gsk::ClipNode::new(&node, cut).upcast();
-                }
-                if let Some(shadow) = shadow {
-                    let shadow = gsk::Shadow::new(
-                        crate::decor::rgba(shadow.color),
-                        shadow.offset_x.0,
-                        shadow.offset_y.0,
-                        shadow.radius.0,
-                    );
-                    node = gsk::ShadowNode::new(&node, &[shadow]).upcast();
-                }
-                node
-            })
+    let node = drawn.shadowed.take().filter(current).unwrap_or_else(|| {
+        let shadow = [gsk::Shadow::new(
+            crate::decor::rgba(shadow.color),
+            shadow.offset_x.0,
+            shadow.offset_y.0,
+            shadow.radius.0,
+        )];
+        match inner {
+            Some(cut) => gsk::ShadowNode::new(gsk::ClipNode::new(glyphs, cut), &shadow),
+            None => gsk::ShadowNode::new(glyphs, &shadow),
         }
-    };
-    if let Some(node) = &node {
+        .upcast()
+    });
+    match cut {
         // Out of the clip around the view's content, and back in for what
         // the view draws next.
-        if cut.is_some() {
+        Some(cut) if !cut.contains_rect(&node.bounds()) => {
             snapshot.pop();
-        }
-        append(snapshot, state, node);
-        if let Some(cut) = cut {
+            append(snapshot, state, &node);
             snapshot.push_clip(cut);
         }
+        _ => append(snapshot, state, &node),
     }
-    drawn.node.set(Some((cut.is_some(), node)));
-}
-
-/// The cut inside a shadowed text's node.
-fn shadow_cut(node: &gsk::RenderNode) -> Option<graphene::Rect> {
-    let shadow = node.downcast_ref::<gsk::ShadowNode>()?;
-    Some(shadow.child().downcast_ref::<gsk::ClipNode>()?.clip())
-}
-
-/// The glyphs inside a shadowed text's node, and inside its cut if it has one.
-fn shadow_glyphs(node: &gsk::RenderNode, cut: bool) -> Option<gsk::RenderNode> {
-    let child = node.downcast_ref::<gsk::ShadowNode>()?.child();
-    if !cut {
-        return Some(child);
-    }
-    Some(child.downcast_ref::<gsk::ClipNode>()?.child())
+    drawn.shadowed.set(Some(node));
 }
 
 /// Appends the text's node in the color it has now.
@@ -5428,8 +5425,6 @@ mod tests {
     /// cast none.
     #[test]
     fn a_cut_line_casts_no_shadow() {
-        use gtk::glib::translate::ToGlibPtr as _;
-
         crate::gtk_test::run(|| {
             let shadow = blue_shadow(0.0, 8.0, 12.0);
             let frame = (120.0, 60.0);
@@ -5439,26 +5434,12 @@ mod tests {
             // Until the view grows, with the same text.
             let tall = (120.0, 120.0);
             two.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, tall.0, tall.1);
-            let glyphs = |view: &NshView| {
-                let state = view.state();
-                let cache = &state.text.as_ref().unwrap().node;
-                let built = cache.take();
-                cache.set(built.clone());
-                let (inside, node) = built.unwrap();
-                let glyphs = shadow_glyphs(&node.unwrap(), inside).unwrap();
-                let at: *mut gsk::ffi::GskRenderNode = glyphs.to_glib_none().0;
-                at
-            };
-            let before = glyphs(&two);
             let fresh = shadowed("MgM\nMgM", shadow, Some(tall), |_| {});
             assert!(painted(|s| two.draw(s)) == painted(|s| fresh.draw(s)));
-            // Around the same glyphs, not shaped into nodes again, as when
-            // the view starts to clip.
-            assert_eq!(glyphs(&two), before);
+            // Or starts to clip.
             two.state_mut().style.overflow_hidden = true;
             fresh.state_mut().style.overflow_hidden = true;
             assert!(painted(|s| two.draw(s)) == painted(|s| fresh.draw(s)));
-            assert_eq!(glyphs(&two), before);
         });
     }
 
