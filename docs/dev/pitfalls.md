@@ -445,6 +445,11 @@ Things that were found the hard way. Read the section of the area you change bef
   presented or dismissed over the stack sets the coordinator too and never reaches `didShow`) and are applied on the next
   main-queue turn (the coordinator outlives those callbacks); only pages the controller actually had count as popped by
   the user.
+- **UINavigationController puts an animated change off while its last one waits for a layout pass**: in a stack just
+  mounted, `setViewControllers(_:animated: true)` returns with the old pages still in place, `didShow` comes for the
+  page on top, and only then the new page is pushed. Reading that `didShow`, a page an app pushed while it started was
+  taken for one the user had popped. A change over a page that was never on screen (`StackDelegate::showed`) is made
+  without UIKit's animation, which is applied at once; `tests/navigation/EarlyPush.test.tsx` checks it.
 - **A navigation bar shown again by a pop rests too high in a stack below the top of the window**: in a stack whose
   view starts under the status bar (the app pads its root by the safe area), UIKit keeps the bar a few points down
   (10 pt on an iPad). Popping a screen that hid the header slides the bar back in at the stack's very top, with the
