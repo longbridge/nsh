@@ -3006,6 +3006,18 @@ expect Meet: 2026-10-12T02:45
 tap label:2026-10-12
 absent TimeLabel
 prop label:Meet accessibilityValue text=2026/10/12 02:45 AM
+# Change just the hour, then restore the value from before that edit.
+tap id:meet
+type label:MeetTime 3
+expect Meet: 2026-10-12T03:45
+tap label:2026-10-12
+absent TimeLabel
+tap id:restore-time
+prop label:Meet accessibilityValue text=2026/10/12 02:45 AM
+tap id:meet
+expect S02
+tap label:2026-10-13
+expect Meet: 2026-10-13T02:45
 covers [props] DatePicker.timePrecision
 covers [props] DatePicker.hourCycle
 covers [props] DatePicker.timeLabel

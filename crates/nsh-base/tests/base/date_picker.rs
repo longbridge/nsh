@@ -1150,6 +1150,43 @@ fn on_a_phone_with_a_time_one_tap_on_a_day_picks_it_at_its_time_and_closes_the_s
 }
 
 #[test]
+fn a_time_entered_before_a_day_is_kept_for_the_first_pick() {
+    let mut app = start(HarnessProps {
+        time: true,
+        ..props()
+    });
+    app.open();
+    app.type_text("label:Due time", "09").unwrap();
+    app.see("seg09");
+    assert_eq!(app.log(), "open:true:TriggerPress");
+    app.press("label:2026-10-14").unwrap();
+    app.log_ends("2026-10-14T09:00");
+}
+
+#[test]
+fn cancelling_a_time_edit_restores_the_committed_time() {
+    let mut app = start_on(
+        Os::Ios,
+        HarnessProps {
+            apply: true,
+            time: true,
+            initial: d(2026, 10, 14).into(),
+            ..props()
+        },
+    );
+    app.open();
+    app.type_text("label:Due time", "09").unwrap();
+    app.see("seg09");
+    app.press("label:Cancel").unwrap();
+    app.closed();
+    assert_eq!(app.heard().as_deref(), Some("2026/10/14 00:00"));
+
+    app.open();
+    app.press("label:2026-10-15").unwrap();
+    app.log_ends("2026-10-15T00:00 open:false:Select");
+}
+
+#[test]
 fn on_a_phone_kept_open_the_sheet_holds_the_header_and_footer_until_apply() {
     let mut app = start_on(
         Os::Ios,

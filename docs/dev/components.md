@@ -1399,7 +1399,9 @@ open on the desktops, each edit reported, until the selected day is pressed agai
 while in a sheet (touch screens, the `sheet` the content is made for) a tap on a day picks it at its time and closes,
 as a single date does: a touch has no double click (`api-naming.md`). Each pick is reported before its `"select"`,
 so an app that controls `open` and does not follow a `"select"` keeps the popup open and closes it itself (a pending
-value committed from its `footer`). The app's `header` and `footer` slots are the popup's first and last children,
+value committed from its `footer`). A draft time follows the current value through a `linked_signal`. Restoring
+the committed value on Cancel restores its time too, including for the trigger's accessibility value.
+The app's `header` and `footer` slots are the popup's first and last children,
 around the content, so their Tab stops come before and after the calendar's. The trigger's keys are bound while it has the
 focus: Return opens and closes (`gpui-base`'s `Confirm`), Delete and Backspace clear while it is closed. The value
 crosses to JS in the HTML inputs' forms (`date`, `datetime-local`), at the precision of `timePrecision`
