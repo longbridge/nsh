@@ -933,14 +933,17 @@ impl Renderer {
 }
 
 /// Compiles `job`'s pipeline into `cache` (on the renderer's worker) and
-/// tells the backend ([`Renderer::on_pipeline_ready`]). The error scope is
-/// this thread's: what it catches is this pipeline's alone.
+/// tells the backend ([`Renderer::on_pipeline_ready`]). The error scopes are
+/// this thread's: what they catch is this pipeline's alone.
 fn compile(device: &wgpu::Device, cache: &Cache, job: Job) {
     let Job {
         shader,
         format,
         layout,
     } = job;
+    // A driver compiler refusing what naga wrote (Windows' FXC) is an internal
+    // error, not a validation one.
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nsh shader"),
@@ -971,7 +974,8 @@ fn compile(device: &wgpu::Device, cache: &Cache, job: Job) {
         multiview_mask: None,
         cache: None,
     });
-    let pipeline = match pollster::block_on(scope.pop()) {
+    let refused = pollster::block_on(scope.pop());
+    let pipeline = match refused.or(pollster::block_on(internal.pop())) {
         Some(e) => {
             log::warn!(target: "js", "a shader the GPU refused: {e}");
             None
@@ -3277,6 +3281,37 @@ mod tests {
             rx.recv_timeout(Duration::from_millis(200)).is_err(),
             "compiled once"
         );
+    }
+
+    #[test]
+    fn a_shader_only_the_driver_compiler_refuses_is_refused() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        // naga takes it; FXC, Direct3D 12's compiler, finds a path without a
+        // return value (error X3507).
+        let source = "fn on(id: i32) -> bool {
+              switch id {
+                case 1: {
+                  for (var i = 0; i < 3; i++) { if (i == id) { return true; } }
+                  return false;
+                }
+                default: { if (id > 4) { return true; } return id == 0; }
+              }
+            }
+            fn shade(uv: vec2f) -> vec4f { return select(vec4f(0.0), vec4f(1.0), on(i32(uv.x * 8.0))); }";
+        let mut view = ShaderView::default();
+        view.set_size(size(px(2.0), px(2.0)), 1.0);
+        let mut fill = layer(source, &[]);
+        Arc::make_mut(&mut fill).source_revision = 1;
+        view.set_layer(Some(fill));
+        let mut refused = false;
+        view.render_with_refusal(&renderer, Instant::now(), &mut |_| refused = true);
+        assert!(renderer.wait_for_pipelines(Duration::from_secs(30)));
+        view.render_with_refusal(&renderer, Instant::now(), &mut |_| refused = true);
+        let fxc = renderer.device.adapter_info().backend == wgpu::Backend::Dx12;
+        assert_eq!(refused, fxc, "the app hears of a refusal, and only then");
     }
 
     #[test]
