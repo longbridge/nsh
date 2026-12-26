@@ -797,15 +797,6 @@ pub(crate) struct Scroll {
     pub(crate) sticky: Vec<StickyCell>,
 }
 
-impl Scroll {
-    /// The shift of sticky `cell` at the current offset, as the platforms pin it.
-    fn sticky_shift(&self, cell: NodeId) -> Option<Point<Points>> {
-        let c = self.sticky.iter().find(|c| c.cell == cell)?;
-        let origin = nsh_core::geometry::point(self.x, self.y);
-        Some(c.shift(origin, self.horizontal, Points::ZERO))
-    }
-}
-
 impl Screen {
     /// Applies `batch`.
     pub fn apply(&mut self, batch: &MountBatch) {
@@ -3899,9 +3890,16 @@ impl Screen {
                 break;
             };
             if let Some(scroll) = &p.scroll
-                && let Some(s) = scroll.sticky_shift(id)
+                && let Some(cell) = scroll.sticky.iter().find(|c| c.cell == id)
             {
-                shift += s;
+                // A sticky cell goes by the offset as its platform counts it,
+                // one pinned to the viewport by what the view shows.
+                let at = if cell.pinned {
+                    self.content_offset(scroll)
+                } else {
+                    Point::new(scroll.x, scroll.y)
+                };
+                shift += cell.shift(at, scroll.horizontal, Points::ZERO);
             }
             if p.kind == Some(ViewKind::Modal) {
                 break;
@@ -5551,75 +5549,81 @@ mod tests {
 
     #[test]
     fn pinned_sticky_cells_stay_visible_over_a_scrolled_inset_viewport() {
-        let mut screen = Screen::default();
-        let behavior = nsh_core::ScrollBehavior {
-            content_inset: nsh_core::EdgeInsets {
-                left: Points(10.0),
-                top: Points(20.0),
+        // Where the sticky cell shows: Android's scroll views count the room
+        // before the content, so it sticks below that there.
+        for (os, sticks) in [(Os::MacOs, (-100.0, 0.0)), (Os::Android, (-90.0, 20.0))] {
+            let mut screen = Screen::default();
+            screen.set_os(os);
+            let behavior = nsh_core::ScrollBehavior {
+                content_inset: nsh_core::EdgeInsets {
+                    left: Points(10.0),
+                    top: Points(20.0),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pinned = StickyCell::default();
-        pinned.cell = 4;
-        pinned.pinned = true;
-        let mut sticky = StickyCell::default();
-        sticky.cell = 6;
-        sticky.start = Points(100.0);
-        sticky.end = Points(300.0);
-        let cells = vec![pinned, sticky];
-        screen.apply(&batch(vec![
-            create(2, ViewKind::Scroll),
-            create(4, ViewKind::View),
-            create(5, ViewKind::View),
-            create(6, ViewKind::View),
-            frame(2, 0.0, 0.0, 200.0, 200.0),
-            frame(4, 0.0, 0.0, 10.0, 200.0),
-            frame(5, 2.0, 4.0, 6.0, 40.0),
-            frame(6, 0.0, 100.0, 200.0, 40.0),
-            insert(1, 2),
-            insert(2, 4),
-            insert(4, 5),
-            insert(2, 6),
-            MountItem::ScrollConfig {
-                id: 2,
-                horizontal: false,
-                scrollbar_visible: false,
-                replaced: true,
-                scroll_value: None,
-                pull_value: None,
-                keyboard_dismiss: Default::default(),
-                mirrored: false,
-            },
-            MountItem::ScrollBehavior {
-                id: 2,
-                behavior: Box::new(behavior),
-            },
-            MountItem::StickyCells { id: 2, cells },
-        ]));
-        let scroll = screen.scroll_mut(2).unwrap();
-        scroll.x = Points(100.0);
-        scroll.y = Points(300.0);
-        // The bar stays over the viewport; an ordinary sticky cell still
-        // lives in the content's leading inset across the scroll axis.
-        assert_eq!(
-            screen.bounds_in_root(4),
-            Some(Bounds::new(
-                nsh_core::geometry::point(Points::ZERO, Points::ZERO),
-                nsh_core::geometry::size(Points(10.0), Points(200.0)),
-            ))
-        );
-        assert_eq!(
-            screen.visible_bounds_in_root(5),
-            Some(Bounds::new(
-                nsh_core::geometry::point(Points(2.0), Points(4.0)),
-                nsh_core::geometry::size(Points(6.0), Points(40.0)),
-            ))
-        );
-        assert_eq!(
-            screen.bounds_in_root(6).unwrap().origin,
-            nsh_core::geometry::point(Points(-100.0), Points::ZERO)
-        );
+            };
+            let mut pinned = StickyCell::default();
+            pinned.cell = 4;
+            pinned.pinned = true;
+            let mut sticky = StickyCell::default();
+            sticky.cell = 6;
+            sticky.start = Points(100.0);
+            sticky.end = Points(300.0);
+            let cells = vec![pinned, sticky];
+            screen.apply(&batch(vec![
+                create(2, ViewKind::Scroll),
+                create(4, ViewKind::View),
+                create(5, ViewKind::View),
+                create(6, ViewKind::View),
+                frame(2, 0.0, 0.0, 200.0, 200.0),
+                frame(4, 0.0, 0.0, 10.0, 200.0),
+                frame(5, 2.0, 4.0, 6.0, 40.0),
+                frame(6, 0.0, 100.0, 200.0, 40.0),
+                insert(1, 2),
+                insert(2, 4),
+                insert(4, 5),
+                insert(2, 6),
+                MountItem::ScrollConfig {
+                    id: 2,
+                    horizontal: false,
+                    scrollbar_visible: false,
+                    replaced: true,
+                    scroll_value: None,
+                    pull_value: None,
+                    keyboard_dismiss: Default::default(),
+                    mirrored: false,
+                },
+                MountItem::ScrollBehavior {
+                    id: 2,
+                    behavior: Box::new(behavior),
+                },
+                MountItem::StickyCells { id: 2, cells },
+            ]));
+            let scroll = screen.scroll_mut(2).unwrap();
+            scroll.x = Points(100.0);
+            scroll.y = Points(300.0);
+            // The bar stays over the viewport; an ordinary sticky cell still
+            // lives in the content's leading inset across the scroll axis.
+            assert_eq!(
+                screen.bounds_in_root(4),
+                Some(Bounds::new(
+                    nsh_core::geometry::point(Points::ZERO, Points::ZERO),
+                    nsh_core::geometry::size(Points(10.0), Points(200.0)),
+                ))
+            );
+            assert_eq!(
+                screen.visible_bounds_in_root(5),
+                Some(Bounds::new(
+                    nsh_core::geometry::point(Points(2.0), Points(4.0)),
+                    nsh_core::geometry::size(Points(6.0), Points(40.0)),
+                ))
+            );
+            assert_eq!(
+                screen.bounds_in_root(6).unwrap().origin,
+                nsh_core::geometry::point(Points(sticks.0), Points(sticks.1)),
+                "{os:?}"
+            );
+        }
     }
 
     fn batch(items: Vec<MountItem>) -> MountBatch {
