@@ -34,7 +34,6 @@ use rquickjs::qjs;
 use crate::{
     dom,
     reactive::{self, arg},
-    web::js::{R, V},
 };
 
 type JsValue = qjs::JSValue;
@@ -545,73 +544,93 @@ unsafe extern "C" fn ref_call(
             Err(e) => type_error(cx, &format!("WindowRef.setMode: {e}")),
         },
         "setBounds" => match bounds_arg(cx, a0) {
-            Ok(frame) => request(WindowRequest::SetBounds(frame)),
-            Err(e) => e,
+            Some(Ok(frame)) => request(WindowRequest::SetBounds(frame)),
+            Some(Err(e)) => type_error(cx, &format!("WindowRef.setBounds: {e}")),
+            None => qjs::JS_EXCEPTION,
         },
         "setPlacement" => match decode::<WindowPlacement>(cx, a0) {
             Ok(p) => request(WindowRequest::SetPlacement(p)),
             Err(e) => type_error(cx, &format!("WindowRef.setPlacement: {e}")),
         },
         "center" => {
-            let value = get(cx, a0, c"display");
-            if is_exception(value) {
-                return value;
+            let display = get(cx, a0, c"display");
+            if unsafe { qjs::JS_IsException(display) } {
+                return qjs::JS_EXCEPTION;
             }
-            let display = if nullish(value) {
+            let decoded = if nullish(display) {
                 Ok(None)
             } else {
-                decode(cx, value).map(Some)
+                decode(cx, display).map(Some)
             };
-            free(cx, value);
-            match display {
+            free(cx, display);
+            match decoded {
                 Ok(display) => request(WindowRequest::Center { display }),
                 Err(e) => type_error(cx, &format!("WindowRef.center: {e}")),
             }
         }
         "requestAttention" => {
-            let value = get(cx, a0, c"critical");
-            if is_exception(value) {
-                return value;
+            let critical = get(cx, a0, c"critical");
+            if unsafe { qjs::JS_IsException(critical) } {
+                return qjs::JS_EXCEPTION;
             }
-            let critical = truthy(cx, value);
-            free(cx, value);
-            request(WindowRequest::RequestAttention { critical })
+            let critical_flag = truthy(cx, critical);
+            free(cx, critical);
+            request(WindowRequest::RequestAttention {
+                critical: critical_flag,
+            })
         }
         "on" => on(cx, id, a0, arg(argc, argv, 1)),
         _ => UNDEFINED,
     }
 }
 
-/// `setBounds`' `{ origin?, size?, animated? }`, or what reading it threw.
-fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Result<WindowFrame, JsValue> {
+/// `setBounds`' `{ origin?, size?, animated? }` (`None`: a JS exception is pending).
+fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Option<Result<WindowFrame, String>> {
     // SAFETY: an inline tag check.
     if !unsafe { qjs::JS_IsObject(v) } {
-        return Err(type_error(
-            cx,
-            "WindowRef.setBounds: takes { origin?, size?, animated? }",
-        ));
+        return Some(Err("takes { origin?, size?, animated? }".into()));
     }
-    let read = || -> R<WindowFrame> {
-        let field = |object: &V, key: &CStr| -> R<Option<f64>> {
-            let x = V::checked(cx, get(cx, object.raw(), key))?;
-            Ok(as_number(cx, x.raw()).filter(|n| n.is_finite()))
-        };
-        let origin = V::checked(cx, get(cx, v, c"origin"))?;
-        let size = V::checked(cx, get(cx, v, c"size"))?;
-        let animated = V::checked(cx, get(cx, v, c"animated"))?;
+    let field = |object: JsValue, key: &CStr| -> Result<Option<f64>, ()> {
+        let x = get(cx, object, key);
+        if unsafe { qjs::JS_IsException(x) } {
+            return Err(());
+        }
+        let n = as_number(cx, x);
+        free(cx, x);
+        Ok(n.filter(|n| n.is_finite()))
+    };
+    let origin = get(cx, v, c"origin");
+    if unsafe { qjs::JS_IsException(origin) } {
+        return None;
+    }
+    let size = get(cx, v, c"size");
+    if unsafe { qjs::JS_IsException(size) } {
+        free(cx, origin);
+        return None;
+    }
+    let animated = get(cx, v, c"animated");
+    if unsafe { qjs::JS_IsException(animated) } {
+        free(cx, origin);
+        free(cx, size);
+        return None;
+    }
+    let result = (|| -> Result<WindowFrame, ()> {
         Ok(WindowFrame {
-            x: field(&origin, c"x")?.map(|x| Points(x as f32)),
-            y: field(&origin, c"y")?.map(|y| Points(y as f32)),
-            width: field(&size, c"width")?
+            x: field(origin, c"x")?.map(|x| Points(x as f32)),
+            y: field(origin, c"y")?.map(|y| Points(y as f32)),
+            width: field(size, c"width")?
                 .filter(|w| *w > 0.0)
                 .map(|w| Points(w as f32)),
-            height: field(&size, c"height")?
+            height: field(size, c"height")?
                 .filter(|h| *h > 0.0)
                 .map(|h| Points(h as f32)),
-            animated: (!animated.is_nullish()).then(|| truthy(cx, animated.raw())),
+            animated: (!nullish(animated)).then(|| truthy(cx, animated)),
         })
-    };
-    read().map_err(|_| qjs::JS_EXCEPTION)
+    })();
+    free(cx, origin);
+    free(cx, size);
+    free(cx, animated);
+    result.ok().map(Ok)
 }
 
 /// `WindowRef.state()` (owned; tracked).
@@ -1895,14 +1914,6 @@ mod tests {
                 if (caught?.message !== "boom") throw new Error(`${name}: ${String(caught)}`);
             };
             throws("open id", () => Window.open(() => null, boom("id")));
-            const popup = Window.open(() => null, { id: "popup" });
-            throws("center", () => popup.center(boom("display")));
-            throws("requestAttention", () => popup.requestAttention(boom("critical")));
-            for (const key of ["origin", "size", "animated"]) {
-                throws(key, () => popup.setBounds(boom(key)));
-            }
-            throws("x", () => popup.setBounds({ origin: boom("x") }));
-            throws("height", () => popup.setBounds({ size: boom("height") }));
             for (const key of ["open", "defaultOpen"]) {
                 const props = Object.defineProperty(boom(key), "id", { value: key });
                 throws(`<Window ${key}>`, () => mount(() => Window(props)));

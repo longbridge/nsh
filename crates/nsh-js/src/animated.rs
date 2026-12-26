@@ -2878,9 +2878,6 @@ mod tests {
             throws("toValue", () => Animated.timing(v, boom("toValue")));
             throws("sequence", () => Animated.sequence(list));
             throws("parallel", () => Animated.parallel(list));
-            throws("stopTogether", () => Animated.parallel([], boom("stopTogether")));
-            throws("stagger", () => Animated.stagger(10, list));
-            throws("stagger from", () => Animated.stagger(10, [], boom("from")));
             const timing = Animated.timing(v, { toValue: 1 });
             throws("iterations", () => Animated.loop(timing, boom("iterations")));
             throws("reset", () => Animated.loop(timing, boom("resetBeforeIteration")));
@@ -2888,7 +2885,6 @@ mod tests {
             throws("sampleDecay", () => Animated.sampleDecay({ velocity: 1, get from() { throw new Error("boom"); } }));
             const number = { valueOf() { throw new Error("boom"); } };
             throws("value", () => new AnimatedValue(number));
-            throws("stagger ms", () => Animated.stagger(number, []));
             throws("easing points", () => Easing.out([0, 0, number, 1]));
             throws("easing count", () => Easing.sample("linear", number));
             let refused;

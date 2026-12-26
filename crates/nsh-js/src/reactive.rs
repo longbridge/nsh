@@ -696,8 +696,8 @@ pub(crate) fn arg(argc: c_int, argv: *mut JsValue, i: usize) -> JsValue {
     }
 }
 
-/// `equals` of an options object, or what reading it threw.
-fn equals_option(cx: *mut JsContext, options: JsValue) -> Result<Equals<JsValue>, JsValue> {
+/// `equals` of an options object (`Err(())`: a JS exception is pending).
+fn equals_option(cx: *mut JsContext, options: JsValue) -> Result<Equals<JsValue>, ()> {
     // SAFETY: reading a property of a live value.
     unsafe {
         if !qjs::JS_IsObject(options) {
@@ -705,28 +705,27 @@ fn equals_option(cx: *mut JsContext, options: JsValue) -> Result<Equals<JsValue>
         }
         let e = qjs::JS_GetPropertyStr(cx, options, c"equals".as_ptr());
         if qjs::JS_IsException(e) {
-            return Err(e);
+            return Err(());
         }
-        Ok(if qjs::JS_IsFunction(cx, e) {
-            Equals::Custom(e)
+        if qjs::JS_IsFunction(cx, e) {
+            Ok(Equals::Custom(e))
         } else {
             let never = qjs::JS_IsBool(e) && !qjs::JS_VALUE_GET_BOOL(e);
             qjs::JS_FreeValue(cx, e);
             if never {
-                Equals::Never
+                Ok(Equals::Never)
             } else {
-                Equals::Default
+                Ok(Equals::Default)
             }
-        })
+        }
     }
 }
 
 pub(crate) type Native =
     unsafe extern "C" fn(*mut JsContext, JsValue, c_int, *mut JsValue) -> JsValue;
 
-/// A new signal node holding `value` (borrowed), with `options`' equality,
-/// or what reading that threw.
-fn new_signal_node(cx: *mut JsContext, value: JsValue, options: JsValue) -> Result<u32, JsValue> {
+/// A new signal node holding `value` (borrowed), with `options`' equality.
+fn new_signal_node(cx: *mut JsContext, value: JsValue, options: JsValue) -> Result<u32, ()> {
     let equals = equals_option(cx, options)?;
     let value = unsafe { qjs::JS_DupValue(cx, value) };
     Ok(unsafe { graph(cx) }.signal(value, equals))
@@ -740,9 +739,8 @@ unsafe extern "C" fn create_signal(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let id = match new_signal_node(cx, arg(argc, argv, 0), arg(argc, argv, 1)) {
-        Ok(id) => id,
-        Err(e) => return e,
+    let Ok(id) = new_signal_node(cx, arg(argc, argv, 0), arg(argc, argv, 1)) else {
+        return qjs::JS_EXCEPTION;
     };
     let classes = unsafe { graph(cx) }.data.classes;
     let mut pair = [
@@ -759,9 +757,8 @@ unsafe extern "C" fn create_memo(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let equals = match equals_option(cx, arg(argc, argv, 2)) {
-        Ok(equals) => equals,
-        Err(e) => return e,
+    let Ok(equals) = equals_option(cx, arg(argc, argv, 2)) else {
+        return qjs::JS_EXCEPTION;
     };
     let (func, value) = unsafe {
         (
@@ -1237,9 +1234,8 @@ pub(crate) unsafe extern "C" fn signal(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let id = match new_signal_node(cx, arg(argc, argv, 0), arg(argc, argv, 1)) {
-        Ok(id) => id,
-        Err(e) => return e,
+    let Ok(id) = new_signal_node(cx, arg(argc, argv, 0), arg(argc, argv, 1)) else {
+        return qjs::JS_EXCEPTION;
     };
     let class = unsafe { graph(cx) }.data.classes.signal;
     object(cx, class, id)
