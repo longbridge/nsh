@@ -4018,18 +4018,18 @@ fn within_limit(input: &InputState, edit: impl FnOnce()) {
     }
 }
 
+/// Whether the field checks spelling and leaves the words as typed.
+fn keeps_typed(input: &InputState) -> bool {
+    let config = input.config.borrow();
+    config.checks_spelling(Os::Windows) && !config.auto_correct
+}
+
 /// RichEdit ignores `TxGetMaxLength`, and `EM_SETAUTOCORRECTPROC` does not stop
 /// its spelling service; undo the replacement or over-limit edit. `edit` types
 /// `typed` in place of the selection; it runs again if undoing the
 /// replacement took `typed` back too.
 fn checked_typed_edit(input: &InputState, typed: &str, edit: impl Fn()) -> bool {
-    let (max, keep_typed) = {
-        let config = input.config.borrow();
-        (
-            config.max_length,
-            config.checks_spelling(Os::Windows) && !config.auto_correct,
-        )
-    };
+    let (max, keep_typed) = (input.config.borrow().max_length, keeps_typed(input));
     if max.is_none() && !keep_typed {
         edit();
         return false;
@@ -4080,6 +4080,10 @@ fn checked_typed_edit(input: &InputState, typed: &str, edit: impl Fn()) -> bool 
         for _ in 0..=typed.chars().count() {
             input.send(EM_UNDO, 0, 0);
             let (len, now) = (input.text_len(), input.units_up_to(typed_end));
+            if now.is_empty() {
+                // A failed read: undo nothing more without seeing the text.
+                break;
+            }
             if !now.starts_with(&before[..selection_start]) {
                 continue;
             }
@@ -5213,8 +5217,15 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             let behavior = input.config.borrow().submit();
             match return_key(behavior, multiline, m) {
                 None => {
-                    let corrected =
-                        checked_typed_edit(&input, "\n", || replace_selection(&input, "\r"));
+                    let break_line = || replace_selection(&input, "\r");
+                    // Elsewhere `process` cuts what goes past `maxLength`: an
+                    // undo could leave a correction that does.
+                    let corrected = if keeps_typed(&input) {
+                        checked_typed_edit(&input, "\n", break_line)
+                    } else {
+                        break_line();
+                        false
+                    };
                     let changed = process(surface, &view, &input);
                     if corrected {
                         input.mark_undone_spelling();
