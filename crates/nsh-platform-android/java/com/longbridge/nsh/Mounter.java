@@ -5155,13 +5155,8 @@ final class Mounter {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
                 if (wants(id, Native.CONTEXT_MENU) && keyEnabled(id)) {
-                    View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
-                    float x = rtl ? v.getWidth() : 0, y = v.getHeight(), d = density;
-                    int[] at = new int[2], pageAt = new int[2];
-                    v.getLocationOnScreen(at);
-                    page.getLocationOnScreen(pageAt);
-                    Native.mouse(handle, id, Native.CONTEXT_MENU, x / d, y / d, (x + at[0] - pageAt[0]) / d,
-                            (y + at[1] - pageAt[1]) / d, modifiers(meta), -1);
+                    float[] at = menuAnchor(v);
+                    Native.mouse(handle, id, Native.CONTEXT_MENU, at[0], at[1], at[2], at[3], modifiers(meta), -1);
                     return true;
                 }
             }
@@ -5169,6 +5164,31 @@ final class Mounter {
             v = p instanceof View ? (View) p : null;
         }
         return false;
+    }
+
+    /**
+     * Where a menu asked for with no pointer opens at {@code v}: its bottom-start corner
+     * ({@code nsh_core::input::context_menu_anchor}), in the view and in the surface or the window of the modal it is
+     * in (x, y, page x, page y; dp).
+     */
+    private float[] menuAnchor(View v) {
+        View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
+        float x = rtl ? v.getWidth() : 0, y = v.getHeight(), d = density;
+        int[] at = new int[2], pageAt = new int[2];
+        v.getLocationOnScreen(at);
+        page.getLocationOnScreen(pageAt);
+        return new float[] {x / d, y / d, (x + at[0] - pageAt[0]) / d, (y + at[1] - pageAt[1]) / d};
+    }
+
+    /**
+     * An accessibility service's long press of {@code id} ({@code v}). It has no finger, and a long press opens menus
+     * on touchscreens, so it is where {@link #contextKey} asks for one.
+     */
+    void accessibilityLongPress(int id, View v) {
+        long handle = handle();
+        if (handle == 0) return;
+        float[] at = menuAnchor(v);
+        Native.press(handle, id, Native.LONG_PRESS, at[0], at[1], at[2], at[3], 0, 0);
     }
 
     /**

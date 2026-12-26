@@ -2104,7 +2104,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_press(
             cmd: modifiers & 8 != 0,
             alt_graph: false,
         },
-        clicks: clicks.max(1) as u32,
+        clicks: clicks.max(0) as u32,
     };
     if let Some(control) = host.control() {
         control.dispatch_event(id as NodeId, kind, EventPayload::Press(event));

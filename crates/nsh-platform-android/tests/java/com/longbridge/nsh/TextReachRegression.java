@@ -37,6 +37,7 @@ import java.util.function.BooleanSupplier;
  * itself is a stop, its content is not read a second time, and what is beside it stays in the tree.
  * A text that changes tells services, once each time in a live region.
  * The links in a text are its spans, and open one by one.
+ * A long press is at the view that takes it.
  */
 public final class TextReachRegression extends Instrumentation {
     private static final int TEXT = 9301, BUTTON = 9302, MODAL = 9303, MODAL_TEXT = 9304;
@@ -121,7 +122,8 @@ public final class TextReachRegression extends Instrumentation {
             reusesRowsQuietly(automation);
             opensLinks(automation);
             readsInlineViews(automation);
-            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes, links, inline views)\n");
+            longPressesAtTheView(automation);
+            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes, links, inline views, long press)\n");
         } catch (Throwable error) {
             result.putString("stream", "TextReachRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -214,6 +216,13 @@ public final class TextReachRegression extends Instrumentation {
         require(own.isClickable(), "a text's own activate action is not offered");
         require(own.performAction(AccessibilityNodeInfo.ACTION_CLICK), "the text with an action took no click");
         find(automation, "Opened both");
+    }
+
+    /** A service's long press has no finger: it is at the view's bottom-start corner, where a menu opens below it. */
+    private static void longPressesAtTheView(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo hold = find(automation, "Hold");
+        require(hold.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK), "the view took no long press");
+        find(automation, "Held at 0, 24, page 0, 24, clicks 0");
     }
 
     /** A text is read with the words of the views in it, as they are now, and its links are where they are after them. */

@@ -364,7 +364,7 @@ final class A11y extends View.AccessibilityDelegate {
                 return true;
             }
             if (pressListener(host, Native.LONG_PRESS)) {
-                mounter.event(id, Native.LONG_PRESS);
+                mounter.accessibilityLongPress(id, host);
                 return true;
             }
         }
