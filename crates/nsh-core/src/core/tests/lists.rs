@@ -1412,6 +1412,47 @@ fn what_a_left_cell_showed_goes_together() {
     }
 }
 
+/// An overlay or a `position: fixed` view of a row shows in the root view: it
+/// is still at its place as the row's cell leaves its own, and fades out.
+#[test]
+fn what_a_left_cell_showed_in_the_root_view_fades_out() {
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let cell = bind_cell_with_child(&mut c);
+    apply(&mut c, tagged(202, cell, Tag::Overlay, &[]));
+    let fixed = [("position", StyleValue::Str("fixed"))];
+    apply(&mut c, tagged(204, cell, Tag::View, &fixed));
+    c.commit();
+    c.begin_mount_turn();
+    let mut ops = vec![
+        Op::Command {
+            id: ROOT_ID,
+            command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+        },
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Count(0),
+        },
+    ];
+    ops.extend([200, 202, 204].map(|child| Op::Remove {
+        parent: cell,
+        child,
+    }));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let (mut fades, mut removed) = (false, Vec::new());
+    for item in &batch.items {
+        match item {
+            MountItem::LayoutAnimation(a) => fades = a.delete.is_some(),
+            MountItem::Remove { id } => removed.push((*id, fades)),
+            _ => {}
+        }
+    }
+    removed.sort_unstable();
+    assert_eq!(removed, [(200, false), (202, true), (204, true)]);
+}
+
 /// What leaves a view goes by the cell that view is in by then: here one
 /// that moves into a cell without its row, at once or after it was taken out.
 #[test]

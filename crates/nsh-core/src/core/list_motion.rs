@@ -98,7 +98,10 @@ impl<M: TextEngine> Core<M> {
         let fades = |a: &Option<LayoutAnimation>| a.as_ref().is_some_and(|a| a.delete.is_some());
         let node = &self.nodes[key as usize];
         let (id, parent) = (node.id, node.parent);
-        if !node.created || !(fades(&self.layout_animation) || fades(&self.list_motion.layout)) {
+        if !(fades(&self.layout_animation) || fades(&self.list_motion.layout))
+            || !node.created
+            || node.shows_apart()
+        {
             self.list_motion.taken_from = None;
             return;
         }
@@ -174,11 +177,14 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The cell of a list's row that `key` is, or is in.
+    /// The cell of a list's row that `key` is, or shows in.
     fn row_cell(&self, mut key: Key) -> Option<Key> {
         while let Some(node) = self.nodes.get(key as usize) {
             if matches!(node.slot, Some(CellSlot::Item(_))) {
                 return Some(key);
+            }
+            if node.shows_apart() {
+                return None;
             }
             key = node.parent;
         }
