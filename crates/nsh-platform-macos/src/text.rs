@@ -1331,13 +1331,27 @@ impl Prepared {
         }
     }
 
+    /// The text from `start` on as one line: a last line with its ellipsis at
+    /// the start or in the middle is cut from it.
+    fn rest_from(&self, start: CFIndex) -> CFRetained<CTLine> {
+        // SAFETY: a range within the string.
+        unsafe {
+            self.typesetter().line(CFRange {
+                location: start,
+                length: self.length - start,
+            })
+        }
+    }
+
     /// How much taller (above and below its baseline) the last line gets
     /// when the text left over after `line` is truncated `width` wide
     /// ([`truncated_line_growth`]). A clipped line holds the rest of the
     /// text past the box's edge, not shown, and keeps its line's height.
+    /// `rest` is [`Self::rest_from`] the line's start, if typeset already.
     fn truncation_growth(
         &self,
         line: Range<CFIndex>,
+        rest: Option<CFRetained<CTLine>>,
         width: f64,
         cache: Option<&mut Option<Box<TruncationGrowthCache>>>,
     ) -> (CGFloat, CGFloat) {
@@ -1354,10 +1368,7 @@ impl Prepared {
                 location: line.start,
                 length: line.end - line.start,
             });
-            let rest = typesetter.line(CFRange {
-                location: line.start,
-                length: self.length - line.start,
-            });
+            let rest = rest.unwrap_or_else(|| self.rest_from(line.start));
             // The ellipsis can be taller than the font CoreText fell back
             // to for the source characters. Skip truncating only if both
             // the rest of the text and the token fit the set line.
@@ -1859,33 +1870,42 @@ impl TextEngine for CoreTextEngine {
             }
         };
         // The box must hold the cut last line as drawn, or drawing cuts it
-        // once more (`Notes on the h…` to `Notes…`). One that wraps holds the
-        // rest of its paragraph, cut at the box: it takes all the width
-        // there is, as on the web. One that ends at a break ends with `…`:
-        // it is typeset with it, the only text to need that, and the wider
-        // of the lines above it and of it counts.
-        if let Some(last) = cut
-            && prepared.ellipsize != EllipsizeMode::Clip
-        {
+        // once more (`Notes on the h…` to `Notes…`), and the lines above it.
+        let mut rest = None;
+        let drawn = cut.and_then(|last| {
             let range = CFRange {
                 location: last.start,
                 length: last.end - last.start,
             };
-            if max_width.is_some() && !line_ends_at_break(&prepared.string, range) {
-                size.width = width.max(0.0);
-            } else if let Some(line) = prepared.truncate(range, width) {
-                size.width = size
-                    .width
-                    .max(trimmed_line_width(&line) + 1e-4)
-                    .min(width.max(0.0));
+            match prepared.ellipsize {
+                EllipsizeMode::Clip => None,
+                // It holds the rest of the text, cut at the box.
+                EllipsizeMode::Head | EllipsizeMode::Middle => Some(trimmed_line_width(
+                    rest.insert(prepared.rest_from(last.start)),
+                )),
+                // One that wraps holds the rest of its paragraph, cut at the
+                // box: it takes all the width there is, as on the web.
+                EllipsizeMode::Tail
+                    if max_width.is_some() && !line_ends_at_break(&prepared.string, range) =>
+                {
+                    Some(width)
+                }
+                // One that ends at a break ends with `…`: it is typeset with
+                // it, the only text to need that.
+                EllipsizeMode::Tail => prepared
+                    .truncate(range, width)
+                    .map(|line| trimmed_line_width(&line)),
             }
+        });
+        if let Some(drawn) = drawn {
+            size.width = size.width.max(drawn + 1e-4).min(width.max(0.0));
         }
         let size = Size::new(Points(size.width as f32), Points(size.height as f32));
         // The last line as the box this returns lays it out: truncated as
         // wide as the box.
         let (up, down) = last.map_or((0.0, 0.0), |last| {
             let cache = prepared.uniform_style.then_some(&mut typesetting.growth);
-            prepared.truncation_growth(last, size.width.0 as CGFloat, cache)
+            prepared.truncation_growth(last, rest, size.width.0 as CGFloat, cache)
         });
         Size::new(size.width, Points(size.height.0 + (up + down) as f32))
     }
@@ -8814,9 +8834,13 @@ mod truncated_tail {
     fn measure_truncated_texts() {
         let engine = CoreTextEngine::default();
         let paragraph = "alpha beta gamma delta epsilon ".repeat(60);
+        let broken = "alpha beta\nsecond line of the text";
         for (name, sample, weight, lines, mode) in [
             ("label tail", WORDS, 400, 1, EllipsizeMode::Tail),
             ("label head", WORDS, 400, 1, EllipsizeMode::Head),
+            ("break tail", broken, 400, 1, EllipsizeMode::Tail),
+            ("break head", broken, 400, 1, EllipsizeMode::Head),
+            ("break middle", broken, 400, 1, EllipsizeMode::Middle),
             ("300 words", paragraph.as_str(), 400, 3, EllipsizeMode::Tail),
             (
                 "CJK medium",
@@ -9378,6 +9402,49 @@ mod frame_measure {
         }
     }
 
+    /// In the box it measures, rounded up to a pixel as the layout does, a
+    /// line cut at a break shows what it shows over all the width there is.
+    /// One with its ellipsis in the middle loses another character each time
+    /// it is cut.
+    #[test]
+    fn a_line_cut_at_a_break_is_cut_once() {
+        let engine = CoreTextEngine::default();
+        for sample in [
+            "Notes on the hill\nSecond paragraph here",
+            "收到，谢谢。\n你的帮助：我们明天见！",
+        ] {
+            for ellipsize in [
+                EllipsizeMode::Tail,
+                EllipsizeMode::Head,
+                EllipsizeMode::Middle,
+            ] {
+                let mut text = AttributedText {
+                    max_lines: 1,
+                    ellipsize,
+                    ..Default::default()
+                };
+                text.push(
+                    sample,
+                    ResolvedTextStyle {
+                        font_size: Points(14.0),
+                        ..Default::default()
+                    },
+                );
+                let p = engine.prepare(&text);
+                for room in (40..=320).map(|w| w as f32) {
+                    let measured = engine.measure(&p, Some(Points(room)));
+                    let drawn =
+                        |width| shown(&lay_out(&p, Size::new(Points(width), measured.height)));
+                    assert_eq!(
+                        drawn((measured.width.0 * 2.0).ceil() / 2.0),
+                        drawn(room),
+                        "{ellipsize:?} {sample:?}: {measured:?} in {room}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The measure before it read the size from a frame: CoreText's own
     /// suggestion.
     fn suggested(p: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -9397,7 +9464,10 @@ mod frame_measure {
             )
         };
         if let Some(last) = last.as_ref().filter(|last| last.end < p.length) {
-            if segment_content_end(&p.string, last.start) >= last.end {
+            if p.ellipsize != EllipsizeMode::Tail {
+                let rest = trimmed_line_width(&p.rest_from(last.start));
+                size.width = size.width.max(rest + 1e-4).min(width);
+            } else if segment_content_end(&p.string, last.start) >= last.end {
                 size.width = width;
             } else if let Some(line) = p.truncate(
                 CFRange {
@@ -9410,7 +9480,7 @@ mod frame_measure {
             }
         }
         let (up, down) = last.map_or((0.0, 0.0), |last| {
-            p.truncation_growth(last, size.width as f32 as CGFloat, None)
+            p.truncation_growth(last, None, size.width as f32 as CGFloat, None)
         });
         Size::new(
             Points(size.width as f32),
