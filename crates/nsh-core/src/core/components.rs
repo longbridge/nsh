@@ -7887,27 +7887,27 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn release_id(&mut self, id: NodeId) {
-        self.release_id_in(id, None, false);
+        if self.is_alias(id) {
+            self.release_alias(id, false);
+        } else {
+            self.release_node(id, None);
+        }
     }
 
-    /// [`Self::release_id`] for a node taken out of fill holder `left`
-    /// before what was in it was released ([`Self::take_out_released`]):
-    /// its parent no longer tells. `deleted`: the view it is in is deleted
-    /// next.
-    fn release_id_in(&mut self, id: NodeId, left: Option<NodeId>, deleted: bool) {
-        if let Some(host) = self.components.owners.remove(&id) {
-            // Cells can replace/empty their static root outside a region's
-            // matching pass. Their released bindings need the same cleanup
-            // even if the next region only populates new nodes.
-            self.components.record_released_node(host, id);
-        }
-        // A root component's host is its view's: only the name goes.
-        let alias = self.is_alias(id);
-        self.forget_node_extras(id, deleted || !alias);
-        if alias {
-            self.unalias(id);
-            return;
-        }
+    /// Releases name `id` of a root component's host, which is its view's:
+    /// only the name goes. `deleted`: the view it is in is deleted next.
+    fn release_alias(&mut self, id: NodeId, deleted: bool) {
+        self.disown(id);
+        self.forget_node_extras(id, deleted);
+        self.unalias(id);
+    }
+
+    /// Releases node `id`, taken out of fill holder `left` before what was
+    /// in it was released ([`Self::take_out_released`]): its parent no
+    /// longer tells.
+    fn release_node(&mut self, id: NodeId, left: Option<NodeId>) {
+        self.disown(id);
+        self.forget_node_extras(id, true);
         // A fill's node in a holder: the slot's props follow what is left.
         let holder = if left.is_some() || self.components.fill_holders.is_empty() {
             left
@@ -7922,6 +7922,16 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Release { id });
         if let Some(holder) = holder {
             self.retarget_slot(holder, None);
+        }
+    }
+
+    /// Node `id` of a component's view goes.
+    fn disown(&mut self, id: NodeId) {
+        if let Some(host) = self.components.owners.remove(&id) {
+            // Cells can replace/empty their static root outside a region's
+            // matching pass. Their released bindings need the same cleanup
+            // even if the next region only populates new nodes.
+            self.components.record_released_node(host, id);
         }
     }
 
@@ -8033,9 +8043,6 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.take_out_released(&e)
         };
-        // What is in it: its own node goes below, an alias's (its host's)
-        // may stay.
-        let inside = deleted || !self.is_alias(e.id);
         match e.part {
             Part::Slot => {
                 // A newer placeholder placed this node since this one did:
@@ -8081,7 +8088,7 @@ impl<M: TextEngine> Core<M> {
             // detaches it.
             Part::Component(_) => {
                 let content: Vec<NodeId> = e.children.iter().flat_map(|c| self.placed(c)).collect();
-                self.release_component(e.id, &content, inside);
+                self.release_component(e.id, &content, deleted || !self.is_alias(e.id));
             }
             // Its nodes are the region's.
             Part::Region(region) => {
@@ -8106,13 +8113,20 @@ impl<M: TextEngine> Core<M> {
                 r.detach(e.id);
             }
         }
+        // Its node goes below with what is in it; an alias's, its host's, may
+        // stay.
+        let alias = self.is_alias(e.id);
         for c in e.children {
-            self.release_expanded_in(c, inside);
+            self.release_expanded_in(c, deleted || !alias);
         }
         if let Some((_, raw)) = e.text {
             self.release_id(raw);
         }
-        self.release_id_in(e.id, left, deleted);
+        if alias {
+            self.release_alias(e.id, deleted);
+        } else {
+            self.release_node(e.id, left);
+        }
     }
 
     /// JS's node `id` leaves the view of a component that is released. When
@@ -8135,7 +8149,7 @@ impl<M: TextEngine> Core<M> {
     /// of its parent ([`Self::release_expanded`]); not an alias (its node
     /// is the host's, which stays). Returns the fill holder it left: the
     /// slot's props follow what is left once it is released
-    /// ([`Self::release_id_in`]), not before, which would apply them to a
+    /// ([`Self::release_node`]), not before, which would apply them to a
     /// node about to be deleted and take them back.
     fn take_out_released(&mut self, e: &Expanded) -> Option<NodeId> {
         if !matches!(e.part, Part::Node | Part::Component(_) | Part::VirtualList)
