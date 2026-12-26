@@ -1141,7 +1141,7 @@ impl EventTarget {
         }
         let id = view.tag() as NodeId;
         self.with_mounter(move |m| {
-            m.follow_caret(id);
+            m.follow_caret(id, false);
             m.input_event(id, EventKind::CaretMove, EventPayload::caret(caret));
         });
     }

@@ -530,23 +530,28 @@ fn with_keyboard_margin(rect: CGRect) -> CGRect {
     )
 }
 
-/// The part of `input`'s caret that its box shows, in the coordinates of
-/// [`Input::view`]. None while text is selected (the end that moves may be
-/// the other one), where the input has scrolled the caret away, and for an
-/// editor's sink, whose editor scrolls to the caret it draws.
-fn shown_caret(input: &Input) -> Option<CGRect> {
+/// The part of `caret`, where it is in the text of `input`, that the box of
+/// the input shows, in the coordinates of [`Input::view`]. None while text is
+/// selected (the end that moves may be the other one), where the input has
+/// scrolled the caret away, and for an editor's sink, whose editor scrolls to
+/// the caret it draws.
+fn shown_caret(input: &Input, caret: CGRect) -> Option<CGRect> {
     let editor = input.editor_view();
     if input.is_sink() || crate::input::selection(editor).is_none_or(|(a, b)| a != b) {
         return None;
     }
-    let caret = crate::input::caret(editor)?;
+    let caret = editor.convertRect_toView(caret, Some(input.view()));
     let shown = editor.frame();
-    let top = CGFloat::from(caret.top().0).max(shown.origin.y);
-    let bottom = CGFloat::from(caret.bottom().0).min(shown.origin.y + shown.size.height);
+    let top = caret.origin.y.max(shown.origin.y);
+    let bottom = (caret.origin.y + caret.size.height).min(shown.origin.y + shown.size.height);
+    // A line wider than its input scrolls to the caret only after the caret
+    // moved past the edge.
+    let right = shown.origin.x + shown.size.width - caret.size.width;
+    let left = caret.origin.x.min(right).max(shown.origin.x);
     (top < bottom).then(|| {
         CGRect::new(
-            CGPoint::new(caret.left().0.into(), top),
-            CGSize::new(caret.size.width.0.into(), bottom - top),
+            CGPoint::new(left, top),
+            CGSize::new(caret.size.width, bottom - top),
         )
     })
 }
@@ -847,10 +852,11 @@ pub(crate) struct Mounter {
     mac_idiom: bool,
     /// The focused input.
     focused: Option<NodeId>,
-    /// Where the focused input's caret was in its text, and the size of the
-    /// input, when the scroll view around it last followed the caret
-    /// ([`Mounter::follow_caret`]).
-    followed_caret: Cell<Option<(NodeId, CGRect, CGSize)>>,
+    /// Where the focused input's caret was in its text when the scroll view
+    /// around it last followed the caret ([`Mounter::follow_caret`]).
+    followed_caret: Cell<Option<(NodeId, CGRect)>>,
+    /// The size of the focused input after the last batch.
+    focused_size: Cell<Option<(NodeId, CGSize)>>,
     /// Height of the software keyboard over the surface.
     keyboard: f32,
     /// How the keyboard last moved (`LayoutCurve::Keyboard`).
@@ -1087,6 +1093,7 @@ impl Mounter {
                 == UIUserInterfaceIdiom::Mac,
             focused: None,
             followed_caret: Cell::new(None),
+            focused_size: Cell::new(None),
             keyboard: 0.0,
             keyboard_motion: KeyboardMotion {
                 start: f64::NEG_INFINITY,
@@ -1418,9 +1425,11 @@ impl Mounter {
         }
     }
 
-    /// Follows the focused input's caret if the batch moved it (the input
-    /// was laid out again: it grew with its text, or the text wraps
-    /// elsewhere): keeps it in view and reports it.
+    /// What the batch did to the focused input's caret: an input of another
+    /// size (it grew with its text) has it brought back into view, and
+    /// `onCaretMove` hears where the layout put it. A caret the user moves
+    /// comes through [`EventTarget::caret_moved`]; every batch comes here, so
+    /// one that leaves the input as it is asks the text system nothing.
     fn focused_caret_moved(&self) {
         let Some(id) = self.focused else { return };
         let Some(Slot {
@@ -1431,13 +1440,17 @@ impl Mounter {
         else {
             return;
         };
+        let view = input.editor_view();
+        let size = Some((id, view.bounds().size));
+        let resized = self.focused_size.replace(size) != size;
         let listens = events.contains(EventKind::CaretMove);
-        if !listens && self.scroll_around(id).is_none() {
+        if !resized && !listens {
             return;
         }
-        let view = input.editor_view();
         view.layoutIfNeeded();
-        self.follow_caret(id);
+        if resized {
+            self.follow_caret(id, true);
+        }
         if listens
             && let Some(caret) = crate::input::caret(view)
             && crate::input::caret_changed(view, caret)
@@ -1448,11 +1461,11 @@ impl Mounter {
 
     /// Scrolls the scroll view around the focused input `id`, if any, to
     /// the caret when it moved in the text (the user typed or put it
-    /// elsewhere) or the input's size changed (it grew with its text). A
+    /// elsewhere) or the input was `resized` (it grew with its text). A
     /// text area scrolls to its caret itself, but one as tall as its text
     /// has nothing to scroll. A text area that scrolls only shows its text,
     /// and the caret with it, elsewhere: the page stays.
-    pub(crate) fn follow_caret(&self, id: NodeId) {
+    pub(crate) fn follow_caret(&self, id: NodeId, resized: bool) {
         if self.focused != Some(id) {
             return;
         }
@@ -1461,13 +1474,14 @@ impl Mounter {
         else {
             return;
         };
-        let editor = input.editor_view();
-        let (Some(shown), Some(caret)) = (shown_caret(input), crate::input::caret_in_text(editor))
-        else {
+        let Some(caret) = crate::input::caret_in_text(input.editor_view()) else {
             return;
         };
-        let followed = Some((id, caret, editor.frame().size));
-        if self.followed_caret.replace(followed) != followed {
+        let Some(shown) = shown_caret(input, caret) else {
+            return;
+        };
+        let followed = Some((id, caret));
+        if self.followed_caret.replace(followed) != followed || resized {
             let shown = input.view().convertRect_toView(shown, Some(&scroll));
             scroll.scrollRectToVisible_animated(with_keyboard_margin(shown), false);
         }
@@ -3439,7 +3453,7 @@ impl Mounter {
                 let room = frame.size.height - kept - base - covered;
                 // One taller than what the keyboard leaves shows its caret.
                 let caret = (rect.size.height > room)
-                    .then(|| shown_caret(input))
+                    .then(|| shown_caret(input, crate::input::caret_in_text(editor)?))
                     .flatten()
                     .map(|caret| input.view().convertRect_toView(caret, Some(&scroll)));
                 Some(caret.map_or(rect, with_keyboard_margin))
