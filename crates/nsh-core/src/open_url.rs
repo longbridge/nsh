@@ -38,12 +38,38 @@ const REFUSED_SCHEMES: &[&str] = &[
     "asset",
 ];
 
+/// Schemes Windows itself registers or reads whose URLs name a folder, a
+/// file, a search or a troubleshooter for Windows to open, not a page or
+/// an app: refused there too.
+const REFUSED_ON_WINDOWS: &[&str] = &[
+    "shell",
+    "search",
+    "search-ms",
+    "explorer.assocprotocol.search-ms",
+    "ms-msdt",
+    "hcp",
+    "ie.http",
+    "ie.https",
+    "ie.ftp",
+    "mk",
+    "ms-help",
+    "ms-its",
+    "res",
+];
+
+/// Whether URLs of `scheme` (lower case) are never opened, on Windows
+/// (`windows`) or elsewhere.
+fn is_refused(scheme: &str, windows: bool) -> bool {
+    REFUSED_SCHEMES.contains(&scheme) || windows && REFUSED_ON_WINDOWS.contains(&scheme)
+}
+
 /// Checks a URL an app asks to open: absolute (a scheme), at most
 /// [`MAX_URL_LEN`] bytes, no whitespace or control characters, and of a
 /// scheme that opens another app (not `javascript:`, `data:`, `blob:`,
-/// `file:`, `about:` or `asset:`, and not one letter long: that is a
-/// Windows path, `C:/…`, which names a file or a program to run). The error
-/// says what is wrong.
+/// `file:`, `about:` or `asset:`, on Windows not one of its own that names
+/// a folder, a file or a search either, `shell:` or `search-ms:`; and not
+/// one letter long: that is a Windows path, `C:/…`, which names a file or a
+/// program to run). The error says what is wrong.
 pub fn check_url(url: &str) -> Result<(), String> {
     if url.len() > MAX_URL_LEN {
         return Err(format!(
@@ -65,7 +91,7 @@ pub fn check_url(url: &str) -> Result<(), String> {
             "openUrl: not a URL: `{scheme}:` begins a file's path, and files are not opened ({url})"
         ));
     }
-    if REFUSED_SCHEMES.contains(&scheme) {
+    if is_refused(scheme, cfg!(windows)) {
         return Err(format!("openUrl: `{scheme}:` URLs are not opened"));
     }
     if matches!(scheme, "http" | "https") && parsed.host_str().is_none_or(str::is_empty) {
@@ -650,5 +676,25 @@ mod tests {
         }
         let long = format!("https://example.com/{}", "a".repeat(MAX_URL_LEN));
         assert!(check_url(&long).is_err());
+    }
+
+    #[test]
+    fn urls_windows_itself_opens_are_refused_there() {
+        for url in [
+            "shell:startup",
+            "Shell:Downloads",
+            "search-ms:query=report",
+            "Search:query=report",
+            "Explorer.AssocProtocol.search-ms:query=report",
+            "ms-msdt:/id",
+        ] {
+            let parsed = ParsedUrl::parse(url).unwrap();
+            assert!(is_refused(parsed.scheme(), true), "{url}");
+            assert!(!is_refused(parsed.scheme(), false), "{url}");
+            assert_eq!(check_url(url).is_err(), cfg!(windows), "{url}");
+        }
+        for scheme in ["https", "mailto", "tel", "ms-settings", "com.example.app"] {
+            assert!(!is_refused(scheme, true), "{scheme}");
+        }
     }
 }

@@ -341,7 +341,8 @@ Lets the app open URLs outside it ([`openUrl`](../modules/nsh.md#openurl), a `Te
 `links="open"`): `"openUrl": true` for every scheme, `"openUrl": { "schemes": ["https", "mailto"] }` for the schemes
 listed. A URL whose scheme is not granted rejects with `ERR_ACCESS_DENIED` (`permission` `"openUrl"`, `resource` the
 URL). URLs that would run code or reach the app's own data
-(`javascript:`, `data:`, `file:`, ...) are never opened, whatever the capability.
+(`javascript:`, `data:`, `file:`, ...) are never opened, whatever the capability. On Windows neither are the system's
+own schemes for folders, searches and help (`shell:`, `search-ms:`, ...).
 
 ### `windows`
 
