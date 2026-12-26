@@ -10535,12 +10535,12 @@ class Player {
     } else field.removeAttribute("enterkeyhint");
     field.readOnly = !config.editable;
     // A password shown as plain text (a password field that is not secure)
-    // is never capitalized or checked (the closest the browser has to
+    // is never capitalized or autocorrected (the closest the browser has to
     // Android's visible password keyboard).
     const password = !config.secure && (config.autoComplete === "current-password" || config.autoComplete === "new-password");
     const correct = config.autoCorrect && !password;
     field.autocapitalize = password || config.autoCapitalize === "none" ? "off" : config.autoCapitalize;
-    field.spellcheck = correct;
+    field.spellcheck = config.spellCheck;
     // `spellcheck` alone only stops suggestions: Chrome on Android still asks
     // the keyboard to autocorrect unless this attribute is off.
     field.setAttribute("autocorrect", correct ? "on" : "off");

@@ -10,7 +10,7 @@
 //! drags that scroll), multilevel undo, the clipboard, the IME in place
 //! with its candidate window at the caret, Text Services Framework input
 //! (dictation, the emoji panel, the touch keyboard, reconversion), spell
-//! checking (`autoCorrect`), password masking and scrolling. The text
+//! checking (`spellCheck`), password masking and scrolling. The text
 //! keeps one character and paragraph format, RichEdit's defaults, which the
 //! field makes from the config's font, color, alignment and line height.
 //!
@@ -86,6 +86,7 @@ use nsh_core::{
     Bounds, Color, EventKind, EventPayload, InputConfig, NodeId, PayloadValue, Points,
     SubmitBehavior, TextAlign,
     geometry::{Point, Size},
+    platform::Os,
     tailwind::state,
     text_edit::{clip_chars, key_of, pasted},
 };
@@ -121,17 +122,18 @@ use windows::{
             Controls::RichEdit::{
                 CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID, CFM_SIZE,
                 CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
-                EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE, EM_SETEDITSTYLEEX,
-                EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
-                EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
-                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY,
-                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
-                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
-                SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
-                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE,
-                TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
-                TXTBIT_HIDESELECTION, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
-                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                EM_GETSCROLLPOS, EM_GETTEXTLENGTHEX, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE,
+                EM_SETEDITSTYLEEX, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
+                EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE,
+                ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION, GETTEXTLENGTHEX,
+                GTL_DEFAULT, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
+                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
+                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_EX_NOACETATESELECTION,
+                SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
+                TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE,
+                TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
+                TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT,
+                TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -335,6 +337,12 @@ pub(crate) struct InputState {
     pending: RefCell<Option<(String, u32)>>,
     /// Changes RichEdit reports are the field's own (a JS value).
     programmatic: Cell<bool>,
+    /// The text left after a typed edit undid RichEdit's automatic spelling
+    /// correction. While automatic corrections are disabled for this config
+    /// (`checks_spelling(Os::Windows) && auto_correct` false, including
+    /// passwords), redo must not replay that correction; undo/redo keep the
+    /// guard and a new edit clears it.
+    undone_spelling: RefCell<Option<String>>,
     /// The animated text color, if a native animation sets one.
     anim_color: Cell<Option<Color>>,
     /// The window's background as the last full frame drew it, which a
@@ -497,6 +505,7 @@ impl InputState {
                 composed: RefCell::new(None),
                 pending: RefCell::new(None),
                 programmatic: Cell::new(false),
+                undone_spelling: RefCell::new(None),
                 anim_color: Cell::new(None),
                 window_background: Cell::new(None),
                 focused: Cell::new(false),
@@ -563,8 +572,7 @@ impl InputState {
         self.with_editor(Self::editor_units).unwrap_or_default()
     }
 
-    fn editor_units(e: &Editor) -> Vec<u16> {
-        let mut units = e.text_units();
+    fn line_break_units(mut units: Vec<u16>) -> Vec<u16> {
         // RichEdit ends paragraphs with `\r`, one unit as `\n` is.
         for u in &mut units {
             if *u == u16::from(b'\r') {
@@ -572,6 +580,31 @@ impl InputState {
             }
         }
         units
+    }
+
+    fn editor_units(e: &Editor) -> Vec<u16> {
+        Self::line_break_units(e.text_units())
+    }
+
+    /// The text up to `max_units` UTF-16 units, with `\n` line breaks.
+    fn units_up_to(&self, max_units: usize) -> Vec<u16> {
+        self.with_editor(|e| e.try_text_units_up_to(max_units))
+            .flatten()
+            .map(Self::line_break_units)
+            .unwrap_or_default()
+    }
+
+    /// The text's length in UTF-16 units, without reading the text.
+    fn text_len(&self) -> usize {
+        // UTF-16, a line break one unit.
+        let query = GETTEXTLENGTHEX {
+            flags: GTL_DEFAULT,
+            codepage: 1200,
+        };
+        self.send(EM_GETTEXTLENGTHEX, &query as *const _ as usize, 0)
+            .0
+            .0
+            .max(0) as usize
     }
 
     fn text(&self) -> String {
@@ -596,6 +629,22 @@ impl InputState {
 
     fn selection(&self) -> (u32, u32) {
         self.with_editor(Editor::selection).unwrap_or((0, 0))
+    }
+
+    fn mark_undone_spelling(&self) {
+        self.undone_spelling.replace(Some(self.text()));
+    }
+
+    fn clear_undone_spelling(&self) {
+        self.undone_spelling.borrow_mut().take();
+    }
+
+    fn redo_replays_undone_spelling(&self) -> bool {
+        let undone = self.undone_spelling.borrow();
+        let Some(text) = undone.as_deref() else {
+            return false;
+        };
+        redo_replays_undone_spelling(&self.config.borrow(), Some(text), &self.text())
     }
 
     fn select_all(&self) {
@@ -1185,6 +1234,7 @@ impl InputState {
         self.use_gdi.set(use_gdi);
         self.pending_gdi.set(None);
         self.applied_lcid.set(None);
+        self.clear_undone_spelling();
         self.pending_inserted.set(None);
         self.clear_fallback_faces();
         self.composing.set(None);
@@ -1420,8 +1470,9 @@ impl InputState {
             },
             SES_EX_NOACETATESELECTION as isize,
         );
-        let spell = checks_spelling(&config);
+        let spell = config.checks_spelling(Os::Windows);
         drop(config);
+        e.set_keeps_typed(keeps_typed(self));
         if !composing && self.applied_lcid.get() != target_lcid {
             apply_lcid_to(e, target_lcid.unwrap_or(0));
             self.applied_lcid.set(target_lcid);
@@ -1983,13 +2034,6 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
     // SAFETY: a local out value.
     let _ = unsafe { layout.GetMetrics(&mut m) };
     m
-}
-
-/// Whether RichEdit checks the spelling of a field (and the touch keyboard
-/// suggests words): where the app wants corrections, never in a password,
-/// shown or not.
-fn checks_spelling(config: &InputConfig) -> bool {
-    config.auto_correct && !config.secure && !config.visible_password() && config.editable
 }
 
 /// Applies `CFM_LCID` to both RichEdit's default format and existing runs
@@ -3580,6 +3624,18 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     let Some(mut notes) = input.with_editor(Editor::take_notes) else {
         return false;
     };
+    let kept_typed = notes
+        .changed_by_timer
+        .is_some_and(|selection| undo_late_correction(input, selection));
+    if kept_typed {
+        notes.from_undo_redo = true;
+        input.mark_undone_spelling();
+    } else if (notes.changed || notes.composition_end)
+        && !notes.from_undo_redo
+        && notes.changed_by_timer.is_none()
+    {
+        input.clear_undone_spelling();
+    }
     let mut started = notes
         .composition_start
         .map(|(start, end, len)| (start, len.saturating_sub(end)));
@@ -3910,6 +3966,52 @@ fn clip_external_insert(input: &InputState, max: usize) -> Option<(u32, u32)> {
     )
 }
 
+/// Whether RichEdit changed text before the selection while handling a typed
+/// edit or replaying undo/redo: typing changes only from `selection_start`
+/// on, a deletion keeps the remaining prefix, and RichEdit's spelling
+/// service replaces an earlier word.
+fn changed_before_selection(before: &[u16], after: &[u16], selection_start: usize) -> bool {
+    let compared = selection_start.min(before.len()).min(after.len());
+    after[..compared] != before[..compared]
+}
+
+/// Whether RichEdit made the word before the selection longer (`recommen` to
+/// `recommend`) and so put `typed`, which ends at `caret`, further on than
+/// `selection_start`: the text before the selection stays the same then.
+fn lengthened_before_typed(
+    after: &[u16],
+    selection_start: usize,
+    typed: &str,
+    caret: usize,
+) -> bool {
+    let typed: Vec<u16> = typed.encode_utf16().collect();
+    let end = selection_start + typed.len();
+    caret > end
+        && after
+            .get(selection_start..end)
+            .is_some_and(|at_selection| at_selection != typed)
+}
+
+fn redo_replays_undone_spelling(config: &InputConfig, undone: Option<&str>, current: &str) -> bool {
+    let corrections_enabled = config.checks_spelling(Os::Windows) && config.auto_correct;
+    !corrections_enabled && undone.is_some_and(|text| text == current)
+}
+
+fn typed_edit_needs_undo(
+    before: &[u16],
+    after: &[u16],
+    selection_start: usize,
+    max_length: Option<u32>,
+    keep_typed: bool,
+) -> bool {
+    let over_limit = max_length.is_some_and(|max| {
+        let before_chars = char_count(before);
+        let after_chars = char_count(after);
+        after_chars > max as usize && after_chars > before_chars
+    });
+    over_limit || (keep_typed && changed_before_selection(before, after, selection_start))
+}
+
 /// Runs `edit`, whose own text fits `maxLength`, and undoes the word RichEdit
 /// corrected to a longer one with it when that goes past the limit, which it
 /// does not heed for a correction: the word stays as typed, underlined.
@@ -3924,6 +4026,136 @@ fn within_limit(input: &InputState, edit: impl FnOnce()) {
     if after > max as usize && after > before {
         input.send(EM_UNDO, 0, 0);
     }
+}
+
+/// Whether the field checks spelling and leaves the words as typed.
+fn keeps_typed(input: &InputState) -> bool {
+    let config = input.config.borrow();
+    config.checks_spelling(Os::Windows) && !config.auto_correct
+}
+
+/// RichEdit ignores `TxGetMaxLength`, and `EM_SETAUTOCORRECTPROC` does not stop
+/// its spelling service; undo the replacement or over-limit edit. `edit` types
+/// `typed` in place of the selection; it runs again if undoing the
+/// replacement took `typed` back too.
+fn checked_typed_edit(input: &InputState, typed: &str, edit: impl Fn()) -> bool {
+    let (max, keep_typed) = (input.config.borrow().max_length, keeps_typed(input));
+    if max.is_none() && !keep_typed {
+        edit();
+        return false;
+    }
+    let (selection_start, selection_end) = input
+        .with_editor(Editor::raw_selection)
+        .map_or((0, 0), |(start, end)| (start as usize, end as usize));
+    let before = if max.is_none() {
+        input.units_up_to(selection_start)
+    } else {
+        input.units()
+    };
+    // A failed read gives less text: nothing to compare with.
+    let keep_typed = keep_typed && before.len() >= selection_start;
+    let len_before = if keep_typed { input.text_len() } else { 0 };
+    edit();
+    let mut after = if max.is_none() {
+        input.units_up_to(selection_start + typed.encode_utf16().count())
+    } else {
+        input.units()
+    };
+    let caret = input
+        .with_editor(Editor::raw_selection)
+        .map_or(0, |(_, end)| end as usize);
+    let corrected = keep_typed
+        && (changed_before_selection(&before, &after, selection_start)
+            || lengthened_before_typed(&after, selection_start, typed, caret));
+    if max.is_none() {
+        after.truncate(selection_start);
+    }
+    // The EM_UNDO below marks notes.from_undo_redo, so process would miss a
+    // rejected over-limit edit; clear the old guard for edits seen here that
+    // changed the prefix without correcting spelling. Typing at the caret only
+    // changes text after the prefix and is cleared by process's EN_CHANGE.
+    if before != after && !corrected {
+        input.clear_undone_spelling();
+    }
+    if corrected {
+        let typed_units: Vec<u16> = typed.encode_utf16().collect();
+        let typed_end = selection_start + typed_units.len();
+        let len_typed = (len_before + typed_end).saturating_sub(selection_end);
+        // RichEdit makes the correction an edit of its own. Mostly it comes
+        // after a typed character, and one undo leaves the word and the
+        // character as typed. It can come before a replacement of the
+        // selection (a line break, `—`, `€`): one undo then leaves the
+        // correction and loses the edit, so undo both and make the edit
+        // again, which corrects nothing.
+        for _ in 0..=typed.chars().count() {
+            input.send(EM_UNDO, 0, 0);
+            let (len, now) = (input.text_len(), input.units_up_to(typed_end));
+            if now.is_empty() {
+                // A failed read: undo nothing more without seeing the text.
+                break;
+            }
+            if !now.starts_with(&before[..selection_start]) {
+                continue;
+            }
+            if len == len_typed && now[selection_start..] == typed_units {
+                // Undoing a word made longer leaves the caret at its end.
+                let caret = input.with_editor(Editor::raw_selection);
+                if caret != Some((typed_end as u32, typed_end as u32)) {
+                    input.send(EM_SETSEL, typed_end, typed_end as isize);
+                }
+                break;
+            }
+            if len == len_before {
+                input.send(EM_SETSEL, selection_start, selection_end as isize);
+                edit();
+                break;
+            }
+        }
+    } else if typed_edit_needs_undo(&before, &after, selection_start, max, keep_typed) {
+        input.send(EM_UNDO, 0, 0);
+    }
+    corrected
+}
+
+/// Undoes the words RichEdit corrected from a timer of its own: its spelling
+/// service answers late after an IME's commit or on a busy machine, long after
+/// [`checked_typed_edit`] looked. `selection` is the one from before. Returns
+/// whether the text is as last reported again.
+fn undo_late_correction(input: &InputState, selection: (u32, u32)) -> bool {
+    if !keeps_typed(input) || input.is_composing() {
+        return false;
+    }
+    let typed = input.reported_text.borrow().clone();
+    if input.text() == typed {
+        return false;
+    }
+    let corrected = input.with_editor(Editor::raw_selection);
+    let backward = input.with_editor(Editor::selects_backward);
+    // Each word is an edit of its own; one tick has corrected few.
+    let mut undone = 0;
+    while undone < 8 && input.text() != typed && input.send(EM_UNDO, 0, 0).0.0 != 0 {
+        undone += 1;
+    }
+    let kept_typed = input.text() == typed;
+    if !kept_typed {
+        // Not only corrections: leave what RichEdit did.
+        for _ in 0..undone {
+            input.send(EM_REDO, 0, 0);
+        }
+    }
+    let selection = if kept_typed {
+        Some(selection)
+    } else {
+        corrected
+    };
+    if let Some((start, end)) = selection
+        && (start != end || input.with_editor(Editor::raw_selection) != selection)
+    {
+        input.with_editor(|e| e.set_selection_towards(start, end, backward));
+    }
+    // What the undo noted belongs to the change being handled.
+    input.with_editor(Editor::take_notes);
+    kept_typed
 }
 
 /// The characters (Unicode scalar values) of UTF-16 `units`; an unpaired
@@ -4328,8 +4560,11 @@ pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
     }
     input.follow(&view);
     let fit = input.fit(&text);
-    within_limit(&input, || type_text(&input, fit));
+    let corrected = checked_typed_edit(&input, fit, || type_text(&input, fit));
     let changed = process(surface, &view, &input);
+    if corrected {
+        input.mark_undone_spelling();
+    }
     if changed {
         key_press(surface, &view, key_of(fit));
     }
@@ -5033,8 +5268,20 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             let behavior = input.config.borrow().submit();
             match return_key(behavior, multiline, m) {
                 None => {
-                    replace_selection(&input, "\r");
-                    if process(surface, &view, &input) {
+                    let break_line = || replace_selection(&input, "\r");
+                    // Elsewhere `process` cuts what goes past `maxLength`: an
+                    // undo could leave a correction that does.
+                    let corrected = if keeps_typed(&input) {
+                        checked_typed_edit(&input, "\n", break_line)
+                    } else {
+                        break_line();
+                        false
+                    };
+                    let changed = process(surface, &view, &input);
+                    if corrected {
+                        input.mark_undone_spelling();
+                    }
+                    if changed {
                         key_press(surface, &view, "Enter");
                     }
                 }
@@ -5102,7 +5349,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
                 true
             }
             0x59 | 0x5A => {
-                if editable && input.send(EM_CANREDO, 0, 0).0.0 != 0 {
+                if editable
+                    && input.send(EM_CANREDO, 0, 0).0.0 != 0
+                    && !input.redo_replays_undone_spelling()
+                {
                     within_limit(&input, || {
                         input.send(EM_REDO, 0, 0);
                     });
@@ -5122,7 +5372,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         // a key down: with the characters alone (`char_input`) it leaves
         // them as typed, without an underline. The key itself edits nothing
         // there, and stays unhandled here, so that its character still comes.
-        _ if types_character(surface, event) && checks_spelling(&input.config.borrow()) => {
+        _ if types_character(surface, event)
+            && input.config.borrow().checks_spelling(Os::Windows) =>
+        {
             let lparam = 1
                 | (isize::from(event.scan as u8) << 16)
                 | (isize::from(event.extended) << 24)
@@ -6905,6 +7157,50 @@ mod tests {
         (view, input, cfg)
     }
 
+    fn spelling_guard_fixture(id: NodeId) -> (Rc<Surface>, NshView, Rc<InputState>) {
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(id, nsh_core::ViewKind::Input);
+        create(&surface, &view);
+        view.insert_before(&surface.root, None);
+        let input = input_of(&view).expect("input");
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: false,
+                spell_check: Some(true),
+                ..Default::default()
+            },
+        );
+        set_focus(&surface, Some(&view));
+        (surface, view, input)
+    }
+
+    fn spelling_guard_key(vk: u16, ctrl: bool) -> KeyEvent {
+        KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers {
+                ctrl,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        }
+    }
+
+    /// Replaces `recieve` with `receive` and puts the caret back where a
+    /// typed character left it, as RichEdit's spelling service does.
+    fn simulate_spelling_correction(input: &InputState) {
+        input.send(EM_SETSEL, 0, 7);
+        replace_selection(input, "receive");
+        input.send(EM_SETSEL, 8, 8);
+    }
+
     /// RichEdit checks the spelling only of characters that follow a key
     /// down: a field that corrects sends it the one that queued the
     /// character, and leaves the key unhandled so that the character comes.
@@ -6964,6 +7260,701 @@ mod tests {
         cfg.auto_correct = false;
         config(surface, &view, &cfg);
         assert_eq!(press(none, false, true), [], "autoCorrect off");
+        cfg.spell_check = Some(true);
+        config(surface, &view, &cfg);
+        assert_eq!(
+            press(none, false, true),
+            [(0x57, 0x0011_0001)],
+            "spellCheck on with autoCorrect off still checks spelling"
+        );
+        cfg.spell_check = Some(false);
+        config(surface, &view, &cfg);
+        assert_eq!(press(none, false, true), [], "spellCheck off");
+    }
+
+    #[test]
+    fn spell_check_uses_the_core_resolution_for_richedit() {
+        use windows::Win32::UI::Controls::RichEdit::{EM_GETLANGOPTIONS, IMF_SPELLCHECKING};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let (view, input, mut cfg) = make_input_with_family(surface, 507, "Segoe UI", "");
+        let spell_on = || {
+            input
+                .with_editor(|e| e.send(EM_GETLANGOPTIONS, 0, 0))
+                .expect("RichEdit")
+                .0
+                .0 as u32
+                & IMF_SPELLCHECKING
+                != 0
+        };
+
+        // Only then a timer of RichEdit's looks for a correction to undo.
+        let keeps = || input.with_editor(Editor::keeps_typed).expect("RichEdit");
+
+        config(surface, &view, &cfg);
+        assert!(!keeps());
+        assert!(spell_on(), "unset follows autoCorrect on");
+
+        cfg.auto_correct = false;
+        config(surface, &view, &cfg);
+        assert!(!spell_on(), "unset follows autoCorrect off");
+        assert!(!keeps());
+
+        cfg.spell_check = Some(true);
+        config(surface, &view, &cfg);
+        assert!(
+            spell_on(),
+            "spellCheck on with autoCorrect off still checks"
+        );
+        assert!(keeps());
+        input.ensure_editor_mode(true);
+        input.apply_formats();
+        assert!(keeps(), "a replacement editor too");
+
+        cfg.auto_correct = true;
+        config(surface, &view, &cfg);
+        assert!(spell_on());
+        assert!(!keeps());
+
+        cfg.spell_check = Some(false);
+        config(surface, &view, &cfg);
+        assert!(!spell_on(), "spellCheck off disables spelling");
+
+        cfg.spell_check = Some(true);
+        cfg.secure = true;
+        config(surface, &view, &cfg);
+        assert!(!spell_on(), "a masked password never checks");
+        cfg.secure = false;
+        cfg.auto_fill = nsh_core::AutoFill::Password;
+        config(surface, &view, &cfg);
+        assert!(!spell_on(), "a visible password never checks");
+        cfg.auto_fill = nsh_core::AutoFill::Default;
+        cfg.editable = false;
+        config(surface, &view, &cfg);
+        assert!(!spell_on(), "a read-only Windows field never checks");
+    }
+
+    // RichEdit performs no replacement in unit tests; real-window behavior is checked manually.
+    #[test]
+    fn typed_edit_undo_decision_protects_text_before_selection() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        assert!(!changed_before_selection(
+            &units("teh "),
+            &units("teh w"),
+            4
+        ));
+        assert!(changed_before_selection(&units("teh "), &units("the "), 4));
+        assert!(changed_before_selection(
+            &units("recieve "),
+            &units("receive "),
+            8
+        ));
+        assert!(!changed_before_selection(
+            &units("abcdef"),
+            &units("abXYef"),
+            2
+        ));
+        assert!(!changed_before_selection(&units("abc"), &units("ab"), 3));
+        assert!(changed_before_selection(
+            &units("caf\u{e9} "),
+            &units("cafe "),
+            5
+        ));
+
+        assert!(!typed_edit_needs_undo(
+            &units("teh "),
+            &units("the "),
+            4,
+            None,
+            false
+        ));
+        assert!(typed_edit_needs_undo(
+            &units("teh "),
+            &units("the "),
+            4,
+            None,
+            true
+        ));
+        assert!(!typed_edit_needs_undo(
+            &units("teh "),
+            &units("teh w"),
+            4,
+            Some(5),
+            false
+        ));
+        assert!(typed_edit_needs_undo(
+            &units("teh "),
+            &units("teh w"),
+            4,
+            Some(4),
+            false
+        ));
+        assert!(typed_edit_needs_undo(
+            &units("teh "),
+            &units("the "),
+            4,
+            Some(4),
+            true
+        ));
+    }
+
+    #[test]
+    fn checked_typed_edit_keeps_typed_spelling_through_undo_and_redo() {
+        if run_in_own_process(
+            "NSH_CHECKED_TYPED_EDIT_SPELLING_ALONE",
+            "text_input::tests::checked_typed_edit_keeps_typed_spelling_through_undo_and_redo",
+        ) {
+            return;
+        }
+        let (surface, view, input) = spelling_guard_fixture(15);
+
+        value(&view, "abc", input.count.get());
+        input.send(EM_SETSEL, 3, 3);
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(VK_BACK.0, false)));
+        assert_eq!(input.text(), "ab");
+        assert!(key(&surface, &spelling_guard_key(0x5A, true)));
+        assert_eq!(input.text(), "abc");
+        assert!(key(&surface, &spelling_guard_key(0x59, true)));
+        assert_eq!(
+            input.text(),
+            "ab",
+            "redo of a normal deletion must not look like a spelling correction"
+        );
+
+        value(&view, "recieve ", input.count.get());
+        input.send(EM_SETSEL, 8, 8);
+        input.with_editor(Editor::take_notes);
+        assert!(checked_typed_edit(&input, "", || {
+            simulate_spelling_correction(&input);
+        }));
+        assert_eq!(
+            input.text(),
+            "recieve ",
+            "the guard must undo RichEdit replacing text before the selection"
+        );
+        process(&surface, &view, &input);
+        input.mark_undone_spelling();
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x59, true)));
+        assert_eq!(
+            input.text(),
+            "recieve ",
+            "redo must not reapply the automatic correction"
+        );
+
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: false,
+                spell_check: Some(false),
+                ..Default::default()
+            },
+        );
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x59, true)));
+        assert_eq!(input.text(), "recieve ");
+
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: true,
+                spell_check: Some(true),
+                ..Default::default()
+            },
+        );
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x59, true)));
+        assert_eq!(input.text(), "receive ");
+
+        value(&view, "recieve ", input.count.get());
+        input.send(EM_SETSEL, 0, 7);
+        input.with_editor(Editor::take_notes);
+        assert!(!checked_typed_edit(&input, "", || {
+            replace_selection(&input, "receive");
+        }));
+        assert_eq!(input.text(), "receive ");
+    }
+
+    /// RichEdit corrects nothing in the tests: the first replacement of the
+    /// selection with `text` corrects the word before it to `corrected` first,
+    /// as its spelling service does, and later ones only replace it.
+    fn replace_correcting(
+        input: &InputState,
+        text: &str,
+        corrected: Option<&str>,
+        edits: &Cell<u32>,
+    ) {
+        edits.set(edits.get() + 1);
+        let (start, end) = input.with_editor(Editor::raw_selection).unwrap();
+        if let Some(word) = corrected.filter(|_| edits.get() == 1) {
+            input.send(EM_SETSEL, 3, start as isize);
+            replace_selection(input, word);
+            let moved = 3 + word.len() as u32;
+            input.send(EM_SETSEL, moved as usize, (moved + end - start) as isize);
+        }
+        replace_selection(input, text);
+    }
+
+    #[test]
+    fn a_replaced_selection_keeps_the_typed_word_through_undo_and_redo() {
+        if run_in_own_process(
+            "NSH_REPLACED_SELECTION_SPELLING_ALONE",
+            "text_input::tests::a_replaced_selection_keeps_the_typed_word_through_undo_and_redo",
+        ) {
+            return;
+        }
+        let (surface, view, input) = spelling_guard_fixture(19);
+        let spelling = InputConfig {
+            multiline: true,
+            auto_correct: false,
+            spell_check: Some(true),
+            ..Default::default()
+        };
+        let set = |to: &InputConfig, text: &str, start: usize, end: isize| {
+            config(&surface, &view, to);
+            value(&view, text, input.count.get());
+            input.send(EM_SETSEL, start, end);
+            input.with_editor(Editor::take_notes);
+        };
+        // The text, the selection, what replaces it and the corrected word.
+        for (text, start, end, typed, word) in [
+            ("ok recieve", 10, 10, "\n", Some("receive")),
+            ("ok recieve on", 10, 13, "\n", Some("receive")),
+            ("ok recieve on", 10, 10, "\n", Some("receive")),
+            ("ok recieve\non", 10, 10, "\n", Some("receive")),
+            ("ok recommen", 11, 11, "\n", Some("recommend")),
+            ("ok recommen on", 11, 14, "\n", Some("recommend")),
+            ("ok untill", 9, 9, "\n", Some("until")),
+            ("ok receive", 10, 10, "\n", None),
+            ("ok recieve", 10, 10, "—", Some("receive")),
+            ("ok recommen on", 11, 11, "€", Some("recommend")),
+            ("ok recieve on", 10, 13, "😀", Some("receive")),
+        ] {
+            let case = format!("{text:?} {typed:?}");
+            let expected = format!("{}{typed}{}", &text[..start], &text[end..]);
+            for max_length in [None, Some(40)] {
+                let limited = InputConfig {
+                    max_length,
+                    ..spelling.clone()
+                };
+                set(&limited, text, start, end as isize);
+                let edits = Cell::new(0);
+                let corrected = checked_typed_edit(&input, typed, || {
+                    replace_correcting(&input, &typed.replace('\n', "\r"), word, &edits)
+                });
+                assert_eq!(corrected, word.is_some(), "{case}");
+                assert_eq!(input.text(), expected, "{case}");
+                assert!(process(&surface, &view, &input), "{case}");
+                if corrected {
+                    input.mark_undone_spelling();
+                }
+                let caret = (start + typed.encode_utf16().count()) as u32;
+                assert_eq!(input.selection(), (caret, caret), "{case}");
+
+                assert!(key(&surface, &spelling_guard_key(0x5A, true)));
+                assert_eq!(input.text(), text, "undo takes back this edit alone");
+                assert!(key(&surface, &spelling_guard_key(0x59, true)));
+                assert_eq!(input.text(), expected, "redo makes the edit again");
+                assert!(key(&surface, &spelling_guard_key(0x59, true)));
+                assert_eq!(input.text(), expected, "{case}");
+            }
+        }
+
+        // No room for the break: nothing of what was there is undone.
+        let full = InputConfig {
+            max_length: Some(10),
+            ..spelling.clone()
+        };
+        set(&full, "ok recieve", 10, 10);
+        assert!(key(&surface, &spelling_guard_key(VK_RETURN.0, false)));
+        assert_eq!(input.text(), "ok recieve");
+
+        let correcting = InputConfig {
+            auto_correct: true,
+            ..spelling
+        };
+        set(&correcting, "ok recieve", 10, 10);
+        let edits = Cell::new(0);
+        assert!(!checked_typed_edit(&input, "\n", || {
+            replace_correcting(&input, "\r", Some("receive"), &edits)
+        }));
+        assert_eq!((input.text().as_str(), edits.get()), ("ok receive\n", 1));
+    }
+
+    #[test]
+    fn a_typed_edit_undoes_a_correction_that_only_lengthens_the_word() {
+        if run_in_own_process(
+            "NSH_LENGTHENED_SPELLING_ALONE",
+            "text_input::tests::a_typed_edit_undoes_a_correction_that_only_lengthens_the_word",
+        ) {
+            return;
+        }
+        let (surface, view, input) = spelling_guard_fixture(20);
+        for max_length in [None, Some(40)] {
+            config(
+                &surface,
+                &view,
+                &InputConfig {
+                    auto_correct: false,
+                    spell_check: Some(true),
+                    max_length,
+                    ..Default::default()
+                },
+            );
+            value(&view, "recommen", input.count.get());
+            input.send(EM_SETSEL, 8, 8);
+            input.with_editor(Editor::take_notes);
+            assert!(checked_typed_edit(&input, " ", || {
+                replace_selection(&input, " ");
+                input.send(EM_SETSEL, 8, 8);
+                replace_selection(&input, "d");
+                input.send(EM_SETSEL, 10, 10);
+            }));
+            assert_eq!(input.text(), "recommen ", "{max_length:?}");
+            assert_eq!(input.selection(), (9, 9), "{max_length:?}");
+        }
+
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        assert!(lengthened_before_typed(&units("recommend"), 8, " ", 10));
+        // Typed as it should be, and a character the control did not take.
+        assert!(!lengthened_before_typed(&units("recommen "), 8, " ", 9));
+        assert!(!lengthened_before_typed(&units("recommen"), 8, " ", 8));
+        // The caret moved past the emoji that the typed joiner became part of.
+        assert!(!lengthened_before_typed(
+            &units("ab\u{200d}"),
+            2,
+            "\u{200d}",
+            5
+        ));
+    }
+
+    #[test]
+    fn a_correction_from_a_timer_keeps_the_typed_word() {
+        if run_in_own_process(
+            "NSH_LATE_SPELLING_CORRECTION_ALONE",
+            "text_input::tests::a_correction_from_a_timer_keeps_the_typed_word",
+        ) {
+            return;
+        }
+        let (surface, view, input) = spelling_guard_fixture(19);
+        // The word is typed and reported; then RichEdit's timer corrects it.
+        let correct_late = |selection: (usize, usize)| {
+            value(&view, "recieve ", input.count.get());
+            process(&surface, &view, &input);
+            assert_eq!(*input.reported_text.borrow(), "recieve ");
+            input.send(EM_SETSEL, selection.0, selection.1 as isize);
+            input.with_editor(Editor::take_notes);
+            simulate_spelling_correction(&input);
+            assert_eq!(input.text(), "receive ");
+            input.with_editor(|e| e.note_timer_change((selection.0 as u32, selection.1 as u32)));
+            process(&surface, &view, &input)
+        };
+
+        for selection in [(8, 8), (3, 5)] {
+            let count = input.count.get();
+            assert!(!correct_late(selection), "nothing to report");
+            assert_eq!(input.text(), "recieve ");
+            assert_eq!(input.count.get(), count, "no onChangeText");
+            assert_eq!(
+                input.with_editor(Editor::raw_selection),
+                Some((selection.0 as u32, selection.1 as u32)),
+                "the selection is where the user left it"
+            );
+            assert!(!input.with_editor(Editor::has_notes).unwrap());
+            assert!(key(&surface, &spelling_guard_key(0x59, true)));
+            assert_eq!(input.text(), "recieve ", "redo leaves the word as typed");
+        }
+
+        // A backward selection stays backward: Shift+Left extends it.
+        value(&view, "recieve ok", input.count.get());
+        process(&surface, &view, &input);
+        input.send(EM_SETSEL, 0, 7);
+        replace_selection(&input, "receive");
+        input.with_editor(|e| e.set_selection_towards(8, 10, Some(true)));
+        input.with_editor(|e| e.note_timer_change((8, 10)));
+        assert!(!process(&surface, &view, &input));
+        assert_eq!(input.text(), "recieve ok");
+        assert_eq!(input.with_editor(Editor::raw_selection), Some((8, 10)));
+        assert_eq!(input.with_editor(Editor::selects_backward), Some(true));
+
+        // Two words corrected in one tick.
+        value(&view, "wrold recieve ", input.count.get());
+        process(&surface, &view, &input);
+        let correct = |start: usize, end: usize, word: &str| {
+            input.send(EM_SETSEL, start, end as isize);
+            replace_selection(&input, word);
+            input.send(EM_SETSEL, 14, 14);
+        };
+        input.with_editor(Editor::take_notes);
+        correct(0, 5, "world");
+        correct(6, 13, "receive");
+        assert_eq!(input.text(), "world receive ");
+        input.with_editor(|e| e.note_timer_change((14, 14)));
+        assert!(!process(&surface, &view, &input));
+        assert_eq!(input.text(), "wrold recieve ");
+        assert_eq!(input.with_editor(Editor::raw_selection), Some((14, 14)));
+
+        // A change the undo cannot take back whole stays, with its caret.
+        input.with_editor(Editor::take_notes);
+        correct(0, 5, "world");
+        input.send(richedit::EM_EMPTYUNDOBUFFER, 0, 0);
+        correct(6, 13, "receive");
+        input.with_editor(|e| e.note_timer_change((14, 14)));
+        assert!(process(&surface, &view, &input));
+        assert_eq!(input.text(), "world receive ");
+        assert_eq!(*input.reported_text.borrow(), "world receive ");
+        assert_eq!(input.with_editor(Editor::raw_selection), Some((14, 14)));
+
+        // With automatic corrections on, the correction stays.
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: true,
+                ..Default::default()
+            },
+        );
+        assert!(correct_late((8, 8)), "the correction is reported");
+        assert_eq!(input.text(), "receive ");
+    }
+
+    /// An edit the field has not taken when one of RichEdit's timers fires is
+    /// the user's, not the timer's.
+    #[test]
+    fn a_timer_leaves_an_edit_the_field_has_not_seen() {
+        if run_in_own_process(
+            "NSH_TIMER_BEFORE_NOTES_ALONE",
+            "text_input::tests::a_timer_leaves_an_edit_the_field_has_not_seen",
+        ) {
+            return;
+        }
+        const SPELLING_TIMER: u32 = 438;
+        let (surface, view, input) = spelling_guard_fixture(20);
+        value(&view, "recieve ", input.count.get());
+        process(&surface, &view, &input);
+        input.send(EM_SETSEL, 8, 8);
+        input.with_editor(Editor::take_notes);
+        replace_selection(&input, "ok");
+        let host = input
+            .with_editor(|e| {
+                e.start_timer(SPELLING_TIMER);
+                e.host_ptr()
+            })
+            .unwrap();
+        assert!(richedit::fire_timer_for_host(host, SPELLING_TIMER));
+        assert_eq!(input.text(), "recieve ok");
+        assert_eq!(*input.reported_text.borrow(), "recieve ok");
+    }
+
+    #[test]
+    fn redo_after_an_empty_undo_does_not_restore_spelling() {
+        if run_in_own_process(
+            "NSH_REDO_AFTER_EMPTY_UNDO_ALONE",
+            "text_input::tests::redo_after_an_empty_undo_does_not_restore_spelling",
+        ) {
+            return;
+        }
+        let (surface, view, input) = spelling_guard_fixture(16);
+
+        value(&view, "recieve ", input.count.get());
+        input.send(EM_SETSEL, 8, 8);
+        input.with_editor(Editor::take_notes);
+        assert!(checked_typed_edit(&input, "", || {
+            simulate_spelling_correction(&input);
+        }));
+        assert_eq!(input.text(), "recieve ");
+        process(&surface, &view, &input);
+        input.mark_undone_spelling();
+
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x5A, true)));
+        assert_eq!(input.text(), "recieve ");
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x59, true)));
+        assert_eq!(
+            input.text(),
+            "recieve ",
+            "an empty undo keeps the spelling correction guard"
+        );
+
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: true,
+                spell_check: Some(true),
+                ..Default::default()
+            },
+        );
+        input.send(EM_SETSEL, 8, 8);
+        input.with_editor(Editor::take_notes);
+        char_input(&surface, "a");
+        assert_eq!(input.text(), "recieve a");
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x5A, true)));
+        assert_eq!(input.text(), "recieve ");
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: false,
+                spell_check: Some(true),
+                ..Default::default()
+            },
+        );
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x59, true)));
+        assert_eq!(
+            input.text(),
+            "recieve a",
+            "a new typed edit clears the guard through process"
+        );
+    }
+
+    #[test]
+    fn redo_after_undo_and_redo_keeps_spelling_suppressed() {
+        if run_in_own_process(
+            "NSH_REDO_AFTER_UNDO_REDO_ALONE",
+            "text_input::tests::redo_after_undo_and_redo_keeps_spelling_suppressed",
+        ) {
+            return;
+        }
+        let (surface, view, input) = spelling_guard_fixture(17);
+
+        value(&view, "recieve x", input.count.get());
+        input.send(EM_SETSEL, 8, 9);
+        input.with_editor(Editor::take_notes);
+        replace_selection(&input, "");
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "recieve ");
+        input.send(EM_SETSEL, 8, 8);
+
+        assert!(checked_typed_edit(&input, "", || {
+            simulate_spelling_correction(&input);
+        }));
+        process(&surface, &view, &input);
+        input.mark_undone_spelling();
+
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x5A, true)));
+        assert_eq!(input.text(), "recieve x");
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x59, true)));
+        assert_eq!(input.text(), "recieve ");
+
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x59, true)));
+        assert_eq!(input.text(), "recieve ");
+
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: true,
+                spell_check: Some(true),
+                ..Default::default()
+            },
+        );
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &spelling_guard_key(0x59, true)));
+        assert_eq!(input.text(), "receive ");
+    }
+
+    #[test]
+    fn typed_edit_spelling_guard_reads_only_the_prefix_without_max_length() {
+        if run_in_own_process(
+            "NSH_SPELLING_GUARD_PREFIX_ALONE",
+            "text_input::tests::typed_edit_spelling_guard_reads_only_the_prefix_without_max_length",
+        ) {
+            return;
+        }
+        let (_surface, view, input) = spelling_guard_fixture(18);
+
+        value(&view, "recieve ", input.count.get());
+        input.send(EM_SETSEL, 8, 8);
+        input.with_editor(Editor::take_notes);
+        input.with_editor(|e| e.fail_next_get_text());
+        assert!(checked_typed_edit(&input, "", || {
+            simulate_spelling_correction(&input);
+        }));
+        assert!(
+            input
+                .with_editor(Editor::try_text_units)
+                .flatten()
+                .is_none(),
+            "the guard must not consume the injected TxGetText failure"
+        );
+        assert_eq!(
+            input.text(),
+            "recieve ",
+            "a full-text read would have consumed the injected failure"
+        );
+    }
+
+    #[test]
+    fn redo_replays_undone_spelling_only_with_corrections_disabled() {
+        let config = |auto_correct, spell_check| InputConfig {
+            auto_correct,
+            spell_check,
+            ..Default::default()
+        };
+        assert!(!redo_replays_undone_spelling(
+            &config(true, None),
+            Some("recieve "),
+            "recieve "
+        ));
+        assert!(!redo_replays_undone_spelling(
+            &config(true, Some(true)),
+            Some("recieve "),
+            "recieve "
+        ));
+        assert!(!redo_replays_undone_spelling(
+            &config(false, Some(true)),
+            None,
+            "recieve "
+        ));
+        assert!(!redo_replays_undone_spelling(
+            &config(false, Some(true)),
+            Some("recieve "),
+            "receive "
+        ));
+        for cfg in [
+            config(false, Some(true)),
+            config(false, None),
+            config(false, Some(false)),
+            config(true, Some(false)),
+        ] {
+            assert!(redo_replays_undone_spelling(
+                &cfg,
+                Some("recieve "),
+                "recieve "
+            ));
+        }
+        let mut password = config(true, Some(true));
+        password.secure = true;
+        assert!(redo_replays_undone_spelling(
+            &password,
+            Some("recieve "),
+            "recieve "
+        ));
+        let mut visible = config(true, Some(true));
+        visible.auto_fill = nsh_core::AutoFill::Password;
+        assert!(redo_replays_undone_spelling(
+            &visible,
+            Some("recieve "),
+            "recieve "
+        ));
+        let mut readonly = config(true, Some(true));
+        readonly.editable = false;
+        assert!(redo_replays_undone_spelling(
+            &readonly,
+            Some("recieve "),
+            "recieve "
+        ));
     }
 
     /// An explicit opaque `selectionColor` turns acetate selection off, so

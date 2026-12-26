@@ -946,7 +946,7 @@ test("input autofill hints are set, changed and cleared on both field kinds", ()
   }
 });
 
-test("input autoCorrect sets spellcheck and the autocorrect attribute on both field kinds", () => {
+test("input spellCheck controls spellcheck while autoCorrect controls the autocorrect attribute on both field kinds", () => {
   const { player } = fakePlayer();
   const attrs = new Map();
   const field = {
@@ -960,12 +960,18 @@ test("input autoCorrect sets spellcheck and the autocorrect attribute on both fi
   for (const multiline of [false, true]) {
     field.tagName = multiline ? "TEXTAREA" : "INPUT";
     for (const autoCorrect of [true, false, true]) {
-      player.op_in(["in", 1, { multiline, autoCorrect }, null]);
+      player.op_in(["in", 1, { multiline, autoCorrect, spellCheck: autoCorrect }, null]);
       assert.equal(field.spellcheck, autoCorrect);
       assert.equal(attrs.get("autocorrect"), autoCorrect ? "on" : "off");
     }
+    player.op_in(["in", 1, { multiline, autoCorrect: false, spellCheck: true }, null]);
+    assert.equal(field.spellcheck, true);
+    assert.equal(attrs.get("autocorrect"), "off");
+    player.op_in(["in", 1, { multiline, autoCorrect: true, spellCheck: false }, null]);
+    assert.equal(field.spellcheck, false);
+    assert.equal(attrs.get("autocorrect"), "on");
     // A password shown as plain text is never corrected, whatever autoCorrect says.
-    player.op_in(["in", 1, { multiline, autoCorrect: true, autoComplete: "current-password" }, null]);
+    player.op_in(["in", 1, { multiline, autoCorrect: true, spellCheck: false, autoComplete: "current-password" }, null]);
     assert.equal(field.spellcheck, false);
     assert.equal(attrs.get("autocorrect"), "off");
   }

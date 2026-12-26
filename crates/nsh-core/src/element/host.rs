@@ -848,10 +848,24 @@ impl Input {
         self.bind_prop(mode, |mode: AutoCapitalize| Prop::AutoCapitalize(mode))
     }
 
-    /// The system's corrections (default on): spelling and, on iOS and
-    /// macOS, smart quotes, dashes and text replacement.
+    /// The system's autocorrection and, on iOS and macOS, smart quotes, dashes
+    /// and text replacement (default on). Spelling is `spell_check`'s.
     pub fn auto_correct(self, on: impl IntoReactive<bool>) -> Self {
         self.bind_prop(on, |on: bool| Prop::AutoCorrect(on))
+    }
+
+    /// Whether misspelled words are underlined, with the system's suggestions
+    /// (TS: `spellCheck`). Unset follows `autoCorrect` on Android, Windows, the
+    /// web and macOS multiline fields, leaves the choice to the system on iOS
+    /// (which underlines nothing while `autoCorrect` is off), and keeps
+    /// AppKit's own state on macOS single-line fields. Linux ignores it and
+    /// draws no underline. Passwords and read-only Windows fields never check.
+    /// On Android, spelling off asks the keyboard for no suggestions and
+    /// `autoCorrect` off does not ask it for autocorrection; the keyboard
+    /// decides, and Gboard may correct words in either case. On Windows,
+    /// spelling off also stops autocorrection.
+    pub fn spell_check(self, on: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(on, |on: bool| Prop::SpellCheck(Some(on)))
     }
 
     /// What it holds, for autofill and suggestions.

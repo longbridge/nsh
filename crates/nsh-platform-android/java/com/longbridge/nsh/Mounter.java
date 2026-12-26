@@ -4046,7 +4046,7 @@ final class Mounter {
         int placeholderColor = b.getInt();
         boolean secure = b.getInt() != 0;
         int keyboard = b.getInt(), returnKey = b.getInt(), capitalize = b.getInt();
-        boolean autoCorrect = b.getInt() != 0, multiline = b.getInt() != 0;
+        boolean autoCorrect = b.getInt() != 0, spellCheck = b.getInt() != 0, multiline = b.getInt() != 0;
         int maxLength = b.getInt();
         boolean editable = b.getInt() != 0, autoFocus = b.getInt() != 0, selectOnFocus = b.getInt() != 0;
         boolean hasSelection = b.getInt() != 0;
@@ -4071,7 +4071,7 @@ final class Mounter {
         ((InputBox) v).edit.setLayoutDirection(inputRtl ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR);
         String family = familyIndex >= 0 ? (String) objects[familyIndex] : null;
         ((InputBox) v).configure(size, weight, italic, color, family, spacing, align, placeholder,
-                hasPlaceholderColor, placeholderColor, secure, keyboard, returnKey, capitalize, autoCorrect,
+                hasPlaceholderColor, placeholderColor, secure, keyboard, returnKey, capitalize, autoCorrect, spellCheck,
                 multiline, maxLength, editable, autoFocus, selectOnFocus, hasSelection, selection, hasCaret, caret, submit,
                 inputRtl, fontFeatures, fontAxes);
         // An editor's sink (no caret, no visible text: the editor draws
