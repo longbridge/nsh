@@ -840,7 +840,7 @@ impl Editor {
     #[cfg(test)]
     pub(crate) fn start_timer(&self, services_id: u32) {
         // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
-        unsafe { tx_set_timer(self.host.cast_mut().cast(), services_id, 60_000) };
+        let _ = unsafe { tx_set_timer(self.host.cast_mut().cast(), services_id, 60_000) };
     }
 
     #[cfg(test)]
@@ -1724,18 +1724,15 @@ impl Editor {
         true
     }
 
-    /// Sets the selection to `start..end` via TOM while keeping a backward
-    /// selection's active start (`tomSelStartActive`) intact.
-    fn set_selection_preserving_active_end(&self, start: u32, end: u32) -> bool {
+    /// The selection through TOM, and whether its active end is its start: a
+    /// backward selection (`tomSelStartActive`).
+    fn tom_selection(
+        &self,
+    ) -> Option<(windows::Win32::UI::Controls::RichEdit::ITextSelection, bool)> {
         use windows::Win32::UI::Controls::RichEdit::{
             ITextDocument, ITextSelection, tomSelStartActive,
         };
-        if start == end {
-            return self.try_set_selection(start, end);
-        }
-        let Ok(doc) = self.services.cast::<ITextDocument>() else {
-            return false;
-        };
+        let doc = self.services.cast::<ITextDocument>().ok()?;
         let mut sel_raw: *mut c_void = std::ptr::null_mut();
         // SAFETY: live `ITextDocument` with a writable out-pointer.
         let hr = unsafe {
@@ -1746,7 +1743,7 @@ impl Editor {
             )
         };
         if !hr.is_some_and(|h| h.is_ok()) || sel_raw.is_null() {
-            return false;
+            return None;
         }
         // SAFETY: owned `ITextSelection` returned by `GetSelection`.
         let sel = unsafe { ITextSelection::from_raw(sel_raw) };
@@ -1760,7 +1757,36 @@ impl Editor {
             )
         }
         .is_some_and(|h| h.is_ok() && (flags & tomSelStartActive.0) != 0);
-        let (anchor, active) = if start_active {
+        Some((sel, start_active))
+    }
+
+    /// Whether a selection is backward: extending it moves its start.
+    pub(crate) fn selects_backward(&self) -> bool {
+        self.tom_selection()
+            .is_some_and(|(_, start_active)| start_active)
+    }
+
+    /// Sets the selection to `start..end` via TOM while keeping a backward
+    /// selection's active start (`tomSelStartActive`) intact.
+    fn set_selection_preserving_active_end(&self, start: u32, end: u32) -> bool {
+        self.set_selection_towards(start, end, None)
+    }
+
+    /// Sets the selection to `start..end`, its start the active end when
+    /// `backward`, or the end that is active now without one.
+    pub(crate) fn set_selection_towards(
+        &self,
+        start: u32,
+        end: u32,
+        backward: Option<bool>,
+    ) -> bool {
+        if start == end {
+            return self.try_set_selection(start, end);
+        }
+        let Some((sel, start_active)) = self.tom_selection() else {
+            return false;
+        };
+        let (anchor, active) = if backward.unwrap_or(start_active) {
             (end as i32, start as i32)
         } else {
             (start as i32, end as i32)

@@ -4129,6 +4129,7 @@ fn undo_late_correction(input: &InputState, selection: (u32, u32)) -> bool {
         return false;
     }
     let corrected = input.with_editor(Editor::raw_selection);
+    let backward = input.with_editor(Editor::selects_backward);
     // Each word is an edit of its own; one tick has corrected few.
     let mut undone = 0;
     while undone < 8 && input.text() != typed && input.send(EM_UNDO, 0, 0).0.0 != 0 {
@@ -4147,9 +4148,9 @@ fn undo_late_correction(input: &InputState, selection: (u32, u32)) -> bool {
         corrected
     };
     if let Some((start, end)) = selection
-        && input.with_editor(Editor::raw_selection) != selection
+        && (start != end || input.with_editor(Editor::raw_selection) != selection)
     {
-        input.send(EM_SETSEL, start as usize, end as isize);
+        input.with_editor(|e| e.set_selection_towards(start, end, backward));
     }
     // What the undo noted belongs to the change being handled.
     input.with_editor(Editor::take_notes);
@@ -7656,6 +7657,18 @@ mod tests {
             assert!(key(&surface, &spelling_guard_key(0x59, true)));
             assert_eq!(input.text(), "recieve ", "redo leaves the word as typed");
         }
+
+        // A backward selection stays backward: Shift+Left extends it.
+        value(&view, "recieve ok", input.count.get());
+        process(&surface, &view, &input);
+        input.send(EM_SETSEL, 0, 7);
+        replace_selection(&input, "receive");
+        input.with_editor(|e| e.set_selection_towards(8, 10, Some(true)));
+        input.with_editor(|e| e.note_timer_change((8, 10)));
+        assert!(!process(&surface, &view, &input));
+        assert_eq!(input.text(), "recieve ok");
+        assert_eq!(input.with_editor(Editor::raw_selection), Some((8, 10)));
+        assert_eq!(input.with_editor(Editor::selects_backward), Some(true));
 
         // Two words corrected in one tick.
         value(&view, "wrold recieve ", input.count.get());
