@@ -36,7 +36,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -51,7 +51,7 @@ use nsh_core::{
 use nsh_engine::EngineControl;
 use windows::{
     Win32::{
-        Foundation::E_FAIL,
+        Foundation::{E_FAIL, HWND},
         Media::{
             Audio::{
                 AudioCategory_GameEffects, WAVEFORMATEX,
@@ -81,7 +81,10 @@ use windows::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
             CoInitializeEx,
         },
-        UI::Shell::SHCreateMemStream,
+        UI::{
+            Shell::SHCreateMemStream,
+            WindowsAndMessaging::{KillTimer, SetTimer},
+        },
     },
     core::{BSTR, HSTRING, Interface, PCWSTR, Result, implement},
 };
@@ -106,6 +109,8 @@ struct Inner {
     loading: HashSet<u32>,
     /// Before the engine: the voices go before the mastering voice.
     voices: Vec<Voice>,
+    /// The audio of unloaded sounds that voices still keep ([`sweep_later`]).
+    leaving: Vec<Weak<Vec<f32>>>,
     /// Made at the first play.
     engine: Option<Output>,
     /// While the output opens: the plays that wait for it.
@@ -162,7 +167,7 @@ struct Voice {
     /// The decoded audio its buffers point into. XAudio2 may read a buffer
     /// until the end of the audio thread's pass, also after `Stop` and
     /// `FlushSourceBuffers`: audio leaves only while it is
-    /// [`Self::idle`], or once the voice is destroyed.
+    /// [`Self::drained`], or once the voice is destroyed.
     keep: Vec<Arc<Vec<f32>>>,
 }
 
@@ -214,9 +219,14 @@ impl Voice {
         })
     }
 
+    /// Whether it plays nothing (its buffer ended, or it was stopped).
+    fn idle(&self) -> bool {
+        self.sound.is_none() || self.drained()
+    }
+
     /// Whether XAudio2 is done with its buffers: they ended, or it was
     /// stopped and the audio thread's pass has let go of them.
-    fn idle(&self) -> bool {
+    fn drained(&self) -> bool {
         let mut state = XAUDIO2_VOICE_STATE::default();
         // SAFETY: a call on a live voice with an out pointer to a local.
         unsafe {
@@ -229,16 +239,13 @@ impl Voice {
     /// Keeps `samples` for a buffer about to be submitted, and lets go of
     /// what it played before when XAudio2 is done with it.
     fn keep(&mut self, samples: &Arc<Vec<f32>>) {
-        if self.idle() {
+        if self.keep.iter().any(|kept| Arc::ptr_eq(kept, samples)) {
+            return;
+        }
+        if self.drained() {
             self.keep.clear();
         }
-        if !self.keeps(samples) {
-            self.keep.push(samples.clone());
-        }
-    }
-
-    fn keeps(&self, samples: &Arc<Vec<f32>>) -> bool {
-        self.keep.iter().any(|kept| Arc::ptr_eq(kept, samples))
+        self.keep.push(samples.clone());
     }
 
     /// Stops it and drops what it had queued.
@@ -259,21 +266,50 @@ impl Inner {
         self.engine = None;
     }
 
-    /// Lets go of an unloaded sound's audio. A voice that was just stopped
-    /// is destroyed, which waits for the end of the audio thread's pass (a
-    /// few milliseconds at most; the others are idle then). One that plays
-    /// another sound by now keeps it until that ends.
-    fn release(&mut self, samples: &Arc<Vec<f32>>) {
-        self.voices.retain_mut(|voice| {
-            if !voice.keeps(samples) {
-                return true;
+    /// Lets go of what drained voices keep. Whether an unloaded sound's
+    /// audio is still kept.
+    fn sweep(&mut self) -> bool {
+        if !self.leaving.is_empty() {
+            for voice in &mut self.voices {
+                if !voice.keep.is_empty() && voice.drained() {
+                    voice.keep.clear();
+                }
             }
-            if voice.idle() {
-                voice.keep.clear();
-                return true;
-            }
-            voice.sound.is_some()
-        });
+            self.leaving.retain(|audio| audio.strong_count() > 0);
+        }
+        !self.leaving.is_empty()
+    }
+}
+
+thread_local! {
+    /// The timer of [`sweep_later`], 0 while nothing waits for it.
+    static SWEEP: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How long an unloaded sound's audio may stay after its last voice is done.
+/// A pass of the audio thread takes 10 ms.
+const SWEEP_MS: u32 = 100;
+
+/// Frees the audio of unloaded sounds once no voice reads it, from this
+/// thread's message loop: asking XAudio2 to be done with it, by destroying
+/// the voice, would hold up the thread for the audio thread's pass.
+fn sweep_later() {
+    if SWEEP.get() == 0 {
+        // SAFETY: a thread timer (no window) with a callback of the right
+        // signature; this thread's message loop dispatches it.
+        SWEEP.set(unsafe { SetTimer(None, 0, SWEEP_MS, Some(sweep)) });
+    }
+}
+
+unsafe extern "system" fn sweep(_: HWND, _: u32, _: usize, _: u32) {
+    let mut left = false;
+    for surface in Surface::all() {
+        // A borrowed speaker is in a call: the next tick comes back to it.
+        left |= (surface.audio.inner.try_borrow_mut()).map_or(true, |mut inner| inner.sweep());
+    }
+    if !left {
+        // SAFETY: a thread timer this thread made.
+        let _ = unsafe { KillTimer(None, SWEEP.replace(0)) };
     }
 }
 
@@ -765,8 +801,12 @@ impl Speaker {
     fn unload(&self, id: u32) {
         self.stop(id);
         let mut inner = self.inner.borrow_mut();
-        if let Some(sound) = inner.sounds.remove(&id) {
-            inner.release(&sound.samples);
+        if let Some(sound) = inner.sounds.remove(&id)
+            && Arc::strong_count(&sound.samples) > 1
+        {
+            // Voices keep it: one just stopped may still read it.
+            inner.leaving.push(Arc::downgrade(&sound.samples));
+            sweep_later();
         }
         inner.loading.remove(&id);
     }
@@ -1327,18 +1367,19 @@ mod tests {
             voice.sound = Some(2);
         }
         speaker.unload(1);
-        let voices = || speaker.inner.borrow().voices.len();
         let playing = speaker.inner.borrow().voices[0].sound;
-        assert_eq!(
-            (voices(), playing),
-            (1, Some(2)),
-            "the other sound was cut off"
-        );
-        // Unloaded while it plays: gone with its voice, or once that is idle.
+        assert_eq!(playing, Some(2), "the other sound was cut off");
+        // Unloaded while it plays: kept until the voice let go of it, and
+        // the voice stays for the next play.
         speaker.unload(2);
+        assert!(second.upgrade().is_some(), "freed while it may be read");
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while speaker.inner.borrow_mut().sweep() {
+            assert!(std::time::Instant::now() < end, "the audio is never freed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(first.upgrade().is_none() && second.upgrade().is_none());
-        let inner = speaker.inner.borrow();
-        assert!(inner.voices.iter().all(|voice| voice.keep.is_empty()));
+        assert_eq!(speaker.inner.borrow().voices.len(), 1);
     }
 
     /// Plays wait while the output opens, and a stop or an unload takes them
