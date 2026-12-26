@@ -614,6 +614,14 @@ impl InputState {
         self.undone_spelling.borrow_mut().take();
     }
 
+    fn redo_replays_undone_spelling(&self) -> bool {
+        let undone = self.undone_spelling.borrow();
+        let Some(text) = undone.as_deref() else {
+            return false;
+        };
+        redo_replays_undone_spelling(&self.config.borrow(), Some(text), &self.text())
+    }
+
     fn select_all(&self) {
         self.with_editor(Editor::select_all);
     }
@@ -3995,6 +4003,9 @@ fn checked_typed_edit(input: &InputState, edit: impl FnOnce()) -> bool {
     edit();
     let after = input.units();
     let corrected = keep_typed && changed_before_selection(&before, &after, selection_start);
+    // The EM_UNDO below marks notes.from_undo_redo, so process would miss a
+    // rejected over-limit edit; clear the old guard for any new typed edit
+    // that is not a spelling correction.
     if before != after && !corrected {
         input.clear_undone_spelling();
     }
@@ -5121,20 +5132,14 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
                 true
             }
             0x59 | 0x5A => {
-                if editable && input.send(EM_CANREDO, 0, 0).0.0 != 0 {
-                    let redo_replays_spelling = {
-                        let config = input.config.borrow();
-                        let undone = input.undone_spelling.borrow();
-                        undone.as_deref().is_some_and(|text| {
-                            redo_replays_undone_spelling(&config, Some(text), &input.text())
-                        })
-                    };
-                    if !redo_replays_spelling {
-                        within_limit(&input, || {
-                            input.send(EM_REDO, 0, 0);
-                        });
-                        process(surface, &view, &input);
-                    }
+                if editable
+                    && input.send(EM_CANREDO, 0, 0).0.0 != 0
+                    && !input.redo_replays_undone_spelling()
+                {
+                    within_limit(&input, || {
+                        input.send(EM_REDO, 0, 0);
+                    });
+                    process(surface, &view, &input);
                 }
                 true
             }
@@ -7307,29 +7312,47 @@ mod tests {
         input.with_editor(Editor::take_notes);
         assert!(key(&surface, &key_event(0x5A, true)));
         assert_eq!(input.text(), "recieve ");
-        assert!(
-            input.undone_spelling.borrow().is_some(),
-            "an empty undo keeps the spelling correction guard"
-        );
         input.with_editor(Editor::take_notes);
         assert!(key(&surface, &key_event(0x59, true)));
-        assert_eq!(input.text(), "recieve ");
+        assert_eq!(
+            input.text(),
+            "recieve ",
+            "an empty undo keeps the spelling correction guard"
+        );
 
         // A new typed edit clears the guard and redo of that edit works.
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: true,
+                spell_check: Some(true),
+                ..Default::default()
+            },
+        );
         input.send(EM_SETSEL, 8, 8);
         input.with_editor(Editor::take_notes);
         char_input(&surface, "a");
         assert_eq!(input.text(), "recieve a");
-        assert!(
-            input.undone_spelling.borrow().is_none(),
-            "a new edit clears the spelling correction guard"
-        );
         input.with_editor(Editor::take_notes);
         assert!(key(&surface, &key_event(0x5A, true)));
         assert_eq!(input.text(), "recieve ");
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: false,
+                spell_check: Some(true),
+                ..Default::default()
+            },
+        );
         input.with_editor(Editor::take_notes);
         assert!(key(&surface, &key_event(0x59, true)));
-        assert_eq!(input.text(), "recieve a");
+        assert_eq!(
+            input.text(),
+            "recieve a",
+            "a new typed edit clears the guard through process"
+        );
     }
 
     /// Non-empty undo and redo keep the guard, so the next redo still cannot
@@ -7395,16 +7418,28 @@ mod tests {
         input.with_editor(Editor::take_notes);
         assert!(key(&surface, &key_event(0x5A, true)));
         assert_eq!(input.text(), "recieve x");
-        assert!(input.undone_spelling.borrow().is_some());
         input.with_editor(Editor::take_notes);
         assert!(key(&surface, &key_event(0x59, true)));
         assert_eq!(input.text(), "recieve ");
-        assert!(input.undone_spelling.borrow().is_some());
 
         // The next redo would be the spelling correction, which stays blocked.
         input.with_editor(Editor::take_notes);
         assert!(key(&surface, &key_event(0x59, true)));
         assert_eq!(input.text(), "recieve ");
+
+        // Enabling automatic corrections exposes the still-pending redo entry.
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                auto_correct: true,
+                spell_check: Some(true),
+                ..Default::default()
+            },
+        );
+        input.with_editor(Editor::take_notes);
+        assert!(key(&surface, &key_event(0x59, true)));
+        assert_eq!(input.text(), "receive ");
     }
 
     /// The redo decision is a pure table over config, guard and current text.
@@ -7458,6 +7493,13 @@ mod tests {
         visible.auto_fill = nsh_core::AutoFill::Password;
         assert!(redo_replays_undone_spelling(
             &visible,
+            Some("recieve "),
+            "recieve "
+        ));
+        let mut readonly = config(true, Some(true));
+        readonly.editable = false;
+        assert!(redo_replays_undone_spelling(
+            &readonly,
             Some("recieve "),
             "recieve "
         ));
