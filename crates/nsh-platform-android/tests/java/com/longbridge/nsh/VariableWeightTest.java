@@ -68,6 +68,8 @@ public final class VariableWeightTest extends android.app.Instrumentation {
         failed += run("a fallback chain takes axes", () -> axes(FAMILY + ", serif"));
         failed += run("the system font takes the axes it has", VariableWeightTest::systemAxes);
         failed += run("each run has its own axes", VariableWeightTest::runs);
+        failed += run("a run in another face has the same axes", VariableWeightTest::faces);
+        failed += run("an input keeps its axes when its typeface is set again", this::inputAxes);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
         android.os.Bundle result = new android.os.Bundle();
         result.putString(android.app.Instrumentation.REPORT_KEY_STREAMRESULT, report.toString());
@@ -145,6 +147,51 @@ public final class VariableWeightTest extends android.app.Instrumentation {
         boolean varies = android.os.Build.VERSION.SDK_INT < 31
                 || (widths[0] < widths[1] * 0.98f && widths[0] > widths[1] * 0.86f);
         return varies ? null : "widths " + widths[0] + ", " + widths[1];
+    }
+
+    /** "Selected" upright and italic in the system font, both with a width of 75, is as wide as the two alone. */
+    private static String faces() {
+        float upright = narrow(0), italic = narrow(1), both = narrow(0, 1);
+        // Each width is rounded up to a pixel.
+        return Math.abs(both - upright - italic) <= 2 ? null : "widths " + upright + ", " + italic + ", both " + both;
+    }
+
+    /** The width of "Selected" once for each of {@code flags}, with a width axis of 75. */
+    private static float narrow(int... flags) {
+        String word = "Selected";
+        int n = word.length();
+        int[] ints = new int[flags.length * 12];
+        float[] floats = new float[flags.length * 9];
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < flags.length; i++) {
+            int[] run = {i * n, (i + 1) * n, 400, flags[i], 0xff000000, 0, -1, -1, 0, 0, 0, 0};
+            System.arraycopy(run, 0, ints, i * 12, 12);
+            floats[i * 9] = 24;
+            text.append(word);
+        }
+        return ((TextLayouts.Prepared) TextLayouts.prepare(text.toString(), ints, floats, new String[] {"'wdth' 75"},
+                TextLayouts.ALIGN_LEFT, 0, 0, 2.5f, 0, 0, 0, 0, 0, new float[0], null, 400, false, 24, 0)).desired();
+    }
+
+    /** As {@code InputBox.configure} sets them, twice, with the typeface set on the paint in between. */
+    private String inputAxes() {
+        float[] widths = new float[3];
+        runOnMainSync(() -> {
+            EditText edit = new EditText(new android.view.ContextThemeWrapper(getContext(),
+                    android.R.style.Theme_Material_Light));
+            String axes = "'wdth' 75";
+            Typeface typeface = TextLayouts.typeface(null, 400, false, axes);
+            edit.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 100);
+            edit.setTypeface(TextLayouts.typeface(null, 400, false, null));
+            widths[0] = edit.getPaint().measureText("Selected item");
+            for (int i = 1; i < 3; i++) {
+                edit.getPaint().setTypeface(typeface);
+                InputBox.setPaintAxes(edit, TextLayouts.paintAxes(400, axes));
+                widths[i] = edit.getPaint().measureText("Selected item");
+            }
+        });
+        boolean varies = android.os.Build.VERSION.SDK_INT < 31 || widths[1] < widths[0] * 0.95f;
+        return varies && widths[1] == widths[2] ? null : "widths " + widths[0] + ", " + widths[1] + ", " + widths[2];
     }
 
     private int textInk(Typeface typeface) {

@@ -1553,6 +1553,33 @@ fn dragging_a_dock_s_handle_resizes_it_and_past_its_minimum_closes_it() {
 }
 
 #[test]
+fn a_dock_resize_the_system_cancels_keeps_the_size_it_had() {
+    let mut app = start(with_files(), 1000.0);
+    // Far enough to close the dock if it were let go there.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "role:adjustable >> nth=0".into(),
+                position: Some(point(px(2.0), px(100.0))),
+            },
+            TouchAction::Move {
+                position: point(px(-100.0), px(100.0)),
+            },
+            TouchAction::Move {
+                position: point(px(-190.0), px(100.0)),
+            },
+            TouchAction::Cancel,
+        ],
+    )])
+    .unwrap();
+    app.idle(std::time::Duration::from_millis(50)).unwrap();
+    // Open at its own size, no size of the user's kept (`0`).
+    assert!(app.shows("Layout h([*a b]:400 [*c]) left [*files] open 0"));
+    assert!(app.shows("Sizes a=400x576 b=0x0 c=199x576 files=200x576"));
+}
+
+#[test]
 fn at_compact_width_a_drag_reorders_the_tabs() {
     let mut app = start(two_groups(), 400.0);
     // The strip lists a, b and c, 80 wide each: c before a.

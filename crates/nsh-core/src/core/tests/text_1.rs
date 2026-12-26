@@ -2814,6 +2814,358 @@ fn text_shrinks_to_fit_its_lines() {
     assert!(size < 10.0 && size > 9.0, "{size}");
 }
 
+/// Estimates text as [`ApproxTextEngine`](crate::text::ApproxTextEngine)
+/// does, with characters this much wider than their size says: the smaller
+/// the font the wider for its size, as San Francisco is spaced. With
+/// `whole`, widths are rounded up to whole points, as some platforms do.
+/// With `words`, lines break between words, which leaves long ones far from
+/// full.
+#[derive(Clone, Copy, Debug)]
+struct SpacedEngine {
+    spacing: Points,
+    whole: bool,
+    words: bool,
+}
+
+/// The size of `text` in lines broken between words, and inside those wider
+/// than a line.
+fn wrapped_at_words(text: &AttributedText, max_width: Option<Points>) -> Size<Points> {
+    let (font, line) = text.approx_metrics();
+    let advance = font.0 * 0.55;
+    let room = max_width.map_or(usize::MAX, |w| ((w.0 / advance) as usize).max(1));
+    let (mut rows, mut widest) = (0, 0);
+    for paragraph in text.text.split('\n') {
+        let mut filled = 0;
+        rows += 1;
+        for word in paragraph.split(' ').map(str::len) {
+            if filled > 0 && filled + 1 + word > room {
+                (rows, filled) = (rows + 1, 0);
+            }
+            filled += word + usize::from(filled > 0);
+            while filled > room {
+                (rows, filled, widest) = (rows + 1, filled - room, room);
+            }
+            widest = widest.max(filled);
+        }
+    }
+    if text.max_lines > 0 {
+        rows = rows.min(text.max_lines);
+    }
+    Size::new(Points(widest as f32 * advance), line * rows as f32)
+}
+
+impl TextEngine for SpacedEngine {
+    type Prepared = (
+        <crate::text::ApproxTextEngine as TextEngine>::Prepared,
+        AttributedText,
+    );
+
+    fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+        let mut text = text.clone();
+        for span in &mut text.spans {
+            span.style.font_size += self.spacing;
+        }
+        (crate::text::ApproxTextEngine.prepare(&text), text)
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        let size = match self.words {
+            true => wrapped_at_words(&prepared.1, max_width),
+            false => crate::text::ApproxTextEngine.measure(&prepared.0, max_width),
+        };
+        if self.whole {
+            return size_pt(size.width.0.ceil(), size.height.0);
+        }
+        size
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+        crate::text::ApproxTextEngine.layout(&prepared.0, size)
+    }
+}
+
+/// A core with one text fitted to its box, committed: the scale its font is
+/// drawn at, and the texts prepared for it.
+fn fitted_scale(words: &str, class: &str, min: f32) -> (f32, u64) {
+    fitted_scale_in(SPACED[0], words, &format!("leading-[24px] {class}"), min)
+}
+
+/// Fonts whose width follows their size, and does not, and lines of words.
+const SPACED: [SpacedEngine; 3] = [
+    SpacedEngine {
+        spacing: Points(0.0),
+        whole: false,
+        words: false,
+    },
+    SpacedEngine {
+        spacing: Points(3.0),
+        whole: false,
+        words: false,
+    },
+    SpacedEngine {
+        spacing: Points(0.0),
+        whole: false,
+        words: true,
+    },
+];
+
+/// [`fitted_scale`] with another engine.
+fn fitted_scale_in(engine: SpacedEngine, words: &str, class: &str, min: f32) -> (f32, u64) {
+    let mut c = Core::new(engine, size_pt(320.0, 480.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            class_op(2, &format!("text-[20px] {class}")),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::AdjustsFontSizeToFit(true),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::MinimumFontScale(min),
+            },
+            Op::CreateText {
+                id: 3,
+                text: words.into(),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let size = batch.items.iter().find_map(|i| match i {
+        MountItem::Text { id: 2, text, .. } => Some(text.spans[0].style.font_size.0),
+        _ => None,
+    });
+    (size.unwrap() / 20.0, c.work_counts().text_prepares)
+}
+
+/// A fitted text is drawn at the very size a bisection of seven steps finds,
+/// typeset fewer times, whatever its lines and its box.
+#[test]
+fn a_fitted_text_takes_the_size_a_bisection_finds() {
+    for engine in SPACED {
+        for whole in [false, true] {
+            fitted_as_bisected(SpacedEngine { whole, ..engine });
+        }
+    }
+}
+
+fn fitted_as_bisected(engine: SpacedEngine) {
+    let (mut texts, mut total, mut most) = (0, 0, 0);
+    let (mut cut, mut cut_total) = (0, 0);
+    let words = "Shares held in this account are valued at the last price";
+    // One to all of the words, words about as long as a line, hard breaks,
+    // and lines lower than the slack.
+    for (words, leading) in [
+        (&words[..1], 24.0),
+        (&words[..7], 24.0),
+        (&words[..20], 24.0),
+        (words, 24.0),
+        (
+            "Internationalization Telecommunication Administration",
+            24.0,
+        ),
+        ("Shares\nheld", 24.0),
+        ("Shares\n", 24.0),
+        ("\n", 24.0),
+        ("Shares\nheld\n", 1.0),
+    ] {
+        for lines in [0, 1, 2, 3] {
+            for width in [0, 12, 40, 75, 130, 216, 300] {
+                for height in [None, Some(0), Some(24), Some(50)] {
+                    for min in [0.1, 0.5, 0.8, 0.9] {
+                        let mut class = format!("leading-[{leading}px] w-[{width}px]");
+                        if lines > 0 {
+                            class += &format!(" line-clamp-{lines}");
+                        }
+                        if let Some(height) = height {
+                            class += &format!(" h-[{height}px]");
+                        }
+                        let measure = |scale: f32, max_lines| {
+                            let mut text = crate::AttributedText {
+                                max_lines,
+                                ..Default::default()
+                            };
+                            text.push(
+                                words,
+                                crate::ResolvedTextStyle {
+                                    font_size: px(20.0 * scale),
+                                    line_height: px(leading * scale),
+                                    ..Default::default()
+                                },
+                            );
+                            engine.measure(&engine.prepare(&text), Some(px(width as f32)))
+                        };
+                        let room = height.map_or(measure(1.0, lines).height, |h| px(h as f32));
+                        let fits = |scale: f32| {
+                            let all = measure(scale, 0);
+                            let shown = measure(scale, lines).height;
+                            all.height <= room.min(shown) + px(0.5)
+                                && all.width <= px(width as f32 + 0.5)
+                        };
+                        let (mut low, mut high) = (min, 1.0);
+                        if fits(1.0) {
+                            low = 1.0;
+                        } else if fits(min) {
+                            for _ in 0..7 {
+                                let half = (low + high) / 2.0;
+                                if fits(half) {
+                                    low = half;
+                                } else {
+                                    high = half;
+                                }
+                            }
+                        }
+                        let (scale, prepares) = fitted_scale_in(engine, words, &class, min);
+                        // One that fits at no scale costs no more than with a
+                        // bisection, which starts at the smallest, and mostly
+                        // less.
+                        if !fits(min) {
+                            let most = if lines > 0 { 6 } else { 4 };
+                            (cut, cut_total) = (cut + 1, cut_total + prepares);
+                            assert!(
+                                prepares <= most,
+                                "{prepares} prepares: {words:?}, {class}, from {min}, {engine:?}"
+                            );
+                        }
+                        // Lines lower than the slack are only here for their size.
+                        if scale < 1.0 && leading > 1.0 {
+                            (texts, total) = (texts + 1, total + prepares);
+                            most = most.max(prepares);
+                        }
+                        // Of the font's size, as `scale` is.
+                        assert_eq!(
+                            scale,
+                            20.0 * low / 20.0,
+                            "{words:?}, {class}, from {min}, {engine:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // 4.6 on average and 22 at most as this was written; a bisection takes
+    // up to 20.
+    assert!(
+        most <= 22 && total <= texts * 7,
+        "{total} prepares for {texts} shrunk texts, {most} for one, {engine:?}"
+    );
+    assert!(
+        cut_total <= cut * 4,
+        "{cut_total} prepares for {cut} texts that fit at no scale, {engine:?}"
+    );
+}
+
+/// Typesetting is most of what a text costs: a fitted text that fits is
+/// typeset no more than once more than one that is not fitted, and one that
+/// does not fit is typeset at a few scales only.
+#[test]
+fn a_fitted_text_is_typeset_a_few_times() {
+    let prepares = |class| fitted_scale("1,234,567.89", class, 0.5).1;
+    assert_eq!(prepares("w-[200px]"), 1);
+    assert_eq!(prepares("w-[200px] line-clamp-1"), 2);
+    // Itself, itself without its limit, the scale that fits (both ways) and
+    // the next one.
+    assert_eq!(prepares("w-[100px] line-clamp-1"), 5);
+    // The minimum does not fit, and is what is drawn.
+    assert_eq!(prepares("w-[20px] line-clamp-1"), 4);
+    let figure = "1,234,567.89";
+    assert_eq!(fitted_scale(figure, "w-[20px] h-[24px]", 0.5), (0.5, 2));
+    // Nor does it here, though the text's size at full scale says that one a
+    // little larger would.
+    let words = "Shares held in this account are valued at the last price";
+    let class = "leading-[24px] w-[196px] line-clamp-2";
+    assert_eq!(fitted_scale_in(SPACED[1], words, class, 0.5), (0.5, 4));
+    // A box lower than its line.
+    assert!(prepares("w-[200px] h-[14px]") <= 6);
+    // More paragraphs than lines never fit.
+    let cut = |class| fitted_scale("12\n34", class, 0.5);
+    assert_eq!(cut("w-[100px] line-clamp-1").0, 0.5);
+    assert!(cut("w-[100px] line-clamp-1").1 <= 2);
+    assert_eq!(cut("w-[100px] line-clamp-2").0, 1.0);
+    // Nothing to shrink to.
+    assert_eq!(
+        fitted_scale("1,234,567.89", "w-[100px] line-clamp-1", 1.0),
+        (1.0, 1)
+    );
+}
+
+/// A new color of a text that fits keeps its layout, as one of a text that
+/// is not fitted; a shrunk one is made again.
+#[test]
+fn a_new_color_keeps_the_layout_of_a_fitted_text_that_fits() {
+    for (width, kept) in [(200.0, true), (30.0, false)] {
+        let mut c = Core::new(
+            FakeEngine {
+                colors_at_draw: true,
+                ..Default::default()
+            },
+            size_pt(320.0, 480.0),
+        );
+        let style = |color| {
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(width)),
+                    ("height", StyleValue::Number(16.0)),
+                    ("color", StyleValue::Str(color)),
+                ],
+            )
+        };
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Text,
+                },
+                style("#ff0000"),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::AdjustsFontSizeToFit(true),
+                },
+                Op::CreateText {
+                    id: 3,
+                    text: "1,234.56".into(),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let layouts = c.text_engine.layouts.get();
+        apply(&mut c, vec![style("#00ff00")]);
+        let batch = c.commit().unwrap();
+        let color = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id: 2, text, .. } => Some(text.spans[0].style.color),
+            _ => None,
+        });
+        assert_eq!(color, Some(crate::Color(0x00ff_00ff)), "{width}");
+        assert_eq!(c.text_engine.layouts.get() == layouts, kept, "{width}");
+    }
+}
+
 #[test]
 fn approx_engine_and_offscreen_text_estimate_agree_on_line_height() {
     let mut text = crate::AttributedText::default();

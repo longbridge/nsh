@@ -6065,7 +6065,8 @@ source.set(2);"#,
                 globalThis.seen.push(`focus:${args.length}:${typeof args[0]}`);
             });
             prop(node, "onDetentChange", (e) => {
-                globalThis.seen.push(`detent:${e.detent}:${e.admin}:${Object.keys(e)}`);
+                // `serde_json` sorts the keys, or keeps their order where another crate of the build turns that on.
+                globalThis.seen.push(`detent:${e.detent}:${e.admin}:${Object.keys(e).sort()}`);
             });
             prop(node, "onContentSizeChange", (e) => {
                 globalThis.seen.push(

@@ -66,6 +66,10 @@ final class InputBox extends FrameLayout implements Node {
     private static final int SUBMIT_AND_BLUR = 1, NEWLINE = 2;
     private int submit = SUBMIT_AND_BLUR;
     private boolean applying;
+    /** The text changed without a new `Editable` and its undo history ({@link #refill}), which no longer fits it. */
+    private boolean undoStale;
+    /** The keyboard's last edit was a Delete key, which the engine takes: the text deleted is still in the field. */
+    private boolean deleteKey;
     private boolean configured;
     /** The input type of the last props ({@link InputType}). */
     private int inputType;
@@ -182,7 +186,7 @@ final class InputBox extends FrameLayout implements Node {
         this.mounter = mounter;
         this.id = id;
         setBackground(decor);
-        edit = new EditText(context) {
+        edit = new ClipEditText(context) {
             @Override
             protected void onAttachedToWindow() {
                 super.onAttachedToWindow();
@@ -268,11 +272,25 @@ final class InputBox extends FrameLayout implements Node {
                         && FileDrops.offersFiles(event.getClipDescription())) {
                     return false;
                 }
+                // A drop another app makes: TextView inserts the text of a URI whose provider streams it, which may be
+                // one of the app's own.
+                if (event.getAction() == android.view.DragEvent.ACTION_DROP && event.getLocalState() == null
+                        && event.getClipData() != null) {
+                    String kept = ClipboardReads.textIfRefused(getContext(), event.getClipData());
+                    if (kept != null) {
+                        if (!kept.isEmpty()) {
+                            setSelection(getOffsetForPosition(event.getX(), event.getY()));
+                            insertText(kept);
+                        }
+                        return true;
+                    }
+                }
                 return super.onDragEvent(event);
             }
 
             @Override
             public boolean onTextContextMenuItem(int item) {
+                if (undoStale && (item == android.R.id.undo || item == android.R.id.redo)) return true;
                 if (item != android.R.id.paste && item != android.R.id.pasteAsPlainText) {
                     return super.onTextContextMenuItem(item);
                 }
@@ -280,16 +298,17 @@ final class InputBox extends FrameLayout implements Node {
                 // from then on `receiveContent` hears it.
                 boolean done = false;
                 if (Build.VERSION.SDK_INT < 31) {
-                    android.content.ClipboardManager board = (android.content.ClipboardManager)
-                            getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-                    android.content.ClipData clip = board == null ? null : board.getPrimaryClip();
-                    if (clip != null && pasted(clip)) {
-                        if (!pasteInserts) {
-                            done = true;
-                        } else if (holdsUris(clip)) {
-                            // As `receiveContent` does from Android 12 on: the files were
-                            // reported, and only the text goes in, never a file's content.
-                            String t = textWithoutUris(clip);
+                    android.content.ClipData clip = ClipboardReads.clip(getContext());
+                    boolean reported = clip != null && pasted(clip);
+                    if (!pasteInserts) {
+                        // `pasteBehavior="report"`, with or without a listener.
+                        done = true;
+                    } else if (clip != null) {
+                        // As `InputContent.receive` does from Android 12 on: of files that were
+                        // reported only the text goes in, never a file's content.
+                        String t = reported && holdsUris(clip) ? textWithoutUris(clip)
+                                : ClipboardReads.textIfRefused(getContext(), clip);
+                        if (t != null) {
                             if (!t.isEmpty()) insertText(t);
                             done = true;
                         }
@@ -442,8 +461,7 @@ final class InputBox extends FrameLayout implements Node {
      * its files' bytes (images and documents, opened from their content URIs as
      * the user pastes and read by the engine into native memory; one larger
      * than {@link #pasteMaxSize} or than memory holds is not read, only its
-     * name, type and size reported) and local files' URLs. True when it
-     * reported.
+     * name, type and size reported). True when it reported.
      */
     boolean pasted(android.content.ClipData clip) {
         if (!mounter.wants(id, Native.PASTE)) return false;
@@ -460,41 +478,48 @@ final class InputBox extends FrameLayout implements Node {
      * {@link #pasted(android.content.ClipData)}, the files it opens kept in {@code files} for it to close. An item
      * with a content URI is a file (a document copied in a file manager, a text file too), reported with its name and
      * type rather than as its text; one that cannot be opened as a file (a contact's row) gives its text, as before.
+     * One whose URI the app does not read ({@link ClipboardReads#readable}), or whose provider fails, gives only the
+     * text the item itself carries, if any.
      */
     private void pasted(android.content.ClipData clip, java.util.ArrayList<Picker.Opened> files) {
         StringBuilder text = new StringBuilder();
-        java.util.ArrayList<String> uris = new java.util.ArrayList<>();
         android.content.ContentResolver resolver = getContext().getContentResolver();
+        java.util.Set<String> own = holdsUris(clip) ? ShareReceiver.ownAuthorities(getContext()) : null;
         for (int i = 0; i < clip.getItemCount(); i++) {
             android.content.ClipData.Item item = clip.getItemAt(i);
             android.net.Uri uri = item.getUri();
             if (uri == null) {
-                CharSequence t = item.coerceToText(getContext());
+                CharSequence t = ClipboardReads.text(getContext(), item, own);
                 if (t != null) text.append(t);
                 continue;
             }
-            if ("file".equals(uri.getScheme())) {
-                uris.add(uri.toString());
-                continue;
-            }
-            String type = resolver.getType(uri);
-            boolean image = type != null && type.startsWith("image/");
-            // An item that carries its own text is that text; a provider's row
-            // (`vnd.android.cursor.item/…`) is no file to read.
-            if (image || item.getText() == null && (type == null || !type.startsWith("vnd.android.cursor."))) {
+            if (ClipboardReads.readable(getContext(), uri, own)) {
+                String type;
                 try {
-                    files.add(Picker.open(resolver, uri));
+                    type = resolver.getType(uri);
+                } catch (RuntimeException e) {
+                    android.util.Log.w("nsh", "a pasted item's provider failed", e);
+                    if (item.getText() != null) text.append(item.getText());
                     continue;
-                } catch (Exception e) {
-                    android.util.Log.w("nsh", "a pasted file could not be opened: " + e);
-                    if (image) continue;
+                }
+                boolean image = type != null && type.startsWith("image/");
+                // An item that carries its own text is that text; a provider's row
+                // (`vnd.android.cursor.item/…`) is no file to read.
+                if (image || item.getText() == null && (type == null || !type.startsWith("vnd.android.cursor."))) {
+                    try {
+                        files.add(Picker.open(resolver, uri));
+                        continue;
+                    } catch (Exception e) {
+                        android.util.Log.w("nsh", "a pasted file could not be opened: " + e);
+                        if (image) continue;
+                    }
                 }
             }
-            CharSequence t = item.coerceToText(getContext());
+            CharSequence t = ClipboardReads.text(getContext(), item, own);
             if (t != null) text.append(t);
         }
         int maxBytes = pasteMaxSize < 0 ? Integer.MAX_VALUE : pasteMaxSize;
-        mounter.paste(id, text.toString(), files, maxBytes, uris.toArray(new String[0]));
+        mounter.paste(id, text.toString(), files, maxBytes, new String[0]);
     }
 
     private void reportFocus(boolean focused) {
@@ -519,7 +544,7 @@ final class InputBox extends FrameLayout implements Node {
         for (int i = 0; i < clip.getItemCount(); i++) {
             android.content.ClipData.Item item = clip.getItemAt(i);
             if (item.getUri() != null) continue;
-            CharSequence t = item.coerceToText(getContext());
+            CharSequence t = ClipboardReads.text(getContext(), item, null);
             if (t != null) text.append(t);
         }
         return text.toString();
@@ -602,7 +627,7 @@ final class InputBox extends FrameLayout implements Node {
         // After the input type: password types reset the typeface to monospace.
         setTypeface(family, weight, italic, fontAxes);
         edit.setFontFeatureSettings(fontFeatures);
-        edit.setFontVariationSettings(TextLayouts.paintAxes(weight, fontAxes));
+        setPaintAxes(edit, TextLayouts.paintAxes(weight, fontAxes));
         // The whole selection, not only its end: an update while the text is
         // selected (`selectTextOnFocus`, then a prop set from `onFocus`) keeps it.
         if (selectionStart >= 0 && selectionEnd >= 0 && Math.max(selectionStart, selectionEnd) <= edit.length()) {
@@ -850,10 +875,20 @@ final class InputBox extends FrameLayout implements Node {
 
         KeyConnection(InputConnection target) {
             super(target, true);
+            deleteKey = false;
+        }
+
+        @Override
+        public boolean sendKeyEvent(android.view.KeyEvent event) {
+            if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                deleteKey = event.getKeyCode() == android.view.KeyEvent.KEYCODE_DEL;
+            }
+            return super.sendKeyEvent(event);
         }
 
         @Override
         public boolean setComposingText(CharSequence text, int position) {
+            deleteKey = false;
             int before = composing == null ? 0 : composing.length();
             if (text.length() > before) key(text.subSequence(text.length() - 1, text.length()).toString());
             else if (text.length() < before) key("Backspace");
@@ -880,6 +915,7 @@ final class InputBox extends FrameLayout implements Node {
 
         @Override
         public boolean commitText(CharSequence text, int position) {
+            deleteKey = false;
             String added = text.toString();
             // Committing the word being composed adds only what is new.
             if (composing != null && added.startsWith(composing.toString())) added = added.substring(composing.length());
@@ -1114,6 +1150,16 @@ final class InputBox extends FrameLayout implements Node {
         }
     }
 
+    /**
+     * Sets the axes the field's paint has to hold ({@link TextLayouts#paintAxes}), after its typeface. A typeface set
+     * again (a password's, the user's bold text) drops them from the paint, which still returns them, and the field skips
+     * the ones its paint returns.
+     */
+    static void setPaintAxes(EditText edit, String axes) {
+        if (axes != null) edit.getPaint().setFontVariationSettings(null);
+        edit.setFontVariationSettings(axes);
+    }
+
     /** Autofill: a hint ("" for none, null for the default). */
     void setAutofill(String hint) {
         if (Build.VERSION.SDK_INT < 26) return;
@@ -1152,7 +1198,10 @@ final class InputBox extends FrameLayout implements Node {
         // before its caret) keeps the caret after it, where an input method
         // reads the text it moves through.
         boolean atEnd = start == selection && selection == edit.length();
-        edit.setText(text);
+        if (!atEnd || !refill(text)) {
+            edit.setText(text);
+            undoStale = false;
+        }
         edit.setSelection(atEnd ? text.length() : Math.min(Math.max(selection, 0), text.length()));
         applying = false;
         // `setText` puts the caret at 0 on the way, which is not a move to
@@ -1164,6 +1213,32 @@ final class InputBox extends FrameLayout implements Node {
                     new Object[] {(double) newStart, (double) newEnd});
         }
         return false;
+    }
+
+    /**
+     * Sets the text before an editor's caret in its hidden input (the one without a caret) after a Delete, as an edit:
+     * `setText` restarts the keyboard's input, and Gboard then ends the repeat of a held Delete. The Delete emptied
+     * the input, or was a key ({@link #deleteKey}) and left it the text deleted. False when the value is another.
+     */
+    private boolean refill(String text) {
+        Editable content = edit.getText();
+        if (edit.isCursorVisible() || content == null) return false;
+        String held = content.toString();
+        if (!deleteKey && !text.endsWith(held)) return false;
+        // The start of the held text that the value ends with stays: a Delete took what is after it, and what is
+        // before it comes from further back in the line.
+        int kept = Math.min(held.length(), text.length());
+        while (!text.regionMatches(text.length() - kept, held, 0, kept)) kept--;
+        // Without the filters, as TextView's undo is one: the text is not the user's to undo.
+        InputFilter[] filters = content.getFilters();
+        content.setFilters(new InputFilter[0]);
+        // Two edits, so the keyboard hears of the caret moving (and reads the text again) even when it ends up where
+        // it was, as in a line longer than what the input holds.
+        content.delete(kept, held.length());
+        content.insert(0, text, 0, text.length() - kept);
+        content.setFilters(filters);
+        undoStale = true;
+        return true;
     }
 
     /**

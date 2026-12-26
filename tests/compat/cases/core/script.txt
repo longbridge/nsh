@@ -55,6 +55,8 @@ expect Composite: function/function/function
 expect Preset duration: 300
 expect Created: 250 linear opacity
 expect Keyboard: keyboard
+# Halfway to `transparent` it is still red, not a dark red.
+animated id:fading backgroundColor #ff000080
 frame id:faded 0 299 40 40
 frame id:box 0 356 50 20
 tap id:grow

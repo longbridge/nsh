@@ -3273,6 +3273,31 @@ A published app names its host in `nsh.json`: `web.host` is a JS module in the a
 { "web": { "host": "./host.js", "connect": ["api.example.com"] } }
 ```
 
+To catch the first click on the page, listen on the page's `document` in `host.js`. The app's TSX can run in a different document.
+If a browser API needs a user gesture, call it in the click handler itself. For example, resume the page's `AudioContext` there.
+Send the app only the data it needs:
+
+```js
+// host.js
+export function createHost(player) {
+  globalThis.document?.addEventListener("click", ({ clientX, clientY }) => {
+    player.hostEvent("firstClick", { x: clientX, y: clientY });
+  }, { capture: true, once: true });
+  return {
+    call(name) { throw new Error(`no host function ${name}`); },
+  };
+}
+```
+
+The `?.` skips the listener in [headless tests](../docs/testing-and-trace.md#the-pages-host), where there is no `document`.
+Register the app's listener at the top level to catch clicks during startup:
+
+```ts
+import { host } from "nsh";
+
+host.on("firstClick", (point) => console.log(point));
+```
+
 ### host.params
 
 The parameters the embedding app set before it started your app, read synchronously from the first line of your code; `{}` when it set none. They stay the same while your app runs: later requests come as events.

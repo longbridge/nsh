@@ -3077,6 +3077,30 @@ player.hostEvent("loginChanged", { signedIn: true });
 { "web": { "host": "./host.js", "connect": ["api.example.com"] } }
 ```
 
+要监听页面上的第一次点击，请在 `host.js` 中给页面的 `document` 注册监听器。应用的 TSX 可能在另一个文档中运行。
+有些浏览器 API 要求由用户手势触发，例如恢复页面的 `AudioContext`。这类操作要在点击回调里直接执行，再把应用需要的数据发给它：
+
+```js
+// host.js
+export function createHost(player) {
+  globalThis.document?.addEventListener("click", ({ clientX, clientY }) => {
+    player.hostEvent("firstClick", { x: clientX, y: clientY });
+  }, { capture: true, once: true });
+  return {
+    call(name) { throw new Error(`no host function ${name}`); },
+  };
+}
+```
+
+[无头测试](../docs/testing-and-trace.md#页面的宿主)没有 `document`，所以这里用 `?.` 跳过监听。
+在应用模块的顶层注册监听器，就能收到应用启动期间发来的点击事件：
+
+```ts
+import { host } from "nsh";
+
+host.on("firstClick", (point) => console.log(point));
+```
+
 ### host.params
 
 嵌入方在启动你的应用之前设置的参数，从你的代码第一行起就可以同步读取；没有设置时是 `{}`。应用运行期间它们保持不变：之后的请求以事件的形式到来。
