@@ -17,9 +17,14 @@ final class InputSpelling {
 
     private InputSpelling() {}
 
-    /** The flags for a password (masked or visible), for `autoCorrect`, and for the resolved spelling state. */
-    static Flags flags(boolean password, boolean autoCorrect, boolean spellCheck) {
-        if (password || !spellCheck) return Flags.NO_SUGGESTIONS;
+    /** The flags for a text field from `autoCorrect` and the resolved spelling state. */
+    static Flags forText(boolean autoCorrect, boolean spellCheck) {
+        if (!spellCheck) return Flags.NO_SUGGESTIONS;
         return autoCorrect ? Flags.AUTO_CORRECT : Flags.NONE;
+    }
+
+    /** The flags for a masked or visible password: no suggestions or corrections. */
+    static Flags forPassword() {
+        return Flags.NO_SUGGESTIONS;
     }
 }

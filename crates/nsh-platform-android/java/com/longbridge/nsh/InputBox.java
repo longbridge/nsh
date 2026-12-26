@@ -580,7 +580,10 @@ final class InputBox extends FrameLayout implements Node {
                 case 3: type |= InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS; break;
                 default: break;
             }
-            switch (InputSpelling.flags(secure || keyboard == 8, autoCorrect, spellCheck)) {
+            InputSpelling.Flags spelling = secure || keyboard == 8
+                    ? InputSpelling.forPassword()
+                    : InputSpelling.forText(autoCorrect, spellCheck);
+            switch (spelling) {
                 case AUTO_CORRECT: type |= InputType.TYPE_TEXT_FLAG_AUTO_CORRECT; break;
                 case NO_SUGGESTIONS: type |= InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS; break;
                 default: break;
