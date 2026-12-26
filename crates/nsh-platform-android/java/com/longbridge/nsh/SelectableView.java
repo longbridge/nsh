@@ -47,8 +47,6 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private static native String nativeCopy(long handle, long host, int id);
 
-    private static native void nativeSelectedAll(long host, int id);
-
     private static native int[] nativeEnds(long handle, SelectableView area);
 
     private static native int nativeStart(long handle, SelectableView area);
@@ -648,7 +646,6 @@ final class SelectableView implements SelectionHandle.Owner {
     private boolean gesture(int kind, float x, float y) {
         if (handle == 0) return false;
         boolean changed = nativeGesture(handle, this, frames(), kind, x, y);
-        if (kind == SELECT_ALL && mounter.handle() != 0) nativeSelectedAll(mounter.handle(), id);
         if (changed) update();
         return changed;
     }

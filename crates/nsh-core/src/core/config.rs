@@ -74,6 +74,7 @@ impl<M: TextEngine> Core<M> {
             extent_changed: false,
             culls_content: true,
             culling: Vec::new(),
+            all_selected: None,
             cull_dirty: false,
             reach: crate::animation::Reach::default(),
             cull_made: false,

@@ -1041,6 +1041,13 @@ impl AttributedText {
         total
     }
 
+    /// Whether some part is bold, italic or a link with an `href`: without
+    /// one [`Self::copied_html`] has nothing to keep.
+    pub(crate) fn has_format(&self) -> bool {
+        !self.links.is_empty()
+            || (self.spans.iter()).any(|s| s.style.italic || s.style.font_weight >= 600)
+    }
+
     /// The characters of the UTF-16 range `range` as an HTML fragment, for
     /// the `text/html` flavor of a copy: the characters
     /// [`Self::copied_text`] gives, escaped, with bold runs (weight 600 or

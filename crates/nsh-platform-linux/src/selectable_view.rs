@@ -656,10 +656,7 @@ pub(crate) fn released(surface: &Surface) {
     if !drag.selecting {
         return;
     }
-    // X11 / Wayland: what is selected is the primary selection.
-    if let Some((area, text)) = selected_text(surface, drag.area) {
-        area.primary_clipboard().set_text(&text);
-    }
+    set_primary(surface, drag.area);
     if let Some(area) = view_of(surface, drag.area) {
         let texts = collect(&area);
         report(surface, drag.area, &area, &texts);
@@ -784,18 +781,28 @@ fn key_in(surface: &Rc<Surface>, id: NodeId, key: gdk::Key, modifiers: gdk::Modi
     true
 }
 
-/// The selected text of area `id`, as a copy gives it.
+/// The selected text of the views area `id` has.
 fn selected_text(surface: &Surface, id: NodeId) -> Option<(NshView, String)> {
-    selected(surface, id, false).map(|(area, text, _)| (area, text))
+    let area = view_of(surface, id)?;
+    let texts = collect(&area);
+    let areas = surface.selection.areas.borrow();
+    let model = &areas.get(&id)?.model;
+    if model.is_empty() {
+        return None;
+    }
+    let text = model.text(&texts);
+    // A selection of hidden characters only copies nothing.
+    if text.is_empty() {
+        return None;
+    }
+    Some((area, text))
 }
 
-/// The selected text of area `id` and, with `html`, its HTML
-/// (`SelectionModel::html`: with bold, italic or links).
-fn selected(
-    surface: &Surface,
-    id: NodeId,
-    html: bool,
-) -> Option<(NshView, String, Option<String>)> {
+/// What a copy of area `id`'s selection takes, as text and HTML
+/// (`SelectionModel::html`: with bold, italic or links). The engine makes it
+/// when some of the area's texts have no view
+/// (`EngineControl::ask_selection`).
+fn copied(surface: &Surface, id: NodeId) -> Option<(NshView, String, Option<String>)> {
     let area = view_of(surface, id)?;
     let (text, html) = {
         let areas = surface.selection.areas.borrow();
@@ -803,37 +810,58 @@ fn selected(
         if model.is_empty() {
             return None;
         }
-        // The engine makes the copy when some of the area's texts have no
-        // view (`EngineControl::selection_copy`).
-        let mut copy = None;
-        surface.control(|c| copy = c.selection_copy(id, model));
-        copy.unwrap_or_else(|| {
-            let texts = collect(&area);
-            (
-                model.text(&texts),
-                html.then(|| model.html(&texts)).flatten(),
-            )
-        })
+        let mut asked = None;
+        surface.control(|c| asked = c.ask_selection(id, model));
+        let texts = collect(&area);
+        let mounted = (model.text(&texts), model.html(&texts));
+        asked.and_then(|asked| asked.copy(model)).unwrap_or(mounted)
     };
     // A selection of hidden characters only copies nothing.
-    if text.is_empty() {
-        return None;
+    (!text.is_empty()).then_some((area, text, html))
+}
+
+/// X11 / Wayland: what is selected in area `id` is the primary selection.
+/// It has the text of the views there are at once; the engine adds the rest
+/// when it answers, which the mouse's release does not wait for.
+fn set_primary(surface: &Surface, id: NodeId) {
+    if let Some((area, text)) = selected_text(surface, id) {
+        area.primary_clipboard().set_text(&text);
     }
-    Some((area, text, html))
+    let areas = surface.selection.areas.borrow();
+    let Some(model) = areas.get(&id).map(|a| &a.model).filter(|m| !m.is_empty()) else {
+        return;
+    };
+    let (key, reach) = (surface.key(), model.reach());
+    surface.control(|c| {
+        c.ask_selection_then(id, model, move |texts| {
+            let Some(texts) = texts else { return };
+            glib::MainContext::default().invoke(move || {
+                let Some(surface) = Surface::by_key(key) else {
+                    return;
+                };
+                // Unless something else was selected since.
+                let whole = (surface.selection.areas.borrow().get(&id))
+                    .filter(|a| a.model.reach() == reach)
+                    .and_then(|a| a.model.copy_in(&texts));
+                if let Some((text, _)) = whole.filter(|(text, _)| !text.is_empty())
+                    && let Some(area) = view_of(&surface, id)
+                    && area.primary_clipboard().is_local()
+                {
+                    area.primary_clipboard().set_text(&text);
+                }
+            });
+        });
+    });
 }
 
 /// Whether selectable view `area` has a selection to copy.
 pub(crate) fn has_selection(surface: &Surface, area: &NshView) -> bool {
-    // Of the mounted texts: asked on every menu and focus change.
-    let areas = surface.selection.areas.borrow();
-    areas
-        .get(&area.state().id)
-        .is_some_and(|a| !a.model.is_empty() && !a.model.text(&collect(area)).is_empty())
+    selected_text(surface, area.state().id).is_some()
 }
 
 /// Copies area `id`'s selection to the clipboard.
 fn copy(surface: &Rc<Surface>, id: NodeId) {
-    match selected(surface, id, true) {
+    match copied(surface, id) {
         // Bold, italic and links are kept in a rich text editor.
         Some((_, text, Some(html))) => crate::system::set_clipboard_html(&text, &html),
         Some((area, text, None)) => area.clipboard().set_text(&text),
@@ -853,7 +881,6 @@ fn select_all(surface: &Rc<Surface>, id: NodeId) {
         .borrow_mut()
         .get_mut(&id)
         .is_some_and(|a| a.model.select_all(&texts));
-    surface.control(|c| c.selected_all(id));
     if changed {
         select(surface, id, &area, &texts);
     }

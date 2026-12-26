@@ -370,18 +370,18 @@ impl Current {
 
     /// What a copy of the selection takes, as text and HTML (`None` without
     /// one). The engine makes it when some of the area's texts have no view
-    /// (`EngineControl::selection_copy`).
+    /// (`EngineControl::ask_selection`).
     fn copied(&self) -> Option<(String, Option<String>)> {
         if self.model.is_empty() {
             return None;
         }
-        let mut copy = None;
+        let mut asked = None;
         if let Some(surface) = Surface::by_key(self.surface) {
-            surface.control(|c| copy = c.selection_copy(self.area.id(), &self.model));
+            surface.control(|c| asked = c.ask_selection(self.area.id(), &self.model));
         }
-        Some(copy.unwrap_or_else(|| {
-            self.with_mounted(|texts| (self.model.text(texts), self.model.html(texts)))
-        }))
+        let mounted = self.with_mounted(|texts| (self.model.text(texts), self.model.html(texts)));
+        let whole = asked.and_then(|asked| asked.copy(&self.model));
+        Some(whole.unwrap_or(mounted))
     }
 
     /// Runs `f` with the texts there are views for.
@@ -990,9 +990,6 @@ fn select_all(surface: u64, area: &NshView) {
     let texts = Texts::of(area);
     if current.model.select_all(&texts) {
         current.apply(&texts);
-    }
-    if let Some(surface) = Surface::by_key(surface) {
-        surface.control(|c| c.selected_all(area.id()));
     }
     put(current, true);
 }

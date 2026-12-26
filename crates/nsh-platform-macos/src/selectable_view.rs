@@ -502,17 +502,18 @@ impl AreaSelection {
     /// The selected text and its HTML ([`SelectionModel::html`]: with
     /// bold, italic or links), as a copy puts them on the pasteboard
     /// (`None` as [`Self::text`]). The engine makes it when some of the
-    /// area's texts have no view (`EngineControl::selection_copy`).
+    /// area's texts have no view (`EngineControl::ask_selection`).
     pub(crate) fn copy(&self, surface: &Surface) -> Option<(String, Option<String>)> {
         let active = self.active.borrow();
         let active = active.as_ref().filter(|a| !a.model.is_empty())?;
         let area = active.area()?;
-        let mut copy = None;
-        surface.control(|c| copy = c.selection_copy(area.id(), &active.model));
-        let copy = copy.unwrap_or_else(|| {
-            let texts = collect(&area);
-            (active.model.text(&texts), active.model.html(&texts))
-        });
+        let mut asked = None;
+        surface.control(|c| asked = c.ask_selection(area.id(), &active.model));
+        let texts = collect(&area);
+        let mounted = (active.model.text(&texts), active.model.html(&texts));
+        let copy = asked
+            .and_then(|asked| asked.copy(&active.model))
+            .unwrap_or(mounted);
         Some(copy).filter(|(text, _)| !text.is_empty())
     }
 
@@ -528,7 +529,6 @@ impl AreaSelection {
         };
         let texts = collect(&area);
         active.model.select_all(&texts);
-        surface.control(|c| c.selected_all(area.id()));
         active.show(surface, &texts);
         // `report` borrows the area again.
         drop(guard);

@@ -803,25 +803,39 @@ impl SelectionModel {
         if let Some(text) = self.document_text(texts) {
             return text;
         }
-        let rows = self.rows(texts, |i, range, marker| {
-            let mut part = String::new();
-            if let Some(marker) = marker {
-                part.push_str(marker);
-                part.push(' ');
-            }
-            part.push_str(&texts.copied(i, range));
-            part
-        });
         let mut out = String::new();
-        for (n, (gap, cells)) in rows.iter().enumerate() {
-            if n > 0 {
-                out.push('\n');
-                if block_break(&rows, n, *gap) {
+        // Where the last row starts, whether a block gap lies above it, and
+        // the cells of it and of the row before.
+        let (mut row, mut gap, mut cells, mut cells_before) = (0, false, 0, 0);
+        // A blank line goes before a row once it is known to be one text
+        // ([`block_break`]).
+        let end_row = |out: &mut String, row: usize, gap: bool, cells: [u32; 2]| {
+            if gap && cells == [1, 1] {
+                out.insert(row, '\n');
+            }
+        };
+        self.each_part(texts, |i, range, marker, place| {
+            match place {
+                Place::First => cells = 1,
+                Place::Continues => {}
+                Place::Beside => {
+                    out.push('\t');
+                    cells += 1;
+                }
+                Place::Below { block } => {
+                    end_row(&mut out, row, gap, [cells_before, cells]);
                     out.push('\n');
+                    (row, gap) = (out.len(), block);
+                    (cells_before, cells) = (cells, 1);
                 }
             }
-            out.push_str(&cells.join("\t"));
-        }
+            if let Some(marker) = marker {
+                out.push_str(marker);
+                out.push(' ');
+            }
+            out.push_str(&texts.copied(i, range));
+        });
+        end_row(&mut out, row, gap, [cells_before, cells]);
         out
     }
 
@@ -838,6 +852,11 @@ impl SelectionModel {
     #[doc(hidden)]
     pub fn html(&self, texts: &impl SelectionTexts) -> Option<String> {
         if !self.shows_all(texts) {
+            return None;
+        }
+        let formats = |i: usize| texts.attributed(i).is_some_and(AttributedText::has_format);
+        let (start, end) = self.bounds()?;
+        if !(start.text..texts.len().min(end.text + 1)).any(formats) {
             return None;
         }
         let mut formatted = false;
@@ -886,10 +905,34 @@ impl SelectionModel {
     ) -> Vec<(bool, Vec<String>)> {
         // Rows of cells, each with whether a block gap lies above it.
         let mut rows: Vec<(bool, Vec<String>)> = Vec::new();
+        self.each_part(texts, |i, range, marker, place| {
+            let part = part(i, range, marker);
+            match (place, rows.last_mut()) {
+                (Place::Continues, Some((_, cells))) => {
+                    if let Some(cell) = cells.last_mut() {
+                        cell.push_str(&part);
+                    }
+                }
+                (Place::Beside, Some((_, cells))) => cells.push(part),
+                (Place::Below { block }, _) => rows.push((block, vec![part])),
+                _ => rows.push((false, vec![part])),
+            }
+        });
+        rows
+    }
+
+    /// Calls `part` with each text a copy takes, in order: its index, its
+    /// selected range, the marker before it when the selection takes it from
+    /// its start, and where it goes after the one before.
+    fn each_part(
+        &self,
+        texts: &impl SelectionTexts,
+        mut part: impl FnMut(usize, Range<u32>, Option<&str>, Place),
+    ) {
         let mut previous: Option<(usize, Bounds<Points>)> = None;
         let ranges = self.ranges(texts);
         let (Some(&(first, _)), Some(&(last, _))) = (ranges.first(), ranges.last()) else {
-            return rows;
+            return;
         };
         let mut ranges = ranges.into_iter().peekable();
         for i in first..=last {
@@ -906,28 +949,21 @@ impl SelectionModel {
             } else {
                 None
             };
-            let part = part(i, range, marker);
-            match previous {
-                Some((before, _)) if before + 1 == i && continues(texts, i) => {
-                    if let Some(cell) = rows.last_mut().and_then(|r| r.1.last_mut()) {
-                        cell.push_str(&part);
-                    }
-                }
+            let place = match previous {
+                None => Place::First,
+                Some((before, _)) if before + 1 == i && continues(texts, i) => Place::Continues,
                 Some((_, previous))
                     if previous.top() < frame.bottom() && frame.top() < previous.bottom() =>
                 {
-                    if let Some(row) = rows.last_mut() {
-                        row.1.push(part);
-                    }
+                    Place::Beside
                 }
-                Some((_, previous)) => {
-                    rows.push((frame.top() - previous.bottom() >= BLOCK_BREAK, vec![part]))
-                }
-                None => rows.push((false, vec![part])),
-            }
+                Some((_, previous)) => Place::Below {
+                    block: frame.top() - previous.bottom() >= BLOCK_BREAK,
+                },
+            };
+            part(i, range, marker, place);
             previous = Some((i, frame));
         }
-        rows
     }
 
     /// The box around what is selected in `texts`, in their coordinates:
@@ -2089,6 +2125,19 @@ pub fn marker_of(
         && at.top() < frame.top() + Points(24.0)
         && frame.top() < at.bottom();
     (short && beside).then(|| text.to_string())
+}
+
+/// Where a text of a copy goes after the one before it.
+#[derive(Clone, Copy)]
+enum Place {
+    /// There is none before it.
+    First,
+    /// It continues that text.
+    Continues,
+    /// On the same row.
+    Beside,
+    /// On a row of its own; `block`: a gap of [`BLOCK_BREAK`] lies between.
+    Below { block: bool },
 }
 
 /// Whether row `n` of a copy's [`SelectionModel::rows`] starts a new block

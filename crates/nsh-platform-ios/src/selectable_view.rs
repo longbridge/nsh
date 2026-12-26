@@ -549,12 +549,15 @@ define_class!(
                 let texts = self.ivars().texts.borrow();
                 let model = self.ivars().model.borrow();
                 // The engine makes it when some of the area's texts have no
-                // view (`EngineControl::selection_copy`).
+                // view (`EngineControl::ask_selection`).
                 let control = self.ivars().control.borrow();
-                control
+                let asked = control
                     .as_ref()
-                    .and_then(|control| control.selection_copy(self.ivars().id.get(), &model))
-                    .unwrap_or_else(|| (model.text(&*texts), model.html(&*texts)))
+                    .and_then(|control| control.ask_selection(self.ivars().id.get(), &model));
+                let mounted = (model.text(&*texts), model.html(&*texts));
+                asked
+                    .and_then(|asked| asked.copy(&model))
+                    .unwrap_or(mounted)
             };
             // Bold, italic and links go as HTML too, for rich text editors.
             match html {
@@ -571,9 +574,6 @@ define_class!(
                 let texts = self.ivars().texts.borrow();
                 self.ivars().model.borrow_mut().select_all(&*texts)
             };
-            if let Some(control) = &*self.ivars().control.borrow() {
-                control.selected_all(self.ivars().id.get());
-            }
             if changed {
                 self.redraw();
             }

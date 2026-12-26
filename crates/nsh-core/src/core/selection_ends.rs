@@ -15,7 +15,7 @@
 //! scroll views cull their content: a copy and the reported text take the
 //! rest from here ([`Core::area_texts`]).
 
-use std::sync::Arc;
+use std::{ops::ControlFlow, sync::Arc};
 
 use super::{Core, Key, Kind, LeafContext, NO_KEY};
 use crate::{
@@ -23,11 +23,21 @@ use crate::{
     geometry::{Bounds, Point, Points, point},
     ops::NodeId,
     selection::{
-        ALL, AreaTexts, END_FIELDS, ITEM_FIELDS, ListItemKey, ListedText, Reach, SelectionModel,
-        SelectionTexts, TextPosition, TextTree, copy_offset, list_texts,
+        AreaTexts, END_FIELDS, ITEM_FIELDS, ListItemKey, ListedText, Reach, SelectionModel,
+        SelectionTexts, TextPosition, TextTree, copy_offset, list_texts, reported_reach,
     },
     text::TextEngine,
 };
+
+/// The whole text of a selectable view with everything selected, as last
+/// reported ([`Core::complete_selection`]).
+pub(super) struct AllSelected {
+    area: NodeId,
+    /// [`Core::cull_epoch`] then: any change of the page moves it, and a
+    /// scroll does not.
+    epoch: u64,
+    text: String,
+}
 
 /// The core's nodes as the views a backend lists texts from: what the
 /// platforms hide, or show elsewhere than in their parent (an overlay, a
@@ -147,24 +157,153 @@ impl<M: TextEngine> Core<M> {
         AreaTexts { listed, continues }
     }
 
-    /// Every text of selectable view `area` when its platform lacks some:
-    /// texts far from the viewport have no native view (`cull.rs`), and a
-    /// copy made of the mounted ones would leave them out. `None` when all
-    /// are mounted, or a [document](crate::selection::SelectionDocument)
-    /// has the area's lines. The rows of a virtual list that are not
-    /// rendered are no texts yet, and are left out.
+    /// Every text of selectable view `area` when a selection of `reach`
+    /// takes some its platform lacks: texts far from the viewport have no
+    /// native view (`cull.rs`), and a copy made of the mounted ones would
+    /// leave them out. `None` when the platform has all it takes (only the
+    /// nodes between its ends are looked at, so that a small selection costs
+    /// the same on a long page), or a
+    /// [document](crate::selection::SelectionDocument) has the area's lines.
+    /// The rows of a virtual list that are not rendered are no texts yet,
+    /// and are left out.
     #[doc(hidden)]
-    pub fn area_texts(&self, area: NodeId) -> Option<AreaTexts> {
+    pub fn area_texts(&self, area: NodeId, reach: Reach) -> Option<AreaTexts> {
         let key = self.key(area).ok()?;
         let props = self.nodes[key as usize].props.as_ref();
         if props.is_some_and(|p| p.selection_document.is_some()) {
             return None;
         }
-        let listed = list_texts(&Nodes(self), &key);
-        listed
-            .iter()
-            .any(|t| !self.nodes[t.view as usize].created)
-            .then(|| self.texts_in(listed))
+        self.lacks_texts(key, reach)
+            .then(|| self.texts_in(list_texts(&Nodes(self), &key)))
+    }
+
+    /// Whether a text of `area` that a selection of `reach` takes has no
+    /// native view.
+    fn lacks_texts(&self, area: Key, reach: Reach) -> bool {
+        if self.culling.is_empty() {
+            return false;
+        }
+        let nodes = Nodes(self);
+        self.walk_reach(area, reach, &mut |key| {
+            if nodes.hidden(&key) {
+                return ControlFlow::Continue(false);
+            }
+            let node = &self.nodes[key as usize];
+            // One kept out (`selectable={false}`) is in no copy.
+            if node.kind == Kind::Text
+                && !node.created
+                && nodes
+                    .text(&key)
+                    .is_some_and(|(text, _)| text.selectable != Some(false))
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(true)
+        })
+        .is_break()
+    }
+
+    /// Visits the nodes of `area` that a selection of `reach` takes, a view
+    /// before what it holds, until `visit` breaks; it answers whether to go
+    /// on into the view's children. Nothing when an end is not in the area.
+    ///
+    /// Between two ends go the children between the branches they are in, by
+    /// their order in the tree; of a virtual list, whose cells are in no
+    /// order, all the cells.
+    fn walk_reach(
+        &self,
+        area: Key,
+        reach: Reach,
+        visit: &mut impl FnMut(Key) -> ControlFlow<(), bool>,
+    ) -> ControlFlow<()> {
+        let Reach::Between(ends) = reach else {
+            return self.walk_from(area, visit);
+        };
+        // From each end up to the area.
+        let path = |end: u64| {
+            let mut key = self.key(NodeId::try_from(end).ok()?).ok()?;
+            let mut path = vec![key];
+            while key != area {
+                key = self.nodes[key as usize].parent;
+                if key == NO_KEY {
+                    return None;
+                }
+                path.push(key);
+            }
+            Some(path)
+        };
+        let [Some(mut a), Some(mut b)] = ends.map(path) else {
+            return ControlFlow::Continue(());
+        };
+        let mut around = area;
+        while let (Some(&x), Some(&y)) = (a.last(), b.last())
+            && x == y
+        {
+            around = x;
+            a.pop();
+            b.pop();
+        }
+        let (Some(&x), Some(&y)) = (a.last(), b.last()) else {
+            // One text, or a text and a view around it.
+            return self.walk_from(around, visit);
+        };
+        let place = |parent: Key, child: Key| {
+            let children = &self.nodes[parent as usize].children;
+            children.iter().position(|&c| c == child).unwrap_or(0)
+        };
+        let (mut i, mut j) = (place(around, x), place(around, y));
+        if i > j {
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut i, &mut j);
+        }
+        // The children of `parent` in `range`, or all of a list's.
+        let siblings =
+            |parent: Key,
+             range: std::ops::Range<usize>,
+             visit: &mut dyn FnMut(Key) -> ControlFlow<(), bool>| {
+                let node = &self.nodes[parent as usize];
+                let range = match node.list {
+                    Some(_) => 0..node.children.len(),
+                    None => range,
+                };
+                for &child in &node.children[range] {
+                    let child_node = &self.nodes[child as usize];
+                    if !child_node.is_overlay() && !child_node.kind.is_root() {
+                        self.walk_from(child, &mut |key| visit(key))?;
+                    }
+                }
+                ControlFlow::Continue(())
+            };
+        self.walk_from(a[0], visit)?;
+        for step in a.windows(2) {
+            let from = place(step[1], step[0]) + 1;
+            let to = self.nodes[step[1] as usize].children.len();
+            siblings(step[1], from..to, visit)?;
+        }
+        siblings(around, i + 1..j, visit)?;
+        for step in b.windows(2).rev() {
+            siblings(step[1], 0..place(step[1], step[0]), visit)?;
+        }
+        self.walk_from(b[0], visit)
+    }
+
+    /// [`Self::walk_reach`] of all of `root`'s subtree, in document order.
+    fn walk_from(
+        &self,
+        root: Key,
+        visit: &mut impl FnMut(Key) -> ControlFlow<(), bool>,
+    ) -> ControlFlow<()> {
+        let mut stack = vec![root];
+        while let Some(key) = stack.pop() {
+            if visit(key)? {
+                let children = self.nodes[key as usize].children.iter().rev();
+                stack.extend(children.filter(|&&child| {
+                    let child = &self.nodes[child as usize];
+                    !child.is_overlay() && !child.kind.is_root()
+                }));
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     /// Whether some content may have no native view for being far from its
@@ -188,26 +327,13 @@ impl<M: TextEngine> Core<M> {
             return false;
         };
         let mut rows = Vec::new();
-        // How many of the two ends the walk, in document order, passed.
-        let mut passed = 0;
-        let mut stack = vec![area];
-        while let Some(key) = stack.pop() {
-            let node = &self.nodes[key as usize];
-            if let Reach::Between(ends) = reach {
-                passed += ends.iter().filter(|&&e| e == u64::from(node.id)).count();
-                if passed == ends.len() {
-                    break;
-                }
-            }
-            if !node.placeholder {
-                stack.extend(node.children.iter().rev());
-            } else if reach == Reach::All || passed > 0 {
+        let _ = self.walk_reach(area, reach, &mut |key| {
+            let waits = self.nodes[key as usize].placeholder;
+            if waits {
                 rows.push(key);
             }
-        }
-        if matches!(reach, Reach::Between(ends) if passed < ends.len()) {
-            return false;
-        }
+            ControlFlow::Continue(!waits)
+        });
         for &row in &rows {
             self.ask_row(row);
         }
@@ -216,42 +342,64 @@ impl<M: TextEngine> Core<M> {
 
     /// Completes the `text` and `start` of selectable view `area`'s
     /// `onSelectionChange`, which its platform made of the mounted texts,
-    /// when others of the area are selected too ([`Core::area_texts`]).
-    /// The engine calls it before [`Core::name_selection_ends`].
+    /// when it takes others too ([`Core::area_texts`]). The engine calls it
+    /// before [`Core::name_selection_ends`].
+    ///
+    /// With everything selected a platform reports each scroll, which mounts
+    /// other texts: the whole text is made again only once the page changed.
     #[doc(hidden)]
-    pub fn complete_selection(&self, area: NodeId, payload: &mut EventPayload) {
+    pub fn complete_selection(&mut self, area: NodeId, payload: &mut EventPayload) {
+        let Some(reach) = reported_reach(payload) else {
+            return;
+        };
         let EventPayload::Map(fields) = payload else {
             return;
         };
         let [Some((anchor, from)), Some((focus, to))] = end_nodes(fields) else {
             return;
         };
-        let Some(texts) = self.area_texts(area) else {
+        let mut set = |mut text: String, at: u32| {
+            for (key, value) in fields.iter_mut() {
+                match *key {
+                    "text" => *value = PayloadValue::Str(std::mem::take(&mut text)),
+                    "start" => *value = PayloadValue::Number(f64::from(at)),
+                    _ => {}
+                }
+            }
+        };
+        if reach == Reach::All
+            && let Some(all) = &self.all_selected
+            && (all.area, all.epoch) == (area, self.cull_epoch)
+        {
+            set(all.text.clone(), 0);
+            return;
+        }
+        self.all_selected = None;
+        let Some(texts) = self.area_texts(area, reach) else {
             return;
         };
         let mut model = SelectionModel::new();
-        if to == ALL {
+        if reach == Reach::All {
             model.select_all(&texts);
-        } else {
-            let at = |node| texts.listed.iter().position(|t| t.view == node);
-            let (Some(anchor), Some(focus)) = (at(anchor), at(focus)) else {
-                return;
-            };
-            model.select_range(
-                &texts,
-                TextPosition::new(anchor, from),
-                TextPosition::new(focus, to),
-            );
+            let text = model.text(&texts);
+            set(text.clone(), 0);
+            self.all_selected = Some(Box::new(AllSelected {
+                area,
+                epoch: self.cull_epoch,
+                text,
+            }));
+            return;
         }
-        for (key, value) in fields {
-            match *key {
-                "text" => *value = PayloadValue::Str(model.text(&texts)),
-                "start" => {
-                    *value = PayloadValue::Number(f64::from(model.start_offset(&texts)));
-                }
-                _ => {}
-            }
-        }
+        let at = |node| texts.listed.iter().position(|t| t.view == node);
+        let (Some(anchor), Some(focus)) = (at(anchor), at(focus)) else {
+            return;
+        };
+        model.select_range(
+            &texts,
+            TextPosition::new(anchor, from),
+            TextPosition::new(focus, to),
+        );
+        set(model.text(&texts), model.start_offset(&texts));
     }
 
     /// The list item around text node `text` that names a selection's end

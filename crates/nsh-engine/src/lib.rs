@@ -2220,7 +2220,7 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 /// once): a task that keeps waking itself leaves the engine busy.
 const MAX_FLUSH_ROUNDS: usize = 64;
 
-/// How long a copy waits for the engine ([`EngineControl::selection_copy`]).
+/// How long a copy waits for the engine ([`SelectionAnswer::copy`]).
 #[cfg(not(target_arch = "wasm32"))]
 const AREA_TEXTS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -2228,8 +2228,41 @@ const AREA_TEXTS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis
 /// fails to render waits for good.
 const AREA_ROW_ROUNDS: u32 = 8;
 
-/// Where the answer of a [`Message::AreaTexts`] goes.
-type AreaReply = std::sync::mpsc::Sender<Option<AreaTexts>>;
+/// What takes the answer of a [`Message::AreaTexts`], on the engine's
+/// thread.
+type AreaReply = Box<dyn FnOnce(Option<AreaTexts>) + Send>;
+
+/// The texts of a selection the platform has no view for, on their way from
+/// the engine ([`EngineControl::ask_selection`]).
+#[doc(hidden)]
+#[must_use]
+pub struct SelectionAnswer {
+    #[cfg(not(target_arch = "wasm32"))]
+    texts: std::sync::mpsc::Receiver<Option<AreaTexts>>,
+}
+
+impl SelectionAnswer {
+    /// The copy, as text and HTML, of selection `model`. `None` when the
+    /// platform has a view for all of it and its own copy is whole, or when
+    /// the engine did not answer within [`AREA_TEXTS_TIMEOUT`]: the
+    /// platform's thread waits for it here.
+    pub fn copy(
+        self,
+        model: &nsh_core::selection::SelectionModel,
+    ) -> Option<(String, Option<String>)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        match self.texts.recv_timeout(AREA_TEXTS_TIMEOUT) {
+            Ok(texts) => return model.copy_in(&texts?),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => log::warn!(
+                "the app was busy: only the part of the selection near the viewport is copied"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = model;
+        None
+    }
+}
 
 /// What waits for the rows of a selectable view that are selected to be
 /// rendered ([`nsh_core::Core::ask_area_rows`]).
@@ -2257,8 +2290,8 @@ enum Message {
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
     /// All the texts of a selectable view, for a copy, once the rows the
-    /// selection takes are rendered. Without a reply it only renders them.
-    AreaTexts(NodeId, Reach, Option<AreaReply>),
+    /// selection takes are rendered.
+    AreaTexts(NodeId, Reach, AreaReply),
     /// Rows asked for a selection may be rendered now ([`AreaWaits`]).
     AreaRows,
     ContentCulling(bool),
@@ -2613,48 +2646,51 @@ impl EngineControl {
         let _ = self.tx.send(Message::Kept(nodes));
     }
 
-    /// Everything in selectable view `area` was selected: the rows of its
-    /// `<Each>`s that wait to come near are rendered (their native views
-    /// still wait), so that a copy has their text
-    /// ([`Self::selection_copy`]).
-    #[doc(hidden)]
-    pub fn selected_all(&self, area: NodeId) {
-        let _ = self.tx.send(Message::AreaTexts(area, Reach::All, None));
-    }
-
-    /// The copy, as text and HTML, of selection `model` of selectable view
-    /// `area` when the platform has no view for some of its texts: scroll
-    /// views make those near their viewport only ([`Core::area_texts`]).
-    /// `None` when it has them all and makes the copy itself, or when the
-    /// engine did not answer within [`AREA_TEXTS_TIMEOUT`]: the platform's
-    /// thread waits for it here.
+    /// Asks for the texts that selection `model` of selectable view `area`
+    /// takes and the platform has no view for: scroll views make those near
+    /// their viewport only ([`Core::area_texts`]). The platform makes the
+    /// copy of the texts it has while the engine looks, then takes the
+    /// engine's when there is one ([`SelectionAnswer::copy`]). `None` when
+    /// the platform has every view.
     ///
     /// [`Core::area_texts`]: nsh_core::Core::area_texts
     #[doc(hidden)]
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn selection_copy(
+    pub fn ask_selection(
         &self,
         area: NodeId,
         model: &nsh_core::selection::SelectionModel,
-    ) -> Option<(String, Option<String>)> {
-        if !self.culls.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
+    ) -> Option<SelectionAnswer> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (reply, texts) = std::sync::mpsc::channel();
+            self.ask_selection_then(area, model, move |answer| {
+                let _ = reply.send(answer);
+            })
+            .then_some(SelectionAnswer { texts })
         }
-        let reach = model.reach()?;
-        let (reply, answer) = std::sync::mpsc::channel();
-        self.tx
-            .send(Message::AreaTexts(area, reach, Some(reply)))
-            .ok()?;
-        match answer.recv_timeout(AREA_TEXTS_TIMEOUT) {
-            Ok(texts) => model.copy_in(&texts?),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                log::warn!(
-                    "the app was busy: only the part of the selection near the viewport is copied"
-                );
-                None
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+        // The web's engine is on the thread that would wait.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (area, model);
+            None
         }
+    }
+
+    /// [`Self::ask_selection`] without waiting: `then` hears the answer on
+    /// the engine's thread. False when the platform has every view and `then`
+    /// never runs.
+    #[doc(hidden)]
+    pub fn ask_selection_then(
+        &self,
+        area: NodeId,
+        model: &nsh_core::selection::SelectionModel,
+        then: impl FnOnce(Option<AreaTexts>) + Send + 'static,
+    ) -> bool {
+        self.culls.load(std::sync::atomic::Ordering::Relaxed)
+            && model.reach().is_some_and(|reach| {
+                let message = Message::AreaTexts(area, reach, Box::new(then));
+                self.tx.send(message).is_ok()
+            })
     }
 
     /// Whether scroll views make the native views of their content as it
@@ -6936,8 +6972,8 @@ fn settle_area_waits<M: TextEngine>(script: Option<&Script>, state: &mut State<M
         state.area_waits.rounds += 1;
         return;
     }
-    for (area, _, reply) in std::mem::take(&mut state.area_waits.copies) {
-        let _ = reply.send(state.core.area_texts(area));
+    for (area, reach, reply) in std::mem::take(&mut state.area_waits.copies) {
+        reply(state.core.area_texts(area, reach));
     }
     for (area, payload) in std::mem::take(&mut state.area_waits.selections) {
         let message = Message::Event(area, EventKind::SelectionChange, payload, None);
@@ -7219,12 +7255,9 @@ fn handle_in_app_points<M: TextEngine>(
         }
         Message::KeyScrolled(id, key_move) => state.core.key_scrolled(id, key_move),
         Message::Kept(nodes) => state.core.set_kept(&nodes),
-        Message::AreaTexts(area, reach, reply) => match reply {
-            Some(reply) => state.area_waits.copies.push((area, reach, reply)),
-            None => {
-                state.core.ask_area_rows(area, reach);
-            }
-        },
+        Message::AreaTexts(area, reach, reply) => {
+            state.area_waits.copies.push((area, reach, reply));
+        }
         Message::AreaRows => {}
         Message::ContentCulling(enabled) => {
             state.core.set_content_culling(enabled);

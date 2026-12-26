@@ -510,7 +510,7 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeText<'local>(
 
 /// The copy of the selection of the area with view `id` of `host`, made by
 /// the engine when some of its texts have no view
-/// (`EngineControl::selection_copy`), else null.
+/// (`EngineControl::ask_selection`), else null.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeCopy(
     env: JNIEnv<'_>,
@@ -522,24 +522,10 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeCopy(
     // SAFETY: Java passes its live handles, on the UI thread.
     let (area, host) = unsafe { (area(handle), crate::host::host(host)) };
     host.control()
-        .and_then(|control| control.selection_copy(id as nsh_core::NodeId, &area.model))
+        .and_then(|control| control.ask_selection(id as nsh_core::NodeId, &area.model))
+        .and_then(|asked| asked.copy(&area.model))
         .and_then(|(text, _)| env.new_string(text).ok())
         .map_or(std::ptr::null_mut(), |s| s.into_raw())
-}
-
-/// Everything in the area with view `id` of `host` was selected
-/// (`EngineControl::selected_all`).
-#[unsafe(no_mangle)]
-extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeSelectedAll(
-    _: JNIEnv<'_>,
-    _: JClass<'_>,
-    host: jlong,
-    id: jint,
-) {
-    // SAFETY: Java passes its live handle.
-    if let Some(control) = unsafe { crate::host::host(host) }.control() {
-        control.selected_all(id as nsh_core::NodeId);
-    }
 }
 
 fn ints_array(env: &JNIEnv<'_>, values: &[jint]) -> jintArray {

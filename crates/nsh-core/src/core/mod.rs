@@ -2178,6 +2178,8 @@ pub struct Core<M: TextEngine> {
     culls_content: bool,
     /// The scroll views with culled views in their content (`cull.rs`).
     culling: Vec<Key>,
+    /// The text last reported of a view with everything selected.
+    all_selected: Option<Box<selection_ends::AllSelected>>,
     /// One of them scrolled, or culled a view, since they were looked at.
     cull_dirty: bool,
     /// Culled views were made in this round: their styles go out in

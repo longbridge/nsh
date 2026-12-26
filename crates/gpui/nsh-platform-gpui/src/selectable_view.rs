@@ -608,14 +608,9 @@ pub(crate) fn pointer(surface: &Rc<Surface>, kind: PointerKind, x: f32, y: f32) 
                 if !g.dragging {
                     return (false, None);
                 }
-                // Only Linux takes the text (`set_primary`): making it may
-                // wait for the engine.
-                let text = (!a.model.is_empty()).then(|| {
-                    cfg!(target_os = "linux")
-                        .then(|| copied(a))
-                        .flatten()
-                        .unwrap_or_default()
-                });
+                let text = (!a.model.is_empty())
+                    .then(|| AreaTexts::of(&a.area).map(|texts| a.model.text(&texts)))
+                    .flatten();
                 (true, text)
             });
             if ended_drag {
@@ -624,6 +619,8 @@ pub(crate) fn pointer(surface: &Rc<Surface>, kind: PointerKind, x: f32, y: f32) 
             match text {
                 Some(text) => {
                     set_primary(text);
+                    #[cfg(target_os = "linux")]
+                    complete_primary(key);
                     true
                 }
                 None => false,
@@ -642,6 +639,34 @@ fn set_primary(text: String) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = text;
+}
+
+/// Adds the texts with no view to the primary selection once the engine
+/// answers: the mouse's release does not wait for it.
+#[cfg(target_os = "linux")]
+fn complete_primary(key: u64) {
+    ACTIVE.with_borrow(|active| {
+        let (Some(a), Some(surface)) = (active.as_ref(), Surface::by_key(key)) else {
+            return;
+        };
+        let (area, reach) = (a.area.id(), a.model.reach());
+        surface.control(|c| {
+            c.ask_selection_then(area, &a.model, move |texts| {
+                let Some(texts) = texts else { return };
+                crate::rt::invoke(move || {
+                    // Unless something else was selected since.
+                    let whole = ACTIVE.with_borrow(|active| {
+                        let a = active.as_ref()?;
+                        (a.surface == key && a.area.id() == area && a.model.reach() == reach)
+                            .then(|| a.model.copy_in(&texts))?
+                    });
+                    if let Some((text, _)) = whole {
+                        set_primary(text);
+                    }
+                });
+            });
+        });
+    });
 }
 
 /// How a drag at `(x, y)` (root coordinates) scrolls the scroll views
@@ -816,22 +841,20 @@ fn select_all(surface: u64, area: &NshView) {
         if a.model.select_all(&texts) {
             highlight(&mut a.highlighted, &a.model, &texts);
         }
-        if let Some(surface) = Surface::by_key(surface) {
-            surface.control(|c| c.selected_all(area.id()));
-        }
     });
 }
 
 /// The selected text of `a`, as a copy gives it. The engine makes it when
-/// some of the area's texts have no view (`EngineControl::selection_copy`).
+/// some of the area's texts have no view (`EngineControl::ask_selection`).
 fn copied(a: &Active) -> Option<String> {
-    let mut copy = None;
+    let mut asked = None;
     if let Some(surface) = Surface::by_key(a.surface) {
-        surface.control(|c| copy = c.selection_copy(a.area.id(), &a.model));
+        surface.control(|c| asked = c.ask_selection(a.area.id(), &a.model));
     }
-    match copy {
+    let mounted = AreaTexts::of(&a.area).map(|texts| a.model.text(&texts));
+    match asked.and_then(|asked| asked.copy(&a.model)) {
         Some((text, _)) => Some(text),
-        None => Some(a.model.text(&AreaTexts::of(&a.area)?)),
+        None => mounted,
     }
 }
 
