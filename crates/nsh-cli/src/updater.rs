@@ -422,9 +422,7 @@ fn write_delta(
     bytes: &[u8],
     options: &ManifestOptions<'_>,
 ) -> anyhow::Result<Option<nsh_updater::Delta>> {
-    let scratch = std::env::temp_dir().join(format!("nsh-delta-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir_all(&scratch)?;
+    let scratch = crate::temp::dir("delta")?;
     let made = (|| -> anyhow::Result<_> {
         let old = unpack(previous, &scratch.join("old"))?;
         let mut base = Vec::new();
