@@ -294,24 +294,31 @@ pub(super) fn run() {
         });
     }
     with_page(6, |app, window| {
+        // The web view's focus and blur, in order.
+        let reports = |want: &[&str], when: &str| {
+            until(app, &format!("not {want:?}: {when}"), || {
+                let heard = HEARD.lock().unwrap();
+                let focus = heard.iter().filter(|h| *h == "focus" || *h == "blur");
+                focus.eq(want)
+            });
+        };
         until_focused(app, window, "web", "focus() on a focusable one");
-        until(app, "no focus was reported", || heard("focus"));
         type_key(app, window, "a", 0);
         until(app, "the page heard no key", || heard("a"));
-        assert!(!heard("blur"), "blurred while its page has the keyboard");
-        // AppKit moves the focus itself, as a click into a field does.
+        reports(&["focus"], "its page has the keyboard");
+        // AppKit moves the focus itself, as a click into a field does. The
+        // web view hears it, and its blur() leaves the field editing.
         let field = text_field(&window.contentView().unwrap()).expect("a field");
         assert!(window.makeFirstResponder(Some(&field)));
-        pump(app, 60);
+        reports(&["focus", "blur"], "a click into a field");
+        act(app, 2);
+        assert_eq!(focused(window), "field", "blur() while a field edits");
         act(app, 1);
-        until_focused(app, window, "web", "focus() after a click into a field");
-        assert_eq!(
-            *HEARD.lock().unwrap(),
-            ["loaded", "focus", "a", "blur", "focus"]
-        );
+        until_focused(app, window, "web", "focus() after the click");
+        reports(&["focus", "blur", "focus"], "focus() after the click");
         act(app, 2);
         until_focused(app, window, "root", "blur() on a focusable one");
-        until(app, "no blur was reported", || heard("blur"));
+        reports(&["focus", "blur", "focus", "blur"], "blur()");
         act(app, 4);
         act(app, 1);
         assert_eq!(focused(window), "root", "focus() while not focusable");

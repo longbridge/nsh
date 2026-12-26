@@ -1873,16 +1873,20 @@ pub(crate) fn focus_page(
     let Some(window) = view.key_window() else {
         return;
     };
+    if crate::window::is_blocked(surface, Some(&root_in(surface, &window))) {
+        return;
+    }
+    let stop = is_key_stop(view);
     if crate::native::focused_web(surface, &window) == Some(view.id())
-        || crate::window::is_blocked(surface, Some(&root_in(surface, &window)))
+        && (!stop || crate::native::holds_focus(view))
     {
         return;
     }
-    if is_key_stop(view) {
+    if stop {
         // A `focusable` web view is a stop of its own: it has NSH's focus
         // (`focus:`, `onFocus`) while its page has the keyboard. AppKit may
-        // have moved that on by itself (a click into a field): the blur of
-        // a focus it had before comes first.
+        // have moved that on by itself (a click into another page): the
+        // blur of a focus it had before comes first.
         let now = crate::popup::focus_window(&window)
             .firstResponder()
             .and_then(|r| r.downcast::<objc2_app_kit::NSView>().ok());
