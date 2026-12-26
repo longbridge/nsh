@@ -1328,6 +1328,8 @@ Things that were found the hard way. Read the section of the area you change bef
   `cliclick` over a hidden title bar, macOS 26.6). Moving the window from a loop instead, one `setFrameOrigin:` per
   event (#2295), trails the pointer, as the app sets every frame. `input::window_press` keeps the press and lets
   AppKit deliver its drags, as GPUI's `start_window_move` does.
+  Non-activating panels move this way too, with another app in front as well (macOS 27.2), also when `isMovable` is
+  false. Above the menu bar's level (`aboveDock`) the window server lets any window go over the menu bar.
 
 - **A view's display link follows the window to another screen but keeps the frame rates it was asked for**: one
   resumed while the window was on a 60 Hz screen (range 60–60) and kept running by a looping animation or the
