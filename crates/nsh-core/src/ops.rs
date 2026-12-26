@@ -4246,11 +4246,12 @@ pub enum Prop {
     /// system's suggestions. Unset follows `autoCorrect` on Android, Windows,
     /// the web and macOS multiline fields, stays on by default on iOS, and
     /// keeps AppKit's own state on macOS single-line fields. Linux ignores it
-    /// and resolves to `autoCorrect`; GTK draws no underline. Passwords and
-    /// read-only Windows fields never check. On Android, spelling on with
-    /// `autoCorrect` off keeps keyboard suggestions and stops automatic
-    /// correction; spelling off also stops automatic correction. On Windows,
-    /// spelling off also stops automatic replacement.
+    /// and draws no underline. Passwords and read-only Windows fields never
+    /// check. On Android, spelling off turns keyboard suggestions off and
+    /// keyboards normally stop automatic correction with them; spelling on
+    /// with `autoCorrect` off keeps suggestions and does not request automatic
+    /// correction, though some keyboards may still correct multiline fields.
+    /// On Windows, spelling off also stops automatic replacement.
     #[prop(js = "spellCheck", on = INPUT)]
     SpellCheck(Option<bool>),
     /// `multiline`: several lines; return inserts a line break.
