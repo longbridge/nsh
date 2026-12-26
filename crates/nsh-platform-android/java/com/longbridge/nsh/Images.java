@@ -519,7 +519,8 @@ final class Images {
                     // First: bytes written in between are then found to be newer.
                     if (isFile(uri)) started.stamp = stamp(uri);
                     bytes = read(uri, started, handle);
-                } catch (Exception e) {
+                } catch (Exception | OutOfMemoryError e) {
+                    // Out of memory as well: a download left in `downloads` keeps its waiters and all later ones waiting.
                     error = String.valueOf(e);
                 } finally {
                     if (handle != 0) Native.release(handle);
@@ -566,16 +567,15 @@ final class Images {
                         main.post(() -> info.done(size[2], size[3], null));
                         return;
                     }
+                    int[] pixels = bitmapSize(bytes);
+                    main.post(() -> {
+                        if (pixels != null) info.done(pixels[0], pixels[1], null);
+                        else info.done(0, 0, "cannot read the size of " + uri);
+                    });
                 } catch (Throwable e) {
                     String error = String.valueOf(e);
                     main.post(() -> info.done(0, 0, error));
-                    return;
                 }
-                int[] pixels = bitmapSize(bytes);
-                main.post(() -> {
-                    if (pixels != null) info.done(pixels[0], pixels[1], null);
-                    else info.done(0, 0, "cannot read the size of " + uri);
-                });
             });
             return;
         }
@@ -589,7 +589,7 @@ final class Images {
             String error = null;
             try {
                 image = maybeSvg(bytes) ? decodeSvg(bytes, svgPx, blurPx) : null;
-                if (image == null && animated(bytes)) image = decodeAnimated(bytes, maxPx, coverWidth, coverHeight);
+                if (image == null && ImageBytes.animated(bytes)) image = decodeAnimated(bytes, maxPx, coverWidth, coverHeight);
                 if (image == null) image = decode(bytes, maxPx, coverWidth, coverHeight, blurPx);
                 if (image == null) error = "cannot decode " + uri;
             } catch (Exception | OutOfMemoryError e) {
@@ -658,27 +658,6 @@ final class Images {
         Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(pixels));
         return bitmap;
-    }
-
-    /** GIF, animated WebP (VP8X with the animation flag) or APNG (acTL). */
-    private static boolean animated(byte[] b) {
-        if (b.length > 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F') return true;
-        if (b.length > 21 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
-                && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P'
-                && b[12] == 'V' && b[13] == 'P' && b[14] == '8' && b[15] == 'X') {
-            return (b[20] & 0x02) != 0;
-        }
-        if (b.length > 8 && (b[0] & 0xff) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') {
-            // acTL comes before the first IDAT.
-            for (int i = 8; i + 8 < b.length; ) {
-                int length = ((b[i] & 0xff) << 24) | ((b[i + 1] & 0xff) << 16) | ((b[i + 2] & 0xff) << 8) | (b[i + 3] & 0xff);
-                String type = new String(b, i + 4, 4, java.nio.charset.StandardCharsets.US_ASCII);
-                if (type.equals("acTL")) return true;
-                if (type.equals("IDAT") || length < 0) return false;
-                i += 12 + length;
-            }
-        }
-        return false;
     }
 
     /**
@@ -970,20 +949,14 @@ final class Images {
                     throw new java.io.IOException("HTTP " + status);
                 }
                 long total = Math.max(0, c.getContentLengthLong());
-                InputStream in = c.getInputStream();
-                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(total > 0 ? (int) Math.min(total, 1 << 26) : 1 << 16);
-                byte[] buffer = new byte[1 << 15];
-                long last = 0;
-                for (int n; (n = in.read(buffer)) > 0; ) {
-                    out.write(buffer, 0, n);
+                long[] last = {0};
+                byte[] bytes = ImageBytes.read(c.getInputStream(), ImageBytes.MAX_BYTES, total, loaded -> {
                     long now = android.os.SystemClock.uptimeMillis();
-                    long loaded = out.size();
-                    if (now - last >= PROGRESS_INTERVAL || loaded == total) {
-                        last = now;
+                    if (now - last[0] >= PROGRESS_INTERVAL || loaded == total) {
+                        last[0] = now;
                         main.post(() -> progress(download, loaded, total));
                     }
-                }
-                byte[] bytes = out.toByteArray();
+                });
                 if (disk != null) disk.complete(handle, uri, status, cacheHeaders(c), bytes, hops);
                 return bytes;
             } finally {
@@ -1003,11 +976,12 @@ final class Images {
             android.net.Uri item = android.net.Uri.parse(uri).buildUpon().scheme("content").authority("media").build();
             try (InputStream in = resolver.openInputStream(item)) {
                 if (in == null) throw new java.io.FileNotFoundException(uri);
-                return Net.readAll(in);
+                return ImageBytes.read(in, ImageBytes.MAX_BYTES, 0, read -> {});
             }
         }
-        try (InputStream in = new FileInputStream(filePath(uri))) {
-            return Net.readAll(in);
+        java.io.File file = new java.io.File(filePath(uri));
+        try (InputStream in = new FileInputStream(file)) {
+            return ImageBytes.read(in, ImageBytes.MAX_BYTES, file.length(), read -> {});
         }
     }
 

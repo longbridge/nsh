@@ -613,7 +613,7 @@ view()
 | Option | Rust | Description |
 |---|---|---|
 | `inputRange` | the input slice | Increasing input stops. |
-| `outputRange` | the output slice, or `AnimationOutput` | One output per stop: numbers, colors (`"#rrggbb"`, `"rgba(…)"`, named) or angles (`"45deg"`, `"1rad"`). |
+| `outputRange` | the output slice, or `AnimationOutput` | One output per stop: numbers, colors (`"#rrggbb"`, `"rgba(…)"`, named) or angles (`"45deg"`, `"1rad"`). Colors mix with premultiplied alpha, as in CSS: a fade to `"transparent"` keeps its hue. |
 | `extrapolate` | `Interpolation::extrapolate(Extrapolate::Extend)` | Outside the input range: `"clamp"` (default), `"extend"` (continue the end segments) or `"identity"` (pass the input through). |
 | `extrapolateLeft`, `extrapolateRight` | `extrapolate_left`, `extrapolate_right` | The same, for one side. |
 | `easing` | `easing` | Shapes each segment. |

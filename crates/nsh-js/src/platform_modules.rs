@@ -590,6 +590,9 @@ fn names(cx: *mut JsContext, spec: JsValue, key: &CStr) -> Option<Vec<String>> {
             return Some(out);
         }
         let list = qjs::JS_GetPropertyStr(cx, spec, key.as_ptr());
+        if qjs::JS_IsException(list) {
+            return None;
+        }
         if qjs::JS_IsArray(list) {
             // Read natively: a sparse array is as long as it says.
             let Some(len) = dom::checked_len(cx, list) else {
@@ -598,6 +601,10 @@ fn names(cx: *mut JsContext, spec: JsValue, key: &CStr) -> Option<Vec<String>> {
             };
             for i in 0..len {
                 let v = qjs::JS_GetPropertyUint32(cx, list, i);
+                if qjs::JS_IsException(v) {
+                    qjs::JS_FreeValue(cx, list);
+                    return None;
+                }
                 if let Some(s) = dom::string_arg(cx, v) {
                     out.push(s);
                 }
