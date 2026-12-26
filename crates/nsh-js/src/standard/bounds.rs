@@ -820,12 +820,14 @@ mod tests {
                 }
               }
             }
-            // A `length` that says one element more than there are.
-            for (const [name, fill] of Object.entries(functions)) {
-              const all = new Uint8Array(96);
-              const target = Object.defineProperty(all.subarray(0, 64), 'length', { value: 65 });
-              expectedCalls++;
-              fill(target, () => { calls++; is(`${name} longer`, `${written(all)} ${all[64]}`, '110 0'); });
+            // A `length` and a `byteOffset` of the app's own.
+            for (const own of [{ length: { value: 65 } }, { length: { value: 65 }, byteOffset: { value: 32 } }]) {
+              for (const [name, fill] of Object.entries(functions)) {
+                const all = new Uint8Array(128);
+                const target = Object.defineProperties(all.subarray(0, 64), own);
+                expectedCalls++;
+                fill(target, () => { calls++; is(`${name} ${Object.keys(own)}`, written(all), '1100'); });
+              }
             }
             for (const [f, expected] of [
               [() => randomFillSync(view(0, 17)), range],
