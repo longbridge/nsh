@@ -1373,7 +1373,10 @@ fn svg_safety_references_in_a_document_are_limited() {
     let docs = [
         format!(r#"{OPEN}<g id="a" a="url{hashes}"/></svg>"#),
         format!(r#"{OPEN}<g id="a" a="url{distinct}"/></svg>"#),
-        format!("{OPEN}<style>a{{b:url{distinct}}}</style></svg>"),
+        format!(
+            "{OPEN}<style>a{{b:{}}}</style></svg>",
+            distinct.replace('#', "url(#")
+        ),
         format!(r##"{OPEN}{}</svg>"##, r##"<use href="#a"/>"##.repeat(many)),
         format!(
             r##"{OPEN}<g mask="url(#a)"/>{}</svg>"##,
@@ -1404,6 +1407,23 @@ fn svg_safety_references_in_a_document_are_limited() {
         .collect();
     for content in [format!(r#"<path id="p"/>{point}"#), clips] {
         assert!(!is_deep(&format!("{OPEN}{content}</svg>")));
+    }
+}
+
+/// The colors of a stylesheet are no references, but a `#` may follow what usvg
+/// skips after the parenthesis of one.
+#[test]
+fn svg_safety_references_of_a_stylesheet_are_followed() {
+    let doc = |value: &str| {
+        format!(
+            r##"{OPEN}<style>a{{fill:#abc;mask:{value}}}</style><mask id="m">{}</mask></svg>"##,
+            "<g>".repeat(30) + &"</g>".repeat(30)
+        )
+    };
+    let none = nesting(&doc("none")).levels;
+    assert_eq!(nesting(&doc("url(m);stroke:#m")).levels, none);
+    for value in ["url(#m)", "url( '#m')", "url(\n\"\t#m\")", "url(  #m  )"] {
+        assert!(nesting(&doc(value)).levels > none, "{value}");
     }
 }
 
