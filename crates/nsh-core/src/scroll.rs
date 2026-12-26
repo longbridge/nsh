@@ -2694,6 +2694,10 @@ pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
 
 /// Room kept around a view scrolled into view.
 const REVEAL_MARGIN: f32 = 16.0;
+/// How much longer than the viewport a span may be and still count as one
+/// that fits: at a width that is no round number, a page of a pager comes out
+/// a hair longer than the pager.
+const ROUNDING: f32 = 0.5;
 
 /// How far a scroll view must move along an axis so that the span
 /// `[start, end)` (viewport coordinates) shows in `[0, viewport)`, with
@@ -2715,10 +2719,10 @@ pub fn reveal_focus_delta(start: Points, end: Points, viewport: Points) -> Point
 fn reveal_by(start: f32, end: f32, viewport: f32) -> f32 {
     let mut margin = REVEAL_MARGIN.min(viewport / 4.0);
     let room = viewport - (end - start);
-    if room >= 0.0 {
+    if room > -ROUNDING {
         // A span that fits shows whole: one as long as the viewport (a page
         // of a pager) has no margin.
-        margin = margin.min(room / 2.0);
+        margin = margin.min(room.max(0.0) / 2.0);
     }
     if start < margin {
         start - margin
@@ -2730,7 +2734,7 @@ fn reveal_by(start: f32, end: f32, viewport: f32) -> f32 {
 }
 
 fn reveal_focus_by(start: f32, end: f32, viewport: f32) -> f32 {
-    if end - start > viewport && end > 0.0 && start < viewport {
+    if end - start > viewport + ROUNDING && end > 0.0 && start < viewport {
         0.0
     } else {
         reveal_by(start, end, viewport)
@@ -3555,6 +3559,11 @@ mod tests {
         assert_eq!(reveal_focus_by(400.0, 800.0, 400.0), 400.0);
         assert_eq!(reveal_focus_by(-150.0, 250.0, 400.0), -150.0);
         assert_eq!(reveal_focus_by(0.0, 400.0, 400.0), 0.0);
+        // Also one whose length is rounded up, the third page of a pager a
+        // third of 1280 points wide.
+        let (width, start) = (1280.0_f32 / 3.0, 2560.0 / 3.0);
+        assert!(start + width - start > width);
+        assert_eq!(reveal_focus_by(start, start + width, width), start);
         assert_eq!(
             reveal_focus_delta(Points(200.0), Points(900.0), Points(400.0)),
             Points(0.0)
