@@ -2674,9 +2674,9 @@ cargo test -p nsh-core --release bench_ticking_labels -- --ignored --nocapture
 
 ## Plain lines of text (Android)
 
-A text in one style that fits its box on one line, or is cut off with an ellipsis at the end of its only line, is a
-`TextLayouts.PlainLine`: measured once and drawn with one `Canvas.drawText`, without spans, `PrecomputedText` or
-`StaticLayout`. Only Java changes: the ops and mount items of a commit are the same.
+A short text in one style with no place to break that fits its box, or one that is cut off with an ellipsis at the end
+of its only line, is a `TextLayouts.PlainLine`: measured once and drawn with one `Canvas.drawText`, without spans,
+`PrecomputedText` or `StaticLayout`. Only Java changes: the ops and mount items of a commit are the same.
 
 Against `e6082ad2b`, 2026-12-26, release runtime, in an app that is not debuggable (a debuggable one takes about 1.9
 times as long on the Redmi, in one run) and is compiled ahead of time (`cmd package compile -m speed`), in turn with
@@ -2692,7 +2692,9 @@ of 240 texts:
 | Names of 14 characters, cut off | 34.2 | −6.9 (−20%) | −8.4 to −5.4 | 98.1 | −44.2 (−45%) | −45.8 to −42.7 |
 | Names of 20 characters, cut off | 34.7 | −7.9 (−23%) | −9.2 to −6.6 | 101.2 | −46.6 (−46%) | −48.9 to −44.2 |
 | Names of 14 characters, on two lines | 35.0 | +0.4 (+1%) | −0.7 to 1.5 | 135.4 | −0.8 (−0.6%) | −3.7 to 2.2 |
-| Texts of about 45 characters, on two lines | 49.0 | −0.0 (−0.0%) | −1.3 to 1.3 | 166.8 | −0.8 (−0.5%) | −4.2 to 2.5 |
+| Texts of about 45 characters, on two lines | 49.0 | 0.0 (0%) | −1.3 to 1.3 | 166.8 | −0.8 (−0.5%) | −4.2 to 2.5 |
+
+The cards on the Honor, measured alone in 80 more runs: 0.0 ms (−0.7 to 0.7).
 
 A text that a plain line cannot cut keeps the path it had when it is longer than `PLAIN_EMS` or has a place to break
 (`TextLayouts.wraps`): both pages on two lines run the code of `main`. As plain lines they would be prepared again on
