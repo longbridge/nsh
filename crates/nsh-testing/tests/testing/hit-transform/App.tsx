@@ -57,6 +57,18 @@ function App() {
       <View style={box(290, 490, 120, 60)}>
         <Text>Where shifted was</Text>
       </View>
+      {/* A target slid half out from under a view, its middle clear. */}
+      <View
+        style={{ ...box(10, 600, 120, 44), transform: [{ translateX: 50 }] }}
+        onAuxClick={(e) =>
+          pressed.set(`${e.button} at ${e.position.x} ${e.position.y} on the page at ${e.pagePosition.x} ${e.pagePosition.y}`)
+        }
+      >
+        <Text>Slid</Text>
+      </View>
+      <View style={box(0, 590, 110, 64)}>
+        <Text>Slid from under</Text>
+      </View>
       {/* A push drawer: its rows, then the content an animation pushes
           aside, with a scrim over all of it. */}
       <View style={box(0, 360, 60, 44)} onPress={() => pressed.set("near row")}>

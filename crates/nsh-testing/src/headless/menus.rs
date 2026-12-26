@@ -169,11 +169,18 @@ impl Headless {
                 .screen
                 .point_in_root(target, at)
                 .unwrap_or(bounds.origin + at),
-            // The part of the view that is visible, as a press lands.
-            None => match visible {
-                Some(visible) if !visible.contains(&bounds.center()) => visible.center(),
-                _ => bounds.center(),
-            },
+            // The middle of the view where it is drawn, or of the part of it
+            // that is visible, as a press lands.
+            None => {
+                let middle = self
+                    .screen
+                    .drawn_center(target)
+                    .unwrap_or_else(|| bounds.center());
+                match visible {
+                    Some(visible) if !visible.contains(&middle) => visible.center(),
+                    _ => middle,
+                }
+            }
         };
         // What is drawn over it there takes the click, as it takes a press.
         if (at.is_some() || visible.is_some() || bounds.is_empty())
@@ -194,16 +201,8 @@ impl Headless {
             false
         };
         for id in self.screen.mouse_up_targets(target) {
-            let origin = self
-                .screen
-                .bounds_in_root(id)
-                .map_or(Default::default(), |b| b.origin);
-            let event = MouseEvent::released(
-                point(page.x - origin.x, page.y - origin.y),
-                page,
-                self.held,
-                button,
-            );
+            let inside = self.screen.local_point(id, page).unwrap_or_default();
+            let event = MouseEvent::released(inside, page, self.held, button);
             self.send(id, EventKind::MouseUp, EventPayload::Mouse(event));
         }
         if !consumed
@@ -212,17 +211,9 @@ impl Headless {
         {
             let sequence = nsh_core::input::next_aux_sequence();
             for id in self.screen.aux_click_targets(target) {
-                let origin = self
-                    .screen
-                    .bounds_in_root(id)
-                    .map_or(Default::default(), |b| b.origin);
-                let event = nsh_core::AuxClickEvent::new(
-                    point(page.x - origin.x, page.y - origin.y),
-                    page,
-                    self.held,
-                    aux,
-                )
-                .with_press_target(sequence, target);
+                let inside = self.screen.local_point(id, page).unwrap_or_default();
+                let event = nsh_core::AuxClickEvent::new(inside, page, self.held, aux)
+                    .with_press_target(sequence, target);
                 self.send(id, EventKind::AuxClick, EventPayload::AuxClick(event));
             }
         }
