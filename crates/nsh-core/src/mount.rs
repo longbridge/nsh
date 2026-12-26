@@ -849,17 +849,15 @@ impl InputConfig {
 
     /// Whether the config checks spelling for this field on `os`: `spellCheck`
     /// when set, else `autoCorrect`, except iOS where it is on by default.
-    /// Linux ignores `spellCheck` and resolves to `autoCorrect` (GTK draws no
-    /// underline). Passwords and Windows fields that cannot be edited never
-    /// check. macOS single-line fields use this result only when `spellCheck`
-    /// is set or the field is a password; otherwise they keep AppKit's own
-    /// field-editor state.
+    /// Passwords and Windows fields that cannot be edited never check. macOS
+    /// single-line fields use this result only when `spellCheck` is set or the
+    /// field is a password; otherwise they keep AppKit's own field-editor state.
+    #[doc(hidden)]
     pub fn checks_spelling(&self, os: Os) -> bool {
         if self.secure || self.visible_password() || (os == Os::Windows && !self.editable) {
             return false;
         }
         match os {
-            Os::Linux => self.auto_correct,
             Os::Ios => self.spell_check.unwrap_or(true),
             _ => self.spell_check.unwrap_or(self.auto_correct),
         }
@@ -1550,12 +1548,6 @@ mod tests {
                             "{name}: {os:?}, autoCorrect={auto_correct}, spellCheck={spell_check:?}"
                         );
                     }
-                    let linux = if password { false } else { auto_correct };
-                    assert_eq!(
-                        config.checks_spelling(Os::Linux),
-                        linux,
-                        "{name}: Linux resolves to autoCorrect (autoCorrect={auto_correct}, spellCheck={spell_check:?})"
-                    );
                     let ios = if password {
                         false
                     } else {
