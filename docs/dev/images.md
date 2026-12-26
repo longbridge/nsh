@@ -377,4 +377,4 @@
   most 2 MB, and another file is read only for a character none of them has. For a cluster its fonts have only the first
   character of (a letter with a mark, joined emoji), usvg tries every font with that character: up to 160 MB of files
   are read for that and for the small ones, and a document may do it some fifty times. Then the rest of the cluster is
-  left out.
+  left out. On Apple's systems, whose fonts are larger, these are 320, 8 and 352 MB.

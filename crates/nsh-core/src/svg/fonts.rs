@@ -42,18 +42,23 @@ const INDEX_THREAD: &str = "nsh-svg-fonts";
 /// How many bytes of font files a document may hold beside its largest one,
 /// and still ask for another: seven weights of a Chinese font. The largest
 /// does not count, as one emoji may need a file of more than this.
-const MAX_BYTES: usize = 128 << 20;
+///
+/// Apple's fonts are larger (PingFang 75 MB, Songti 64 MB, Korean 53 MB), and
+/// one document with all of them is nothing unusual.
+const MAX_BYTES: usize = if APPLE { 320 << 20 } else { 128 << 20 };
 
 /// How many bytes it may hold to look for the rest of a cluster (a mark on a
 /// letter, an emoji joined to another) whose first character it can draw.
 /// usvg does not tell what is missing, so any of the fonts with that first
 /// character may be the one.
-const MAX_CLUSTER_BYTES: usize = 160 << 20;
+const MAX_CLUSTER_BYTES: usize = MAX_BYTES + (32 << 20);
 
 /// The size of a file that may be read up to [`MAX_CLUSTER_BYTES`] too: most
 /// fonts without Chinese, Japanese or Korean. Text in one would otherwise be
-/// drawn with the Latin letters of a Chinese font.
-const SMALL_FILE: u64 = 2 << 20;
+/// drawn with the Latin letters of a Chinese font. Helvetica Neue is 4 MB.
+const SMALL_FILE: u64 = if APPLE { 8 << 20 } else { 2 << 20 };
+
+const APPLE: bool = cfg!(target_vendor = "apple");
 
 /// How many more fonts a document may try where [`USUAL_TRIES`] did not help.
 ///
@@ -599,7 +604,12 @@ mod tests {
     }
 
     fn wait_for_index(fonts: &Fonts) {
+        let start = std::time::Instant::now();
         while !lock(&fonts.known.searches).indexed {
+            assert!(
+                start.elapsed().as_secs() < 60,
+                "the index thread never finished"
+            );
             std::thread::yield_now();
         }
     }
@@ -1034,10 +1044,10 @@ mod tests {
         let other = db.faces().next().unwrap();
         for (bytes, largest, room) in [
             (190 << 20, 190 << 20, true),
-            (300 << 20, 190 << 20, true),
-            (320 << 20, 190 << 20, false),
-            (128 << 20, 20 << 20, true),
-            (148 << 20, 20 << 20, false),
+            (MAX_BYTES + (189 << 20), 190 << 20, true),
+            (MAX_BYTES + (190 << 20), 190 << 20, false),
+            (MAX_BYTES, 20 << 20, true),
+            (MAX_BYTES + (20 << 20), 20 << 20, false),
         ] {
             let held = Held {
                 bytes,
