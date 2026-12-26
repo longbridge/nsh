@@ -3293,7 +3293,8 @@ fn traits(view: &AnyObject, config: &InputConfig) {
     }
 }
 
-/// iOS checks spelling by default when unset.
+/// Unset leaves the choice to UIKit, which underlines nothing while
+/// autocorrection is off (seen on iOS 26.5).
 fn spell_checking_type(config: &InputConfig, sink: bool) -> UITextSpellCheckingType {
     if sink || !config.checks_spelling(Os::Ios) {
         UITextSpellCheckingType::No

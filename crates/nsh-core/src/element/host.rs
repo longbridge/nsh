@@ -844,7 +844,8 @@ impl Input {
 
     /// Whether misspelled words are underlined, with the system's suggestions
     /// (TS: `spellCheck`). Unset follows `autoCorrect` on Android, Windows, the
-    /// web and macOS multiline fields, stays on by default on iOS, and keeps
+    /// web and macOS multiline fields, leaves the choice to the system on iOS
+    /// (which underlines nothing while `autoCorrect` is off), and keeps
     /// AppKit's own state on macOS single-line fields. Linux ignores it and
     /// draws no underline. Passwords and read-only Windows fields never check.
     /// On Android, spelling off turns keyboard suggestions off and keyboards
