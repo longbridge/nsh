@@ -64,9 +64,11 @@ test("a touch-listening cover fails a press instead of passing it through", asyn
 });
 
 test("a press reaches a target through a child drawn over it", async () => {
-  const app = await open("./App.tsx");
+  const app = await open("./App.tsx", { platform: "macos" });
   await app.press("Nested target");
   expect(app.shows("Pressed: nested target")).toBe(true);
+  await app.press("Nested target", { button: "middle" });
+  expect(app.shows("Pressed: nested click")).toBe(true);
 });
 
 test("a hit layer still routes a press into a pointer-events-none target", async () => {

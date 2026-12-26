@@ -182,11 +182,13 @@ impl Headless {
                 }
             }
         };
-        // What is drawn over it there takes the click, as it takes a press.
+        // What is drawn over its control there takes the click, as it takes a
+        // press.
+        let control = self.screen.button_target(target);
         if (at.is_some() || visible.is_some() || bounds.is_empty())
-            && self.screen.routed_press(target, page).is_none()
+            && self.screen.routed_press(control, page).is_none()
         {
-            self.uncovered(target, selector, page)?;
+            self.uncovered(control, selector, page)?;
         }
         self.activate_window_of(target);
         // The back button goes back, as browsers do: on the desktops' hosts
