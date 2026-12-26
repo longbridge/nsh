@@ -4289,16 +4289,16 @@ impl Screen {
     }
 
     /// Whether `id` or an enabled view around it captures `stroke`
-    /// (`capture_keys`), as the platform's capture policy reads it off the
+    /// (`None` for a modifier alone), as the platform reads it off the
     /// mounted props: the key is the platform's then, so it types nothing
     /// and runs no default. The walk stops at the root of the window `id`
     /// is in, as a window of the app's own is a window of its own on a
     /// platform: the views around that root capture nothing. A view that
     /// was unmounted, or is disabled, captures nothing.
-    pub(crate) fn captures_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
+    pub(crate) fn captures_key(&self, id: NodeId, stroke: Option<&Keystroke>) -> bool {
         let window = self.window_of(id);
         self.key_path_has(id, window, |id, view| {
-            !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(Some(stroke))
+            !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(stroke)
         })
     }
 
@@ -5521,11 +5521,11 @@ mod tests {
         ]));
         let stroke = Keystroke::parse_with("escape", false).expect("a stroke");
         assert!(
-            screen.captures_key(3, &stroke),
+            screen.captures_key(3, Some(&stroke)),
             "the portal reaches its logical ancestor"
         );
         assert!(
-            !screen.captures_key(4, &stroke),
+            !screen.captures_key(4, Some(&stroke)),
             "the unrelated portal is not under that ancestor"
         );
     }

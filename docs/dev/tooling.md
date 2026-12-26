@@ -528,8 +528,10 @@ views that report it:
   The agent owns the held endpoint, and a following drag or close releases it.
 - `hold_keys` (`headless/keyboard.rs`, `app.keyboard.down` / `up`): the modifiers held, which `press_payload` and
   hover events carry; a drag's press is a full press payload (its start in the pressed view), and the mouse's drag
-  presses at once even in a scroll view. On Linux the agent holds them for its simulated
-  pointer (`input::hold`); other real targets refuse.
+  presses at once even in a scroll view. Headless, the focused view hears each modifier's `KeyDown` or `KeyUp`
+  with the modifiers held after that change. A modifier alone has no shortcut stroke, so only `KeyCapture::All`
+  captures it. Linux and Windows hold the modifiers for the simulated pointer; Linux with XTest also sends the
+  keys (`docs/dev/linux.md`). Other real targets refuse.
 - `press_key` (`headless/keyboard.rs`, `app.keyboard.press`): the keystroke as `nsh`'s `keymap` parses it for the
   environment's OS; on every environment (a hardware keyboard: phones and tablets have one too) the root's keymap
   (`MountItem::Keymap`, `Screen::keymap`) finds the binding that fires where the focus is, among the focused

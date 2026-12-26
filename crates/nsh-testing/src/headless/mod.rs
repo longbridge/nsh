@@ -8677,6 +8677,11 @@ mod tests {
                 app.press_key("tab").unwrap();
                 assert!(app.screen().key_focus().is_some(), "{os:?} {idiom:?}");
                 assert!(app.shows("down none"), "{os:?} {idiom:?}");
+                app.hold_keys("mod", true).unwrap();
+                app.hold_keys("mod", false).unwrap();
+                let key = if os == Os::MacOs { "Meta" } else { "Control" };
+                assert_eq!(app.shows(&format!("down {key}")), hears, "{os:?} {idiom:?}");
+                assert_eq!(app.shows(&format!("up {key}")), hears, "{os:?} {idiom:?}");
                 app.press_key("left").unwrap();
                 for heard in ["down ArrowLeft", "ancestor ArrowLeft false", "up ArrowLeft"] {
                     assert_eq!(app.shows(heard), hears, "{heard} on {os:?} {idiom:?}");
@@ -8692,7 +8697,10 @@ mod tests {
         let pad = element_ref();
         let presses = signal(0);
         let heard = signal(String::from("keys:"));
+        let modifiers = signal(String::new());
         let log = move |mark: &str, e: &KeyEvent| {
+            let m = e.modifiers;
+            modifiers.set(format!("ctrl {} shift {}", m.ctrl, m.shift));
             let captured = if e.default_prevented { "!" } else { "" };
             heard.update(|h| h.push_str(&format!(" {mark}{}{captured}", e.key.as_ref())));
         };
@@ -8716,6 +8724,7 @@ mod tests {
             )
             .child(text(move || heard.get()))
             .child(text(move || format!("pressed {}", presses.get())))
+            .child(text(move || modifiers.get()))
     }
 
     #[component]
@@ -8745,6 +8754,26 @@ mod tests {
         assert!(app.shows("pressed 1"), "{:?}", app.screen().texts());
         let texts = app.screen().texts();
         texts[0].trim_start_matches("keys:").trim().to_owned()
+    }
+
+    #[test]
+    fn a_focused_view_hears_each_held_modifier_change() {
+        let mut app = start_linux(crate::windowed_root::<CapturesAll>());
+        app.first_render().unwrap();
+        app.press("id:pad").unwrap();
+        assert!(app.hold_keys("ctrl+bad", true).is_err());
+        assert!(!app.held.ctrl);
+        app.hold_keys("ctrl", true).unwrap();
+        assert!(app.shows("keys: +Control!"), "{:?}", app.screen().texts());
+        assert!(app.shows("ctrl true shift false"));
+        // Mod is already held on Linux. Only Shift goes down.
+        app.hold_keys("mod+shift", true).unwrap();
+        assert!(app.shows("ctrl true shift true"));
+        app.hold_keys("control", false).unwrap();
+        assert!(app.shows("ctrl false shift true"));
+        app.hold_keys("shift", false).unwrap();
+        assert!(app.shows("ctrl false shift false"));
+        assert!(app.shows("keys: +Control! +Shift! -Control! -Shift!"));
     }
 
     #[test]
