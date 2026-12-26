@@ -237,7 +237,7 @@ fn heart(size: f32, color: Rgba) -> impl IntoElement {
 }
 ```
 
-A `Path2D` has the same path methods as the context (`moveTo`, `arc`, `roundRect`, ...) and `addPath(other)`. `new Path2D(other)` copies a path.
+A `Path2D` has the same path methods as the context (`moveTo`, `arc`, `roundRect`, ...) and `addPath(other)`. `new Path2D(other)` copies a path. Both throw a `RangeError` when the path would grow past the canvas limit of the app (about 8 million recorded numbers when it sets none).
 
 ## Gradients
 

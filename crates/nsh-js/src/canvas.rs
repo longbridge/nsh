@@ -252,6 +252,11 @@ fn canvases<'a>(cx: *mut JsContext) -> &'a Canvases {
 /// What a context, a path or a gradient holds.
 struct Recording {
     out: Vec<Rec>,
+    /// A context's, not a path's or a gradient's.
+    context: bool,
+    /// Paths: what the SVG data in `out` counts for in [`append_path`], kept
+    /// as it is added so that a long path is not read again on every call.
+    svg_values: usize,
     /// Animated values the recording uses (owned): kept with the view.
     used: Vec<JsValue>,
     /// Contexts: the drawing state (the properties' values, owned, for the
@@ -483,6 +488,8 @@ fn new_recording(cx: *mut JsContext, class: qjs::JSClassID) -> JsValue {
         if !qjs::JS_IsException(obj) {
             let data = Box::into_raw(Box::new(Recording {
                 out: Vec::new(),
+                context: class == classes(cx).context,
+                svg_values: 0,
                 used: Vec::new(),
                 state: DrawState::default(),
                 stack: Vec::new(),
@@ -556,7 +563,7 @@ fn to_rec(
         // argument only, not inside an array, and never a context's: nothing
         // draws those, and recordings would nest in one another.
         if let Some(r) = recording_ptr(cx, v).as_ref() {
-            if depth > 0 || is_context(cx, v) {
+            if depth > 0 || r.context {
                 return Rec::Null;
             }
             used.extend(r.used.iter().map(|&u| qjs::JS_DupValue(cx, u)));
@@ -629,6 +636,7 @@ fn record_args(
     if r.closed {
         return UNDEFINED;
     }
+    let context = r.context;
     let mut used = Vec::new();
     let mut budget = items_budget();
     let mut convert = |i| {
@@ -656,7 +664,6 @@ fn record_args(
     }
     // Only a context draws with a path or a gradient. Recorded into another
     // path they would nest as deep as the app likes, and freeing them recurses.
-    let context = is_context(cx, this);
     let nests = |i| !context && !recording_ptr(cx, arg(i)).is_null();
     let converted: Vec<Rec> = (0..len)
         .map(|i| if nests(i) { Rec::Null } else { convert(i) })
@@ -909,59 +916,44 @@ native!(
 /// limit does not cover, and an allocation that fails ends the process.
 const MAX_PATH_VALUES: usize = 1 << 23;
 
+#[cold]
+fn throw_path_too_long(cx: *mut JsContext, values: usize, max: usize) -> JsValue {
+    let message = CString::new(format!(
+        "a Path2D cannot take the path added to it: {values} values (limit {max})"
+    ))
+    .unwrap_or_default();
+    // SAFETY: throws on a live context; `%s` keeps the message literal.
+    unsafe { qjs::JS_ThrowRangeError(cx, c"%s".as_ptr(), message.as_ptr()) }
+}
+
 /// Appends path `from`'s recording to path `to`'s (`undefined`), or throws
 /// when they are too long together. Anything but a path adds nothing.
 fn append_path(cx: *mut JsContext, to: JsValue, from: JsValue) -> JsValue {
     if !is_path(cx, from) {
         return UNDEFINED;
     }
+    let (from, to) = (recording_ptr(cx, from), recording_ptr(cx, to));
+    // SAFETY: both objects are alive and own their recordings, and nothing
+    // here runs JS. They may be the same path: only read until the last use of
+    // `source`.
+    let (Some(source), Some(target)) = (unsafe { from.as_ref() }, unsafe { to.as_ref() }) else {
+        return UNDEFINED;
+    };
     let max = dom::shared(cx).limits.max_canvas_ops.min(MAX_PATH_VALUES);
-    // The animated values count too: one operation may hold many. So does SVG
-    // data, one value however long: decoding a path of several segments
-    // copies what each parsed to. A number of it is about four bytes.
-    let svg = |rec: &Rec| match rec {
-        Rec::Svg(svg) => svg.source.len() / 4,
-        _ => 0,
-    };
-    let sizes = |v| {
-        recording(cx, v).map_or((0, 0), |r| {
-            (
-                r.out.len() + r.out.iter().map(svg).sum::<usize>(),
-                r.used.len(),
-            )
-        })
-    };
-    let ((values, animated), (more, more_animated)) = (sizes(to), sizes(from));
-    if values + more > max || animated + more_animated > max {
-        let message = CString::new(format!(
-            "a Path2D cannot take the path added to it: {} values (limit {max})",
-            (values + more).max(animated + more_animated)
-        ))
-        .unwrap_or_default();
-        // SAFETY: throws on a live context; `%s` keeps the message literal.
-        return unsafe { qjs::JS_ThrowRangeError(cx, c"%s".as_ptr(), message.as_ptr()) };
+    let values = target.out.len() + target.svg_values + source.out.len() + source.svg_values;
+    // The animated values count too: one operation may hold many.
+    let longest = values.max(target.used.len() + source.used.len());
+    if longest > max {
+        return throw_path_too_long(cx, longest, max);
     }
-    let src = recording_ptr(cx, from);
-    // SAFETY: the source is read and its values dup'd before the target is
-    // borrowed (they may be the same path).
-    let (ops, used) = match unsafe { src.as_ref() } {
-        Some(r) => {
-            let used: Vec<JsValue> = r
-                .used
-                .iter()
-                .map(|&u| unsafe { qjs::JS_DupValue(cx, u) })
-                .collect();
-            (r.out.clone(), used)
-        }
-        None => return UNDEFINED,
-    };
-    match recording(cx, to) {
-        Some(r) => {
-            r.out.extend(ops);
-            r.used.extend(used);
-        }
-        None => free_values(cx, used),
-    }
+    let (ops, svg_values) = (source.out.clone(), source.svg_values);
+    let dup = |&v: &JsValue| unsafe { qjs::JS_DupValue(cx, v) };
+    let used: Vec<JsValue> = source.used.iter().map(dup).collect();
+    // SAFETY: as above, and `source` and `target` are not read any more.
+    let target = unsafe { &mut *to };
+    target.out.extend(ops);
+    target.svg_values += svg_values;
+    target.used.extend(used);
     UNDEFINED
 }
 
@@ -1066,12 +1058,6 @@ fn is_path(cx: *mut JsContext, v: JsValue) -> bool {
     let c = classes(cx);
     // SAFETY: reading a live value's class.
     unsafe { qjs::JS_GetClassID(v) == c.path }
-}
-
-fn is_context(cx: *mut JsContext, v: JsValue) -> bool {
-    let c = classes(cx);
-    // SAFETY: reading a live value's class.
-    unsafe { qjs::JS_GetClassID(v) == c.context }
 }
 
 /// `fill` / `clip(path?, rule?)` (`fill(rule)` too).
@@ -1337,6 +1323,9 @@ unsafe extern "C" fn path_2d(
     if unsafe { qjs::JS_IsString(from) } {
         let source = rc_str(cx, from);
         if let Some(r) = recording(cx, path) {
+            // One value however long, but decoding a path of several segments
+            // copies what each parsed to. A number of it is about four bytes.
+            r.svg_values = source.len() / 4;
             r.out.push(Rec::Num(CV_SVG_PATH as f64));
             r.out.push(Rec::Svg(Rc::new(SvgPath {
                 source,
@@ -1617,7 +1606,7 @@ pub(crate) const EXPORTS: &[Item] = &[
             r#" {
   #private;
   constructor(path?: Path2D | string);
-  /** Appends `path`'s subpaths. */
+  /** Appends `path`'s subpaths. Throws a `RangeError` when the two are too long together. */
   addPath(path: Path2D): void;
 }
 export interface Path2D extends CanvasPath {}"#,
@@ -1817,6 +1806,32 @@ mod tests {
             animated.lineTo(Array(600).fill(moving), 0);
             if (doubled(animated) !== 0) throw Error("kept too many animated values");
         "#);
+    }
+
+    /// Batching many shapes into one path reads only the path added: reading
+    /// the whole path each time took seconds for a chart's worth of them.
+    #[test]
+    fn adding_many_paths_to_one_takes_linear_time() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { Path2D } from "nsh";
+            const shape = new Path2D("M0 0");
+            for (let i = 0; i < 4; i++) shape.lineTo(i, i);
+            const adds = (count) => {
+              const path = new Path2D();
+              const start = performance.now();
+              for (let i = 0; i < count; i++) path.addPath(shape);
+              return performance.now() - start;
+            };
+            // The best of three each. 16 times the calls: 16 times as long,
+            // or 256 when each reads the path so far.
+            const best = (count) => Math.min(adds(count), adds(count), adds(count));
+            const [few, many] = [best(2_000), best(32_000)];
+            if (many > few * 80) throw Error(`2,000 adds: ${few} ms, 32,000: ${many} ms`);
+        "#,
+        )
+        .unwrap();
     }
 
     /// A path or a context holds no recording but the paths and gradients a
