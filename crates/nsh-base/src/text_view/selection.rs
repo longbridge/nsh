@@ -1141,10 +1141,9 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                 false => (table.head.as_slice(), table.rows.as_slice()),
             };
             row(head, out);
-            // The header is read back only when it is as wide as the
-            // delimiter row below it.
-            let filled: usize = head.iter().map(|c| c.span().max(1)).sum();
-            for _ in filled..columns {
+            // The reader leaves a row short that misses many cells: a header
+            // must have as many as the line under it, or it is no table.
+            for _ in head.iter().map(TableCell::span).sum::<usize>()..columns {
                 out.push_str("  |");
             }
             out.push('\n');
@@ -1951,18 +1950,6 @@ mod tests {
             "<table><tbody><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></tbody></table>"
         );
         assert_eq!(to_markdown(&doc), "| a | b |\n| --- | --- |\n| 1 | 2 |");
-
-        // A first row far shorter than the table is still its header.
-        let html = format!(
-            "<table><tr><td>Title</td></tr><tr>{}</tr></table>",
-            "<td>x</td>".repeat(100)
-        );
-        let text = to_markdown(&Parser::new().html(&html));
-        let read = Parser::new().markdown(&text);
-        assert!(
-            matches!(&read.blocks[0], Block::Table(t) if t.columns() == 100),
-            "{text}"
-        );
         let reported = Reported {
             text: "1\t2".to_owned(),
             start: None,
@@ -1976,6 +1963,26 @@ mod tests {
             ),
             "| 1 | 2 |\n| --- | --- |"
         );
+    }
+
+    /// The reader leaves a row short that misses many cells. Copied as the
+    /// header it is filled up: Markdown reads no table whose header has fewer
+    /// cells than the line under it.
+    #[test]
+    fn a_short_first_row_copies_as_a_full_header() {
+        let wide = "<td>b</td>".repeat(70);
+        for cell in ["td", "th"] {
+            let first = format!("<{cell}>a</{cell}>");
+            let html = format!("<table><tr>{first}</tr><tr>{wide}</tr></table>");
+            let md = to_markdown(&Parser::new().html(&html));
+            let copied = doc(&md);
+            let [Block::Table(table)] = &copied.blocks[..] else {
+                panic!("{cell}: {md}");
+            };
+            assert_eq!(table.head.len(), 70, "{cell}");
+            assert_eq!(table.rows.len(), 1, "{cell}");
+            assert_eq!(table.rows[0].len(), 70, "{cell}");
+        }
     }
 
     #[test]
