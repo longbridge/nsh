@@ -72,11 +72,13 @@ test("menu shortcuts without Command (Control, a function key) choose their item
   expect(app.value("id:note")).toBe("a");
 });
 
-test("a menu item with a Backspace shortcut chooses it", async () => {
+test("menu items of Backspace and Forward Delete are each chosen by their own key", async () => {
   const app = await openFixture();
   await app.type("id:note", "a");
   await app.keyboard.press("mod+alt+backspace");
   await app.waitFor("Menu: backspace");
+  await app.keyboard.press("mod+alt+delete");
+  await app.waitFor("Menu: delete");
   expect(app.value("id:note")).toBe("a");
 });
 
