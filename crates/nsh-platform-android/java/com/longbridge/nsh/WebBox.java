@@ -329,13 +329,16 @@ final class WebBox extends WidgetBox {
      * Lets pages talk to the app: {@code window.nsh.postMessage(data)}. A WebView gives its {@link Bridge} to every
      * frame of a page and does not name the one that calls it, so the page's calls carry {@code token}. Only this script
      * knows it: it runs in the page alone, and keeps the functions it hands the token to, which a page could otherwise
-     * replace to read it and use it later from a frame of another page.
+     * replace to read it and use it later from a frame of another page. For the same reason it runs once in a window: a
+     * WebView runs it again when the page calls {@code document.open()}, with what the page replaced by then.
      *
      * <p>It has to run before the page's first script: a WebView without {@link WebStartScript} has the {@link Bridge}
      * itself as {@code window.nsh}, for its frames too.
      */
     private static String bridge(String token) {
-        return "(function () { 'use strict'; const bridge = window." + BRIDGE + ", post = bridge.postMessage,"
+        return "(function () { 'use strict'; if ('__nshBridged' in window) return;"
+                + " Object.defineProperty(window, '__nshBridged', { value: true });"
+                + " const bridge = window." + BRIDGE + ", post = bridge.postMessage,"
                 + " apply = Reflect.apply, string = String, token = '" + token + "';"
                 + " window.nsh = { postMessage: function (data) { apply(post, bridge, [token, string(data)]); } }; })();";
     }

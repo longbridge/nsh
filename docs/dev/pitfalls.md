@@ -1145,7 +1145,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
   `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
   (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script send a token no page can read
-  (`bridge` on Linux and Android).
+  (`bridge` on Linux and Android). Such a script must run once in a window: `document.open()` runs it again, in WebKit
+  and in Android's WebView, with whatever the page replaced by then.
   WebKit's `requestMediaCapturePermissionForOrigin:` names the page's origin, not that of the frame asking.
 - **Android, letter spacing at line edges**: Minikin puts half the letter spacing on each side of a glyph, so a line starts half a
   spacing in and is as wide as its advances with all their spacing. From API 35 on, a `StaticLayout` over plain spans and `TextView`
