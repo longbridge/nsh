@@ -8,7 +8,9 @@
 //! and played by XAudio2: one engine
 //! per surface (made at the first play, so an app that never plays a sound
 //! never opens the output) with a mastering voice, and a source voice per
-//! overlapping play. A voice is reused once its buffer finished, past
+//! overlapping play. Opening the output takes longer than a frame, so a
+//! thread does it ([`open_output`]) and the plays asked meanwhile start when
+//! it is open. A voice is reused once its buffer finished, past
 //! [`MAX_VOICES`] the oldest stops. A play's volume is the voice's volume
 //! and its rate the voice's frequency ratio, so the pitch goes with it. An
 //! output that fails (no device, a device change) is silence, never a
@@ -25,13 +27,13 @@
 //! dropped). Progress comes from a small thread that wakes that thread every
 //! [`PROGRESS_INTERVAL`] while the player plays.
 //!
-//! Everything but the decoding and the notifications' and the ticker's
-//! posts runs on the main thread, as the macOS backend's does; the events go
-//! to the root of the engine (`EventKind::Audio`).
+//! Everything but the decoding, the opening of the output and the
+//! notifications' and the ticker's posts runs on the main thread; the events
+//! go to the root of the engine (`EventKind::Audio`).
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::{
         Arc, OnceLock,
@@ -76,7 +78,8 @@ use windows::{
             },
         },
         System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
+            CoInitializeEx,
         },
         UI::Shell::SHCreateMemStream,
     },
@@ -105,7 +108,16 @@ struct Inner {
     voices: Vec<Voice>,
     /// Made at the first play.
     engine: Option<Output>,
+    /// While the output opens: the plays that wait for it.
+    opening: Option<VecDeque<Waiting>>,
     players: HashMap<u32, Rc<Player>>,
+}
+
+/// A play asked while the output opens.
+struct Waiting {
+    id: u32,
+    volume: f32,
+    rate: f32,
 }
 
 /// The channels and sample rate of a sound's decoded audio, which a voice
@@ -127,6 +139,10 @@ struct Output {
     xaudio: IXAudio2,
     mastering: IXAudio2MasteringVoice,
 }
+
+// SAFETY: XAudio2 is free-threaded: its engine and voices may be made on one
+// thread and used on another.
+unsafe impl Send for Output {}
 
 impl Drop for Output {
     fn drop(&mut self) {
@@ -296,7 +312,7 @@ pub(crate) fn command(
                 "sounds are loaded from their bytes here",
             ),
         ),
-        AudioCommand::Play { volume, rate, .. } => speaker.play(id, *volume, *rate),
+        AudioCommand::Play { volume, rate, .. } => speaker.play(key, id, *volume, *rate),
         AudioCommand::Stop { .. } => speaker.stop(id),
         AudioCommand::Unload { .. } => speaker.unload(id),
         AudioCommand::Open { src, settings, .. } => {
@@ -546,6 +562,35 @@ fn make_output() -> Result<Output> {
     Ok(Output { xaudio, mastering })
 }
 
+/// Makes the output of the surface `key`'s speaker on a thread of its own,
+/// which hands it over ([`Speaker::opened`]) and ends. Not on the decoding
+/// thread: a sound asked for must not wait for others to decode, nor a load
+/// for a device that does not answer.
+fn open_output(key: u64) -> std::io::Result<()> {
+    static MTA: OnceLock<()> = OnceLock::new();
+    let ui = crate::window::UiThread::current();
+    std::thread::Builder::new()
+        .name("nsh-audio-output".into())
+        .spawn(move || {
+            // XAudio2 needs COM: this thread is in the multithreaded
+            // apartment, kept for the process rather than for the thread,
+            // which the output outlives.
+            MTA.get_or_init(|| {
+                // SAFETY: a plain call; the cookie is never given back.
+                if let Err(err) = unsafe { CoIncrementMTAUsage() } {
+                    log::warn!("audio: no multithreaded apartment: {err}");
+                }
+            });
+            let output = make_output();
+            ui.invoke(move || {
+                if let Some(surface) = Surface::by_key(key) {
+                    surface.audio.opened(key, output);
+                }
+            });
+        })
+        .map(|_| ())
+}
+
 impl Speaker {
     /// Decodes sound `id` off the main thread; the surface `key`'s speaker
     /// keeps it and reports when it is decoded.
@@ -601,24 +646,47 @@ impl Speaker {
         }
     }
 
-    fn play(&self, id: u32, volume: f32, rate: f32) {
+    /// The output opened, or failed to: the plays that waited for it start,
+    /// or are silence.
+    fn opened(&self, key: u64, output: Result<Output>) {
+        let waiting = {
+            let mut inner = self.inner.borrow_mut();
+            let waiting = inner.opening.take();
+            match output {
+                Ok(output) => inner.engine = Some(output),
+                Err(err) => {
+                    // No device. The next play tries again.
+                    log::warn!("audio: the output did not start: {err}");
+                    return;
+                }
+            }
+            waiting
+        };
+        for play in waiting.into_iter().flatten() {
+            self.play(key, play.id, play.volume, play.rate);
+        }
+    }
+
+    fn play(&self, key: u64, id: u32, volume: f32, rate: f32) {
         let mut guard = self.inner.borrow_mut();
         let inner = &mut *guard;
         let Some((samples, format)) = inner.sounds.get(&id).map(|s| (s.samples.clone(), s.format))
         else {
             return;
         };
-        if inner.engine.is_none() {
-            match make_output() {
-                Ok(output) => inner.engine = Some(output),
-                Err(err) => {
-                    // No device: silence.
-                    log::warn!("audio: the output did not start: {err}");
-                    return;
-                }
-            }
-        }
         let Some(output) = inner.engine.as_ref() else {
+            if inner.opening.is_none()
+                && let Err(err) = open_output(key)
+            {
+                log::warn!("audio: the output did not start: {err}");
+                return;
+            }
+            let waiting = inner.opening.get_or_insert_default();
+            // As when all voices play, the oldest makes room.
+            if waiting.len() == MAX_VOICES {
+                waiting.pop_front();
+            }
+            waiting.push_back(Waiting { id, volume, rate });
             return;
         };
         let now = Instant::now();
@@ -686,6 +754,9 @@ impl Speaker {
 
     fn stop(&self, id: u32) {
         let mut inner = self.inner.borrow_mut();
+        if let Some(waiting) = &mut inner.opening {
+            waiting.retain(|play| play.id != id);
+        }
         for voice in inner.voices.iter_mut().filter(|v| v.sound == Some(id)) {
             voice.halt();
         }
@@ -1153,7 +1224,10 @@ mod tests {
 
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
-    use super::{AudioEvent, Decoded, Format, Speaker, decode, decode_off_main, extension};
+    use super::{
+        AudioEvent, Decoded, Format, MAX_VOICES, Speaker, decode, decode_off_main, extension,
+        make_output,
+    };
 
     /// A WAV file of `millis` of a 440 Hz tone: 32-bit IEEE float mono at 8 kHz.
     ///
@@ -1235,10 +1309,13 @@ mod tests {
             weak
         };
         let (first, second) = (sound(1), sound(2));
-        speaker.play(1, 1.0, 1.0);
-        if speaker.inner.borrow().voices.is_empty() {
+        let Ok(output) = make_output() else {
             return;
-        }
+        };
+        speaker.play(0, 1, 1.0, 1.0);
+        assert!(speaker.inner.borrow().voices.is_empty(), "it plays already");
+        speaker.opened(0, Ok(output));
+        assert_eq!(speaker.inner.borrow().voices.len(), 1, "it did not start");
         // Another sound takes the voice over while its buffer may be read,
         // as when all voices play.
         {
@@ -1262,6 +1339,46 @@ mod tests {
         assert!(first.upgrade().is_none() && second.upgrade().is_none());
         let inner = speaker.inner.borrow();
         assert!(inner.voices.iter().all(|voice| voice.keep.is_empty()));
+    }
+
+    /// Plays wait while the output opens, and a stop or an unload takes them
+    /// back.
+    #[test]
+    fn plays_wait_for_the_output() {
+        let speaker = Speaker::default();
+        for id in 1..=3 {
+            let decoded = Decoded {
+                samples: Arc::new(vec![0.0; 480]),
+                format: Format {
+                    channels: 1,
+                    rate: 48_000,
+                },
+            };
+            speaker.inner.borrow_mut().sounds.insert(id, decoded);
+        }
+        let waiting = || {
+            let inner = speaker.inner.borrow();
+            let plays = inner.opening.as_ref().expect("the output opens");
+            plays.iter().map(|play| play.id).collect::<Vec<_>>()
+        };
+        for id in [1, 2, 3, 2, 9] {
+            speaker.play(0, id, 1.0, 1.0);
+        }
+        assert!(speaker.inner.borrow().engine.is_none(), "it opened here");
+        assert_eq!(waiting(), [1, 2, 3, 2]);
+        speaker.stop(2);
+        speaker.unload(3);
+        assert_eq!(waiting(), [1]);
+        speaker.play(0, 2, 1.0, 1.0);
+        for _ in 1..MAX_VOICES {
+            speaker.play(0, 1, 1.0, 1.0);
+        }
+        assert_eq!((waiting().len(), waiting()[0]), (MAX_VOICES, 2));
+        // No device: silence, and the next play tries again.
+        speaker.opened(0, Err(windows::core::Error::from_hresult(super::E_FAIL)));
+        assert!(speaker.inner.borrow().opening.is_none());
+        speaker.play(0, 1, 1.0, 1.0);
+        assert_eq!(waiting(), [1]);
     }
 
     #[test]
