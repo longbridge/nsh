@@ -1,6 +1,6 @@
 use std::{io::Write, path::PathBuf, time::Instant};
 
-use super::*;
+use super::{nesting::Sheets, *};
 
 const ICON: &[u8] = include_bytes!("testdata/icon.svg");
 const LOGO: &[u8] = include_bytes!("testdata/logo.svg");
@@ -476,7 +476,7 @@ fn svg_safety_gif_area_uses_the_frame_not_the_screen() {
         encoder.write_frame(&frame).unwrap();
     }
     let doc = image_href(&data_uri("image/gif", &bytes));
-    let tree = super::parse(&doc).unwrap();
+    let tree = parse_with(&doc, &usvg::Options::default(), &super::resolvers()).unwrap();
     let pixels = super::layers::peak(&tree, tiny_skia::Transform::identity(), (10, 10)).unwrap();
     // 1000x1000 at 9 bytes a pixel is 2.25M layer pixels.
     assert!(pixels >= 2_250_000.0, "{pixels}");
@@ -1057,6 +1057,718 @@ fn svg_safety_reference_cycles_and_deep_xml_do_not_overflow_the_stack() {
         .unwrap();
 }
 
+/// Measures, draws and records `doc` on a thread with the stack of the GCD
+/// workers iOS and macOS decode images on. An overflow ends the process.
+fn on_gcd_worker(doc: String) -> Result<Size<Points>, Error> {
+    std::thread::Builder::new()
+        .stack_size(512 << 10)
+        .spawn(move || {
+            let _ = rasterize(doc.as_bytes(), 10);
+            let _ = super::drawing(&doc);
+            size(doc.as_bytes())
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn nesting(doc: &str) -> Nesting {
+    Nesting::of(&xml(doc).unwrap()).unwrap()
+}
+
+/// Whether `doc` is drawn on a stack of its own.
+fn is_deep(doc: &str) -> bool {
+    let nesting = nesting(doc);
+    nesting.cyclic || nesting.levels > super::MAX_INLINE_LEVELS
+}
+
+#[test]
+fn svg_safety_deep_nesting_does_not_overflow_a_small_stack() {
+    let nested = |open: &str, close: &str, depth: usize| {
+        format!(
+            r#"{OPEN}<filter id="f"><feOffset/></filter>{}<path d="M0 0h9v9z"/>{}</svg>"#,
+            open.repeat(depth),
+            close.repeat(depth)
+        )
+    };
+    // The deepest drawn on the calling thread, and as deep as usvg goes.
+    let inline = super::MAX_INLINE_LEVELS as usize;
+    for (open, close) in [
+        ("<g>", "</g>"),
+        (r#"<g opacity=".9">"#, "</g>"),
+        (r##"<g filter="url(#f)">"##, "</g>"),
+        (r##"<svg width="9" height="9" opacity=".9">"##, "</svg>"),
+    ] {
+        let depth = (0..inline)
+            .rev()
+            .find(|&depth| !is_deep(&nested(open, close, depth)))
+            .unwrap();
+        assert!(depth > inline - 12, "{depth}");
+        for depth in [depth, depth + 1, 1_000] {
+            on_gcd_worker(nested(open, close, depth)).unwrap();
+        }
+    }
+}
+
+/// How a chain or a cycle of `count` masks is written, each naming the next in
+/// a way a reader unlike usvg's may miss.
+fn written_chains(count: usize, cycle: bool) -> Vec<(&'static str, String)> {
+    let next = |i: usize| match i + 1 {
+        next if next == count && cycle => 0,
+        next => next,
+    };
+    let path = r##"<path d="M0 0h9v9z" fill="#fff""##;
+    let last = |id: String| format!(r#"<mask id="{id}">{path}/></mask>"#);
+    let inline = |mask: &dyn Fn(usize, usize) -> String, id: &str, user: &str| {
+        let masks: String = (0..count).map(|i| mask(i, next(i))).collect();
+        format!(
+            r#"{OPEN}{masks}{}{path} {user}/></svg>"#,
+            last(id.replace('N', &count.to_string()))
+        )
+    };
+    let sheet = |rule: &dyn Fn(String, usize) -> String| {
+        let rules: String = (0..count)
+            .map(|i| rule(format!(".c{i}"), next(i)))
+            .collect();
+        let masks: String = (0..count)
+            .map(|i| format!(r#"<mask id="m{i}">{path} class="c{i}"/></mask>"#))
+            .collect();
+        format!(
+            r#"{OPEN}<style>{}{rules}</style>{masks}{}{path} class="z"/></svg>"#,
+            rule(".z".into(), 0),
+            last(format!("m{count}"))
+        )
+    };
+    vec![
+        (
+            "an attribute",
+            inline(
+                &|i, to| format!(r##"<mask id="m{i}">{path} mask="url(#m{to})"/></mask>"##),
+                "mN",
+                r##"mask="url(#m0)""##,
+            ),
+        ),
+        (
+            "an id after one of another namespace",
+            inline(
+                &|i, to| {
+                    format!(
+                        r##"<mask xmlns:f="urn:f" f:id="x" id="m{i}">{path} mask="url(#m{to})"/></mask>"##
+                    )
+                },
+                "mN",
+                r##"mask="url(#m0)""##,
+            ),
+        ),
+        (
+            "a quoted id with a parenthesis",
+            inline(
+                &|i, to| format!(r##"<mask id="m{i})">{path} mask="url('#m{to})')"/></mask>"##),
+                "mN)",
+                r##"mask="url('#m0)')""##,
+            ),
+        ),
+        (
+            "a quoted id with a space",
+            inline(
+                &|i, to| format!(r##"<mask id="m {i}">{path} mask="url('#m {to}')"/></mask>"##),
+                "m N",
+                r##"mask="url('#m 0')""##,
+            ),
+        ),
+        (
+            "an id with a #",
+            inline(
+                &|i, to| format!(r##"<mask id="m#{i}">{path} mask="url(#m#{to})"/></mask>"##),
+                "m#N",
+                r##"mask="url(#m#0)""##,
+            ),
+        ),
+        (
+            "a character reference",
+            inline(
+                &|i, to| {
+                    format!(r##"<mask id="m{i}">{path} mask="url(&#35;&#109;{to})"/></mask>"##)
+                },
+                "mN",
+                r##"mask="url(#m0)""##,
+            ),
+        ),
+        (
+            "a style after an open url(",
+            inline(
+                &|i, to| {
+                    format!(r##"<mask id="m{i}">{path} style="a:url(x;mask:url(#m{to})"/></mask>"##)
+                },
+                "mN",
+                r##"style="a:url(x;mask:url(#m0)""##,
+            ),
+        ),
+        (
+            "a style after a comment with url(",
+            inline(
+                &|i, to| {
+                    format!(
+                        r##"<mask id="m{i}">{path} style="/* url( */mask:url(#m{to})"/></mask>"##
+                    )
+                },
+                "mN",
+                r##"style="/* url( */mask:url(#m0)""##,
+            ),
+        ),
+        (
+            "a stylesheet",
+            sheet(&|class, to| format!("{class}{{mask:url(#m{to})}}")),
+        ),
+        (
+            "a stylesheet with an XML comment in the id",
+            sheet(&|class, to| format!("{class}{{mask:url(#<!---->m{to})}}")),
+        ),
+        (
+            "a stylesheet with CDATA in the id",
+            sheet(&|class, to| format!("{class}{{mask:url(#<![CDATA[m]]>{to})}}")),
+        ),
+        (
+            "a stylesheet after an open url(",
+            sheet(&|class, to| format!("{class}{{a:url(x;mask:url(#m{to})}}")),
+        ),
+        (
+            "a stylesheet with a CSS comment with url(",
+            sheet(&|class, to| format!("/* url( */{class}{{mask:url(#m{to})}}")),
+        ),
+        (
+            "a stylesheet and one key",
+            sheet(&|class, to| format!("{class}{{mask:url(#m{to})}}"))
+                .replace("id=\"m", "id=\"m ")
+                .replace("url(#m", "url('#m ")
+                .replace(")}", "')}"),
+        ),
+    ]
+}
+
+#[test]
+fn svg_safety_references_are_followed_however_written() {
+    for (written, doc) in written_chains(100, false) {
+        // As deep as the chain is long.
+        assert!(nesting(&doc).levels > 100, "{written}");
+        assert!(is_deep(&doc), "{written}");
+    }
+    for count in [2, 30, 300, 20_000] {
+        for cycle in [false, true] {
+            for (written, doc) in written_chains(count, cycle) {
+                if count == 20_000 {
+                    assert_eq!(
+                        size(doc.as_bytes()),
+                        Err(Error::TooManyNodes),
+                        "{written} {cycle}"
+                    );
+                    continue;
+                }
+                let drawn = on_gcd_worker(doc);
+                match count {
+                    2 | 30 => assert_eq!(drawn, Ok(pt(10.0, 10.0)), "{written} {count} {cycle}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn nesting_by_class(doc: &str) -> u64 {
+    let doc = xml(doc).unwrap();
+    Nesting::by_class(&doc, &Sheets::of(&doc)).unwrap().levels
+}
+
+/// The classes of a document that nests too deep at first sight are read.
+#[test]
+fn svg_safety_references_of_classes_are_followed() {
+    let count = 100;
+    let chain = |rule: &dyn Fn(usize) -> String, mask: &dyn Fn(usize) -> String| {
+        let rules: String = (0..count).map(rule).collect();
+        let masks: String = (0..count).map(mask).collect();
+        format!(
+            r##"{OPEN}<style>{rules}</style>{masks}<path class="c0" d="M0 0h9v9z"/><path mask="url(#m0)" d="M0 0h9v9z"/></svg>"##
+        )
+    };
+    let path = |attributes: String| format!(r#"<path d="M0 0h9v9z" {attributes}/>"#);
+    let mask = |i: usize, content: String| format!(r#"<mask id="m{i}">{content}</mask>"#);
+    let named = |i: usize| mask(i, path(format!(r#"class="c{}""#, i + 1)));
+    let docs = [
+        chain(&|i| format!(".c{i}{{mask:url(#m{i})}}"), &named),
+        chain(&|i| format!(".a,.c{i}{{MASK:url(#m{i})}}"), &named),
+        chain(&|i| format!("*.c{i}{{mask:url(#m{i})}}"), &named),
+        chain(&|i| format!("path.c{i}{{mask:url(#m{i})}}"), &named),
+        chain(&|i| format!("mask .c{i}{{mask:url(#m{i})}}"), &named),
+        chain(&|i| format!("[class='c{i}']{{mask:url(#m{i})}}"), &named),
+        chain(&|i| format!("[class~='c{i}']{{mask:url(#m{i})}}"), &named),
+        chain(&|i| format!(".c{i}.b{{mask:url(#m{i})}}"), &|i| {
+            mask(i, path(format!(r#"class="a c{} b""#, i + 1)))
+        }),
+        chain(&|i| format!("#p{i}{{mask:url(#m{i})}}"), &|i| {
+            mask(i, path(format!(r#"id="p{}""#, i + 1)))
+        }),
+        // Of the element around, inherited or asked for.
+        chain(&|i| format!(".c{i}{{fill:url(#m{i})}}"), &|i| {
+            let class = format!(r#"<g class="c{}">"#, i + 1);
+            mask(i, format!("{class}{}</g>", path(String::new())))
+                .replace("mask", "pattern")
+                .replace("<pattern", r#"<pattern width="9" height="9""#)
+        }),
+        chain(&|i| format!(".c{i}{{mask:url(#m{i})}}"), &|i| {
+            let class = format!(r#"<g class="c{}">"#, i + 1);
+            mask(
+                i,
+                format!("{class}{}</g>", path(r#"style="MASK:INHERIT""#.into())),
+            )
+        }),
+    ];
+    for (doc, at) in docs.into_iter().zip(0..) {
+        assert!(nesting(&doc).levels > count as u64, "{at}");
+        assert!(nesting_by_class(&doc) > count as u64, "{at}");
+    }
+    // Clip paths that are not in each other, each deep.
+    let open = "<g>".repeat(30);
+    let content = format!(r#"{open}<path d="M0 0h9v9z"/>{}"#, "</g>".repeat(30));
+    let (mut rules, mut clips) = (String::new(), String::new());
+    for i in 0..1_000 {
+        rules += &format!(".c{i}{{clip-path:url(#c{i})}}");
+        clips += &format!(r#"<clipPath id="c{i}">{content}</clipPath><g class="c{i}"><path/></g>"#);
+    }
+    let doc = format!("{OPEN}<style>{rules}</style>{clips}</svg>");
+    assert!(nesting(&doc).levels < 100);
+    assert_eq!(on_gcd_worker(doc), Ok(pt(10.0, 10.0)));
+}
+
+/// A list of selectors takes no more memory than its rules' values may hold:
+/// each selector has all of them.
+#[test]
+fn svg_safety_references_of_a_long_selector_list_are_limited() {
+    let selectors = vec![".a"; 2_000].join(",");
+    let value = "#".repeat(2_000);
+    let content = r#"<g id="a"/>"#.repeat(7_000);
+    let doc = format!("{OPEN}<style>{selectors}{{fill:url(#a{value})}}</style>{content}</svg>");
+    let xml = xml(&doc).unwrap();
+    assert_eq!(Nesting::by_class(&xml, &Sheets::of(&xml)), None);
+    assert_eq!(
+        rasterize(doc.as_bytes(), 9).err(),
+        Some(Error::TooManyNodes)
+    );
+}
+
+/// A few KB of a compressed document may hold millions of references, in an
+/// attribute, a stylesheet, or a list of classes, or millions of elements for
+/// one: following them all would take a gigabyte.
+#[test]
+fn svg_safety_references_in_a_document_are_limited() {
+    let many = 600_000;
+    let hashes = "#".repeat(many);
+    let distinct: String = (0..many).map(|i| format!("#{i:x}")).collect();
+    let docs = [
+        format!(r#"{OPEN}<g id="a" a="url{hashes}"/></svg>"#),
+        format!(r#"{OPEN}<g id="a" a="url{distinct}"/></svg>"#),
+        format!("{OPEN}<style>a{{b:url{distinct}}}</style></svg>"),
+        format!(r##"{OPEN}{}</svg>"##, r##"<use href="#a"/>"##.repeat(many)),
+        format!(
+            r##"{OPEN}<g mask="url(#a)"/>{}</svg>"##,
+            r#"<g id="a"/>"#.repeat(many / 2)
+        ),
+    ];
+    for (doc, at) in docs.iter().zip(0..) {
+        assert_eq!(Nesting::of(&xml(doc).unwrap()), None, "{at}");
+        assert_eq!(
+            size(doc.as_bytes()).err(),
+            Some(Error::TooManyNodes),
+            "{at}"
+        );
+    }
+    let doc = format!(
+        r##"{OPEN}<style>.a{{fill:url(#a)}}</style><g class="{}"/></svg>"##,
+        "a ".repeat(many)
+    );
+    let doc = xml(&doc).unwrap();
+    assert_eq!(Nesting::by_class(&doc, &Sheets::of(&doc)), None);
+
+    // A plot of 200 000 points and an export of 50 000 clip paths are drawn.
+    let point = r##"<use href="#p" style="fill:#1f77b4"/>"##.repeat(200_000);
+    let clips: String = (0..50_000)
+        .map(|i| format!(r##"<clipPath id="c{i}"/><g clip-path="url(#c{i})"/>"##))
+        .collect();
+    for content in [format!(r#"<path id="p"/>{point}"#), clips] {
+        assert!(!is_deep(&format!("{OPEN}{content}</svg>")));
+    }
+}
+
+/// `check_text` ignores the case of a property, where usvg does not.
+#[test]
+fn svg_safety_inherit_in_capitals_is_followed() {
+    let doc = |name: &str| {
+        let open = format!(r#"<g style="{name}:inherit">"#).repeat(20);
+        let masks: String = (0..7)
+            .map(|i| {
+                format!(
+                    r##"<mask id="m{i}"><g style="mask:url(#m{})">{open}<path d="M0 0h9v9z"/>{}</g></mask>"##,
+                    i + 1,
+                    "</g>".repeat(20)
+                )
+            })
+            .collect();
+        format!(r##"{OPEN}{masks}<path mask="url(#m0)" d="M0 0h9v9z"/></svg>"##)
+    };
+    for name in ["mask", "MASK"] {
+        assert!(nesting(&doc(name)).levels > 7 * 20, "{name}");
+    }
+    let _ = on_gcd_worker(doc("MASK"));
+}
+
+#[test]
+fn svg_safety_reference_chains_do_not_overflow_a_small_stack() {
+    let links: [fn(usize, usize) -> String; 10] = [
+        |i, to| {
+            format!(
+                r##"<clipPath id="e{i}" clip-path="url(#e{to})"><path d="M0 0h9v9z"/></clipPath>"##
+            )
+        },
+        |i, to| {
+            format!(
+                r##"<mask id="e{i}"><path d="M0 0h9v9z" fill="#fff" mask="url(#e{to})"/></mask>"##
+            )
+        },
+        |i, to| {
+            format!(
+                r##"<pattern id="e{i}" width="9" height="9" patternUnits="userSpaceOnUse"><path d="M0 0h9v9z" fill="url(#e{to})"/></pattern>"##
+            )
+        },
+        |i, to| {
+            format!(
+                r##"<marker id="e{i}"><path d="M0 0h9v9z" style="marker-start: url('#e{to}')"/></marker>"##
+            )
+        },
+        |i, to| {
+            format!(
+                r##"<filter id="e{i}"><feImage href="#g{i}"/></filter><g id="g{i}" filter="url(#e{to})"><path d="M0 0h9v9z"/></g>"##
+            )
+        },
+        |i, to| format!(r##"<g id="e{i}" opacity=".9"><use href="#e{to}"/></g>"##),
+        |i, to| format!(r##"<use id="e{i}" xlink:href="#e{to}" opacity=".9"/>"##),
+        |i, to| {
+            format!(
+                r##"<filter id="e{i}"><feImage href="#g{i}"/></filter><path id="g{i}" d="M0 0h9v9z" filter="url (#e{to})"/>"##
+            )
+        },
+        // A `<use>` copies what a gradient holds.
+        |i, to| format!(r##"<linearGradient id="e{i}"><use href="#e{to}"/></linearGradient>"##),
+        // A reference inherited from around the element that is drawn.
+        |i, to| {
+            format!(
+                r##"<g fill="url(#e{to})"><pattern id="e{i}" width="9" height="9" patternUnits="userSpaceOnUse"><path d="M0 0h9v9z"/></pattern></g>"##
+            )
+        },
+    ];
+    let uses = |id: usize| {
+        format!(
+            r##"<path d="M0 0h9v9z" fill="url(#e{id})" clip-path="url(#e{id})" mask="url(#e{id})" filter="url(#e{id})" marker-start="url(#e{id})"/><use href="#e{id}"/>"##
+        )
+    };
+    for (link, at) in links.iter().zip(0..) {
+        for count in [2, 100, 900, 5_000] {
+            let chain: String = (1..=count).map(|i| link(i, i - 1)).collect();
+            let cycle: String = (0..count).map(|i| link(i, (i + 1) % count)).collect();
+            let chain = format!(
+                r#"{OPEN}<path id="e0" d="M0 0h9v9z"/>{chain}{}</svg>"#,
+                uses(count)
+            );
+            let cycle = format!("{OPEN}{cycle}{}</svg>", uses(0));
+            assert!(count < 100 || is_deep(&chain), "{at} {count}");
+            assert!(is_deep(&cycle) || at == 9, "{at} {count}");
+            for doc in [chain, cycle] {
+                match count {
+                    // Not refused, and slow to draw.
+                    900 if at == 7 => {}
+                    5_000 => assert!(size(doc.as_bytes()).is_err() || at == 9, "{at}"),
+                    _ => {
+                        let _ = on_gcd_worker(doc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn svg_safety_references_count_from_where_they_are() {
+    // Each resource refers to the next from 28 elements down, so that a chain
+    // of a few nests as deep as all of them together.
+    let links: [(&str, &str, &str); 4] = [
+        (
+            "mask",
+            "",
+            r##"<path d="M0 0h9v9z" fill="#fff" mask="url(#eN)"/>"##,
+        ),
+        (
+            "pattern",
+            r#"width="9" height="9" patternUnits="userSpaceOnUse""#,
+            r##"<path d="M0 0h9v9z" fill="url(#eN)"/>"##,
+        ),
+        (
+            "marker",
+            r#"overflow="visible""#,
+            r##"<path d="M0 0h9v9z" marker-start="url(#eN)"/>"##,
+        ),
+        ("g", "", r##"<use href="#eN"/>"##),
+    ];
+    for (tag, attributes, user) in links {
+        let doc = |count: usize, depth: usize, users: &str| {
+            let to = |i: usize| user.replace('N', &i.to_string());
+            let open = r#"<svg width="9" height="9" opacity=".9">"#.repeat(depth);
+            let close = "</svg>".repeat(depth);
+            let resources: String = (0..count)
+                .map(|i| {
+                    format!(
+                        r#"<{tag} id="e{i}" {attributes}>{open}{}{close}</{tag}>"#,
+                        to(i + 1)
+                    )
+                })
+                .collect();
+            let hidden: String = (1..count)
+                .rev()
+                .map(|i| to(i).replace("d=", r#"display="none" d="#))
+                .collect();
+            format!(
+                r#"{OPEN}<defs>{resources}<{tag} id="e{count}"/></defs>{}{}</svg>"#,
+                if users == "all" { &hidden } else { "" },
+                to(0)
+            )
+        };
+        let few = doc(8, 28, "first");
+        assert!(nesting(&few).levels > 8 * 28, "{tag}");
+        on_gcd_worker(few).unwrap();
+        // The last ones first, so that the walk that counts the text knows
+        // them before it gets as deep as it goes.
+        assert_eq!(
+            on_gcd_worker(doc(900, 40, "all")),
+            Err(Error::TooManyNodes),
+            "{tag}"
+        );
+    }
+}
+
+#[test]
+fn svg_flat_documents_of_many_resources_draw() {
+    let shape = r#"<path d="M0 0h9v9z"/>"#;
+    let clips = |count: usize| -> String {
+        (0..count)
+            .map(|i| format!(r#"<clipPath id="c{i}">{shape}</clipPath>"#))
+            .collect()
+    };
+    let rules = |count: usize, rule: &str| -> String {
+        (0..count)
+            .map(|i| rule.replace('N', &i.to_string()))
+            .collect()
+    };
+    let docs = [
+        // Clip paths named in a stylesheet.
+        format!(
+            "{OPEN}<style>{}</style>{}{}</svg>",
+            rules(3_000, ".cN{clip-path:url(#cN)}\n"),
+            clips(3_000),
+            rules(3_000, r#"<g class="cN"><path d="M0 0h9v9z"/></g>"#)
+        ),
+        // Patterns too, and an arrow in the color of its line.
+        format!(
+            r##"{OPEN}<style>{}{}</style><marker id="m"><path d="M0 0h4v4z" fill="context-stroke"/></marker>{}{}{}{}<path d="M0 0h9" marker-end="url(#m)"/></svg>"##,
+            rules(300, ".pN{fill:url(#pN)}"),
+            rules(300, ".cN{clip-path:url(#cN)}"),
+            clips(300),
+            rules(300, r#"<g class="cN"><path d="M0 0h9v9z"/></g>"#),
+            rules(
+                300,
+                r#"<pattern id="pN" width="4" height="4" patternUnits="userSpaceOnUse"><path d="M0 0h4"/></pattern>"#
+            ),
+            rules(300, r#"<path class="pN" d="M0 0h9v9z"/>"#)
+        ),
+        // `inherit` of what no reference is.
+        format!(
+            r##"{OPEN}{}{}<g style="font-family:inherit"/></svg>"##,
+            clips(3_000),
+            rules(
+                3_000,
+                r##"<g clip-path="url(#cN)"><path d="M0 0h9v9z"/></g>"##
+            )
+        ),
+        // An id used twice, once around a `<use>` of the other.
+        format!(
+            r##"{OPEN}{}<defs><path id="s" d="M0 0h9v9z"/></defs>{}<g id="s"><use href="#s"/></g></svg>"##,
+            clips(100),
+            rules(100, r##"<path d="M0 0h9v9z" clip-path="url(#cN)"/>"##)
+        ),
+        // Exported layers, one named as the path it shows.
+        format!(
+            r##"{OPEN}{}<g id="p0"><use href="#p0"/></g></svg>"##,
+            rules(
+                1_000,
+                r##"<path id="pN" d="M0 0h9v9z"/><mask id="mN" fill="#fff"><use href="#pN"/></mask><g mask="url(#mN)"><use href="#pN"/></g>"##
+            )
+        ),
+        // A stylesheet with comments.
+        format!(
+            "{OPEN}<style>{}</style>{shape}</svg>",
+            "/* A rule. */ .a { fill: red }\n".repeat(3_000)
+        ),
+    ];
+    for (doc, at) in docs.into_iter().zip(0..) {
+        assert_eq!(on_gcd_worker(doc), Ok(pt(10.0, 10.0)), "{at}");
+    }
+}
+
+#[test]
+fn svg_safety_inherited_references_nest_where_they_are_drawn() {
+    // The marker is drawn on the path 40 groups below the one that names it,
+    // the pattern on a path in it.
+    let nested = |depth: usize, inner: &str| {
+        format!("{}{inner}{}", "<g>".repeat(depth), "</g>".repeat(depth))
+    };
+    let path = r#"<path d="M0 0h9v9z"/>"#;
+    let doc = format!(
+        r##"{OPEN}<marker id="m">{}</marker><g marker-start="url(#m)">{}</g></svg>"##,
+        nested(40, path),
+        nested(40, path)
+    );
+    assert!(nesting(&doc).levels > 80);
+    on_gcd_worker(doc).unwrap();
+    // `inherit` takes the parent's, also of what is not inherited otherwise.
+    let doc = format!(
+        r##"{OPEN}<clipPath id="m">{path}</clipPath><g clip-path="url(#m)">{}</g></svg>"##,
+        nested(50, r#"<path d="M0 0h9v9z" clip-path="inherit"/>"#)
+    );
+    let without = doc.replace("inherit", "none");
+    assert!(nesting(&doc).levels > nesting(&without).levels);
+    // A marker drawn with the paint of the shape it is on.
+    let doc = |fill: &str| {
+        let patterns: String = (0..10)
+            .map(|i| {
+                format!(
+                    r##"<pattern id="p{i}" width="9" height="9" patternUnits="userSpaceOnUse"><path d="M0 0h9v9z" fill="url(#p{})" marker-start="url(#m)"/></pattern>"##,
+                    i + 1
+                )
+            })
+            .collect();
+        format!(
+            r##"{OPEN}<marker id="m">{}</marker>{patterns}<path d="M0 0h9v9z" fill="url(#p0)" marker-start="url(#m)"/></svg>"##,
+            nested(20, &format!(r#"<path d="M0 0h9v9z" fill="{fill}"/>"#))
+        )
+    };
+    assert!(nesting(&doc("context-fill")).levels > 10 * 20);
+    assert!(nesting(&doc("red")).levels < 10 * 20);
+    let _ = on_gcd_worker(doc("context-fill"));
+    // One template for the patterns, each drawn in the next.
+    let area = r#"width="9" height="9" patternUnits="userSpaceOnUse""#;
+    let links: String = (0..25)
+        .map(|i| {
+            format!(
+                r##"<pattern id="p{i}" href="#t" {area}/><marker id="m{i}" overflow="visible"><path d="M0 0h9v9z" fill="url(#p{i})" marker-start="url(#m{})"/></marker>"##,
+                i - 1
+            )
+        })
+        .collect();
+    let doc = format!(
+        r##"{OPEN}<pattern id="t" {area}>{}</pattern><pattern id="p" {area}>{path}</pattern>{links}<path d="M0 0h9v9z" fill="url(#p)" marker-start="url(#m24)"/></svg>"##,
+        nested(900, r#"<path d="M0 0h9v9z" fill="context-fill"/>"#)
+    );
+    assert!(nesting(&doc).levels > 25 * 900);
+    let _ = on_gcd_worker(doc);
+}
+
+#[test]
+fn svg_safety_long_selectors_do_not_overflow_a_small_stack() {
+    let doc = |style: &str, elements: usize| {
+        format!(
+            "{OPEN}<style>{style}</style>{}</svg>",
+            "<g/>".repeat(elements)
+        )
+    };
+    let siblings = vec!["g"; 6_000].join("+");
+    let comments = "/**/".repeat(6_000);
+    for style in [
+        format!("{siblings}{{fill:red}}"),
+        // What ends no selector.
+        format!("g[a='{{']+{siblings}{{fill:red}}"),
+        siblings.replace('+', "/*{*/+/*,*/") + "{fill:red}",
+        siblings.replace('+', ":lang({)+") + "{fill:red}",
+        format!("g{comments} g{{fill:red}}"),
+        format!("g {} g{{fill:red}}", "/**/ ".repeat(6_000)),
+    ] {
+        let doc = doc(&style, 6_000);
+        assert!(is_deep(&doc), "{}", &style[..60]);
+        let _ = on_gcd_worker(doc);
+    }
+    assert_eq!(
+        on_gcd_worker(doc(&"g+".repeat(400_000), 1)),
+        Err(Error::TooManyNodes)
+    );
+    // Many short ones, in a sheet laid out for reading.
+    let sheet: String = (0..2_000)
+        .map(|i| format!("  .st{i} {{\n    fill: none;\n    stroke: #fff;\n  }}\n"))
+        .collect();
+    assert!(!is_deep(&doc(&sheet, 1)));
+}
+
+#[test]
+fn svg_common_documents_stay_on_the_calling_thread() {
+    // Another thread costs some of them a third more time.
+    let clips: String = (0..500)
+        .map(|i| {
+            format!(
+                r##"<clipPath id="c{i}"><path d="M0 0h9v9z"/></clipPath><linearGradient id="g{i}"><stop/><stop offset="1"/></linearGradient><g clip-path="url(#c{i})"><path d="M0 0h9v9z" class="g{i}" fill="url(#g{i})"/></g>"##
+            )
+        })
+        .collect();
+    let sheet: String = (0..500)
+        .map(|i| format!(".g{i}{{fill:url(#g{i})}}"))
+        .collect();
+    let exported = format!(r#"{OPEN}<style>{sheet}</style>{clips}</svg>"#);
+    for doc in [ICON, LOGO, TEXT, HALF_ALPHA, exported.as_bytes()] {
+        let text = super::text_of(doc).unwrap();
+        assert!(!is_deep(&text), "{:?}", nesting(&text));
+    }
+}
+
+#[test]
+fn svg_safety_nesting_is_found_in_linear_time() {
+    let attributes: String = (0..200).map(|i| format!(" a{i}='#m'")).collect();
+    let referring = r##"<a b="#m"/>"##.repeat(20_000);
+    let docs = [
+        // Many references in many levels of many attributes.
+        format!(
+            r#"{OPEN}{}<g id="m"/>{referring}{}</svg>"#,
+            format!("<g{attributes}>").repeat(200),
+            "</g>".repeat(200)
+        ),
+        // Many elements of one id, referred to by many.
+        format!(
+            r#"{OPEN}{}{referring}</svg>"#,
+            r#"<g id="m"/>"#.repeat(20_000)
+        ),
+        // Ids in ids.
+        format!(
+            r#"{OPEN}{}{referring}{}</svg>"#,
+            r#"<g id="m">"#.repeat(20_000),
+            "</g>".repeat(20_000)
+        ),
+        // One long text of references.
+        format!(
+            r#"{OPEN}<g id="m" a="{0}"/><style>{0}</style></svg>"#,
+            "#m".repeat(500_000)
+        ),
+    ];
+    for (doc, at) in docs.iter().zip(0..) {
+        let doc = xml(doc).unwrap();
+        let start = Instant::now();
+        let _ = Nesting::of(&doc);
+        let took = start.elapsed();
+        assert!(took.as_secs() < 5, "{at}: {took:?}");
+    }
+}
+
 #[test]
 fn svg_safety_whitespace_is_not_a_visited_node() {
     // usvg builds no node for a whitespace text node. Counting them makes a
@@ -1418,5 +2130,146 @@ mod as_drawing {
     fn svg_drawing_of_no_svg_fails() {
         assert!(matches!(drawing("<html/>"), Err(Error::Invalid(_))));
         assert!(drawing("not xml").is_err());
+    }
+
+    /// A shared `userSpaceOnUse` `<clipPath>` referenced across `<use>` groups
+    /// is deduplicated via `Arc<[PathOp]>`, bounded by `MAX_STORED` and `MAX_REPLAYED`, and
+    /// accounted for by `drawings::cost()`.
+    #[test]
+    fn svg_drawing_dedups_and_bounds_shared_clip_path_ops_and_cache_cost() {
+        use std::sync::Arc;
+
+        use rustc_hash::FxHashSet;
+
+        use crate::canvas::PathOp;
+
+        let make_dag = |segments: usize, levels: usize| -> String {
+            let mut d = String::from("M0 0");
+            for i in 0..segments {
+                let x = (i % 10) + 1;
+                d.push_str(&format!(" L{x} 1"));
+            }
+            let mut defs = format!(
+                r##"<clipPath id="c"><path d="{d}"/></clipPath><g id="g0" clip-path="url(#c)"><rect width="5" height="5"/></g>"##
+            );
+            for level in 1..=levels {
+                let prev = level - 1;
+                defs.push_str(&format!(
+                    r##"<g id="g{level}"><use href="#g{prev}"/><use href="#g{prev}"/><use href="#g{prev}"/></g>"##
+                ));
+            }
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs>{defs}</defs><use href="#g{levels}"/></svg>"##
+            )
+        };
+
+        // 2,000 segments × 3^5 (243) groups = ~486k emitted PathOps:
+        // succeeds, deduplicates all 243 clips onto one shared `Arc<[PathOp]>`,
+        // and reports accurate cache cost charging that shared clip exactly once.
+        let within_cap = make_dag(2_000, 5);
+        let d = drawing(&within_cap).unwrap();
+        let baseline_small_clip = drawing(&make_dag(1, 5)).unwrap();
+        let clip_paths: Vec<_> = d
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Clip(Some(p), _) => Some(p),
+                _ => None,
+            })
+            .collect();
+        let baseline_clip_paths: Vec<_> = baseline_small_clip
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Clip(Some(p), _) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clip_paths.len(), 243);
+        assert_eq!(d.ops.len(), baseline_small_clip.ops.len());
+        assert_eq!(d.ops.capacity(), baseline_small_clip.ops.capacity());
+        let unique_ptrs: FxHashSet<usize> = clip_paths
+            .iter()
+            .map(|p| Arc::as_ptr(p) as *const () as usize)
+            .collect();
+        assert_eq!(
+            unique_ptrs.len(),
+            1,
+            "shared clipPath should share one Arc<[PathOp]>"
+        );
+        let expected_clip_delta =
+            (clip_paths[0].len() - baseline_clip_paths[0].len()) * std::mem::size_of::<PathOp>();
+        let cost_delta =
+            super::super::drawings::cost(&d) - super::super::drawings::cost(&baseline_small_clip);
+        assert_eq!(
+            cost_delta, expected_clip_delta,
+            "shared clipPath should be charged once in cache cost (delta {cost_delta} vs {expected_clip_delta})"
+        );
+
+        // A single large unshared path's `PathOp` storage is also counted in `cost()`.
+        let mut big_d = String::from("M0 0");
+        for i in 0..20_000 {
+            big_d.push_str(&format!(" L{} 1", (i % 10) + 1));
+        }
+        let single_big = drawing(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="{big_d}"/></svg>"##
+        ))
+        .unwrap();
+        let single_path_bytes = 20_001 * std::mem::size_of::<PathOp>();
+        let single_cost = super::super::drawings::cost(&single_big);
+        assert!(
+            single_cost >= single_path_bytes,
+            "cache cost {single_cost} must include path bytes {single_path_bytes}"
+        );
+
+        // 10,000 segments x 243 groups replay 2.43M PathOps but store one
+        // clip path: drawn. 40,000 segments replay 9.7M: refused.
+        assert!(drawing(&make_dag(10_000, 5)).is_ok());
+        let err = drawing(&make_dag(40_000, 5)).unwrap_err();
+        assert!(matches!(err, Error::TooManyNodes), "{err}");
+
+        // `<use>` copies a path's segments: 6,000 x 243 store 1.46M. A fill and
+        // a stroke share one copy, and a stretched radial gradient stores only
+        // the transformed one: 3,000 x 243 store 729k either way.
+        let copied = |segments: usize, paint: &str| {
+            let d = "l1 1-1 2".repeat(segments / 2);
+            let mut defs = format!(
+                r##"<radialGradient id="rg"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient><g id="g0"><path d="M0 0{d}" {paint}/></g>"##
+            );
+            for level in 1..=5 {
+                let used = format!(r##"<use href="#g{}"/>"##, level - 1).repeat(3);
+                defs.push_str(&format!(r##"<g id="g{level}">{used}</g>"##));
+            }
+            drawing(&format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs>{defs}</defs><use href="#g5"/></svg>"##
+            ))
+        };
+        assert!(matches!(
+            copied(6_000, r##"fill="red""##),
+            Err(Error::TooManyNodes)
+        ));
+        assert!(copied(3_000, r##"fill="red" stroke="black""##).is_ok());
+        assert!(copied(3_000, r##"fill="url(#rg)""##).is_ok());
+    }
+
+    /// A large document that repeats nothing is drawn, however many segments
+    /// it writes out: the limit on stored segments grows with its length.
+    #[test]
+    fn svg_drawing_keeps_large_documents_without_repeats() {
+        let line = format!(r##"<path d="M0 0{}"/>"##, "l1 1-1 2".repeat(1_000));
+        let map = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><g fill="red" stroke="black">{}</g></svg>"##,
+            line.repeat(600)
+        );
+        let stored: usize = drawing(&map)
+            .unwrap()
+            .ops
+            .iter()
+            .map(|op| match op {
+                CanvasOp::Fill(Some(p), _) => p.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(stored > 1 << 20, "{stored}");
     }
 }
