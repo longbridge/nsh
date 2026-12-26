@@ -818,21 +818,55 @@ pub(crate) fn root_of_window(window: &NSWindow) -> Option<NshView> {
 }
 
 /// `event`'s point in `root`'s coordinates: over `root`'s window, or over
-/// the panel of one of its overlays; `None` over another window.
+/// the panel of one of its overlays (including a panel that closed while
+/// the event was still in flight); `None` over another window.
 pub(crate) fn event_point(root: &NshView, event: &NSEvent) -> Option<NSPoint> {
     let at = event.locationInWindow();
     let window = event.window(MainThreadMarker::from(root.ns()));
     let own = root.ns().window();
     match window {
         Some(w) if own.as_deref() == Some(&*w) => Some(root.ns().convertPoint_fromView(at, None)),
-        Some(w) => OPEN.with_borrow(|o| {
-            o.iter()
-                .find(|p| &p.root == root && is_panel(&p.panel, &w))
-                .map(|p| p.host.convertPoint_fromView(at, None))
+        Some(w) => OPEN
+            .with_borrow(|o| {
+                o.iter()
+                    .find(|p| &p.root == root && is_panel(&p.panel, &w))
+                    .map(|p| p.host.convertPoint_fromView(at, None))
+            })
+            .or_else(|| closed_panel_point(root, &w, own.as_deref(), at)),
+        // An event of no window (a monitor or synthetic event): AppKit stores
+        // screen coordinates in `locationInWindow` when `windowNumber == 0`,
+        // so convert through `own` when `root` is attached to a window.
+        None => Some(match own {
+            Some(own) => root
+                .ns()
+                .convertPoint_fromView(own.convertPointFromScreen(at), None),
+            None => root.ns().convertPoint_fromView(at, None),
         }),
-        // An event of no window (a monitor's): where the window is.
-        None => Some(root.ns().convertPoint_fromView(at, None)),
     }
+}
+
+/// Converts a point from a `PopupPanel` belonging to `root` that is no
+/// longer in [`OPEN`] (for example, closed on `mouseDown` before `mouseUp`
+/// arrived, or parked in [`SPARES`]). Never lets callers misinterpret the
+/// panel's local coordinates as points in `root`'s own window.
+fn closed_panel_point(
+    root: &NshView,
+    window: &NSWindow,
+    own: Option<&NSWindow>,
+    at: NSPoint,
+) -> Option<NSPoint> {
+    let host = window.contentView()?.downcast::<PopupHost>().ok()?;
+    if host.root().as_ref() != Some(root) {
+        return None;
+    }
+    Some(match own {
+        Some(own) => {
+            let on_screen = window.convertPointToScreen(at);
+            let in_own = own.convertPointFromScreen(on_screen);
+            root.ns().convertPoint_fromView(in_own, None)
+        }
+        None => host.convertPoint_fromView(at, None),
+    })
 }
 
 /// While panels are open, presses beyond the root views are watched, and

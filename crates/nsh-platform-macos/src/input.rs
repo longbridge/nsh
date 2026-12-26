@@ -1384,10 +1384,9 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
     let ty = event.r#type();
     pen_sample(event, ty);
     let root = event_root(surface);
-    let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
-        root.ns()
-            .convertPoint_fromView(event.locationInWindow(), None)
-    });
+    let Some(p) = crate::popup::event_point(&root, event) else {
+        return;
+    };
     let (x, y) = (p.x as f32, p.y as f32);
     let position = PointerPosition {
         root: root.id(),
@@ -4269,8 +4268,10 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
                 return;
             }
             let root = window_root.clone().unwrap_or_else(|| surface.root.clone());
-            let p = crate::popup::event_point(&root, e)
-                .unwrap_or_else(|| root.ns().convertPoint_fromView(e.locationInWindow(), None));
+            let Some(p) = crate::popup::event_point(&root, e) else {
+                surface.input.hosted_left_down.set(false);
+                return;
+            };
             if native_at(&root, p.x as f32, p.y as f32).is_none() {
                 surface.input.hosted_left_down.set(false);
                 return;
@@ -4670,16 +4671,15 @@ pub(crate) fn scrolling(surface: &Surface, root: &NshView, event: &NSEvent) -> b
         || active_latch(input, root, horizontal, time).is_some()
 }
 
-fn wheel_point(root: &NshView, event: &NSEvent) -> (f32, f32) {
-    let p = crate::popup::event_point(root, event).unwrap_or_else(|| {
-        root.ns()
-            .convertPoint_fromView(event.locationInWindow(), None)
-    });
-    (p.x as f32, p.y as f32)
+fn wheel_point(root: &NshView, event: &NSEvent) -> Option<(f32, f32)> {
+    let p = crate::popup::event_point(root, event)?;
+    Some((p.x as f32, p.y as f32))
 }
 
 fn host_scrolls(root: &NshView, event: &NSEvent) -> bool {
-    let (x, y) = wheel_point(root, event);
+    let Some((x, y)) = wheel_point(root, event) else {
+        return false;
+    };
     !pick(root, x, y).is_some_and(|hit| {
         chain(&hit.view)
             .into_iter()
@@ -4703,7 +4703,9 @@ pub(crate) fn text_wheel_target(
     if embedded(root.ns()) && host_scrolls(&root, event) {
         return WheelTarget::Host;
     }
-    let (x, y) = wheel_point(&root, event);
+    let Some((x, y)) = wheel_point(&root, event) else {
+        return WheelTarget::Text;
+    };
     let scale = if event.phase().is_empty() && !event.hasPreciseScrollingDeltas() {
         WHEEL_LINE
     } else {
@@ -4750,7 +4752,9 @@ pub(crate) fn forward_scroll(surface: &Rc<Surface>, ns_event: &NSEvent) {
 /// the surface sees a begin before the changes, as for its own gestures.
 pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
     let root = event_root(surface);
-    let (x, y) = wheel_point(&root, ns_event);
+    let Some((x, y)) = wheel_point(&root, ns_event) else {
+        return;
+    };
     let time = event_time(surface, ns_event);
     gesture_event(surface, NSEventPhase::Began, x, y, 0.0, 0.0, time);
 }

@@ -3880,6 +3880,15 @@ pub(crate) fn selection_down(
     };
     let range = with_selection(view, |s, _| {
         s.over_press.set(over_press);
+        // Rapid clicks, double-clicks, or Shift-clicks over a press target
+        // must still deliver `onPress` unless the pointer actually drags past
+        // `SELECT_SLOP_PRESS`.
+        if over_press {
+            s.anchor.set((caret, caret));
+            s.unit.set(Unit::Char);
+            s.dragging.set(false);
+            return None;
+        }
         match clicks {
             0 | 1 if shift => {
                 // Extends from the end away from the press.
