@@ -115,6 +115,10 @@ are cut to a few KB (`… (<n> more characters)` marks what is left), so a long 
 shows all of them. Any failure makes `nsh test` exit with a non-zero code. `nsh init` creates an `App.test.tsx` with
 the app, and `nsh check` type checks test files with the rest (`.nsh/types` declares `nsh/test`).
 
+If a headless press finds no match on screen, the error can still point to a view outside the viewport or entirely
+clipped by an ancestor. When the runner identifies a single match, it reports the bounds in points. The press
+still fails with `ERR_NSH_TEST_NOT_FOUND`.
+
 Each test file runs on an engine of its own, and its tests run one after the other, in order. `open` starts the app on
 another engine, a fresh one each time, so tests never share state; the apps a test opened are closed when it ends. A
 test fails when it throws, when the promise it returns rejects, and after its timeout: 30 seconds, or the milliseconds

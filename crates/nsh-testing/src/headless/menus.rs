@@ -158,7 +158,7 @@ impl Headless {
             ));
         }
         let pick = self.screen.view(&parsed);
-        let target = self.picked(pick, selector, "view")?;
+        let target = self.picked_press(pick, &parsed, "view")?;
         let bounds = self
             .screen
             .bounds_in_root(target)
