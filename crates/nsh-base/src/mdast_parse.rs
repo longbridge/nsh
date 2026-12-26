@@ -437,22 +437,36 @@ fn starts_html(line: &str) -> bool {
     {
         return !after.starts_with('/') || after.starts_with("/>");
     }
-    if !after.trim_end_matches([' ', '\t']).ends_with('>') {
+    let Some(tag) = after.trim_end_matches([' ', '\t']).strip_suffix('>') else {
+        return false;
+    };
+    // The tag is alone unless another starts or ends after the last quote, as
+    // in `<b>a</b>`: a `<` or `>` in an attribute's value has a quote after it.
+    let Some(last) = tag
+        .bytes()
+        .rposition(|b| matches!(b, b'<' | b'>' | b'"' | b'\''))
+    else {
+        return true;
+    };
+    if matches!(tag.as_bytes()[last], b'<' | b'>')
+        // Only these may touch a value's end.
+        || !matches!(tag.as_bytes().get(last + 1), None | Some(b' ' | b'\t' | b'/'))
+    {
         return false;
     }
-    // The tag's `>` is the first that no attribute's value holds.
-    let mut rest = after;
-    while let Some(at) = rest.bytes().position(|b| matches!(b, b'"' | b'\'' | b'>')) {
-        let (mark, after) = (rest.as_bytes()[at], &rest[at + 1..]);
-        if mark == b'>' {
-            return after.bytes().all(|b| matches!(b, b' ' | b'\t'));
-        }
-        let Some(end) = after.bytes().position(|b| b == mark) else {
+    if !tag[..last].contains('>') {
+        return true;
+    }
+    // Whether values hold each `>` there.
+    let mut rest = tag;
+    while let Some(at) = rest.find(['"', '\'', '>']) {
+        let (mark, value) = rest[at..].split_at(1);
+        let Some((_, after)) = value.split_once(mark).filter(|_| mark != ">") else {
             return false;
         };
-        rest = &after[end + 1..];
+        rest = after;
     }
-    false
+    true
 }
 
 /// The tags with the first letter of `name` that start an HTML block whatever
@@ -704,6 +718,8 @@ mod tests {
             "</b >\t",
             "<br/>",
             "<x-y a='>' b=\">\">",
+            "<b a=\"</b>\" c='<' />",
+            "<b a='\"' c>",
         ] {
             assert!(starts_html(line), "{line:?}");
         }
@@ -717,6 +733,12 @@ mod tests {
             "<b> a",
             "<b",
             "<b a='>'",
+            "<b a=\"b\">c</b>",
+            "<b>\"a\" b>",
+            "<b>'a'>",
+            "<b a=\"b\"c>",
+            "<b a=\"b>",
+            "<b a='>' b> c 'd'>",
             "<divs>a",
             "<div:a>",
             "<https://x.y>",
