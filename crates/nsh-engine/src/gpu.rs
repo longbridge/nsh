@@ -43,7 +43,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -178,6 +178,15 @@ fn device_limits(adapter: wgpu::Limits) -> wgpu::Limits {
     }
 }
 
+/// An external wake stays dirty until the render thread takes it. A wake
+/// before then joins the frame already asked for, one after asks for another.
+mod external {
+    pub(super) const CLEAN: u8 = 0;
+    pub(super) const DIRTY: u8 = 1;
+    #[cfg(target_os = "macos")]
+    pub(super) const SENT: u8 = 2;
+}
+
 /// What the main thread and the render thread share of a view.
 #[derive(Default)]
 struct Shared {
@@ -185,7 +194,13 @@ struct Shared {
     /// A frame is due: something changed, or its renderer animates.
     due: AtomicBool,
     /// Set by [`GpuWaker::wake`] from an external thread.
-    external_dirty: AtomicBool,
+    external_dirty: AtomicU8,
+    /// The renderer animates or found no free destination.
+    #[cfg(target_os = "macos")]
+    clock: AtomicBool,
+    /// A frame the render thread left for the main thread to collect.
+    #[cfg(target_os = "macos")]
+    collect: AtomicBool,
     /// Generation of the active [`GpuWaker`]: bumped when a renderer is
     /// replaced, cleared, or removed so stale wakers become no-ops.
     waker_gen: AtomicUsize,
@@ -271,6 +286,9 @@ enum Command {
     Window(NodeId, Option<Window>),
     Remove(NodeId),
     Frame,
+    /// Dropped at the end of this round, after any ready notification.
+    #[cfg(all(test, target_os = "macos"))]
+    Fence(mpsc::Sender<()>),
 }
 
 /// Android: a view's `ANativeWindow` and what keeps it alive
@@ -351,20 +369,53 @@ struct View {
     scale: f32,
     /// The names of its props bound to animated values, made once.
     names: Names,
+    /// A change sent to the render thread since the last request for frames.
+    #[cfg(target_os = "macos")]
+    changed: bool,
+    /// The render thread shows the frames itself when both are set.
+    #[cfg(target_os = "macos")]
+    surfaces: bool,
+    #[cfg(target_os = "macos")]
+    presents: bool,
 }
 
 impl View {
+    #[cfg(target_os = "macos")]
+    fn changed(&self) -> bool {
+        has_area(self.pixels)
+            && !self.shared.hidden.load(Ordering::Acquire)
+            && (self.changed
+                || self.shared.external_dirty.load(Ordering::SeqCst) == external::DIRTY)
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.needs_render()
+            || self.shared.try_frames().is_none_or(|frames| {
+                frames.presentation == Presentation::ClearPending
+                    || frames.target.pending()
+                    || (!has_area(self.pixels) && frames.presentation == Presentation::Frame)
+            })
+    }
+
+    fn mark_due(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.changed = true;
+        }
+        self.shared.due.store(true, Ordering::Release);
+    }
+
     fn needs_render(&self) -> bool {
         self.due() && !self.shared.hidden.load(Ordering::Acquire)
     }
 
     /// A frame is due and it could show one, in sight or not.
     fn due(&self) -> bool {
-        // `SeqCst` pairs with `external_dirty.swap(true, SeqCst)` and each
+        // `SeqCst` pairs with `external_dirty.fetch_max(DIRTY, SeqCst)` and each
         // backend's `ticking.store(false, SeqCst)` / `ticking.load(SeqCst)`
         // Dekker handshake so a wake cannot be missed on weakly-ordered CPUs.
         (self.shared.due.load(Ordering::SeqCst)
-            || self.shared.external_dirty.load(Ordering::SeqCst))
+            || self.shared.external_dirty.load(Ordering::SeqCst) != external::CLEAN)
             && has_area(self.pixels)
             && self.shared.shows()
     }
@@ -470,6 +521,10 @@ impl GpuViews {
     /// view draws nothing.
     pub fn set(&mut self, id: NodeId, source: Option<GpuSource>) {
         let view = self.views.entry(id).or_default();
+        #[cfg(target_os = "macos")]
+        {
+            view.changed = source.is_some();
+        }
         let shared = view.shared.clone();
         view.generation = source.as_ref().map(|_| Arc::new(()));
         let report = view.generation.as_ref().map(|current| {
@@ -495,10 +550,13 @@ impl GpuViews {
     /// Props of view `id` changed (`MountItem::ComponentProps`; `None`
     /// removes one).
     pub fn set_props(&mut self, id: NodeId, props: &[(Arc<str>, Option<JsonValue>)]) {
-        if !self.views.contains_key(&id) || props.is_empty() {
+        let Some(view) = self.views.get_mut(&id) else {
+            return;
+        };
+        if props.is_empty() {
             return;
         }
-        self.mark_due(id);
+        view.mark_due();
         self.send(Command::Props(id, props.to_vec()));
     }
 
@@ -516,7 +574,7 @@ impl GpuViews {
             }
             _ => return,
         };
-        self.mark_due(id);
+        view.mark_due();
         self.send(command);
     }
 
@@ -538,7 +596,7 @@ impl GpuViews {
         }
         view.pixels = pixels;
         view.scale = scale;
-        self.mark_due(id);
+        view.mark_due();
         self.send(Command::Size(id, pixels, scale));
     }
 
@@ -547,10 +605,14 @@ impl GpuViews {
     /// [`crate::shader::ShaderView::show_on_surfaces`] does.
     #[cfg(any(target_vendor = "apple", windows))]
     pub fn show_on_surfaces(&mut self, id: NodeId, on: bool) {
-        if !self.views.contains_key(&id) {
+        let Some(view) = self.views.get_mut(&id) else {
             return;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            view.surfaces = on;
         }
-        self.mark_due(id);
+        view.mark_due();
         self.send(Command::Surfaces(id, on));
     }
 
@@ -560,10 +622,14 @@ impl GpuViews {
     /// read-back frames); `None` goes back to that.
     #[cfg(target_vendor = "apple")]
     pub fn present_on_render_thread(&mut self, id: NodeId, presenter: Option<Presenter>) {
-        if !self.views.contains_key(&id) {
+        let Some(view) = self.views.get_mut(&id) else {
             return;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            view.presents = presenter.is_some();
         }
-        self.mark_due(id);
+        view.mark_due();
         self.send(Command::Presenter(id, presenter));
     }
 
@@ -603,7 +669,9 @@ impl GpuViews {
     pub fn remove(&mut self, id: NodeId) {
         if let Some(view) = self.views.remove(&id) {
             view.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
-            view.shared.external_dirty.store(false, Ordering::Release);
+            view.shared
+                .external_dirty
+                .store(external::CLEAN, Ordering::Release);
             view.shared.due.store(false, Ordering::Release);
             self.send(Command::Remove(id));
         }
@@ -613,14 +681,13 @@ impl GpuViews {
     /// page, in a hidden window) or came back: out of sight it renders no
     /// frame, and its frames due wait for it.
     pub fn set_hidden(&mut self, id: NodeId, hidden: bool) {
-        if let Some(view) = self.views.get(&id) {
+        if let Some(view) = self.views.get_mut(&id) {
+            // A frame already asked for may have found the view hidden.
+            #[cfg(target_os = "macos")]
+            if !hidden && view.shared.hidden.load(Ordering::Acquire) && view.due() {
+                view.changed = true;
+            }
             view.shared.hidden.store(hidden, Ordering::Release);
-        }
-    }
-
-    fn mark_due(&self, id: NodeId) {
-        if let Some(view) = self.views.get(&id) {
-            view.shared.due.store(true, Ordering::Release);
         }
     }
 
@@ -628,13 +695,29 @@ impl GpuViews {
     /// one on its way back, or a displayed frame being cleared. Nothing once
     /// the render thread ended.
     pub fn wants_frame(&self) -> bool {
+        self.views.values().any(View::wants_frame) && !self.ended()
+    }
+
+    /// Whether a change still needs a call to [`Self::tick`]. A frame
+    /// already asked for may still be due while the renderer draws it.
+    #[cfg(target_os = "macos")]
+    pub fn has_unscheduled_change(&self) -> bool {
+        self.views.values().any(View::changed) && !self.ended()
+    }
+
+    /// Whether a view needs the frame clock: it animates, waits for a free
+    /// destination, or has frames for the main thread to collect. A surface
+    /// on its way to the render thread's presenter needs none of those.
+    #[cfg(target_os = "macos")]
+    pub fn needs_clock(&self) -> bool {
         self.views.values().any(|v| {
-            v.needs_render()
-                || v.shared.try_frames().is_none_or(|frames| {
-                    frames.presentation == Presentation::ClearPending
-                        || frames.target.pending()
-                        || (!has_area(v.pixels) && frames.presentation == Presentation::Frame)
-                })
+            if !v.presents || !v.surfaces {
+                return v.wants_frame();
+            }
+            v.shared.collect.load(Ordering::SeqCst)
+                || (has_area(v.pixels)
+                    && !v.shared.hidden.load(Ordering::Acquire)
+                    && v.shared.clock.load(Ordering::SeqCst))
         }) && !self.ended()
     }
 
@@ -663,7 +746,12 @@ impl GpuViews {
                     let Some(mut frames) = view.shared.try_frames() else {
                         continue;
                     };
-                    if has_area(view.pixels) && frames.target.collect() {
+                    let collected = has_area(view.pixels) && frames.target.collect();
+                    #[cfg(target_os = "macos")]
+                    if view.shared.collect.load(Ordering::SeqCst) && !frames.target.pending() {
+                        view.shared.collect.store(false, Ordering::SeqCst);
+                    }
+                    if collected {
                         frames.presentation = Presentation::Frame;
                         true
                     } else if frames.presentation == Presentation::ClearPending {
@@ -678,7 +766,28 @@ impl GpuViews {
                 }
             }
         }
-        if self.views.values().any(View::needs_render) {
+        #[cfg(not(target_os = "macos"))]
+        let frame = self.views.values().any(View::needs_render);
+        #[cfg(target_os = "macos")]
+        let frame = {
+            let mut frame = false;
+            for view in self.views.values_mut() {
+                if view.changed() || view.needs_render() {
+                    frame = true;
+                    view.changed = false;
+                    // Only claim wakes this request can cover. The render
+                    // thread takes SENT and DIRTY alike in one swap.
+                    let _ = view.shared.external_dirty.compare_exchange(
+                        external::DIRTY,
+                        external::SENT,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
+            }
+            frame
+        };
+        if frame {
             self.send(Command::Frame);
         }
     }
@@ -897,8 +1006,12 @@ impl RenderView {
                 self.renderer = None;
                 // `dirty` stays: a collapsed view's frame is still to clear.
                 self.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
-                self.shared.external_dirty.store(false, Ordering::Release);
+                self.shared
+                    .external_dirty
+                    .store(external::CLEAN, Ordering::Release);
                 self.shared.due.store(false, Ordering::Release);
+                #[cfg(target_os = "macos")]
+                self.shared.clock.store(false, Ordering::SeqCst);
                 self.fail("The GPU renderer panicked");
                 None
             }
@@ -910,10 +1023,19 @@ impl RenderView {
     }
 
     fn update_due(&mut self) {
-        let due = self.renderer.is_some()
-            && (self.dirty
-                || self.shared.external_dirty.load(Ordering::Acquire)
-                || self.animating());
+        let external = self.shared.external_dirty.load(Ordering::Acquire) != external::CLEAN;
+        // A wake during a frame does not tell whether the renderer also
+        // needs the clock once the frame is shown.
+        #[cfg(target_os = "macos")]
+        let check = !external || self.presenter.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let check = !external;
+        let animating = self.renderer.is_some() && !self.dirty && check && self.animating();
+        let due = self.renderer.is_some() && (self.dirty || external || animating);
+        #[cfg(target_os = "macos")]
+        if !self.dirty || self.renderer.is_none() {
+            self.shared.clock.store(animating, Ordering::SeqCst);
+        }
         self.shared.due.store(due, Ordering::Release);
     }
 }
@@ -933,11 +1055,14 @@ fn make_waker(shared: &Arc<Shared>, wake: &Arc<Mutex<Option<Wake>>>) -> GpuWaker
         }
         // Coalesce multiple external wakes before the next render into one host
         // wake-up. `SeqCst` pairs with the backend's `ticking` Dekker check in
-        // `on_ready` and `View::due`. Note: the generation check and this swap
+        // `on_ready` and `View::due`. Note: the generation check and this write
         // are not atomic together; if the renderer is replaced concurrently,
         // `render()` either draws one extra frame or clears `external_dirty`
         // when `renderer` is `None`.
-        let was_dirty = shared.external_dirty.swap(true, Ordering::SeqCst);
+        let was_dirty = shared
+            .external_dirty
+            .fetch_max(external::DIRTY, Ordering::SeqCst)
+            != external::CLEAN;
         shared.due.store(true, Ordering::SeqCst);
         if !was_dirty && let Some(wake) = wake.upgrade() {
             let cb = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -1096,7 +1221,14 @@ fn run(
         };
         // Everything queued meanwhile, then one round of frames.
         let mut frame = false;
+        #[cfg(all(test, target_os = "macos"))]
+        let mut _fence = None;
         for command in std::iter::once(first).chain(rx.try_iter()) {
+            #[cfg(all(test, target_os = "macos"))]
+            if let Command::Fence(done) = command {
+                _fence = Some(done);
+                break;
+            }
             if opened.is_none() && matches!(command, Command::Set(..)) {
                 let device = open();
                 publish(
@@ -1122,13 +1254,23 @@ fn run(
         }
         let mut events = Vec::new();
         let mut ready = false;
+        let mut poll = false;
         for (&id, view) in &mut views {
-            ready |= render(device, format, view, &pending_gpu_done, |e| {
+            poll |= render(device, format, view, &pending_gpu_done, |e| {
                 events.push((id, e.name, e.data))
             });
+            #[cfg(target_os = "macos")]
+            if view.presenter.is_some()
+                && has_area(view.pixels)
+                && !view.shared.hidden.load(Ordering::Acquire)
+            {
+                ready |= view.shared.clock.load(Ordering::SeqCst)
+                    || view.shared.external_dirty.load(Ordering::SeqCst) == external::DIRTY;
+            }
         }
-        if ready {
+        if poll {
             let _ = device.device.poll(wgpu::PollType::Poll);
+            ready = true;
         }
         if !events.is_empty() {
             outbox
@@ -1185,13 +1327,17 @@ fn apply(
             {
                 let mut frames = view.shared.frames();
                 frames.target.clear_frame();
+                #[cfg(target_os = "macos")]
+                view.shared.collect.store(false, Ordering::SeqCst);
                 frames.presentation = Presentation::Empty;
                 drop(frames);
                 presenter(None);
             }
             view.made = Instant::now();
             view.dirty = true;
-            view.shared.external_dirty.store(false, Ordering::Release);
+            view.shared
+                .external_dirty
+                .store(external::CLEAN, Ordering::Release);
             if let Some(device) = device
                 && view.renderer.is_some()
             {
@@ -1272,6 +1418,8 @@ fn apply(
             }
         }
         Command::Frame => return true,
+        #[cfg(all(test, target_os = "macos"))]
+        Command::Fence(_) => unreachable!(),
     }
     false
 }
@@ -1329,6 +1477,11 @@ fn render(
         }
         let mut frames = view.shared.frames();
         frames.target.clear_frame();
+        #[cfg(target_os = "macos")]
+        {
+            view.shared.clock.store(false, Ordering::SeqCst);
+            view.shared.collect.store(false, Ordering::SeqCst);
+        }
         let cleared = frames.presentation == Presentation::Frame;
         view.dirty = false;
         // Cleared from here, in the order of its frames (a clear the main
@@ -1351,17 +1504,26 @@ fn render(
     if view.renderer.is_none() {
         // Clear any stale `external_dirty` left by a race between an old
         // `GpuWaker` and `Command::Set(id, _, None, _)` so the host clock stops.
-        view.shared.external_dirty.store(false, Ordering::Release);
+        view.shared
+            .external_dirty
+            .store(external::CLEAN, Ordering::Release);
         view.update_due();
         return false;
     }
     if view.shared.hidden.load(Ordering::Acquire) {
         return false;
     }
-    if view.shared.external_dirty.swap(false, Ordering::AcqRel) {
+    if view
+        .shared
+        .external_dirty
+        .swap(external::CLEAN, Ordering::AcqRel)
+        != external::CLEAN
+    {
         view.dirty = true;
     }
     if !view.dirty && !view.animating() {
+        #[cfg(target_os = "macos")]
+        view.shared.clock.store(false, Ordering::SeqCst);
         return false;
     }
     let (width, height) = view.pixels;
@@ -1388,11 +1550,21 @@ fn render(
     let (destination, target, target_format) = {
         let mut shared = view.shared.frames();
         let frames = &mut shared.target;
-        let Some(target_format) = frames.surface_format(&device.device, format, width, height)
-        else {
-            return false;
-        };
-        let Some(destination) = frames.destination(&device.device, format, width, height) else {
+        let free = frames
+            .surface_format(&device.device, format, width, height)
+            .and_then(|target_format| {
+                frames
+                    .destination(&device.device, format, width, height)
+                    .map(|d| (target_format, d))
+            });
+        let Some((target_format, destination)) = free else {
+            #[cfg(target_os = "macos")]
+            if view.presenter.is_some() {
+                // The pool can be full at either lookup. Keep the change
+                // for the next display frame, even if a wake brought it.
+                view.shared.due.store(true, Ordering::Release);
+                view.shared.clock.store(true, Ordering::SeqCst);
+            }
             return false;
         };
         (destination, frames.view(destination).clone(), target_format)
@@ -1474,6 +1646,10 @@ fn render(
     }
     view.dirty = false;
     view.update_due();
+    #[cfg(target_os = "macos")]
+    if !presented {
+        view.shared.collect.store(true, Ordering::SeqCst);
+    }
     // Nothing for the main thread to show.
     !presented
 }
@@ -1567,6 +1743,251 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         panic!("no GPU view frame within five seconds");
+    }
+
+    #[cfg(target_os = "macos")]
+    mod off_link {
+        use objc2_core_foundation::Type;
+
+        use super::*;
+
+        /// Wait for the round, including its wake, without asking for another.
+        fn finish(views: &mut GpuViews) {
+            let (done, rx) = mpsc::channel();
+            views.send(Command::Fence(done));
+            assert_eq!(rx.recv(), Err(mpsc::RecvError));
+            assert!(!views.ended());
+        }
+
+        fn presenting(source: GpuSource) -> Option<(GpuViews, Arc<AtomicUsize>)> {
+            let mut views = GpuViews::new(PixelFormat::Rgba);
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let count = wakes.clone();
+            views.on_ready(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            });
+            views.set(1, Some(source));
+            views.show_on_surfaces(1, true);
+            views.present_on_render_thread(1, Some(Box::new(|_| {})));
+            views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+            finish(&mut views);
+            if matches!(
+                *views.worker.as_ref().unwrap().device.lock().unwrap(),
+                Opened::Failed
+            ) {
+                return None;
+            }
+            Some((views, wakes))
+        }
+
+        #[test]
+        fn one_change_needs_no_clock_or_wake() {
+            let WakeableHandles { source, frames, .. } = wakeable();
+            let Some((mut views, wakes)) = presenting(source) else {
+                return;
+            };
+            assert!(views.has_unscheduled_change());
+            // Hold submission up until after the main thread's final check.
+            let shared = views.views[&1].shared.clone();
+            let held = shared.frames();
+            views.tick(|_| unreachable!());
+            assert!(views.wants_frame());
+            assert!(!views.has_unscheduled_change());
+            assert!(!views.needs_clock());
+            drop(held);
+            finish(&mut views);
+            assert_eq!(frames.load(Ordering::Relaxed), 1);
+            assert!(views.with_surface(1, |_| ()).is_some());
+            assert!(!views.needs_clock());
+            assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        }
+
+        struct Moving;
+        impl GpuRenderer for Moving {
+            fn animating(&self) -> bool {
+                true
+            }
+            fn render(&mut self, _: &mut GpuFrame<'_>) {}
+        }
+
+        #[test]
+        fn an_animation_wakes_the_clock_until_collapsed_or_removed() {
+            let Some((mut views, wakes)) = presenting(nsh_gpu::renderer_source(|| Moving)) else {
+                return;
+            };
+            views.tick(|_| {});
+            finish(&mut views);
+            assert!(views.needs_clock());
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+            views.set_size(1, size(px(0.0), px(0.0)), 1.0);
+            finish(&mut views);
+            assert!(!views.needs_clock() && !views.has_unscheduled_change());
+            views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+            views.tick(|_| {});
+            finish(&mut views);
+            assert!(views.needs_clock());
+            views.set(1, None);
+            finish(&mut views);
+            assert!(!views.needs_clock() && !views.has_unscheduled_change());
+            views.remove(1);
+            assert!(!views.needs_clock() && !views.has_unscheduled_change());
+        }
+
+        #[test]
+        fn a_full_surface_pool_wakes_the_clock_until_a_frame_fits() {
+            let WakeableHandles { source, frames, .. } = wakeable();
+            let Some((mut views, wakes)) = presenting(source) else {
+                return;
+            };
+            let mut held = Vec::new();
+            // Keep every surface in use, as the window server can.
+            loop {
+                views.tick(|_| {});
+                finish(&mut views);
+                if views.needs_clock() {
+                    break;
+                }
+                assert_eq!(frames.load(Ordering::Relaxed) as usize, held.len() + 1);
+                let surface = views.with_surface(1, Type::retain).unwrap();
+                surface.increment_use_count();
+                held.push(surface);
+                views.set_animated(1, "red", AnimatedPropValue::Number(0.5));
+            }
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+            assert_eq!(frames.load(Ordering::Relaxed) as usize, held.len());
+            for surface in &held {
+                surface.decrement_use_count();
+            }
+            views.tick(|_| {});
+            finish(&mut views);
+            assert_eq!(frames.load(Ordering::Relaxed) as usize, held.len() + 1);
+            assert!(!views.needs_clock() && !views.has_unscheduled_change());
+        }
+
+        #[test]
+        fn wakes_before_render_join_the_frame_and_one_during_render_asks_again() {
+            struct Wakes {
+                gate: Arc<std::sync::Barrier>,
+                waker: Arc<std::sync::OnceLock<GpuWaker>>,
+                frames: Arc<AtomicUsize>,
+            }
+            impl GpuRenderer for Wakes {
+                fn prepare(&mut self, cx: &GpuContext<'_>) {
+                    self.waker.set(cx.waker()).unwrap();
+                }
+
+                fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {
+                    self.gate.wait();
+                }
+
+                fn render(&mut self, _: &mut GpuFrame<'_>) {
+                    if self.frames.fetch_add(1, Ordering::Relaxed) == 0 {
+                        self.waker.get().unwrap().wake();
+                    }
+                }
+            }
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let frames = Arc::new(AtomicUsize::new(0));
+            let waker = Arc::new(std::sync::OnceLock::new());
+            let source = {
+                let (gate, frames, waker) = (gate.clone(), frames.clone(), waker.clone());
+                nsh_gpu::renderer_source(move || Wakes {
+                    gate: gate.clone(),
+                    frames: frames.clone(),
+                    waker: waker.clone(),
+                })
+            };
+            let Some((mut views, wakes)) = presenting(source) else {
+                return;
+            };
+            views.set_props(1, &[("wait".into(), None)]);
+            let wake = waker.get().unwrap();
+            wake.wake();
+            views.tick(|_| {});
+            wake.wake();
+            let joined = !views.has_unscheduled_change() && wakes.load(Ordering::Relaxed) == 1;
+            gate.wait();
+            assert!(joined, "both wakes are for the frame already asked for");
+            finish(&mut views);
+            assert!(views.has_unscheduled_change() && !views.needs_clock());
+            assert_eq!(wakes.load(Ordering::Relaxed), 3, "the waker and the worker");
+            views.tick(|_| {});
+            finish(&mut views);
+            assert_eq!(frames.load(Ordering::Relaxed), 2);
+            assert!(!views.has_unscheduled_change() && !views.needs_clock());
+        }
+
+        #[test]
+        fn a_wake_waits_for_a_hidden_view() {
+            let WakeableHandles {
+                source,
+                waker,
+                frames,
+                ..
+            } = wakeable();
+            let Some((mut views, _)) = presenting(source) else {
+                return;
+            };
+            let wake = waker.lock().unwrap().clone().unwrap();
+            wake.wake();
+            views.set_hidden(1, true);
+            views.tick(|_| {});
+            finish(&mut views);
+            assert!(!views.has_unscheduled_change() && !views.needs_clock());
+            assert_eq!(frames.load(Ordering::Relaxed), 0);
+            views.set_hidden(1, false);
+            assert!(views.has_unscheduled_change());
+            views.tick(|_| {});
+            finish(&mut views);
+            assert_eq!(frames.load(Ordering::Relaxed), 1);
+            assert!(!views.has_unscheduled_change() && !views.needs_clock());
+        }
+
+        #[test]
+        fn frames_left_to_collect_need_the_clock() {
+            let Some((mut views, wakes)) = presenting(wakeable().source) else {
+                return;
+            };
+            views.show_on_surfaces(1, false);
+            assert!(views.needs_clock());
+            views.tick(|_| {});
+            finish(&mut views);
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+            assert!(views.needs_clock());
+            assert!(wait_for_frame(&mut views));
+            assert!(!views.needs_clock());
+            views.present_on_render_thread(1, None);
+            assert!(views.needs_clock());
+            views.set_size(1, size(px(0.0), px(0.0)), 1.0);
+            finish(&mut views);
+            assert!(views.needs_clock(), "a clear to collect");
+            views.tick(|id| assert_eq!(id, 1));
+            assert!(!views.needs_clock());
+        }
+
+        #[test]
+        fn a_renderer_that_panics_releases_the_clock() {
+            struct Panics(bool);
+            impl GpuRenderer for Panics {
+                fn animating(&self) -> bool {
+                    true
+                }
+                fn render(&mut self, _: &mut GpuFrame<'_>) {
+                    assert!(!self.0, "second frame");
+                    self.0 = true;
+                }
+            }
+            let Some((mut views, _)) = presenting(nsh_gpu::renderer_source(|| Panics(false)))
+            else {
+                return;
+            };
+            views.tick(|_| {});
+            finish(&mut views);
+            assert!(views.needs_clock());
+            views.tick(|_| {});
+            finish(&mut views);
+            assert!(!views.needs_clock() && !views.has_unscheduled_change());
+        }
     }
 
     /// Apple: what [`GpuViews::present_on_render_thread`] buys. A layer (no
