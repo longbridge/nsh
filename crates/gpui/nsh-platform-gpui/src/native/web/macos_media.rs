@@ -191,7 +191,7 @@ mod tests {
                     webView: &*any,
                     requestMediaCapturePermissionForOrigin: &*any,
                     initiatedByFrame: &*any,
-                    r#type: kind,
+                    type: kind,
                     decisionHandler: &*decide
                 ];
                 answers.take()
