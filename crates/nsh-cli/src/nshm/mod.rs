@@ -654,10 +654,13 @@ fn add_to(app: &mut App, backup: &mut Backup, added: Added) -> anyhow::Result<()
     let versioned = match &this.origin {
         _ if this.own => true,
         Origin::Registry => true,
-        Origin::Git { .. } => this
-            .dir
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy() == this.locked.version),
+        // A version's tag named the commit it took.
+        Origin::Git { .. } => {
+            use fetch::Fetch as _;
+            net.candidates(&name, &this.origin)?
+                .iter()
+                .any(|c| c.version.is_some() && c.commit == this.locked.commit)
+        }
         Origin::Path(_) => false,
     };
     if req.is_none() && versioned {
