@@ -717,12 +717,12 @@ fn propagate_colgroup_widths(el: &mut DomElement, left: &mut usize) {
                         && c.tag == "col"
                     {
                         // Written once per cell: a number, not whatever
-                        // the page has there.
+                        // the page has there, and one of few digits.
                         let width = c
                             .attr("width")
                             .and_then(|w| w.trim().parse::<f64>().ok())
                             .filter(|w| *w > 0.0 && w.is_finite());
-                        col_widths.push(width.map(|w| w.to_string()));
+                        col_widths.push(width.map(|w| w.min(MAX_COL_WIDTH).to_string()));
                     }
                 }
             }
@@ -737,6 +737,9 @@ fn propagate_colgroup_widths(el: &mut DomElement, left: &mut usize) {
         }
     }
 }
+
+/// The widest a pasted column is, in pixels: far past any page's.
+const MAX_COL_WIDTH: f64 = 1_000_000.0;
 
 /// Gives each cell the widths of the columns it spans, 0 for one without.
 fn apply_colgroup_to_rows(

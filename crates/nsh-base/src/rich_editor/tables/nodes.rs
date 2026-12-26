@@ -389,6 +389,10 @@ mod tests {
         ));
         let widths: Vec<_> = (0..5).map(|i| colwidth(&t, 0, i)).collect();
         assert_eq!(json!(widths), json!([[64.5], null, null, null, [7]]));
+        let t = parse(
+            r#"<table><colgroup><col width="1e308"></colgroup><tbody><tr><td>a</td></tr></tbody></table>"#,
+        );
+        assert_eq!(colwidth(&t, 0, 0), json!([1_000_000]));
     }
 
     #[test]

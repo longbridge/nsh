@@ -1141,6 +1141,12 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                 false => (table.head.as_slice(), table.rows.as_slice()),
             };
             row(head, out);
+            // The header is read back only when it is as wide as the
+            // delimiter row below it.
+            let filled: usize = head.iter().map(|c| c.span().max(1)).sum();
+            for _ in filled..columns {
+                out.push_str("  |");
+            }
             out.push('\n');
             out.push_str(indent);
             out.push('|');
@@ -1945,6 +1951,18 @@ mod tests {
             "<table><tbody><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></tbody></table>"
         );
         assert_eq!(to_markdown(&doc), "| a | b |\n| --- | --- |\n| 1 | 2 |");
+
+        // A first row far shorter than the table is still its header.
+        let html = format!(
+            "<table><tr><td>Title</td></tr><tr>{}</tr></table>",
+            "<td>x</td>".repeat(100)
+        );
+        let text = to_markdown(&Parser::new().html(&html));
+        let read = Parser::new().markdown(&text);
+        assert!(
+            matches!(&read.blocks[0], Block::Table(t) if t.columns() == 100),
+            "{text}"
+        );
         let reported = Reported {
             text: "1\t2".to_owned(),
             start: None,
