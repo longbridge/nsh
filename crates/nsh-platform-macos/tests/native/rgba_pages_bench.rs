@@ -8,8 +8,13 @@
 //! ```
 //!
 //! prints the main thread's CPU time per page, the longest turn of its run
-//! loop, and the process's footprint with
-//! [`HELD`] pages on screen.
+//! loop, the time from a new source to its page on screen, and the process's
+//! footprint with [`HELD`] pages on screen.
+//!
+//! `NSH_RGBA_PAGES_BENCH_FILTER=1` inverts the pages, as a viewer's dark mode
+//! does. `NSH_RGBA_PAGES_BENCH_BUFFERS` is `shared` (every page over one
+//! buffer, the default), `dropped` (a buffer for each page, which the app
+//! hands over) or `kept` (the app keeps those of the pages on screen too).
 
 use std::{
     cell::RefCell,
@@ -66,6 +71,28 @@ fn page_in(slot: usize, asked: usize) -> usize {
     asked.saturating_sub(slot + 1) / HELD
 }
 
+/// Whether the bench's variable `name` is `value`.
+fn asks(name: &str, value: &str) -> bool {
+    std::env::var(format!("NSH_RGBA_PAGES_BENCH_{name}")).is_ok_and(|v| v == value)
+}
+
+/// The next page's buffer for `slot`, as `NSH_RGBA_PAGES_BENCH_BUFFERS` says.
+fn buffer(slot: usize) -> Arc<[u8]> {
+    thread_local! {
+        static KEPT: RefCell<[Option<Arc<[u8]>>; HELD]> = const { RefCell::new([const { None }; HELD]) };
+    }
+    let shared = pixels();
+    if asks("BUFFERS", "kept") {
+        let own: Arc<[u8]> = Arc::from(&shared[..]);
+        KEPT.with_borrow_mut(|kept| kept[slot] = Some(own.clone()));
+        own
+    } else if asks("BUFFERS", "dropped") {
+        Arc::from(&shared[..])
+    } else {
+        shared
+    }
+}
+
 #[component]
 fn Scene() -> impl IntoElement {
     let asked = signal(0usize);
@@ -75,6 +102,7 @@ fn Scene() -> impl IntoElement {
             asked.set(next);
         }
     });
+    let filter = asks("FILTER", "1");
     view()
         .size_full()
         .flex_row()
@@ -84,11 +112,12 @@ fn Scene() -> impl IntoElement {
             effect(move || page.set(page_in(slot, asked.get())));
             image(move || {
                 page.get();
-                // A new source, over the same pixels: nothing is cached.
-                ImageSrc::rgba(PAGE.0, PAGE.1, pixels())
+                // A new source: nothing is cached.
+                ImageSrc::rgba(PAGE.0, PAGE.1, buffer(slot))
             })
             .w(px(200.0))
             .h(px(260.0))
+            .when(filter, |image| image.invert(1.0))
             .on_load(
                 move |_: &nsh_core::Size<nsh_core::geometry::DevicePixels>| {
                     SHOWN.fetch_add(1, Ordering::SeqCst);
@@ -113,20 +142,26 @@ fn turn() {
 }
 
 /// Runs the loop until `pages` pages were shown and their pictures reached
-/// the screen; the main thread's longest turn, in CPU time.
-fn show(pages: usize) -> Duration {
-    let end = Instant::now() + Duration::from_secs(10);
+/// the screen: the main thread's longest turn, in CPU time, and the time the
+/// last one took to show.
+fn show(pages: usize) -> (Duration, Duration) {
+    let start = Instant::now();
+    let end = start + Duration::from_secs(10);
     let mut longest = Duration::ZERO;
     let mut settled = None;
     loop {
         let before = thread_cpu();
         turn();
+        if settled.is_none() && SHOWN.load(Ordering::SeqCst) >= pages {
+            // Commits the picture, if the turn did not.
+            objc2_quartz_core::CATransaction::flush();
+            settled = Some(Instant::now());
+        }
         longest = longest.max(thread_cpu() - before);
-        if SHOWN.load(Ordering::SeqCst) >= pages {
-            let since = *settled.get_or_insert_with(Instant::now);
-            if since.elapsed() > Duration::from_millis(60) {
-                return longest;
-            }
+        if let Some(shown) = settled
+            && shown.elapsed() > Duration::from_millis(60)
+        {
+            return (longest, shown - start);
         }
         assert!(Instant::now() < end, "page {pages} never showed");
     }
@@ -172,20 +207,23 @@ pub(super) fn run() {
     // Every slot starts with a page.
     show(HELD);
 
-    let (mut cpu, mut longest) = (Vec::new(), Vec::new());
+    let (mut cpu, mut longest, mut shown) = (Vec::new(), Vec::new(), Vec::new());
     for n in 1..=pages {
         let before = thread_cpu();
         ASKED.store(HELD + n, Ordering::SeqCst);
-        longest.push(show(HELD + n).as_secs_f64() * 1000.0);
+        let (turn, time) = show(HELD + n);
+        longest.push(turn.as_secs_f64() * 1000.0);
+        shown.push(time.as_secs_f64() * 1000.0);
         cpu.push((thread_cpu() - before).as_secs_f64() * 1000.0);
     }
     println!(
-        "rgba pages bench: {pages} pages of {}x{}, main thread per page: cpu median {:.2} ms, longest turn median {:.2} ms, max {:.2} ms",
+        "rgba pages bench: {pages} pages of {}x{}, main thread per page: cpu median {:.2} ms, longest turn median {:.2} ms, max {:.2} ms; new source to shown median {:.2} ms",
         PAGE.0,
         PAGE.1,
         median(&mut cpu),
         median(&mut longest),
         longest[longest.len() - 1],
+        median(&mut shown),
     );
     let footprint = std::process::Command::new("/usr/bin/footprint")
         .args(["-p", &std::process::id().to_string()])

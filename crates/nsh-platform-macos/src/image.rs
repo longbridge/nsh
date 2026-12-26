@@ -1091,6 +1091,23 @@ fn images() -> &'static Images<Picture> {
     &IMAGES
 }
 
+/// Pixel buffers to bake a look into, in the same budget: a filter reads a
+/// `CGImage`, so they are images over the buffer itself where [`images`] would
+/// first copy them into a surface to show.
+fn filter_sources() -> &'static Images<Picture> {
+    static SOURCES: LazyLock<Images<Picture>> = LazyLock::new(|| {
+        Images::new(
+            nsh_core::image::budget(),
+            |bytes: &ImageData, _: &Target| {
+                let picture = rgba_filter_source(bytes)?;
+                let cost = picture.cost();
+                Ok((picture.clone(), picture.natural, cost))
+            },
+        )
+    });
+    &SOURCES
+}
+
 /// Pictures with a look, in the same budget.
 fn variants() -> &'static MemoryCache<VariantKey, Picture> {
     static VARIANTS: LazyLock<MemoryCache<VariantKey, Picture>> =
@@ -1257,17 +1274,21 @@ fn fetch_inner(
         .and_then(|d| d.rgba())
         .map(|(w, h, _)| Natural::Pixels(w, h));
     let transient = rgba_natural.is_some();
+    let images = match transient && !look.plain() {
+        true => filter_sources(),
+        false => images(),
+    };
     // In memory: here and now, as the callers expect.
     if let Some(natural) = rgba_natural
         && !look.plain()
         && let Some(hit) =
-            get_live_transient_variant(&look.variant(images().key_of(&request, natural)))
+            get_live_transient_variant(&look.variant(images.key_of(&request, natural)))
     {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(Ok(hit));
         return (None, None);
     }
-    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
+    if let Some((decoded, key, lease)) = images.cached_keyed(&request) {
         let hit = match look.plain() {
             true => Some((decoded.value, DisplayLease::from_lease(lease))),
             false if !transient => variants()
@@ -1286,7 +1307,7 @@ fn fetch_inner(
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(result);
     });
-    let ticket = images().load_keyed(
+    let ticket = images.load_keyed(
         request,
         Box::new(move |result| {
             let (decoded, key, lease) = match result {
@@ -1517,6 +1538,18 @@ fn from_rgba(data: &ImageData) -> Result<Picture, String> {
     }
     let image = rgba::premultiplied_image(width, height, pixels).ok_or("cannot make a CGImage")?;
     Ok(Picture::still(Frame::Image(image), natural))
+}
+
+/// A pixel buffer as what a filter reads ([`filter_sources`]): an image over
+/// its own pixels when they are opaque, else over one premultiplied copy; any
+/// thread.
+fn rgba_filter_source(data: &ImageData) -> Result<Picture, String> {
+    let (width, height, _) = data.rgba().ok_or("not an RGBA image")?;
+    let image = nsh_platform_apple::rgba::image(data).ok_or("cannot make a CGImage")?;
+    Ok(Picture::still(
+        Frame::Image(image),
+        Natural::Pixels(width, height),
+    ))
 }
 
 /// Draws an SVG, its longest side `longest` pixels; any thread.
@@ -2802,6 +2835,37 @@ mod tests {
             rgba(&picture.cg_image().unwrap()).2,
             [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
         );
+    }
+
+    /// A filter reads a `CGImage`: opaque pixels reach it uncopied, not
+    /// through a surface, and it bakes the same pixels.
+    #[test]
+    fn a_filter_reads_opaque_rgba_from_the_source() {
+        let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 10, 200, 30, 255]);
+        let count = Arc::clone(&pixels);
+        let data = pixel_source(2, 1, pixels);
+        let source = rgba_filter_source(&data).unwrap();
+        assert!(!source.is_surface());
+        assert_eq!(source.pixel_width(), 2);
+
+        let mut invert = [0.0; 20];
+        for channel in 0..3 {
+            invert[channel * 6] = -1.0;
+            invert[channel * 5 + 4] = 1.0;
+        }
+        invert[18] = 1.0;
+        let look = Look {
+            blur: 0.0,
+            matrix: Some(invert),
+        };
+        let baked = |picture: &Picture| rgba(&look.apply(picture).cg_image().unwrap()).2;
+        assert_eq!(baked(&source), baked(&from_rgba(&data).unwrap()));
+
+        // The image shares the buffer, and lets go of it.
+        drop(data);
+        assert!(Arc::strong_count(&count) > 1);
+        drop(source);
+        assert_eq!(Arc::strong_count(&count), 1);
     }
 
     /// What opaque pixels fall back to without a surface.

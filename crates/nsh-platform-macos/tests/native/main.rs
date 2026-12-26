@@ -164,6 +164,7 @@ mod refresh_dismiss;
 mod reload_prompt;
 #[cfg(target_os = "macos")]
 mod removed_focus;
+#[cfg(target_os = "macos")]
 mod rgba_pages_bench;
 #[cfg(target_os = "macos")]
 mod scaled_input;

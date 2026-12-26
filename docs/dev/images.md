@@ -241,6 +241,8 @@
   shows it (`tests/native/rgba_pages_bench.rs`). Only when no surface can be made does an opaque buffer become an
   sRGB `NoneSkipLast` CGImage over a data provider holding the original `ImageData`, and one with transparency a
   premultiplied bitmap.
+  A filter reads a `CGImage`, so pictures with a blur or a color matrix skip the surface: they decode to those two
+  images in a cache of their own (`filter_sources`, the same budget), and only the filtered copy is made.
   iOS makes those two images always (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
   pixels into its bitmap, premultiplied, with no decode (`Native.pixels`), and keeps that bitmap cached like any
   image's until the buffer's last source goes, so a view shown again finds it. The browser's `<img>` shows files
