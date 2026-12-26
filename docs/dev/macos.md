@@ -175,7 +175,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   `View`, or a scroll view without sticky cells that has held no views yet and is no list's), which render directly as
   sublayers (`cell_box`) without inserting an `NSView` (deferring both backing layers and
   `setTranslatesAutoresizingMaskIntoConstraints(false)` / `_NSViewLayoutAux` until a view is actually attached;
-  mixing with a non-leaf sibling materializes them together in z-order). A box draws a solid background, one corner
+  mixing with a non-leaf sibling materializes them together in z-order; in a scroll view only those above that
+  sibling, as the leaves below it stay under the child views: `insert_above_leaves`). A box draws a solid background, one corner
   radius, and one solid side or two facing ones around square corners (`decor::BoxBorder`: a plain layer per side), so a row
   with a rule stays a box. Styles come after their `Insert` in a batch: `Mounter::begin_batch` reads them first, so
   that a view or text a leaf's layer cannot show goes in as a view at once. A text that only hears the mouse coming and

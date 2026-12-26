@@ -2333,7 +2333,13 @@ fn pick_in_node(view: &NshView, p: (f32, f32)) -> Option<Hit> {
 fn pick_children(view: &NshView, p: (f32, f32)) -> Option<Hit> {
     let cp = into_container(view, p);
     // Leaves among child views (cells in a row, #3807): all of them, in
-    // their order, not the leaves alone.
+    // their order, not the leaves alone. A scroll view's are below its
+    // views and what is raised among them.
+    if view.mixed_scroll()
+        && let Some(hit) = pick_subviews(view, p, cp)
+    {
+        return Some(hit);
+    }
     if let Some(all) = view.mixed_children() {
         return all
             .iter()
@@ -2347,6 +2353,12 @@ fn pick_children(view: &NshView, p: (f32, f32)) -> Option<Hit> {
             .rev()
             .find_map(|child| into_child(child, cp).and_then(|c| pick_in(child, c)));
     }
+    pick_subviews(view, p, cp)
+}
+
+/// [`pick_children`] among the subviews of `view`'s container, `cp` being
+/// `p` in it.
+fn pick_subviews(view: &NshView, p: (f32, f32), cp: (f32, f32)) -> Option<Hit> {
     let container = view.container();
     let subviews: Vec<_> = container.subviews().iter().collect();
     subviews

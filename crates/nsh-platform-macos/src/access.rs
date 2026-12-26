@@ -512,7 +512,12 @@ fn gather_name(view: &NSView, out: &mut String) {
     let leaves = leaves
         .iter()
         .map(|l| AsRef::<NSView>::as_ref(l.ns()).retain());
-    for child in view.subviews().iter().chain(leaves) {
+    // A scroll view's leaves are below its views, in its container.
+    let mut children: Vec<_> = view.subviews().iter().chain(leaves).collect();
+    if NshView::from_ns(view).is_some_and(|v| v.mixed_scroll()) {
+        children.rotate_left(view.subviews().len());
+    }
+    for child in children {
         if out.len() >= MAX_NAME {
             return;
         }

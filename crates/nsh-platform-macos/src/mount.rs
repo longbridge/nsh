@@ -498,17 +498,18 @@ impl Mounter {
             }
         });
         self.deleting.clear();
-        self.deleting
-            .extend(items.iter().filter_map(|item| match item {
-                MountItem::Delete { id } => Some(*id),
-                _ => None,
-            }));
         self.lists.clear();
-        self.lists
-            .extend(items.iter().filter_map(|item| match item {
-                MountItem::ScrollConfig { id, list: true, .. } => Some(*id),
-                _ => None,
-            }));
+        for item in items {
+            match item {
+                MountItem::Delete { id } => {
+                    self.deleting.insert(*id);
+                }
+                MountItem::ScrollConfig { id, list: true, .. } => {
+                    self.lists.insert(*id);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Shows the texts `rasters` painted again out of sparse atlases

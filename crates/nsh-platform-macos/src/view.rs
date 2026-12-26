@@ -598,7 +598,9 @@ struct CanvasLayers {
 #[derive(Default)]
 struct LeafChildren {
     /// Its children that are leaves. A view has either these or child
-    /// views, never both, so the layer order is the child order. Between
+    /// views, so the layer order is the child order; but a table row may
+    /// have cells among its views, and a scroll view leaves below its views
+    /// ([`NshView::insert_above_leaves`]). Between
     /// reads it may hold `gone` leaves that left it and be out of that
     /// order: read it after [`NshView::compact_leaves`] and
     /// [`NshView::order_leaves`] (bottom to top).
@@ -610,7 +612,8 @@ struct LeafChildren {
     /// `leaves` may not be in the order of their layers
     /// ([`NshView::order_leaves`]).
     unordered: bool,
-    /// Its children in their order, once a cell leaf went into it: its
+    /// Its children in their order, once a cell leaf went into it, or a
+    /// view into a scroll view with leaves: its
     /// layer's sublayers do not keep it among child views, which AppKit
     /// restacks (none until then, as for most views).
     kids_order: Vec<Retained<ViewObj>>,
@@ -5283,7 +5286,7 @@ impl NshView {
             if grand.is_cell_leaf() {
                 grand.materialize_cell();
             }
-            grand.materialize_leaves();
+            grand.materialize_from(parent);
         }
         let is_view = self.kind() == ViewKind::View;
         if (parent.takes_leaves()
@@ -5296,12 +5299,62 @@ impl NshView {
         {
             return self.insert_leaf(parent, before);
         }
+        if parent.kind() == ViewKind::Scroll && parent.has_leaves() {
+            return self.insert_above_leaves(parent, before);
+        }
         // Children are all leaves or all views: the others become views.
         // Cell leaves stay among views, which they do not overlap.
         if !parent.only_cell_leaves() {
             parent.materialize_leaves();
         }
         self.insert_view(parent, before);
+    }
+
+    /// Inserts it as a view into a scroll view that has leaves. They stay
+    /// leaves, below every child view: only those that go above it become
+    /// views. So a row that needs its view costs its own view, not one for
+    /// each row before it.
+    fn insert_above_leaves(&self, parent: &NshView, before: Option<&NshView>) {
+        if let Some(before) = before.filter(|b| b.is_leaf_layer()) {
+            parent.materialize_from(before);
+        }
+        // Layers made later would go above the view's.
+        if parent.has_bare_leaves() {
+            crate::surface::quiet(|| parent.dress_leaves());
+        }
+        parent.start_order();
+        parent.place_in_order(self, before);
+        self.insert_view(parent, before);
+    }
+
+    /// Makes `leaf`, one of its leaves, a view: with the others, or in a
+    /// scroll view with those above it alone, as the ones below may stay
+    /// under a view ([`Self::insert_above_leaves`]).
+    fn materialize_from(&self, leaf: &NshView) {
+        if self.kind() != ViewKind::Scroll {
+            return self.materialize_leaves();
+        }
+        self.compact_leaves();
+        self.order_leaves();
+        let at = self
+            .ivars()
+            .leaf_kids
+            .borrow()
+            .as_deref()
+            .and_then(|lc| lc.leaves.iter().position(|l| std::ptr::eq(&**l, &*leaf.0)));
+        let Some(at) = at.filter(|at| *at > 0) else {
+            return self.materialize_leaves();
+        };
+        if self.has_bare_leaves() {
+            crate::surface::quiet(|| self.dress_leaves());
+        }
+        self.start_order();
+        let above = {
+            let mut kids = self.ivars().leaf_kids.borrow_mut();
+            kids.as_deref_mut()
+                .map_or_else(Vec::new, |lc| lc.leaves.split_off(at))
+        };
+        self.leaves_to_views(above);
     }
 
     /// The view a child inserted into `parent` below `before` goes below
@@ -5530,7 +5583,7 @@ impl NshView {
             return;
         };
         if !parent.only_cell_leaves() {
-            parent.materialize_leaves();
+            parent.materialize_from(self);
             return;
         }
         let at = parent.ivars().leaf_kids.borrow().as_deref().and_then(|lc| {
@@ -5558,9 +5611,8 @@ impl NshView {
     }
 
     /// Whether its leaves (if any) are all `Cell`-role boxes (#2066), which
-    /// do not overlap sibling views in a table row. Not a scroll view's: it
-    /// keeps no order of leaves among views ([`Self::note_order`]), so its
-    /// children are all leaves or all views.
+    /// do not overlap sibling views in a table row. Not a scroll view's: its
+    /// leaves stay below its views ([`Self::insert_above_leaves`]).
     fn only_cell_leaves(&self) -> bool {
         if self.kind() == ViewKind::Scroll {
             return !self.has_leaves();
@@ -5614,18 +5666,36 @@ impl NshView {
             if !(self.kind() == ViewKind::View && self.leaf_eligible()) {
                 return;
             }
-            let kids: Vec<Retained<ViewObj>> =
-                parent.child_views().into_iter().map(|k| k.0).collect();
-            parent
-                .ivars()
-                .leaf_kids
-                .borrow_mut()
-                .get_or_insert_with(Box::default)
-                .kids_order = kids;
+            parent.start_order();
         }
-        let mut kids = parent.ivars().leaf_kids.borrow_mut();
+        parent.place_in_order(self, before);
+    }
+
+    /// Keeps [`LeafChildren::kids_order`] from here on, with the children it
+    /// has now.
+    fn start_order(&self) {
+        let kept = self
+            .ivars()
+            .leaf_kids
+            .borrow()
+            .as_deref()
+            .is_some_and(|lc| !lc.kids_order.is_empty());
+        if kept {
+            return;
+        }
+        let kids: Vec<Retained<ViewObj>> = self.child_views().into_iter().map(|k| k.0).collect();
+        self.ivars()
+            .leaf_kids
+            .borrow_mut()
+            .get_or_insert_with(Box::default)
+            .kids_order = kids;
+    }
+
+    /// Puts `child` in its [`LeafChildren::kids_order`], below `before`.
+    fn place_in_order(&self, child: &NshView, before: Option<&NshView>) {
+        let mut kids = self.ivars().leaf_kids.borrow_mut();
         let order = &mut kids.get_or_insert_with(Box::default).kids_order;
-        order.retain(|k| !std::ptr::eq::<ViewObj>(&**k, &*self.0));
+        order.retain(|k| !std::ptr::eq::<ViewObj>(&**k, &*child.0));
         let at = before
             .and_then(|b| {
                 order
@@ -5633,7 +5703,7 @@ impl NshView {
                     .position(|k| std::ptr::eq::<ViewObj>(&**k, &*b.0))
             })
             .unwrap_or(order.len());
-        order.insert(at, self.0.clone());
+        order.insert(at, child.0.clone());
     }
 
     /// Takes `child` out of its [`LeafChildren::kids_order`].
@@ -5678,6 +5748,12 @@ impl NshView {
         Some(out)
     }
 
+    /// Whether it is a scroll view with leaves below its child views
+    /// ([`Self::insert_above_leaves`]).
+    pub(crate) fn mixed_scroll(&self) -> bool {
+        self.kind() == ViewKind::Scroll && self.has_leaves() && self.ivars().holds_views.get()
+    }
+
     /// Its children are views from here on (a scroll view's:
     /// [`Self::takes_leaves`]).
     pub(crate) fn hold_views(&self) {
@@ -5691,7 +5767,7 @@ impl NshView {
         // Stacks and the like order or measure their children's views
         // (screens), as a scroll view does with sticky cells: it makes its
         // leaves views when it gets some ([`crate::scroll::sticky`]). A
-        // list, or one that has held views, takes none.
+        // list, or one that has held views, takes no new ones.
         let leaves_only = self
             .ivars()
             .leaf_kids
@@ -6045,6 +6121,21 @@ impl NshView {
             }
             leaves
         };
+        self.leaves_to_views(leaves);
+    }
+
+    /// Puts `leaves`, taken out of its list, back in as views in their
+    /// order: on top, or in a scroll view below the views it has, as leaves
+    /// are there ([`Self::insert_above_leaves`]).
+    fn leaves_to_views(&self, leaves: Vec<Retained<ViewObj>>) {
+        let above = (self.kind() == ViewKind::Scroll)
+            .then(|| {
+                self.container()
+                    .subviews()
+                    .iter()
+                    .find_map(|v| NshView::from_ns(&v))
+            })
+            .flatten();
         for leaf in leaves {
             let leaf = NshView(leaf);
             leaf.ivars().parent.borrow_mut().take();
@@ -6055,7 +6146,7 @@ impl NshView {
             self.adjust_waiting(leaf.ivars().waiting.get(), false);
             leaf.ensure_backed();
             leaf.unleaf_content_layer();
-            leaf.insert_view(self, None);
+            leaf.insert_view(self, above.as_ref());
         }
     }
 
@@ -6071,7 +6162,9 @@ impl NshView {
         let ok = match self.kind() {
             ViewKind::Text => self.leaf_eligible(),
             ViewKind::View => {
+                // A scroll view's plain leaves stay below its views.
                 let mixed = !parent.is_cell_leaf()
+                    && parent.kind() != ViewKind::Scroll
                     && parent
                         .container()
                         .subviews()
@@ -6090,7 +6183,7 @@ impl NshView {
             if parent.is_cell_leaf() {
                 parent.materialize_cell();
             }
-            parent.materialize_leaves();
+            parent.materialize_from(self);
         }
     }
 
@@ -6960,19 +7053,43 @@ mod tests {
         assert_eq!(layer(&a).as_deref(), content.as_deref());
         assert_eq!(ids(&scroll), [2, 3, 4]);
 
-        // A row with a prop between them: no leaf stays among views.
-        let button = row(6);
-        button.state_mut().props_mut().test_id = Some("button".into());
+        // A row with a prop on top: they stay leaves (their layers' order:
+        // the native check `scroll_rows`).
+        let needs_view = |id| {
+            let row = row(id);
+            row.state_mut().props_mut().test_id = Some("button".into());
+            row
+        };
+        let last = needs_view(8);
+        last.insert_before(&scroll, None);
+        assert!([&a, &b, &cell].iter().all(|v| v.is_leaf_layer()));
+        assert!(!last.is_leaf_layer());
+        assert_eq!(ids(&scroll), [2, 3, 4, 8]);
+        // A plain one above it is a view too.
+        let plain = row(9);
+        plain.insert_before(&scroll, None);
+        assert!(!plain.is_leaf_layer());
+        assert_eq!(ids(&scroll), [2, 3, 4, 8, 9]);
+
+        // One between them: those above it become views, below the others.
+        let button = needs_view(6);
         button.insert_before(&scroll, Some(&b));
-        for view in [&a, &b, &cell, &button] {
+        assert!(a.is_leaf_layer());
+        assert!(text.is_leaf_layer(), "in a row that is a leaf still");
+        for view in [&b, &cell, &button] {
             assert!(!view.is_leaf_layer(), "{}", view.id());
         }
-        assert!(text.is_leaf_layer(), "in a row that is a view now");
-        assert_eq!(ids(&scroll), [2, 6, 3, 4]);
+        assert_eq!(ids(&scroll), [2, 6, 3, 4, 8, 9]);
+
+        // The last leaf gets a prop: all views, in their order.
+        a.state_mut().props_mut().test_id = Some("a".into());
+        a.settle_leaf();
+        assert!(!a.is_leaf_layer());
+        assert_eq!(ids(&scroll), [2, 6, 3, 4, 8, 9]);
 
         // Emptied, it goes on with views: a list whose rows become views
         // would make each new one twice.
-        for view in [&a, &b, &cell, &button] {
+        for view in [&a, &b, &cell, &button, &last, &plain] {
             view.unparent();
         }
         let next = row(7);
@@ -7024,10 +7141,10 @@ mod tests {
         assert!(scroll(20, 21, false), "a scroll view's");
     }
 
-    /// A lone cell among a scroll view's leaves is a view with no leaves
-    /// left around it: a scroll view keeps no order of the two.
+    /// A lone cell among a scroll view's leaves is a view with those above
+    /// it: a scroll view's leaves are below its views.
     #[test]
-    fn a_view_among_the_cells_of_a_scroll_view_makes_them_views() {
+    fn a_view_among_the_cells_of_a_scroll_view_makes_the_later_ones_views() {
         use nsh_core::AccessibilityRole;
         // SAFETY: detached views, on this thread alone.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
@@ -7042,7 +7159,8 @@ mod tests {
             })
             .collect();
         cells[1].materialize_cell();
-        assert!(cells.iter().all(|c| !c.is_leaf_layer()));
+        let leaves: Vec<_> = cells.iter().map(NshView::is_leaf_layer).collect();
+        assert_eq!(leaves, [true, false, false]);
         let ids: Vec<_> = scroll.child_views().iter().map(NshView::id).collect();
         assert_eq!(ids, [2, 3, 4]);
     }
