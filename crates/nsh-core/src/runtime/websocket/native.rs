@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::{
     sync::{mpsc, oneshot},
     time::Instant,
@@ -50,8 +50,9 @@ const UNREAD_BYTES: usize = LIMIT;
 const PENDING_WRITES: usize = LIMIT;
 /// Frames the app never sees (pings, pongs) taken before the engine's other
 /// work gets its turn: a flooding peer always has the next one ready, and the
-/// core polls tasks without tokio's budget. Messages are not counted: with
-/// [`UNREAD`] of them waiting the socket is not polled.
+/// core polls tasks without tokio's budget. Messages are not counted, and
+/// start the count again: with [`UNREAD`] of them waiting the socket is not
+/// polled.
 const FRAMES_PER_TURN: usize = 32;
 /// The close code of a close frame without one (RFC 6455 7.1.5).
 const NO_STATUS: u16 = 1005;
@@ -504,6 +505,7 @@ async fn drive(
                 Progress::Pong(Ok(())) => pong = None,
                 Progress::Pong(Err(error)) => break (CloseStatus::abnormal(), Some(error)),
                 Progress::Frame(Some(Ok(message @ (Message::Text(_) | Message::Binary(_))))) => {
+                    taken = 0;
                     if let Some(reply) = read.take() {
                         let _ = reply.send(Ok(Some(message)));
                     } else {
@@ -513,7 +515,13 @@ async fn drive(
                 }
                 Progress::Frame(Some(Ok(Message::Ping(_)))) => {
                     taken += 1;
-                    pong = Some(Instant::now() + TIMEOUT);
+                    // Sent at once, as a rule: `advance` waits for a peer that
+                    // does not take it.
+                    match socket.flush().now_or_never() {
+                        Some(Ok(())) => {}
+                        Some(Err(error)) => break (CloseStatus::abnormal(), Some(failure("WebSocket pong failed", error))),
+                        None => pong = Some(Instant::now() + TIMEOUT),
+                    }
                 }
                 Progress::Frame(Some(Ok(Message::Close(frame)))) => {
                     // Sends the reply tungstenite queued, to a peer that takes it.
