@@ -97,7 +97,14 @@ pub struct TransformOp {
 pub struct Transform {
     ops: [TransformOp; MAX_TRANSFORMS],
     len: u8,
+    /// Bit `i`: entry `i` is one the style's own list lacks, which a running
+    /// transition moves to or from its identity ([`Transform::push_lent`]).
+    /// Animated values are bound to positions in the style's own list
+    /// ([`crate::animation::AnimationProp::Transform`]), which skip it.
+    lent: u16,
 }
+
+const _: () = assert!(MAX_TRANSFORMS <= u16::BITS as usize);
 
 impl std::fmt::Debug for Transform {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -113,6 +120,7 @@ impl Transform {
             value: 0.0,
         }; MAX_TRANSFORMS],
         len: 0,
+        lent: 0,
     };
 
     /// The entries, in order.
@@ -130,6 +138,43 @@ impl Transform {
         self.ops[i] = TransformOp { kind, value };
         self.len += 1;
         Some(i as u8)
+    }
+
+    /// Appends an entry the style's own list lacks: no animated value drives
+    /// it, and those of the entries after it keep their positions.
+    pub(crate) fn push_lent(&mut self, kind: TransformKind, value: f32) -> Option<u8> {
+        let i = self.push(kind, value)?;
+        self.lent |= 1 << i;
+        Some(i)
+    }
+
+    /// The position of entry `i` in the style's own list, which animated
+    /// values go by; `None` for one a running transition added.
+    #[inline]
+    fn own_position(&self, i: usize) -> Option<usize> {
+        // Every list but one in such a transition.
+        if self.lent == 0 {
+            return Some(i);
+        }
+        let before = self.lent & ((1 << i) - 1);
+        (self.lent & 1 << i == 0).then(|| i - before.count_ones() as usize)
+    }
+
+    /// The entries in order with their amounts now: `animated`'s
+    /// ([`crate::animation::AnimValues::transform`]) where it drives one.
+    #[doc(hidden)]
+    #[inline]
+    pub fn animated_ops<'a>(
+        &'a self,
+        animated: &'a [Option<f32>; MAX_TRANSFORMS],
+    ) -> impl Iterator<Item = TransformOp> + 'a {
+        self.ops().iter().enumerate().map(|(i, op)| TransformOp {
+            kind: op.kind,
+            value: self
+                .own_position(i)
+                .and_then(|i| animated[i])
+                .unwrap_or(op.value),
+        })
     }
 
     /// Whether some entry is a fraction of the view's size.
@@ -171,12 +216,12 @@ impl Transform {
         self.ops().iter().all(|op| op.value == op.kind.identity())
     }
 
-    /// Composes the list. `value(i)` may override entry `i`'s amount (an
-    /// animated value).
+    /// Composes the list. `value(i)` may override the amount of entry `i` of
+    /// the style's own list (an animated value).
     pub fn matrix(&self, value: impl Fn(usize) -> Option<f32>) -> Matrix {
         let mut m = Matrix::IDENTITY;
         for (i, op) in self.ops().iter().enumerate() {
-            let v = value(i).unwrap_or(op.value) as f64;
+            let v = self.own_position(i).and_then(&value).unwrap_or(op.value) as f64;
             // [A, B] applies B first: in row-vector form, B · A.
             m = Matrix::of(op.kind, v).mul(&m);
         }

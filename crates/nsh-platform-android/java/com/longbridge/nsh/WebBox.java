@@ -29,6 +29,7 @@ import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -95,6 +96,19 @@ final class WebBox extends WidgetBox {
     // The last props, to set up a WebView made after a renderer ended.
     private boolean javaScriptEnabled, incognito, zoomable;
     private boolean disposed, processGone;
+    /**
+     * The sites the app opened itself ({@link #siteOf}): {@code allowNavigation} holds for where their pages lead, not
+     * for them.
+     */
+    private final java.util.HashSet<String> opened = new java.util.HashSet<>();
+    /** A form's {@code POST} was let go: until a page starts, the one here may be where it was sent on to. */
+    private boolean posting;
+    /** The page's site, where the page may go to it: a form's {@code POST} there need not wait to be asked about. */
+    private volatile String granted;
+    /** The URL refused last, until its load ends: an older WebView asks about one as it starts and as it is sent. */
+    private String refused;
+    /** Between a page the view may not show and the empty one that takes its place: the app hears nothing of it. */
+    private boolean leaving;
     /** Rust's {@code defer_downloads}: the app takes downloads without a listener of its own. */
     private boolean deferDownloads;
     /** The downloads of this view's pages ({@code onDownload}). */
@@ -400,38 +414,132 @@ final class WebBox extends WidgetBox {
 
         private void heard(String token, String data) {
             post(() -> {
-                // A frame's call from before {@link #listen} is not heard after it.
-                if (!disposed && !processGone && Objects.equals(token, this.token)) {
+                // A frame's call from before {@link #listen} is not heard after it, and a page that may not be shown can
+                // post before its start is told.
+                if (!disposed && !processGone && Objects.equals(token, this.token) && !leaving
+                        && !(posting && strayed())) {
                     mounter.eventMap(id, Native.MESSAGE, new String[] {"data"}, new Object[] {data});
                 }
             });
         }
     }
 
+    /**
+     * Whether the page may go to {@code url}: top-level navigations stay within the app's `webview` capability and the
+     * web view's {@code allowOrigin} and {@code allowNavigation}. The app hears of one refused.
+     */
+    private boolean navigates(String url) {
+        if (mounter.allowsWebview(url, allowOrigin, allowNavigation)) {
+            // A link to the inline document's own URL (its base URL) loads a document of the network, not it.
+            if (url.equals(inlineUrl)) inlineUrl = null;
+            return true;
+        }
+        refused(url);
+        return false;
+    }
+
+    private void refused(String url) {
+        if (url.equals(refused)) return;
+        android.util.Log.w("nsh", "web view navigation to " + url + " is not granted");
+        mounter.eventMap(id, Native.ERROR, new String[] {"message", "code", "url"},
+                new Object[] {"navigation to " + url + " is not granted", "ERR_ACCESS_DENIED", url});
+    }
+
+    /** {@code scheme://host[:port]} of a URL, null of one that names no host of the network. */
+    private static String siteOf(String url) {
+        Uri uri = url == null ? Uri.EMPTY : Uri.parse(url);
+        if (uri.getScheme() == null || uri.getHost() == null) return null;
+        String scheme = uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if (!scheme.equals("http") && !scheme.equals("https")) return null;
+        int port = uri.getPort() == (scheme.equals("https") ? 443 : 80) ? -1 : uri.getPort();
+        return scheme + "://" + uri.getHost().toLowerCase(java.util.Locale.ROOT) + (port < 0 ? "" : ":" + port);
+    }
+
+    /** Whether the web view may show a document of {@code url}: one the page may go to, or of a site the app opened. */
+    private boolean shows(String url) {
+        String site = siteOf(url);
+        return site == null || opened.contains(site) || mounter.allowsWebview(url, allowOrigin, allowNavigation);
+    }
+
+    /** Whether the document here is one the view may not show, not told of yet. */
+    private boolean strayed() {
+        android.webkit.WebHistoryItem here = web.copyBackForwardList().getCurrentItem();
+        return here != null && !shows(here.getUrl());
+    }
+
+    /** A page the view may not show starts: stops it, and empties the view where its document is here already. */
+    private void leave(WebView view) {
+        view.stopLoading();
+        // An older WebView tells the start before the document comes: the page before, still shown, stays.
+        if (!strayed()) return;
+        leaving = true;
+        view.loadUrl("about:blank");
+    }
+
+    /**
+     * Which pages the web view shows. {@code shouldOverrideUrlLoading} is asked about each top-level navigation of a
+     * page but a form's {@code POST}, also one a frame aims at the top: {@code shouldInterceptRequest} hears of that
+     * before its request, but not where a 307 or 308 sends it on, nor of one a site's service worker answers. What both
+     * miss, {@code onPageStarted} stops.
+     */
     private final class Client extends WebViewClient {
-        /**
-         * Top-level navigations stay within the app's `webview` capability
-         * and the web view's {@code allowOrigin}.
-         */
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             if (disposed || processGone) return true;
             if (!request.isForMainFrame()) return false;
+            return !navigates(request.getUrl().toString());
+        }
+
+        /** On a WebView thread, before every request. */
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            if (!request.isForMainFrame() || "GET".equals(request.getMethod())) return null;
             String url = request.getUrl().toString();
-            if (mounter.allowsWebview(url, allowOrigin, allowNavigation)) {
-                // A link to the inline document's own URL (its base URL) loads a document of the network, not it.
-                if (url.equals(inlineUrl)) inlineUrl = null;
-                return false;
+            // The rules live on the UI thread. Not `evaluationHandler`: disposing clears it, and this would wait on.
+            Handler ui = new Handler(Looper.getMainLooper());
+            String site = granted;
+            if (site != null && site.equals(siteOf(url))) {
+                ui.post(() -> posting = !disposed && !processGone && navigates(url));
+                return null;
             }
-            android.util.Log.w("nsh", "web view navigation to " + url + " is not granted");
-            mounter.eventMap(id, Native.ERROR, new String[] {"message", "code", "url"},
-                    new Object[] {"navigation to " + url + " is not granted", "ERR_ACCESS_DENIED", url});
-            return true;
+            java.util.concurrent.FutureTask<Boolean> asked = new java.util.concurrent.FutureTask<>(
+                    () -> {
+                        if (disposed || processGone) return false;
+                        posting = navigates(url);
+                        if (!posting) refused = url;
+                        return posting;
+                    });
+            ui.post(asked);
+            try {
+                if (asked.get()) return null;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (java.util.concurrent.ExecutionException e) {
+                android.util.Log.w("nsh", "web view navigation to " + url, e);
+            }
+            // An answer without content: the page shown stays.
+            return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content",
+                    java.util.Collections.emptyMap(), new java.io.ByteArrayInputStream(new byte[0]));
         }
 
         @Override
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             if (disposed || processGone) return;
+            boolean allowed = mounter.allowsWebview(url, allowOrigin, allowNavigation);
+            granted = allowed ? siteOf(url) : null;
+            if (!allowed && !shows(url)) {
+                refused(url);
+                refused = url;
+                leave(view);
+                return;
+            }
+            posting = false;
+            refused = null;
+            if (leaving) {
+                leaving = false;
+                // Nor may the page be come back to.
+                view.clearHistory();
+            }
             cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The document navigated");
             applyNoScroll(view);
             boolean inline = inlinePending || (inlineUrl != null && inlineUrl.equals(url));
@@ -453,6 +561,8 @@ final class WebBox extends WidgetBox {
         @Override
         public void onPageFinished(WebView view, String url) {
             if (disposed || processGone) return;
+            refused = null;
+            if (leaving) return;
             if (injected != null) view.evaluateJavascript(injected, null);
             state(Native.LOAD, url, false);
         }
@@ -724,6 +834,9 @@ final class WebBox extends WidgetBox {
         if (this.source == null && zoomable) zoom(web.getSettings());
         if (this.source == null) addBridge();
         // Before the source loads: a new origin applies to the next navigation.
+        if (!Objects.equals(allowOrigin, this.allowOrigin) || !Objects.equals(allowNavigation, this.allowNavigation)) {
+            granted = null;
+        }
         this.allowOrigin = allowOrigin;
         this.allowNavigation = allowNavigation;
         boolean scriptsChanged = !Objects.equals(injected, this.injected)
@@ -773,7 +886,14 @@ final class WebBox extends WidgetBox {
         startScript = injectedBefore == null ? null : WebStartScript.add(web, injectedBefore);
     }
 
+    private void opens(String url) {
+        String site = siteOf(url);
+        if (site != null) opened.add(site);
+    }
+
     private void loadSource() {
+        // The URL of a page, or the base URL of HTML.
+        if ((int) source[0] != 0) opens((String) source[(int) source[0]]);
         switch ((int) source[0]) {
             case 1:
                 inlinePending = false;
@@ -861,6 +981,8 @@ final class WebBox extends WidgetBox {
         if (kind >= 4 && kind <= 6) {
             cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The document navigated");
         }
+        // The page here is not the app's to stop or to talk to: an empty one takes its place.
+        if (leaving && kind >= 7 && kind <= 9) return;
         switch (kind) {
             case 4: web.reload(); break;
             case 5: web.goBack(); break;
@@ -883,6 +1005,7 @@ final class WebBox extends WidgetBox {
         if (disposed) return;
         if (processGone && !revive()) return;
         cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The document navigated");
+        opens(url);
         web.loadUrl(url, headers);
     }
 
@@ -958,6 +1081,10 @@ final class WebBox extends WidgetBox {
         if (processGone || !web.getSettings().getJavaScriptEnabled()) {
             evaluationError(request, generation, processGone ? "ERR_NSH_WEBVIEW_ABORTED" : "ERR_NSH_WEBVIEW_SCRIPT",
                     processGone ? "The web content process terminated" : "JavaScript is disabled");
+            return;
+        }
+        if (leaving) {
+            evaluationError(request, generation, "ERR_NSH_WEBVIEW_ABORTED", "The document navigated");
             return;
         }
         cancelEvaluation(request);

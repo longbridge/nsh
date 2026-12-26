@@ -140,7 +140,11 @@ trusted paths and update configuration (`Bundle::updater_config`: `nsh/updater` 
 `nsh-updater.json`, never the package's), and its own declared capabilities granted at most what the shipped app
 declares (`Policy::granted`). Its assets are its own (extracted to `updates/packages/<id>/<identity>/assets`, by the
 package's identity, so a package compressed or not shares them; the other
-packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shellInfo()` is the installed app
+packages' are removed at launch).
+`nsh/updater` finds no configuration in a package the host opened itself (`Bundle::from_package` with no
+`updater_config`), nor in a bundle iOS `loadBundle(at:)` loads from outside the app bundle or Android `loadBundleFile`
+loads (an empty `updater_config`), and those never go through the launcher. A Rust host that loads a bundle from
+outside its own resources sets an empty `Bundle::updater_config` itself. `runningPackage()` is `Bundle::package`. `shellInfo()` is the installed app
 (its shell): the shipped `nsh-updater.json`'s `version` and `build` (what `nsh package` also wrote as the iOS
 `CFBundleShortVersionString` / `CFBundleVersion`), the runtime's crate version, and `UpdaterHost::runs_packages`.
 
@@ -222,7 +226,11 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
 - **Rust apps** (`nsh.json` `"root"`) have no JS modules: they use `nsh-updater` directly and bring their own HTTP.
   After verifying the archive, they call `Installation::install`, then `nsh_core::element::desktop::restart()` as
   `installAndRestart` does, or `Installation::stage` and, when their app quits, `Staged::finish`.
-- **Concurrent calls** are refused while a check, download or install is in progress. Downloads stream into a `.part`
+- **Concurrent calls** wait for a check in progress (`begin` in `runtime/updater.rs`), which the app often starts
+  without the user, and are refused while a download or install is in progress. `promptForUpdate` then brings the
+  prompt's window back, or says so in an alert. An open prompt holds the update it shows (`UpdatePrompt::update`):
+  later checks replace only what the `downloadUpdate` family uses, and a download keeps the archives of updates still
+  held (`DOWNLOADED`). Downloads stream into a `.part`
   file keyed to the asset's manifest SHA-256 (`download-<sha256>.part`, `next-<sha256>.nshpkg.part`), guarded by a
   `<part>.lock` file lock across processes, and rename it into place only after verification, so an interrupted or
   failing retry cannot truncate a previously verified archive or package. `UpdaterHost::get(url, from, sink)` sends

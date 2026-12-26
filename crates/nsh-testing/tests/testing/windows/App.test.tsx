@@ -154,10 +154,12 @@ test("off the desktops an app has no windows of its own", async () => {
   expect(() => app.window("main").state()).toThrow("no windows of its own");
 });
 
-test("the app records that it quit", async () => {
+test("the step that quits the app runs its quit listeners", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.waitFor("Focused: main");
   expect(app.quit()).toBe(false);
+  expect(app.storage().saved).toBe(undefined);
   await app.press("Quit");
+  expect(app.storage().saved).toBe("on quit");
   expect(app.quit()).toBe(true);
 });

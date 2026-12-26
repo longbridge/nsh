@@ -1818,7 +1818,12 @@ final class TextLayouts {
         }
 
         private void apply(TextPaint paint) {
-            paint.setTypeface(typeface);
+            if (paint.getTypeface() != typeface) {
+                paint.setTypeface(typeface);
+                // It drops the axes a paint holds, but getFontVariationSettings still returns them, and setting the same
+                // ones again is skipped.
+                if (axes != null) paint.setFontVariationSettings(null);
+            }
             paint.setLetterSpacing(letterSpacing(spacingPx, paint.getTextSize()));
             paint.setFontFeatureSettings(features);
             // No work while it does not change: null on every paint before Android 16.

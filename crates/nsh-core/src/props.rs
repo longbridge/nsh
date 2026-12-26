@@ -1019,7 +1019,8 @@ pub struct LayoutTransition {
 }
 
 /// Animates the layout changes of the next commit
-/// (`LayoutAnimation.configureNext`).
+/// (`LayoutAnimation.configureNext`). With reduced motion they happen at
+/// once, unless they follow the software keyboard ([`LayoutCurve::Keyboard`]).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LayoutAnimation {
     /// Views inserted by the commit.

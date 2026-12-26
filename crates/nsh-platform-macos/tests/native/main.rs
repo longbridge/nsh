@@ -207,6 +207,9 @@ mod sticky_lookup;
 #[cfg(target_os = "macos")]
 mod tap_feedback;
 #[cfg(target_os = "macos")]
+#[path = "../support/window.rs"]
+mod test_window;
+#[cfg(target_os = "macos")]
 mod text_clip;
 #[cfg(target_os = "macos")]
 mod text_input_bubble;
@@ -238,6 +241,8 @@ mod web_file_input;
 mod web_frames;
 #[cfg(target_os = "macos")]
 mod web_load_wait;
+#[cfg(target_os = "macos")]
+mod web_rust_access;
 #[cfg(target_os = "macos")]
 mod web_url_scheme_component;
 #[cfg(target_os = "macos")]
@@ -522,6 +527,8 @@ fn main() {
                 web_frames::run();
             } else if std::env::var_os("NSH_WEB_LOAD_WAIT_CHECK_ONLY").is_some() {
                 web_load_wait::run();
+            } else if std::env::var_os("NSH_WEB_RUST_ACCESS_CHECK_ONLY").is_some() {
+                web_rust_access::run();
             } else if std::env::var_os("NSH_WEB_URL_SCHEME_COMPONENT_CHECK_ONLY").is_some() {
                 web_url_scheme_component::run();
             } else if std::env::var_os("NSH_WEB_URL_SCHEME_PAGE_CHECK_ONLY").is_some() {
@@ -723,6 +730,7 @@ fn main() {
                 download_redirect::run();
                 web_frames::run();
                 web_load_wait::run();
+                web_rust_access::run();
                 web_url_scheme_component::run();
                 web_url_scheme_page::run();
                 web_background::run();

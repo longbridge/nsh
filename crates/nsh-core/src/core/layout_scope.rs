@@ -28,7 +28,7 @@
 //! in that commit is not its doing.
 
 use super::{Core, Key, NO_KEY};
-use crate::{LayoutAnimation, LayoutTransition, MountItem, NodeId, text::TextEngine};
+use crate::{LayoutAnimation, LayoutCurve, LayoutTransition, MountItem, NodeId, text::TextEngine};
 
 /// A node whose change animates the frames it moves, with `transition`.
 struct Scope {
@@ -40,6 +40,17 @@ struct Scope {
 }
 
 impl<M: TextEngine> Core<M> {
+    /// Whether a layout animation the app asks for plays. With reduced
+    /// motion the layout changes at once, on every platform; only what
+    /// makes room for the software keyboard still moves along with it, as
+    /// the system goes on sliding that in.
+    pub(super) fn layout_animates(&self, animation: &LayoutAnimation) -> bool {
+        !self.class_env.reduce_motion
+            || animation
+                .update
+                .is_some_and(|t| t.curve == LayoutCurve::Keyboard)
+    }
+
     /// Node `id`'s change animates the frames it moves in the next commit
     /// with `transition`.
     pub(super) fn scope_layout_animation(&mut self, id: NodeId, transition: LayoutTransition) {

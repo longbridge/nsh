@@ -674,6 +674,19 @@ mod syntect_highlighter {
                 "yaml",
                 "yml",
                 "md",
+                "gfm",
+                "mdx",
+                "latex",
+                "tex",
+                "ltx",
+                "bib",
+                "bibtex",
+                "javascriptreact",
+                "typescriptreact",
+                "mts",
+                "cts",
+                "containerfile",
+                "python3",
                 "diff",
                 "Rust",
             ] {
@@ -694,7 +707,20 @@ mod syntect_highlighter {
                 ("fsharp", "F#"),
                 ("f#", "F#"),
                 ("mkd", "Markdown"),
+                ("gfm", "Markdown"),
+                ("mdx", "Markdown"),
+                ("tex", "LaTeX"),
+                ("latex", "LaTeX"),
+                ("ltx", "LaTeX"),
+                ("bib", "BibTeX"),
+                ("bibtex", "BibTeX"),
+                ("javascriptreact", "TypeScriptReact"),
+                ("typescriptreact", "TypeScriptReact"),
+                ("mts", "TypeScript"),
+                ("cts", "TypeScript"),
+                ("containerfile", "Dockerfile"),
                 ("ipython", "Python"),
+                ("python3", "Python"),
                 ("php-template", "PHP"),
                 ("nginxconf", "nginx"),
                 ("apacheconf", "Apache Conf"),
@@ -725,6 +751,12 @@ mod syntect_highlighter {
                 ("rust,ignore", "Rust"),
                 ("rust, no_run", "Rust"),
                 ("objectivec {1-3}", "Objective-C"),
+                ("ts{1,3-5}", "TypeScript"),
+                ("python{exec}", "Python"),
+                ("{python}", "Python"),
+                ("{r, echo=FALSE}", "R"),
+                ("{.python .numberLines}", "Python"),
+                ("{.latex}", "LaTeX"),
                 // A whole name with spaces comes first.
                 ("Git Commit", "Git Commit"),
             ] {
@@ -734,7 +766,19 @@ mod syntect_highlighter {
                     "{language}"
                 );
             }
-            for language in ["text title=\"a.txt\"", "no-such-language rust", ","] {
+            for language in [
+                "text title=\"a.txt\"",
+                "no-such-language rust",
+                ",",
+                "{}",
+                "{.}",
+                "{1}",
+                "{1,3}",
+                "{1-3}",
+                "1,3",
+                "{text}",
+                "{.text .numberLines}",
+            ] {
                 assert!(find_syntax(language).is_none(), "{language}");
             }
         }

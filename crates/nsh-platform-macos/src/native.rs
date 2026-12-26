@@ -63,7 +63,7 @@ use nsh_core::{
     web_resource::AppPage,
     webview::{WebViewOperation, WebViewRequest},
 };
-use nsh_engine::{Access, App, EngineControl, Policy};
+use nsh_engine::{Access, App, EngineControl};
 use nsh_platform_apple::{web_download, web_frame};
 use objc2::{
     DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -313,15 +313,10 @@ impl NativeState {
         *self.asset_base.borrow_mut() = base;
     }
 
-    /// `app` is about to start: its web views are limited to what its
-    /// policy grants.
+    /// `app` is about to start: its web views are limited to what it may
+    /// reach.
     pub(crate) fn set_app(&self, app: &App) {
-        let access = match app {
-            App::Js(bundle) => bundle.policy.access(),
-            // Native code reaches what the platform allows.
-            App::Rust(_) => Policy::default().access(),
-        };
-        *self.access.borrow_mut() = Some(Arc::new(access));
+        *self.access.borrow_mut() = Some(Arc::new(app.access()));
     }
 
     /// What the running app may reach (all before an app starts): what
@@ -685,9 +680,9 @@ struct SpareWeb {
 
 /// Warms WebKit's process-wide state once per process, at idle moments
 /// after `surface`'s app started, when the app may show web views: its
-/// capabilities declare `webview`. An app without that grant (or one
-/// whose policy restricts nothing, a Rust app's, which says nothing about
-/// web views) never loads WebKit for it.
+/// capabilities declare `webview`. An app without that grant (or without
+/// a declaration, which says nothing about web views) never loads WebKit
+/// for it; nor does a Rust app, which the caller leaves out.
 pub(crate) fn warm_web_later(surface: &Surface) {
     thread_local! {
         static SCHEDULED: Cell<bool> = const { Cell::new(false) };
@@ -1043,25 +1038,24 @@ pub(crate) fn passes_wheel(surface: &Surface, native: &NSView) -> bool {
 /// Whether the keyboard focus is in one of the surface's web views (the
 /// page has it).
 pub(crate) fn web_focused(surface: &Surface) -> bool {
-    let Some(responder) = crate::input::event_root(surface)
+    crate::input::event_root(surface)
         .ns()
         .window()
-        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
-    else {
-        return false;
-    };
-    let Some(focused) = responder.downcast_ref::<NSView>() else {
-        return false;
-    };
-    let Ok(hosts) = surface.native.hosts.try_borrow() else {
-        return false;
-    };
-    hosts.values().any(|host| match host {
+        .is_some_and(|window| focused_web(surface, &window).is_some())
+}
+
+/// The web view whose page has the keyboard focus of `window`, if one has.
+pub(crate) fn focused_web(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
+    let responder = crate::popup::focus_window(window).firstResponder()?;
+    let focused = responder.downcast_ref::<NSView>()?;
+    let hosts = surface.native.hosts.try_borrow().ok()?;
+    hosts.iter().find_map(|(id, host)| match host {
         Host::Web(WebHost { web: Some(web), .. }) => {
             // SAFETY: a WKWebView is an NSView.
-            focused.isDescendantOf(unsafe { as_view(web) })
+            let web = unsafe { as_view(web) };
+            focused.isDescendantOf(web).then_some(*id)
         }
-        _ => false,
+        _ => None,
     })
 }
 
@@ -3506,7 +3500,7 @@ mod tests {
     #[test]
     fn a_web_view_opens_only_files_in_the_folder_it_was_given() {
         let dir = "/tmp/opened/7f/";
-        let native = Policy::default().access();
+        let native = nsh_engine::Policy::default().access();
         let go = |loaded: Option<&str>, url: &str| {
             navigation_allowed(Some(&native), None, loaded, true, url)
         };

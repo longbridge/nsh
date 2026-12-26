@@ -4228,6 +4228,18 @@ impl Screen {
         targets
     }
 
+    /// The control a click of a mouse button other than the primary one on
+    /// `id` is for: the nearest view from `id` up that hears such a click,
+    /// else a press, as [`Screen::pressable`] finds a press's.
+    pub(crate) fn button_target(&self, id: NodeId) -> NodeId {
+        let nearest = |kinds: &[EventKind]| {
+            self.up_to(id, |v| kinds.iter().any(|&kind| v.events.contains(kind)))
+        };
+        nearest(&[EventKind::MouseUp, EventKind::AuxClick])
+            .or_else(|| nearest(&[EventKind::Press]))
+            .unwrap_or(id)
+    }
+
     /// The app's keyboard shortcuts (`nsh/keymap`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn keymap(&self) -> Option<&nsh_core::keymap::Keymap> {
@@ -4277,16 +4289,16 @@ impl Screen {
     }
 
     /// Whether `id` or an enabled view around it captures `stroke`
-    /// (`capture_keys`), as the platform's capture policy reads it off the
+    /// (`None` for a modifier alone), as the platform reads it off the
     /// mounted props: the key is the platform's then, so it types nothing
     /// and runs no default. The walk stops at the root of the window `id`
     /// is in, as a window of the app's own is a window of its own on a
     /// platform: the views around that root capture nothing. A view that
     /// was unmounted, or is disabled, captures nothing.
-    pub(crate) fn captures_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
+    pub(crate) fn captures_key(&self, id: NodeId, stroke: Option<&Keystroke>) -> bool {
         let window = self.window_of(id);
         self.key_path_has(id, window, |id, view| {
-            !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(Some(stroke))
+            !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(stroke)
         })
     }
 
@@ -4562,6 +4574,30 @@ impl Screen {
                     .bounds_in_root(*stop)
                     .is_some_and(|bounds| bounds.contains(&point))
         })
+    }
+
+    /// On Windows the stop under the pointer takes the focus before
+    /// PressDown. It may be inside the view that hears the press.
+    pub(crate) fn windows_press_focus(&self, view: NodeId, at: Point<Points>) -> Option<NodeId> {
+        let hit = self.hit_pointer_for(view, at);
+        // A press can still reach a scrolled-out target. Never focus an
+        // unrelated view at its laid-out center.
+        let hit = if self.within(hit, view) { hit } else { view };
+        if self.native_host(hit).is_some() {
+            return None;
+        }
+        if self.input(hit).is_some() || self.keeps_focus(hit) {
+            return self.focused().or(self.key_focus());
+        }
+        self.window_chain(hit)
+            .into_iter()
+            .find(|&id| {
+                self.span(id).is_none()
+                    && self.is_tab_stop(id)
+                    && !self.in_hidden_view(id)
+                    && self.receives_pointer(id)
+            })
+            .or_else(|| self.key_focus())
     }
 
     /// Whether `id` or a view it is in is `focusable={false}`: a press
@@ -5485,11 +5521,11 @@ mod tests {
         ]));
         let stroke = Keystroke::parse_with("escape", false).expect("a stroke");
         assert!(
-            screen.captures_key(3, &stroke),
+            screen.captures_key(3, Some(&stroke)),
             "the portal reaches its logical ancestor"
         );
         assert!(
-            !screen.captures_key(4, &stroke),
+            !screen.captures_key(4, Some(&stroke)),
             "the unrelated portal is not under that ancestor"
         );
     }

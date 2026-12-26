@@ -2686,7 +2686,7 @@ type AudioErrorCode =
 
 ### Sound.load
 
-从导入的音频文件（`import click from "./sounds/click.wav"`：导入得到文件的 `asset:/` URL，文件随应用发布）、`file:` URL、`data:` URI、`blob:` URL、应用 `network` capability 授权的 `http(s)` URL，或者 Android 上的 MediaStore 条目（`content://media/…`，由 `mediaLibrary` 授权）加载音效，也可以直接给音频文件的字节（应用生成或下载的 `Uint8Array`；Rust 里还可以是嵌进程序的字节，`load_sound(include_bytes!("tick.wav"))`），并解码进内存。字节的格式（WAV、AAC、MP3 等）从字节本身读出。引擎已加载过的源会共享，相同的字节也一样：两个组件加载同一个点击音只解码一次。音效在 `dispose()` 时释放，或在加载它的一方离开时（组件卸载）释放。单个音效编码后最大 8 MB、时长最长 5 秒，一个应用同时最多持有 64 个音效、共 16 MB 解码后音频；超出时 `load` 以 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 拒绝。更长的音频交给 `AudioPlayer`。
+从导入的音频文件（`import click from "./sounds/click.wav"`：导入得到文件的 `asset:/` URL，文件随应用发布）、`file:` URL、`data:` URI、`blob:` URL、应用 `network` capability 授权的 `http(s)` URL，或者 Android 上的 MediaStore 条目（`content://media/…`，由 `mediaLibrary` 授权）加载音效，也可以直接给音频文件的字节（应用生成或下载的 `Uint8Array`；Rust 里还可以是嵌进程序的字节，`load_sound(include_bytes!("tick.wav"))`），并解码进内存。字节的格式（WAV、AAC、MP3 等）从字节本身读出。引擎已加载过的源会共享，相同的字节也一样：两个组件加载同一个点击音只解码一次。`dispose()` 会停止该音效的播放并释放它，除非还有别的 `Sound` 持有同一个源。没有任何引用，或加载它的一方离开时（组件卸载），它也会释放，但会先等正在播放的声音播完：`Sound.load(src).then((s) => s.play())` 能完整听到。单个音效编码后最大 8 MB、时长最长 5 秒，一个应用同时最多持有 64 个音效、共 16 MB 解码后音频；超出时 `load` 以 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 拒绝。更长的音频交给 `AudioPlayer`。
 
 ### Sound.play
 
@@ -2793,7 +2793,7 @@ Rust 函数是同步的，因为数据就在内存中：在组件运行的地方
 | Linux | `$XDG_DATA_HOME/<app id>/storage.json`（`~/.local/share/…`） |
 | Web | 浏览器的 `localStorage`，键以 app id 命名（`nsh:com.example.todo:…`） |
 
-`storage.json` 旁边的 `storage.log` 记录自上次写入文件以来的改动：每次改动只追加到这里，所以改一个键不会重写其他键；日志超过文件大小时、以及应用退出时，才会重写文件。备份或迁移时请两个文件一起。
+`storage.json` 旁边的 `storage.log` 记录自上次写入文件以来的改动：每次改动只追加到这里，所以改一个键不会重写其他键；日志超过文件大小时、删除键后不久、以及应用退出时，才会重写文件。被删除的值约一秒后从两个文件中消失（数据较多的存储反复删除键时在一分钟内；应用在此之前结束时，则在下次运行改动存储后）；被 `setItem` 替换的旧值会留到下次重写文件时。备份或迁移时请两个文件一起。
 
 损坏的 `storage.json` 会被保留为同目录下的 `storage.json.corrupt`（日志保留为 `storage.log.corrupt`），应用从空存储开始；读不了的文件则让应用的改动只留在内存中，文件本身永远不会被覆盖，这些改动的 promise 会 reject。
 
@@ -3075,6 +3075,30 @@ player.hostEvent("loginChanged", { signedIn: true });
 
 ```json
 { "web": { "host": "./host.js", "connect": ["api.example.com"] } }
+```
+
+要监听页面上的第一次点击，请在 `host.js` 中给页面的 `document` 注册监听器。应用的 TSX 可能在另一个文档中运行。
+有些浏览器 API 要求由用户手势触发，例如恢复页面的 `AudioContext`。这类操作要在点击回调里直接执行，再把应用需要的数据发给它：
+
+```js
+// host.js
+export function createHost(player) {
+  globalThis.document?.addEventListener("click", ({ clientX, clientY }) => {
+    player.hostEvent("firstClick", { x: clientX, y: clientY });
+  }, { capture: true, once: true });
+  return {
+    call(name) { throw new Error(`no host function ${name}`); },
+  };
+}
+```
+
+[无头测试](../docs/testing-and-trace.md#页面的宿主)没有 `document`，所以这里用 `?.` 跳过监听。
+在应用模块的顶层注册监听器，就能收到应用启动期间发来的点击事件：
+
+```ts
+import { host } from "nsh";
+
+host.on("firstClick", (point) => console.log(point));
 ```
 
 ### host.params
@@ -3645,13 +3669,18 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 
 `gpuView` 给你一个组件，它的区域由你自己的 Rust 代码用 [wgpu](https://wgpu.rs) 绘制，需要出帧时每帧绘制一次：几十万条线段的图纸、3D 模型、仿真，都能跟上显示器的刷新率。渲染器运行在渲染线程上，不经过 JS，也不占用主线程；它的帧像背景一样显示在视图的子元素下面，按圆角裁剪，像其他视图一样滚动和层叠。
 
+如果渲染器名称未注册或 GPU 无法初始化，可以在 `onError={({ message }) => …}` 中切换到备用画面。原生平台上的渲染器发生 panic 时也会触发这个回调。Rust 中使用 `.on_error(|event: &GpuViewErrorEvent| …)`。如果 `spec.props` 包含 `onError`，或 `spec.events` 包含 `error` 或 `Error`，`onError` 仍由渲染器使用，不接收框架错误。
+
+在 Android 上，如果当前窗口无法显示渲染结果，视图会等新窗口就绪后恢复绘制，不触发 `onError`。运行中丢失 GPU 设备也不会触发 `onError`。GPUI 不绘制 GPU 视图，也不报告渲染错误。
+
 ```ts
 function gpuView<P extends object = {}, E extends object = {}>(
   name: string,
   spec: NativeComponentSpec<P, E>,
 ): (props: GpuViewProps<P, E>) => JSX.Element;
 
-type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
+type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E> &
+  Omit<{ onError?: (e: { message: string }) => void }, keyof P | keyof NativeEventHandlers<E>>;
 ```
 
 `name` 是应用的 Rust crate 注册的渲染器；`spec` 列出它的属性和事件，与 [`nativeComponent`](#nativecomponent) 相同。每个属性在变化时发送给渲染器；绑定到动画值的属性每帧更新，不经过 JS。子元素绘制在渲染器的帧之上。

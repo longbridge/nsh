@@ -254,7 +254,9 @@ Android, Windows and Linux, and the rest are denied. The system still asks the u
 declare what it needs: `nsh package` writes `NSMicrophoneUsageDescription` / `NSCameraUsageDescription` (word them your
 own way with `ios.infoPlist` / `macos.infoPlist`), the macOS `com.apple.security.device.audio-input` /
 `com.apple.security.device.camera` entitlements, and Android's `RECORD_AUDIO` / `CAMERA` permissions, which the app asks
-for when a page first needs them. The development hosts (`nsh run`) carry the usage descriptions for any app. Pages need a secure context (`https:` or `localhost`) for `getUserMedia`.
+for when a page first needs them. On Android the microphone also needs `MODIFY_AUDIO_SETTINGS`, which the system grants
+without asking; `nsh package` writes it too, and an app that embeds NSH declares it in its own manifest beside
+`RECORD_AUDIO`. The development hosts (`nsh run`) carry the usage descriptions for any app. Pages need a secure context (`https:` or `localhost`) for `getUserMedia`.
 
 A frame inside the page (an `iframe` with `allow="camera; microphone"`) captures only when it is of the page's own origin or
 of one the web view may show: list a meeting service's host under `hosts` to embed its call. `allowOrigin` and
