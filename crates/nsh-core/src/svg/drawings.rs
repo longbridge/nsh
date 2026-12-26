@@ -218,7 +218,7 @@ pub(super) fn cost(drawing: &Drawing) -> usize {
                     .saturating_add(std::mem::size_of::<CanvasGradient>())
                     .saturating_add(
                         g.stops
-                            .len()
+                            .capacity()
                             .saturating_mul(std::mem::size_of::<(Percentage, Color)>()),
                     );
             }
@@ -229,13 +229,13 @@ pub(super) fn cost(drawing: &Drawing) -> usize {
         .saturating_add(
             drawing
                 .ops
-                .len()
+                .capacity()
                 .saturating_mul(std::mem::size_of::<CanvasOp>()),
         )
         .saturating_add(
             drawing
                 .view_paints
-                .len()
+                .capacity()
                 .saturating_mul(std::mem::size_of::<(u32, ViewPaint)>()),
         )
         .saturating_add(path_bytes)

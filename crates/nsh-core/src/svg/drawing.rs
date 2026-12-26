@@ -113,6 +113,8 @@ pub fn drawing(source: &str) -> Result<Drawing, Error> {
             out.transform(back);
         }
         out.group(tree.root(), 1.0)?;
+        out.drawing.ops.shrink_to_fit();
+        out.drawing.view_paints.shrink_to_fit();
         Ok(out.drawing)
     })
 }
@@ -266,31 +268,31 @@ impl Recorder {
         if self.drawing.ops.len() > MAX_OPS {
             return Err(Error::TooManyNodes);
         }
-        let data = path_ops(path.data(), &mut self.path_ops)?;
-        let fill = |this: &mut Self| -> Result<(), Error> {
+        let mut shared = None;
+        let fill = |this: &mut Self, shared: &mut Option<Path>| -> Result<(), Error> {
             if let Some(fill) = path.fill() {
                 let rule = fill_rule(fill.rule());
                 let alpha = alpha * fill.opacity().get();
-                this.paint(fill.paint(), alpha, Target::Fill(rule), path.data(), &data)?;
+                this.paint(fill.paint(), alpha, Target::Fill(rule), path.data(), shared)?;
             }
             Ok(())
         };
-        let stroke = |this: &mut Self| -> Result<(), Error> {
+        let stroke = |this: &mut Self, shared: &mut Option<Path>| -> Result<(), Error> {
             if let Some(stroke) = path.stroke() {
                 this.line_style(stroke);
                 let alpha = alpha * stroke.opacity().get();
-                this.paint(stroke.paint(), alpha, Target::Stroke, path.data(), &data)?;
+                this.paint(stroke.paint(), alpha, Target::Stroke, path.data(), shared)?;
             }
             Ok(())
         };
         match path.paint_order() {
             usvg::PaintOrder::FillAndStroke => {
-                fill(self)?;
-                stroke(self)?;
+                fill(self, &mut shared)?;
+                stroke(self, &mut shared)?;
             }
             usvg::PaintOrder::StrokeAndFill => {
-                stroke(self)?;
-                fill(self)?;
+                stroke(self, &mut shared)?;
+                fill(self, &mut shared)?;
             }
         }
         Ok(())
@@ -319,15 +321,32 @@ impl Recorder {
         self.op(CanvasOp::LineDashOffset(Num::Const(stroke.dashoffset())));
     }
 
-    /// Fills or strokes `data` (`ops` as canvas path operations) with
-    /// `paint` at `alpha`.
+    /// Materializes `data` once into `shared`, charging the replay `path_ops`
+    /// budget for every emitted paint operation while reusing the `Arc<[PathOp]>`.
+    fn emit_path(
+        &mut self,
+        data: &tiny_skia_path::Path,
+        shared: &mut Option<Path>,
+    ) -> Result<Path, Error> {
+        if let Some(path) = shared.as_ref() {
+            consume_path_ops(&mut self.path_ops, path.len())?;
+            Ok(path.clone())
+        } else {
+            let path = path_ops(data, &mut self.path_ops)?;
+            *shared = Some(path.clone());
+            Ok(path)
+        }
+    }
+
+    /// Fills or strokes `data` with `paint` at `alpha`, lazily sharing its
+    /// converted path operations in `shared`.
     fn paint(
         &mut self,
         paint: &usvg::Paint,
         alpha: f32,
         target: Target,
         data: &tiny_skia_path::Path,
-        ops: &Path,
+        shared: &mut Option<Path>,
     ) -> Result<(), Error> {
         if alpha <= 0.0 {
             return Ok(());
@@ -335,12 +354,13 @@ impl Recorder {
         self.op(CanvasOp::GlobalAlpha(Num::Const(alpha)));
         let style = match paint {
             usvg::Paint::Color(c) if *c == self.current => {
+                let ops = self.emit_path(data, shared)?;
                 let view = match target {
                     Target::Fill(_) => ViewPaint::FillCurrentColor,
                     Target::Stroke => ViewPaint::StrokeCurrentColor,
                 };
                 self.view_paint(view, target.style(Paint::Color(Color::TRANSPARENT)));
-                self.op(target.draw(ops.clone()));
+                self.op(target.draw(ops));
                 return Ok(());
             }
             usvg::Paint::Color(c) => Paint::Color(Color::rgba(c.red, c.green, c.blue, 255)),
@@ -401,8 +421,9 @@ impl Recorder {
                 return Ok(());
             }
         };
+        let ops = self.emit_path(data, shared)?;
         self.op(target.style(style));
-        self.op(target.draw(ops.clone()));
+        self.op(target.draw(ops));
         Ok(())
     }
 }

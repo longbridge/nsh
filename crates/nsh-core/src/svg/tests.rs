@@ -1453,9 +1453,10 @@ mod as_drawing {
 
         // 2,000 segments × 3^5 (243) groups = ~486k emitted PathOps (within 1M cap):
         // succeeds, deduplicates all 243 clips onto one shared `Arc<[PathOp]>`,
-        // and reports accurate cache cost including the `PathOp` bytes.
+        // and reports accurate cache cost charging that shared clip exactly once.
         let within_cap = make_dag(2_000, 5);
         let d = drawing(&within_cap).unwrap();
+        let baseline_small_clip = drawing(&make_dag(1, 5)).unwrap();
         let clip_paths: Vec<_> = d
             .ops
             .iter()
@@ -1464,7 +1465,17 @@ mod as_drawing {
                 _ => None,
             })
             .collect();
+        let baseline_clip_paths: Vec<_> = baseline_small_clip
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Clip(Some(p), _) => Some(p),
+                _ => None,
+            })
+            .collect();
         assert_eq!(clip_paths.len(), 243);
+        assert_eq!(d.ops.len(), baseline_small_clip.ops.len());
+        assert_eq!(d.ops.capacity(), baseline_small_clip.ops.capacity());
         let unique_ptrs: FxHashSet<usize> = clip_paths
             .iter()
             .map(|p| Arc::as_ptr(p) as *const () as usize)
@@ -1474,11 +1485,13 @@ mod as_drawing {
             1,
             "shared clipPath should share one Arc<[PathOp]>"
         );
-        let expected_clip_bytes = clip_paths[0].len() * std::mem::size_of::<PathOp>();
-        let reported_cost = super::super::drawings::cost(&d);
-        assert!(
-            reported_cost >= expected_clip_bytes,
-            "cache cost {reported_cost} must include clip PathOp bytes {expected_clip_bytes}"
+        let expected_clip_delta =
+            (clip_paths[0].len() - baseline_clip_paths[0].len()) * std::mem::size_of::<PathOp>();
+        let cost_delta =
+            super::super::drawings::cost(&d) - super::super::drawings::cost(&baseline_small_clip);
+        assert_eq!(
+            cost_delta, expected_clip_delta,
+            "shared clipPath should be charged once in cache cost (delta {cost_delta} vs {expected_clip_delta})"
         );
 
         // A single large unshared path's `PathOp` storage is also counted in `cost()`.
@@ -1502,5 +1515,30 @@ mod as_drawing {
         let over_cap = make_dag(10_000, 5);
         let err = drawing(&over_cap).unwrap_err();
         assert!(matches!(err, Error::TooManyNodes), "{err}");
+
+        // Fill + stroke replays the path twice (2 × 600,001 > 1M cap) and must
+        // be rejected, while a fill-only stretched radial gradient emits only
+        // the transformed path once (600,001 <= 1M cap) and must succeed.
+        let mut half_cap_d = String::from("M0 0");
+        for i in 0..600_000 {
+            let x = (i % 10) + 1;
+            let y = if i == 0 { 2 } else { 1 };
+            half_cap_d.push_str(&format!(" L{x} {y}"));
+        }
+        let fill_and_stroke = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="{half_cap_d}" fill="red" stroke="black"/></svg>"##
+        );
+        assert!(matches!(
+            drawing(&fill_and_stroke),
+            Err(Error::TooManyNodes)
+        ));
+
+        let stretched_radial = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><radialGradient id="rg"><stop offset="0%" stop-color="red"/><stop offset="100%" stop-color="blue"/></radialGradient></defs><path d="{half_cap_d}" fill="url(#rg)"/></svg>"##
+        );
+        assert!(
+            drawing(&stretched_radial).is_ok(),
+            "stretched radial gradient fill should not double-charge unused original path"
+        );
     }
 }
