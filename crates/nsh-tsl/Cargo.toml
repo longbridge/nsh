@@ -22,15 +22,17 @@ getrandom.workspace = true
 nsh-base.workspace = true
 # Image sizes of asset imports (as the bundler reads them).
 imagesize.workspace = true
-# ts-lite and its JSX transform for nsh, from a local checkout for now
+# ts-lite and its JSX transform for nsh, at a commit of its
+# `main`: the same `rev` for all five. To build with a local checkout,
+# `[patch."https://github.com/sunli829/ts-lite"]` with their paths
 # (docs/nsh-integration.md in the ts-lite repository).
-ts-lite = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/ts-lite", features = ["js"] }
-nsh-jsx = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/nsh-jsx" }
+ts-lite = { git = "https://github.com/sunli829/ts-lite", rev = "7fdca675525006da1b3b7e55e42b99fabc9408a7", features = ["js"] }
+nsh-jsx = { git = "https://github.com/sunli829/ts-lite", rev = "7fdca675525006da1b3b7e55e42b99fabc9408a7" }
 # ts-lite's standard modules nsh's runtime does not serve itself (`path`,
 # `crypto`, `zlib`; nsh-js's llrt modules).
-tsl-std-path = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/tsl-std-path" }
-tsl-std-crypto = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/tsl-std-crypto" }
-tsl-std-zlib = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/tsl-std-zlib" }
+tsl-std-path = { git = "https://github.com/sunli829/ts-lite", rev = "7fdca675525006da1b3b7e55e42b99fabc9408a7" }
+tsl-std-crypto = { git = "https://github.com/sunli829/ts-lite", rev = "7fdca675525006da1b3b7e55e42b99fabc9408a7" }
+tsl-std-zlib = { git = "https://github.com/sunli829/ts-lite", rev = "7fdca675525006da1b3b7e55e42b99fabc9408a7" }
 
 [dev-dependencies]
 # With the components the engine has (its features).
