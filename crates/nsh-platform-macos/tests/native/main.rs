@@ -207,6 +207,9 @@ mod sticky_lookup;
 #[cfg(target_os = "macos")]
 mod tap_feedback;
 #[cfg(target_os = "macos")]
+#[path = "../support/window.rs"]
+mod test_window;
+#[cfg(target_os = "macos")]
 mod text_clip;
 #[cfg(target_os = "macos")]
 mod text_input_bubble;
