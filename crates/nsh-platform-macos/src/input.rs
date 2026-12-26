@@ -2301,8 +2301,9 @@ fn pick_in_node(view: &NshView, p: (f32, f32)) -> Option<Hit> {
         return own();
     }
     if pe != PointerEvents::BoxOnly {
-        // Leaves (#2066) are its only children when it has them.
-        if view.has_leaves() {
+        // Leaves (#2066) are its only children when it has them; a scroll
+        // view may have a built-in bar above its container too.
+        if view.has_leaves() && view.kind() != ViewKind::Scroll {
             return pick_children(view, p).or_else(own);
         }
         // Hosted views and children in their AppKit order, topmost first:

@@ -5367,8 +5367,10 @@ impl NshView {
     /// view costs its own view, not one for each row around it.
     fn insert_in_scroll(&self, parent: &NshView, before: Option<&NshView>) {
         // One that was a view stays one: what made it one may come back.
+        // So does a sticky cell, which its pinning moves.
         let leaf = parent.takes_leaves()
             && !self.ivars().backed.get()
+            && !crate::scroll::is_sticky(parent, self.id())
             && !ANIMATED_IDS.with_borrow(|ids| ids.contains(&self.id()))
             && match self.kind() {
                 ViewKind::Text => self.leaf_eligible(),
@@ -5413,15 +5415,6 @@ impl NshView {
             .borrow()
             .as_deref()
             .is_some_and(|lc| !lc.kids_order.is_empty())
-    }
-
-    /// Where `child` is in its [`LeafChildren::kids_order`].
-    fn place_of(&self, child: &NshView) -> Option<usize> {
-        let kids = self.ivars().leaf_kids.borrow();
-        kids.as_deref()?
-            .kids_order
-            .iter()
-            .position(|k| std::ptr::eq::<ViewObj>(&**k, &*child.0))
     }
 
     /// The first child after the one at `at` in its
@@ -5541,19 +5534,41 @@ impl NshView {
         if self.kind() != ViewKind::Scroll {
             return self.materialize_leaves();
         }
+        self.leaves_of_scroll_to_views(std::slice::from_ref(leaf));
+    }
+
+    /// Makes `leaves`, some of the leaves of this scroll view, views
+    /// ([`Self::insert_in_scroll`]).
+    pub(crate) fn leaves_of_scroll_to_views(&self, leaves: &[NshView]) {
+        if leaves.is_empty() {
+            return;
+        }
         self.compact_leaves();
         self.mix_views();
+        let is = |l: &Retained<ViewObj>, leaf: &NshView| std::ptr::eq::<ViewObj>(&**l, &*leaf.0);
+        // Several go in as views bottom to top.
+        if leaves.len() > 1 {
+            self.order_leaves();
+        }
         let taken = {
             let mut kids = self.ivars().leaf_kids.borrow_mut();
-            kids.as_deref_mut().and_then(|lc| {
-                let at = lc
-                    .leaves
+            let Some(lc) = kids.as_deref_mut() else {
+                return;
+            };
+            if let [leaf] = leaves {
+                let at = lc.leaves.iter().position(|l| is(l, leaf));
+                at.map(|at| lc.leaves.remove(at)).into_iter().collect()
+            } else {
+                let wanted: rustc_hash::FxHashSet<usize> = leaves
                     .iter()
-                    .position(|l| std::ptr::eq(&**l, &*leaf.0))?;
-                Some(lc.leaves.remove(at))
-            })
+                    .map(|l| Retained::as_ptr(&l.0) as usize)
+                    .collect();
+                lc.leaves
+                    .extract_if(.., |l| wanted.contains(&(Retained::as_ptr(l) as usize)))
+                    .collect()
+            }
         };
-        self.leaves_to_views(taken.into_iter().collect());
+        self.leaves_to_views(taken);
     }
 
     /// The view a child inserted into `parent` below `before` goes below
@@ -5913,7 +5928,7 @@ impl NshView {
     }
 
     /// Takes `child` out of its [`LeafChildren::kids_order`].
-    fn forget_order(&self, child: &NshView) {
+    pub(crate) fn forget_order(&self, child: &NshView) {
         let mut kids = self.ivars().leaf_kids.borrow_mut();
         if let Some(lc) = kids.as_deref_mut()
             && let Some(at) = lc
@@ -5927,6 +5942,26 @@ impl NshView {
                 child.stack_at(0.0);
             }
         }
+    }
+
+    /// Puts `children`, views of a scroll view, last in its
+    /// [`LeafChildren::kids_order`], when it keeps it: they go above its
+    /// other children, as [`crate::scroll::front_sticky`] puts their views.
+    pub(crate) fn order_last(&self, children: &[&NshView]) {
+        if !self.keeps_order() {
+            return;
+        }
+        {
+            let mut kids = self.ivars().leaf_kids.borrow_mut();
+            let order = &mut kids.get_or_insert_with(Box::default).kids_order;
+            let last: rustc_hash::FxHashSet<usize> = children
+                .iter()
+                .map(|c| Retained::as_ptr(&c.0) as usize)
+                .collect();
+            order.retain(|k| !last.contains(&(Retained::as_ptr(k) as usize)));
+            order.extend(children.iter().map(|c| c.0.clone()));
+        }
+        self.restack_soon();
     }
 
     /// Its children in their order ([`LeafChildren::kids_order`]), when it has
@@ -5969,9 +6004,8 @@ impl NshView {
     /// children) and no backdrop (glass, a material or a blur).
     fn takes_leaves(&self) -> bool {
         // Stacks and the like order or measure their children's views
-        // (screens), as a scroll view does with sticky cells: it makes its
-        // leaves views when it gets some ([`crate::scroll::sticky`]). A
-        // list, or one that has held views alone, takes none.
+        // (screens). A list, or a scroll view that has held views alone,
+        // takes none.
         let leaves_only = self
             .ivars()
             .leaf_kids
@@ -5981,10 +6015,7 @@ impl NshView {
         (!self.is_leaf_layer() || self.ivars().cell_box.borrow().is_some())
             && match self.kind() {
                 ViewKind::View => true,
-                ViewKind::Scroll => {
-                    (!self.ivars().holds_views.get() || self.has_leaves())
-                        && !crate::scroll::has_sticky(self)
-                }
+                ViewKind::Scroll => !self.ivars().holds_views.get() || self.has_leaves(),
                 _ => false,
             }
             && self.state().natives().is_empty()
@@ -6332,11 +6363,35 @@ impl NshView {
     /// Puts `leaves`, taken out of its list, back in as views in their
     /// order: on top, or in a scroll view among the views it has.
     fn leaves_to_views(&self, leaves: Vec<Retained<ViewObj>>) {
-        let ordered = self.kind() == ViewKind::Scroll && self.keeps_order();
+        // Where each is in the order and the view it goes below, for all in
+        // one pass: searching the order for each is O(n²).
+        let mut places = rustc_hash::FxHashMap::default();
+        if self.kind() == ViewKind::Scroll
+            && let Some(lc) = self.ivars().leaf_kids.borrow().as_deref()
+            && !lc.kids_order.is_empty()
+        {
+            let taken: rustc_hash::FxHashSet<usize> = leaves
+                .iter()
+                .map(|l| Retained::as_ptr(l) as usize)
+                .collect();
+            let mut left = taken.len();
+            let mut next: Option<&Retained<ViewObj>> = None;
+            for (at, kid) in lc.kids_order.iter().enumerate().rev() {
+                if left == 0 {
+                    break;
+                }
+                let key = Retained::as_ptr(kid) as usize;
+                if taken.contains(&key) {
+                    places.insert(key, (at, next.cloned().map(NshView)));
+                    left -= 1;
+                } else if kid.ivars().leaf_of.get() == 0 {
+                    next = Some(kid);
+                }
+            }
+        }
         for leaf in leaves {
+            let place = places.remove(&(Retained::as_ptr(&leaf) as usize));
             let leaf = NshView(leaf);
-            let at = ordered.then(|| self.place_of(&leaf)).flatten();
-            let next = at.and_then(|at| self.next_in_order(at, false));
             leaf.ivars().parent.borrow_mut().take();
             leaf.ivars().parent_id.set(None);
             leaf.ivars().leaf_of.set(0);
@@ -6345,7 +6400,8 @@ impl NshView {
             self.adjust_waiting(leaf.ivars().waiting.get(), false);
             leaf.ensure_backed();
             leaf.unleaf_content_layer();
-            leaf.insert_view(self, next.as_ref());
+            let (at, next) = place.unzip();
+            leaf.insert_view(self, next.flatten().as_ref());
             if let Some(at) = at {
                 self.stack_child(at);
             }
@@ -7439,9 +7495,10 @@ mod tests {
         assert_eq!(ids, [2, 3, 4]);
     }
 
-    /// Sticky cells are pinned as views above the other cells.
+    /// Sticky cells are pinned as views above the other rows, which stay
+    /// leaves.
     #[test]
-    fn a_scroll_view_with_sticky_cells_holds_views() {
+    fn only_the_sticky_cells_of_a_scroll_view_are_views() {
         use nsh_core::{MountItem, Points, StickyCell};
         // SAFETY: detached hierarchy with no windows, on this thread.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
@@ -7476,9 +7533,61 @@ mod tests {
             id: 10,
             cells: vec![sticky],
         }]);
-        assert!(!view(11).is_leaf_layer() && !view(12).is_leaf_layer());
-        // Another one while it has some.
+        // The children in their order, with the `zPosition` of each.
+        let shown = || -> Vec<(NodeId, bool, f64)> {
+            let scroll = view(10);
+            crate::scroll::front_sticky(&scroll);
+            let children = scroll.child_views();
+            let z = |v: &NshView| v.shown_layer().unwrap().zPosition();
+            children
+                .iter()
+                .map(|v| (v.id(), v.is_leaf_layer(), z(v)))
+                .collect()
+        };
+        assert_eq!(shown(), [(12, true, 0.0), (11, false, 1.0)]);
+        // Another one while it has some: below the sticky one.
         apply(&[create(13, ViewKind::View), insert(10, 13)]);
-        assert!(!view(13).is_leaf_layer());
+        let rows = shown();
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [12, 13, 11]);
+        assert!(rows[0].1 && rows[1].1 && !rows[2].1);
+        assert!(rows[0].2 <= rows[1].2 && rows[1].2 < rows[2].2, "{rows:?}");
+        // One the scroll view knows is sticky before it goes in is a view
+        // from the start.
+        let mut next = sticky;
+        next.cell = 14;
+        apply(&[
+            create(14, ViewKind::View),
+            MountItem::StickyCells {
+                id: 10,
+                cells: vec![sticky, next],
+            },
+            insert(10, 14),
+        ]);
+        assert!(!view(14).is_leaf_layer() && view(13).is_leaf_layer());
+        // Sticky no more, they stay views; the rows stay leaves.
+        apply(&[MountItem::StickyCells {
+            id: 10,
+            cells: vec![],
+        }]);
+        let leaves = [11, 12, 13, 14].map(|id| view(id).is_leaf_layer());
+        assert_eq!(leaves, [false, true, true, false]);
+        // Two leaves that become sticky at once keep their order.
+        let cells = [13, 12].map(|cell| {
+            let mut next = sticky;
+            next.cell = cell;
+            next
+        });
+        apply(&[
+            create(15, ViewKind::View),
+            insert(10, 15),
+            MountItem::StickyCells {
+                id: 10,
+                cells: cells.into(),
+            },
+        ]);
+        let rows = shown();
+        assert!(rows.iter().all(|r| r.1 == (r.0 == 15)), "{rows:?}");
+        let at = |id| rows.iter().position(|r| r.0 == id).unwrap();
+        assert!(at(12) < at(13) && at(15) < at(12), "{rows:?}");
     }
 }

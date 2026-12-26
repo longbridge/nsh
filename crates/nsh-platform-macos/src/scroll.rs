@@ -2706,6 +2706,14 @@ pub(crate) fn has_sticky(view: &NshView) -> bool {
         .is_some_and(|s| !s.sticky.is_empty())
 }
 
+/// Whether child `id` of `view` is one of its sticky cells.
+pub(crate) fn is_sticky(view: &NshView, id: NodeId) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.sticky.iter().any(|c| c.cell == id))
+}
+
 /// Keeps the sticky cells last among `view`'s children, so they draw (and
 /// take pointers) above the other cells.
 pub(crate) fn front_sticky(view: &NshView) {
@@ -2749,6 +2757,7 @@ pub(crate) fn front_sticky(view: &NshView) {
     if !needs_reorder {
         return;
     }
+    view.order_last(&cells);
     let container: Retained<NSView> = view.container();
     for cell in cells {
         // Re-adding moves it on top of its siblings (hosted views are not
@@ -3027,6 +3036,7 @@ fn lift_bars(view: &NshView) {
             // Back on top of the children, below hosted views; the pinning
             // that follows gives a cell still sticky its shift.
             crate::surface::quiet(|| container.addSubview(cell.ns()));
+            view.order_last(&[&cell]);
             view.raise_natives();
             cell.state_mut().shift = (0.0, 0.0);
             cell.place();
@@ -3046,6 +3056,8 @@ fn lift_bars(view: &NshView) {
                 continue;
             }
             cell.state_mut().shift = (0.0, 0.0);
+            // Above the container, it has no place among the rows.
+            view.forget_order(&cell);
             crate::surface::quiet(|| {
                 body.addSubview_positioned_relativeTo(
                     cell.ns(),
@@ -3323,10 +3335,19 @@ pub(crate) fn autoscroll(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
 /// defers [`front_sticky`] to the end of the batch).
 pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]) -> bool {
     let has_sticky = !cells.is_empty();
-    if has_sticky {
-        // Pinning moves their views, and keeps them above the others'.
-        view.materialize_leaves();
+    // Pinning moves their views, and keeps them above the other rows, which
+    // stay leaves. One in a row is where its row is, whatever shows it.
+    let mut leaves = Vec::new();
+    if view.has_leaves() {
+        for c in cells {
+            with_cell(surface, view, c.cell, |cell| {
+                if cell.is_leaf_layer() && cell.parent_view().as_ref() == Some(view) {
+                    leaves.push(cell.clone());
+                }
+            });
+        }
     }
+    view.leaves_of_scroll_to_views(&leaves);
     let old = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
