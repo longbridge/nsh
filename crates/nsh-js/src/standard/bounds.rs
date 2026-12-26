@@ -7,11 +7,9 @@
 //! instead. `allocUnsafe` and `allocUnsafeSlow` zero their memory as
 //! `alloc` does: uninitialized Rust memory may hold the host's data.
 //!
-//! A few of LLRT's functions also panic on arguments Node refuses or
-//! accepts, which ends the process too: an empty range of
-//! `crypto.randomInt` (`randomInt(items.length)` of an empty list), an
-//! empty fill of `Buffer.alloc`, a range of `crypto.randomFill` that
-//! wraps. [`Guarded`] and [`Checked`] look at those first.
+//! LLRT's `crypto.randomInt` also panics on an empty range
+//! (`randomInt(items.length)` of an empty list), which ends the process
+//! too; [`random_int`] takes its place.
 use rquickjs::{
     Class, Ctx, Exception, Function, JsLifetime, Object, Result, Value,
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
@@ -20,7 +18,7 @@ use rquickjs::{
 #[cfg(feature = "crypto")]
 use rquickjs::{
     Module,
-    function::Rest,
+    function::{Func, Opt},
     module::{Declarations, Exports, ModuleDef},
 };
 
@@ -44,8 +42,6 @@ struct Guarded<'js> {
     name: &'static str,
     /// Only the size goes on (`allocUnsafe` as `alloc`, zeroed).
     size_only: bool,
-    /// `Buffer.from`, for a second argument that is a fill.
-    bytes: Option<Function<'js>>,
 }
 // SAFETY: the only lifetime-bearing field is the traced function handle.
 unsafe impl<'js> JsLifetime<'js> for Guarded<'js> {
@@ -54,7 +50,6 @@ unsafe impl<'js> JsLifetime<'js> for Guarded<'js> {
 impl<'js> Trace<'js> for Guarded<'js> {
     fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
         self.inner.trace(tracer);
-        self.bytes.trace(tracer);
     }
 }
 impl<'js> JsClass<'js> for Guarded<'js> {
@@ -87,79 +82,11 @@ impl<'js> JsClass<'js> for Guarded<'js> {
         if this.size_only {
             return this.inner.call((size,));
         }
-        let rest: Vec<Value<'js>> = (1..params.len()).filter_map(|i| params.arg(i)).collect();
-        if let Some(bytes) = &this.bytes
-            && let Some(fill) = rest.first()
-            && (fill.is_string() || fill.is_object())
-        {
-            // A fill of no bytes is no fill: LLRT divides by its length.
-            let encoding = rest.get(1).filter(|v| fill.is_string() && v.is_string());
-            let bytes: Value = match encoding {
-                Some(encoding) => bytes.call((fill.clone(), encoding.clone()))?,
-                None if fill.is_string() => bytes.call((fill.clone(),))?,
-                None => fill.clone(),
-            };
-            if let Some(bytes) = bytes.as_object()
-                && bytes.get::<_, Option<f64>>("byteLength")? == Some(0.0)
-            {
-                return this.inner.call((size,));
-            }
+        match (params.arg(1), params.arg(2)) {
+            (None, _) => this.inner.call((size,)),
+            (Some(a), None) => this.inner.call((size, a)),
+            (Some(a), Some(b)) => this.inner.call((size, a, b)),
         }
-        match rest.as_slice() {
-            [] => this.inner.call((size,)),
-            [a] => this.inner.call((size, a.clone())),
-            [a, b, ..] => this.inner.call((size, a.clone(), b.clone())),
-        }
-    }
-}
-
-/// What [`Checked`] looks at before one of LLRT's functions runs.
-#[cfg(feature = "crypto")]
-#[derive(Clone, Copy)]
-enum Check {
-    /// `crypto.randomInt`: a range with a number in it.
-    RandomInt,
-    /// `crypto.randomFill` and `randomFillSync`: an offset and a size
-    /// whose sum does not wrap.
-    RandomFill,
-}
-
-#[cfg(feature = "crypto")]
-impl Check {
-    fn run<'js>(self, cx: &Ctx<'js>, args: &[Value<'js>]) -> Result<()> {
-        match self {
-            Check::RandomInt => {
-                let number = |i: usize| args.get(i).and_then(Value::as_number);
-                // Compared as LLRT reads them.
-                let range = match (number(0), number(1)) {
-                    (Some(max), None) if args.len() == 1 => Some((0, max as i64)),
-                    (Some(min), Some(max)) => Some((min as i64, max as i64)),
-                    _ => None,
-                };
-                if let Some((min, max)) = range
-                    && min >= max
-                {
-                    return Err(out_of_range(
-                        cx,
-                        &format!(
-                            "crypto.randomInt: \"max\" must be greater than \"min\" ({min}), \
-                             received {max}"
-                        ),
-                    ));
-                }
-            }
-            Check::RandomFill => {
-                for number in args.iter().skip(1).filter_map(Value::as_number) {
-                    if !(0.0..=f64::from(i32::MAX)).contains(&number) {
-                        return Err(out_of_range(
-                            cx,
-                            &format!("crypto.randomFill: {number} is out of range"),
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -175,49 +102,32 @@ fn out_of_range(cx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     cx.throw(error)
 }
 
-/// One of LLRT's functions behind a [`Check`] of its arguments. A class
-/// for the garbage collector, as [`Guarded`].
+/// `crypto.randomInt([min, ]max)`: an integer from `min` (0 without one) up
+/// to, not including, `max`. In place of LLRT's rather than in front of it:
+/// a second call costs as much as the number.
 #[cfg(feature = "crypto")]
-struct Checked<'js> {
-    inner: Function<'js>,
-    check: Check,
-}
-#[cfg(feature = "crypto")]
-// SAFETY: the only lifetime-bearing field is the traced function handle.
-unsafe impl<'js> JsLifetime<'js> for Checked<'js> {
-    type Changed<'to> = Checked<'to>;
-}
-#[cfg(feature = "crypto")]
-impl<'js> Trace<'js> for Checked<'js> {
-    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
-        self.inner.trace(tracer);
+fn random_int(cx: Ctx<'_>, first: i64, second: Opt<i64>) -> Result<i64> {
+    let (min, max) = second.0.map_or((0, first), |max| (first, max));
+    if min >= max {
+        return Err(out_of_range(
+            &cx,
+            &format!(
+                "crypto.randomInt: \"max\" must be greater than \"min\" ({min}), received {max}"
+            ),
+        ));
     }
-}
-#[cfg(feature = "crypto")]
-impl<'js> JsClass<'js> for Checked<'js> {
-    const NAME: &'static str = "NshCheckedFunction";
-    const KIND: ClassKind = ClassKind::Callable;
-    type Mutable = Readable;
-    fn prototype(cx: &Ctx<'js>) -> Result<Option<Object<'js>>> {
-        Ok(Some(Function::prototype(cx.clone())))
+    let span = max.wrapping_sub(min) as u64;
+    loop {
+        let bytes = quickjs_jit_stdlib::crypto::random_byte_array(8);
+        let random = u64::from_ne_bytes(bytes.try_into().expect("8 bytes"));
+        // The high half of the product is the number. Draws whose low half
+        // is under 2^64 % span are drawn again, so each number is as likely.
+        let product = u128::from(random) * u128::from(span);
+        let low = product as u64;
+        if low >= span || low >= span.wrapping_neg() % span {
+            return Ok(min.wrapping_add((product >> 64) as i64));
+        }
     }
-    fn constructor(_: &Ctx<'js>) -> Result<Option<Constructor<'js>>> {
-        Ok(None)
-    }
-    fn call<'a>(this: &JsCell<'js, Self>, params: Params<'a, 'js>) -> Result<Value<'js>> {
-        let cx = params.ctx().clone();
-        let this = this.borrow();
-        let args: Vec<Value<'js>> = (0..params.len()).filter_map(|i| params.arg(i)).collect();
-        this.check.run(&cx, &args)?;
-        this.inner.call((Rest(args),))
-    }
-}
-
-/// Puts `object`'s function `name` behind `check`.
-#[cfg(feature = "crypto")]
-fn check<'js>(cx: &Ctx<'js>, object: &Object<'js>, name: &str, check: Check) -> Result<()> {
-    let inner: Function = object.get(name)?;
-    object.set(name, Class::instance(cx.clone(), Checked { inner, check })?)
 }
 
 /// `inner` behind the ceiling, as a function value.
@@ -226,7 +136,6 @@ fn guarded<'js>(
     inner: Function<'js>,
     name: &'static str,
     size_only: bool,
-    bytes: Option<Function<'js>>,
 ) -> Result<Value<'js>> {
     Ok(Class::instance(
         cx.clone(),
@@ -234,7 +143,6 @@ fn guarded<'js>(
             inner,
             name,
             size_only,
-            bytes,
         },
     )?
     .into_value())
@@ -245,23 +153,19 @@ fn guarded<'js>(
 pub(crate) fn guard_buffer(cx: &Ctx<'_>) -> Result<()> {
     let buffer: Object = cx.globals().get("Buffer")?;
     let alloc: Function = buffer.get("alloc")?;
-    let bytes: Function = buffer.get("from")?;
-    buffer.set(
-        "alloc",
-        guarded(cx, alloc.clone(), "Buffer.alloc", false, Some(bytes))?,
-    )?;
+    buffer.set("alloc", guarded(cx, alloc.clone(), "Buffer.alloc", false)?)?;
     for name in ["allocUnsafe", "allocUnsafeSlow"] {
         let what = if name == "allocUnsafe" {
             "Buffer.allocUnsafe"
         } else {
             "Buffer.allocUnsafeSlow"
         };
-        buffer.set(name, guarded(cx, alloc.clone(), what, true, None)?)?;
+        buffer.set(name, guarded(cx, alloc.clone(), what, true)?)?;
     }
     Ok(())
 }
 
-/// Puts the global `crypto` object's functions behind their checks.
+/// Replaces what ends the process in the global `crypto` object.
 #[cfg(feature = "crypto")]
 pub(crate) fn guard_crypto(cx: &Ctx<'_>) -> Result<()> {
     let crypto: Object = cx.globals().get("crypto")?;
@@ -273,15 +177,13 @@ fn guard_random<'js>(cx: &Ctx<'js>, object: &Object<'js>) -> Result<()> {
     let random: Function = object.get("randomBytes")?;
     object.set(
         "randomBytes",
-        guarded(cx, random, "crypto.randomBytes", false, None)?,
+        guarded(cx, random, "crypto.randomBytes", false)?,
     )?;
-    check(cx, object, "randomInt", Check::RandomInt)?;
-    check(cx, object, "randomFill", Check::RandomFill)?;
-    check(cx, object, "randomFillSync", Check::RandomFill)
+    object.set("randomInt", Func::from(random_int))
 }
 
 /// The `crypto` module: LLRT's, evaluated as an inner module, its
-/// functions behind their checks.
+/// `randomBytes` behind the ceiling and its `randomInt` [`random_int`].
 #[cfg(feature = "crypto")]
 pub(crate) struct CryptoModule;
 
@@ -353,23 +255,15 @@ mod tests {
         );
     }
 
-    /// Each of these ended the process, or would have where a `usize` is
-    /// 32 bits.
     #[test]
-    fn arguments_llrt_panics_on_throw_or_work() {
+    fn random_int_of_an_empty_range_throws() {
         let host = Host::new().unwrap();
         host.eval_source(
             r#"
-            import { randomInt, randomFillSync } from 'crypto';
+            import { randomInt } from 'crypto';
             const tried = (f) => { try { return String(f()); } catch (e) { return `${e.name}:${e.code}`; } };
             const range = 'RangeError:ERR_OUT_OF_RANGE';
             const cases = [
-              [() => Buffer.alloc(2, '').join(), '0,0'],
-              [() => Buffer.alloc(2, '', 'base64').join(), '0,0'],
-              [() => Buffer.alloc(2, new Uint8Array(0)).join(), '0,0'],
-              [() => Buffer.alloc(2, 'ff', 'hex').join(), '255,255'],
-              [() => Buffer.alloc(3, new Uint8Array([1, 2])).join(), '1,2,1'],
-              [() => Buffer.alloc(2, 7).join(), '7,7'],
               [() => randomInt([].length), range],
               [() => randomInt(5, 5), range],
               [() => randomInt(0.5), range],
@@ -377,11 +271,12 @@ mod tests {
               [() => crypto.randomInt(3, 1), range],
               [() => randomInt(1), '0'],
               [() => randomInt(-3, -2), '-3'],
-              [() => randomFillSync(new Uint8Array(8), 8, -1), range],
-              [() => randomFillSync(new Uint8Array(8), 8, 0xffffffff), range],
-              [() => crypto.randomFill(new Uint8Array(8), 8, -1, () => {}), range],
-              [() => randomFillSync(new Uint8Array(8), 2, 4).length, '8'],
+              [() => randomInt(2 ** 48) !== randomInt(-(2 ** 48), 0), 'true'],
             ];
+            // Every number of a range comes up, and no other.
+            const seen = new Set();
+            for (let i = 0; i < 2000; i++) seen.add(randomInt(-2, 3));
+            cases.push([() => [...seen].sort((a, b) => a - b).join(), '-2,-1,0,1,2']);
             globalThis.wrong = cases
               .map(([f, expected]) => [String(f), tried(f), expected])
               .filter(([, got, expected]) => got !== expected).join(' | ');
