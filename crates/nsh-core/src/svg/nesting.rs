@@ -20,6 +20,8 @@ use std::{
 
 use roxmltree::{Document, Node, NodeId};
 
+use super::limits;
+
 /// The levels a reference takes, for the calls that convert and draw what it
 /// refers to: more than a nested element's.
 const REFERENCE: u64 = 4;
@@ -58,7 +60,7 @@ impl Nesting {
     pub(super) fn of(doc: &Document<'_>) -> Option<Self> {
         let sheets = Sheets::of(doc);
         let nesting = Self::within(doc, &sheets, None)?;
-        let length: usize = sheets.texts.iter().map(String::len).sum();
+        let length: usize = sheets.texts.iter().map(|text| text.len()).sum();
         // Reading the rules takes the stack of a selector.
         if nesting.levels <= super::MAX_LEVELS
             || sheets.levels > super::MAX_INLINE_LEVELS
@@ -74,7 +76,7 @@ impl Nesting {
     /// to more than is drawn: the classes tell that they are not in each other.
     /// There is none if the rules hold more than [`MAX_VALUES`] or lead to more
     /// than [`MAX_LINKS`].
-    pub(super) fn by_class(doc: &Document<'_>, sheets: &Sheets) -> Option<Self> {
+    pub(super) fn by_class(doc: &Document<'_>, sheets: &Sheets<'_>) -> Option<Self> {
         let mut rules = simplecss::StyleSheet::new();
         for text in &sheets.texts {
             rules.parse_more(text);
@@ -91,7 +93,7 @@ impl Nesting {
     /// is one of the elements that have it, not one from anywhere.
     fn within(
         doc: &Document<'_>,
-        sheets: &Sheets,
+        sheets: &Sheets<'_>,
         rules: Option<&simplecss::StyleSheet<'_>>,
     ) -> Option<Self> {
         let mut graph = Graph::default();
@@ -124,19 +126,23 @@ fn has_url(text: &str) -> bool {
     text.contains("url")
 }
 
-/// Whether `text` holds `word`, in any case.
+/// Whether `text` holds `word`, in any case. The word is in lower case.
 fn has_word(text: &str, word: &str) -> bool {
+    /// The places looked at at once, which the compiler makes a few
+    /// instructions of. A stylesheet may hold a whole font.
+    const PLACES: usize = 32;
+
     let (text, word) = (text.as_bytes(), word.as_bytes());
-    let is_first = |byte: &u8| byte.eq_ignore_ascii_case(&word[0]);
-    let mut rest = text;
-    while let Some(at) = rest.iter().position(is_first) {
-        let found = rest[at..].get(..word.len());
-        if found.is_some_and(|found| found.eq_ignore_ascii_case(word)) {
-            return true;
-        }
-        rest = &rest[at + 1..];
-    }
-    false
+    let places = (text.len() + 1).saturating_sub(word.len());
+    (0..places).step_by(PLACES).any(|start| {
+        let end = places.min(start + PLACES);
+        // Whether the first two letters may be there.
+        let pairs = text[start..end].iter().zip(&text[start + 1..=end]);
+        let found = pairs.fold(false, |found, (first, second)| {
+            found | ((first | 0x20 == word[0]) & (second | 0x20 == word[1]))
+        });
+        found && (start..end).any(|at| text[at..at + word.len()].eq_ignore_ascii_case(word))
+    })
 }
 
 /// Whether `text` holds a paint that a marker takes from the shape it is on.
@@ -172,32 +178,39 @@ fn is_plain_gradient(node: Node<'_, '_>) -> bool {
 
 /// What the document's stylesheets hold.
 #[derive(Default)]
-pub(super) struct Sheets {
-    /// Their texts. A comment splits an element's text; usvg joins it.
-    texts: Vec<String>,
+pub(super) struct Sheets<'a> {
+    texts: Vec<Cow<'a, str>>,
     /// The levels of the longest selector, which simplecss reads and matches
     /// recursively.
     levels: u64,
 }
 
-impl Sheets {
-    pub(super) fn of(doc: &Document<'_>) -> Self {
+impl<'a> Sheets<'a> {
+    pub(super) fn of(doc: &'a Document<'_>) -> Self {
         let mut sheets = Self::default();
         for style in doc.descendants() {
             if !style.is_element() || style.tag_name().name() != "style" {
                 continue;
             }
-            let text: String = style
-                .children()
-                .filter(Node::is_text)
-                .filter_map(|text| text.text())
-                .collect();
+            let text = limits::style_text(style);
             sheets.levels = sheets.levels.max(selector_levels(&text));
             sheets.texts.push(text);
         }
         sheets
     }
 }
+
+/// The bytes that [`selector_levels`] looks at.
+static COUNTED: [bool; 256] = {
+    let mut counted = [false; 256];
+    let bytes = b",{}>+ \t\n\r\x0c*[(";
+    let mut at = 0;
+    while at < bytes.len() {
+        counted[bytes[at] as usize] = true;
+        at += 1;
+    }
+    counted
+};
 
 /// An upper bound on the levels of the longest selector in `sheet`: a comment
 /// takes a call to skip, a combinator one to match. It is not read as
@@ -207,6 +220,10 @@ fn selector_levels(sheet: &str) -> u64 {
     let (mut longest, mut selector) = (0u64, 0);
     let bytes = sheet.as_bytes();
     for (at, byte) in bytes.iter().enumerate() {
+        // Nearly all are none of these.
+        if !COUNTED[usize::from(*byte)] {
+            continue;
+        }
         match byte {
             b',' | b'{' | b'}' => selector = 0,
             b'>' | b'+' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' => {
@@ -364,7 +381,7 @@ impl<'a> Graph<'a> {
     fn add_references(
         &mut self,
         doc: &'a Document<'_>,
-        sheets: &'a Sheets,
+        sheets: &'a Sheets<'_>,
         rules: Option<&'a simplecss::StyleSheet<'_>>,
     ) -> Option<()> {
         self.add_vertex(Vertex::default())?;
@@ -425,7 +442,9 @@ impl<'a> Graph<'a> {
             };
             for attribute in node.attributes() {
                 let value = attribute.value();
-                if attribute.name() == "style" {
+                if attribute.name() == "d" {
+                    // It may be long, and usvg takes nothing but a path from it.
+                } else if attribute.name() == "style" {
                     self.context |= is_context(value);
                     if has_url(value) || has_word(value, "inherit") {
                         // Read as usvg does, with the same crate.

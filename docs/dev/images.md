@@ -359,7 +359,11 @@
   whose rules copy their declarations for very many selectors, and styles so long that simplecss reads them again for
   seconds, also where each `<use>` copies them. Its `Css` reads as simplecss 0.2 does and `check_copies` follows a
   `<use>` as usvg does, so both must change with them. A text of up to 5 KB without an entity or a `<use>`, as most
-  icons are, cannot take the parsers far and skips this. What usvg takes to convert shared resources is not bounded.
+  icons are, cannot take the parsers far and skips this. For every document, `svg/matching.rs` then bounds what usvg
+  takes to match the rules of the stylesheets with the elements and to apply them, about two seconds and 256 MiB: it
+  matches them with an element that counts, but only if a quick bound does not already tell that there is little to
+  do. It recurses along a selector as simplecss does, so it runs after `svg/nesting.rs`, on the same stack. What usvg
+  takes to convert shared resources is not bounded.
   A document is at most `svg::MAX_BYTES` (16 MiB; a `.svgz` inflates that far and no further), its `<text>` is at
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,

@@ -55,6 +55,7 @@ pub(crate) mod drawings;
 mod fonts;
 mod layers;
 mod limits;
+mod matching;
 mod nesting;
 mod sniff;
 #[cfg(test)]
@@ -476,6 +477,7 @@ fn parse_tree(
 /// overflow the stack. Every visited element also counts against
 /// [`layers::MAX_VISITS`], the bound usvg itself lays a document out under.
 fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
+    matching::check(doc)?;
     // `<use>` and `<tref>` resolve an id to the first element that carries
     // it; every other link (`clip-path`, `mask`, `filter`, markers, paints,
     // `feImage` and resource `href`s) goes through svgtree's link table,

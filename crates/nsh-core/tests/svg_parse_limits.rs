@@ -253,6 +253,133 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
                 "<use href='#a'/>".repeat(50_000)
             ),
         ),
+        (
+            "a selector that goes through the ancestors again and again",
+            format!(
+                "<style>x{}{{mask:none}}</style>{}{}",
+                " g".repeat(19),
+                "<g>".repeat(40),
+                "</g>".repeat(40)
+            ),
+        ),
+        (
+            "a selector of very many siblings",
+            format!(
+                "<style>*{}{{fill:red}}</style>{shape}{}",
+                "+*".repeat(40_000),
+                "<g/>".repeat(40_000)
+            ),
+        ),
+        (
+            "many rules for many elements",
+            format!(
+                "<style>{}</style>{}",
+                "a{mask:none}".repeat(2_000),
+                "<g/>".repeat(300_000)
+            ),
+        ),
+        (
+            "many rules in one list",
+            format!(
+                "<style>{}b{{mask:none}}</style>{}",
+                "a,".repeat(20_000),
+                "<g/>".repeat(30_000)
+            ),
+        ),
+        (
+            "rules for what a use copies",
+            format!(
+                "<style>{}</style><g id='a'>{}</g>{}",
+                "a{mask:none}".repeat(2_000),
+                "<g/>".repeat(1_000),
+                "<use href='#a'/>".repeat(900)
+            ),
+        ),
+        (
+            "many declarations for many elements",
+            format!(
+                "<style>*{{{}}}</style>{}",
+                "x:y;".repeat(2_000),
+                "<g/>".repeat(200_000)
+            ),
+        ),
+        (
+            "declarations that set much",
+            format!(
+                "<style>*{{{}}}</style>{}",
+                "font:9px a;marker:none;".repeat(3_000),
+                "<g/>".repeat(20_000)
+            ),
+        ),
+        (
+            "a long value for many elements",
+            format!(
+                "<style>*{{font-family:{}}}</style>{}",
+                "a".repeat(20_000),
+                "<g/>".repeat(100_000)
+            ),
+        ),
+        (
+            "values looked for in what the elements are in",
+            format!(
+                "<style>a{{{}}}</style>{}{}{}",
+                "fill:inherit;".repeat(1_000),
+                "<g>".repeat(900),
+                "<a/>".repeat(5_000),
+                "</g>".repeat(900)
+            ),
+        ),
+        (
+            "values looked for in elements with a long style",
+            format!(
+                "<style>a{{{}}}</style>{}{}{}",
+                "font:9px inherit;".repeat(500),
+                format!(
+                    "<g style='{}'>",
+                    "fill:red;stroke:red;opacity:1;mask:none;font-size:9px;".repeat(5)
+                )
+                .repeat(900),
+                "<a/>".repeat(500),
+                "</g>".repeat(900)
+            ),
+        ),
+        (
+            "attributes that take values from elements with rules",
+            format!(
+                "<style>.x{{{}}}</style>{}<g id='a'>{}</g>{}{}",
+                "fill:red;stroke:red;opacity:1;mask:none;font:9px a;marker:none;",
+                "<g class='x'>".repeat(900),
+                "<g fill-rule='inherit' style='kerning:inherit'/>".repeat(1_000),
+                "<use href='#a'/>".repeat(900),
+                "</g>".repeat(900)
+            ),
+        ),
+        (
+            "attributes that take values from elements with many",
+            format!(
+                "{}<g id='a'>{}</g>{}{}",
+                "<g fill='red' stroke='red' opacity='1' mask='none' color='red'>".repeat(900),
+                "<g fill-rule='inherit' kerning='inheri&#116;'/>".repeat(1_000),
+                "<use href='#a'/>".repeat(900),
+                "</g>".repeat(900)
+            ),
+        ),
+        ("long names that differ at the end", {
+            let name = "a".repeat(100_000);
+            let uses = |id: &str| format!("<use href='#{id}'/>").repeat(100);
+            format!(
+                "<style>{}</style><g id='a' {name}=''/><g id='b'>{}</g><g id='c'>{}</g>{}",
+                format!("[{name}b]{{x:y}}").repeat(4),
+                uses("a"),
+                uses("b"),
+                uses("c")
+            )
+            .replace(&format!("{name}="), &format!("{name}c="))
+        }),
+        (
+            "very many stylesheets",
+            "<style>a{x:y}</style>".repeat(60_000),
+        ),
         ("many namespaces", {
             let declared: String = (0..4_000).map(|i| format!("xmlns:n{i}='{i}' ")).collect();
             format!("<g {declared}>{}</g>", "<g xmlns:z=''/>".repeat(50_000))
@@ -273,9 +400,9 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
         let took = start.elapsed();
         assert_eq!(result, Err(Error::TooManyNodes), "{name}");
         assert!(took < LONGEST, "{name} took {took:?}");
-        // Little more than the XML tree.
+        // Little more than the XML tree and the rules.
         assert!(
-            peak < 16 * doc.len() + (4 << 20),
+            peak < 16 * doc.len() + (16 << 20),
             "{name} held {peak} bytes"
         );
     }
@@ -406,6 +533,33 @@ fn large_drawings_are_read() {
                 "<text id='a'>a<title style='x:{}'/></text>{}",
                 "+".repeat(40_000),
                 "<use href='#a'/>".repeat(20)
+            ),
+        ),
+        (
+            "selectors of every kind",
+            format!(
+                "<style>{}</style>{}",
+                "svg .a .b, .a > .b + .b, rect[class~='b'], #c:first-child{fill:inherit}"
+                    .repeat(100),
+                "<g class='a'><g><rect class='b' width='9' height='9'/><rect class='b' width='9' height='9'/></g></g>"
+                    .repeat(1_000)
+            ),
+        ),
+        (
+            "attributes that take values from around",
+            "<g fill='red'><g><use href='#a'/><rect id='a' width='9' height='9' fill='inherit' style='stroke:inherit'/></g></g>"
+                .repeat(5_000),
+        ),
+        (
+            "very many classes",
+            format!(
+                "<style>{}</style>{}",
+                (0..1_000)
+                    .map(|i| format!(".c{i}{{fill:#abc}}"))
+                    .collect::<String>(),
+                (0..10_000)
+                    .map(|i| format!("<path class='c{}' d='M0 0h9v9z'/>", i % 1_000))
+                    .collect::<String>()
             ),
         ),
         (
