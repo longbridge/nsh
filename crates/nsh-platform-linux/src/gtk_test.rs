@@ -176,7 +176,7 @@ pub(crate) fn in_sway(name: &str) -> Option<String> {
     )
     .unwrap();
     let sway = std::process::Command::new("timeout")
-        .args(["60", "sway", "-c"])
+        .args(["170", "sway", "-c"])
         .arg(&config)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")

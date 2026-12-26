@@ -40,10 +40,10 @@
 //! tells the client nothing that every compositor sends (sway neither marks
 //! a window in the scratchpad `suspended` nor takes it off its output), but
 //! a compositor asks for new frames only of a window it shows. The window
-//! with the focus shows; in any other, and in one that just mapped, a popup
-//! waits until the compositor answered a frame of the window ([`wait`]), a
-//! frame or two while it shows. GTK's own menus wait the same way
-//! ([`popup_menu`]), and close with their window ([`close_menus`]).
+//! with the focus shows ([`focused`]); in any other, and in one that just
+//! mapped, a popup waits until the compositor answered a frame of the window
+//! ([`wait`]), a frame or two while it shows. GTK's own menus wait the same
+//! way ([`popup_menu`]), and close with their window ([`close_menus`]).
 //!
 //! The compositor may also take a popup down by itself: sway does as the
 //! window loses the focus, to another workspace included. That closes no
@@ -177,11 +177,7 @@ impl Popups {
         if !root.is_mapped() || self.waits(root) {
             return false;
         }
-        let active = root
-            .root()
-            .and_downcast::<gtk::Window>()
-            .is_some_and(|w| w.is_active());
-        if active || !root.display().backend().is_wayland() {
+        if !root.display().backend().is_wayland() || focused(root) {
             return true;
         }
         wait(surface, root, false);
@@ -216,6 +212,22 @@ impl Popups {
         }
         menus
     }
+}
+
+/// Whether the window of `root` has the focus, to GTK and to the compositor.
+/// GTK alone goes by the keyboard, and goes on saying so of a window hidden
+/// with a menu open: the menu had the keyboard, and the compositor takes it
+/// from the menu, not from the window.
+fn focused(root: &NshView) -> bool {
+    root.root()
+        .and_downcast::<gtk::Window>()
+        .is_some_and(|window| {
+            window.is_active()
+                && window
+                    .surface()
+                    .and_downcast::<gdk::Toplevel>()
+                    .is_some_and(|t| t.state().contains(gdk::ToplevelState::FOCUSED))
+        })
 }
 
 /// Follows `root`, a root view of `surface`: its overlays' popups show once
@@ -1413,6 +1425,12 @@ mod tests {
     #[test]
     #[ignore = "requires sway"]
     fn a_popup_opened_in_the_scratchpad_waits_for_its_window() {
+        use std::{
+            process::Command,
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+
         const NAME: &str = "popup::tests::a_popup_opened_in_the_scratchpad_waits_for_its_window";
         if let Some(log) = gtk_test::in_sway(NAME) {
             let steps: Vec<&str> = log.lines().filter(|l| l.starts_with("[step]")).collect();
@@ -1422,6 +1440,7 @@ mod tests {
                     "[step] first: waited true, shown true",
                     "[step] again: waited true, shown true",
                     "[step] menu: waited true, shown true",
+                    "[step] menu open: waited true, shown true",
                     "[step] fixed size: waited true, shown true",
                 ],
                 "{log}"
@@ -1429,40 +1448,55 @@ mod tests {
             return;
         }
         fn sway(command: &str) {
-            let done = std::process::Command::new("swaymsg").arg(command).output();
+            let done = Command::new("swaymsg").arg(command).output();
             assert!(done.expect("swaymsg runs").status.success(), "{command}");
         }
         fn settle(ms: u64) {
-            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-            while std::time::Instant::now() < until {
+            let until = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < until {
                 glib::MainContext::default().iteration(false);
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(2));
             }
         }
-        // What `open` opens in a window sent to the scratchpad. The window
-        // comes back by itself, so a blocked `open` returns too, late.
-        fn step(name: &str, width: u32, open: impl FnOnce() -> gtk::Popover) {
+        // What `open` opens in a window sent to the scratchpad. A blocked
+        // `open` returns once the window comes back, which it then does by
+        // itself. No time `swaymsg` takes counts: seconds on a busy machine.
+        fn step(root: &NshView, name: &str, width: u32, open: impl FnOnce() -> gtk::Popover) {
+            sway("[title=nsh-popup] focus");
+            wait_until(|| focused(root));
             sway("[title=nsh-popup] move scratchpad");
+            wait_until(|| !focused(root));
             settle(300);
-            let back = std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+            let (opened, returned) = mpsc::channel();
+            let back = std::thread::spawn(move || {
+                let waited = returned.recv_timeout(Duration::from_secs(5)).is_ok();
+                if waited {
+                    returned.recv().expect("the resizes");
+                }
                 sway("[title=nsh-popup] scratchpad show");
+                waited
             });
-            let started = std::time::Instant::now();
             let popover = open();
+            let _ = opened.send(());
             settle(500);
             // sway takes the hidden window's frame with each new size.
             for width in [width, width + 10] {
                 sway(&format!("[title=nsh-popup] resize set {width} 430"));
                 settle(200);
             }
-            let waited = started.elapsed().as_millis() < 1500 && !popover.get_visible();
-            back.join().expect("the window comes back");
+            let hidden = !popover.get_visible();
+            let _ = opened.send(());
+            let waited = back.join().expect("the window comes back") && hidden;
             let shown = wait_until(|| popover.is_mapped());
             eprintln!("[step] {name}: waited {waited}, shown {shown}");
             popover.popdown();
             settle(100);
         }
+        // Without a keyboard no window has the focus to GTK.
+        let mut keyboard = Command::new("wtype")
+            .args(["-s", "170000", "-k", "Shift_L"])
+            .spawn()
+            .expect("wtype runs");
         gtk::init().expect("a Wayland display");
         let (surface, window, popover) = with_popup();
         window.set_title(Some("nsh-popup"));
@@ -1478,22 +1512,32 @@ mod tests {
             let popup = popups_of(&surface.root).pop().expect("the popup");
             popup.popover.clone()
         };
-        step("first", 520, overlay);
+        step(&surface.root, "first", 520, overlay);
         close(&surface, &popups_of(&surface.root)[0]);
         // The window keeps its size now, with nothing new to draw.
-        step("again", 540, overlay);
+        step(&surface.root, "again", 540, overlay);
         close(&surface, &popups_of(&surface.root)[0]);
-        step("menu", 560, || {
-            let menu = gtk::Popover::new();
-            menu.set_child(Some(&gtk::Label::new(Some("Copy"))));
-            menu.set_parent(&surface.root);
+        let menu = gtk::Popover::new();
+        menu.set_child(Some(&gtk::Label::new(Some("Copy"))));
+        menu.set_parent(&surface.root);
+        step(&surface.root, "menu", 560, || {
             popup_menu(&surface, &menu);
-            menu
+            menu.clone()
         });
+        // Hidden with a menu open, the window stays the active one to GTK
+        // (4.24).
+        sway("[title=nsh-popup] focus");
+        assert!(wait_until(|| focused(&surface.root)));
+        popup_menu(&surface, &menu);
+        assert!(wait_until(|| menu.is_mapped()));
+        step(&surface.root, "menu open", 580, overlay);
+        close(&surface, &popups_of(&surface.root)[0]);
         // GTK takes none of sway's sizes for it.
         window.set_resizable(false);
         settle(300);
-        step("fixed size", 580, overlay);
+        step(&surface.root, "fixed size", 600, overlay);
+        keyboard.kill().expect("wtype still runs");
+        let _ = keyboard.wait();
     }
 
     #[test]
