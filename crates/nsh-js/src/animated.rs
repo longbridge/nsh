@@ -658,14 +658,14 @@ unsafe extern "C" fn node_interpolate(
     };
     let config = arg(argc, argv, 0);
     let keys = [
+        c"extrapolate",
+        c"easing",
         c"inputRange",
         c"outputRange",
-        c"extrapolate",
         c"extrapolateLeft",
         c"extrapolateRight",
-        c"easing",
     ];
-    let Some([from, to, both, left, right, easing]) = options(cx, config, keys) else {
+    let Some([both, easing, from, to, left, right]) = options(cx, config, keys) else {
         return qjs::JS_EXCEPTION;
     };
     let both = or(both, || string(cx, "clamp"));
