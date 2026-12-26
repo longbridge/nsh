@@ -841,7 +841,8 @@ impl Headless {
                 )
             };
             let delta = nsh_core::scroll::reveal_focus_delta(start, start + len, dim);
-            let to = (offset + delta).clamp(Points::ZERO, self.screen.scroll_end(view));
+            let (first, last) = self.screen.scroll_range(view);
+            let to = (offset + delta).clamp(first, last);
             if (to - offset).abs() >= Points(0.5) {
                 self.scroll_to(view, to);
             }

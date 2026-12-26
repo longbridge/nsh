@@ -3615,13 +3615,12 @@ impl Headless {
                 .map_or(Points::ZERO, |s| if s.horizontal { s.x } else { s.y })
         };
         let start = at(&self.screen);
-        let mut target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
+        let (first, last) = self.screen.scroll_range(id);
+        let mut target = (start + distance).clamp(first, last);
         if (target - start).abs() < px(0.5) {
             return Err(format!(
                 "`{selector}` cannot scroll by {}: it is at {} of {}",
-                distance.0,
-                start.0,
-                self.screen.scroll_end(id).0
+                distance.0, start.0, last.0
             ));
         }
         let offset = |screen: &Screen| {
@@ -3635,7 +3634,8 @@ impl Headless {
         let mut set = start;
         loop {
             let now = at(&self.screen);
-            target = (target + now - set).clamp(Points::ZERO, self.screen.scroll_end(id));
+            let (first, last) = self.screen.scroll_range(id);
+            target = (target + now - set).clamp(first, last);
             if (target - now).abs() < px(0.5) || frames == 0 {
                 break;
             }
@@ -3761,7 +3761,8 @@ impl Headless {
             .screen
             .scroll(scroll)
             .map_or(Points::ZERO, |s| if horizontal { s.x } else { s.y });
-        let target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(scroll));
+        let (first, last) = self.screen.scroll_range(scroll);
+        let target = (start + distance).clamp(first, last);
         if let Some(state) = self.screen.scroll_mut(scroll) {
             if horizontal {
                 state.x = target;
@@ -5828,7 +5829,7 @@ mod tests {
         else {
             panic!("one list");
         };
-        let end = app.screen().scroll_end(rows);
+        let (_, end) = app.screen().scroll_range(rows);
         assert!(end > px(4000.0) && end < px(5000.0), "{end}");
         app.wait_for(&format!("At {}", end.0)).unwrap();
         let error = app.scroll("id:rows", px(10.0)).unwrap_err();
@@ -5836,6 +5837,68 @@ mod tests {
             error.starts_with("`id:rows` cannot scroll by 10: it is at "),
             "{error}"
         );
+    }
+
+    /// A card with room on both sides to be pushed into, and a list with
+    /// room above its rows that refreshes when pulled.
+    #[component]
+    fn Insets() -> impl IntoElement {
+        let (card, list) = (signal(0.0_f32), signal(0.0_f32));
+        let refreshes = signal(0_u32);
+        let sides = nsh_core::EdgeInsets {
+            left: px(80.0),
+            right: px(60.0),
+            ..Default::default()
+        };
+        let above = nsh_core::EdgeInsets {
+            top: px(40.0),
+            ..Default::default()
+        };
+        view()
+            .flex_1()
+            .child(text(move || format!("Card at {}", card.get())))
+            .child(text(move || format!("List at {}", list.get())))
+            .child(text(move || format!("Refreshes {}", refreshes.get())))
+            .child(
+                scroll()
+                    .test_id("card")
+                    .horizontal()
+                    .content_inset(sides)
+                    .on_scroll(move |e: &ScrollEvent| card.set(e.offset.x.0))
+                    .child(view().w_full().h(px(60.0))),
+            )
+            .child(
+                scroll()
+                    .test_id("list")
+                    .flex_1()
+                    .content_inset(above)
+                    .on_scroll(move |e: &ScrollEvent| list.set(e.offset.y.0))
+                    .on_refresh(move |_: &()| refreshes.update(|r| *r += 1))
+                    .children((0..30).map(|i| view().h(px(50.0)).child(text(format!("Row {i}"))))),
+            )
+    }
+
+    #[test]
+    fn a_content_inset_is_room_to_scroll_into() {
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Insets>())).unwrap();
+        app.first_render().unwrap();
+        // The content starts after the room before it.
+        app.wait_for("Card at -80").unwrap();
+        app.wait_for("List at -40").unwrap();
+        app.scroll("id:card", px(80.0)).unwrap();
+        app.wait_for("Card at 0").unwrap();
+        app.scroll("id:card", px(1000.0)).unwrap();
+        app.wait_for("Card at 60").unwrap();
+        app.wheel("id:card", point(px(-1000.0), px(0.0))).unwrap();
+        app.wait_for("Card at -80").unwrap();
+        // A pull starts at the first offset, and the list goes back to it.
+        app.drag("Row 2", point(px(0.0), px(30.0)), DragOptions::default())
+            .unwrap();
+        assert!(app.shows("Refreshes 0"));
+        app.drag("Row 2", point(px(0.0), px(300.0)), DragOptions::default())
+            .unwrap();
+        app.wait_for("Refreshes 1").unwrap();
+        app.wait_for("List at -40").unwrap();
     }
 
     /// Rows whose app moves the list 1000 points on as it passes 100 and
@@ -5873,7 +5936,7 @@ mod tests {
         assert_eq!(y(&app), px(1500.0));
         // Not past the end: 2000 on its own and 1000 from the app pass it.
         app.scroll("id:rows", px(2000.0)).unwrap();
-        assert_eq!(y(&app), app.screen().scroll_end(rows));
+        assert_eq!(y(&app), app.screen().scroll_range(rows).1);
     }
 
     /// A card that pans, a button, a pad listening to touches and a list
