@@ -248,12 +248,15 @@ impl EditorTokens {
 
 impl EditorToken {
     /// The kind of token a scope or capture name names: tree-sitter's
-    /// highlight captures (`keyword`, `function.method`, `type.builtin`,
-    /// `string.special`, `comment.documentation`, `property`, ...) and
-    /// TextMate scopes (`keyword.control.rust`, `entity.name.function`,
-    /// `string.quoted.double`, `keyword.operator.word`, `markup.bold`,
+    /// highlight captures (`keyword`, `keyword.operator`, `function.method`,
+    /// `type.builtin`, `string.special`, `comment.documentation`,
+    /// `property`, ...) and TextMate scopes (`keyword.control.rust`,
+    /// `entity.name.function`, `string.quoted.double`, `markup.bold`,
     /// `markup.italic`). `None` for what keeps the text's own color:
-    /// variables, punctuation, bare `operator` captures.
+    /// variables, punctuation, bare `operator` captures. TextMate grammars
+    /// also put symbol operators (`=`) under `keyword.operator.*`; since
+    /// `from_scope` sees no text, those return [`EditorToken::Operator`]
+    /// unless the caller filters symbols by text.
     pub fn from_scope(scope: &str) -> Option<EditorToken> {
         let scope = scope.trim_start_matches('@');
         let is = |prefix: &str| {

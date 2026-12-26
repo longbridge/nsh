@@ -405,8 +405,9 @@ pub enum EditorToken {
     Bold,
     /// Italic markup text (no color of its own).
     Italic,
-    /// Operators that are words (`as`, `typeof`, `in`), colored by the
-    /// theme's `syntax.operator` key or as `Keyword` when unset.
+    /// Operators colored by the theme's `syntax.operator` key (or as
+    /// `Keyword` when unset); the built-in highlighter emits this for
+    /// word operators (`as`, `typeof`, `in`) and leaves symbols plain.
     Operator,
 }
 
