@@ -362,10 +362,11 @@
   lays out text; an icon without `<text>` parses without it. A raster is at most
   `svg::MAX_SIDE` (8192) pixels a side and `svg::MAX_PIXELS` (16 Mi, 64 MiB of RGBA: a full-screen image on a 5K
   display fits) in all; a larger one is drawn smaller. resvg draws each isolated group (opacity, a mask, a clip path,
-  filters, a blend mode) into a layer of its own, up to 5 × the canvas each way, and nested layers live at once, so a
-  few hundred bytes of nested groups would take gigabytes: before drawing, `svg/layers.rs` walks the tree as resvg
-  0.46 draws it and adds up, along every nesting path, the layers, clip and mask pixmaps, filter regions (a pixmap per
-  primitive, not clamped), pattern tiles (not clamped) and each inline raster image's decoded area alive at once (a
+  filters, a blend mode) into a layer of its own, up to the canvas (with filters, about 5 × the canvas each way), and
+  nested layers live at once, so a few hundred bytes of nested groups would take gigabytes: before drawing,
+  `svg/layers.rs` walks the tree as resvg 0.51 draws it and adds up, along every nesting path, the layers, clip and
+  mask pixmaps, the buffers of each filter (as many as filtra's own plan of it, a row of the image for each row of a
+  convolve matrix), pattern tiles (not clamped) and each inline raster image's decoded area alive at once (a
   GIF's first frame, which may be larger than its logical screen, with its decoder buffers), and
   an SVG over `svg::MAX_LAYER_PIXELS` (64 Mi, four rasters' worth) or whose drawing visits more than a million nodes
   (shared patterns count each time they are drawn) is refused with an `svg::Error`. A panic in usvg or resvg is an
