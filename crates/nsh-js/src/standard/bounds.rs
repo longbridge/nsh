@@ -6,6 +6,10 @@
 //! 1 GiB without one) is a `RangeError` (`code` `ERR_OUT_OF_RANGE`)
 //! instead. `allocUnsafe` and `allocUnsafeSlow` zero their memory as
 //! `alloc` does: uninitialized Rust memory may hold the host's data.
+//!
+//! LLRT's `crypto.randomInt` also panics on an empty range
+//! (`randomInt(items.length)` of an empty list), which ends the process
+//! too; [`random_int`] takes its place.
 use rquickjs::{
     Class, Ctx, Exception, Function, JsLifetime, Object, Result, Value,
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
@@ -14,6 +18,7 @@ use rquickjs::{
 #[cfg(feature = "crypto")]
 use rquickjs::{
     Module,
+    function::{Func, Opt},
     module::{Declarations, Exports, ModuleDef},
 };
 
@@ -72,22 +77,55 @@ impl<'js> JsClass<'js> for Guarded<'js> {
                 "{}: the size {n} is over the VM's {limit}-byte limit",
                 this.name
             );
-            // A RangeError with Node's code.
-            let _ = Exception::throw_range(&cx, &message);
-            let error = cx.catch();
-            if let Some(error) = error.as_object() {
-                error.set("code", "ERR_OUT_OF_RANGE")?;
-            }
-            return Err(cx.throw(error));
+            return Err(out_of_range(&cx, &message));
         }
         if this.size_only {
             return this.inner.call((size,));
         }
-        let rest: Vec<Value<'js>> = (1..params.len()).filter_map(|i| params.arg(i)).collect();
-        match rest.as_slice() {
-            [] => this.inner.call((size,)),
-            [a] => this.inner.call((size, a.clone())),
-            [a, b, ..] => this.inner.call((size, a.clone(), b.clone())),
+        match (params.arg(1), params.arg(2)) {
+            (None, _) => this.inner.call((size,)),
+            (Some(a), None) => this.inner.call((size, a)),
+            (Some(a), Some(b)) => this.inner.call((size, a, b)),
+        }
+    }
+}
+
+/// Throws a `RangeError` with Node's code.
+fn out_of_range(cx: &Ctx<'_>, message: &str) -> rquickjs::Error {
+    let _ = Exception::throw_range(cx, message);
+    let error = cx.catch();
+    if let Some(error) = error.as_object()
+        && let Err(e) = error.set("code", "ERR_OUT_OF_RANGE")
+    {
+        return e;
+    }
+    cx.throw(error)
+}
+
+/// `crypto.randomInt([min, ]max)`: an integer from `min` (0 without one) up
+/// to, not including, `max`. In place of LLRT's rather than in front of it:
+/// a second call costs as much as the number.
+#[cfg(feature = "crypto")]
+fn random_int(cx: Ctx<'_>, first: i64, second: Opt<i64>) -> Result<i64> {
+    let (min, max) = second.0.map_or((0, first), |max| (first, max));
+    if min >= max {
+        return Err(out_of_range(
+            &cx,
+            &format!(
+                "crypto.randomInt: \"max\" must be greater than \"min\" ({min}), received {max}"
+            ),
+        ));
+    }
+    let span = max.wrapping_sub(min) as u64;
+    loop {
+        let bytes = quickjs_jit_stdlib::crypto::random_byte_array(8);
+        let random = u64::from_ne_bytes(bytes.try_into().expect("8 bytes"));
+        // The high half of the product is the number. Draws whose low half
+        // is under 2^64 % span are drawn again, so each number is as likely.
+        let product = u128::from(random) * u128::from(span);
+        let low = product as u64;
+        if low >= span || low >= span.wrapping_neg() % span {
+            return Ok(min.wrapping_add((product >> 64) as i64));
         }
     }
 }
@@ -127,24 +165,25 @@ pub(crate) fn guard_buffer(cx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Puts `randomBytes` of the global `crypto` object behind the ceiling.
+/// Replaces what ends the process in the global `crypto` object.
 #[cfg(feature = "crypto")]
 pub(crate) fn guard_crypto(cx: &Ctx<'_>) -> Result<()> {
     let crypto: Object = cx.globals().get("crypto")?;
-    guard_random_bytes(cx, &crypto)
+    guard_random(cx, &crypto)
 }
 
 #[cfg(feature = "crypto")]
-fn guard_random_bytes<'js>(cx: &Ctx<'js>, object: &Object<'js>) -> Result<()> {
+fn guard_random<'js>(cx: &Ctx<'js>, object: &Object<'js>) -> Result<()> {
     let random: Function = object.get("randomBytes")?;
     object.set(
         "randomBytes",
         guarded(cx, random, "crypto.randomBytes", false)?,
-    )
+    )?;
+    object.set("randomInt", Func::from(random_int))
 }
 
 /// The `crypto` module: LLRT's, evaluated as an inner module, its
-/// `randomBytes` behind the ceiling.
+/// `randomBytes` behind the ceiling and its `randomInt` [`random_int`].
 #[cfg(feature = "crypto")]
 pub(crate) struct CryptoModule;
 
@@ -162,7 +201,7 @@ impl ModuleDef for CryptoModule {
         .eval()?;
         done.finish::<()>()?;
         let default: Object = inner.namespace()?.get("default")?;
-        guard_random_bytes(cx, &default)?;
+        guard_random(cx, &default)?;
         for key in default.keys::<String>() {
             let key = key?;
             exports.export(key.as_str(), default.get::<_, Value>(key.as_str())?)?;
@@ -213,6 +252,40 @@ mod tests {
                 "if (result !== 'true:ERR_OUT_OF_RANGE|true:ERR_OUT_OF_RANGE|true:ERR_OUT_OF_RANGE|true:ERR_OUT_OF_RANGE|true:ERR_OUT_OF_RANGE|true:ERR_OUT_OF_RANGE|true|1,1,1|ab|true|8') throw Error(result); true"
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn random_int_of_an_empty_range_throws() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { randomInt } from 'crypto';
+            const tried = (f) => { try { return String(f()); } catch (e) { return `${e.name}:${e.code}`; } };
+            const range = 'RangeError:ERR_OUT_OF_RANGE';
+            const cases = [
+              [() => randomInt([].length), range],
+              [() => randomInt(5, 5), range],
+              [() => randomInt(0.5), range],
+              [() => randomInt(NaN), range],
+              [() => crypto.randomInt(3, 1), range],
+              [() => randomInt(1), '0'],
+              [() => randomInt(-3, -2), '-3'],
+              [() => randomInt(2 ** 48) !== randomInt(-(2 ** 48), 0), 'true'],
+            ];
+            // Every number of a range comes up, and no other.
+            const seen = new Set();
+            for (let i = 0; i < 2000; i++) seen.add(randomInt(-2, 3));
+            cases.push([() => [...seen].sort((a, b) => a - b).join(), '-2,-1,0,1,2']);
+            globalThis.wrong = cases
+              .map(([f, expected]) => [String(f), tried(f), expected])
+              .filter(([, got, expected]) => got !== expected).join(' | ');
+            "#,
+        )
+        .unwrap();
+        assert!(
+            host.eval_script("wrong", "if (wrong) throw Error(wrong); true")
+                .unwrap()
         );
     }
 }

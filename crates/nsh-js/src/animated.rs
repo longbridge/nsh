@@ -1427,6 +1427,9 @@ unsafe extern "C" fn animated_parallel(
     argv: *mut JsValue,
 ) -> JsValue {
     let together = get(cx, arg(argc, argv, 1), c"stopTogether");
+    if unsafe { qjs::JS_IsException(together) } {
+        return qjs::JS_EXCEPTION;
+    }
     let together = if unsafe { qjs::JS_IsUndefined(together) } {
         qjs::JS_TRUE
     } else {
@@ -1466,9 +1469,13 @@ unsafe extern "C" fn animated_stagger(
 ) -> JsValue {
     let mut ms = 0f64;
     // SAFETY: a conversion, reads of a live array; values are freed.
-    unsafe { qjs::JS_ToFloat64(cx, &mut ms, arg(argc, argv, 0)) };
+    if unsafe { qjs::JS_ToFloat64(cx, &mut ms, arg(argc, argv, 0)) } < 0 {
+        return qjs::JS_EXCEPTION;
+    }
     let list = arg(argc, argv, 1);
-    let from = stagger_from(cx, arg(argc, argv, 2));
+    let Ok(from) = stagger_from(cx, arg(argc, argv, 2)) else {
+        return qjs::JS_EXCEPTION;
+    };
     let mut staged = Vec::new();
     unsafe {
         if qjs::JS_IsArray(list) {
@@ -1479,13 +1486,26 @@ unsafe extern "C" fn animated_stagger(
             let count = len as usize;
             for i in 0..count {
                 let a = qjs::JS_GetPropertyInt64(cx, list, i as i64);
+                if qjs::JS_IsException(a) {
+                    for s in staged {
+                        qjs::JS_FreeValue(cx, s);
+                    }
+                    return qjs::JS_EXCEPTION;
+                }
                 let steps = nsh_core::animation::stagger_delay(i, count, from) as f64;
                 let mut delay_args = [qjs::JS_NewFloat64(ms * steps)];
                 let delay = animated_delay(cx, UNDEFINED, 1, delay_args.as_mut_ptr());
                 let mut pair = [delay, a];
                 let seq_list = qjs::JS_NewArrayFrom(cx, 2, pair.as_mut_ptr());
-                staged.push(group(cx, "sequence", seq_list, Vec::new()));
+                let seq = group(cx, "sequence", seq_list, Vec::new());
                 qjs::JS_FreeValue(cx, seq_list);
+                if qjs::JS_IsException(seq) {
+                    for s in staged {
+                        qjs::JS_FreeValue(cx, s);
+                    }
+                    return qjs::JS_EXCEPTION;
+                }
+                staged.push(seq);
             }
         }
     }
@@ -1496,9 +1516,15 @@ unsafe extern "C" fn animated_stagger(
 }
 
 /// `{ from }` of a stagger: `"first"`, `"last"`, `"center"` or an index.
-fn stagger_from(cx: *mut JsContext, config: JsValue) -> nsh_core::animation::StaggerFrom {
+fn stagger_from(
+    cx: *mut JsContext,
+    config: JsValue,
+) -> Result<nsh_core::animation::StaggerFrom, ()> {
     use nsh_core::animation::StaggerFrom;
     let from = get(cx, config, c"from");
+    if unsafe { qjs::JS_IsException(from) } {
+        return Err(());
+    }
     let mut index = 0f64;
     // SAFETY: checks and a conversion of a live value.
     let r = unsafe {
@@ -1513,7 +1539,7 @@ fn stagger_from(cx: *mut JsContext, config: JsValue) -> nsh_core::animation::Sta
         }
     };
     free(cx, from);
-    r
+    Ok(r)
 }
 
 // --- Keyframes and motions ---------------------------------------------------------
