@@ -2678,7 +2678,7 @@ A text in one style that fits its box on one line, or is cut off with an ellipsi
 `TextLayouts.PlainLine`: measured once and drawn with one `Canvas.drawText`, without spans, `PrecomputedText` or
 `StaticLayout`. Only Java changes: the ops and mount items of a commit are the same.
 
-Against `64ccb79c3`, 2026-12-26, release runtime, in an app that is not debuggable (a debuggable one takes about 1.9
+Against `e6082ad2b`, 2026-12-26, release runtime, in an app that is not debuggable (a debuggable one takes about 1.9
 times as long on the Redmi, in one run) and is compiled ahead of time (`cmd package compile -m speed`), in turn with
 two packages of `main`: ms from an update to Android's frame commit callback, with 95% intervals, 20 runs of four
 openings without the first, each page opened from a native one in a new `NshView`. The last four pages are stress tests
@@ -2686,17 +2686,18 @@ of 240 texts:
 
 | Page | Honor BKQ-AN00, Android 17: before | Change | 95% | Redmi 26020RN1AC, Android 16: before | Change | 95% |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 holdings rows, 176 texts | 59.2 | −14.1 (−24%) | −15.0 to −13.2 | 224.0 | −99.6 (−44%) | −101.3 to −97.9 |
-| 16 watchlist rows, 64 texts | 21.9 | −1.8 (−8%) | −3.1 to −0.5 | 35.2 | −9.7 (−28%) | −10.6 to −8.8 |
-| 40 cards, 80 texts | 25.9 | +0.9 (+4%) | −0.1 to 2.0 | 46.9 | −6.0 (−13%) | −7.2 to −4.8 |
-| Names of 14 characters, cut off | 34.2 | −6.2 (−18%) | −7.5 to −4.9 | 101.5 | −48.8 (−48%) | −50.1 to −47.5 |
-| Names of 20 characters, cut off | 35.5 | −7.8 (−22%) | −9.5 to −6.0 | 101.1 | −46.4 (−46%) | −47.5 to −45.3 |
-| Names of 14 characters, on two lines | 35.3 | +2.9 (+8%) | 1.7 to 4.2 | 134.3 | +5.2 (+4%) | 2.3 to 8.0 |
-| Texts of about 45 characters, on two lines | 48.8 | −0.4 (−0.8%) | −2.3 to 1.5 | 166.8 | +2.2 (+1%) | −1.0 to 5.3 |
+| 16 holdings rows, 176 texts | 48.5 | −7.8 (−16%) | −9.2 to −6.4 | 148.6 | −47.8 (−32%) | −49.5 to −46.2 |
+| 16 watchlist rows, 64 texts | 21.8 | −1.5 (−7%) | −2.6 to −0.3 | 34.9 | −7.3 (−21%) | −8.3 to −6.4 |
+| 40 cards, 80 texts | 25.9 | +0.8 (+3%) | −0.6 to 2.2 | 47.4 | −5.6 (−12%) | −6.9 to −4.4 |
+| Names of 14 characters, cut off | 34.2 | −6.9 (−20%) | −8.4 to −5.4 | 98.1 | −44.2 (−45%) | −45.8 to −42.7 |
+| Names of 20 characters, cut off | 34.7 | −7.9 (−23%) | −9.2 to −6.6 | 101.2 | −46.6 (−46%) | −48.9 to −44.2 |
+| Names of 14 characters, on two lines | 35.0 | +0.4 (+1%) | −0.7 to 1.5 | 135.4 | −0.8 (−0.6%) | −3.7 to 2.2 |
+| Texts of about 45 characters, on two lines | 49.0 | −0.0 (−0.0%) | −1.3 to 1.3 | 166.8 | −0.8 (−0.5%) | −4.2 to 2.5 |
 
-Texts longer than `PLAIN_EMS` that a plain line cannot cut keep the path they had. One under it that does not fit and
-cannot be cut is prepared again on the engine thread alone, once its box is known, and not on the four threads that
-prepare a batch: that is what the names of 14 characters on two lines show.
+A text that a plain line cannot cut keeps the path it had when it is longer than `PLAIN_EMS` or has a place to break
+(`TextLayouts.wraps`): both pages on two lines run the code of `main`. As plain lines they would be prepared again on
+the engine thread alone once their box is known, and not on the four threads that prepare a batch. The names of 14
+characters on two lines took 2.9 ms (8%) longer that way on the Honor, and 5.2 ms (4%) on the Redmi.
 
 Measure a page opened on its own as well as pages in turn in one view. In turn, after pages of plain lines, the page of
 texts of 45 characters took 8.4 ms (5%) longer on a Huawei WLZ-AL10 with Android 12, though it runs the same code (an
