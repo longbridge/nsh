@@ -40,10 +40,11 @@
 //! tells the client nothing that every compositor sends (sway neither marks
 //! a window in the scratchpad `suspended` nor takes it off its output), but
 //! a compositor asks for new frames only of a window it shows. The window
-//! with the focus shows ([`focused`]); in any other, and in one that just
-//! mapped, a popup waits until the compositor answered a frame of the window
-//! ([`wait`]), a frame or two while it shows. GTK's own menus wait the same
-//! way ([`popup_menu`]), and close with their window ([`close_menus`]).
+//! with the focus shows ([`focused`]), and so does the one under the pointer
+//! ([`hovered`]); in any other a popup waits until the compositor answered a
+//! frame of the window ([`wait`]), a frame or two while it shows. GTK's own
+//! menus wait the same way ([`popup_menu`]), and close with their window
+//! ([`close_menus`]).
 //!
 //! The compositor may also take a popup down by itself: sway does as the
 //! window loses the focus, to another workspace included. That closes no
@@ -177,7 +178,7 @@ impl Popups {
         if !root.is_mapped() || self.waits(root) {
             return false;
         }
-        if !root.display().backend().is_wayland() || focused(root) {
+        if !root.display().backend().is_wayland() || known(root) {
             return true;
         }
         wait(surface, root, false);
@@ -214,6 +215,12 @@ impl Popups {
     }
 }
 
+/// Whether the window of `root` shows by what the compositor told, without a
+/// frame to wait for.
+fn known(root: &NshView) -> bool {
+    focused(root) || hovered(root)
+}
+
 /// Whether the window of `root` has the focus, to GTK and to the compositor.
 /// GTK alone goes by the keyboard, and goes on saying so of a window hidden
 /// with a menu open: the menu had the keyboard, and the compositor takes it
@@ -228,6 +235,26 @@ fn focused(root: &NshView) -> bool {
                     .and_downcast::<gdk::Toplevel>()
                     .is_some_and(|t| t.state().contains(gdk::ToplevelState::FOCUSED))
         })
+}
+
+/// Whether the pointer is over the window of `root`, not over a popup of it:
+/// the compositor takes it from a window it hides, but may leave it there
+/// until the release of a button held (GDK's own state: nsh sees no press on
+/// the title bar).
+fn hovered(root: &NshView) -> bool {
+    let buttons = gdk::ModifierType::BUTTON1_MASK
+        | gdk::ModifierType::BUTTON2_MASK
+        | gdk::ModifierType::BUTTON3_MASK
+        | gdk::ModifierType::BUTTON4_MASK
+        | gdk::ModifierType::BUTTON5_MASK;
+    let window = root.native().and_then(|n| n.surface());
+    let pointer = root.display().default_seat().and_then(|s| s.pointer());
+    window.zip(pointer).is_some_and(|(window, pointer)| {
+        pointer.surface_at_position().0.as_ref() == Some(&window)
+            && window
+                .device_position(&pointer)
+                .is_some_and(|(_, _, state)| !state.intersects(buttons))
+    })
 }
 
 /// Follows `root`, a root view of `surface`: its overlays' popups show once
@@ -297,7 +324,7 @@ fn wait(surface: &Rc<Surface>, root: &NshView, mapped: bool) {
         }
         if let Some(proof) = &proof {
             let drawn = proof.drawn.get();
-            if !proof.shows() {
+            if !proof.shows() && !known(&root) {
                 // Once a frame: a window that does not show draws none,
                 // though its clock may tick for its popups.
                 if seen.replace(drawn) != drawn {
