@@ -2869,6 +2869,37 @@ mod tests {
     }
 
     #[test]
+    fn crossfade_to_transparent_stays_premultiplied() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        let Some(crossfade) = nsh_core::shader::crossfade() else {
+            eprintln!("no cross-fade: skipped");
+            return;
+        };
+        let fade =
+            ShaderLayer::new(crossfade, &[], &mut Vec::new()).with_role(ShaderRole::Transition);
+        view.set_layer(Some(Arc::new(fade)));
+        let start = Instant::now();
+        view.set_input(
+            &renderer,
+            ShaderInput::From,
+            Some((&[255, 255, 255, 255], 1, 1, 4)),
+        );
+        view.set_input(&renderer, ShaderInput::To, Some((&[0, 0, 0, 0], 1, 1, 4)));
+        view.start_transition(Duration::from_millis(1000), start);
+        let f = frame_at(&mut view, &renderer, start + Duration::from_millis(500));
+        let p = pixel(&f, 0, 0);
+        assert!(
+            p.iter().all(|c| (120..=135).contains(c)),
+            "expected premultiplied halfway fade near [128, 128, 128, 128], got {p:?}"
+        );
+    }
+
+    #[test]
     fn a_reversed_transition_goes_back_from_where_it_is() {
         let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
             eprintln!("no GPU: skipped");
