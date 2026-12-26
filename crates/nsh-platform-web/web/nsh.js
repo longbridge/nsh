@@ -102,6 +102,9 @@ const LINK_SELECTOR = "a.nsh-v[href], a.nsh-link[href]";
 /** The schemes of the addresses a link of text is drawn as an `a` for
  * (`textLinkAddress`): what a browser opens from a page. */
 const TEXT_LINK_SCHEMES = new Set(["http:", "https:", "mailto:", "tel:"]);
+/** An address that runs code in the page (`javascript:`), as a browser reads
+ * it: past leading controls and spaces, and tabs and line breaks within. */
+const SCRIPT_ADDRESS = /^[\0- ]*j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:/i;
 
 /**
  * Whether pointer event `e` holds a modifier key. A click with one on a link
@@ -6008,6 +6011,9 @@ class Player {
   op_vp([, id, props]) {
     let el = this.view(id);
     if (!el) return;
+    // A link to code (`javascript:`) is a view with no address: the browser
+    // would run it in the page on a click with a modifier.
+    if (props.href != null && SCRIPT_ADDRESS.test(props.href)) props.href = null;
     el = this.retag(el, elementTag(props));
     if (props.href != null) el.setAttribute("href", this.siteBase ? this.linkHref(props.href) : props.href);
     else el.removeAttribute("href");
