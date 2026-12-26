@@ -616,6 +616,13 @@ Things that were found the hard way. Read the section of the area you change bef
   content rect within the view that started it: started from an editor's sink (a sliver at the caret) it sat on the
   caret whatever the rect said, over the selection's start handle, and took that handle's touches; it starts from the
   root view (`InputBox.openEditMenu`).
+- **Android, the font size setting is a curve**: from Android 14 on a `TextView` grows large text less than small text
+  (at 2, 14sp is 26dp and 24sp is 36dp), so one factor for every text made titles a third larger than the system's.
+  `NshView.withFontCurve` samples `TypedValue.applyDimension` at the points of the system's tables
+  (`Environment::font_curve`), and the core multiplies each span by its own size's factor (`FontScaling::multiplier`),
+  its line height by at most its text's. Code that measures text in the size drawn (the editor, the diff view, the
+  terminal) uses `element::font_scaling()`, not `font_scale()`. `tests/font-scale/run.py` compares each size with a
+  `TextView`'s on a device or emulator.
 - **Android, activities made again for a configuration change**: a change the manifest cannot declare (an overlay
   changing resource paths: the navigation mode, the wallpaper's colors) destroys and recreates the activity in the
   same process. `AppActivity` and `DevActivity` keep the running `NshView` across it

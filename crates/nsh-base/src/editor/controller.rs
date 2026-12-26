@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::{element::Os, keymap::When, prelude::*};
+use nsh_core::{element::Os, keymap::When, platform::FontScaling, prelude::*};
 
 use super::{
     EditorChange, EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange,
@@ -246,7 +246,7 @@ impl Ed {
             untracked(|| super::languages::resolve(name.as_deref().unwrap_or("")));
         let options = options_of(&props, language);
         let mut state = State::new(&text, language, options, font, measure);
-        state.font_scale = untracked(text_scale);
+        state.font_scaling = untracked(font_scaling);
         state.set_measure_font(Rc::new(|font: &Font| measurer(font)));
         state.set_language(language, syntax);
         state.reported = Some((state.buffer.version(), text));
@@ -422,13 +422,13 @@ impl Ed {
                 ed.props.font_size.get(),
                 ed.props.line_height.get(),
             );
-            let scale = text_scale();
+            let scaling = font_scaling();
             let mut st = ed.st.borrow_mut();
             st.display.set_cells(crate::terminal::is_terminal());
-            if st.font != font {
+            if st.font != font || st.font_scaling != scaling {
                 st.display.set_measure(measurer(&font));
                 st.font = font;
-                st.font_scale = scale;
+                st.font_scaling = scaling;
                 st.relayout();
                 drop(st);
                 ed.bump_text();
@@ -2356,21 +2356,21 @@ pub(crate) fn font_family(family: Option<SharedString>) -> SharedString {
 /// text's (`fontScale`; a terminal's Cells stay as they are). Columns, rows
 /// and widths are measured in it, so a line fits where it is drawn.
 pub(crate) fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
-    let scale = text_scale();
+    let scaling = font_scaling();
     Font {
         family,
-        size: size * scale,
+        size: scaling.drawn(size),
         weight: FontWeight::NORMAL,
-        line_height: crate::terminal::row_height(line_height * scale),
+        line_height: crate::terminal::row_height(line_height * scaling.multiplier(size)),
     }
 }
 
-/// How much the core grows a code view's font sizes: the user's text size
-/// (`fontScale`), 1 in a terminal (its Cells stay as they are).
-fn text_scale() -> f32 {
+/// How the core grows a code view's font sizes: the user's text size
+/// (`fontScale`), not at all in a terminal (its Cells stay as they are).
+fn font_scaling() -> FontScaling {
     match crate::terminal::is_terminal() {
-        true => 1.0,
-        false => nsh_core::element::font_scale(),
+        true => FontScaling::NONE,
+        false => nsh_core::element::font_scaling(),
     }
 }
 

@@ -1500,7 +1500,7 @@ fn font_scale_scales_text_that_allows_it() {
         ],
     );
     c.commit().unwrap();
-    c.set_font_scale(2.0);
+    c.set_font_scaling(crate::platform::FontScaling::linear(2.0));
     let batch = c.commit().unwrap();
     let size = |id| {
         batch.items.iter().find_map(|i| match i {
@@ -1512,6 +1512,80 @@ fn font_scale_scales_text_that_allows_it() {
     };
     assert_eq!(size(2), Some(28.0));
     assert_eq!(size(4), None, "text without font scaling is unchanged");
+}
+
+/// The system's font curve (Android 14 on) grows each text by its own size,
+/// its line height with it.
+#[test]
+fn a_font_curve_grows_each_text_by_its_size() {
+    let mut c = core();
+    let sized = |size: f32| {
+        [
+            ("fontSize", StyleValue::Number(size)),
+            ("lineHeight", StyleValue::Number(size * 2.0)),
+        ]
+    };
+    let mut ops = styled_boxed_text(2, "small", &sized(14.0));
+    ops.extend(styled_boxed_text(12, "large", &sized(24.0)));
+    ops.extend(styled_boxed_text(22, "capped", &sized(24.0)));
+    ops.push(Op::SetProp {
+        id: 22,
+        prop: Prop::MaxFontSizeMultiplier(1.25),
+    });
+    ops.extend(styled_boxed_text(32, "fixed", &sized(24.0)));
+    ops.push(Op::SetProp {
+        id: 32,
+        prop: Prop::AllowFontScaling(false),
+    });
+    // A smaller and a larger span in the first text.
+    for (id, size, text) in [(40, 8.0, "tiny"), (42, 24.0, "big")] {
+        ops.extend([
+            Op::Create { id, tag: Tag::Text },
+            style_op(id, &[("fontSize", StyleValue::Number(size))]),
+            Op::CreateText {
+                id: id + 1,
+                text: text.into(),
+            },
+            Op::Insert {
+                parent: id,
+                child: id + 1,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    c.set_font_scaling(crate::platform::FontScaling {
+        scale: 2.0,
+        curve: crate::platform::FontCurve::new(
+            [16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(Points),
+        ),
+    });
+    let batch = c.commit().unwrap();
+    let fonts = |id| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id: i, text, .. } if *i == id => Some(
+                text.spans
+                    .iter()
+                    .map(|s| (s.style.font_size.0, s.style.line_height.0))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+    };
+    // The spans' lines are the text's, never taller than it grows them.
+    assert_eq!(
+        fonts(2),
+        Some(vec![(26.0, 52.0), (16.0, 52.0), (36.0, 42.0)])
+    );
+    assert_eq!(fonts(12), Some(vec![(36.0, 72.0)]));
+    assert_eq!(fonts(22), Some(vec![(30.0, 60.0)]));
+    assert_eq!(fonts(32), None, "text without font scaling is unchanged");
 }
 
 /// A label that follows app state goes alone, not with all the view's

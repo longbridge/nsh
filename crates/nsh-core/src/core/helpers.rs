@@ -138,6 +138,19 @@ pub(super) fn scaled(mut style: ResolvedTextStyle, multiplier: f32) -> ResolvedT
     style
 }
 
+/// [`scaled`] for a span of a text whose own font is multiplied by `block`.
+/// Its line height may be the text's, which grows with the text's font, not
+/// with a smaller one that grows more.
+pub(super) fn scaled_span(
+    mut style: ResolvedTextStyle,
+    multiplier: f32,
+    block: f32,
+) -> ResolvedTextStyle {
+    style.font_size *= multiplier;
+    style.line_height *= multiplier.min(block);
+    style
+}
+
 pub(super) fn root_style(viewport: Size<Points>) -> taffy::Style {
     let mut style = taffy::Style {
         size: taffy::Size {

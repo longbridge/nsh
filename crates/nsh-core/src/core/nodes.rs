@@ -828,10 +828,12 @@ impl<M: TextEngine> Core<M> {
             locale: Some(self.components.shaping_locale),
             ..AttributedText::default()
         };
-        let mut style = scaled(
-            self.inherited_text_style(key).inherit(&node.text_style),
-            node.rare().paragraph.font_multiplier(self.font_scale),
-        );
+        let style = self.inherited_text_style(key).inherit(&node.text_style);
+        let multiplier = node
+            .rare()
+            .paragraph
+            .font_multiplier(&self.font_scaling, style.font_size);
+        let mut style = scaled(style, multiplier);
         if !placeholder && !self.text_engine.supports_input_font_features() {
             style.font_feature_settings = Default::default();
             style.font_variation_settings = Default::default();

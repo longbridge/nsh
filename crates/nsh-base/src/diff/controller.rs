@@ -12,6 +12,7 @@ use std::{
 
 use nsh_core::{
     element::Style,
+    platform::FontScaling,
     prelude::*,
     selection::{DocumentLine, SelectionDocument},
 };
@@ -1193,15 +1194,15 @@ impl State {
 /// (`fontScale`; a terminal's Cells stay as they are). Columns, rows and the
 /// sides' widths are measured in it, so a line fits the box it is drawn in.
 fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
-    let scale = match crate::terminal::is_terminal() {
-        true => 1.0,
-        false => nsh_core::element::font_scale(),
+    let scaling = match crate::terminal::is_terminal() {
+        true => FontScaling::NONE,
+        false => nsh_core::element::font_scaling(),
     };
     Font {
         family,
-        size: size * scale,
+        size: scaling.drawn(size),
         weight: FontWeight::NORMAL,
-        line_height: crate::terminal::row_height(line_height * scale),
+        line_height: crate::terminal::row_height(line_height * scaling.multiplier(size)),
     }
 }
 
