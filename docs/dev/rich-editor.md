@@ -58,11 +58,12 @@ marks and keeps schema order for ties. Closing both and reopening bold would wri
 literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
 internal space or tab inside the reopened emphasis.
 
-The Markdown writer moves leading and trailing Unicode spaces outside emphasis and strikethrough
-delimiters, as it does for spaces and tabs. The delimiters then touch the text, and adjacent words
-stay searchable in the Markdown source. If a delimiter would touch a soft break, a character
-reference keeps the space next to the break inside the mark. A link whose label consists of
-Unicode spaces moves with its label when the enclosing mark has to close before it.
+The Markdown writer moves leading and trailing spaces, tabs, Unicode spaces and soft breaks outside
+emphasis and strikethrough delimiters. A mark that spans both lines stays open across the break.
+The delimiters touch the text, and adjacent words stay searchable in the Markdown source.
+If moving a space would leave a delimiter against a soft break, a character reference keeps
+that space inside the mark. A link whose label consists of Unicode spaces moves with its label
+when the enclosing mark has to close before it.
 
 ## Steps and transactions
 
