@@ -2079,17 +2079,7 @@ impl Cx {
             } else {
                 &[Part::TableCell]
             };
-            let mut placed = Vec::new();
-            let mut col = 0;
-            for cell in cells.iter() {
-                if col >= columns {
-                    break;
-                }
-                let span = cell.span().min(columns - col);
-                placed.push((col, span, cell.content.as_slice()));
-                col += span;
-            }
-            placed.extend((col..columns).map(|c| (c, 1, &[][..])));
+            let placed = super::document::placed_cells(cells, columns);
             let mut row = view().flex_row().child(bar("│ "));
             for (n, (c, span, content)) in placed.into_iter().enumerate() {
                 if n > 0 {
@@ -2252,17 +2242,7 @@ impl Cx {
             grid.push(self.grid_row_background(r, line));
             // Each cell where it starts, as wide as it spans; the columns no
             // cell covers (a short row) are empty cells.
-            let mut placed = Vec::new();
-            let mut col = 0;
-            for cell in cells.iter() {
-                if col >= columns {
-                    break;
-                }
-                let span = cell.span().min(columns - col);
-                placed.push((col, span, cell.content.as_slice()));
-                col += span;
-            }
-            placed.extend((col..columns).map(|c| (c, 1, &[][..])));
+            let placed = super::document::placed_cells(cells, columns);
             grid.extend(placed.into_iter().map(|(c, span, content)| {
                 let end = tail && r == last_row && c + span == columns;
                 let content = self.grid_content(content, &format!("{key}.{r}.{c}"), end, align(c));
