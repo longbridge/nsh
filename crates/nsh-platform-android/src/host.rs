@@ -1526,7 +1526,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
         // assets (`NshView.loadAssetBundle`).
         unsafe { Bundle::bytecode(code) }
     } else {
-        Bundle::source(String::from_utf8_lossy(&code).into_owned())
+        // A file from outside the APK (`NshView.loadBundleFile`): it has no
+        // updater configuration, whatever its assets hold.
+        let mut bundle = Bundle::source(String::from_utf8_lossy(&code).into_owned());
+        bundle.updater_config = Some(Default::default());
+        bundle
     };
     if !source_map.is_null()
         && let Ok(map) = env.get_string(&source_map)
