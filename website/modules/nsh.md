@@ -2991,7 +2991,7 @@ In TSX, the promise of `setItem`, `removeItem` and `clear` resolves once the cha
 | Linux | `$XDG_DATA_HOME/<app id>/storage.json` (`~/.local/share/…`) |
 | Web | The browser's `localStorage`, under keys named after the app id (`nsh:com.example.todo:…`) |
 
-Next to `storage.json`, a `storage.log` holds the changes made since the file was last written: a change is appended there, so changing one key never rewrites the others, and the file is rewritten when the log grows past it and when the app quits. Back up or move both together.
+Next to `storage.json`, a `storage.log` holds the changes made since the file was last written: a change is appended there, so changing one key never rewrites the others, and the file is rewritten when the log grows past it, soon after a key is removed, and when the app quits. A removed value leaves both files about a second later (within a minute when a large storage has keys removed again and again; in the next run, once it changes its storage, when the app ended before); one that `setItem` replaced stays until the file is next rewritten. Back up or move both together.
 
 A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it (its log as `storage.log.corrupt`), and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced, and their promises reject.
 
