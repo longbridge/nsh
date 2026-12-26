@@ -49,9 +49,10 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Filter, FrameCarry, Gradient,
-    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, NodeId, Points,
-    SharedResize, Transform, TransformKind, TransformOp, Transition, TransitionProps, ViewStyle,
+    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, FrameCarry,
+    Gradient, KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, NodeId,
+    Points, SharedResize, Transform, TransformKind, TransformOp, Transition, TransitionProps,
+    ViewStyle,
     animation::first_frame_stall,
     element::spring_carry,
     geometry::{Percentage, Point, Radians, Size, deg},
@@ -580,17 +581,24 @@ pub fn restyle_supported(
     reduce_motion: bool,
     supported: TransitionProps,
 ) -> Option<Restyle> {
+    static UNSTYLED: ViewStyle = ViewStyle::DEFAULT;
     // Keyframes restart only when the animation itself changes, as in CSS.
     let keyframes_changed = style.animation != old.animation;
     let transition = style.transition.and_then(|t| {
-        let props = TransitionProps(t.properties.0 & supported.0);
-        (!reduce_motion
-            && t.run_ms() + t.delay > 0.0
-            && props.0 != 0
-            && differs(old, style, props)
+        let mut props = TransitionProps(t.properties.0 & supported.0);
+        let runs = t.run_ms() + t.delay > 0.0;
+        if reduce_motion || !runs || props.0 == 0 {
+            return None;
+        }
+        // Decided once: the frames of the transition do not compare the lists.
+        let filters = props.has(TransitionProps::FILTER) && filters_change(old, style);
+        if !filters {
+            props.0 &= !TransitionProps::FILTER;
+        }
+        ((filters || differs(old, style, props))
             // A view's first style does not transition from the defaults.
-            && *old != ViewStyle::default())
-        .then_some((t, props))
+            && *old != UNSTYLED)
+            .then_some((t, props))
     });
     if transition.is_none() && !keyframes_changed {
         return None;
@@ -1739,11 +1747,15 @@ fn filter_identity(f: Filter) -> Filter {
 
 /// An empty list matches any list. Otherwise each function must have
 /// the same kind in the same place, or the whole list changes at once.
-fn filters_change(a: &[Filter], b: &[Filter]) -> bool {
+fn filters_change(a: &ViewStyle, b: &ViewStyle) -> bool {
     use std::mem::discriminant;
-    match (a, b) {
+    // Often the same style with another opacity or color.
+    if a.effects.as_ref().map(Arc::as_ptr) == b.effects.as_ref().map(Arc::as_ptr) {
+        return false;
+    }
+    match (filters(a), filters(b)) {
         ([], fs) | (fs, []) => fs.iter().any(|&f| f != filter_identity(f)),
-        _ => a != b && a.iter().map(discriminant).eq(b.iter().map(discriminant)),
+        (a, b) => a != b && a.iter().map(discriminant).eq(b.iter().map(discriminant)),
     }
 }
 
@@ -1782,6 +1794,29 @@ fn mix_filter(a: Filter, b: Filter, mix: &mut Mix) -> Filter {
     }
 }
 
+/// Writes the filters between two lists that [`filters_change`] into the
+/// list `out` had at the last frame, keeping the other effects.
+fn mix_filters(out: &mut Option<Arc<Effects>>, a: &[Filter], b: &[Filter], mix: &mut Mix) {
+    let effects = Arc::make_mut(out.get_or_insert_with(Default::default));
+    // `none` stays empty during a delay.
+    if a.is_empty() && mix.p == 0.0 {
+        effects.filters.clear();
+        if effects.is_empty() {
+            *out = None;
+        }
+        return;
+    }
+    let kinds = if a.is_empty() { b } else { a };
+    if effects.filters.len() != kinds.len() {
+        effects.filters = kinds.to_vec();
+    }
+    for (i, (f, &kind)) in effects.filters.iter_mut().zip(kinds).enumerate() {
+        let a = a.get(i).copied().unwrap_or_else(|| filter_identity(kind));
+        let b = b.get(i).copied().unwrap_or_else(|| filter_identity(kind));
+        *f = mix_filter(a, b, mix);
+    }
+}
+
 fn mask_images(s: &ViewStyle) -> &[Gradient] {
     s.effects.as_deref().map_or(&[], |e| &e.mask_images)
 }
@@ -1811,7 +1846,7 @@ fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
         || (props.has(TransitionProps::OPACITY) && a.opacity != b.opacity)
         || (props.has(TransitionProps::TRANSFORM) && a.transform != b.transform)
         || (props.has(TransitionProps::SHADOW) && box_shadows(a) != box_shadows(b))
-        || (props.has(TransitionProps::FILTER) && filters_change(filters(a), filters(b)))
+        || (props.has(TransitionProps::FILTER) && filters_change(a, b))
         // To or from `none`, or another kind of shape, it changes at once,
         // as in CSS.
         || (props.has(TransitionProps::CLIP_PATH)
@@ -1870,27 +1905,9 @@ fn mix_style(
             out.effects = Some(Arc::new(effects));
         }
     }
-    if props.has(TransitionProps::FILTER) && filters_change(filters(from), filters(to)) {
+    if props.has(TransitionProps::FILTER) {
         mix.group(TransitionProps::FILTER);
-        let (a, b) = (filters(from), filters(to));
-        // Reuse the list across frames, keeping the other effects and
-        // leaving `none` empty during a delay.
-        let effects = Arc::make_mut(out.effects.get_or_insert_with(Default::default));
-        effects.filters.clear();
-        if a.is_empty() && mix.p == 0.0 {
-            if effects.is_empty() {
-                out.effects = None;
-            }
-        } else {
-            let kinds = if a.is_empty() { b } else { a };
-            effects
-                .filters
-                .extend(kinds.iter().enumerate().map(|(i, &f)| {
-                    let from = a.get(i).copied().unwrap_or_else(|| filter_identity(f));
-                    let to = b.get(i).copied().unwrap_or_else(|| filter_identity(f));
-                    mix_filter(from, to, mix)
-                }));
-        }
+        mix_filters(&mut out.effects, filters(from), filters(to), mix);
     }
     if props.has(TransitionProps::CLIP_PATH)
         && let (Some(a), Some(b)) = (from.clip_path(), to.clip_path())
@@ -2112,6 +2129,25 @@ mod tests {
              blur(3px) drop-shadow(-1px 2px 4px #ff000080)",
         );
         assert_eq!(style.effects, halfway.effects);
+    }
+
+    #[test]
+    fn unlike_filters_change_at_once_while_the_opacity_animates() {
+        let mut old = foreground_style("blur(18px)");
+        old.opacity = 0.0;
+        for filter in ["brightness(0.5) blur(6px)", "blur(18px)"] {
+            let mut style = foreground_style(filter);
+            style.transition.as_mut().unwrap().properties = TransitionProps(TransitionProps::ALL);
+            let to = style.effects.clone();
+            let mut live = Live::default();
+            live.restyle(restyle(&old, &mut style, false).unwrap());
+            assert_eq!(style.effects, to);
+            let mut frame = Bounds::default();
+            live.step(0.0, &mut frame, &mut style);
+            live.step(140.0, &mut frame, &mut style);
+            assert!(style.opacity > 0.0 && style.opacity < 1.0);
+            assert_eq!(style.effects, to);
+        }
     }
 
     #[test]
