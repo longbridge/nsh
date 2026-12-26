@@ -237,6 +237,17 @@ final class WebBox extends WidgetBox {
             settings.setMediaPlaybackRequiresUserGesture(gesture);
         }
 
+        /**
+         * Until its page first paints, a WebView fills all it may draw on with its color ({@code Canvas.drawColor}).
+         * Boxes do not clip their children ({@link Box#drawsInside}), so that was the whole window.
+         */
+        @Override
+        protected void onDraw(android.graphics.Canvas canvas) {
+            int left = getScrollX(), top = getScrollY();
+            canvas.clipRect(left, top, left + getWidth(), top + getHeight());
+            super.onDraw(canvas);
+        }
+
         @Override
         protected boolean overScrollBy(int deltaX, int deltaY, int scrollX, int scrollY, int scrollRangeX,
                 int scrollRangeY, int maxOverScrollX, int maxOverScrollY, boolean isTouchEvent) {

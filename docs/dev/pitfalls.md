@@ -1142,6 +1142,9 @@ Things that were found the hard way. Read the section of the area you change bef
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+- **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
+  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
+  its canvas itself.
 - **Android, letter spacing at line edges**: Minikin puts half the letter spacing on each side of a glyph, so a line starts half a
   spacing in and is as wide as its advances with all their spacing. From API 35 on, a `StaticLayout` over plain spans and `TextView`
   start at the first glyph and leave out the spacing at the line's edges; one over a `PrecomputedText` still does not. NSH draws text
