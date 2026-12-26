@@ -1497,9 +1497,8 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
             wc.set_decoration_layout(Some(&layout));
             controls_scheme(&wc, main_dark(surface));
         }
-        place_controls(&controls, title_bar);
-        // Re-check theme artwork and re-measure once styled: the buttons'
-        // colors and sizes come from the theme.
+        // Re-check theme artwork once styled: the buttons' colors come from
+        // the theme.
         let again = controls.clone();
         let weak = Rc::downgrade(surface);
         glib::idle_add_local_once(move || {
@@ -1508,7 +1507,6 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
                 controls_scheme(&again.0.controls(), dark);
                 controls_scheme(&again.1.controls(), dark);
             }
-            place_controls(&again, title_bar);
         });
         Some(controls)
     } else {
@@ -1601,8 +1599,16 @@ fn title_bar_area(surface: &Surface, id: NodeId) -> EdgeInsets {
     }
 }
 
-/// Reports window `id`'s title bar area when it changed.
+/// Places window `id`'s buttons, and reports its title bar area when it
+/// changed.
 fn title_bar_changed(surface: &Surface, id: NodeId) {
+    let placed = surface.windows.borrow().get(&id).and_then(|w| {
+        let bar = w.attributes.title_bar.unwrap_or_default();
+        Some((w.controls.clone()?, bar, w.window.is_fullscreen()))
+    });
+    if let Some((controls, bar, fullscreen)) = placed {
+        place_controls(&controls, bar, fullscreen);
+    }
     let area = title_bar_area(surface, id);
     {
         let mut windows = surface.windows.borrow_mut();
@@ -1635,13 +1641,19 @@ fn bar_height(controls: &(ControlsBar, ControlsBar), bar: &TitleBarOptions) -> f
     )
 }
 
-/// Centers the window buttons in the app's title bar.
-fn place_controls(controls: &(ControlsBar, ControlsBar), bar: TitleBarOptions) {
-    let top = bar_height(controls, &bar);
-    for slot in [&controls.0, &controls.1] {
-        let visible = !slot.controls().is_empty();
+/// Centers the window buttons in the app's title bar (none in full screen).
+fn place_controls(controls: &(ControlsBar, ControlsBar), bar: TitleBarOptions, fullscreen: bool) {
+    let slots = [&controls.0, &controls.1];
+    for slot in slots {
+        let visible = !fullscreen && !slot.controls().is_empty();
         slot.controls().set_visible(visible);
         slot.set_visible(visible);
+    }
+    if fullscreen {
+        return;
+    }
+    let top = bar_height(controls, &bar);
+    for slot in slots {
         slot.set_margin_top(
             ((top - controls_height(slot) as f32) / 2.0)
                 .round()
@@ -3766,6 +3778,39 @@ mod tests {
                 Some("icon:maximize,close")
             );
             assert!(surface.windows.borrow()[&40].decoration_watch.is_none());
+
+            assert!(removed(&surface, &view));
+            drop(restore);
+        });
+    }
+
+    /// The app's title bar takes the whole width in full screen: no buttons
+    /// are over it.
+    #[test]
+    fn a_full_screen_window_shows_no_buttons() {
+        crate::gtk_test::run(|| {
+            let restore = RestoreDecorationLayout::set(":minimize,maximize,close");
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(42, nsh_core::ViewKind::View);
+            let mut open_opts = OpenWindow::default();
+            let mut bar = TitleBarOptions::default();
+            bar.style = TitleBarStyle::Hidden;
+            open_opts.options.attributes.title_bar = Some(bar);
+            open_opts.options.default_mode = Some(WindowMode::FullScreen);
+            open(&surface, &view, &open_opts);
+            let window = gtk_window(&surface, 42).expect("window");
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(crate::gtk_test::wait_until(|| {
+                window.is_mapped() && window.is_fullscreen()
+            }));
+
+            let (_, buttons) = surface.windows.borrow()[&42]
+                .controls
+                .clone()
+                .expect("hidden title bar controls");
+            assert!(crate::gtk_test::wait_until(|| !buttons.is_visible()));
+            assert_eq!(title_bar_area(&surface, 42), EdgeInsets::default());
 
             assert!(removed(&surface, &view));
             drop(restore);
