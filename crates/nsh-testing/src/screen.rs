@@ -27,6 +27,18 @@ use crate::selector::{Matcher, Selector, TextMatch};
 /// The surface's root view: every app view hangs below it.
 const ROOT: NodeId = 1;
 
+/// Whether an area that clips cuts part of `view` off. Up to 0.01 points over
+/// its edge is float rounding, not a cut: a platform's pixels are not whole
+/// points (2.625 to a point on many phones), and an edge computed from an
+/// origin and a size is off in its last digits.
+pub(crate) fn cuts(clip: &Bounds<Points>, view: &Bounds<Points>) -> bool {
+    const TOLERANCE: Points = Points(0.01);
+    view.left() < clip.left() - TOLERANCE
+        || view.top() < clip.top() - TOLERANCE
+        || view.right() > clip.right() + TOLERANCE
+        || view.bottom() > clip.bottom() + TOLERANCE
+}
+
 /// The UTF-16 offset of byte `at` of `text`.
 fn utf16_at(text: &str, at: usize) -> u32 {
     text[..at].encode_utf16().count() as u32
@@ -1560,7 +1572,7 @@ impl Screen {
         let mut clipped = false;
         let mut parent = node.parent;
         while let Some(p) = by_id.get(&parent) {
-            if (p.clips || p.scroll.is_some()) && p.bounds.intersect(&node.bounds) != node.bounds {
+            if (p.clips || p.scroll.is_some()) && cuts(&p.bounds, &node.bounds) {
                 clipped = true;
                 break;
             }
@@ -6226,6 +6238,30 @@ mod tests {
         assert_top_dialog(&screen, 4, 8);
         screen.apply(&batch(vec![insert_before(1, 10, 4)]));
         assert_top_dialog(&screen, 2, 6);
+    }
+
+    #[test]
+    fn a_rounding_is_no_cut() {
+        // Android's pixels in points, on a phone with 2.625 to a point.
+        let bounds = |x: u32, y: u32, w: u32, h: u32| {
+            let dp = |pixels: u32| Points(pixels as f32 / 2.625);
+            Bounds::new(Point::new(dp(x), dp(y)), Size::new(dp(w), dp(h)))
+        };
+        let clip = bounds(53, 210, 859, 1800);
+        for y in 210..=1904 {
+            assert!(!cuts(&clip, &bounds(53, y, 859, 106)), "{y}");
+        }
+        // One pixel over an edge is a cut.
+        for cut in [
+            bounds(52, 300, 100, 106),
+            bounds(53, 209, 100, 106),
+            bounds(54, 300, 859, 106),
+            bounds(53, 1905, 100, 106),
+        ] {
+            assert!(cuts(&clip, &cut), "{cut:?}");
+        }
+        // As is a view scrolled out of it.
+        assert!(cuts(&clip, &bounds(53, 2500, 859, 106)));
     }
 
     #[test]

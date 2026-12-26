@@ -66,6 +66,10 @@ final class InputBox extends FrameLayout implements Node {
     private static final int SUBMIT_AND_BLUR = 1, NEWLINE = 2;
     private int submit = SUBMIT_AND_BLUR;
     private boolean applying;
+    /** The text changed without a new `Editable` and its undo history ({@link #refill}), which no longer fits it. */
+    private boolean undoStale;
+    /** The keyboard's last edit was a Delete key, which the engine takes: the text deleted is still in the field. */
+    private boolean deleteKey;
     private boolean configured;
     /** The input type of the last props ({@link InputType}). */
     private int inputType;
@@ -286,6 +290,7 @@ final class InputBox extends FrameLayout implements Node {
 
             @Override
             public boolean onTextContextMenuItem(int item) {
+                if (undoStale && (item == android.R.id.undo || item == android.R.id.redo)) return true;
                 if (item != android.R.id.paste && item != android.R.id.pasteAsPlainText) {
                     return super.onTextContextMenuItem(item);
                 }
@@ -870,10 +875,20 @@ final class InputBox extends FrameLayout implements Node {
 
         KeyConnection(InputConnection target) {
             super(target, true);
+            deleteKey = false;
+        }
+
+        @Override
+        public boolean sendKeyEvent(android.view.KeyEvent event) {
+            if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                deleteKey = event.getKeyCode() == android.view.KeyEvent.KEYCODE_DEL;
+            }
+            return super.sendKeyEvent(event);
         }
 
         @Override
         public boolean setComposingText(CharSequence text, int position) {
+            deleteKey = false;
             int before = composing == null ? 0 : composing.length();
             if (text.length() > before) key(text.subSequence(text.length() - 1, text.length()).toString());
             else if (text.length() < before) key("Backspace");
@@ -900,6 +915,7 @@ final class InputBox extends FrameLayout implements Node {
 
         @Override
         public boolean commitText(CharSequence text, int position) {
+            deleteKey = false;
             String added = text.toString();
             // Committing the word being composed adds only what is new.
             if (composing != null && added.startsWith(composing.toString())) added = added.substring(composing.length());
@@ -1172,7 +1188,10 @@ final class InputBox extends FrameLayout implements Node {
         // before its caret) keeps the caret after it, where an input method
         // reads the text it moves through.
         boolean atEnd = start == selection && selection == edit.length();
-        edit.setText(text);
+        if (!atEnd || !refill(text)) {
+            edit.setText(text);
+            undoStale = false;
+        }
         edit.setSelection(atEnd ? text.length() : Math.min(Math.max(selection, 0), text.length()));
         applying = false;
         // `setText` puts the caret at 0 on the way, which is not a move to
@@ -1184,6 +1203,32 @@ final class InputBox extends FrameLayout implements Node {
                     new Object[] {(double) newStart, (double) newEnd});
         }
         return false;
+    }
+
+    /**
+     * Sets the text before an editor's caret in its hidden input (the one without a caret) after a Delete, as an edit:
+     * `setText` restarts the keyboard's input, and Gboard then ends the repeat of a held Delete. The Delete emptied
+     * the input, or was a key ({@link #deleteKey}) and left it the text deleted. False when the value is another.
+     */
+    private boolean refill(String text) {
+        Editable content = edit.getText();
+        if (edit.isCursorVisible() || content == null) return false;
+        String held = content.toString();
+        if (!deleteKey && !text.endsWith(held)) return false;
+        // The start of the held text that the value ends with stays: a Delete took what is after it, and what is
+        // before it comes from further back in the line.
+        int kept = Math.min(held.length(), text.length());
+        while (!text.regionMatches(text.length() - kept, held, 0, kept)) kept--;
+        // Without the filters, as TextView's undo is one: the text is not the user's to undo.
+        InputFilter[] filters = content.getFilters();
+        content.setFilters(new InputFilter[0]);
+        // Two edits, so the keyboard hears of the caret moving (and reads the text again) even when it ends up where
+        // it was, as in a line longer than what the input holds.
+        content.delete(kept, held.length());
+        content.insert(0, text, 0, text.length() - kept);
+        content.setFilters(filters);
+        undoStale = true;
+        return true;
     }
 
     /**
