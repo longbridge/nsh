@@ -1188,7 +1188,8 @@ fn bounce_index(
     (kind(outermost) == Some(Bounce::VerticalFit)).then_some(outermost)
 }
 
-/// Sends `kind` with the offset if JS listens to it.
+/// Sends `kind` with the offset if JS listens to it, once `onScroll` has
+/// told of that offset.
 fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
     if kind == EventKind::ScrollEnd {
         // Snapping animated values that follow it settle.
@@ -1199,11 +1200,12 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
         // A pan brought other images into sight.
         sharpen_images(view);
     }
+    if !view.state().events.contains(kind) {
+        return;
+    }
+    report(surface, view);
     let (id, x, y) = {
         let state = view.state();
-        if !state.events.contains(kind) {
-            return;
-        }
         let (x, y) = reported(&state);
         (state.id, x, y)
     };
