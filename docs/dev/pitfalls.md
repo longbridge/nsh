@@ -1144,9 +1144,9 @@ Things that were found the hard way. Read the section of the area you change bef
   hidden; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
   `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
-  (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script send a token no page can read
-  (`bridge` on Linux and Android). Such a script must run once in a window: `document.open()` runs it again, in WebKit
-  and in Android's WebView, with whatever the page replaced by then.
+  (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script use a secret no page can read (`bridge`: the
+  handler's name on Linux, a token on Android). Such a script must run once in a window: `document.open()` runs it
+  again, in WebKit and in Android's WebView, with whatever the page replaced by then.
   WebKit's `requestMediaCapturePermissionForOrigin:` names the page's origin, not that of the frame asking.
   So does WebView2's `PermissionRequested`: listen to every frame's own (`web_frame.rs` in `nsh-platform-windows`), and
   answer with `SavesInProfile` off, or the first grant is kept and no later request raises the event.

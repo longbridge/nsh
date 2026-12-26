@@ -77,7 +77,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use gtk4::{self as gtk, gdk, glib, prelude::*};
@@ -101,38 +101,39 @@ use super::{
 };
 use crate::{decor::rgba, surface::Surface, view::NshView};
 
-/// The script message handler the bridge posts to.
-const HANDLER: &str = "nsh";
-
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`. WebKit gives
-/// every frame of a page the message handler and does not name the one that
-/// posts, so what the page posts starts with `token`. Only this script knows
-/// it: it runs in the page alone, and keeps the functions it hands the token
-/// to, which a page could otherwise replace to read it and use it later from
-/// a frame of another page. For the same reason it runs once in a window:
+/// Lets pages talk to the app: `window.nsh.postMessage(data)`, which posts to
+/// the script message handler `handler`. WebKit gives every frame of a page
+/// its handlers and does not name the frame that posts, so `handler` is a name
+/// no page can guess ([`handler_name`]) and WebKit does not list. Only this
+/// script knows it: it runs in the page alone. It also runs once in a window:
 /// WebKit runs it again when the page calls `document.open()`, with what the
-/// page replaced by then.
-fn bridge(token: &str) -> String {
+/// page replaced by then, which could read the name for a frame to use later.
+fn bridge(handler: &str) -> String {
     format!(
         "(function () {{ 'use strict'; if ('__nshBridge' in window) return; \
          Object.defineProperty(window, '__nshBridge', {{ value: true }}); \
-         const handler = window.webkit.messageHandlers.{HANDLER}, post = handler.postMessage, \
-         apply = Reflect.apply, string = String, token = '{token}'; \
-         window.nsh = {{ postMessage: function (data) {{ apply(post, handler, [token + string(data)]); }} }}; }})();"
+         const handler = window.webkit.messageHandlers.{handler}, \
+         post = handler.postMessage.bind(handler), string = String; \
+         window.nsh = {{ postMessage: function (data) {{ post(string(data)); }} }}; }})();"
     )
 }
 
-/// A web view's `token` of [`bridge`]: 128 bits no page can guess.
-fn bridge_token() -> Result<String, String> {
-    use std::{fmt::Write, io::Read};
-    let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut bytes))
-        .map_err(|err| format!("no random numbers for the web view: {err}"))?;
-    Ok(bytes.iter().fold(String::new(), |mut token, byte| {
-        let _ = write!(token, "{byte:02x}");
-        token
-    }))
+/// The `handler` of [`bridge`], with 128 random bits: one for the process, as
+/// no page reads it and GLib keeps the name of every signal connected to.
+fn handler_name() -> Result<&'static str, String> {
+    static NAME: OnceLock<Result<String, String>> = OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        use std::{fmt::Write, io::Read};
+        let mut bytes = [0u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut bytes))
+            .map_err(|err| format!("no random numbers for the web view: {err}"))?;
+        Ok(bytes.iter().fold("nsh".to_owned(), |mut name, byte| {
+            let _ = write!(name, "{byte:02x}");
+            name
+        }))
+    });
+    name.as_deref().map_err(Clone::clone)
 }
 
 /// `scrollable: false`: the top document does not scroll.
@@ -274,8 +275,6 @@ impl DownloadState {
 pub(super) struct WebHost {
     web: WebView,
     content: UserContentManager,
-    /// What the page's messages start with ([`bridge`]).
-    token: String,
     /// The app's network session (cookies, downloads).
     session: NetworkSession,
     /// What the handlers share (replies, downloads).
@@ -327,8 +326,8 @@ impl WebHost {
             evaluations: std::cell::OnceCell::new(),
         });
         let content = UserContentManager::new()?;
-        let token = bridge_token()?;
-        content.register_script_message_handler(HANDLER);
+        let handler = handler_name()?;
+        content.register_script_message_handler(handler);
         let session = if incognito {
             NetworkSession::new_ephemeral()?
         } else {
@@ -366,14 +365,10 @@ impl WebHost {
             })
         };
         let message = {
-            let (shared, token) = (shared.clone(), token.clone());
-            content.connect_script_message_received(HANDLER, move |message| {
-                // A frame of the page posted anything else.
-                let Some(data) = message.strip_prefix(&token) else {
-                    return;
-                };
+            let shared = shared.clone();
+            content.connect_script_message_received(handler, move |data| {
                 shared.emit(EventKind::Message, || {
-                    EventPayload::Map(vec![("data", PayloadValue::Str(data.to_owned()))])
+                    EventPayload::Map(vec![("data", PayloadValue::Str(data))])
                 });
             })
         };
@@ -426,7 +421,6 @@ impl WebHost {
         Ok(WebHost {
             web,
             content,
-            token,
             session,
             shared,
             handlers,
@@ -467,7 +461,10 @@ impl WebHost {
         if scripts_changed {
             self.content.remove_all_scripts();
             let add = |source: &str, time| self.content.add_script(source, time);
-            add(&bridge(&self.token), UserScriptInjectionTime::Start);
+            // It has a name: the host was made with it.
+            if let Ok(handler) = handler_name() {
+                add(&bridge(handler), UserScriptInjectionTime::Start);
+            }
             if let Some(js) = &p.injected_js_before {
                 add(js, UserScriptInjectionTime::Start);
             }
@@ -561,7 +558,9 @@ impl Drop for WebHost {
         if let Some(id) = self.message.take() {
             self.content.disconnect(id);
         }
-        self.content.unregister_script_message_handler(HANDLER);
+        if let Ok(handler) = handler_name() {
+            self.content.unregister_script_message_handler(handler);
+        }
     }
 }
 
@@ -1419,49 +1418,49 @@ mod tests {
                     return;
                 }
             };
-            let token = bridge_token().unwrap();
-            assert_eq!(token.len(), 32);
-            assert_ne!(token, bridge_token().unwrap());
-            assert!(content.register_script_message_handler(HANDLER));
-            content.add_script(&bridge(&token), UserScriptInjectionTime::Start);
+            let handler = handler_name().unwrap();
+            assert_eq!(handler.len(), 35);
+            assert!(content.register_script_message_handler(handler));
+            content.add_script(&bridge(handler), UserScriptInjectionTime::Start);
             let heard = Rc::new(RefCell::new(Vec::new()));
-            content.connect_script_message_received(HANDLER, {
+            content.connect_script_message_received(handler, {
                 let heard = heard.clone();
                 move |message| heard.borrow_mut().push(message)
             });
             let session = NetworkSession::new_ephemeral().unwrap();
             let web = WebView::new(&session, &content).unwrap();
-            // The page posts once its frame has, so its message is the last. It
-            // opens its document again first, which runs the script again.
+            // The page posts once its frame has tried to. It opens its document
+            // again first, which runs the script again, and tells what both
+            // saw: neither may see the handler's name.
             web.load_html(
                 "<!doctype html><script>const seen = [String(nsh.postMessage)];\
-                 webkit.messageHandlers.nsh.__proto__.postMessage = (m) => seen.push(m);\
+                 const messageHandlers = new Proxy({}, { get: (_, name) => {\
+                 seen.push(name); return { postMessage() {} } } });\
+                 Object.defineProperty(webkit.__proto__, 'messageHandlers', { get: () => messageHandlers });\
                  window.String = Reflect.apply = (...a) => seen.push(JSON.stringify(a));\
+                 Function.prototype.bind = function () { seen.push('bound'); return this };\
                  addEventListener('message', (e) => {\
                  document.open(); document.write('<html></html>'); document.close();\
                  nsh.postMessage(e.data + ' ' + seen.join()) })</script>\
                  <iframe sandbox='allow-scripts' srcdoc=\"<script>\
-                 window.webkit.messageHandlers.nsh.postMessage('forged');\
-                 parent.postMessage('bridge ' + typeof window.nsh, '*')</script>\"></iframe>",
+                 const all = window.webkit.messageHandlers, names = Reflect.ownKeys(all);\
+                 for (const name in all) names.push(name);\
+                 for (const name of ['nsh', ...names]) { try { all[name].postMessage('forged') } catch {} }\
+                 parent.postMessage('bridge ' + typeof window.nsh + ' [' + names.map(String) + ']', '*')\
+                 </script>\"></iframe>",
                 None,
             );
             let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
             let context = glib::MainContext::default();
-            while !heard.borrow().iter().any(|m| m.contains("bridge ")) {
-                assert!(
-                    std::time::Instant::now() < end,
-                    "the page never posted: {:?}",
-                    heard.borrow()
-                );
+            while heard.borrow().is_empty() {
+                assert!(std::time::Instant::now() < end, "the page never posted");
                 context.iteration(false);
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let heard = heard.borrow();
-            assert_eq!(heard.len(), 2, "{heard:?}");
-            assert_eq!(heard[0], "forged");
-            let page = heard[1].strip_prefix(&token).expect("the page's own");
-            assert!(page.starts_with("bridge undefined "), "{page}");
-            assert!(!page.contains(&token), "{page}");
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert!(heard[0].starts_with("bridge undefined [] "), "{heard:?}");
+            assert!(!heard[0].contains(handler), "{heard:?}");
         });
     }
 
