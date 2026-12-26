@@ -81,8 +81,9 @@ doubles its recording in Rust memory the heap limit does not cover: `append_path
 `max_canvas_ops` values or `MAX_PATH_VALUES`, the smaller, for the values (SVG data as a value per four bytes) and the animated values each.
 `Recording::svg_values` keeps the count of the SVG data, so that adding many paths to one stays linear. Only a context
 records a path or a gradient, given as an argument itself; a path given one reads nothing, so recordings never nest
-deeper than a drawing's paints and paths. This shares parsed geometry, not
-platform drawing resources such as `CGPath`.
+deeper than a drawing's paints and paths. These checks run for calls with an object argument alone
+(`record_objects`); the others write their numbers straight into the recording (`record_args`). This shares parsed
+geometry, not platform drawing resources such as `CGPath`.
 
 **Offscreen canvases** (`OffscreenCanvas` of `nsh`, `nsh-js` `canvas/offscreen.rs`; Rust:
 `Painter::render` with `canvas::render::RenderOptions`). An object of a size of its own whose `getContext("2d")` is
