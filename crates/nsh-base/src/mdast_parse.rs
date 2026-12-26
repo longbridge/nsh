@@ -390,16 +390,15 @@ pub(crate) fn html_end(line: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether `line` may start an HTML block: one of [`html_end`]'s, a tag of
+/// Whether `line` may start an HTML block that a blank line ends: a tag of
 /// [`HTML_BLOCKS`], or a tag alone on its line (CommonMark's kinds 6 and 7).
-/// Another line that starts with `<` is text: an inline tag, an autolink.
+/// [`Open`] has those of the other kinds that go on after their line; one that
+/// ends on it, as `<!-- c -->`, holds no line after. Another line that starts
+/// with `<` is text: an inline tag, an autolink.
 fn starts_html(line: &str) -> bool {
     let Some(rest) = line.strip_prefix('<') else {
         return false;
     };
-    if html_end(&line.to_ascii_lowercase()).is_some() {
-        return true;
-    }
     let tag = rest.strip_prefix('/').unwrap_or(rest);
     if !tag.starts_with(|c: char| c.is_ascii_alphabetic()) {
         return false;
@@ -662,6 +661,39 @@ mod tests {
         }
     }
 
+    /// HTML that ends on its own line, as a comment does, holds no line after.
+    #[test]
+    fn a_list_after_html_that_ends_on_its_line() {
+        for line in [
+            "<!-- prettier-ignore -->",
+            "<!-- c --> d",
+            "<!doctype html>",
+            "<?php ?>",
+            "<![CDATA[a]]>",
+            "<script src=a></script>",
+            "<pre>a</pre>",
+        ] {
+            for before in ["- a\n", "a\n", ""] {
+                for after in ["```\nx\n```\n", "# h\n"] {
+                    let head = format!("{before}{line}\n{after}- ```");
+                    let text = format!("{head}\n1. z");
+                    assert_eq!(list_breaks(&text, &options()), [head.len() + 1], "{text:?}");
+                    let blocks = blocks(&text);
+                    assert_eq!(
+                        blocks[blocks.len() - 2..],
+                        [("bullets", "- ```"), ("ordered", "1. z")],
+                        "{text:?}"
+                    );
+                }
+            }
+        }
+        // Left open, it does.
+        for line in ["<!-- c", "<script>", "<?php", "<pre>a"] {
+            let text = format!("- a\n{line}\n```\nx\n```\n- ```\n1. z");
+            assert!(list_breaks(&text, &options()).is_empty(), "{text:?}");
+        }
+    }
+
     #[test]
     fn lines_that_may_start_html() {
         for line in [
@@ -672,9 +704,6 @@ mod tests {
             "<hr/>",
             "<details open>",
             "<h1\tid=a",
-            "<!-- c -->",
-            "<!doctype html>",
-            "<script src=a></script>",
             "</script>",
             "<b>",
             "</b >\t",
@@ -698,6 +727,11 @@ mod tests {
             "<https://x.y>",
             "<a@b.c>",
             "<é>",
+            "<!-- c -->",
+            "<!doctype html>",
+            "<?php ?>",
+            "<script src=a></script>",
+            "<pre>a</pre>",
         ] {
             assert!(!starts_html(line), "{line:?}");
         }
