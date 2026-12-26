@@ -43,7 +43,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use gtk4::{self as gtk, glib, prelude::*};
+use gtk4::{self as gtk, glib, glib::translate::*, prelude::*};
 use nsh_core::{
     AutoCapitalize, Bounds, EventKind, EventPayload, InputConfig, KeyboardType, PayloadValue,
     Points, ResolvedTextStyle, SubmitBehavior, TextAlign,

@@ -1176,7 +1176,7 @@ impl Writer<'_> {
                 };
                 format!(
                     "![{}]({})",
-                    escape(&attr("alt"), false, true),
+                    escape(&attr("alt"), false, true, 0),
                     destination(&attr("src"), &attr("title"))
                 )
             } else {

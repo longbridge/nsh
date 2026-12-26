@@ -100,6 +100,21 @@ impl MountSink for ChannelSink {
     }
 }
 
+/// Waits until `ready`, 5 seconds at most. An app's first batch can take
+/// longer on a busy machine than a test waits for the batches after it: a
+/// test that takes what comes within a moment waits for that one first.
+#[track_caller]
+fn wait_until(ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the app sent nothing in 5 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Where tests make their files: `TMPDIR`, or `~/.cache/nsh-benchs-test-tmp`
 /// where none is set (CI's runners), never `/tmp`.
 fn temporary_root() -> std::path::PathBuf {

@@ -1520,6 +1520,13 @@ mod tests {
         }
     }
 
+    /// Long enough for GTK to draw a few frames, and move a focus it means
+    /// to.
+    fn frames() {
+        let start = std::time::Instant::now();
+        wait_until(|| start.elapsed() > std::time::Duration::from_millis(300));
+    }
+
     /// The display's keycode for `key`.
     fn keycode(key: gdk::Key) -> u32 {
         gdk::Display::default()
