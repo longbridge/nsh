@@ -18,7 +18,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Read as _,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -155,7 +155,14 @@ impl Net {
             fs::create_dir_all(repo.parent().expect("a repository has a parent"))?;
             git(
                 None,
-                &["clone", "--bare", "--quiet", url, &repo.to_string_lossy()],
+                &[
+                    "clone",
+                    "--bare",
+                    "--quiet",
+                    "--",
+                    url,
+                    &repo.to_string_lossy(),
+                ],
             )
             .with_context(|| format!("cloning {url}"))?;
         }
@@ -373,31 +380,27 @@ impl Fetch for Net {
             Origin::Git { url, .. } => {
                 let commit = candidate.commit.as_deref().context("a commit")?;
                 let repo = self.repository_with(url, commit)?;
-                let mut child = Command::new("git")
+                let mut archive = Command::new("git");
+                archive
                     .arg("-C")
                     .arg(&repo)
                     .args(["archive", "--format=tar", commit])
                     .args(&paths)
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .context("running git")?;
-                let stdout = child.stdout.take().expect("piped");
-                let unpacked = tar::Archive::new(stdout).unpack(&tmp);
-                let output = child.wait_with_output()?;
-                if !output.status.success() {
+                    .env("GIT_TERMINAL_PROMPT", "0");
+                if let Err(error) = unpack_output(&mut archive, &tmp) {
                     let _ = fs::remove_dir_all(&tmp);
-                    bail!(
-                        "git archive {commit}: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
+                    return Err(error.context(format!("git archive {commit} of {url}")));
                 }
-                unpacked.with_context(|| format!("unpacking {url} at {commit}"))?;
                 tmp.clone()
             }
             Origin::Path(_) => bail!("a directory is not installed"),
         };
+        // From the directory that is moved: a link out of it leads elsewhere
+        // once it is in its place.
+        if let Err(e) = settle_links(&unpacked) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
         // Another of nsh's own nshm at this commit is installed: this one
         // joins it.
         let (from, to) = match &sub {
@@ -651,6 +654,40 @@ pub(crate) fn tag_version(tag: &str) -> Option<semver::Version> {
     semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
+/// Unpacks the tar `command` writes into `dir` as it comes.
+fn unpack_output(command: &mut Command, dir: &Path) -> anyhow::Result<()> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running git")?;
+    let stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let mut said = Vec::new();
+    // Both at once: it waits where either pipe is full.
+    let unpacked = std::thread::scope(|scope| {
+        scope.spawn(|| stderr.read_to_end(&mut said));
+        unpack_to_end(stdout, dir)
+    });
+    let status = child.wait()?;
+    let said = String::from_utf8_lossy(&said);
+    match unpacked {
+        Ok(()) if status.success() => Ok(()),
+        Ok(()) => bail!("{status}: {}", said.trim()),
+        // Not reading on ends the command too, with nothing to say.
+        Err(error) if said.trim().is_empty() => Err(error).context("unpacking it"),
+        Err(error) => bail!("{} (unpacking it: {error})", said.trim()),
+    }
+}
+
+/// Unpacks the tar `from` into `dir` and reads on to the end of `from`: `tar`
+/// stops at the archive's end marker, and `git archive` may still be writing
+/// the padding after it. Closing its pipe there would kill it.
+fn unpack_to_end(mut from: impl io::Read, dir: &Path) -> io::Result<()> {
+    tar::Archive::new(&mut from).unpack(dir)?;
+    io::copy(&mut from, &mut io::sink()).map(drop)
+}
+
 /// `sha256-<hex>` of `bytes`.
 fn checksum(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -680,6 +717,37 @@ pub(crate) fn git(dir: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Checks the symbolic links of an nshm unpacked in `root`: its files are
+/// compiled into apps, so one that leads out of it, to a file of this
+/// machine, is an error. One that leads nowhere yet is removed, as what it
+/// names may be there when an app is built.
+fn settle_links(root: &Path) -> anyhow::Result<()> {
+    let base = fs::canonicalize(root).with_context(|| format!("{}", root.display()))?;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_symlink() {
+                match fs::canonicalize(&path) {
+                    Ok(target) if target.starts_with(&base) => {}
+                    Ok(_) => bail!(
+                        "{} is a link to {}, outside the nshm: an nshm holds its own files",
+                        path.strip_prefix(root).unwrap_or(&path).display(),
+                        fs::read_link(&path)?.display()
+                    ),
+                    Err(_) => fs::remove_file(&path)
+                        .with_context(|| format!("remove {}", path.display()))?,
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -717,6 +785,58 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].checksum.as_deref(), Some("sha256-aa"));
         assert!(list[1].yanked);
+    }
+
+    /// A tar of one file, `nsh.json`, padded to 10 KiB as `git archive` does.
+    fn padded_tar() -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, "nsh.json", &b"{}\n"[..])
+            .unwrap();
+        let mut tar = tar.into_inner().unwrap();
+        tar.resize(10 * 1024, 0);
+        tar
+    }
+
+    #[test]
+    fn a_tar_is_read_to_its_end() {
+        let dir = std::env::temp_dir().join(format!("nsh-fetch-tar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tar = padded_tar();
+        let mut from = &tar[..];
+        unpack_to_end(&mut from, &dir).unwrap();
+        assert_eq!(from.len(), 0, "left unread");
+        assert_eq!(fs::read(dir.join("nsh.json")).unwrap(), b"{}\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_command_says_is_read_as_its_tar_is_unpacked() {
+        let dir = std::env::temp_dir().join(format!("nsh-fetch-said-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.tar"), padded_tar()).unwrap();
+        let run = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).current_dir(&dir);
+            unpack_output(&mut command, &dir.join("out")).map_err(|e| format!("{e:#}"))
+        };
+        // More than a pipe holds, before the tar and after it.
+        let much = "head -c 2097152 /dev/zero >&2";
+        run(&format!("{much}; cat a.tar; {much}")).unwrap();
+        assert_eq!(fs::read(dir.join("out/nsh.json")).unwrap(), b"{}\n");
+        // A failure says why, or how it ended.
+        assert_eq!(
+            run("echo no such commit >&2; exit 3").unwrap_err(),
+            "exit status: 3: no such commit"
+        );
+        assert_eq!(run("exit 3").unwrap_err(), "exit status: 3: ");
+        let error = run("head -c 1024 /dev/urandom").unwrap_err();
+        assert!(error.starts_with("unpacking it: "), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -789,6 +909,87 @@ mod tests {
             .context("a commit")
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_nshm_links_only_to_its_own_files() {
+        use std::os::unix::fs::symlink;
+
+        let base = crate::temp::dir("fetch-links").unwrap();
+        let root = base.join("acme");
+        fs::create_dir_all(root.join("src/deep")).unwrap();
+        fs::write(root.join("src/index.tsx"), "export const x = 1;").unwrap();
+        fs::write(base.join("secret.txt"), "secret").unwrap();
+        // Links between its own files stay, also through a linked directory.
+        symlink("../index.tsx", root.join("src/deep/same.tsx")).unwrap();
+        symlink("src/deep", root.join("linked")).unwrap();
+        symlink("..", root.join("src/up")).unwrap();
+        // One that leads nowhere goes.
+        symlink("/nsh/no/such/file", root.join("src/later.txt")).unwrap();
+        settle_links(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("linked/same.tsx")).unwrap(),
+            "export const x = 1;"
+        );
+        assert!(root.join("src/up/src/index.tsx").is_file());
+        assert!(fs::symlink_metadata(root.join("src/later.txt")).is_err());
+
+        let secret = base.join("secret.txt");
+        for (target, to) in [
+            (secret.to_str().unwrap(), "src/notes.txt"),
+            ("../../secret.txt", "src/notes.txt"),
+            // By its text this one names `src/secret.txt`.
+            ("src/up/../secret.txt", "notes.txt"),
+            // A directory, with all in it.
+            ("..", "outside"),
+        ] {
+            symlink(target, root.join(to)).unwrap();
+            let error = settle_links(&root).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "{to} is a link to {target}, outside the nshm: an nshm holds its own files"
+                )
+            );
+            fs::remove_file(root.join(to)).unwrap();
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// What a repository's commit links to outside itself is not installed.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_that_links_out_of_the_repository_is_not_installed() {
+        let Some(f) = git_fixture("links") else {
+            return;
+        };
+        let secret = f.base.join("secret.txt");
+        fs::write(&secret, "secret").unwrap();
+        std::os::unix::fs::symlink(&secret, f.upstream.join("notes.txt")).unwrap();
+        git(Some(&f.upstream), &["add", "notes.txt"]).unwrap();
+        let commit = commit_file(&f.upstream, "one", "one");
+        let origin = Origin::Git {
+            url: f.url.clone(),
+            reference: Ref::Rev(commit.clone()),
+        };
+        let candidate = Candidate {
+            version: None,
+            commit: Some(commit),
+            checksum: None,
+            yanked: false,
+        };
+        let error = Net::new(f.cache.clone())
+            .install("acme", &origin, &candidate)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("notes.txt is a link to "), "{error}");
+        let dir = f
+            .cache
+            .join(installed_dir("acme", &origin, &candidate).unwrap());
+        assert!(!dir.exists());
+        assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&f.base);
+    }
+
     /// A full or abbreviated commit already in the bare clone resolves
     /// without fetching: the upstream can be gone.
     #[test]
@@ -812,6 +1013,19 @@ mod tests {
             let mut offline = Net::new(f.cache.clone());
             assert_eq!(resolve_git_rev(&mut offline, &f.url, &rev).unwrap(), commit);
         }
+        fs::remove_dir_all(&f.base).unwrap();
+    }
+
+    /// A repository's address is one, however it starts.
+    #[test]
+    fn an_address_starting_with_a_dash_is_the_repository() {
+        let Some(f) = git_fixture("dash") else {
+            return;
+        };
+        let err = Net::new(f.cache.clone())
+            .repository("--no-tags")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("'--no-tags'"), "{err:#}");
         fs::remove_dir_all(&f.base).unwrap();
     }
 

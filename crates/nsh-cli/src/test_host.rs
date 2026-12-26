@@ -520,13 +520,9 @@ pub(crate) fn serve_on(
 /// keeps (its storage) starts empty in every test, as headless runs' does,
 /// and goes when the test is done with it ([`DataDir`]).
 pub(crate) fn fresh_data_dir() -> Result<DataDir, String> {
-    let data = std::env::temp_dir().join(format!(
-        "nsh-test-{}-{}",
-        std::process::id(),
-        NEXT_APP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&data).map_err(|e| format!("cannot make {}: {e}", data.display()))?;
-    Ok(DataDir(data))
+    crate::temp::dir("test")
+        .map(DataDir)
+        .map_err(|e| e.to_string())
 }
 
 /// An app's data directory for one test ([`fresh_data_dir`]), removed
@@ -548,9 +544,6 @@ impl Drop for DataDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-
-/// The apps started so far: each gets a data directory of its own.
-static NEXT_APP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `text` (the host's output) on lines of its own, if there is any.
 pub(crate) fn indented(text: &str) -> String {

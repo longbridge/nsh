@@ -239,7 +239,7 @@ pub(crate) fn clear(surface: &Surface) {
 /// frame is to be collected.
 pub(crate) fn ready(surface: &Rc<Surface>) {
     let events = match surface.gpu.try_borrow_mut() {
-        Ok(mut gpu) => gpu.views.as_mut().map(GpuViews::take_events),
+        Ok(mut gpu) => gpu.views.as_mut().map(GpuViews::take_view_events),
         // Re-schedule instead of dropping a wake when `surface.gpu` is
         // transiently borrowed (e.g. during painting or a nested message loop).
         Err(_) => {
@@ -266,13 +266,9 @@ fn schedule_ready_retry(surface: &Rc<Surface>) {
     }
 }
 
-fn send_events(surface: &Surface, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
-    for (id, name, data) in events {
-        surface.event(
-            id,
-            EventKind::NativeEvent,
-            EventPayload::Native { name, data },
-        );
+fn send_events(surface: &Surface, events: Vec<(NodeId, EventKind, EventPayload)>) {
+    for (id, kind, payload) in events {
+        surface.event(id, kind, payload);
     }
 }
 
@@ -380,7 +376,7 @@ fn frame(surface: &Rc<Surface>) -> bool {
             .filter(|v| new.contains(&v.id()))
             .cloned()
             .collect();
-        (drawn, views.take_events())
+        (drawn, views.take_view_events())
     };
     // Its own frame: no change of its children (a shader picturing views
     // around it takes them again).
@@ -539,6 +535,7 @@ mod tests {
                     multiview_mask: None,
                 });
             frame.emit("drawn", JsonValue::from(true));
+            frame.emit("error", JsonValue::from(false));
         }
     }
 
@@ -600,16 +597,17 @@ mod tests {
         view.state_mut().style.border_radius = nsh_core::Points(8.0);
         assert!(has(&surface, id));
         let red = [0, 0, 255, 255];
-        let drawn = |events: &[(NodeId, EventKind, EventPayload)]| {
+        let native_event = |events: &[(NodeId, EventKind, EventPayload)], expected: &str| {
             events.iter().any(|(event_id, kind, payload)| {
                 *event_id == id
                     && *kind == EventKind::NativeEvent
-                    && matches!(payload, EventPayload::Native { name, .. } if &**name == "drawn")
+                    && matches!(payload, EventPayload::Native { name, .. } if &**name == expected)
             })
         };
         let start = Instant::now();
         let mut t = 1.0;
         let mut emitted = false;
+        let mut custom_error = false;
         let center = loop {
             reveal();
             surface.step_frame_clients_at(t);
@@ -617,15 +615,23 @@ mod tests {
             // Its events: those the ticker took, or the render thread's
             // wake's (no message loop runs here).
             ready(&surface);
-            emitted |= drawn(&surface.take_events());
+            let events = surface.take_events();
+            emitted |= native_event(&events, "drawn");
+            custom_error |= native_event(&events, "error");
             let center = pixel(&surface, (30, 25));
-            if (center == red && emitted) || start.elapsed() > Duration::from_secs(10) {
+            if (center == red && emitted && custom_error)
+                || start.elapsed() > Duration::from_secs(10)
+            {
                 break center;
             }
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(center, red, "the renderer's red frame shows");
         assert!(emitted, "the renderer's event reaches the app");
+        assert!(
+            custom_error,
+            "a renderer's own error event stays a NativeEvent"
+        );
         assert_ne!(
             pixel(&surface, (10, 10)),
             red,

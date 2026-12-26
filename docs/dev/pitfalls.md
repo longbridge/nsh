@@ -1013,7 +1013,11 @@ Things that were found the hard way. Read the section of the area you change bef
   `setSingleLine`, `setInputType` and `setKeyListener` restart the keyboard as well and drop the composing span, even
   when they set what is already set: `InputBox.configure` calls them only as the type, `multiline` or `editable`
   changes, so a field restyled while an input method composes keeps the composition
-  (`tests/input-composition/run.py`).
+  (`tests/input-composition/run.py`). A restart also ends the repeat of a held Delete in Gboard, so an editor's hidden
+  input takes the text before the caret after a Delete as an edit of its own text (`InputBox.refill`). Some versions and
+  layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
+  stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
+  the input still holds the text deleted: with `setText`, it stopped after one character.
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on
@@ -1185,11 +1189,13 @@ Things that were found the hard way. Read the section of the area you change bef
 
 ## Linux, GTK
 
-- **OpenGL on NVIDIA's driver gives wgpu an adapter but no device**: wgpu 29 makes a compute pipeline for its
-  validation of indirect calls when it opens a device, and the GL context it gets lacks compute shaders, so the device
-  fails (`Features(BUFFER_STORAGE | COMPUTE_SHADER | DYNAMIC_ARRAY_SIZE)`); with that validation off it opens, but
-  reads its uniforms and pictures as zero. `nsh_engine::shader::Renderer::new` goes on to Vulkan, which draws them
-  (`nsh-engine`'s shader tests, an RTX 3060 Ti on 615.78).
+- **wgpu's OpenGL loses a shader's bindings on NVIDIA's driver**: wgpu 30 asks for an OpenGL 3.3 context. That driver
+  (620.85) gives GLSL 3.30 with `GL_ARB_compute_shader`; Mesa (26.3) gives 4.60. naga writes `layout(binding = …)` from
+  GLSL 4.20 on, and wgpu-hal sets the slots itself only where it finds no compute shaders, the extension included. So
+  every uniform block and texture of a program reads slot 0: a shader's own uniforms come from the built-ins' buffer,
+  and each of its pictures is the content's, which a transition has none of, so it draws nothing. No error says so. The
+  renderers pass over such a context for Vulkan (`nsh_engine::shader::loses_bindings`). wgpu's validation of indirect
+  calls hides it: its compute pipeline fails there, and the device with it.
 - **inotify reports reads** (`Access` events), FSEvents does not: file watchers (`nsh dev`, `cargo run`'s xtask) ignore
   `Access` events, or the build's own reads of the sources start the next build, forever. inotify also reports paths
   under the watched one as given: watch a canonical path (a `..` in it makes every path look like a dot entry).

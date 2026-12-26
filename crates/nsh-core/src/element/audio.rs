@@ -18,15 +18,16 @@ use std::{
     time::Duration,
 };
 
-use super::{Action, AudioAction, Executor, ambient::executor};
+use super::{Action, AudioAction, Executor, Task, ambient::executor};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::image::loader::{self, Location, Priority};
 use crate::{
     audio::{
         AudioCommand, AudioError, AudioEvent, AudioEvents, MAX_DECODED_BYTES, MAX_SOUND_BYTES,
-        MAX_SOUND_DURATION, MAX_SOUNDS, PlayerSettings,
+        MAX_SOUND_DURATION, MAX_SOUNDS, PLAY_LATENCY, PlayerSettings,
     },
     image::ImageData,
+    time::Instant,
 };
 
 /// Why a sound did not load, or a player failed.
@@ -77,27 +78,118 @@ impl std::fmt::Display for AudioFailure {
 /// An engine's sounds: one decoded buffer per source, and what they hold.
 #[derive(Default)]
 pub(crate) struct Sounds {
-    /// By source key: loaded (held by the [`Sound`]s over it) or loading.
+    /// By source key.
     sources: HashMap<String, Source>,
-    /// The decoded audio of the buffers loaded.
+    /// The decoded audio on the platform: of the sources loaded and of the
+    /// ones that play to their end.
     decoded: u64,
 }
 
 enum Source {
     Loading(Rc<Pending>),
+    /// Held by the [`Sound`]s over it.
     Loaded(Weak<Buffer>),
+    /// No [`Sound`] is left, and its last play goes on to its end.
+    Ending(Ending),
+}
+
+/// A sound let go while it plays: still on the platform until its last play
+/// ended, a load needs its room ([`Sounds::make_room`]), or it is loaded
+/// again.
+struct Ending {
+    decoded: Decoded,
+    ends: Instant,
+    /// Unloads it at `ends`; cancelled when dropped.
+    _timer: Task<()>,
 }
 
 impl Sounds {
-    /// Sources loaded or loading: what [`MAX_SOUNDS`] counts.
-    fn len(&self) -> usize {
+    /// Sources loaded or loading, which [`MAX_SOUNDS`] bounds with the ones
+    /// `ending`.
+    fn len(&self, ending: bool) -> usize {
         self.sources
             .values()
             .filter(|s| match s {
                 Source::Loading(_) => true,
+                Source::Ending(_) => ending,
                 Source::Loaded(buffer) => buffer.strong_count() > 0,
             })
             .count()
+    }
+
+    /// The sound of `key` if it is on the platform, or the load to wait for.
+    fn existing(
+        &mut self,
+        key: &str,
+        executor: &Rc<Executor>,
+    ) -> Option<Result<Rc<Buffer>, Rc<Pending>>> {
+        match self.sources.get(key)? {
+            Source::Loaded(buffer) => buffer.upgrade().map(Ok),
+            Source::Loading(pending) => Some(Err(pending.clone())),
+            // Held again: its timer goes, and what plays goes on.
+            &Source::Ending(Ending { decoded, ends, .. }) => {
+                let buffer = Rc::new(Buffer {
+                    decoded,
+                    key: key.to_owned(),
+                    ends: Cell::new(Some(ends)),
+                    executor: Rc::downgrade(executor),
+                });
+                let loaded = Source::Loaded(Rc::downgrade(&buffer));
+                self.sources.insert(key.to_owned(), loaded);
+                Some(Ok(buffer))
+            }
+        }
+    }
+
+    /// Takes the sound that ends first among those playing to their end.
+    fn take_ending(&mut self) -> Option<Decoded> {
+        let (key, _) = self
+            .sources
+            .iter()
+            .filter_map(|(key, source)| match source {
+                Source::Ending(ending) => Some((key, ending.ends)),
+                _ => None,
+            })
+            .min_by_key(|(_, ends)| *ends)?;
+        let key = key.clone();
+        self.end(&key)
+    }
+
+    /// Takes the sound of `key` if it plays to its end.
+    fn end(&mut self, key: &str) -> Option<Decoded> {
+        if !matches!(self.sources.get(key), Some(Source::Ending(_))) {
+            return None;
+        }
+        match self.sources.remove(key) {
+            Some(Source::Ending(ending)) => {
+                self.decoded = self.decoded.saturating_sub(ending.decoded.bytes);
+                Some(ending.decoded)
+            }
+            _ => None,
+        }
+    }
+
+    /// Makes room for a sound loading of `bytes` decoded, taking the sounds
+    /// that play to their end as far as needed (they are the caller's to
+    /// unload, in order): nothing holds them, so they never keep a load out.
+    /// `None` when that is not enough; then none is taken.
+    fn make_room(&mut self, bytes: u64) -> Option<Vec<Decoded>> {
+        let ending: u64 = self
+            .sources
+            .values()
+            .map(|source| match source {
+                Source::Ending(ending) => ending.decoded.bytes,
+                _ => 0,
+            })
+            .sum();
+        if self.decoded.saturating_sub(ending).saturating_add(bytes) > MAX_DECODED_BYTES {
+            return None;
+        }
+        let mut taken = Vec::new();
+        while self.decoded + bytes > MAX_DECODED_BYTES || self.len(true) > MAX_SOUNDS {
+            taken.push(self.take_ending()?);
+        }
+        Some(taken)
     }
 }
 
@@ -117,12 +209,30 @@ impl Pending {
     }
 }
 
-/// One decoded sound on the platform; unloaded with the last [`Sound`].
-struct Buffer {
+/// A sound's decoded audio on the platform.
+#[derive(Clone, Copy)]
+struct Decoded {
     id: u32,
-    key: String,
     duration: Duration,
     bytes: u64,
+}
+
+impl Decoded {
+    fn unload(self, executor: &Executor) {
+        executor.act(Action::Audio(AudioAction::Command(AudioCommand::Unload {
+            id: self.id,
+        })));
+    }
+}
+
+/// One decoded sound, held by the [`Sound`]s over it. When the last goes it
+/// is unloaded, at once if nothing plays, else when its last play ended
+/// ([`Ending`]).
+struct Buffer {
+    decoded: Decoded,
+    key: String,
+    /// When its last play ended, if it was not stopped since.
+    ends: Cell<Option<Instant>>,
     executor: Weak<Executor>,
 }
 
@@ -131,17 +241,47 @@ impl Drop for Buffer {
         let Some(executor) = self.executor.upgrade() else {
             return;
         };
+        let ends = self.ends.get().filter(|ends| *ends > crate::time::now());
+        let known = matches!(
+            executor.sounds.borrow().sources.get(&self.key),
+            Some(Source::Loaded(_))
+        );
+        if let Some(ends) = ends
+            && known
         {
-            let mut sounds = executor.sounds.borrow_mut();
-            sounds.decoded = sounds.decoded.saturating_sub(self.bytes);
-            if matches!(sounds.sources.get(&self.key), Some(Source::Loaded(_))) {
-                sounds.sources.remove(&self.key);
+            let timer = end_at(&executor, self.key.clone(), ends);
+            executor.sounds.borrow_mut().sources.insert(
+                self.key.clone(),
+                Source::Ending(Ending {
+                    decoded: self.decoded,
+                    ends,
+                    _timer: timer,
+                }),
+            );
+            return;
+        }
+        let mut sounds = executor.sounds.borrow_mut();
+        sounds.decoded = sounds.decoded.saturating_sub(self.decoded.bytes);
+        if known {
+            sounds.sources.remove(&self.key);
+        }
+        drop(sounds);
+        self.decoded.unload(&executor);
+    }
+}
+
+/// Unloads the sound of `key` at `ends` if it still plays to its end then.
+fn end_at(executor: &Rc<Executor>, key: String, ends: Instant) -> Task<()> {
+    let weak = Rc::downgrade(executor);
+    super::task::spawn_scoped(executor, async move {
+        super::timer_until(ends).await;
+        if let Some(executor) = weak.upgrade() {
+            let ended = executor.sounds.borrow_mut().end(&key);
+            if let Some(decoded) = ended {
+                decoded.unload(&executor);
             }
         }
-        executor.act(Action::Audio(AudioAction::Command(AudioCommand::Unload {
-            id: self.id,
-        })));
-    }
+    })
 }
 
 /// Whether sound plays here (TS: `Sound.available()`): the platform plays
@@ -274,17 +414,14 @@ pub async fn load_sound(src: impl Into<SoundSource>) -> Result<Sound, AudioFailu
     let src = src.as_str();
     let key = location.key();
     // Loaded or loading already: share it.
-    let existing = match executor.sounds.borrow().sources.get(&key) {
-        Some(Source::Loaded(buffer)) => buffer.upgrade().map(Ok),
-        Some(Source::Loading(pending)) => Some(Err(pending.clone())),
-        None => None,
-    };
+    let existing = executor.sounds.borrow_mut().existing(&key, &executor);
     match existing {
         Some(Ok(buffer)) => return Ok(Sound::new(buffer)),
         Some(Err(pending)) => return wait(&pending).await.map(Sound::new),
         None => {}
     }
-    if executor.sounds.borrow().len() >= MAX_SOUNDS {
+    // The ones that only play to their end give way once this one decoded.
+    if executor.sounds.borrow().len(false) >= MAX_SOUNDS {
         return Err(AudioFailure::new(
             AudioError::QuotaExceeded,
             format!("an app loads at most {MAX_SOUNDS} sounds at once"),
@@ -534,9 +671,8 @@ async fn decode(
                     ),
                 ));
             }
-            let mut sounds = executor.sounds.borrow_mut();
-            if sounds.decoded + bytes > MAX_DECODED_BYTES {
-                drop(sounds);
+            let room = executor.sounds.borrow_mut().make_room(bytes);
+            let Some(ending) = room else {
                 unload();
                 return Err(AudioFailure::new(
                     AudioError::QuotaExceeded,
@@ -544,13 +680,19 @@ async fn decode(
                         "the sounds loaded would take more than {MAX_DECODED_BYTES} bytes decoded"
                     ),
                 ));
+            };
+            for decoded in ending {
+                decoded.unload(executor);
             }
-            sounds.decoded += bytes;
+            executor.sounds.borrow_mut().decoded += bytes;
             Ok(Rc::new(Buffer {
-                id,
+                decoded: Decoded {
+                    id,
+                    duration,
+                    bytes,
+                },
                 key,
-                duration,
-                bytes,
+                ends: Cell::new(None),
                 executor: Rc::downgrade(executor),
             }))
         }
@@ -617,8 +759,9 @@ async fn read(location: Location) -> Result<ImageData, AudioFailure> {
 }
 
 /// A sound loaded into memory ([`load_sound`]): play it any number of
-/// times, overlapping. Its decoded audio is freed with the last `Sound`
-/// over its source.
+/// times, overlapping. With the last `Sound` over its source its decoded
+/// audio is freed, once its plays ended: call [`Sound::stop`] first to end
+/// them.
 #[derive(Clone)]
 pub struct Sound {
     buffer: Rc<Buffer>,
@@ -627,8 +770,8 @@ pub struct Sound {
 impl std::fmt::Debug for Sound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sound")
-            .field("id", &self.buffer.id)
-            .field("duration", &self.buffer.duration)
+            .field("id", &self.buffer.decoded.id)
+            .field("duration", &self.buffer.decoded.duration)
             .finish()
     }
 }
@@ -640,7 +783,7 @@ impl Sound {
 
     /// How long it plays.
     pub fn duration(&self) -> Duration {
-        self.buffer.duration
+        self.buffer.decoded.duration
     }
 
     /// Plays it over the voices playing, at `volume` (0 to 1) and `rate`
@@ -657,8 +800,16 @@ impl Sound {
         } else {
             rate.clamp(0.5, 2.0)
         };
+        // A platform that does not know its length says 0.
+        let length = match self.duration() {
+            Duration::ZERO => MAX_SOUND_DURATION,
+            length => length,
+        };
+        let ends = crate::time::now() + length.div_f32(rate) + PLAY_LATENCY;
+        // One at a slower rate may still play after it.
+        self.buffer.ends.set(self.buffer.ends.get().max(Some(ends)));
         self.act(AudioCommand::Play {
-            id: self.buffer.id,
+            id: self.buffer.decoded.id,
             volume,
             rate,
         });
@@ -666,12 +817,62 @@ impl Sound {
 
     /// Stops every voice of it.
     pub fn stop(&self) {
-        self.act(AudioCommand::Stop { id: self.buffer.id });
+        self.buffer.ends.set(None);
+        self.act(AudioCommand::Stop {
+            id: self.buffer.decoded.id,
+        });
+    }
+
+    /// Lets it go for JS's `dispose()`: with the last `Sound` over its
+    /// source its plays end now.
+    pub(crate) fn dispose(self) {
+        if Rc::strong_count(&self.buffer) == 1 {
+            self.buffer.ends.set(None);
+        }
+    }
+
+    /// Lets it go, its plays under way going on; what ends them after.
+    pub(crate) fn release(self) -> Released {
+        Released {
+            id: self.buffer.decoded.id,
+            key: self.buffer.key.clone(),
+            executor: self.buffer.executor.clone(),
+        }
     }
 
     fn act(&self, command: AudioCommand) {
         if let Some(executor) = self.buffer.executor.upgrade() {
             executor.act(Action::Audio(AudioAction::Command(command)));
+        }
+    }
+}
+
+/// A [`Sound`] let go by its owner whose JS object lives on
+/// ([`Sound::release`]).
+pub(crate) struct Released {
+    id: u32,
+    key: String,
+    executor: Weak<Executor>,
+}
+
+impl Released {
+    /// Ends the plays that go on since it was let go, unless another
+    /// [`Sound`] took its source up.
+    pub(crate) fn stop(&self) {
+        let Some(executor) = self.executor.upgrade() else {
+            return;
+        };
+        let ended = {
+            let mut sounds = executor.sounds.borrow_mut();
+            match sounds.sources.get(&self.key) {
+                Some(Source::Ending(ending)) if ending.decoded.id == self.id => {
+                    sounds.end(&self.key)
+                }
+                _ => None,
+            }
+        };
+        if let Some(decoded) = ended {
+            decoded.unload(&executor);
         }
     }
 }

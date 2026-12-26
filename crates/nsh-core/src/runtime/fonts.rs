@@ -64,8 +64,8 @@ impl Fonts {
     /// with an `Error` when the URL does not load or the data is no font.
     pub(crate) fn register_font(source: FontSource) -> Result<Later<RegisteredFont>, JsError> {
         Ok(Later::new(async move {
-            let data = match source {
-                FontSource::Data(data) => data,
+            let (url, data) = match source {
+                FontSource::Data(data) => (None, data),
                 FontSource::Url(url) => {
                     // A WOFF font's decoder, in a runtime that loads it when a
                     // font first needs it, downloads along with the font
@@ -95,12 +95,15 @@ impl Fonts {
                             response.status()
                         )));
                     }
-                    response.body
+                    (Some(url), response.body)
                 }
             };
             let family = crate::prelude::register_font(data)
                 .await
-                .map_err(|e| JsError::Error(format!("registerFont: {e}")))?;
+                .map_err(|e| match url {
+                    Some(url) => JsError::Error(format!("registerFont: {url}: {e}")),
+                    None => JsError::Error(format!("registerFont: {e}")),
+                })?;
             Ok(RegisteredFont { family })
         }))
     }
@@ -342,6 +345,36 @@ mod tests {
         };
         assert!(error.contains("WOFF decoder"), "{error}");
         assert_eq!(asked(), 1);
+        woff::reset_for_test(Some(woff::decode), None);
+    }
+
+    #[test]
+    fn an_empty_font_url_names_the_url_and_reports_empty_data() {
+        let (mut c, fetches) = register_font_url("asset:/Empty.ttf");
+        answer(&mut c, fetches[0], 200, b"");
+        let Some(Err(error)) = settled(&mut c) else {
+            panic!("empty font must reject")
+        };
+        assert!(
+            error.contains("registerFont: asset:/Empty.ttf:")
+                && error.contains("empty")
+                && error.contains("0 bytes"),
+            "{error}"
+        );
+        woff::reset_for_test(Some(woff::decode), None);
+    }
+
+    #[test]
+    fn an_invalid_font_url_names_the_url() {
+        let (mut c, fetches) = register_font_url("asset:/Broken.ttf");
+        answer(&mut c, fetches[0], 200, b"not a font");
+        let Some(Err(error)) = settled(&mut c) else {
+            panic!("invalid font must reject")
+        };
+        assert!(
+            error.contains("registerFont: asset:/Broken.ttf:") && error.contains("not a font"),
+            "{error}"
+        );
         woff::reset_for_test(Some(woff::decode), None);
     }
 }

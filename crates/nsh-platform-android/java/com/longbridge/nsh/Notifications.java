@@ -170,7 +170,7 @@ final class Notifications {
      */
     static void handleIntent(Context context, Intent intent) {
         if (intent == null) return;
-        String id = intent.getStringExtra(EXTRA);
+        String id = stringExtra(intent, EXTRA);
         if (id == null) {
             foreign(intent);
             return;
@@ -179,11 +179,25 @@ final class Notifications {
         if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         // Once: an activity recreated with the same intent has not been pressed again.
         intent.removeExtra(EXTRA);
-        String action = intent.getStringExtra(ACTION_EXTRA);
+        String action = stringExtra(intent, ACTION_EXTRA);
         intent.removeExtra(ACTION_EXTRA);
         // The system removes a notification that was pressed itself (`setAutoCancel`), not one whose button was.
         if (action != null) manager(context).cancel(id, NOTIFICATION_ID);
         pressed(id, action);
+    }
+
+    /**
+     * The extra {@code name} of {@code intent}, null for none or one that cannot be read. The activity is exported, so
+     * any app makes its intents, and reading one extra may unpack them all: a class this process does not have throws,
+     * lists nested deep enough overflow the stack, and a length made up asks for more memory than there is.
+     */
+    private static String stringExtra(Intent intent, String name) {
+        try {
+            return intent.getStringExtra(name);
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            Log.w(TAG, "cannot read the extras of the activity's intent", e);
+            return null;
+        }
     }
 
     /**
@@ -193,56 +207,51 @@ final class Notifications {
      */
     private static void foreign(Intent intent) {
         if (!foreignHandled.add(intent)) return;
-        Bundle extras;
-        Set<String> keys;
+        String json;
         try {
-            extras = intent.getExtras();
-            keys = extras == null ? null : extras.keySet();
-        } catch (RuntimeException e) {
-            // A value of a class this process cannot load fails the whole bundle on older Android versions.
+            Bundle extras = intent.getExtras();
+            Set<String> keys = extras == null ? null : extras.keySet();
+            if (!ForeignIntents.isPress(intent.getAction(), intent.getFlags(), keys)) return;
+            json = ForeignIntents.json(extras, Notifications::plain);
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            // As in `stringExtra`: a value of a class this process cannot load fails the whole bundle on older Android
+            // versions.
             Log.w(TAG, "cannot read the extras of the activity's intent", e);
             return;
         }
-        if (!ForeignIntents.isPress(intent.getAction(), intent.getFlags(), keys)) return;
         String action = intent.getAction();
         String data = intent.getDataString();
-        nativeForeignPressed(ForeignIntents.json(plain(extras)), action == null ? "" : action, data == null ? "" : data);
+        nativeForeignPressed(json, action == null ? "" : action, data == null ? "" : data);
     }
 
     /**
-     * {@code extras} as plain Java values for {@link ForeignIntents#json}, without NSH's own: bundles as maps,
-     * parcelable arrays and lists as lists. A value that cannot be read is {@code null}.
+     * {@code value} for {@link ForeignIntents#json}: a bundle as a map of its values, without NSH's own, any other as it
+     * is. A value that cannot be read is {@code null}.
      */
     @SuppressWarnings("deprecation")
-    private static Map<String, Object> plain(Bundle extras) {
+    private static Object plain(Object value) {
+        if (!(value instanceof Bundle)) return value;
+        Bundle extras = (Bundle) value;
+        Set<String> keys;
+        try {
+            keys = extras.keySet();
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            Log.w(TAG, "cannot read a bundle in the extras of the activity's intent", e);
+            return null;
+        }
         Map<String, Object> map = new LinkedHashMap<>();
-        for (String key : extras.keySet()) {
+        for (String key : keys) {
             if (key == null || ForeignIntents.own(key)) continue;
-            Object value;
+            Object item;
             try {
-                value = extras.get(key);
-            } catch (RuntimeException e) {
+                item = extras.get(key);
+            } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
                 Log.w(TAG, "cannot read the extra " + key + " of the activity's intent", e);
-                value = null;
+                item = null;
             }
-            map.put(key, plainValue(value));
+            map.put(key, item);
         }
         return map;
-    }
-
-    private static Object plainValue(Object value) {
-        if (value instanceof Bundle) return plain((Bundle) value);
-        if (value instanceof Object[]) {
-            List<Object> list = new ArrayList<>();
-            for (Object item : (Object[]) value) list.add(plainValue(item));
-            return list;
-        }
-        if (value instanceof List) {
-            List<Object> list = new ArrayList<>();
-            for (Object item : (List<?>) value) list.add(plainValue(item));
-            return list;
-        }
-        return value;
     }
 
     /** The extras ({@code extras}, JSON), action and data URI ({@code ""} for none) of a press. UI thread. */

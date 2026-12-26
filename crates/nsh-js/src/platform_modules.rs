@@ -581,7 +581,8 @@ unsafe extern "C" fn gpu_view(
 }
 
 /// The strings of array `spec[key]`; `None` (an exception pending) when
-/// the array's length throws or is longer than [`dom::MAX_ARRAY_ITEMS`].
+/// reading the array or an item throws, or it is longer than
+/// [`dom::MAX_ARRAY_ITEMS`].
 fn names(cx: *mut JsContext, spec: JsValue, key: &CStr) -> Option<Vec<String>> {
     let mut out = Vec::new();
     // SAFETY: reads of live values; every value got is freed.
@@ -601,14 +602,17 @@ fn names(cx: *mut JsContext, spec: JsValue, key: &CStr) -> Option<Vec<String>> {
             };
             for i in 0..len {
                 let v = qjs::JS_GetPropertyUint32(cx, list, i);
-                if qjs::JS_IsException(v) {
+                let s = if qjs::JS_IsException(v) {
+                    None
+                } else {
+                    dom::string_arg(cx, v)
+                };
+                qjs::JS_FreeValue(cx, v);
+                let Some(s) = s else {
                     qjs::JS_FreeValue(cx, list);
                     return None;
-                }
-                if let Some(s) = dom::string_arg(cx, v) {
-                    out.push(s);
-                }
-                qjs::JS_FreeValue(cx, v);
+                };
+                out.push(s);
             }
         }
         qjs::JS_FreeValue(cx, list);
@@ -716,6 +720,9 @@ unsafe extern "C" fn native_event(
         let Some(handler) = handler else {
             return qjs::JS_EXCEPTION;
         };
+        if qjs::JS_IsException(handler) {
+            return handler;
+        }
         if !qjs::JS_IsFunction(cx, handler) {
             qjs::JS_FreeValue(cx, handler);
             return UNDEFINED;
@@ -789,7 +796,7 @@ pub(crate) const NATIVE_EXPORTS: &[Item] = &[
         "gpuView",
         Export::Function(gpu_view, 2),
         Ts::function(
-            "A component for the GPU views drawn by the renderer a UI set registered as\n`name` (Rust `gpu_renderer(\"gallery/scene\", …)` of `nsh-gpu` in the app's\n`#[native_module]` function): its renderer draws the box with the GPU on a\nthread of its own, every frame it needs, under the view's children. It\ntakes every prop of a `View`, its own props `P` (sent to the renderer;\nan animated value reaches it on every frame it changes, without JS) and\nhandlers of the events `E` it emits. Where nothing is registered under\n`name`, or the device has no GPU, it draws nothing of its own.",
+            "A component for the GPU views drawn by the renderer a UI set registered as\n`name` (Rust `gpu_renderer(\"gallery/scene\", …)` of `nsh-gpu` in the app's\n`#[native_module]` function): its renderer draws the box with the GPU on a\nthread of its own, every frame it needs, under the view's children. It\ntakes every prop of a `View`, its own props `P` (sent to the renderer;\nan animated value reaches it on every frame it changes, without JS) and\nhandlers of the events `E` it emits. Where nothing is registered under\n`name`, or the device has no GPU, it draws nothing of its own.\nUse `onError` to show a fallback.",
             &[
                 "<P extends object = {}, E extends object = {}>(name: string, spec: NativeComponentSpec<P, E>): (props: GpuViewProps<P, E>) => JSX.Element",
             ],
@@ -819,8 +826,15 @@ export type NativeComponentProps<P, E> = Omit<ViewProps, "children" | "ref"> & {
 /** The props of a GPU view (`gpuView`): a view's, with its children over
  * what the renderer draws, the renderer's own props `P` (numbers and
  * colors may be animated values, which reach it without JS) and handlers
- * of its events `E`. */
-export type GpuViewProps<P, E> = Omit<ViewProps, "ref"> & { ref?: ViewRef | ((node: ViewRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E>;
+ * of its events `E`. A renderer's own `onError` prop or event takes
+ * precedence over the framework handler. */
+export type GpuViewProps<P, E> = Omit<ViewProps, "ref"> & { ref?: ViewRef | ((node: ViewRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E> & Omit<{
+  /** No renderer was registered under this name, the GPU could not start,
+   * or the renderer panicked on a native platform. Losing a running device
+   * does not trigger this callback. GPUI does not draw GPU views or report
+   * rendering errors. */
+  onError?: (e: { message: string }) => void;
+}, keyof P | keyof NativeEventHandlers<E>>;
 
 /** What a native component takes and emits. */
 export interface NativeComponentSpec<P, E> {
@@ -831,3 +845,75 @@ export interface NativeComponentSpec<P, E> {
   events?: readonly (keyof E & string)[];
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use crate::Host;
+
+    /// What reading a native component's spec throws reaches the app.
+    #[test]
+    fn a_throwing_component_spec_reaches_the_app() {
+        Host::new()
+            .unwrap()
+            .eval_source(
+                r#"
+                import { mount, nativeComponent } from "nsh";
+                const fail = { get() { throw new Error("boom"); } };
+                const item = Object.defineProperty(["a"], 1, fail);
+                for (const spec of [
+                    Object.defineProperty({}, "props", fail),
+                    Object.defineProperty({}, "events", fail),
+                    { props: item },
+                    { events: [{ toString: fail.get }] },
+                ]) {
+                    let caught = "nothing";
+                    try { mount(() => nativeComponent("Probe", spec)({})); } catch (e) { caught = e; }
+                    if (caught?.message !== "boom") throw new Error(String(caught));
+                }
+                "#,
+            )
+            .unwrap();
+    }
+
+    /// What reading a native component's handler throws is reported.
+    #[test]
+    fn a_throwing_component_handler_getter_is_reported() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nsh_core::{EventKind, EventPayload, Op};
+
+        let mut host = Host::new().unwrap();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        host.set_error_handler(Box::new(move |e| seen.borrow_mut().push(e.message.clone())));
+        host.eval_source(
+            r#"
+            import { mount, nativeComponent } from "nsh";
+            const Probe = nativeComponent("Probe", { events: ["ready"] });
+            mount(() => Probe({ get onReady() { throw new Error("boom"); } }));
+            "#,
+        )
+        .unwrap();
+        let id = host
+            .take_ops()
+            .ops
+            .into_iter()
+            .find_map(|op| match op {
+                Op::Listen { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        host.dispatch_event(
+            id,
+            EventKind::NativeEvent,
+            &EventPayload::Native {
+                name: "ready".into(),
+                data: serde_json::Value::Null,
+            },
+        );
+        let errors = errors.borrow();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("boom"), "{errors:?}");
+        assert!(!host.has_exception());
+    }
+}

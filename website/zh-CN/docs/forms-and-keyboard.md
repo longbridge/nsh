@@ -416,7 +416,7 @@ pub fn sign_in() -> impl IntoElement {
 | `focus()` | `focus()` | 让输入框获得焦点并弹出键盘。 |
 | `blur()` | `blur()` | 让它失去焦点。 |
 | `set_selection(start, end)` | `setSelection(start, end?)` | 选中 `start..end`（UTF-16 码元）；两者相等时为光标（TSX：不传 `end`）。 |
-| `insert_text(text)` | `insertText(text)` | 以用户编辑的方式用 `text` 替换选区：是输入框撤销历史中的一步，由 `onChange` 报告；目前只在 iOS、macOS、Linux、Windows、Web 和无头测试中生效（[粘贴](#粘贴图片和文件)）。 |
+| `insert_text(text)` | `insertText(text)` | 以用户编辑的方式用 `text` 替换选区：是输入框撤销历史中的一步，由 `onChange` 报告；目前只在 iOS、macOS、Linux、Windows、Android、Web 和无头测试中生效（[粘贴](#粘贴图片和文件)）。 |
 | `commit_composition()` | `commitComposition()` | 像用户确认上屏那样结束输入法的组字，并让组字期间设置的值立即生效（[输入法](#输入法)）。 |
 
 在 macOS、Web 和 Android 上，可按压视图的 ref 的 `focus()` 和 `blur()` 也会像 Tab 一样移动键盘焦点（[键盘焦点](../elements/index.md#键盘焦点)）；在 Android 上，该视图在这次焦点期间可在触摸模式下获得焦点，默认按钮失去焦点后又恢复为触摸中性。
@@ -558,11 +558,11 @@ view()
 
 ## 粘贴图片和文件
 
-粘贴事件（`.on_paste(..)`，TSX 的 `onPaste`）报告用户粘贴了什么，无论来自快捷键、菜单中的“粘贴”，还是键盘插入的图片：`text`、`html`、`files` 和 `uris`。`html` 是带格式的同一内容，即浏览器、办公软件或富文本编辑器复制的 HTML（Linux 和 Web）。`files` 是剪贴板中以数据形式存在的内容，例如截图、从网页或其他应用复制的图片：应用可以上传或显示的 `File`，名为 `image.png`（或其实际类型）。`uris` 是在文件管理器中复制的文件的 `file:` URL，与拖放文件时一样。平台在用户粘贴时读取剪贴板，且只在那时读取。
+粘贴事件（`.on_paste(..)`，TSX 的 `onPaste`）报告用户粘贴了什么，无论来自快捷键、菜单中的“粘贴”，还是键盘插入的图片：`text`、`html`、`files` 和 `uris`。`html` 是带格式的同一内容，即浏览器、办公软件或富文本编辑器复制的 HTML（Linux 和 Web）。`files` 是剪贴板中以数据形式存在的内容，例如截图、从网页或其他应用复制的图片：应用可以上传或显示的 `File`，名为 `image.png`（或其实际类型）。`uris` 是在文件管理器中复制的文件的 `file:` URL，与拖放文件时一样；Android 上复制的文件在 `files` 中，没有 `uris`。平台在用户粘贴时读取剪贴板，且只在那时读取。
 
 输入框照常自己插入粘贴的文本：事件在该文本的 `onChange` 之前到达。图片和文件从不插入，因为输入框只容纳文本。`pasteBehavior` 为 `"report"` 时输入框什么都不插入，由应用决定粘贴的效果：把长文本作为附件发送，或插入整理后的版本。由于系统要求当场作答，输入框根据这个属性立即决定。
 
-这时事件在插入任何内容之前到达，应用可以放行、取消或改写这次粘贴。ref 的 `insertText`（Rust 的 `insert_text`）以用户编辑的方式用放行的文本替换选区：遵守 `maxLength` 与单行规则，由 `onChange` 报告，在 Linux、Windows 和 Web 上是输入框撤销历史中的一步，Ctrl+Z 一次即可撤回。设置新的 `value` 则是替换整段文本。
+这时事件在插入任何内容之前到达，应用可以放行、取消或改写这次粘贴。ref 的 `insertText`（Rust 的 `insert_text`）以用户编辑的方式用放行的文本替换选区：遵守 `maxLength` 与单行规则，由 `onChange` 报告，在 macOS、Linux、Windows、Android 和 Web 上是输入框撤销历史中的一步，撤销一次即可撤回。设置新的 `value` 则是替换整段文本。
 
 在 macOS 上，失去焦点的输入框同样可以插入：文本替换它失焦前的选区，输入框保持失焦。菜单或按钮因此可以向用户刚才编辑的输入框插入内容。单行输入框只在有焦点时保留撤销历史，所以失焦时插入的内容无法在其中撤销。
 

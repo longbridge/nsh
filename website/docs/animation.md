@@ -613,7 +613,7 @@ view()
 | Option | Rust | Description |
 |---|---|---|
 | `inputRange` | the input slice | Increasing input stops. |
-| `outputRange` | the output slice, or `AnimationOutput` | One output per stop: numbers, colors (`"#rrggbb"`, `"rgba(…)"`, named) or angles (`"45deg"`, `"1rad"`). |
+| `outputRange` | the output slice, or `AnimationOutput` | One output per stop: numbers, colors (`"#rrggbb"`, `"rgba(…)"`, named) or angles (`"45deg"`, `"1rad"`). Colors mix with premultiplied alpha, as in CSS: a fade to `"transparent"` keeps its hue. |
 | `extrapolate` | `Interpolation::extrapolate(Extrapolate::Extend)` | Outside the input range: `"clamp"` (default), `"extend"` (continue the end segments) or `"identity"` (pass the input through). |
 | `extrapolateLeft`, `extrapolateRight` | `extrapolate_left`, `extrapolate_right` | The same, for one side. |
 | `easing` | `easing` | Shapes each segment. |
@@ -1091,6 +1091,8 @@ drivers and `Animated` composites play as written.
 When the user asks for less motion (iOS "Reduce Motion", Android "Remove animations"), `reduce_motion()` in Rust and `reduceMotion()` from `nsh` in TSX are `true`, and the `motion-reduce:` / `motion-safe:` Tailwind variants apply.
 
 [Motions](#motion) follow the setting on their own: `play` and `enter` land where the motion ends at once, without moving, and the answer is that it finished (`true`), as for a motion that played. An exit still ends hidden, an entrance still ends at rest. Pass `ignoreReduceMotion: true` (`play_ignoring_reduce_motion` in Rust) for a motion that carries meaning the user needs, such as a progress spinner.
+
+[Layout animations](#layoutanimation) follow it too: views take their new places at once. Only a layout animation on the keyboard's curve (`type: "keyboard"`) still plays, because the system goes on sliding the keyboard in.
 
 Transitions, keyframe animations, animated values, keyframes and composites play as written; use these to choose a calmer alternative:
 

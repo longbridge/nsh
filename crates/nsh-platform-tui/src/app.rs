@@ -367,10 +367,7 @@ impl AppView {
         // An appearance the app before this one left is the host's to it.
         self.environment.color_scheme = self.color_scheme();
         // What the app's images may load (`crate::image`).
-        let access = Arc::new(match &app {
-            App::Js(bundle) => bundle.policy.access(),
-            App::Rust(_) => nsh_engine::Policy::default().access(),
-        });
+        let access = Arc::new(app.access());
         let mut config = EngineConfig::new(app);
         config.viewport = viewport;
         config.environment = self.environment;

@@ -1,6 +1,7 @@
 // The web check of GPU views (`crates/nsh-platform-web/web/gpu-view-browser.test.mjs`): a GPU view whose renderer
 // clears its box to `color`, in a rounded box; a press on it switches the color; its `drawn` events show below it.
 // Below, a renderer that starts to animate while it renders the new color shows the frames it has left.
+// Mount another renderer after a failure to see whether it draws or reports its own error.
 import { gpuView, mount, signal, Text, View } from "nsh";
 // Registers `fixture.fill` and `fixture.settle` (`native/src/lib.rs`).
 import "fixture/native";
@@ -19,6 +20,10 @@ function App() {
   const color = signal("#ff0000");
   const drawn = signal("none");
   const settle = signal("none");
+  const failures = signal<string[]>([]);
+  const fail = (view: string, message: string) => failures.update(messages => [...messages, `${view}: ${message}`]);
+  const more = signal(false);
+  const later = signal("none");
   return (
     <View style={{ flex: 1, padding: 20, backgroundColor: "#ffffff" }}>
       <View testID="press" onPress={() => color.set(color() === "#ff0000" ? "#00ff00" : "#ff0000")}>
@@ -26,16 +31,33 @@ function App() {
           testID="fill"
           color={color()}
           onDrawn={(e) => drawn.set(e.color)}
+          onError={(e) => fail("fill", e.message)}
           style={{ width: 200, height: 100, borderRadius: 24 }}
         />
       </View>
       <Text testID="drawn">{drawn()}</Text>
       <Settle
         color={color()}
+        onError={(e) => fail("settle", e.message)}
         onDrawn={(e) => settle.set(`${e.color} ${e.remaining}`)}
         style={{ width: 200, height: 100 }}
       />
       <Text testID="settle">{settle()}</Text>
+      <Text testID="failures">{failures().join(", ")}</Text>
+      <If when={failures().length > 0}>
+        <Text testID="add" onPress={() => more.set(true)}>
+          Mount another in {color()}
+        </Text>
+      </If>
+      <If when={more()}>
+        <Fill
+          color={color()}
+          onDrawn={(e) => later.set(e.color)}
+          onError={(e) => fail("later", e.message)}
+          style={{ width: 200, height: 100 }}
+        />
+        <Text testID="later">{later()}</Text>
+      </If>
     </View>
   );
 }

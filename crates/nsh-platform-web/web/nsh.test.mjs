@@ -4726,6 +4726,48 @@ test("a paused WebSocket holds its events, in order, until the engine resumes it
   }
 });
 
+test("a WebSocket whose peer keeps sending while the app does not read is closed", async () => {
+  const { player } = fakePlayer();
+  let socket;
+  const saved = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    protocol = "";
+    closed = 0;
+    constructor() { socket = this; }
+    close() { this.closed++; }
+  };
+  const kinds = [];
+  player.wasm.nsh_websocket_event = (id, kind, p, l, code) => {
+    kinds.push(kind === 4 ? `4:${code}` : `${kind}`);
+    if (kinds.length === 1) player.websocketPause(id, true);
+    return -1;
+  };
+  try {
+    player.wasm.nsh_alloc = () => 0;
+    player.wasm.memory.buffer = new ArrayBuffer(16 * 1024 * 1024);
+    for (const [data, count] of [[new ArrayBuffer(8 * 1024 * 1024), 8], ["a".repeat(4 * 1024 * 1024), 8], ["", 262145]]) {
+      kinds.length = 0;
+      player.websocketStart(1, { url: "ws://example.test/", protocols: [] });
+      socket.onopen();
+      let held = 0;
+      while (socket.onmessage && held <= count) { socket.onmessage({ data }); held++; }
+      assert.equal(held, count, "messages until the socket closed");
+      assert.equal(socket.closed, 1);
+      assert.equal(player.websockets.get(1).nshHold.events.length, count + 1);
+      // The app reads again: what came first, then the error and the end.
+      player.websocketPause(1, false);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(player.websockets.get(1).nshHold.events.length, 0);
+      assert.deepEqual(kinds.slice(-3), [typeof data === "string" ? "1" : "2", "3", "4:1008"]);
+      assert.equal(kinds.length, count + 2);
+      player.websocketCancel(1);
+    }
+  } finally {
+    clearTimeout(player.timer);
+    globalThis.WebSocket = saved;
+  }
+});
+
 test("an AudioPlayer the user resumes outside the app reports playing", async (t) => {
   const original = globalThis.Audio;
   t.after(() => { globalThis.Audio = original; });
@@ -4879,20 +4921,28 @@ function withCanvases(f) {
   }
 }
 
-test("replacing the renderer on an existing canvas can retry a failed GPU load", (t) => {
+test("one failed GPU load notifies the runtime once and a replacement renderer can retry", async (t) => {
   const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { gpu: {} } });
   t.after(() => {
     if (saved) Object.defineProperty(globalThis, "navigator", saved);
     else delete globalThis.navigator;
   });
-  const { player } = fakePlayer({ sides: { nsh_feature_gpu: {} } });
+  t.mock.method(console, "warn", () => {});
+  const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
+  player.options = { sides: { nsh_feature_gpu: { url: "gpu.wasm", gate: "g" } } };
+  let failures = 0;
+  player.wasm = { nsh_gpu_load_failed() { failures++; } };
   const canvas = {};
-  player.views = new Map([[2, { _id: 2, _gpuCanvas: canvas }]]);
-  const loads = [];
-  player.loadSide = async (gate) => { loads.push(gate); };
+  player.views = new Map([[2, { _gpuCanvas: canvas }], [3, { _gpuCanvas: {} }]]);
   player.op_gpu(["gpu", 2, true]);
-  assert.deepEqual(loads, ["nsh_feature_gpu"]);
+  player.op_gpu(["gpu", 3, true]);
+  await assert.rejects(player.sideLoads.get("nsh_feature_gpu"), /HTTP 503/);
+  assert.equal(failures, 1);
+  player.op_gpu(["gpu", 2, true]);
+  await player.sideLoads.get("nsh_feature_gpu");
+  assert.deepEqual(compiled, ["gpu.wasm", "gpu.wasm"]);
+  assert.deepEqual(gates, ["g"]);
   assert.equal(player.view(2)._gpuCanvas, canvas);
 });
 
@@ -11547,6 +11597,42 @@ test("links and addresses resolve against the site's base where the page names i
   }
 });
 
+test("a link to code has no address in the page", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => fakeElement(tag), activeElement: null, baseURI: "https://a.test/" };
+  try {
+    for (const siteBase of [null, "https://a.test/apps/notes/"]) {
+      const { player } = fakePlayer();
+      Object.assign(player, { views: new Map(), mouseTracked: new Set(), wheelTracked: new Set(), siteBase });
+      player.updateAria = () => {};
+      player.updateTouchAction = () => {};
+      const link = (href) => {
+        const el = fakeElement("div", { class: "nsh-v" });
+        Object.assign(el, { _id: 6, _kind: "view", _events: new Set(["onPress"]), _frame: null });
+        player.views.set(6, el);
+        player.op_vp([, 6, { role: "link", href: "/notes" }]);
+        assert.equal(player.view(6).localName, "a");
+        player.op_vp([, 6, { role: "link", href }]);
+        return player.view(6);
+      };
+      // As the URL parser reads the scheme.
+      for (const href of ["javascript:alert(1)", "JavaScript:alert(1)", " \u0001javascript:alert(1)", "java\nscr\tipt\r:alert(1)"]) {
+        const el = link(href);
+        assert.equal(new URL(href, "https://a.test/").protocol, "javascript:");
+        assert.equal(el.localName, "div", href);
+        assert.equal(el.getAttribute("href"), null, href);
+      }
+      for (const href of ["/javascript:x", "notes?u=javascript:x", "myapp://open", "https://b.test/x", "mailto:a@b.test", "#top"]) {
+        const el = link(href);
+        assert.equal(el.localName, "a", href);
+        assert.equal(el.getAttribute("href"), siteBase ? new URL(href, siteBase).href : href);
+      }
+    }
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 /** An element whose DOM state, as a real one's, is not among its own
  * enumerable keys (`retag` copies those), listeners included; a `style`
  * attribute set as text applies nothing, as under a strict `style-src`;
@@ -12234,8 +12320,10 @@ test("Shift+F10 and the Menu key on a focused link inside a ContextMenu's trigge
 
 test("a web view's relative URL is the site's where the page names its base", () => {
   const savedLocation = globalThis.location;
+  const savedDocument = globalThis.document;
   // Opened at one of the app's routes, below the site's base.
   globalThis.location = { href: "https://a.test/apps/x/a/b", origin: "https://a.test" };
+  globalThis.document = { baseURI: "https://a.test/apps/x/a/b" };
   try {
     const { player } = fakePlayer();
     const frame = fakeElement("iframe");
@@ -12253,9 +12341,20 @@ test("a web view's relative URL is the site's where the page names its base", ()
     player.siteBase = null;
     assert.equal(load("help/index.html"), "help/index.html");
     assert.equal(el._webUrl, "help/index.html");
+    // Web pages of other sites keep their origin; what has the player's origin, or would take it, does not.
+    const keepsOrigin = (url) => { load(url); return frame.getAttribute("sandbox").includes("allow-same-origin"); };
+    for (const base of [null, "https://a.test/apps/x/"]) {
+      player.siteBase = base;
+      assert.equal(keepsOrigin("https://b.test/doc"), true);
+      assert.equal(keepsOrigin("http://a.test/doc"), true);
+      for (const url of ["https://a.test/doc", "/doc", "doc", "about:blank", "about:srcdoc", "data:text/html,a", "blob:https://a.test/1"]) {
+        assert.equal(keepsOrigin(url), false, url);
+      }
+    }
   } finally {
     if (savedLocation === undefined) delete globalThis.location;
     else globalThis.location = savedLocation;
+    globalThis.document = savedDocument;
   }
 });
 

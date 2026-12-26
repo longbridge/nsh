@@ -418,7 +418,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `focusVisible` and treats it as keyboard focus whatever its heuristics say after a click (`focusPressable`), the
   headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. A `blur()` takes the
   focus off its own view only: on a view without the focus it leaves an input editing elsewhere alone; only the
-  root's (`dismiss_keyboard`) ends any editing. Linux grabs the
+  root's (`dismiss_keyboard`) ends any editing. On macOS a web view has the focus while its page does
+  (`native::focused_web`), so its `blur()` takes the keyboard back from the page. Linux grabs the
   stop's widget (`key_focus::focus`), Android requests the native focus on a managed stop
   (`Mounter.focusManaged`, focusable in touch mode for that session), and keeps a request for a view not shown yet (a
   page in the batch that pushes it or under its transition shader, a dialog's content before its window shows) until
@@ -618,10 +619,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   are in the language of the app's text, as NSH's menus on the desktops are (`i18n::text_locale`): the core sends
   `Command::TextLocale` on the root of those surfaces when it changes, and the words of mounted views follow it the
   next time a screen reader reads them.
-  The `increment` / `decrement` actions make an element adjustable whatever its
+  On iOS and Android, the `increment` / `decrement` actions make an element adjustable whatever its
   role: iOS adds the adjustable trait to the traits of its role (`native_view.rs` `traits`), so VoiceOver's swipe up /
-  down performs them (an `image`, `Plot`'s role, stays an image), Android offers scroll forward / backward, Windows
-  makes its range value writable.
+  down performs them (an `image`, `Plot`'s role, stays an image), and Android offers scroll forward / backward.
+  On Windows, either action makes the UI Automation range writable. Screen readers use `RangeValue.SetValue`
+  to request one step in the given direction. The provider accepts changes up to `SmallChange` (one twentieth
+  of the range, allowing for rounding) and rejects larger jumps. The app chooses the actual step size.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
   listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after modals, the top
@@ -829,7 +832,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   and the line rules applied, `onChangeText` reporting it, no key, and a step of the platform's undo history, which a
   new value is not. Linux: the editors' `delete-from-cursor` / `insert-at-cursor` signals (`GtkText`; inserting
   from outside an edit would clear its history) or one user action on the `GtkTextBuffer`; web: `execCommand("insertText")`;
-  Android: `Editable.replace` on the selection (filters such as `maxLength` apply); headless: at the end, as a paste; Windows and GPUI insert nothing yet and log a warning.
+  Android: `Editable.replace` on the selection (filters such as `maxLength` apply); Windows: the edit control's replacement of its selection, one step of its undo; headless: at the end, as a paste; GPUI inserts nothing yet and logs a warning.
   During an input method's composition Linux and the web insert nothing and log a warning. With `"insert"` the
   input has inserted the paste already, so an `insertText` from `onPaste` inserts it a second time. Where Paste is offered, it is offered for images and files too while
   the app listens. iOS: `Field` / `Area` override `paste:` (`system::pasted`: strings, `IMAGE_TYPES` data else

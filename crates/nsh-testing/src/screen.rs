@@ -27,6 +27,18 @@ use crate::selector::{Matcher, Selector, TextMatch};
 /// The surface's root view: every app view hangs below it.
 const ROOT: NodeId = 1;
 
+/// Whether an area that clips cuts part of `view` off. Up to 0.01 points over
+/// its edge is float rounding, not a cut: a platform's pixels are not whole
+/// points (2.625 to a point on many phones), and an edge computed from an
+/// origin and a size is off in its last digits.
+pub(crate) fn cuts(clip: &Bounds<Points>, view: &Bounds<Points>) -> bool {
+    const TOLERANCE: Points = Points(0.01);
+    view.left() < clip.left() - TOLERANCE
+        || view.top() < clip.top() - TOLERANCE
+        || view.right() > clip.right() + TOLERANCE
+        || view.bottom() > clip.bottom() + TOLERANCE
+}
+
 /// The UTF-16 offset of byte `at` of `text`.
 fn utf16_at(text: &str, at: usize) -> u32 {
     text[..at].encode_utf16().count() as u32
@@ -576,6 +588,14 @@ struct Span {
     end: u32,
 }
 
+/// Selectors and text queries follow transforms. Keyboard focus, like
+/// the desktop platforms' Tab order, follows layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Geometry {
+    Drawn,
+    Layout,
+}
+
 /// Where the views around a view let it show, in the root's points.
 #[derive(Debug, Clone, Copy)]
 enum Clip {
@@ -588,10 +608,11 @@ enum Clip {
 
 impl Clip {
     fn shows(self, bounds: &Bounds<Points>) -> bool {
-        match self {
-            Clip::All => true,
-            Clip::Within(clip) => clip.intersects(bounds),
-        }
+        !bounds.is_empty()
+            && match self {
+                Clip::All => true,
+                Clip::Within(clip) => !clip.is_empty() && clip.intersects(bounds),
+            }
     }
 
     fn within(self, bounds: Bounds<Points>) -> Clip {
@@ -1560,7 +1581,7 @@ impl Screen {
         let mut clipped = false;
         let mut parent = node.parent;
         while let Some(p) = by_id.get(&parent) {
-            if (p.clips || p.scroll.is_some()) && p.bounds.intersect(&node.bounds) != node.bounds {
+            if (p.clips || p.scroll.is_some()) && cuts(&p.bounds, &node.bounds) {
                 clipped = true;
                 break;
             }
@@ -1877,12 +1898,12 @@ impl Screen {
     /// The views of [`Screen::attached`] a user sees, in tree order: those
     /// with an area that no view around them hides (`visibility: hidden`)
     /// or clips away (`overflow: hidden`, a scroll view the user cannot
-    /// scroll, the window), transforms aside. A scroll view the user can
+    /// scroll, the window) in `geometry`. A scroll view the user can
     /// scroll shows all of its content: it scrolls into view. The views a
     /// platform places show where it puts them: modals over the window,
     /// screens in their stack, header items, input accessories and
     /// overlays shown beyond their window anywhere.
-    fn shown(&self) -> Vec<NodeId> {
+    fn shown(&self, geometry: Geometry) -> Vec<NodeId> {
         let mut out = Vec::new();
         let window = self.viewport.map_or(Clip::All, |size| {
             Clip::Within(Bounds::new(Point::default(), size))
@@ -1890,8 +1911,11 @@ impl Screen {
         // A view, the origin of its parent's content and its clip in the
         // root's points, whether a view around it is hidden, whether its
         // parent shows, and whether it is in a window of the app's own.
-        let mut stack = vec![(ROOT, Point::default(), window, false, true, false)];
-        while let Some((id, origin, clip, hidden, parent_shown, own)) = stack.pop() {
+        // Keep just the transforms on the current path. Siblings share
+        // their parents' matrices, and an untransformed tree needs none.
+        let mut transforms = Vec::new();
+        let mut stack = vec![(ROOT, Point::default(), window, false, true, false, 0..0)];
+        while let Some((id, origin, clip, hidden, parent_shown, own, mut path)) = stack.pop() {
             if self.closed.contains(&id) || self.hidden_windows.contains(&id) {
                 continue;
             }
@@ -1914,6 +1938,7 @@ impl Screen {
                 let clip = self.window_sizes.get(&window_id).map_or(window, |size| {
                     Clip::Within(Bounds::new(Point::default(), *size))
                 });
+                path.start = path.end;
                 (Point::default(), clip)
             } else if view.beyond_root {
                 // Shown in a popup window of its own past its window's
@@ -1923,10 +1948,30 @@ impl Screen {
             } else {
                 (origin, clip)
             };
-            let bounds = Bounds::new(
+            let frame = Bounds::new(
                 origin + view.frame.origin + self.sticky_shift_of(id),
                 view.frame.size,
             );
+            transforms.truncate(path.end);
+            if geometry == Geometry::Drawn
+                && let Some(matrix) = Self::transform(view)
+            {
+                transforms.push((frame.origin, matrix));
+                path.end += 1;
+            }
+            // Children still start at the layout origin. Project the four
+            // corners through all transforms before taking their bounds.
+            let bounds = if path.is_empty() || frame.is_empty() {
+                frame
+            } else {
+                Self::projected_bounds(frame, |mut p| {
+                    for (origin, matrix) in transforms[path.clone()].iter().rev() {
+                        p = *origin + project(matrix, p - *origin)?;
+                    }
+                    Some(p)
+                })
+                .unwrap_or_default()
+            };
             let placed = matches!(
                 view.kind,
                 Some(
@@ -1940,7 +1985,7 @@ impl Screen {
                 // Where its text view is.
                 parent_shown
             } else {
-                !hidden && (placed || (!bounds.is_empty() && clip.shows(&bounds)))
+                !hidden && (placed || clip.shows(&bounds))
             };
             if id != ROOT && shows && self.on_screen(own) {
                 out.push(id);
@@ -1953,7 +1998,7 @@ impl Screen {
             } else {
                 clip
             };
-            let mut content = bounds.origin;
+            let mut content = frame.origin;
             if let Some(scroll) = &view.scroll {
                 content -= Point::new(scroll.x, scroll.y);
                 inner = if scroll.locked {
@@ -1963,6 +2008,9 @@ impl Screen {
                     // its start along its axis: lists park the cells they do
                     // not use there. Across it nothing is clipped (the
                     // headless text engine puts inline views on one line).
+                    // The scroll axis and its start are in the scroll
+                    // view's own space, even when the view is turned.
+                    path.start = path.end;
                     let far = Points(f32::MAX / 4.0);
                     let start = if scroll.horizontal {
                         Point::new(content.x, -far)
@@ -1979,12 +2027,17 @@ impl Screen {
             } else if view.clips && id != ROOT {
                 inner = inner.within(bounds);
             }
-            stack.extend(
-                self.reading_children(id)
-                    .into_iter()
-                    .rev()
-                    .map(|child| (child, content, inner, hidden, shows || id == ROOT, own)),
-            );
+            stack.extend(self.reading_children(id).into_iter().rev().map(|child| {
+                (
+                    child,
+                    content,
+                    inner,
+                    hidden,
+                    shows || id == ROOT,
+                    own,
+                    path.clone(),
+                )
+            }));
         }
         out
     }
@@ -2642,7 +2695,7 @@ impl Screen {
     /// The views on screen in the order a user's eyes find them: the
     /// topmost modal's first (the last presented), then the rest.
     fn by_layer(&self) -> Vec<NodeId> {
-        let attached = self.shown();
+        let attached = self.shown(Geometry::Drawn);
         let Some(&top) = self.modals_among(&attached).last() else {
             return attached;
         };
@@ -2717,7 +2770,7 @@ impl Screen {
     /// The texts on screen, in tree order (a scroll view's content in
     /// screen order).
     pub fn texts(&self) -> Vec<&str> {
-        self.shown()
+        self.shown(Geometry::Drawn)
             .into_iter()
             .filter_map(|id| self.nodes.get(&id)?.text.as_deref())
             .collect()
@@ -2756,7 +2809,7 @@ impl Screen {
     /// part of it.
     pub fn match_texts(&self, selector: &str) -> Result<Vec<String>, String> {
         let selector = Selector::parse(selector)?;
-        let shown: HashSet<NodeId> = self.shown().into_iter().collect();
+        let shown: HashSet<NodeId> = self.shown(Geometry::Drawn).into_iter().collect();
         Ok(self
             .resolve(&selector)
             .into_iter()
@@ -3919,15 +3972,15 @@ impl Screen {
         Some(Bounds::new(origin, view.frame.size))
     }
 
-    /// View `id`'s transform as the platforms draw it: its `transform`,
+    /// The view's transform as the platforms draw it: its `transform`,
     /// the entries native animations drive at their value now, around its
     /// `transformOrigin`, as a row-vector matrix about its top left corner.
     /// `None` without one.
-    fn transform(&self, id: NodeId) -> Option<nsh_core::Matrix> {
-        let view = self.nodes.get(&id)?;
-        let animated = view.animated_transform.iter().any(Option::is_some);
+    fn transform(view: &View) -> Option<nsh_core::Matrix> {
         let t = &view.transform;
-        if t.ops().is_empty() || (!animated && t.is_identity()) {
+        if t.ops().is_empty()
+            || (t.is_identity() && view.animated_transform.iter().all(Option::is_none))
+        {
             return None;
         }
         let m = t.matrix(|i| view.animated_transform.get(i).copied().flatten());
@@ -3958,7 +4011,7 @@ impl Screen {
         {
             local += Point::new(scroll.x, scroll.y);
         }
-        match self.transform(child) {
+        match Self::transform(view) {
             Some(m) => unproject(&m, local),
             None => Some(local),
         }
@@ -3989,7 +4042,7 @@ impl Screen {
             return self.point_in_root(text, p);
         }
         let view = self.nodes.get(&id)?;
-        let mut at = match self.transform(id) {
+        let mut at = match Self::transform(view) {
             Some(m) => project(&m, p)?,
             None => p,
         };
@@ -4027,14 +4080,22 @@ impl Screen {
             return self.drawn_bounds_in_root(text);
         }
         let size = self.nodes.get(&id)?.frame.size;
-        let local = Bounds::new(Point::default(), size);
+        Self::projected_bounds(Bounds::new(Point::default(), size), |p| {
+            self.point_in_root(id, p)
+        })
+    }
+
+    fn projected_bounds(
+        local: Bounds<Points>,
+        project: impl Fn(Point<Points>) -> Option<Point<Points>>,
+    ) -> Option<Bounds<Points>> {
         let corners = [
             local.origin,
             local.top_right(),
             local.bottom_right(),
             local.bottom_left(),
         ]
-        .map(|corner| self.point_in_root(id, corner));
+        .map(project);
         let mut corners = corners.into_iter();
         let first = corners.next()??;
         let (mut min, mut max) = (first, first);
@@ -4216,6 +4277,18 @@ impl Screen {
         targets
     }
 
+    /// The control a click of a mouse button other than the primary one on
+    /// `id` is for: the nearest view from `id` up that hears such a click,
+    /// else a press, as [`Screen::pressable`] finds a press's.
+    pub(crate) fn button_target(&self, id: NodeId) -> NodeId {
+        let nearest = |kinds: &[EventKind]| {
+            self.up_to(id, |v| kinds.iter().any(|&kind| v.events.contains(kind)))
+        };
+        nearest(&[EventKind::MouseUp, EventKind::AuxClick])
+            .or_else(|| nearest(&[EventKind::Press]))
+            .unwrap_or(id)
+    }
+
     /// The app's keyboard shortcuts (`nsh/keymap`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn keymap(&self) -> Option<&nsh_core::keymap::Keymap> {
@@ -4265,16 +4338,16 @@ impl Screen {
     }
 
     /// Whether `id` or an enabled view around it captures `stroke`
-    /// (`capture_keys`), as the platform's capture policy reads it off the
+    /// (`None` for a modifier alone), as the platform reads it off the
     /// mounted props: the key is the platform's then, so it types nothing
     /// and runs no default. The walk stops at the root of the window `id`
     /// is in, as a window of the app's own is a window of its own on a
     /// platform: the views around that root capture nothing. A view that
     /// was unmounted, or is disabled, captures nothing.
-    pub(crate) fn captures_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
+    pub(crate) fn captures_key(&self, id: NodeId, stroke: Option<&Keystroke>) -> bool {
         let window = self.window_of(id);
         self.key_path_has(id, window, |id, view| {
-            !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(Some(stroke))
+            !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(stroke)
         })
     }
 
@@ -4325,7 +4398,7 @@ impl Screen {
     /// takes no input, as a platform's focused view that is no longer a
     /// stop; a disabled view of another window is not over it.
     pub(crate) fn accepts_key_focus(&self, id: NodeId) -> bool {
-        self.shown().contains(&id) && self.is_tab_stop(id)
+        self.shown(Geometry::Layout).contains(&id) && self.is_tab_stop(id)
     }
 
     /// The entries of view `id`'s transform native animations drive now
@@ -4446,7 +4519,7 @@ impl Screen {
     /// takes (those that take presses unless `focusable={false}`, and
     /// `focusable={true}` ones whether or not they do), shown and enabled.
     pub(crate) fn tab_stops(&self) -> Vec<NodeId> {
-        let shown: HashSet<NodeId> = self.shown().into_iter().collect();
+        let shown: HashSet<NodeId> = self.shown(Geometry::Layout).into_iter().collect();
         nsh_core::input::tab_order(
             ROOT,
             |&id| self.reading_children(id),
@@ -4484,7 +4557,7 @@ impl Screen {
     /// app's own, else the main window's): the desktops and the web keep
     /// Tab inside it, its views the only stops while it is shown.
     pub(crate) fn focus_scope(&self, window: NodeId) -> Option<NodeId> {
-        self.modals_among(&self.shown())
+        self.modals_among(&self.shown(Geometry::Layout))
             .into_iter()
             .rev()
             .find(|&id| self.window_of(id) == window)
@@ -4492,7 +4565,9 @@ impl Screen {
 
     /// The newest modal shown over any window (not a window's own root).
     pub(crate) fn newest_modal(&self) -> Option<NodeId> {
-        self.modals_among(&self.shown()).last().copied()
+        self.modals_among(&self.shown(Geometry::Layout))
+            .last()
+            .copied()
     }
 
     /// Whether view `id` is `scope` or inside it.
@@ -4544,12 +4619,36 @@ impl Screen {
         let point = self.bounds_in_root(id)?.center();
         // Topmost by how they are stacked, not by Tab's order (an
         // overlay's content is not last there).
-        self.shown().into_iter().rev().find(|stop| {
+        self.shown(Geometry::Layout).into_iter().rev().find(|stop| {
             stops.contains(stop)
                 && self
                     .bounds_in_root(*stop)
                     .is_some_and(|bounds| bounds.contains(&point))
         })
+    }
+
+    /// On Windows the stop under the pointer takes the focus before
+    /// PressDown. It may be inside the view that hears the press.
+    pub(crate) fn windows_press_focus(&self, view: NodeId, at: Point<Points>) -> Option<NodeId> {
+        let hit = self.hit_pointer_for(view, at);
+        // A press can still reach a scrolled-out target. Never focus an
+        // unrelated view at its laid-out center.
+        let hit = if self.within(hit, view) { hit } else { view };
+        if self.native_host(hit).is_some() {
+            return None;
+        }
+        if self.input(hit).is_some() || self.keeps_focus(hit) {
+            return self.focused().or(self.key_focus());
+        }
+        self.window_chain(hit)
+            .into_iter()
+            .find(|&id| {
+                self.span(id).is_none()
+                    && self.is_tab_stop(id)
+                    && !self.in_hidden_view(id)
+                    && self.receives_pointer(id)
+            })
+            .or_else(|| self.key_focus())
     }
 
     /// Whether `id` or a view it is in is `focusable={false}`: a press
@@ -5313,7 +5412,7 @@ mod tests {
         }]));
         assert_eq!(screen.covering(8, at), None);
         assert!(!screen.receives_pointer(6));
-        let shown = screen.shown();
+        let shown = screen.shown(Geometry::Drawn);
         assert!(shown.contains(&4) && shown.contains(&8), "{shown:?}");
         assert!(!shown.contains(&6), "{shown:?}");
     }
@@ -5473,11 +5572,11 @@ mod tests {
         ]));
         let stroke = Keystroke::parse_with("escape", false).expect("a stroke");
         assert!(
-            screen.captures_key(3, &stroke),
+            screen.captures_key(3, Some(&stroke)),
             "the portal reaches its logical ancestor"
         );
         assert!(
-            !screen.captures_key(4, &stroke),
+            !screen.captures_key(4, Some(&stroke)),
             "the unrelated portal is not under that ancestor"
         );
     }
@@ -6228,6 +6327,30 @@ mod tests {
     }
 
     #[test]
+    fn a_rounding_is_no_cut() {
+        // Android's pixels in points, on a phone with 2.625 to a point.
+        let bounds = |x: u32, y: u32, w: u32, h: u32| {
+            let dp = |pixels: u32| Points(pixels as f32 / 2.625);
+            Bounds::new(Point::new(dp(x), dp(y)), Size::new(dp(w), dp(h)))
+        };
+        let clip = bounds(53, 210, 859, 1800);
+        for y in 210..=1904 {
+            assert!(!cuts(&clip, &bounds(53, y, 859, 106)), "{y}");
+        }
+        // One pixel over an edge is a cut.
+        for cut in [
+            bounds(52, 300, 100, 106),
+            bounds(53, 209, 100, 106),
+            bounds(54, 300, 859, 106),
+            bounds(53, 1905, 100, 106),
+        ] {
+            assert!(cuts(&clip, &cut), "{cut:?}");
+        }
+        // As is a view scrolled out of it.
+        assert!(cuts(&clip, &bounds(53, 2500, 859, 106)));
+    }
+
+    #[test]
     fn hidden_collapsed_and_clipped_views_are_not_on_screen() {
         let mut screen = Screen::default();
         screen.set_viewport(Size::new(Points(400.0), Points(800.0)));
@@ -6291,6 +6414,43 @@ mod tests {
         );
         screen.apply(&batch(vec![style(2, |s| s.hidden = true)]));
         assert_eq!(shown(&screen), "");
+    }
+
+    #[test]
+    fn a_transformed_clip_and_its_contents_move_together() {
+        use nsh_core::TransformKind::{Scale, TranslateY};
+
+        let mut screen = Screen::default();
+        screen.set_viewport(Size::new(Points(400.0), Points(300.0)));
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Scroll),
+            create(4, ViewKind::Text),
+            create(6, ViewKind::Text),
+            frame(2, 0.0, 500.0, 200.0, 100.0),
+            style(2, |s| {
+                s.transform.push(TranslateY, -400.0);
+            }),
+            text(4, "row"),
+            frame(4, 0.0, 200.0, 100.0, 20.0),
+            text(6, "parked"),
+            frame(6, 0.0, -50.0, 100.0, 20.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+        ]));
+        // The viewport moved on screen. Only rows after its start can scroll in.
+        assert_eq!(screen.texts(), ["row"]);
+        screen.scroll_mut(2).unwrap().locked = true;
+        assert!(screen.texts().is_empty());
+        screen.apply(&batch(vec![style(4, |s| {
+            s.transform.push(TranslateY, -150.0);
+        })]));
+        assert_eq!(screen.texts(), ["row"]);
+        screen.apply(&batch(vec![style(4, |s| {
+            s.transform.push(TranslateY, -150.0);
+            s.transform.push(Scale, 0.0);
+        })]));
+        assert!(screen.texts().is_empty());
     }
 
     #[test]

@@ -143,8 +143,9 @@ jobs:
             yes | "$sdkmanager" "platforms;android-35" > /dev/null || true
           fi
           test -f "$ANDROID_HOME/platforms/android-35/android.jar"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: aarch64-linux-android
           components: clippy
       # huacnlee/cargo, and the dependencies' builds: main's runs save
