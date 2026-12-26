@@ -1676,7 +1676,10 @@ test("stopping a player releases GPU canvases and ignores queued observer callba
   const { player } = fakePlayer();
   const el = { _id: 2, insertBefore() {} };
   player.views = new Map([[2, el]]);
+  let requests = 0;
+  player.wasm.nsh_feature_gpu = () => { requests++; };
   player.op_gpu(["gpu", 2, true]);
+  assert.equal(requests, 1);
   player.stop();
   player.stop();
   assert.equal(removed, 1);
@@ -4875,6 +4878,23 @@ function withCanvases(f) {
     globalThis.document = document;
   }
 }
+
+test("replacing the renderer on an existing canvas can retry a failed GPU load", (t) => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { gpu: {} } });
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, "navigator", saved);
+    else delete globalThis.navigator;
+  });
+  const { player } = fakePlayer({ sides: { nsh_feature_gpu: {} } });
+  const canvas = {};
+  player.views = new Map([[2, { _id: 2, _gpuCanvas: canvas }]]);
+  const loads = [];
+  player.loadSide = async (gate) => { loads.push(gate); };
+  player.op_gpu(["gpu", 2, true]);
+  assert.deepEqual(loads, ["nsh_feature_gpu"]);
+  assert.equal(player.view(2)._gpuCanvas, canvas);
+});
 
 test("two players can mount GPU canvases with the same view id", (t) => {
   const { document, ResizeObserver } = globalThis;

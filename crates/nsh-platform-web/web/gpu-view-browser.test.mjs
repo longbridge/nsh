@@ -2,7 +2,8 @@
 // rounded box to its `color` prop) in a headless Chromium with WebGPU. What the page shows is read back from a
 // screenshot: the renderer's color inside the box, the page's outside its rounded corner, the new color after a press
 // changes the prop, and the renderer's `drawn` events reaching the app. A second renderer starts to animate while it
-// renders a change, and gets the frames it asks for.
+// renders a change, and gets the frames it asks for. Both use one download of the GPU side module; without WebGPU
+// the views still mount but the page needs no such download.
 //
 // Run: nsh package tests/web/gpu-view --target web -o <dir>, then
 //   NSH_GPU_VIEW_SITE=<dir>/<the site> node --test crates/nsh-platform-web/web/gpu-view-browser.test.mjs
@@ -17,6 +18,8 @@ import test from 'node:test';
 
 const chromium = [process.env.CHROME, 'chromium', 'chromium-browser', 'google-chrome',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].filter(Boolean).find((name) => {
+  // On Windows --version launches the browser instead of printing its version.
+  if (process.platform === 'win32') return existsSync(name);
   try { execFileSync(name, ['--version'], { stdio: 'ignore' }); return true; } catch { return false; }
 });
 const site = process.env.NSH_GPU_VIEW_SITE;
@@ -38,39 +41,44 @@ async function serve(root) {
   return server;
 }
 
-/** The port `proc` picked, from its profile once it is up: a browser not in the disk cache takes over 10 s on CI. */
-async function devToolsPort(proc, profile, timeout = 60000) {
+/** The debugging port can be up before the first page appears in the list of targets. */
+async function devToolsPage(proc, profile, timeout = 60000) {
   let failed;
   proc.once('error', (e) => { failed = e.message; });
   proc.once('exit', (code, signal) => { failed = `exited with ${signal ?? code} as it started`; });
   const file = join(profile, 'DevToolsActivePort');
   for (const end = Date.now() + timeout; ;) {
     const lines = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
-    if (lines.length > 1) return lines[0];
+    if (lines.length > 1) {
+      const targets = await (await fetch(`http://127.0.0.1:${lines[0]}/json/list`)).json();
+      const page = targets.find((t) => t.type === 'page');
+      if (page) return page.webSocketDebuggerUrl;
+    }
     if (failed) throw Error(`${chromium} ${failed}`);
     if (Date.now() > end) throw Error(`${chromium} did not start in ${timeout / 1000} s`);
     await new Promise((r) => setTimeout(r, 50));
   }
 }
 
-/** A headless Chromium with WebGPU on `url`, driven over the DevTools protocol. */
-async function withPage(url, fn) {
+/** A headless Chromium on `url`, driven over the DevTools protocol. */
+async function withPage(url, fn, { webgpu = true } = {}) {
   const profile = mkdtempSync(join(tmpdir(), 'nsh-gpu-view-'));
   const proc = spawn(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--enable-unsafe-webgpu',
-    '--enable-features=Vulkan', '--window-size=800,600', '--remote-debugging-port=0',
+    process.platform === 'win32' ? '--use-angle=d3d11' : '--enable-features=Vulkan',
+    '--window-size=800,600', '--remote-debugging-port=0',
     '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
   try {
-    const port = await devToolsPort(proc, profile);
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    const ws = new WebSocket(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
+    const ws = new WebSocket(await devToolsPage(proc, profile));
     await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
     let next = 0;
     const waiting = new Map();
     const logs = [];
+    const requests = [];
     ws.onmessage = (m) => {
       const d = JSON.parse(m.data);
       if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); }
       else if (d.method === 'Runtime.consoleAPICalled') logs.push(d.params.args.map((a) => a.value ?? a.description).join(' '));
+      else if (d.method === 'Network.requestWillBeSent') requests.push(d.params.request.url);
       else if (d.method === 'Runtime.exceptionThrown') logs.push(d.params.exceptionDetails.exception?.description);
     };
     const send = (method, params = {}) => new Promise((r) => {
@@ -79,7 +87,11 @@ async function withPage(url, fn) {
       ws.send(JSON.stringify({ id, method, params }));
     });
     await send('Runtime.enable');
+    await send('Network.enable');
     await send('Page.enable');
+    if (!webgpu) await send('Page.addScriptToEvaluateOnNewDocument', {
+      source: "Object.defineProperty(navigator, 'gpu', { value: undefined })",
+    });
     await send('Page.navigate', { url });
     const evaluate = async (expression) => {
       const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
@@ -107,19 +119,20 @@ async function withPage(url, fn) {
         await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
       }
     };
-    return await fn({ evaluate, until, pixel, click, logs });
+    return await fn({ evaluate, until, pixel, click, logs, requests });
   } finally {
     proc.kill();
   }
 }
 
 const near = (pixel, rgb) => rgb.every((c, i) => Math.abs(pixel[i] - c) <= 8);
+const GPU = /\/nsh-gpu\.[^/]+\.wasm$/;
 
 test('a GPU view draws its renderer\'s frames into a WebGPU canvas in its rounded box, again when a prop changes',
   { skip: (!chromium || !site) && 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' }, async () => {
     const server = await serve(site);
     try {
-      await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, pixel, click, logs }) => {
+      await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, pixel, click, logs, requests }) => {
         assert.ok(await until('!!navigator.gpu', 'navigator.gpu'), 'this Chromium has no WebGPU');
         await until("document.querySelector('[data-testid=fill] > canvas.nsh-gpu')", 'the GPU view\'s canvas');
         const box = await evaluate(`(() => { const r = document.querySelector('[data-testid=fill]').getBoundingClientRect();
@@ -139,7 +152,25 @@ test('a GPU view draws its renderer\'s frames into a WebGPU canvas in its rounde
         await until("document.querySelector('[data-testid=drawn]')?.textContent === '#00ff00'", 'drawn #00ff00');
         for (let i = 0; i < 50 && !near(shown = await pixel(...center), [0, 255, 0]); i++) await new Promise((r) => setTimeout(r, 100));
         assert.ok(near(shown, [0, 255, 0]), `center after the press ${shown}`);
+        assert.equal(await evaluate("document.querySelectorAll('canvas.nsh-gpu').length"), 2);
+        assert.equal(requests.filter((r) => GPU.test(r)).length, 1, 'both views share one GPU module');
       });
+    } finally {
+      server.close();
+    }
+  });
+
+test('without WebGPU the views keep their layout without downloading the GPU module',
+  { skip: (!chromium || !site) && 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' }, async () => {
+    const server = await serve(site);
+    try {
+      await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, requests }) => {
+        await until("document.querySelector('[data-testid=settle]')?.textContent === 'none'", 'the text after both views');
+        assert.equal(await evaluate('!!navigator.gpu'), false);
+        assert.equal(await evaluate("document.querySelector('[data-testid=fill]').getBoundingClientRect().width"), 200);
+        assert.equal(await evaluate("document.querySelector('canvas.nsh-gpu')"), null);
+        assert.deepEqual(requests.filter((r) => GPU.test(r)), []);
+      }, { webgpu: false });
     } finally {
       server.close();
     }

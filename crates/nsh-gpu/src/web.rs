@@ -61,7 +61,15 @@ enum Device {
     Unavailable,
 }
 
+/// Changes that need the WebGPU backend once its device is ready.
+enum Update {
+    Attach(NodeId),
+    Resize(NodeId),
+    Frame,
+}
+
 struct Gpu {
+    update: fn(&'static Runtime, Update),
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -115,6 +123,12 @@ fn canvas(id: NodeId) -> Option<web_sys::HtmlCanvasElement> {
     map.get(&(id as f64).into()).dyn_into().ok()
 }
 
+/// The page calls this gate when it gives the first GPU view its canvas.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_feature_gpu() {
+    RUNTIME.with(|rt| rt.request_device());
+}
+
 impl Runtime {
     /// Requests the device once, for the first view.
     fn request_device(&'static self) {
@@ -147,6 +161,26 @@ impl Runtime {
             Device::Ready(gpu) => Some(Arc::clone(gpu)),
             _ => None,
         }
+    }
+
+    /// Registration, props, size and visibility stay live while the side
+    /// module loads. The device's first frame uses that current state.
+    fn update(&'static self, change: Update) {
+        if let Some(gpu) = self.ready() {
+            (gpu.update)(self, change);
+        }
+    }
+
+    fn draw(&'static self, change: Update) {
+        match change {
+            Update::Attach(id) => self.attach(id),
+            Update::Resize(id) => {
+                self.attach(id);
+                self.render_now(id);
+            }
+            Update::Frame => {}
+        }
+        self.request_frame();
     }
 
     /// Prepares view `id`'s renderer and makes its surface, once the device
@@ -354,6 +388,8 @@ async fn open() -> Result<Gpu, String> {
         log::warn!("GPU views: {e}");
     }));
     Ok(Gpu {
+        // Keep the drawing path behind the gate even with LTO.
+        update: std::hint::black_box(Runtime::draw as fn(&'static Runtime, Update)),
         instance,
         adapter,
         device,
@@ -451,9 +487,7 @@ impl WebGpuViews for Runtime {
             view.made = Instant::now();
             view.dirty = true;
         }
-        this.request_device();
-        this.attach(id);
-        this.request_frame();
+        this.update(Update::Attach(id));
     }
 
     fn set_props(&self, id: NodeId, props: &[(Arc<str>, Option<JsonValue>)]) {
@@ -468,7 +502,7 @@ impl WebGpuViews for Runtime {
         } else {
             return;
         }
-        this.request_frame();
+        this.update(Update::Frame);
     }
 
     fn set_animated(&self, id: NodeId, name: &str, value: AnimatedPropValue) {
@@ -488,7 +522,7 @@ impl WebGpuViews for Runtime {
         } else {
             return;
         }
-        this.request_frame();
+        this.update(Update::Frame);
     }
 
     fn set_size(&self, id: NodeId, width: u32, height: u32, scale: f32) {
@@ -503,9 +537,7 @@ impl WebGpuViews for Runtime {
         } else {
             return;
         }
-        this.attach(id);
-        this.render_now(id);
-        this.request_frame();
+        this.update(Update::Resize(id));
     }
 
     fn set_hidden(&self, id: NodeId, hidden: bool) {
@@ -514,7 +546,7 @@ impl WebGpuViews for Runtime {
             view.hidden = hidden;
         }
         if !hidden {
-            this.request_frame();
+            this.update(Update::Frame);
         }
     }
 
