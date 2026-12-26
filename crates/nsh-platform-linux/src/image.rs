@@ -253,6 +253,11 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
     }
 }
 
+/// The most a still image takes decoded, at 4 bytes a pixel: over a photo
+/// of 200 megapixels. A file tells its size in a few bytes, and GDK makes
+/// all of it.
+const MAX_STILL_BYTES: u64 = 1 << 30;
+
 /// Decodes an encoded image at `target` (any thread): SVG with the shared
 /// rasterizer, GIF and WebP with the `image` crate (every frame of
 /// animations; WebP with the feature `webp`), an image that shrinks with
@@ -270,6 +275,11 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             Ok(None) => {}
             Err(e) => log::debug!("image: not decoded as an animation: {e}"),
         }
+    }
+    if let Some(Natural::Pixels(w, h)) = target.natural.or_else(|| Natural::of(bytes))
+        && u64::from(w).saturating_mul(u64::from(h)) > MAX_STILL_BYTES / 4
+    {
+        return Err(format!("an image of {w} × {h} pixels is too large"));
     }
     let shrinks = matches!(target.natural, Some(Natural::Pixels(w, h)) if longest < w.max(h));
     if shrinks && let Ok(image) = image::load_from_memory(bytes) {
@@ -2085,6 +2095,33 @@ mod tests {
         let small = decoded(SVG_LOGO, 64).unwrap();
         assert_eq!((small.texture.width(), small.texture.height()), (64, 32));
         assert!(decoded(b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect", 64).is_err());
+    }
+
+    #[test]
+    fn an_image_too_large_is_refused_before_it_is_decoded() {
+        // A PNG's header: 16 GiB of pixels, and a photo of 200 megapixels,
+        // which the decoders only miss the pixels of.
+        let claims = |w: u32, h: u32| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend(w.to_be_bytes());
+            png.extend(h.to_be_bytes());
+            png.extend([8, 2, 0, 0, 0]);
+            png
+        };
+        // Shown at its own size, small, and with its size not known yet.
+        for natural in [Some(Natural::Pixels(65_535, 65_535)), None] {
+            for longest in [200, 65_535] {
+                let target = Target {
+                    natural,
+                    longest,
+                    frames: Frames::All,
+                };
+                let error = decode(&claims(65_535, 65_535), &target).err().unwrap();
+                assert!(error.contains("is too large"), "{error}");
+            }
+        }
+        let photo = decoded(&claims(16_320, 12_240), 200).err().unwrap();
+        assert!(!photo.contains("is too large"), "{photo}");
     }
 
     #[test]

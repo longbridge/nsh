@@ -1441,12 +1441,13 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             (0, _) | (_, 0) => Natural::Pixels(first.width() as u32, first.height() as u32),
             (w, h) => Natural::Pixels(w, h),
         };
-        let total: u32 = delays.iter().sum();
+        // Each is any `u32` a file says.
+        let total: u64 = delays.iter().map(|&delay| u64::from(delay)).sum();
         let mut key_times = Vec::with_capacity(frames.len() + 1);
         let mut at = 0;
         for delay in &delays {
             key_times.push(at as f64 / total as f64);
-            at += delay;
+            at += u64::from(*delay);
         }
         key_times.push(1.0);
         let plays = if frames.len() > 1 {

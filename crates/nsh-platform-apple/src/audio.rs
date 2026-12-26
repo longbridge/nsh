@@ -48,7 +48,10 @@ use dispatch2::{
 };
 use nsh_core::{
     EventKind, EventPayload, ROOT_ID,
-    audio::{AudioCommand, AudioError, AudioEvent, MAX_VOICES, PROGRESS_INTERVAL, PlayerSettings},
+    audio::{
+        AudioCommand, AudioError, AudioEvent, MAX_DECODED_BYTES, MAX_VOICES, PROGRESS_INTERVAL,
+        PlayerSettings,
+    },
     image::loader::AssetBase,
 };
 use nsh_engine::EngineControl;
@@ -347,11 +350,19 @@ fn read(path: &std::path::Path, max: Duration) -> Result<(Decoded, AudioEvent), 
         let rate: f64 = msg_send![&format, sampleRate];
         let channels: u32 = msg_send![&format, channelCount];
         let length: i64 = msg_send![&file, length];
-        if rate <= 0.0 || length <= 0 {
+        if length <= 0 {
             return Err("the sound is empty".into());
         }
+        // The file's own numbers, a CAF's rate any `f64`.
+        if !(rate.is_finite() && rate >= 1.0) {
+            return Err(format!("a sound at {rate} Hz cannot be played"));
+        }
         let allowed = (max.as_secs_f64() * rate).ceil() as i64;
-        let frames = length.min(allowed).min(i64::from(u32::MAX)) as u32;
+        // The processing format is deinterleaved 32-bit floats. One frame over
+        // the core's limit has the core refuse it.
+        let frame_bytes = u64::from(channels.max(1)) * 4;
+        let most = (MAX_DECODED_BYTES / frame_bytes + 1) as i64;
+        let frames = length.min(allowed).min(most) as u32;
         let alloc: Allocated<AnyObject> = msg_send![buffer_cls, alloc];
         let buffer: Option<Retained<AnyObject>> =
             msg_send![alloc, initWithPCMFormat: &*format, frameCapacity: frames];
@@ -365,12 +376,11 @@ fn read(path: &std::path::Path, max: Duration) -> Result<(Decoded, AudioEvent), 
         }
         let decoded: u32 = msg_send![&buffer, frameLength];
         let duration = Duration::from_secs_f64(f64::from(decoded) / rate);
-        // The processing format is deinterleaved 32-bit floats.
-        let bytes = u64::from(decoded) * u64::from(channels) * 4;
+        let bytes = u64::from(decoded) * frame_bytes;
         let event = AudioEvent::Loaded {
             duration,
             bytes,
-            truncated: length > i64::from(frames),
+            truncated: length > allowed,
         };
         Ok((Decoded { buffer, format }, event))
     }
