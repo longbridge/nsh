@@ -2641,35 +2641,30 @@ A text in one style that fits its box on one line is a `TextLayouts.PlainLine`: 
 `Canvas.drawText`, without spans, `PrecomputedText` or `StaticLayout`. Only Java changes: the ops and mount items of a
 commit are the same.
 
-Against `d5c9c3c45`, release runtime, an app that is not debuggable (a debuggable one takes about 1.9 times as long on
-the Redmi, in one run) and is compiled ahead of time (`cmd package compile -m speed`). Time from an update to Android's
-frame commit callback in ms: `main`, and the difference from it with a 95% interval. 20 runs on each phone, in turn with
-two packages of `main`; a run shows each page six times, the means are without the first:
+Against `4e741f256`, 2026-12-26, release runtime, in an app that is not debuggable (a debuggable one takes about 1.9
+times as long on the Redmi, in one run) and is compiled ahead of time (`cmd package compile`, `-m speed`, and `-m
+everything` on the Huawei, which skips `speed`), in turn with two packages of `main`: ms from an update to Android's
+frame commit callback, with 95% intervals, 20 runs of four openings without the first, each page opened from a native
+one in a new `NshView`. The last three pages are stress tests of 240 texts:
 
-| | 16 rows (176 texts), `main` | plain lines | 240 short texts, `main` | plain lines |
-| --- | ---: | ---: | ---: | ---: |
-| Honor BKQ-AN00, Android 17 | 79.8 | −3.7 (−5.2 to −2.1) | 44.4 | −0.1 (−1.4 to 1.2) |
-| Redmi 26020RN1AC, Android 16 | 257.9 | −63.6 (−66.8 to −60.4) | 100.3 | −28.4 (−30.7 to −26.0) |
-| Huawei WLZ-AL10, Android 12 | 220.0 | −16.5 (−19.4 to −13.5) | 144.2 | −6.9 (−10.5 to −3.4) |
+| Page | Honor BKQ-AN00, Android 17: before | Change | 95% | Redmi 26020RN1AC, Android 16: before | Change | 95% | Huawei WLZ-AL10, Android 12: before | Change | 95% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 holdings rows, 176 texts | 59.1 | −8.0 (−14%) | −9.0 to −7.0 | 223.0 | −66.1 (−30%) | −68.1 to −64.2 | 208.8 | −16.7 (−8%) | −19.5 to −14.0 |
+| 16 watchlist rows, 64 texts | 22.5 | +0.4 (+2%) | −0.8 to 1.6 | 34.9 | −5.6 (−16%) | −6.7 to −4.5 | 63.9 | −3.8 (−6%) | −6.2 to −1.4 |
+| 40 cards, 80 texts | 26.6 | −0.1 (−0.3%) | −1.5 to 1.3 | 47.6 | −4.1 (−9%) | −5.3 to −2.9 | 75.3 | −4.3 (−6%) | −7.1 to −1.5 |
+| Two lines | 48.3 | +0.2 (+0.4%) | −0.9 to 1.3 | 167.7 | +1.8 (+1%) | −1.3 to 4.8 | 173.9 | +1.7 (+1.0%) | −2.9 to 6.2 |
+| Names of 20 characters, cut off | 34.9 | −0.7 (−2%) | −1.7 to 0.3 | 101.5 | +0.6 (+0.6%) | −2.0 to 3.1 | 138.4 | +2.1 (+2%) | −1.9 to 6.2 |
+| Names of 14 characters, cut off | 34.0 | +1.3 (+4%) | 0.2 to 2.5 | 100.0 | +7.7 (+8%) | 5.4 to 10.0 | 136.9 | +6.9 (+5%) | 3.3 to 10.5 |
 
-A text likely to wrap (`PLAIN_EMS`) keeps the path it had, prepared on the text workers. 240 texts of about 45 characters
-on two lines, in the same runs, and in an app just installed that Android has not compiled yet. There, "tried first" is
-with these texts tried as plain lines before their runs are prepared:
+Texts longer than `PLAIN_EMS` keep the path they had. One under it that does not fit is prepared again on the engine
+thread alone, once its box is known, and not on the four threads that prepare a batch: that is what the names of 14
+characters show. Of 240 such names, preparing took 10 ms instead of 30 on the Redmi, and what follows until they are
+laid out 66 ms instead of 37 (an earlier batch: just installed, pages in turn in one view).
 
-| | Compiled, `main` | plain lines | Just installed, `main` | plain lines | tried first |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Honor | 69.2 | 0.0 (−1.8 to 1.8) | 72.5 | 0.0 (−2.1 to 2.2) | +6.3 (4.4 to 8.2) |
-| Redmi | 199.1 | +3.1 (0.2 to 6.0) | 204.0 | +5.0 (1.7 to 8.3) | +16.5 (13.0 to 20.0) |
-| Huawei | 173.7 | +2.7 (−1.6 to 7.0) | 175.9 | +6.4 (3.4 to 9.4) | +14.1 (9.1 to 19.2) |
-
-These runs show four pages in turn in one view. What is left on the Redmi and the Huawei depends on the pages before: as the
-first page of a launch they are not slower. It is in the time until the texts are laid out, and that part goes away when
-the short texts of the other pages are also prepared as runs. How the text workers having had less to do makes the same work
-slower is not known.
-
-CPU time (UI, engine, text and render threads) of an update that changes 200 numbers, ten updates a second, median of
-three runs: 51.5 → 40.0 ms on the Honor, 126.7 → 59.6 ms on the Redmi, 120.4 → 103.6 ms on the Huawei; of it on the UI
-thread 12.8 → 7.6, 44.0 → 10.6 and 30.4 → 25.5 ms.
+Measure a page opened on its own as well as pages in turn in one view. In turn, after pages of plain lines, the page of
+two lines took 8.4 ms (5%) longer on the Huawei, though it runs the same code. A trace of the names of 20 characters,
+which are slower in the same way there, shows as many CPU cycles: the text workers had had less to do on the page
+before, and ran at 17 to 19% lower frequencies.
 
 ## The engine's turn under a stream of messages
 
