@@ -214,7 +214,8 @@ pub struct ScrollBehavior {
     pub paging: bool,
     /// Stops at multiples of this length (0: off).
     pub snap_interval: Points,
-    /// Stops at these offsets.
+    /// Stops at these offsets. A fling past the last or first one goes on to
+    /// that end of the content, except on the web.
     pub snap_offsets: Vec<Points>,
     /// Which point of a snap page aligns with the viewport.
     pub snap_alignment: SnapAlignment,

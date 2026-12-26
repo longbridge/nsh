@@ -2338,7 +2338,8 @@ pub enum ScrollProp {
     /// `snapToInterval`: stops at multiples of this length (0: off).
     #[prop(js = "snapToInterval", on = SCROLLING)]
     SnapInterval(Points),
-    /// `snapToOffsets`: stops at these offsets.
+    /// `snapToOffsets`: stops at these offsets. A fling past the last or first
+    /// one goes on to that end of the content, except on the web.
     #[prop(js = "snapToOffsets", on = SCROLLING)]
     SnapOffsets(Vec<Points>),
     /// `snapToAlignment`: which point of an item aligns with the viewport with
