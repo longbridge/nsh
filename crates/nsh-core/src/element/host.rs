@@ -1909,8 +1909,11 @@ impl WebView {
 
     /// Keeps the page's website data (cookies, storage, the cache) only
     /// as long as the web view, apart from the app's other web views
-    /// (default no; Android: no HTTP cache and no saved form data). Read
-    /// when the web view is made, so it takes a value, not a signal.
+    /// (default no). On Windows the incognito web views open at the same
+    /// time share theirs, until the last of them closes. On Android every
+    /// web view shares the app's cookies and storage: an incognito one only
+    /// loads without the HTTP cache and saves no form data. Read when the
+    /// web view is made, so it takes a value, not a signal.
     pub fn incognito(self, incognito: bool) -> Self {
         self.set(Prop::Native(NativeProp::Incognito(incognito)))
     }
