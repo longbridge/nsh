@@ -1528,14 +1528,13 @@ fn mix_perspective(a: f32, b: f32, mix: &mut Mix) -> f32 {
     }
 }
 
-/// Interpolates transform lists entry by entry, an empty list or one that
-/// lacks some of the other's entries ([`align_transforms`]) standing at
-/// their identity; `None` when they cannot be interpolated and the new list
-/// applies at once.
+/// Interpolates transform lists entry by entry when their kinds match (an
+/// empty list stands for the identity of the other); `None` when they do
+/// not ([`mix_unlike_transforms`]).
 fn mix_transform(a: &Transform, b: &Transform, mix: &mut Mix) -> Option<Transform> {
     let (ao, bo) = (a.ops(), b.ops());
     if !pair_by_position(ao, bo) {
-        return mix_unlike_transforms(ao, bo, mix);
+        return None;
     }
     let kinds = if ao.is_empty() { bo } else { ao };
     let mut out = Transform::IDENTITY;
@@ -1565,13 +1564,16 @@ fn mix_step(kind: TransformKind, a: f32, b: f32, mix: &mut Mix) -> f32 {
     }
 }
 
-/// [`mix_transform`] for lists of different kinds. Those of `a` that `b`
-/// lacks are lent to the result ([`Transform::push_lent`]): the animated
-/// values bound to the view are the new style's, by their positions in `b`.
-#[inline(never)]
-fn mix_unlike_transforms(a: &[TransformOp], b: &[TransformOp], mix: &mut Mix) -> Option<Transform> {
+/// [`mix_transform`] for lists of different kinds: entries one lacks stand
+/// at their identity there; `None` when they do not go together
+/// ([`align_transforms`]) and the new list applies at once. Those of `a`
+/// that `b` lacks are lent to the result ([`Transform::push_lent`]): the
+/// animated values bound to the view are the new style's, by their
+/// positions in `b`.
+#[cold]
+fn mix_unlike_transforms(a: &Transform, b: &Transform, mix: &mut Mix) -> Option<Transform> {
     let mut out = Transform::IDENTITY;
-    for (a, b) in align_transforms(a, b)?.into_iter().flatten() {
+    for (a, b) in align_transforms(a.ops(), b.ops())?.into_iter().flatten() {
         match (a, b) {
             (a, Some(b)) => {
                 let from = a.map_or(b.kind.identity(), |a| a.value);
@@ -1798,6 +1800,8 @@ fn mix_style(
         mix.group(TransitionProps::TRANSFORM);
         if let Some(transform) = mix_transform(&from.transform, &to.transform, mix) {
             out.transform = transform;
+        } else if let Some(transform) = mix_unlike_transforms(&from.transform, &to.transform, mix) {
+            out.transform = transform;
         }
     }
     if props.has(TransitionProps::SHADOW) {
@@ -1912,6 +1916,7 @@ mod tests {
 
     fn lerp_transform(a: &Transform, b: &Transform, t: f32) -> Option<Transform> {
         mix_transform(a, b, &mut Mix::at(t))
+            .or_else(|| mix_unlike_transforms(a, b, &mut Mix::at(t)))
     }
 
     /// Most tests step with [`Live::step`] and [`Timing::at`], which keep
@@ -2812,9 +2817,8 @@ mod tests {
             list(&ops)
         };
         assert!(lerp_transform(&full(Rotate), &full(Scale), 0.5).is_none());
-        let (_, almost) = full(Scale).ops().split_first().unwrap();
-        let almost: Vec<_> = almost.iter().map(|op| (op.kind, op.value)).collect();
-        assert!(lerp_transform(&list(&almost), &full(Scale), 0.5).is_some());
+        let shorter = list(&entries(&full(Scale))[1..]);
+        assert!(lerp_transform(&shorter, &full(Scale), 0.5).is_some());
     }
 
     #[test]
