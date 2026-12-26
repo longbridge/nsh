@@ -283,9 +283,11 @@ Some action names are standard and map to the platforms' own gestures:
 | `magicTap` | Two-finger double tap | |
 | `escape` | Two-finger Z scrub | |
 
-An element with `increment` or `decrement` is adjustable whatever its role: a chart keeps its `"image"` role and steps through its points with VoiceOver's swipes and TalkBack's scrolls, its `accessibilityValue` read after each step.
+On iOS and Android, an element with `increment` or `decrement` is adjustable whatever its role: a chart keeps its `"image"` role and steps through its points with VoiceOver's swipes and TalkBack's scrolls, its `accessibilityValue` read after each step.
 
 On macOS, `activate` is the element's press and `increment` / `decrement` are its standard adjustable actions.
+
+On Windows, screen readers use UI Automation's `RangeValue.SetValue` to request an `increment` or `decrement`. A change of up to `SmallChange` (one twentieth of the range) requests one step in that direction. Your handler decides how far to step. NSH rejects larger jumps.
 
 Any other name becomes a custom action, listed in VoiceOver's actions rotor and TalkBack's actions menu with its `label` (or its name). Custom actions are the accessible form of swipe-to-delete and similar gestures:
 
@@ -434,34 +436,31 @@ See [Device and environment](./device-and-environment.md#text-size).
 
 ## Reduced motion
 
-`reduce_motion()` (Rust) and `reduceMotion()` (TSX) are `true` when the user turned on iOS's Reduce Motion or Android's remove animations setting. Your animations run as you write them, so use it, or the `motion-reduce:` and `motion-safe:` Tailwind variants, to replace large movement with a fade or an instant change:
+`reduce_motion()` (Rust) and `reduceMotion()` (TSX) are `true` when the user turned on iOS's Reduce Motion or Android's remove animations setting. Motions and layout animations [follow it on their own](./animation.md#reduced-motion). Your other animations run as you write them, so use it, or the `motion-reduce:` and `motion-safe:` Tailwind variants, to replace large movement with a fade or an instant change:
 
 ```tsx tabs
 import { View } from "nsh";
 import { reduceMotion } from "nsh";
-import { LayoutAnimation } from "nsh";
 
-const toggle = () => {
-  if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.Presets.spring);
-  expanded.set(!expanded());
-};
+const open = () => (reduceMotion() ? panel.set(0) : panel.spring(0));
 
 <View onPress={open} class="transition active:scale-95 motion-reduce:transition-none" />
 <View class="motion-safe:animate-bounce" />
 ```
 
 ```rust tabs
-use nsh_core::{element::LayoutAnimation, prelude::*};
+use nsh_core::prelude::*;
 
-let toggle = move || {
-    if !reduce_motion() {
-        animate_layout(LayoutAnimation::SPRING);
+let open = move || {
+    if reduce_motion() {
+        panel.set(0.0);
+    } else {
+        panel.spring(0.0, Spring::default());
     }
-    expanded.update(|e| *e = !*e);
 };
 
 view()
-    .on_press(toggle)
+    .on_press(open)
     .when(!reduce_motion(), |v| v.active(|s| s.scale(0.95)))
 ```
 

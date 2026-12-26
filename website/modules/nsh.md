@@ -2864,16 +2864,18 @@ the app's `network` capability grants or, on Android, a MediaStore item (`conten
 `mediaLibrary`), or from a sound file's bytes (a `Uint8Array` the app made or downloaded; in
 Rust also bytes it embeds, `load_sound(include_bytes!("tick.wav"))`), and decodes it into memory. The bytes' format
 (WAV, AAC, MP3, ...) is read from the bytes themselves. A source the engine loaded already is shared, and so are equal
-bytes: two components loading the same click cost one decode. The sound is freed by `dispose()`, or when what loaded it goes (a
-component unmounts). A sound is at most 8 MB encoded and 5 seconds long, and an app holds at most 64 sounds and 16 MB
-of decoded audio at once; past them `load` rejects with `code` `"ERR_NSH_QUOTA_EXCEEDED"`. Longer audio is an
-`AudioPlayer`'s.
+bytes: two components loading the same click cost one decode. `dispose()` stops the sound's plays and frees it,
+unless another `Sound` holds the same source. It is also freed when nothing refers to it any more or what loaded it
+goes (a component unmounts), after the plays under way end: `Sound.load(src).then((s) => s.play())` is heard whole.
+A sound is at most 8 MB encoded and 5 seconds long, and an app holds at most 64 sounds and 16 MB of decoded audio at
+once; past them `load` rejects with `code` `"ERR_NSH_QUOTA_EXCEEDED"`. Longer audio is an `AudioPlayer`'s.
 
 ### Sound.play
 
 Starts a play over the ones playing (up to 32 at once; past them the oldest stops) at `volume` (0 to 1) and `rate`
 (0.5 to 2; the pitch goes with it). It returns nothing and never fails for a device that is muted or has no output:
-that is silence. A value out of range throws a `RangeError`. `stop()` stops every play of the sound.
+that is silence. A value out of range throws a `RangeError`. `stop()` stops every play of the sound. In Rust, dropping
+the last `Sound` over a source lets its plays end; call `stop()` first to cut them.
 
 ```tsx
 import { Sound, View } from "nsh";
@@ -2989,7 +2991,7 @@ In TSX, the promise of `setItem`, `removeItem` and `clear` resolves once the cha
 | Linux | `$XDG_DATA_HOME/<app id>/storage.json` (`~/.local/share/…`) |
 | Web | The browser's `localStorage`, under keys named after the app id (`nsh:com.example.todo:…`) |
 
-Next to `storage.json`, a `storage.log` holds the changes made since the file was last written: a change is appended there, so changing one key never rewrites the others, and the file is rewritten when the log grows past it and when the app quits. Back up or move both together.
+Next to `storage.json`, a `storage.log` holds the changes made since the file was last written: a change is appended there, so changing one key never rewrites the others, and the file is rewritten when the log grows past it, soon after a key is removed, and when the app quits. A removed value leaves both files about a second later (within a minute when a large storage has keys removed again and again; in the next run, once it changes its storage, when the app ended before); one that `setItem` replaced stays until the file is next rewritten. Back up or move both together.
 
 A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it (its log as `storage.log.corrupt`), and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced, and their promises reject.
 
@@ -3271,6 +3273,31 @@ A published app names its host in `nsh.json`: `web.host` is a JS module in the a
 
 ```json
 { "web": { "host": "./host.js", "connect": ["api.example.com"] } }
+```
+
+To catch the first click on the page, listen on the page's `document` in `host.js`. The app's TSX can run in a different document.
+If a browser API needs a user gesture, call it in the click handler itself. For example, resume the page's `AudioContext` there.
+Send the app only the data it needs:
+
+```js
+// host.js
+export function createHost(player) {
+  globalThis.document?.addEventListener("click", ({ clientX, clientY }) => {
+    player.hostEvent("firstClick", { x: clientX, y: clientY });
+  }, { capture: true, once: true });
+  return {
+    call(name) { throw new Error(`no host function ${name}`); },
+  };
+}
+```
+
+The `?.` skips the listener in [headless tests](../docs/testing-and-trace.md#the-pages-host), where there is no `document`.
+Register the app's listener at the top level to catch clicks during startup:
+
+```ts
+import { host } from "nsh";
+
+host.on("firstClick", (point) => console.log(point));
 ```
 
 ### host.params
@@ -3841,13 +3868,18 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 
 `gpuView` gives you a component whose box your own Rust code draws with [wgpu](https://wgpu.rs), on every frame it needs one: a drawing of hundreds of thousands of lines, a 3D model, a simulation, at the display's rate. The renderer runs on a render thread, never in JS and never on the main thread, and its frames are shown under the view's children like a background, clipped to its rounded corners, scrolled and overlapped like any view.
 
+Use `onError={({ message }) => …}` to show a fallback if the renderer name is not registered or the GPU cannot start. On native platforms it also reports a renderer panic. In Rust, use `.on_error(|event: &GpuViewErrorEvent| …)`. If `spec.props` lists `onError` or `spec.events` lists `error` or `Error`, `onError` belongs to the renderer and receives no framework errors.
+
+On Android, if a window cannot accept frames, the view waits for a replacement and resumes drawing without calling `onError`. Losing the GPU device after startup does not trigger `onError` either. GPUI does not draw GPU views or report rendering errors.
+
 ```ts
 function gpuView<P extends object = {}, E extends object = {}>(
   name: string,
   spec: NativeComponentSpec<P, E>,
 ): (props: GpuViewProps<P, E>) => JSX.Element;
 
-type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
+type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E> &
+  Omit<{ onError?: (e: { message: string }) => void }, keyof P | keyof NativeEventHandlers<E>>;
 ```
 
 `name` is a renderer your app's Rust crate registers; `spec` lists its props and events as [`nativeComponent`](#nativecomponent)'s does. Each prop is sent to the renderer when it changes, and a prop bound to an animated value moves it on every frame without JS. Children are drawn over the renderer's frame.

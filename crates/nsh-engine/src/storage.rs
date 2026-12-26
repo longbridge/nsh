@@ -5,7 +5,9 @@
 //! file is rewritten (to a temporary file, then renamed over it) only once
 //! the log has grown past it, and when the storage is dropped, so one
 //! change never costs a rewrite of every entry, and a crash leaves the old
-//! file or the new one, with the log's whole changes. One instance per
+//! file or the new one, with the log's whole changes. What the app removes
+//! is still in them then: the file is also rewritten soon after a removal,
+//! once the change is kept and answered ([`Journal::due`]). One instance per
 //! file in the process ([`FileStorage::open`]), which keeps the entries in
 //! memory: an app reloaded before its writes reached the disk reads them
 //! all the same.
@@ -17,9 +19,10 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, OnceLock, Weak},
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use nsh_core::storage::{StorageBackend, StorageChange};
 use tokio::sync::oneshot;
 
@@ -208,6 +211,8 @@ struct Loaded {
     /// The bytes of the log's whole changes: what a crash left of a change
     /// being appended follows them, and is cut off before the next one.
     log_len: u64,
+    /// Whether the files still hold a value the log removes.
+    stale: bool,
 }
 
 /// `error` once more, for each one waiting to be told: an I/O error cannot
@@ -228,14 +233,14 @@ fn read(path: &Path) -> Result<Loaded, ReadError> {
             entries: serde_json::from_slice(&bytes)
                 .map_err(|e| ReadError::Parse(format!("{}: {e}", path.display())))?,
             file_len: bytes.len() as u64,
-            log_len: 0,
+            ..Loaded::default()
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::default(),
         Err(e) => return Err(ReadError::Io(path.to_owned(), e)),
     };
     let log = log_path(path);
     match std::fs::read(&log) {
-        Ok(bytes) => loaded.log_len = replay(&mut loaded.entries, &bytes),
+        Ok(bytes) => (loaded.log_len, loaded.stale) = replay(&mut loaded.entries, &bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(ReadError::Io(log, e)),
     }
@@ -314,15 +319,15 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn apply(entries: &mut BTreeMap<String, String>, change: StorageChange) {
+/// Applies `change` to `entries`, returning whether it removed a value.
+fn apply(entries: &mut BTreeMap<String, String>, change: StorageChange) -> bool {
     match change {
         StorageChange::Set(key, value) => {
             entries.insert(key, value);
+            false
         }
-        StorageChange::Remove(key) => {
-            entries.remove(&key);
-        }
-        StorageChange::Clear => entries.clear(),
+        StorageChange::Remove(key) => entries.remove(&key).is_some(),
+        StorageChange::Clear => !std::mem::take(entries).is_empty(),
     }
 }
 
@@ -354,21 +359,31 @@ fn decode(line: &[u8]) -> Option<StorageChange> {
 
 /// Applies the changes `log` holds to `entries`, up to the first line that
 /// is not a whole change (one a crash cut short), returning the bytes of
-/// those applied.
-fn replay(entries: &mut BTreeMap<String, String>, log: &[u8]) -> u64 {
+/// those applied and whether they removed a value.
+fn replay(entries: &mut BTreeMap<String, String>, log: &[u8]) -> (u64, bool) {
     let mut applied = 0;
+    let mut removed = false;
     while let Some(end) = log[applied..].iter().position(|&b| b == b'\n') {
         let Some(change) = decode(&log[applied..applied + end]) else {
             break;
         };
-        apply(entries, change);
+        removed |= apply(entries, change);
         applied += end + 1;
     }
-    applied as u64
+    (applied as u64, removed)
 }
 
 /// Changes logged before the file is rewritten however small it is.
 const LOG_MIN: u64 = 64 * 1024;
+
+/// How long after a removal the file is rewritten without the value: keys
+/// removed one by one cost one rewrite.
+const REMOVED_AFTER: Duration = Duration::from_secs(1);
+
+/// The least time between two such rewrites of a file past [`LOG_MIN`]: an
+/// app that keeps removing keys beside large values does not rewrite those
+/// all the time.
+const REMOVED_EVERY: Duration = Duration::from_secs(60);
 
 /// The entries on disk, which the writer thread keeps: `storage.json`
 /// holds them as of its last write, and its log the changes since, one
@@ -389,6 +404,11 @@ struct Journal {
     /// A write failed: the disk may hold less than the entries, or a part
     /// of a change after the log's, so the file is rewritten next.
     behind: bool,
+    /// When to rewrite the file because it or the log holds a value since
+    /// removed: after [`REMOVED_AFTER`], a large one [`REMOVED_EVERY`] apart.
+    due: Option<Instant>,
+    /// When the file was last rewritten for `due`.
+    rewritten: Option<Instant>,
 }
 
 impl Journal {
@@ -400,16 +420,47 @@ impl Journal {
             log_len: loaded.log_len,
             log: None,
             behind: false,
+            due: loaded.stale.then(|| Instant::now() + REMOVED_AFTER),
+            rewritten: None,
         }
+    }
+
+    /// Rewrites the file when that is [`Self::due`] at `now`.
+    fn rewrite_due(&mut self, now: Instant) -> std::io::Result<()> {
+        if self.due.is_none_or(|due| now < due) {
+            return Ok(());
+        }
+        self.rewritten = Some(now);
+        let behind = self.behind;
+        let rewritten = self.compact();
+        if rewritten.is_err() {
+            // Tried again later. Nothing was to be kept but what the log
+            // holds: as long as it is there, changes go on being appended,
+            // even where the disk has no room for the whole file.
+            self.due = Some(now + REMOVED_EVERY);
+            let log = std::fs::metadata(log_path(&self.path));
+            self.behind = behind || !log.is_ok_and(|log| log.len() >= self.log_len);
+        }
+        rewritten
     }
 
     /// Keeps `changes`, made to the entries as kept so far. When it
     /// succeeds, every change since the storage was opened is on disk.
     fn commit(&mut self, changes: impl IntoIterator<Item = StorageChange>) -> std::io::Result<()> {
         let mut lines = Vec::new();
+        let mut removed = false;
         for change in changes {
             encode(&change, &mut lines);
-            apply(&mut self.entries, change);
+            removed |= apply(&mut self.entries, change);
+        }
+        if removed {
+            let soon = Instant::now() + REMOVED_AFTER;
+            let large = !self.entries.is_empty() && self.file_len > LOG_MIN;
+            let due = match self.rewritten.filter(|_| large) {
+                Some(last) => soon.max(last + REMOVED_EVERY),
+                None => soon,
+            };
+            self.due = Some(self.due.map_or(due, |earlier| earlier.min(due)));
         }
         // Without a change, what failed before is tried again: a flush
         // asks whether it is on disk now.
@@ -459,6 +510,8 @@ impl Journal {
         match write(&self.path, &self.entries) {
             Ok(len) => self.file_len = len,
             Err(e) => {
+                // What was written of it takes room the log may need.
+                let _ = std::fs::remove_file(self.path.with_extension("json.tmp"));
                 self.behind = true;
                 return Err(e);
             }
@@ -474,6 +527,7 @@ impl Journal {
         self.behind = removed.is_err();
         if removed.is_ok() {
             self.log_len = 0;
+            self.due = None;
         }
         removed
     }
@@ -482,6 +536,7 @@ impl Journal {
 /// Keeps the changes as they come, starting from `journal`'s entries, the
 /// entries [`FileStorage`] had before the first of them, once per burst,
 /// and answers the flushes in it with how that went; rewrites the file when
+/// that is [`Journal::due`], after the answers, and when
 /// the storage is dropped, leaving it alone on disk. It never reads the
 /// file itself: a read failing here would turn into an empty storage
 /// written over the app's entries.
@@ -489,7 +544,20 @@ fn run_writer(mut journal: Journal, messages: Receiver<Message>) {
     let failed = |e: &Error, path: &Path| {
         log::error!(target: "js", "the app's storage could not be written to {}: {e}", path.display());
     };
-    while let Ok(first) = messages.recv() {
+    loop {
+        if let Err(e) = journal.rewrite_due(Instant::now()) {
+            failed(&e, &journal.path);
+        }
+        let first = match journal.due {
+            Some(due) => match messages.recv_deadline(due) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                message => message.ok(),
+            },
+            None => messages.recv().ok(),
+        };
+        let Some(first) = first else {
+            break;
+        };
         let mut flushes = Vec::new();
         let burst = std::iter::once(first)
             .chain(messages.try_iter())
@@ -1049,6 +1117,118 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec(&entries).unwrap()).unwrap();
         std::fs::write(dir.join("storage.log"), log).unwrap();
         assert_eq!(read(&file).unwrap().entries, entries);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the files of the storage in `dir` hold.
+    fn on_disk(dir: &Path) -> String {
+        let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        read("storage.json") + &read("storage.log")
+    }
+
+    fn set(key: &str, value: &str) -> StorageChange {
+        StorageChange::Set(key.into(), value.into())
+    }
+
+    /// Waits until the files in `dir` no longer hold `value`.
+    fn leaves_the_disk(dir: &Path, value: &str) {
+        let until = Instant::now() + REMOVED_AFTER * 90;
+        while on_disk(dir).contains(value) {
+            assert!(Instant::now() < until, "still there: {}", on_disk(dir));
+            std::thread::sleep(REMOVED_AFTER / 20);
+        }
+    }
+
+    #[test]
+    fn a_removed_value_leaves_the_disk_while_the_app_runs() {
+        let dir = scratch("removed");
+        let storage = FileStorage::open(&dir);
+        storage.write(set("kept", "here")).unwrap();
+        storage.write(set("token", "first")).unwrap();
+        flushed(&storage).unwrap();
+        assert!(on_disk(&dir).contains("first"));
+        storage
+            .write(StorageChange::Remove("token".into()))
+            .unwrap();
+        leaves_the_disk(&dir, "first");
+        storage.write(StorageChange::Clear).unwrap();
+        leaves_the_disk(&dir, "here");
+        drop(storage);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An app killed right after a removal: the next run takes the value off
+    /// the disk, once it changes something.
+    #[test]
+    fn a_value_removed_before_a_crash_leaves_the_disk_in_the_next_run() {
+        let dir = scratch("removed-crash");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("storage.json"), r#"{"kept":"1","token":"first"}"#).unwrap();
+        std::fs::write(dir.join("storage.log"), "[\"remove\",\"token\"]\n").unwrap();
+        let storage = FileStorage::open(&dir);
+        assert_eq!(storage.load().unwrap().len(), 1);
+        storage.write(set("kept", "2")).unwrap();
+        leaves_the_disk(&dir, "first");
+        drop(storage);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removals_share_a_rewrite() {
+        let dir = scratch("removed-often");
+        let file = dir.join("storage.json");
+        let mut kept = Journal::new(file.clone(), &read(&file).unwrap());
+        // A change that removes nothing rewrites nothing.
+        kept.commit([set("a", "1"), StorageChange::Remove("b".into())])
+            .unwrap();
+        assert!(kept.due.is_none());
+        kept.commit([set("b", "2"), StorageChange::Remove("a".into())])
+            .unwrap();
+        let first = kept.due.unwrap();
+        // A later one does not put it off.
+        kept.commit([set("a", "3"), StorageChange::Remove("a".into())])
+            .unwrap();
+        assert_eq!(kept.due, Some(first));
+        kept.rewrite_due(first - REMOVED_AFTER / 2).unwrap();
+        assert!(!file.exists());
+        kept.rewrite_due(first).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"b":"2"}"#);
+        assert!(kept.due.is_none() && !log_path(&file).exists());
+        // Beside large values the next waits longer, unless nothing is left.
+        kept.commit([set("large", &"x".repeat(LOG_MIN as usize))])
+            .unwrap();
+        kept.commit([set("a", "4"), StorageChange::Remove("a".into())])
+            .unwrap();
+        assert_eq!(kept.due, Some(first + REMOVED_EVERY));
+        kept.commit([StorageChange::Clear]).unwrap();
+        let last = kept.due.unwrap();
+        assert!(last < first + REMOVED_EVERY);
+        kept.rewrite_due(last).unwrap();
+        assert_eq!(on_disk(&dir), "{}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The file cannot be rewritten, but the log can be appended to: changes
+    /// are kept as before, and the rewrite is tried again.
+    #[test]
+    fn a_rewrite_that_fails_after_a_removal_leaves_the_log_in_use() {
+        let dir = scratch("removed-failed");
+        let file = dir.join("storage.json");
+        let mut kept = Journal::new(file.clone(), &read(&file).unwrap());
+        kept.commit([set("a", "1"), StorageChange::Remove("a".into())])
+            .unwrap();
+        // A directory where the temporary file goes.
+        let blocked = dir.join("storage.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let due = kept.due.unwrap();
+        kept.rewrite_due(due).unwrap_err();
+        assert_eq!(kept.due, Some(due + REMOVED_EVERY));
+        kept.commit([set("b", "2")]).unwrap();
+        assert_eq!(read(&file).unwrap().entries, kept.entries);
+        std::fs::remove_dir(&blocked).unwrap();
+        kept.rewrite_due(due + REMOVED_EVERY).unwrap();
+        assert!(kept.due.is_none());
+        assert_eq!(on_disk(&dir), r#"{"b":"2"}"#);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

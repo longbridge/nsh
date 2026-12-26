@@ -807,6 +807,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             }),
         },
     );
+    crate::navigation::window_opened(surface, view);
     set_attributes(surface, id, &options.attributes);
     // The app's appearance was settled before this window opened (under
     // `run_app`, on the invisible host): it takes it now, or its menus stay
@@ -4141,6 +4142,97 @@ mod tests {
             assert!(removed(&surface, &first));
             assert!(removed(&surface, &second));
             assert!(focused, "a click focuses a field in the first window");
+        });
+    }
+
+    /// A dialog open from the first render is presented before the window
+    /// of the app's own that holds it opens (its insertion comes first in
+    /// the batch): it shows in that window, at its size, not under the
+    /// surface's root, whose window never shows.
+    #[test]
+    fn a_dialog_presented_before_its_window_opens_moves_into_it() {
+        use nsh_core::{Command, InputConfig, ModalConfig, MountItem, ViewKind};
+
+        use crate::gtk_test::{run, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let create = |id, kind| MountItem::Create { id, kind };
+            let insert = |parent, child| MountItem::Insert {
+                parent,
+                child,
+                before: None,
+            };
+            let modal = |id, window| MountItem::ModalConfig {
+                id,
+                config: ModalConfig {
+                    window,
+                    ..Default::default()
+                },
+            };
+            let open = Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::default())));
+            {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in [
+                    // The main window has a dialog of its own, which stays.
+                    create(30, ViewKind::Modal),
+                    modal(30, ROOT_ID),
+                    insert(ROOT_ID, 30),
+                    // Two in the window, in the order they opened.
+                    create(7, ViewKind::Modal),
+                    create(20, ViewKind::Modal),
+                    modal(20, 7),
+                    insert(7, 20),
+                    create(21, ViewKind::Modal),
+                    modal(21, 7),
+                    insert(7, 21),
+                    create(22, ViewKind::Input),
+                    MountItem::Frame {
+                        id: 22,
+                        frame: crate::gtk_test::frame(10.0, 10.0, 200.0, 36.0),
+                    },
+                    MountItem::Input {
+                        id: 22,
+                        config: Box::new(InputConfig::default()),
+                    },
+                    insert(21, 22),
+                    insert(ROOT_ID, 7),
+                    MountItem::Command {
+                        id: 7,
+                        command: open,
+                    },
+                ] {
+                    mounter.apply(&surface, &item);
+                }
+                mounter.end_batch(&surface);
+            }
+            let root = view(&surface, 7);
+            let (under, top) = (view(&surface, 20), view(&surface, 21));
+            for dialog in [&under, &top] {
+                assert_eq!(
+                    dialog.parent().as_ref(),
+                    Some(root.upcast_ref()),
+                    "the dialog is in the window it opened with"
+                );
+                assert_eq!(dialog.state().frame.size, root.state().frame.size);
+            }
+            assert!(root.state().frame.size.width > Points::ZERO);
+            assert_eq!(under.next_sibling().as_ref(), Some(top.upcast_ref()));
+            assert_eq!(
+                view(&surface, 30).parent().as_ref(),
+                Some(surface.root.upcast_ref()),
+                "the main window's own dialog stays"
+            );
+            // Only the newest can take the keyboard, as one opened later.
+            let window = surface.windows.borrow()[&7].window.clone();
+            window.present();
+            let field = view(&surface, 22);
+            assert!(wait_until(|| field.is_mapped()), "the dialog shows");
+            assert!(top.can_focus() && !under.can_focus());
+            crate::text_input::focus(&field);
+            assert!(wait_until(|| gtk::prelude::RootExt::focus(&window)
+                .is_some_and(|w| w == field || w.is_ancestor(&field))));
+            window.destroy();
         });
     }
 

@@ -380,6 +380,9 @@ impl<C: Class> ClassInstance for InstanceCell<C> {
             .try_borrow_mut()
             .map_err(|_| reentrant(C::DEF.name))?
             .take();
+        if let Some(value) = &value {
+            crate::runtime::audio::disposed(value);
+        }
         // Dropped after the borrow: its drop may reach JS (callbacks).
         drop(value);
         Ok(())

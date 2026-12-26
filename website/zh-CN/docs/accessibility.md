@@ -280,9 +280,11 @@ function Quantity() {
 | `magicTap` | 双指双击 | |
 | `escape` | 双指 Z 字形擦除 | |
 
-带有 `increment` 或 `decrement` 的元素，不论角色如何都是可调整的：图表保持 `"image"` 角色，同样能用 VoiceOver 的轻扫和 TalkBack 的滚动逐个切换数据点，每一步之后读出它的 `accessibilityValue`。
+在 iOS 和 Android 上，带有 `increment` 或 `decrement` 的元素，不论角色如何都是可调整的：图表保持 `"image"` 角色，同样能用 VoiceOver 的轻扫和 TalkBack 的滚动逐个切换数据点，每一步之后读出它的 `accessibilityValue`。
 
 在 macOS 上，`activate` 是元素的按下操作，`increment` / `decrement` 是它的标准可调整操作。
+
+在 Windows 上，屏幕阅读器通过 UI Automation 的 `RangeValue.SetValue` 请求 `increment` 或 `decrement`。目标值与当前值相差不超过 `SmallChange`（取值范围的二十分之一）时，NSH 请求向对应方向增减一步，实际步长由你的处理函数决定。差值更大时，NSH 会拒绝请求。
 
 其他名称都成为自定义操作，以 `label`（或名称）列在 VoiceOver 的操作转子和 TalkBack 的操作菜单中。自定义操作是滑动删除之类手势的无障碍替代：
 
@@ -431,34 +433,31 @@ fn upload() -> impl IntoElement {
 
 ## 减少动态效果
 
-当用户打开 iOS 的"减弱动态效果"或 Android 的"移除动画"时，`reduce_motion()`（Rust）和 `reduceMotion()`（TSX）为 `true`。你的动画按你编写的方式运行，所以用它，或 Tailwind 的 `motion-reduce:` 和 `motion-safe:` 变体，把大幅度的运动替换为淡入淡出或直接切换：
+当用户打开 iOS 的"减弱动态效果"或 Android 的"移除动画"时，`reduce_motion()`（Rust）和 `reduceMotion()`（TSX）为 `true`。动效和布局动画会[自动遵循这一设置](./animation.md#减少动态效果)。其他动画按你编写的方式运行，所以用它，或 Tailwind 的 `motion-reduce:` 和 `motion-safe:` 变体，把大幅度的运动替换为淡入淡出或直接切换：
 
 ```tsx tabs
 import { View } from "nsh";
 import { reduceMotion } from "nsh";
-import { LayoutAnimation } from "nsh";
 
-const toggle = () => {
-  if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.Presets.spring);
-  expanded.set(!expanded());
-};
+const open = () => (reduceMotion() ? panel.set(0) : panel.spring(0));
 
 <View onPress={open} class="transition active:scale-95 motion-reduce:transition-none" />
 <View class="motion-safe:animate-bounce" />
 ```
 
 ```rust tabs
-use nsh_core::{element::LayoutAnimation, prelude::*};
+use nsh_core::prelude::*;
 
-let toggle = move || {
-    if !reduce_motion() {
-        animate_layout(LayoutAnimation::SPRING);
+let open = move || {
+    if reduce_motion() {
+        panel.set(0.0);
+    } else {
+        panel.spring(0.0, Spring::default());
     }
-    expanded.update(|e| *e = !*e);
 };
 
 view()
-    .on_press(toggle)
+    .on_press(open)
     .when(!reduce_motion(), |v| v.active(|s| s.scale(0.95)))
 ```
 

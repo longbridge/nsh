@@ -462,7 +462,7 @@ pub struct Headless {
     /// engine: what their ends set off (a sheet that leaves once its slide
     /// out ends) is work it has not run yet when the report goes.
     reported: u64,
-    /// The app left (`process.exit`, `Command::ExitApp`): no more batches
+    /// The app left (`process.exit` or a desktop quit): no more batches
     /// come, and waits end.
     exited: bool,
     /// Why the manual clock can no longer be trusted: a move the engine
@@ -1671,6 +1671,10 @@ impl Headless {
             observer(&self.step, batch);
         }
         self.react();
+        if self.windows.as_ref().is_some_and(windows::Windows::quit) {
+            self.exited = true;
+            self.engine.__quit();
+        }
     }
 
     /// Does what a platform does after a batch: reports where commands
@@ -1845,7 +1849,7 @@ impl Headless {
 
     /// Whether the app quit (`Application.quit()`, the Quit menu role, or
     /// the core quitting on the last window's close): the headless platform
-    /// records it, and the test process goes on.
+    /// runs the quit listeners, and the test process goes on.
     pub fn quit(&mut self) -> bool {
         self.catch_up();
         self.windows.as_ref().is_some_and(|windows| windows.quit())
@@ -2809,6 +2813,19 @@ impl Headless {
         }
     }
 
+    /// Fails the step on view `id`, which `selector` names, when another
+    /// view is drawn over it at `at` (in the root) and takes the pointer.
+    fn uncovered(&self, id: NodeId, selector: &str, at: Point<Points>) -> Result<(), String> {
+        match self.screen.covering(id, at) {
+            Some(cover) => Err(format!(
+                "{}; {}",
+                failure::covered(selector, &self.screen.selector_of(cover)),
+                self.on_screen()
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Whether a view on screen shows the text `text`.
     pub fn shows(&self, text: &str) -> bool {
         self.screen.shows(text)
@@ -2866,12 +2883,8 @@ impl Headless {
             // that point takes the press, as it does at the middle.
             if let Some((to, inside)) = self.screen.routed_press(id, point) {
                 (id, routed) = (to, Some(inside));
-            } else if let Some(cover) = self.screen.covering(id, point) {
-                return Err(format!(
-                    "{}; {}",
-                    failure::covered(selector, &self.screen.selector_of(cover)),
-                    self.on_screen()
-                ));
+            } else {
+                self.uncovered(id, selector, point)?;
             }
         } else if let Some(target) = self.screen.bounds_in_root(id) {
             // A real finger lands where the view is drawn: a view drawn over
@@ -2903,14 +2916,8 @@ impl Headless {
             landed = Some(point);
             if let Some((to, inside)) = self.screen.routed_press(id, point) {
                 (id, routed) = (to, Some(inside));
-            } else if (visible.is_some() || target.is_empty())
-                && let Some(cover) = self.screen.covering(id, point)
-            {
-                return Err(format!(
-                    "{}; {}",
-                    failure::covered(selector, &self.screen.selector_of(cover)),
-                    self.on_screen()
-                ));
+            } else if visible.is_some() || target.is_empty() {
+                self.uncovered(id, selector, point)?;
             }
         }
         let at = page
@@ -3001,24 +3008,6 @@ impl Headless {
     /// canvas) is a first click. `None` when the view has no
     /// bounds.
     fn press_payload(&mut self, view: NodeId, at: Option<Point<Points>>) -> EventPayload {
-        // In a terminal a press gives the stop it is on (or in) the
-        // focus, as terminal apps do, and Tab goes on from there.
-        let stop = (self.environment.idiom == nsh_core::platform::Idiom::Terminal)
-            .then(|| self.screen.stop_around(view))
-            .flatten();
-        let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
-        if let Some(stop) = stop {
-            self.move_focus(Some(stop));
-        } else if self.screen.key_focus().is_some_and(|id| id != view)
-            || (desktop
-                && self.screen.focused().is_some_and(|id| id != view)
-                && !self.screen.keeps_focus(view))
-        {
-            // A pointer's press takes the keyboard focus off the view Tab
-            // gave it to, and on the desktops off a field it is outside of
-            // (unless pressed in a `focusable={false}` view).
-            self.move_focus(None);
-        }
         let Some(bounds) = self.screen.bounds_in_root(view) else {
             return EventPayload::None;
         };
@@ -3034,6 +3023,23 @@ impl Headless {
             .screen
             .point_in_root(view, position)
             .unwrap_or(bounds.origin + position);
+        let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        if desktop && self.environment.os == Os::Windows {
+            self.move_focus(self.screen.windows_press_focus(view, page_position));
+        } else if self.environment.idiom == nsh_core::platform::Idiom::Terminal
+            && let Some(stop) = self.screen.stop_around(view)
+        {
+            self.move_focus(Some(stop));
+        } else if self.screen.key_focus().is_some_and(|id| id != view)
+            || (desktop
+                && self.screen.focused().is_some_and(|id| id != view)
+                && !self.screen.keeps_focus(view))
+        {
+            // A pointer's press takes the keyboard focus off the view Tab
+            // gave it to, and on the desktops off a field it is outside of
+            // (unless pressed in a `focusable={false}` view).
+            self.move_focus(None);
+        }
         let now = self.clock.now();
         let clicks = match self.last_press {
             Some((last, at, from, clicks))
@@ -5442,6 +5448,10 @@ mod tests {
         let mut app =
             Headless::start(EngineConfig::new(crate::windowed_root::<MovedCells>())).unwrap();
         app.first_render().unwrap();
+        // At 390 points wide, the window shows part of the first cell and none of the second.
+        assert_eq!(app.screen().matches("id:cell-a1"), Ok(true));
+        assert_eq!(app.screen().matches("id:cell-b1"), Ok(false));
+        app.set_viewport(Size::new(px(600.0), px(844.0))).unwrap();
         app.wait_for("id:cell-b1").unwrap();
         app.press("id:cell-b1").unwrap();
         app.wait_for("text:pressed: 1").unwrap();
@@ -7326,6 +7336,23 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn a_windows_press_focuses_the_chart_even_though_its_card_takes_the_press() {
+        let mut config = EngineConfig::new(crate::windowed_root::<FocusStops>());
+        config.environment.os = Os::Windows;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("id:chart").unwrap();
+        app.wait_for("Opens 1 presses 0 steps 0 focused true")
+            .unwrap();
+        // Return on the chart does not press its card.
+        app.press_key("enter").unwrap();
+        app.press_key("right").unwrap();
+        app.wait_for("Opens 1 presses 0 steps 1 focused true")
+            .unwrap();
+    }
+
     /// A dialog whose Return allows (a global binding, outside text
     /// fields), Mod+Return too, with an input and two buttons.
     #[component]
@@ -8274,6 +8301,60 @@ mod tests {
         assert_eq!(app.screen().key_focus(), Some(second));
     }
 
+    /// A drawer that slides out of the window while its pad has the focus.
+    #[component]
+    fn MovingDrawer() -> impl IntoElement {
+        let shift = signal(0.0);
+        let heard = signal(String::new());
+        view()
+            .flex_1()
+            .child(view().test_id("a").h(px(40.0)).focusable(true))
+            .child(
+                view()
+                    .test_id("drawer")
+                    .w(px(120.0))
+                    .translate_x(move || px(shift.get()))
+                    .child(
+                        view()
+                            .test_id("pad")
+                            .focusable(true)
+                            .on_key_down(move |e: &KeyEvent| {
+                                if e.key == "x" {
+                                    shift.set(-200.0);
+                                }
+                                heard.set(key_name(e));
+                            })
+                            .child(text("Pad")),
+                    ),
+            )
+            .child(view().test_id("b").h(px(40.0)).focusable(true))
+            .child(text(move || format!("heard {}", heard.get())))
+    }
+
+    #[test]
+    fn a_transform_moves_a_view_out_of_selectors_but_not_the_tab_order() {
+        let mut app = start_linux(crate::windowed_root::<MovingDrawer>());
+        app.first_render().unwrap();
+        let [a, pad, b] = ["id:a", "id:pad", "id:b"].map(|s| app.screen().id(s).unwrap());
+        app.press_key("tab").unwrap();
+        assert_eq!(app.screen().key_focus(), Some(a));
+        app.press_key("tab").unwrap();
+        assert_eq!(app.screen().key_focus(), Some(pad));
+        app.press_key("x").unwrap();
+        app.wait_for("heard x").unwrap();
+        assert_eq!(app.screen().matches("id:drawer"), Ok(false));
+        assert_eq!(app.screen().matches("id:pad"), Ok(false));
+        assert!(!app.shows("Pad"));
+        // The pad still takes keys, and Tab can leave it and come back.
+        assert_eq!(app.screen().tab_stops(), [a, pad, b]);
+        app.press_key("y").unwrap();
+        app.wait_for("heard y").unwrap();
+        app.press_key("tab").unwrap();
+        assert_eq!(app.screen().key_focus(), Some(b));
+        app.press_key("shift+tab").unwrap();
+        assert_eq!(app.screen().key_focus(), Some(pad));
+    }
+
     /// A focusable pad in a view that hears the keys it lets through.
     #[component]
     fn KeyBubble() -> impl IntoElement {
@@ -8654,6 +8735,11 @@ mod tests {
                 app.press_key("tab").unwrap();
                 assert!(app.screen().key_focus().is_some(), "{os:?} {idiom:?}");
                 assert!(app.shows("down none"), "{os:?} {idiom:?}");
+                app.hold_keys("mod", true).unwrap();
+                app.hold_keys("mod", false).unwrap();
+                let key = if os == Os::MacOs { "Meta" } else { "Control" };
+                assert_eq!(app.shows(&format!("down {key}")), hears, "{os:?} {idiom:?}");
+                assert_eq!(app.shows(&format!("up {key}")), hears, "{os:?} {idiom:?}");
                 app.press_key("left").unwrap();
                 for heard in ["down ArrowLeft", "ancestor ArrowLeft false", "up ArrowLeft"] {
                     assert_eq!(app.shows(heard), hears, "{heard} on {os:?} {idiom:?}");
@@ -8669,7 +8755,10 @@ mod tests {
         let pad = element_ref();
         let presses = signal(0);
         let heard = signal(String::from("keys:"));
+        let modifiers = signal(String::new());
         let log = move |mark: &str, e: &KeyEvent| {
+            let m = e.modifiers;
+            modifiers.set(format!("ctrl {} shift {}", m.ctrl, m.shift));
             let captured = if e.default_prevented { "!" } else { "" };
             heard.update(|h| h.push_str(&format!(" {mark}{}{captured}", e.key.as_ref())));
         };
@@ -8693,6 +8782,7 @@ mod tests {
             )
             .child(text(move || heard.get()))
             .child(text(move || format!("pressed {}", presses.get())))
+            .child(text(move || modifiers.get()))
     }
 
     #[component]
@@ -8722,6 +8812,26 @@ mod tests {
         assert!(app.shows("pressed 1"), "{:?}", app.screen().texts());
         let texts = app.screen().texts();
         texts[0].trim_start_matches("keys:").trim().to_owned()
+    }
+
+    #[test]
+    fn a_focused_view_hears_each_held_modifier_change() {
+        let mut app = start_linux(crate::windowed_root::<CapturesAll>());
+        app.first_render().unwrap();
+        app.press("id:pad").unwrap();
+        assert!(app.hold_keys("ctrl+bad", true).is_err());
+        assert!(!app.held.ctrl);
+        app.hold_keys("ctrl", true).unwrap();
+        assert!(app.shows("keys: +Control!"), "{:?}", app.screen().texts());
+        assert!(app.shows("ctrl true shift false"));
+        // Mod is already held on Linux. Only Shift goes down.
+        app.hold_keys("mod+shift", true).unwrap();
+        assert!(app.shows("ctrl true shift true"));
+        app.hold_keys("control", false).unwrap();
+        assert!(app.shows("ctrl false shift true"));
+        app.hold_keys("shift", false).unwrap();
+        assert!(app.shows("ctrl false shift false"));
+        assert!(app.shows("keys: +Control! +Shift! -Control! -Shift!"));
     }
 
     #[test]

@@ -33,7 +33,8 @@
 //! WebView2 is asynchronous: the environment (one per thread and profile
 //! folder, `%LOCALAPPDATA%\<app id>\WebView2`) and then the controller are
 //! made in the background, from the first props (`incognito` makes an
-//! InPrivate controller, whose website data stays in memory). Props and
+//! InPrivate controller, whose website data stays in memory, shared by the
+//! InPrivate controllers open at the same time). Props and
 //! commands that come before the controller is ready wait for it
 //! ([`WebItem::ready`]). With MSVC the WebView2 loader is linked
 //! statically (`WebView2LoaderStatic.lib`), so apps do not ship
