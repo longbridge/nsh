@@ -596,6 +596,7 @@ impl<'a> DrawCx<'a> {
             radii: radii_px,
             continuous: radii.continuous,
             alpha: self.alpha,
+            scale: s,
         })
     }
 
@@ -9325,6 +9326,51 @@ mod tests {
                 "transforms {transforms:?}"
             );
             assert_eq!((rect.left, rect.top), origin, "transforms {transforms:?}");
+        }
+    }
+
+    #[test]
+    fn placement_records_the_window_scale() {
+        struct Item;
+        impl Hosted for Item {
+            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+        }
+
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        for scale in [1.0f32, 1.5, 2.0] {
+            let surface = Surface::new(Default::default());
+            surface.resized((400, 400), scale);
+            surface.root.state_mut().frame = rect(0.0, 0.0, 400.0 / scale, 400.0 / scale);
+            let host = view(
+                Some(&surface.root),
+                2,
+                ViewKind::Native,
+                rect(10.0, 20.0, 100.0, 60.0),
+            );
+            let item: Rc<dyn Hosted> = Rc::new(Item);
+            host.state_mut().natives.push(crate::view::Native {
+                item,
+                rect: rect(0.0, 0.0, 100.0, 60.0),
+            });
+
+            let back = target(&gfx, (400, 400));
+            let drawn = draw_into(&surface, &gfx, &back, scale, false, None, None, None).unwrap();
+            assert_eq!(drawn.composed.len(), 1, "scale {scale}");
+            let at = &drawn.composed[0].at;
+            assert_eq!(at.scale, scale, "scale {scale}");
+            assert_eq!(
+                at.size,
+                (
+                    (100.0 * scale).round() as i32,
+                    (60.0 * scale).round() as i32
+                ),
+                "scale {scale}"
+            );
         }
     }
 }

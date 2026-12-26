@@ -662,9 +662,10 @@ Pause the renderer on `None` and resume on `Some`. NSH moves and clips the windo
 
 A composed component (`composed()` / `visual()` / `placed(&mut self, at: Option<Placement>)`)
 receives `Placement::size`, `clip` and `radii` in physical pixels already, so no scale is
-needed to size a swap chain. When a composed component needs the window's points-to-pixels
-scale (for text, line widths or mapping `Pointer` positions from points to pixels), pass it
-as a prop from `currentWindow()` with `pixelRatio()` as the fallback (in Rust:
+needed to size a swap chain. `Placement::scale` gives the window's points-to-pixels scale
+directly (for text, line widths or mapping `Pointer` positions from points to pixels). When
+you need the scale outside `placed` (or with `pixelRatio()`), pass it as a prop from
+`currentWindow()` with `pixelRatio()` as the fallback (in Rust:
 `current_window().state()` / `scale_factor`, falling back to `pixel_ratio()`), or read
 `nsh_platform_windows::element_bounds(node)` inside a function passed to `run_on_main_thread`
 (where `node` is the element's `ref` node passed in by the app):

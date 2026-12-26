@@ -101,6 +101,8 @@ pub struct Placement {
     pub(crate) continuous: bool,
     /// The opacity it is drawn with (its own and its ancestors').
     pub alpha: f32,
+    /// The window's points-to-pixels scale.
+    pub scale: f32,
 }
 
 /// One clipping ancestor's rounded rectangle (window pixels): its bounds
@@ -1003,6 +1005,7 @@ mod tests {
             radii: [8.0; 4],
             continuous: false,
             alpha: 1.0,
+            scale: 1.0,
         }
     }
 
@@ -1145,6 +1148,7 @@ mod tests {
             radii: [0.0; 4],
             continuous: false,
             alpha: 1.0,
+            scale: 1.0,
         };
         let b = p.bounds();
         assert_eq!((b.left, b.top, b.right, b.bottom), (10, 21, 110, 71));

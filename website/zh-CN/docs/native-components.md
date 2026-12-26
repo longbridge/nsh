@@ -681,7 +681,7 @@ fn register(app: &AppView) {
 绘制出来的组件会像普通视图一样被遮挡、裁剪和变换，触摸由它的容器接收。通过 `window` 返回子窗口的组件会随视图移动、裁剪和隐藏，
 自己接收输入，并位于 NSH 绘制的所有内容之上（绘制在它上方的 NSH 内容会被遮住，和 Web 视图一样）。`ComponentContext::emit`、`set_size`（单位为点）和 `redraw` 可以在任意线程调用。请在 `AppView::load` 之前注册；注册表属于一个 `AppView`（以及用同一个 `AppOptions` 创建的视图）。
 
-提供合成 visual 的组件（`composed()` / `visual()` / `placed(&mut self, at: Option<Placement>)`）收到的 `Placement::size`、`clip` 和 `radii` 已经是物理像素，无需再乘缩放比即可确定 swap chain 尺寸。如果组件需要所在窗口的逻辑点到物理像素的缩放比（用于文字、线宽或把 `Pointer` 的点坐标换算成像素），可以通过 `currentWindow()` 搭配 `pixelRatio()` 兜底作为 prop 传入（Rust 侧对应 `current_window().state()` 的 `scale_factor`，回退到 `pixel_ratio()`），或在传给 `run_on_main_thread` 的回调中用应用传入的元素 `ref` 节点读取 `nsh_platform_windows::element_bounds(node)`：
+提供合成 visual 的组件（`composed()` / `visual()` / `placed(&mut self, at: Option<Placement>)`）收到的 `Placement::size`、`clip` 和 `radii` 已经是物理像素，无需再乘缩放比即可确定 swap chain 尺寸。`Placement::scale` 会直接给出所在窗口的逻辑点到物理像素的缩放比（用于文字、线宽或把 `Pointer` 的点坐标换算成像素）。如果需要在 `placed` 之外获取缩放比，可以通过 `currentWindow()` 搭配 `pixelRatio()` 兜底作为 prop 传入（Rust 侧对应 `current_window().state()` 的 `scale_factor`，回退到 `pixel_ratio()`），或在传给 `run_on_main_thread` 的回调中用应用传入的元素 `ref` 节点读取 `nsh_platform_windows::element_bounds(node)`：
 
 ```tsx
 import { pixelRatio } from "nsh";
