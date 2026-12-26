@@ -418,7 +418,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `focusVisible` and treats it as keyboard focus whatever its heuristics say after a click (`focusPressable`), the
   headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. A `blur()` takes the
   focus off its own view only: on a view without the focus it leaves an input editing elsewhere alone; only the
-  root's (`dismiss_keyboard`) ends any editing. Linux grabs the
+  root's (`dismiss_keyboard`) ends any editing. On macOS a web view has the focus while its page does
+  (`native::focused_web`), so its `blur()` takes the keyboard back from the page. Linux grabs the
   stop's widget (`key_focus::focus`), Android requests the native focus on a managed stop
   (`Mounter.focusManaged`, focusable in touch mode for that session), and keeps a request for a view not shown yet (a
   page in the batch that pushes it or under its transition shader, a dialog's content before its window shows) until

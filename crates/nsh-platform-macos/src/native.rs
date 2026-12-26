@@ -1043,25 +1043,24 @@ pub(crate) fn passes_wheel(surface: &Surface, native: &NSView) -> bool {
 /// Whether the keyboard focus is in one of the surface's web views (the
 /// page has it).
 pub(crate) fn web_focused(surface: &Surface) -> bool {
-    let Some(responder) = crate::input::event_root(surface)
+    crate::input::event_root(surface)
         .ns()
         .window()
-        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
-    else {
-        return false;
-    };
-    let Some(focused) = responder.downcast_ref::<NSView>() else {
-        return false;
-    };
-    let Ok(hosts) = surface.native.hosts.try_borrow() else {
-        return false;
-    };
-    hosts.values().any(|host| match host {
+        .is_some_and(|window| focused_web(surface, &window).is_some())
+}
+
+/// The web view whose page has the keyboard focus of `window`, if one has.
+pub(crate) fn focused_web(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
+    let responder = crate::popup::focus_window(window).firstResponder()?;
+    let focused = responder.downcast_ref::<NSView>()?;
+    let hosts = surface.native.hosts.try_borrow().ok()?;
+    hosts.iter().find_map(|(id, host)| match host {
         Host::Web(WebHost { web: Some(web), .. }) => {
             // SAFETY: a WKWebView is an NSView.
-            focused.isDescendantOf(unsafe { as_view(web) })
+            let web = unsafe { as_view(web) };
+            focused.isDescendantOf(web).then_some(*id)
         }
-        _ => false,
+        _ => None,
     })
 }
 
