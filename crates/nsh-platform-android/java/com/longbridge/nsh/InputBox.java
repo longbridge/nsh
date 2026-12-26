@@ -66,6 +66,8 @@ final class InputBox extends FrameLayout implements Node {
     private static final int SUBMIT_AND_BLUR = 1, NEWLINE = 2;
     private int submit = SUBMIT_AND_BLUR;
     private boolean applying;
+    /** Text went in before the field's own without a new `Editable` ({@link #growBefore}): its undo history is out of place. */
+    private boolean undoStale;
     private boolean configured;
     /** The input type of the last props ({@link InputType}). */
     private int inputType;
@@ -273,6 +275,7 @@ final class InputBox extends FrameLayout implements Node {
 
             @Override
             public boolean onTextContextMenuItem(int item) {
+                if (undoStale && (item == android.R.id.undo || item == android.R.id.redo)) return true;
                 if (item != android.R.id.paste && item != android.R.id.pasteAsPlainText) {
                     return super.onTextContextMenuItem(item);
                 }
@@ -1152,7 +1155,10 @@ final class InputBox extends FrameLayout implements Node {
         // before its caret) keeps the caret after it, where an input method
         // reads the text it moves through.
         boolean atEnd = start == selection && selection == edit.length();
-        edit.setText(text);
+        if (!atEnd || !growBefore(text)) {
+            edit.setText(text);
+            undoStale = false;
+        }
         edit.setSelection(atEnd ? text.length() : Math.min(Math.max(selection, 0), text.length()));
         applying = false;
         // `setText` puts the caret at 0 on the way, which is not a move to
@@ -1164,6 +1170,23 @@ final class InputBox extends FrameLayout implements Node {
                     new Object[] {(double) newStart, (double) newEnd});
         }
         return false;
+    }
+
+    /**
+     * Sets a value that only adds text before the field's, in an editor's hidden input (the one without a caret),
+     * by inserting it: `setText` restarts the keyboard's input, and Gboard then ends the repeat of a held Delete,
+     * which had just emptied the input of the text before the editor's caret. False when the value is another.
+     */
+    private boolean growBefore(String text) {
+        Editable content = edit.getText();
+        if (edit.isCursorVisible() || content == null || !text.endsWith(content.toString())) return false;
+        // Without the filters, as TextView's undo is one: the text is not the user's to undo.
+        InputFilter[] filters = content.getFilters();
+        content.setFilters(new InputFilter[0]);
+        content.insert(0, text, 0, text.length() - content.length());
+        content.setFilters(filters);
+        undoStale = true;
+        return true;
     }
 
     /**

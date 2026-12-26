@@ -287,7 +287,9 @@ followed by a `Backspace` whose replacement `InputValue` is dropped when the nex
 keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
 the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text, or is a
 shorter end of it that is not empty (a held Delete in a sink of 128 bytes leaves it shorter than the context, which reaches
-further back): setting it again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
+further back): setting it again would stop the held Delete. Once a held Delete has emptied the
+sink, Android's `InputBox` inserts the next context (`growBefore`): `setText` would restart the keyboard, which stops the
+held Delete as well. A platform drops a value that arrives after the user typed (iOS's
 `Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
 50 ms for the text of an edit made there, as a forward move waits for an insertion's; a move followed without one shows
 the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Android and GPUI report an edit's caret
