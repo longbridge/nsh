@@ -479,8 +479,9 @@ spawn(async move { input.set(web_input_available().await) });
 
 A web view keeps the website data of its pages (cookies, local storage, IndexedDB, the cache) with the app's, so a
 sign-in in one web view is there in the next and after the app restarts. A web view that shows pages the app does not
-trust (HTML someone else made, a one-time sign-in) takes `incognito`: its pages get a store of their own, kept in
-memory and gone with the web view.
+trust (HTML someone else made, a one-time sign-in) takes `incognito`: on iOS, macOS and Linux its
+pages get a store of their own, kept in memory and gone with the web view. On Windows and Android web views can still
+share data, as the table below says.
 
 ```tsx tabs
 <WebView src="https://example.com/preview" incognito style={{ flex: 1 }} />
@@ -497,7 +498,7 @@ web view has and logs a warning. To switch, show a new web view. Each platform k
 |---|---|
 | iOS, macOS | A non-persistent `WKWebsiteDataStore` of its own. |
 | Linux | An ephemeral WebKit network session of its own. |
-| Windows | An InPrivate WebView2 controller. The incognito web views open at the same time share one store in memory, cleared when the last of them closes. |
+| Windows | An InPrivate WebView2 controller. The incognito web views open at the same time share one store in memory, cleared when the last of them closes. Close one before opening the next to keep their sessions apart. |
 | Android | Cookies and web storage are the app's, shared by every web view and kept after it closes. An incognito web view loads without the HTTP cache and saves no form data. |
 | Web | The browser's storage for the page's origin, as for any `iframe`. |
 

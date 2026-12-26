@@ -468,8 +468,8 @@ spawn(async move { input.set(web_input_available().await) });
 ### 网站数据
 
 网页视图把页面的网站数据（cookie、local storage、IndexedDB、缓存）和应用的放在一起，所以在一个网页视图里登录，下一个网页视图里、
-应用重启后也还是登录状态。显示应用不信任的页面（别人生成的 HTML、一次性的登录页）的网页视图加上 `incognito`：它的页面使用一份
-自己的存储，只在内存里，随网页视图一起销毁。
+应用重启后也还是登录状态。显示应用不信任的页面（别人生成的 HTML、一次性的登录页）的网页视图加上 `incognito`：在 iOS、macOS 和
+Linux 上，它的页面使用一份自己的存储，只在内存里，随网页视图一起销毁；在 Windows 和 Android 上，网页视图之间仍可能共用数据，见下表。
 
 ```tsx tabs
 <WebView src="https://example.com/preview" incognito style={{ flex: 1 }} />
@@ -486,7 +486,7 @@ web_view("https://example.com/preview").incognito(true).flex_1()
 |---|---|
 | iOS、macOS | 自己的一份非持久 `WKWebsiteDataStore`。 |
 | Linux | 自己的一份临时 WebKit 网络会话。 |
-| Windows | InPrivate 模式的 WebView2 控制器。同时打开的 incognito 网页视图共用一份内存中的存储，最后一个关闭时清空。 |
+| Windows | InPrivate 模式的 WebView2 控制器。同时打开的 incognito 网页视图共用一份内存中的存储，最后一个关闭时清空。要让各自的会话互不相通，先关闭一个再打开下一个。 |
 | Android | cookie 和网页存储属于整个应用，所有网页视图共用，网页视图关闭后仍然保留。incognito 网页视图加载时不使用 HTTP 缓存，也不保存表单数据。 |
 | Web | 浏览器为页面所在源保存的存储，和任何 `iframe` 一样。 |
 
