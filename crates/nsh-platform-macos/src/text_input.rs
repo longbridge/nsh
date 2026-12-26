@@ -3395,9 +3395,7 @@ impl AutomaticCorrections {
     }
 }
 
-/// Spelling a single-line field forces on the shared field editor: an
-/// explicit `spellCheck` or a password resolves from the config; `None` leaves
-/// the editor to AppKit's own state.
+/// The spelling a single-line field forces; `None` leaves AppKit's state alone.
 fn field_spelling(config: &InputConfig) -> Option<bool> {
     if config.secure || config.visible_password() || config.spell_check.is_some() {
         Some(config.checks_spelling(Os::MacOs))
@@ -3435,8 +3433,7 @@ impl FieldSpelling {
     }
 }
 
-/// Applies spelling to a single-line field's editor. An unset field leaves
-/// AppKit's state alone after any saved override was restored once.
+/// Applies a single-line field's spelling to its editor.
 fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
     let required = field_spelling(config);
     if let Some(editor) = view.downcast_ref::<FieldEditor>() {
@@ -3453,9 +3450,7 @@ fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
     }
 }
 
-/// The spelling and correction switches a multiline field's editor takes
-/// from `config`: spelling from [`InputConfig::checks_spelling`],
-/// corrections from `autoCorrect`.
+/// The spelling and correction switches for a multiline field's editor.
 fn spelling_switches(
     config: &InputConfig,
     read_automatic: impl FnOnce() -> AutomaticCorrections,
@@ -6890,14 +6885,10 @@ mod tests {
 
     #[test]
     fn field_spelling_saves_once_and_restores_once() {
-        // An unset field preserves an AppKit setting changed from the context
-        // menu, and a later style update does not write anything back.
         let (state, write) = FieldSpelling::default().plan(true, None);
         assert_eq!(state, FieldSpelling::default());
         assert_eq!(write, None);
 
-        // The first explicit field saves AppKit's current value. Repeated
-        // updates of the explicit field keep that saved value.
         let (state, write) = FieldSpelling::default().plan(false, Some(true));
         assert_eq!(state.appkit, Some(false));
         assert_eq!(write, Some(true));
@@ -6908,8 +6899,6 @@ mod tests {
         assert_eq!(state.appkit, Some(false));
         assert_eq!(write, Some(false));
 
-        // An unset field restores the saved value once; later updates leave
-        // AppKit's value alone again.
         let (state, write) = state.plan(false, None);
         assert_eq!(state, FieldSpelling::default());
         assert_eq!(write, Some(false));
@@ -6917,8 +6906,6 @@ mod tests {
         assert_eq!(state, FieldSpelling::default());
         assert_eq!(write, None);
 
-        // An explicit field that becomes unset while focused restores the
-        // value saved before its first override.
         let (state, write) = FieldSpelling::default().plan(true, Some(false));
         assert_eq!(state.appkit, Some(true));
         assert_eq!(write, Some(false));
@@ -6980,7 +6967,6 @@ mod tests {
                 replacement: true,
             }
         );
-        // Passwords (masked or shown as plain text) never check spelling.
         config.spell_check = Some(true);
         config.secure = true;
         let switches = spelling_switches(&config, || all);
