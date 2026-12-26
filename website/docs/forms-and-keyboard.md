@@ -240,7 +240,7 @@ In Rust, each prop is a method of `input()` named in snake case (`.placeholder(.
 
 A [`RichEditor`](../elements/rich-editor.md#corrections-and-capitals) takes `autoCapitalize` and `autoCorrect` too, both off by default.
 
-On Android, `spellCheck` on with `autoCorrect` off keeps keyboard suggestions and stops automatic correction. `spellCheck` off stops suggestions and automatic correction too. On Windows, automatic replacement follows spelling: with `spellCheck` off, automatic replacement is off too. With `spellCheck` on, `autoCorrect` off keeps the underlines without automatic replacement.
+On Android, `spellCheck` off turns keyboard suggestions off, and keyboards normally stop automatic correction with them. With `spellCheck` on and `autoCorrect` off, suggestions stay and automatic correction is not requested, though some keyboards may still correct multiline fields. On Windows, automatic replacement follows spelling: with `spellCheck` off, automatic replacement is off too. With `spellCheck` on, `autoCorrect` off keeps the underlines without automatic replacement.
 
 Events:
 

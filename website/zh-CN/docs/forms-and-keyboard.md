@@ -240,7 +240,7 @@ input()
 
 [`RichEditor`](../elements/rich-editor.md#自动更正与自动大写) 也接受 `autoCapitalize` 和 `autoCorrect`，两者默认关闭。
 
-在 Android 上，开启 `spellCheck` 而关闭 `autoCorrect` 时，键盘仍会显示建议，但不会自动更正。关闭 `spellCheck` 时，键盘建议和自动更正也会停止。在 Windows 上，自动替换跟随拼写开关：关闭 `spellCheck` 时，自动替换也会关闭。开启 `spellCheck` 时，关闭 `autoCorrect` 会保留下划线，但不会自动替换。
+在 Android 上，关闭 `spellCheck` 会关闭键盘建议，自动更正通常也随之停止。开启 `spellCheck` 而关闭 `autoCorrect` 时会保留键盘建议且不请求自动更正，但部分键盘仍可能自动更正多行输入框。在 Windows 上，自动替换跟随拼写开关：关闭 `spellCheck` 时，自动替换也会关闭。开启 `spellCheck` 时，关闭 `autoCorrect` 会保留下划线，但不会自动替换。
 
 事件：
 
