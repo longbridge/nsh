@@ -19,6 +19,7 @@ function App() {
   const color = signal("#ff0000");
   const drawn = signal("none");
   const settle = signal("none");
+  const failures = signal(0);
   return (
     <View style={{ flex: 1, padding: 20, backgroundColor: "#ffffff" }}>
       <View testID="press" onPress={() => color.set(color() === "#ff0000" ? "#00ff00" : "#ff0000")}>
@@ -26,6 +27,7 @@ function App() {
           testID="fill"
           color={color()}
           onDrawn={(e) => drawn.set(e.color)}
+          onError={(e) => { if (e.message) failures.update(n => n + 1); }}
           style={{ width: 200, height: 100, borderRadius: 24 }}
         />
       </View>
@@ -36,6 +38,7 @@ function App() {
         style={{ width: 200, height: 100 }}
       />
       <Text testID="settle">{settle()}</Text>
+      <Text testID="failures">{failures()}</Text>
     </View>
   );
 }

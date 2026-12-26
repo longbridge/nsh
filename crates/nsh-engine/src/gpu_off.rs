@@ -2,10 +2,10 @@
 //! render thread and no GPU, so GPU views draw nothing of their own. The
 //! backends' code stays the same either way.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nsh_core::{
-    JsonValue, NodeId,
+    EventKind, EventPayload, JsonValue, NodeId,
     animation::AnimatedPropValue,
     geometry::{Points, Size},
     gpu::GpuSource,
@@ -22,23 +22,42 @@ pub type Presenter = Box<dyn Fn(Option<&objc2_io_surface::IOSurfaceRef>) + Send>
 /// The GPU views of a surface, in a build without wgpu: they draw nothing.
 pub struct GpuViews {
     warned: bool,
+    views: rustc_hash::FxHashMap<NodeId, bool>,
+    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl GpuViews {
     /// No views; this build renders none.
     pub fn new(format: PixelFormat) -> Self {
         let _ = format;
-        Self { warned: false }
+        Self {
+            warned: false,
+            views: Default::default(),
+            wake: Default::default(),
+        }
     }
 
-    /// Never called: no render thread runs.
+    /// Called on mount: no frame will wake the host.
     pub fn on_ready(&self, f: impl Fn() + Send + Sync + 'static) {
-        drop(f);
+        *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(f));
     }
 
     /// Says once that this build draws no GPU views.
     pub fn set(&mut self, id: NodeId, source: Option<GpuSource>) {
-        if source.is_some() && !std::mem::replace(&mut self.warned, true) {
+        if source.is_none() {
+            self.remove(id);
+            return;
+        }
+        self.views.insert(id, true);
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+        if !std::mem::replace(&mut self.warned, true) {
             log::warn!(
                 "GPU view {id}: this build has no GPU renderer (feature `shader`); GPU views draw nothing"
             );
@@ -55,10 +74,9 @@ impl GpuViews {
         let _ = (id, name, value);
     }
 
-    /// Never: no view is made.
+    /// Whether the view is mounted.
     pub fn has(&self, id: NodeId) -> bool {
-        let _ = id;
-        false
+        self.views.contains_key(&id)
     }
 
     /// Ignored.
@@ -94,9 +112,9 @@ impl GpuViews {
         let _ = (id, window);
     }
 
-    /// Ignored.
+    /// Discards any pending error.
     pub fn remove(&mut self, id: NodeId) {
-        let _ = id;
+        self.views.remove(&id);
     }
 
     /// Never: nothing renders.
@@ -117,6 +135,23 @@ impl GpuViews {
     /// None.
     pub fn take_events(&mut self) -> Vec<(NodeId, Arc<str>, JsonValue)> {
         Vec::new()
+    }
+
+    /// One failure per mounted renderer, including those mounted later.
+    pub fn take_view_events(&mut self) -> Vec<(NodeId, EventKind, EventPayload)> {
+        let mut events = Vec::new();
+        for (&id, pending) in &mut self.views {
+            if std::mem::take(pending) {
+                events.push((
+                    id,
+                    EventKind::Error,
+                    EventPayload::Error {
+                        message: "This build has no GPU renderer".into(),
+                    },
+                ));
+            }
+        }
+        events
     }
 
     /// None.
@@ -147,5 +182,27 @@ impl GpuViews {
     ) -> Option<T> {
         let _ = (id, f);
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_without_gpu_wakes_the_host_on_mount() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let (tx, rx) = std::sync::mpsc::channel();
+        views.on_ready(move || tx.send(()).unwrap());
+        views.set(1, Some(GpuSource::new(1_u8)));
+        assert!(rx.try_recv().is_ok(), "no frame will wake the host");
+        assert!(matches!(
+            views.take_view_events().as_slice(),
+            [(1, EventKind::Error, _)]
+        ));
+        assert!(views.take_view_events().is_empty());
+        views.set(2, Some(GpuSource::new(2_u8)));
+        views.remove(2);
+        assert!(views.take_view_events().is_empty());
     }
 }

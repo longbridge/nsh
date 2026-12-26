@@ -63,6 +63,9 @@ pub mod web {
     /// Where a GPU view's events go: its `onNativeEvent` listeners.
     pub type EventSink = Box<dyn Fn(NodeId, Arc<str>, JsonValue)>;
 
+    /// A runtime failure goes to `onError`, not a renderer's own events.
+    pub type ErrorSink = Box<dyn Fn(NodeId, String)>;
+
     /// The GPU views of the page (runtime internal: `nsh-gpu` implements
     /// it, the web backend feeds it what the core mounts).
     pub trait WebGpuViews {
@@ -81,6 +84,10 @@ pub mod web {
         fn set_hidden(&self, id: NodeId, hidden: bool);
         /// Where the views' events go.
         fn set_event_sink(&self, sink: EventSink);
+        /// Where a view reports that its renderer cannot draw.
+        fn set_error_sink(&self, sink: ErrorSink) {
+            drop(sink);
+        }
     }
 
     crate::pooled_thread_local! {

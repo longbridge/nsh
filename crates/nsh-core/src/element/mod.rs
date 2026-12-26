@@ -176,8 +176,8 @@ pub use self::{
     engine_context::{EngineContext, EngineContextGuard, engine_context},
     env::Environment,
     events::{
-        CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
-        ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
+        CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, GpuViewErrorEvent,
+        HintReason, ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
         ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
         WebNavigation,
     },

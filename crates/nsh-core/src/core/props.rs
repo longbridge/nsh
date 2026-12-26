@@ -1324,12 +1324,13 @@ impl<M: TextEngine> Core<M> {
                 if source.is_none() {
                     log::warn!(target: "js", "no GPU renderer is registered as `{name}`; the view draws nothing");
                 }
-                self.set_gpu_source(key, source);
+                let missing = source.is_none().then_some(name);
+                self.set_gpu_source(key, source, missing);
                 return Ok(());
             }
             Prop::GpuRenderer(source) => {
                 if self.nodes[key as usize].kind == Kind::GpuView {
-                    self.set_gpu_source(key, source);
+                    self.set_gpu_source(key, source, None);
                 } else {
                     log::warn!("a GPU renderer on node {id}, which is no GPU view");
                 }
