@@ -1157,6 +1157,9 @@ mod imp {
             let started = (root && crate::fps::measuring()).then(nsh_core::time::Instant::now);
             let _inherit = ScaleScope::enter(inherited_scale(&self.obj(), root));
             self.draw(snapshot);
+            if root {
+                crate::popup::mark_frame(&self.obj(), snapshot);
+            }
             if let Some(started) = started {
                 crate::fps::snapshotted(started.elapsed());
             }
