@@ -627,7 +627,7 @@ final class InputBox extends FrameLayout implements Node {
         // After the input type: password types reset the typeface to monospace.
         setTypeface(family, weight, italic, fontAxes);
         edit.setFontFeatureSettings(fontFeatures);
-        edit.setFontVariationSettings(TextLayouts.paintAxes(weight, fontAxes));
+        setPaintAxes(edit, TextLayouts.paintAxes(weight, fontAxes));
         // The whole selection, not only its end: an update while the text is
         // selected (`selectTextOnFocus`, then a prop set from `onFocus`) keeps it.
         if (selectionStart >= 0 && selectionEnd >= 0 && Math.max(selectionStart, selectionEnd) <= edit.length()) {
@@ -1148,6 +1148,16 @@ final class InputBox extends FrameLayout implements Node {
         if (TextLayouts.weightAdjustment != 0) {
             edit.getPaint().setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
         }
+    }
+
+    /**
+     * Sets the axes the field's paint has to hold ({@link TextLayouts#paintAxes}), after its typeface. A typeface set
+     * again (a password's, the user's bold text) drops them from the paint, which still returns them, and the field skips
+     * the ones its paint returns.
+     */
+    static void setPaintAxes(EditText edit, String axes) {
+        if (axes != null) edit.getPaint().setFontVariationSettings(null);
+        edit.setFontVariationSettings(axes);
     }
 
     /** Autofill: a hint ("" for none, null for the default). */
