@@ -23,9 +23,10 @@ use nsh_platform_apple::{
         cuts_before_paragraph, decoration_key, ellipsis_key, ellipsis_reaching_past,
         ellipsis_token, ends_paragraph, fixed_line_tops, flush_factor, is_near_natural_line_height,
         line_ends_paragraph, line_metrics, line_underlines, measure_last_line_deficit,
-        placed_line_ascent, reaches_past, run_visual_span, segment_content_end, slant_fallbacks,
-        starts_rtl, strikethrough_key, stroke_decoration, stroke_underline, strut_baseline,
-        styled_face, trimmed_line_width, truncated_line, truncated_line_growth, underline_key,
+        placed_line_ascent, reaches_past, rest_line, run_visual_span, segment_content_end,
+        slant_fallbacks, starts_rtl, strikethrough_key, stroke_decoration, stroke_underline,
+        strut_baseline, styled_face, trimmed_line_width, truncated_line, truncated_line_growth,
+        underline_key,
     },
     generations::Generations,
 };
@@ -1354,10 +1355,7 @@ impl Prepared {
                 location: line.start,
                 length: line.end - line.start,
             });
-            let rest = typesetter.line(CFRange {
-                location: line.start,
-                length: self.length - line.start,
-            });
+            let rest = rest_line(&self.string, &typesetter, line.start, self.ellipsize);
             // The ellipsis can be taller than the font CoreText fell back
             // to for the source characters. Skip truncating only if both
             // the rest of the text and the token fit the set line.
