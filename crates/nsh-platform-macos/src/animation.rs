@@ -76,6 +76,10 @@ impl UiAnimation {
 
     /// Writes every dirty bound property's current value into its view.
     pub(crate) fn write(&mut self, mounter: &Mounter) {
+        crate::view::restacking(|| self.write_values(mounter));
+    }
+
+    fn write_values(&mut self, mounter: &Mounter) {
         let mut any_moved = false;
         self.animator.write_dirty(
             |id| mounter.views.get(&id),

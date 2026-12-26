@@ -425,6 +425,7 @@ impl Mounter {
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
         crate::view::begin_bare_leaves();
+        crate::view::await_restacks();
         self.selection_dirty.set(
             items
                 .iter()
@@ -446,6 +447,8 @@ impl Mounter {
         });
         crate::view::VIEW_IDS.with_borrow_mut(|ids| {
             ids.clear();
+            let mut animated = crate::view::ANIMATED_IDS.take();
+            animated.clear();
             let mut texts = rustc_hash::FxHashSet::default();
             for item in items {
                 let (id, view) = match item {
@@ -456,14 +459,23 @@ impl Mounter {
                         texts.insert(*id);
                         continue;
                     }
-                    MountItem::ViewStyle { id, style } => (
-                        id,
-                        if texts.contains(id) {
-                            !crate::decor::bare_style(style)
-                        } else {
-                            !crate::decor::boxable_style(style)
-                        },
-                    ),
+                    MountItem::ViewStyle { id, style } => {
+                        if style.transition.is_some() || style.animation.is_some() {
+                            animated.insert(*id);
+                        }
+                        (
+                            id,
+                            if texts.contains(id) {
+                                !crate::decor::bare_style(style)
+                            } else {
+                                !crate::decor::boxable_style(style)
+                            },
+                        )
+                    }
+                    MountItem::AnimationBindings { id, bindings } if !bindings.is_empty() => {
+                        animated.insert(*id);
+                        continue;
+                    }
                     MountItem::Events { id, events } => (
                         id,
                         if texts.contains(id) {
@@ -496,6 +508,7 @@ impl Mounter {
                     ids.insert(*id);
                 }
             }
+            crate::view::ANIMATED_IDS.set(animated);
         });
         self.deleting.clear();
         self.lists.clear();
@@ -548,6 +561,7 @@ impl Mounter {
         self.unfocused.get_mut().clear();
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
         crate::view::VIEW_IDS.with_borrow_mut(|ids| ids.clear());
+        crate::view::ANIMATED_IDS.with_borrow_mut(|ids| ids.clear());
         if !self.dirty_sticky.is_empty() {
             for id in self.dirty_sticky.drain() {
                 if let Some(view) = self.views.get(&id) {
@@ -562,6 +576,7 @@ impl Mounter {
         self.show_moved(rasters);
         self.draw_shown();
         crate::view::dress_shown_leaves();
+        crate::view::restack_scrolls();
         // The engine thread may still paint the pictures just shown: they
         // are done before anything below, or Core Animation's commit, reads
         // them. A text it could not paint draws here.

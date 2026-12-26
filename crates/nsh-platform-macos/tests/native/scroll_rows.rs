@@ -1,9 +1,10 @@
-//! Plain rows of a scroll view stay layers when a row that needs its view
-//! comes in after them, and all layers are in the order of the rows: AppKit
-//! puts the layers of child views above them. Rows after the new one become
-//! views. The window is ordered in without activating the app.
+//! Plain rows of a scroll view stay layers when rows that need their views
+//! come in among them, and all are drawn and pressed in the order of the
+//! rows: AppKit puts the layers of child views above the others, whose
+//! `zPosition` makes up for it. The window is ordered in without activating
+//! the app.
 use std::{
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -15,13 +16,17 @@ use platform::{
         rc::{Retained, autoreleasepool},
     },
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
+        NSEventType, NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
+    objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString},
 };
 
-/// 1 adds a row at the end, 2 one after the second row too.
+/// 1 adds a row at the end, 2 one after the second row too, 3 takes the last
+/// one out, 4 puts a plain one before the one in the middle.
 static PHASE: AtomicU32 = AtomicU32::new(0);
+/// Presses of the row after the second one.
+static PRESSES: AtomicUsize = AtomicUsize::new(0);
 
 fn plain(i: usize) -> View {
     view()
@@ -43,13 +48,20 @@ fn Rows() -> impl IntoElement {
         .test_id("rows")
         .flex_1()
         .children((0..2).map(plain))
+        .child(when(move || phase.get() > 3, || plain(30)))
         .child(when(
             move || phase.get() > 1,
-            || plain(10).test_id("middle").on_press(|| {}),
+            || {
+                plain(10).test_id("middle").on_press(|| {
+                    PRESSES.fetch_add(1, Ordering::SeqCst);
+                })
+            },
         ))
-        .children((2..5).map(plain))
+        // Over the lower part of the row before it.
+        .child(plain(2).mt(px(-8.0)))
+        .children((3..5).map(plain))
         .child(when(
-            move || phase.get() > 0,
+            move || matches!(phase.get(), 1 | 2),
             || plain(20).test_id("last").on_press(|| {}),
         ))
 }
@@ -80,13 +92,36 @@ fn row_layers(scroll: &NSView) -> Vec<(f64, bool)> {
     let layer = container.layer().expect("the container's layer");
     // SAFETY: a getter, on the main thread.
     let layers = unsafe { layer.sublayers() };
-    layers.map_or_else(Vec::new, |layers| {
-        layers
-            .iter()
-            .filter(|l| l.frame().size.height == 20.0)
-            .map(|l| (l.frame().origin.y, views.contains(&l)))
-            .collect()
-    })
+    let mut rows: Vec<_> = layers
+        .iter()
+        .flat_map(|layers| layers.iter())
+        .filter(|l| l.frame().size.height == 20.0)
+        .collect();
+    // As Core Animation draws them.
+    rows.sort_by(|a, b| a.zPosition().total_cmp(&b.zPosition()));
+    rows.iter()
+        .map(|l| (l.frame().origin.y, views.contains(l)))
+        .collect()
+}
+
+/// A left click at `(x, y)` of the window's content, from its top left.
+fn click(window: &NSWindow, x: f64, y: f64) {
+    let height = window.contentView().unwrap().frame().size.height;
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let e = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            NSPoint::new(x, height - y),
+            NSEventModifierFlags::empty(),
+            NSProcessInfo::processInfo().systemUptime(),
+            window.windowNumber(),
+            None,
+            0,
+            1,
+            1.0,
+        )
+        .unwrap();
+        window.sendEvent(&e);
+    }
 }
 
 /// Runs the main run loop until `done` holds, for at most 5 s.
@@ -132,13 +167,8 @@ pub(super) fn run() {
     window.orderFrontRegardless();
     let root = app.view();
     let seen = || find(&root, "rows").map_or_else(Vec::new, |v| row_layers(&v));
-    let expect = |phase, views: &[bool]| {
+    let expect = |phase, want: &[(f64, bool)]| {
         PHASE.store(phase, Ordering::SeqCst);
-        let want: Vec<(f64, bool)> = views
-            .iter()
-            .enumerate()
-            .map(|(i, view)| (20.0 * i as f64, *view))
-            .collect();
         let end = Instant::now() + Duration::from_secs(5);
         until("the rows", || {
             let seen = seen();
@@ -149,10 +179,48 @@ pub(super) fn run() {
             seen == want
         });
     };
-    expect(0, &[false; 5]);
-    expect(1, &[false, false, false, false, false, true]);
-    expect(2, &[false, false, true, true, true, true, true]);
-    println!("scroll_rows: rows below one that needs its view stay layers, in order");
+    let (layer, view) = (false, true);
+    let plain = [
+        (0.0, layer),
+        (20.0, layer),
+        (32.0, layer),
+        (52.0, layer),
+        (72.0, layer),
+    ];
+    let with_middle = [
+        (0.0, layer),
+        (20.0, layer),
+        (40.0, view),
+        (52.0, layer),
+        (72.0, layer),
+        (92.0, layer),
+    ];
+    let and = |rows: &[(f64, bool)], last| [rows, &[last]].concat();
+    expect(0, &plain);
+    expect(1, &and(&plain, (92.0, view)));
+    expect(2, &and(&with_middle, (112.0, view)));
+    // The plain row over its lower part is pressed there, not it.
+    let presses = || PRESSES.load(Ordering::SeqCst);
+    click(&window, 30.0, 56.0);
+    click(&window, 30.0, 46.0);
+    until("a press", || presses() > 0);
+    click(&window, 30.0, 46.0);
+    until("a second press", || presses() > 1);
+    assert_eq!(presses(), 2, "the press on the row over it");
+    expect(3, &with_middle);
+    expect(
+        4,
+        &[
+            (0.0, layer),
+            (20.0, layer),
+            (40.0, layer),
+            (60.0, view),
+            (72.0, layer),
+            (92.0, layer),
+            (112.0, layer),
+        ],
+    );
+    println!("scroll_rows: plain rows stay layers among views, in the order of the rows");
     app.stop();
     window.close();
 }
