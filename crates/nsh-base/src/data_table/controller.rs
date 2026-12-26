@@ -98,8 +98,9 @@ pub(crate) struct State {
     pending_fits: Vec<usize>,
     reported_rows: Option<Range<usize>>,
     reported_cols: Option<Range<usize>>,
-    /// The row count `onLoadMore` fired at, until the count changes or there
-    /// are no more rows.
+    /// The row count `onLoadMore` fired at, until the count changes. Not also
+    /// until `hasMore` turns true again: an app that turns it off during a load
+    /// would repeat a failing one without end.
     load_more_at: Option<usize>,
 }
 
@@ -983,7 +984,7 @@ impl Dt {
                     if cols_changed {
                         st.reported_cols = Some(cols.clone());
                     }
-                    if !has_more || st.load_more_at != Some(total) {
+                    if st.load_more_at != Some(total) {
                         st.load_more_at = None;
                     }
                     let near = has_more && !loading && total > 0 && rows.end + threshold >= total;

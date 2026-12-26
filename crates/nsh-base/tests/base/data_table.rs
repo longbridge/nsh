@@ -3813,27 +3813,18 @@ fn a_selection_the_app_clears_is_cleared_and_can_be_made_again() {
     app.wait_for("Table Some(1) reports 2").unwrap();
 }
 
-/// A table that loads 20 rows more each time it asks: `loads:` counts the
-/// asks. "Filter" gives it 20 other rows; "Last" says there are no more, and
-/// "More" that there are again.
+/// A table that loads 20 rows more the first time it asks: `loads:` counts
+/// the asks. "Filter" gives it 20 other rows.
 #[component]
 fn LoadsMore() -> impl IntoElement {
     let rows = signal(20usize);
-    let more = signal(true);
     let loads = signal(0);
-    let button = |label: &'static str, press: fn(Signal<usize>, Signal<bool>)| {
-        view()
-            .on_press(move || press(rows, more))
-            .child(text(label))
-    };
     view()
         .flex_1()
         .child(text(move || {
             format!("loads:{} rows:{}", loads.get(), rows.get())
         }))
-        .child(button("Filter", |rows, _| rows.set(20)))
-        .child(button("Last", |_, more| more.set(false)))
-        .child(button("More", |_, more| more.set(true)))
+        .child(view().on_press(move || rows.set(20)).child(text("Filter")))
         .child(
             data_table()
                 .h(px(120.0))
@@ -3841,12 +3832,12 @@ fn LoadsMore() -> impl IntoElement {
                 .data(move || {
                     DataTableRows::new(rows.get()).numbers("n", (0..rows.get()).map(|n| n as f64))
                 })
-                .has_more(move || more.get())
+                .has_more(true)
                 .load_more_threshold(18u32)
                 .on_load_more(move || {
                     loads.update(|n| *n += 1);
                     if loads.get_untracked() == 1 {
-                        rows.update(|n| *n += 20);
+                        rows.set(40);
                     }
                 }),
         )
@@ -3860,14 +3851,45 @@ fn other_rows_as_many_as_it_loaded_at_load_more_again() {
     app.wait_for("text:loads:2 rows:20").unwrap();
 }
 
+/// A table whose `hasMore` is off during a load, which "Fail" ends with no
+/// new rows.
+#[component]
+fn LoadFails() -> impl IntoElement {
+    let loading = signal(false);
+    let loads = signal(0);
+    view()
+        .flex_1()
+        .child(text(move || {
+            format!("loads:{} loading:{}", loads.get(), loading.get())
+        }))
+        .child(
+            view()
+                .on_press(move || loading.set(false))
+                .child(text("Fail")),
+        )
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(vec![column("n")])
+                .data(DataTableRows::new(20).numbers("n", (0..20).map(f64::from)))
+                .has_more(move || !loading.get())
+                .on_load_more(move || {
+                    loads.update(|n| *n += 1);
+                    loading.set(true);
+                }),
+        )
+}
+
 #[test]
-fn more_rows_after_the_last_load_again() {
-    let mut app = start::<LoadsMore>();
-    app.wait_for("text:loads:1 rows:40").unwrap();
-    app.press("text:Filter").unwrap();
-    app.wait_for("text:loads:2 rows:20").unwrap();
-    app.press("text:Last").unwrap();
+fn a_load_that_fails_is_not_repeated() {
+    let mut app = start::<LoadFails>();
+    app.wait_for("text:loads:1 loading:true").unwrap();
+    app.press("text:Fail").unwrap();
+    app.wait_for("text:loads:1 loading:false").unwrap();
     app.settle();
-    app.press("text:More").unwrap();
-    app.wait_for("text:loads:3 rows:20").unwrap();
+    assert!(
+        app.screen().texts().contains(&"loads:1 loading:false"),
+        "{:?}",
+        app.screen().texts()
+    );
 }
