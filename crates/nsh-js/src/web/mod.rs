@@ -247,6 +247,10 @@ pub(crate) struct Web {
     then: V,
     /// The intrinsic getters `js::view` reads a DataView with.
     data_view: Vec<V>,
+    /// The intrinsic `WeakRef` constructor.
+    weak_ref: V,
+    /// The intrinsic `WeakRef.prototype.deref`.
+    weak_ref_deref: V,
     pub(crate) blob_urls: blob::BlobUrls,
     /// Functions that are one per context (the strategies' `size`).
     cached: Vec<V>,
@@ -273,6 +277,8 @@ impl Web {
         self.ctors.clear();
         self.then = V::undefined();
         self.data_view.clear();
+        self.weak_ref = V::undefined();
+        self.weak_ref_deref = V::undefined();
         self.blob_urls = Default::default();
         self.cached.clear();
         self.fetches.clear();
@@ -481,6 +487,20 @@ pub(crate) fn abort_signal(cx: Ctx, signal: Raw) -> R<()> {
 pub(crate) fn intrinsic_then(cx: Ctx) -> R<V> {
     build(cx)?;
     Ok(web(cx).then.clone_ref())
+}
+
+/// A `WeakRef` to `target`, made with the intrinsic `WeakRef` constructor
+/// saved before app code ran.
+pub(crate) fn weak_ref(cx: Ctx, target: Raw) -> R<V> {
+    let ctor = web(cx).weak_ref.clone_ref();
+    js::construct(cx, ctor.raw(), &[target])
+}
+
+/// Dereferences `weak` with the intrinsic `WeakRef.prototype.deref` saved
+/// before app code ran.
+pub(crate) fn weak_deref(cx: Ctx, weak: Raw) -> R<V> {
+    let deref = web(cx).weak_ref_deref.clone_ref();
+    js::call(cx, deref.raw(), weak, &[])
 }
 
 /// The function cached at `index` (made on first use).
@@ -901,6 +921,16 @@ pub(crate) fn install(cx: Ctx) -> rquickjs::Result<()> {
     let data_view = js::data_view_getters(cx).map_err(|Throw| rquickjs::Error::Exception)?;
     web(cx).data_view = data_view;
     let g = js::global(cx);
+    let weak_ref = js::get(cx, g.raw(), "WeakRef").map_err(|Throw| rquickjs::Error::Exception)?;
+    let weak_ref_proto =
+        js::get(cx, weak_ref.raw(), "prototype").map_err(|Throw| rquickjs::Error::Exception)?;
+    let weak_ref_deref =
+        js::get(cx, weak_ref_proto.raw(), "deref").map_err(|Throw| rquickjs::Error::Exception)?;
+    {
+        let w = web(cx);
+        w.weak_ref = weak_ref;
+        w.weak_ref_deref = weak_ref_deref;
+    }
     for (i, name) in global_names().enumerate() {
         // SAFETY: new functions the property takes.
         unsafe {

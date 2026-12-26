@@ -2662,3 +2662,206 @@ fn canvas_arguments_may_draw_on_their_context() {
     assert_eq!(fill[0], Num::Slot(0));
     assert_eq!(fill[1..], [2.0, 3.0, 4.0].map(Num::Const));
 }
+
+#[test]
+fn fetch_ignores_overridden_weakref_and_prototype_deref() {
+    for harden in [false, true] {
+        let host = Host::with_options(nsh_js::HostOptions {
+            harden,
+            ..Default::default()
+        })
+        .unwrap();
+        host.eval_source(
+            r#"
+            globalThis.out = [];
+            let spoofCtorCalls = 0;
+            let spoofDerefCalls = 0;
+            let protoDerefCalls = 0;
+            let victimChunks = 0;
+            let victimController;
+            const victim = new ReadableStream({
+                type: "bytes",
+                start(c) { victimController = c; },
+            });
+            const victimReader = victim.getReader();
+            victimReader.read().then((r) => {
+                if (!r.done) victimChunks++;
+            });
+
+            const ac = new AbortController();
+            const RealWeakRef = globalThis.WeakRef;
+            RealWeakRef.prototype.deref = function () {
+                protoDerefCalls++;
+                ac.abort();
+                for (let i = 0; i < 64; i++) fetch("http://example.invalid/");
+                return victimController;
+            };
+            globalThis.WeakRef = class {
+                constructor(target) {
+                    spoofCtorCalls++;
+                    this.target = target;
+                }
+                deref() {
+                    spoofDerefCalls++;
+                    ac.abort();
+                    for (let i = 0; i < 64; i++) fetch("http://example.invalid/");
+                    return victimController;
+                }
+            };
+
+            globalThis.resp = fetch("https://example.com/stream", { signal: ac.signal });
+            globalThis.finish = async () => {
+                const r = await globalThis.resp;
+                const text = await r.text();
+                victimController.close();
+                await Promise.resolve();
+                globalThis.out = {
+                    text,
+                    spoofCtorCalls,
+                    spoofDerefCalls,
+                    protoDerefCalls,
+                    victimChunks,
+                };
+            };
+            "#,
+        )
+        .unwrap();
+        let ops = take(&host);
+        let id = started(&NetworkQueue { ops })[0].0;
+        // Deliver Head, Data, and End before app code reads `response.body`,
+        // exercising both weak_controller creation and weak_deref resolution.
+        host.fetch_event(id, FetchEvent::Head(head(200, &[])));
+        host.fetch_event(id, FetchEvent::Data(b"hello ".to_vec()));
+        host.fetch_event(id, FetchEvent::Data(b"world".to_vec()));
+        host.fetch_event(id, FetchEvent::End);
+        // No extra fetches should have been spawned by a re-entrant deref().
+        assert!(take(&host).is_empty());
+        host.eval_source("finish();").unwrap();
+        host.run_jobs();
+        assert_eq!(
+            read_out(&host),
+            r#"{"text":"hello world","spoofCtorCalls":0,"spoofDerefCalls":0,"protoDerefCalls":0,"victimChunks":0}"#
+        );
+    }
+}
+
+#[test]
+fn fetch_still_cancels_collected_unread_response_when_weakref_is_deleted() {
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        WeakRef.prototype.deref = () => ({});
+        delete globalThis.WeakRef;
+        fetch("https://example.com/abandoned");
+        "#,
+    )
+    .unwrap();
+    let ops = take(&host);
+    let id = started(&NetworkQueue { ops })[0].0;
+    host.fetch_event(id, FetchEvent::Head(head(200, &[])));
+    host.run_jobs();
+    // Collect the unreferenced Response and its ReadableStream.
+    host.collect_garbage();
+    host.fetch_event(id, FetchEvent::Data(b"chunk".to_vec()));
+    assert_eq!(take(&host), vec![(id, FetchOp::Cancel)]);
+}
+
+#[test]
+fn writable_stream_and_abort_signal_any_cannot_forge_abort_via_globals() {
+    for harden in [false, true] {
+        let host = Host::with_options(nsh_js::HostOptions {
+            harden,
+            ..Default::default()
+        })
+        .unwrap();
+        let out = run(
+            &host,
+            r#"
+            // Vector 1: overriding globalThis.AbortController / AbortController.prototype.signal
+            const v1 = AbortSignal.timeout(60000);
+            let acCtorCalls = 0;
+            let acProtoSignalCalls = 0;
+            const OrigAC = globalThis.AbortController;
+            const origSignalDesc = Object.getOwnPropertyDescriptor(OrigAC.prototype, "signal");
+            Object.defineProperty(OrigAC.prototype, "signal", {
+                configurable: true,
+                get() {
+                    acProtoSignalCalls++;
+                    return v1;
+                },
+            });
+            globalThis.AbortController = class {
+                constructor() { acCtorCalls++; }
+                get signal() { return v1; }
+            };
+            let wsCtrl;
+            const ws = new WritableStream({ start(c) { wsCtrl = c; } });
+            const wsSignal = wsCtrl.signal;
+            const wsSignalStable = wsCtrl.signal === wsSignal;
+            const wsSignalIsAbortSignal = wsSignal instanceof AbortSignal;
+            ws.abort("forged-ac");
+
+            // Deleting globalThis.AbortController also must not break WritableStream.
+            delete globalThis.AbortController;
+            let ws2Ctrl;
+            const ws2 = new WritableStream({ start(c) { ws2Ctrl = c; } });
+            ws2.abort("ws2-abort");
+            Object.defineProperty(OrigAC.prototype, "signal", origSignalDesc);
+
+            // Vector 2: overriding globalThis.WeakRef and WeakRef.prototype.deref
+            const v2 = AbortSignal.timeout(60000);
+            const own = new OrigAC();
+            let wrCtorCalls = 0;
+            let wrDerefCalls = 0;
+            let wrProtoDerefCalls = 0;
+            const OrigWR = globalThis.WeakRef;
+            OrigWR.prototype.deref = function () {
+                wrProtoDerefCalls++;
+                return v2;
+            };
+            globalThis.WeakRef = class {
+                constructor() { wrCtorCalls++; }
+                deref() {
+                    wrDerefCalls++;
+                    return v2;
+                }
+            };
+            const dep = AbortSignal.any([own.signal]);
+            own.abort("forged-wr");
+
+            // Exercise prune() (> 32 dependents) with WeakRef deleted and prototype poisoned.
+            delete globalThis.WeakRef;
+            const own2 = new OrigAC();
+            let lastDep;
+            for (let i = 0; i < 40; i++) {
+                lastDep = AbortSignal.any([own2.signal]);
+            }
+            own2.abort("pruned-ok");
+
+            globalThis.out = {
+                v1Aborted: v1.aborted,
+                wsAborted: wsSignal.aborted,
+                wsReason: wsSignal.reason,
+                wsSignalStable,
+                wsSignalIsAbortSignal,
+                ws2Aborted: ws2Ctrl.signal.aborted,
+                ws2Reason: ws2Ctrl.signal.reason,
+                acCtorCalls,
+                acProtoSignalCalls,
+                v2Aborted: v2.aborted,
+                depAborted: dep.aborted,
+                depReason: dep.reason,
+                wrCtorCalls,
+                wrDerefCalls,
+                wrProtoDerefCalls,
+                lastDepAborted: lastDep.aborted,
+                lastDepReason: lastDep.reason,
+            };
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"{"v1Aborted":false,"wsAborted":true,"wsReason":"forged-ac","wsSignalStable":true,"wsSignalIsAbortSignal":true,"ws2Aborted":true,"ws2Reason":"ws2-abort","acCtorCalls":0,"acProtoSignalCalls":0,"v2Aborted":false,"depAborted":true,"depReason":"forged-wr","wrCtorCalls":0,"wrDerefCalls":0,"wrProtoDerefCalls":0,"lastDepAborted":true,"lastDepReason":"pruned-ok"}"#
+        );
+    }
+}
