@@ -2218,44 +2218,42 @@ fn map_object<'js>(
 
 /// JSON as a JS value (owned), for natives.
 pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -> qjs::JSValue {
-    // SAFETY: a context reference; the value's ownership moves out.
-    let cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
-    match json_value(&cx, json) {
-        // A value of our own; the wrapper (and its context reference) go.
-        Ok(v) => unsafe { qjs::JS_DupValue(raw, v.as_raw()) },
-        Err(_) => qjs::JS_UNDEFINED,
+    match json_raw(raw, json) {
+        Ok(value) => value.take(),
+        Err(web::js::Throw) => qjs::JS_UNDEFINED,
     }
 }
 
 /// JSON (a native component's event data) as a JS value.
-fn json_value<'js>(cx: &Ctx<'js>, value: &nsh_core::JsonValue) -> rquickjs::Result<Value<'js>> {
+fn json_value<'js>(cx: &Ctx<'js>, json: &nsh_core::JsonValue) -> rquickjs::Result<Value<'js>> {
+    match json_raw(cx.as_raw().as_ptr(), json) {
+        // SAFETY: a value of this context, whose ownership moves in.
+        Ok(value) => Ok(unsafe { Value::from_raw(cx.clone(), value.take()) }),
+        Err(web::js::Throw) => Err(rquickjs::Error::Exception),
+    }
+}
+
+/// JSON as `JSON.parse` makes it: every item and key is a property of its
+/// own. Assigned, `__proto__` would be the object's prototype, and a key or
+/// an index that a prototype has an accessor for would go to its setter.
+fn json_raw(cx: web::js::Ctx, json: &nsh_core::JsonValue) -> web::js::R<web::js::V> {
     use nsh_core::JsonValue as J;
-    Ok(match value {
-        J::Null => Value::new_null(cx.clone()),
-        J::Bool(b) => Value::new_bool(cx.clone(), *b),
-        J::Number(n) => Value::new_float(cx.clone(), n.as_f64().unwrap_or(0.0)),
-        J::String(s) => rquickjs::String::from_str(cx.clone(), s)?.into_value(),
+    use web::js::{self, V};
+    Ok(match json {
+        J::Null => V::null(),
+        J::Bool(b) => V::bool(*b),
+        J::Number(n) => V::num(n.as_f64().unwrap_or(0.0)),
+        J::String(s) => js::string(cx, s)?,
         J::Array(items) => {
-            let array = rquickjs::Array::new(cx.clone())?;
-            for (i, item) in items.iter().enumerate() {
-                array.set(i, json_value(cx, item)?)?;
-            }
-            array.into_value()
+            let items = items.iter().map(|item| json_raw(cx, item));
+            js::new_array(cx, items.collect::<js::R<_>>()?)?
         }
         J::Object(fields) => {
-            let object = rquickjs::Object::new(cx.clone())?;
+            let object = js::new_object(cx)?;
             for (key, item) in fields {
-                let item = json_value(cx, item)?;
-                if key == "__proto__" {
-                    // A property as `JSON.parse` makes it: assigned, it
-                    // would be the object's prototype.
-                    let own = rquickjs::object::Property::from(item);
-                    object.prop(key.as_str(), own.writable().enumerable().configurable())?;
-                } else {
-                    object.set(key.as_str(), item)?;
-                }
+                js::define(cx, object.raw(), key, json_raw(cx, item)?, true)?;
             }
-            object.into_value()
+            object
         }
     })
 }
@@ -6055,6 +6053,60 @@ source.set(2);"#,
             seen,
             "focus:1:undefined|detent:large:undefined:__proto__,detent|size:size:width,height:320x48.5"
         );
+    }
+
+    /// JSON handed to the app has every key and item as its own property, as
+    /// `JSON.parse` makes it, whatever the prototypes have by those names.
+    #[test]
+    fn json_keys_and_items_are_own_properties_whatever_the_prototypes_have() {
+        let json = serde_json::json!({
+            "__proto__": 1,
+            "__defineGetter__": 2,
+            "constructor": 3,
+            "taken": 4,
+            "readOnly": 5,
+            "list": [{ "taken": 6 }, "b", 7.5],
+            "": null,
+        });
+        for harden in [false, true] {
+            let host = Host::with_options(HostOptions {
+                harden,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            // Hardened, the prototypes are frozen and refuse these.
+            host.eval_source(
+                r#"
+                "use strict";
+                globalThis.calls = 0;
+                const accessor = { get() { return "theirs"; }, set() { calls++; }, configurable: true };
+                Reflect.defineProperty(Object.prototype, "taken", accessor);
+                Reflect.defineProperty(Object.prototype, "readOnly", { value: 0, configurable: true });
+                Reflect.defineProperty(Array.prototype, 1, accessor);
+                "#,
+            )
+            .unwrap();
+            host.cx.with(|cx| {
+                let value = json_value(&cx, &json).unwrap();
+                assert_eq!(cx.eval::<i32, _>("calls").unwrap(), 0, "harden: {harden}");
+                cx.globals().set("value", value).unwrap();
+                cx.globals().set("text", json.to_string()).unwrap();
+                let out: String = cx
+                    .eval(
+                        r#"
+                        const own = (o) => Reflect.ownKeys(o).map((k) => {
+                            const d = Object.getOwnPropertyDescriptor(o, k);
+                            const v = typeof d.value === "object" && d.value ? own(d.value) : d.value;
+                            return [k, v, d.writable, d.enumerable, d.configurable];
+                        });
+                        const [made, parsed] = [own(value), own(JSON.parse(text))].map((v) => JSON.stringify(v));
+                        `${made === parsed} ${made.includes('["taken",6,true,true,true]')}`
+                        "#,
+                    )
+                    .unwrap();
+                assert_eq!(out, "true true", "harden: {harden}");
+            });
+        }
     }
 
     #[test]

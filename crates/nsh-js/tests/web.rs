@@ -70,6 +70,118 @@ fn lazy_globals_resolve_and_can_be_replaced() {
     );
 }
 
+/// The lazy globals of a `globalThis` the app froze or sealed before it read
+/// one cannot be replaced by their values: they go on giving them, the same
+/// ones each time. One that only takes no new properties has them replaced.
+#[test]
+fn lazy_globals_work_on_a_closed_global_object() {
+    for harden in [false, true] {
+        for lock in ["freeze", "seal", "preventExtensions"] {
+            let host = Host::with_options(HostOptions {
+                harden,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            let out = run(
+                &host,
+                &format!(
+                    r#"
+                    const out = [];
+                    Object.{lock}(globalThis);
+                    out.push(new Event("ok").type, new URL("https://a.b/c").pathname);
+                    out.push(new Intl.NumberFormat("en").format(1234.5));
+                    out.push(new CustomEvent("x") instanceof Event);
+                    const names = ["Event", "Headers", "Intl", "fetch"];
+                    out.push(names.every((n) => globalThis[n] === globalThis[n]));
+                    out.push(names.map((n) => typeof globalThis[n]).join());
+                    let refused = false;
+                    try {{ globalThis.fetch = "mine"; }} catch (e) {{ refused = e instanceof TypeError; }}
+                    out.push(refused === Object.isSealed(globalThis), refused === (fetch !== "mine"));
+                    "#
+                ),
+            );
+            assert_eq!(
+                out,
+                r#"["ok","/c","1,234.5",true,true,"function,function,object,function",true,true]"#,
+                "harden: {harden}, {lock}"
+            );
+        }
+    }
+}
+
+/// What an app defines in place of a lazy global before it reads any is the
+/// app's: the first read of another one leaves it, an accessor too.
+#[test]
+fn an_apps_own_property_for_a_lazy_global_survives_the_first_read() {
+    for harden in [false, true] {
+        let host = Host::with_options(HostOptions {
+            harden,
+            ..HostOptions::default()
+        })
+        .unwrap();
+        let out = run(
+            &host,
+            r#"
+            const own = (name) => Object.getOwnPropertyDescriptor(globalThis, name);
+            const define = (name, property) => Object.defineProperty(globalThis, name, property);
+            const out = [];
+            // A polyfill, with a setter of its own or NSH's.
+            define("fetch", { get: () => "mine", set: undefined, configurable: true });
+            define("Headers", { get: () => "mine" });
+            // Around NSH's own.
+            let reads = 0;
+            const { get } = own("URL");
+            define("URL", { get() { reads++; return get.call(this); } });
+            // Only the setter.
+            let assigned;
+            define("Request", { set(value) { assigned = value; } });
+            define("Response", { value: "mine" });
+            define("AbortSignal", { get: () => "mine" });
+            delete globalThis.Blob;
+
+            out.push(new Event("ok").type, typeof own("Event").value);
+            out.push(fetch, own("fetch").set === undefined, Headers, Response, typeof Blob);
+            out.push(new URL("https://a.b/c").pathname, reads);
+            globalThis.Request = "assigned";
+            out.push(assigned, typeof globalThis.Request);
+            Headers = "again";
+            out.push(Headers);
+            // NSH's own classes do not use the app's.
+            const Request = own("Request").get();
+            const { signal } = new AbortController();
+            out.push(new Request("https://a.b/c", { signal }).clone().signal.aborted, AbortSignal);
+            globalThis.out = out;
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"["ok","function","mine",true,"mine","mine","undefined","/c",1,"assigned","function","again",false,"mine"]"#,
+            "harden: {harden}"
+        );
+    }
+}
+
+/// The accessor of a lazy global, which an app may take and keep, gives the
+/// global's value wherever it is: also as the global's own getter again.
+#[test]
+fn a_lazy_globals_accessor_gives_its_value_when_the_app_moves_it() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const { get } = Object.getOwnPropertyDescriptor(globalThis, "Event");
+        const made = Event;
+        Object.defineProperty(globalThis, "Event", { get, configurable: true });
+        const again = Event === made;
+        Object.defineProperty(Object.prototype, "Event", { get, configurable: true });
+        delete globalThis.Event;
+        globalThis.out = [again, Event === made, get() === made];
+        delete Object.prototype.Event;
+        "#,
+    );
+    assert_eq!(out, "[true,true,true]");
+}
+
 #[test]
 fn text_encoding_round_trips() {
     let host = Host::new().unwrap();

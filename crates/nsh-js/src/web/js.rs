@@ -431,6 +431,12 @@ pub(crate) fn get_atom(cx: Ctx, obj: Raw, atom: qjs::JSAtom) -> R<V> {
 
 /// Defines data property `key` (writable, configurable; `enumerable`).
 pub(crate) fn define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -> R<()> {
+    try_define(cx, obj, key, value, enumerable).map(|_| ())
+}
+
+/// [`define`], and whether `obj` took the property: a frozen or a sealed one
+/// refuses, with no exception.
+fn try_define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -> R<bool> {
     let mut flags = qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE;
     if enumerable {
         flags |= qjs::JS_PROP_ENUMERABLE;
@@ -443,7 +449,69 @@ pub(crate) fn define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -
         qjs::JS_FreeAtom(cx, atom);
         r
     };
+    if r < 0 { Err(Throw) } else { Ok(r > 0) }
+}
+
+/// Deletes `obj`'s own property `key`, unless it is not configurable.
+pub(crate) fn delete(cx: Ctx, obj: Raw, key: &str) -> R<()> {
+    let atom = new_atom(cx, key)?;
+    // SAFETY: a live object; the atom is ours to free.
+    let r = unsafe {
+        let r = qjs::JS_DeleteProperty(cx, obj, atom, 0);
+        qjs::JS_FreeAtom(cx, atom);
+        r
+    };
     if r < 0 { Err(Throw) } else { Ok(()) }
+}
+
+/// The functions of an accessor property (`undefined` for one it lacks).
+pub(crate) struct Accessor {
+    pub(crate) getter: V,
+    pub(crate) setter: V,
+}
+
+impl Accessor {
+    /// Whether both functions are the ones of `other`.
+    pub(crate) fn same(&self, other: &Accessor) -> bool {
+        same(self.getter.raw(), other.getter.raw()) && same(self.setter.raw(), other.setter.raw())
+    }
+}
+
+/// `obj`'s own property `key` when it is an accessor, without calling it.
+pub(crate) fn own_accessor(cx: Ctx, obj: Raw, key: &str) -> R<Option<Accessor>> {
+    let atom = new_atom(cx, key)?;
+    // SAFETY: reads an own property's descriptor, whose values are owned
+    // when it is found.
+    unsafe {
+        let mut desc = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
+        let found = qjs::JS_GetOwnProperty(cx, &mut desc, obj, atom);
+        qjs::JS_FreeAtom(cx, atom);
+        if found < 0 {
+            return Err(Throw);
+        }
+        if found == 0 {
+            return Ok(None);
+        }
+        drop(V::own(cx, desc.value));
+        let accessor = Accessor {
+            getter: V::own(cx, desc.getter),
+            setter: V::own(cx, desc.setter),
+        };
+        Ok((desc.flags & qjs::JS_PROP_GETSET as c_int != 0).then_some(accessor))
+    }
+}
+
+/// An app's assignment to lazy global `name`: a property in place of the
+/// accessor. Throws when the accessor cannot go, rather than lose the value
+/// (on a sealed `globalThis` too, where a plain property could be assigned).
+pub(crate) fn assign_global(cx: Ctx, name: &str, value: V, enumerable: bool) -> R<()> {
+    if try_define(cx, global(cx).raw(), name, value, enumerable)? {
+        return Ok(());
+    }
+    Err(type_error(
+        cx,
+        &format!("cannot assign to {name}: globalThis is frozen or sealed"),
+    ))
 }
 
 /// `{ value, done }`.
@@ -1011,23 +1079,9 @@ pub(crate) fn data_view_getters(cx: Ctx) -> R<Vec<V>> {
     ["buffer", "byteOffset", "byteLength"]
         .into_iter()
         .map(|name| {
-            let atom = new_atom(cx, name)?;
-            // SAFETY: reads an own property's descriptor, whose values are
-            // owned when it is found.
-            unsafe {
-                let mut desc = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
-                let found = qjs::JS_GetOwnProperty(cx, &mut desc, proto.raw(), atom);
-                qjs::JS_FreeAtom(cx, atom);
-                if found < 0 {
-                    return Err(Throw);
-                }
-                if found == 0 {
-                    return Err(type_error(cx, "DataView.prototype lacks a getter"));
-                }
-                qjs::JS_FreeValue(cx, desc.value);
-                qjs::JS_FreeValue(cx, desc.setter);
-                Ok(V::own(cx, desc.getter))
-            }
+            own_accessor(cx, proto.raw(), name)?
+                .map(|accessor| accessor.getter)
+                .ok_or_else(|| type_error(cx, "DataView.prototype lacks a getter"))
         })
         .collect()
 }
