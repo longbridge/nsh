@@ -825,7 +825,14 @@ Things that were found the hard way. Read the section of the area you change bef
   (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
   millisecond to draw in software, and longer than the RenderThread would take to walk the views behind
   (`Backdrop.costly`): by time alone, a list of cards under several blurs went to the nodes too, and each backdrop
-  made the RenderThread walk its hundreds of views on every frame. A page scrolling under a blur changes on every
+  made the RenderThread walk its hundreds of views on every frame. The walk is estimated at 2.5 µs a view for one or
+  two backdrops attached to the window that are drawn (have a display list), multiplied by their number, since each
+  makes the walk again; three or more keep the earlier 20 µs a view. A lone backdrop over a card grid can then stay
+  on render nodes when its picture is the slower of the two (measured on a Xiaomi 14 and a Pixel 10 Pro). While the
+  content under it keeps changing, a picture that was costly is tried again after 120 frames, then 480 and 960, so
+  the recording does not land in the slowest frames of every fling; the wait is back to 120 when the picture is no
+  longer costly or the content stands still, and three or more drawn backdrops keep 30 frames. A page scrolling
+  under a blur changes on every
   frame though its cards only move, so a box of a card's size is drawn into a picture of its own once
   (`Backdrop.drawKept`), and that picture into each recording, until an invalidation in the box reaches the box
   around it (`Box.onDescendantInvalidated`); a box out of the blur's reach is neither drawn nor looked into (#8020).

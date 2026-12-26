@@ -182,7 +182,7 @@ final class InputBox extends FrameLayout implements Node {
         this.mounter = mounter;
         this.id = id;
         setBackground(decor);
-        edit = new EditText(context) {
+        edit = new ClipEditText(context) {
             @Override
             protected void onAttachedToWindow() {
                 super.onAttachedToWindow();
@@ -268,6 +268,19 @@ final class InputBox extends FrameLayout implements Node {
                         && FileDrops.offersFiles(event.getClipDescription())) {
                     return false;
                 }
+                // A drop another app makes: TextView inserts the text of a URI whose provider streams it, which may be
+                // one of the app's own.
+                if (event.getAction() == android.view.DragEvent.ACTION_DROP && event.getLocalState() == null
+                        && event.getClipData() != null) {
+                    String kept = ClipboardReads.textIfRefused(getContext(), event.getClipData());
+                    if (kept != null) {
+                        if (!kept.isEmpty()) {
+                            setSelection(getOffsetForPosition(event.getX(), event.getY()));
+                            insertText(kept);
+                        }
+                        return true;
+                    }
+                }
                 return super.onDragEvent(event);
             }
 
@@ -280,16 +293,17 @@ final class InputBox extends FrameLayout implements Node {
                 // from then on `receiveContent` hears it.
                 boolean done = false;
                 if (Build.VERSION.SDK_INT < 31) {
-                    android.content.ClipboardManager board = (android.content.ClipboardManager)
-                            getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-                    android.content.ClipData clip = board == null ? null : board.getPrimaryClip();
-                    if (clip != null && pasted(clip)) {
-                        if (!pasteInserts) {
-                            done = true;
-                        } else if (holdsUris(clip)) {
-                            // As `receiveContent` does from Android 12 on: the files were
-                            // reported, and only the text goes in, never a file's content.
-                            String t = textWithoutUris(clip);
+                    android.content.ClipData clip = ClipboardReads.clip(getContext());
+                    boolean reported = clip != null && pasted(clip);
+                    if (!pasteInserts) {
+                        // `pasteBehavior="report"`, with or without a listener.
+                        done = true;
+                    } else if (clip != null) {
+                        // As `InputContent.receive` does from Android 12 on: of files that were
+                        // reported only the text goes in, never a file's content.
+                        String t = reported && holdsUris(clip) ? textWithoutUris(clip)
+                                : ClipboardReads.textIfRefused(getContext(), clip);
+                        if (t != null) {
                             if (!t.isEmpty()) insertText(t);
                             done = true;
                         }
@@ -442,8 +456,7 @@ final class InputBox extends FrameLayout implements Node {
      * its files' bytes (images and documents, opened from their content URIs as
      * the user pastes and read by the engine into native memory; one larger
      * than {@link #pasteMaxSize} or than memory holds is not read, only its
-     * name, type and size reported) and local files' URLs. True when it
-     * reported.
+     * name, type and size reported). True when it reported.
      */
     boolean pasted(android.content.ClipData clip) {
         if (!mounter.wants(id, Native.PASTE)) return false;
@@ -460,41 +473,48 @@ final class InputBox extends FrameLayout implements Node {
      * {@link #pasted(android.content.ClipData)}, the files it opens kept in {@code files} for it to close. An item
      * with a content URI is a file (a document copied in a file manager, a text file too), reported with its name and
      * type rather than as its text; one that cannot be opened as a file (a contact's row) gives its text, as before.
+     * One whose URI the app does not read ({@link ClipboardReads#readable}), or whose provider fails, gives only the
+     * text the item itself carries, if any.
      */
     private void pasted(android.content.ClipData clip, java.util.ArrayList<Picker.Opened> files) {
         StringBuilder text = new StringBuilder();
-        java.util.ArrayList<String> uris = new java.util.ArrayList<>();
         android.content.ContentResolver resolver = getContext().getContentResolver();
+        java.util.Set<String> own = holdsUris(clip) ? ShareReceiver.ownAuthorities(getContext()) : null;
         for (int i = 0; i < clip.getItemCount(); i++) {
             android.content.ClipData.Item item = clip.getItemAt(i);
             android.net.Uri uri = item.getUri();
             if (uri == null) {
-                CharSequence t = item.coerceToText(getContext());
+                CharSequence t = ClipboardReads.text(getContext(), item, own);
                 if (t != null) text.append(t);
                 continue;
             }
-            if ("file".equals(uri.getScheme())) {
-                uris.add(uri.toString());
-                continue;
-            }
-            String type = resolver.getType(uri);
-            boolean image = type != null && type.startsWith("image/");
-            // An item that carries its own text is that text; a provider's row
-            // (`vnd.android.cursor.item/…`) is no file to read.
-            if (image || item.getText() == null && (type == null || !type.startsWith("vnd.android.cursor."))) {
+            if (ClipboardReads.readable(getContext(), uri, own)) {
+                String type;
                 try {
-                    files.add(Picker.open(resolver, uri));
+                    type = resolver.getType(uri);
+                } catch (RuntimeException e) {
+                    android.util.Log.w("nsh", "a pasted item's provider failed", e);
+                    if (item.getText() != null) text.append(item.getText());
                     continue;
-                } catch (Exception e) {
-                    android.util.Log.w("nsh", "a pasted file could not be opened: " + e);
-                    if (image) continue;
+                }
+                boolean image = type != null && type.startsWith("image/");
+                // An item that carries its own text is that text; a provider's row
+                // (`vnd.android.cursor.item/…`) is no file to read.
+                if (image || item.getText() == null && (type == null || !type.startsWith("vnd.android.cursor."))) {
+                    try {
+                        files.add(Picker.open(resolver, uri));
+                        continue;
+                    } catch (Exception e) {
+                        android.util.Log.w("nsh", "a pasted file could not be opened: " + e);
+                        if (image) continue;
+                    }
                 }
             }
-            CharSequence t = item.coerceToText(getContext());
+            CharSequence t = ClipboardReads.text(getContext(), item, own);
             if (t != null) text.append(t);
         }
         int maxBytes = pasteMaxSize < 0 ? Integer.MAX_VALUE : pasteMaxSize;
-        mounter.paste(id, text.toString(), files, maxBytes, uris.toArray(new String[0]));
+        mounter.paste(id, text.toString(), files, maxBytes, new String[0]);
     }
 
     private void reportFocus(boolean focused) {
@@ -519,7 +539,7 @@ final class InputBox extends FrameLayout implements Node {
         for (int i = 0; i < clip.getItemCount(); i++) {
             android.content.ClipData.Item item = clip.getItemAt(i);
             if (item.getUri() != null) continue;
-            CharSequence t = item.coerceToText(getContext());
+            CharSequence t = ClipboardReads.text(getContext(), item, null);
             if (t != null) text.append(t);
         }
         return text.toString();
