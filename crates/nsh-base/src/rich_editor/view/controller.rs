@@ -4316,9 +4316,11 @@ impl Rv {
         self.doc_frames_pending.set(true);
         let pending = self.doc_frames_pending.clone();
         let revision = self.doc_frames_rev;
+        let geo = self.geo.clone();
         self.scroll_owner.run(|| {
             after_answer(move || {
                 pending.set(false);
+                geo.borrow().lead_laid_out.set(true);
                 revision.update(|r| *r += 1);
             });
         });
@@ -4898,6 +4900,7 @@ fn sync_all_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: 
         .retain(|id, _| *id == DOC || alive.contains(id));
     geo.frames
         .retain(|id, _| alive.contains(&(id & !(1 << 62))));
+    geo.block_rooms.get_mut().retain(|id, _| alive.contains(id));
     geo.texts.retain(|id, _| texts.contains_key(id));
     for (id, start) in texts {
         let g = geo.texts.entry(id).or_default();
@@ -5047,6 +5050,7 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
         tree.children.remove(&id);
         tree.positions.remove(&id);
         geo.frames.remove(&id);
+        geo.block_rooms.get_mut().remove(&id);
         geo.frames.remove(&slot_id(id));
         geo.holders.remove(&id);
         geo.texts.remove(&id);
