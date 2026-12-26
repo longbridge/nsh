@@ -12,9 +12,10 @@
 //! and so does the web view going (dropping its [`SchemeServer`]).
 //!
 //! An answer is an HTTP 200 response with its `Content-Type`,
-//! `Content-Length` and `Access-Control-Allow-Origin: *`, so a page's
-//! scripts can `fetch` it whatever the page's origin (a page loaded from
-//! HTML has an opaque one). A failure is `NSURLErrorFileDoesNotExist`.
+//! `Content-Length` and the page's own origin as
+//! `Access-Control-Allow-Origin` ([`reader_origin`]), so the page's scripts
+//! can `fetch` it and those of a frame of another site cannot. A failure is
+//! `NSURLErrorFileDoesNotExist`.
 
 use std::{
     cell::RefCell,
@@ -26,7 +27,9 @@ use std::{
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use nsh_core::web_resource::{WebResource, WebResourceCancel, WebResourceRequest, WebUrlScheme};
+use nsh_core::web_resource::{
+    WebResource, WebResourceCancel, WebResourceRequest, WebUrlScheme, reader_origin,
+};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send,
@@ -55,8 +58,8 @@ define_class!(
 
     impl WebSchemeHandler {
         #[unsafe(method(webView:startURLSchemeTask:))]
-        fn start_task(&self, _web: &AnyObject, task: &AnyObject) {
-            self.start(task);
+        fn start_task(&self, web: &AnyObject, task: &AnyObject) {
+            self.start(web, task);
         }
 
         #[unsafe(method(webView:stopURLSchemeTask:))]
@@ -99,6 +102,8 @@ struct Kept {
     task: Retained<AnyObject>,
     /// The URL requested, which the response names.
     url: Retained<NSURL>,
+    /// The origin whose scripts may read the answer ([`reader_origin`]).
+    origin: String,
     cancel: WebResourceCancel,
 }
 
@@ -118,7 +123,7 @@ impl WebSchemeHandler {
         (self as *const Self).addr()
     }
 
-    fn start(&self, task: &AnyObject) {
+    fn start(&self, web: &AnyObject, task: &AnyObject) {
         // SAFETY: WebKit's documented API (`WKURLSchemeTask.request`).
         let request: Retained<NSURLRequest> = unsafe { msg_send![task, request] };
         let Some(url) = request.URL() else {
@@ -139,6 +144,15 @@ impl WebSchemeHandler {
             .absoluteString()
             .map(|s| s.to_string())
             .unwrap_or_default();
+        // The top document's URL, also for a frame's request; the web view's
+        // own is that of the next page while one the app opened is pending.
+        let page = request.mainDocumentURL().or_else(|| {
+            // SAFETY: WebKit's documented API (`WKWebView.URL`).
+            unsafe { msg_send![web, URL] }
+        });
+        let origin = page
+            .and_then(|page: Retained<NSURL>| page.absoluteString())
+            .map_or_else(|| "null".into(), |page| reader_origin(&page.to_string()));
         let task_key = key(task);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (request, cancel) = WebResourceRequest::new(absolute, method, move |answer| {
@@ -156,6 +170,7 @@ impl WebSchemeHandler {
                     owner: self.owner(),
                     task: task.retain(),
                     url,
+                    origin,
                     cancel,
                 },
             )
@@ -185,11 +200,13 @@ fn finish(task_key: usize, id: u64, answer: Option<WebResource>) {
             ns_string!("Content-Type"),
             ns_string!("Content-Length"),
             ns_string!("Access-Control-Allow-Origin"),
+            ns_string!("Vary"),
         ],
         &[
             &*NSString::from_str(resource.mime_type_or_default()),
             &*length,
-            ns_string!("*"),
+            &*NSString::from_str(&kept.origin),
+            ns_string!("Origin"),
         ],
     );
     let Some(response) = NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
