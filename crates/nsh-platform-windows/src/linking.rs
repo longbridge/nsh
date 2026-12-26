@@ -266,10 +266,8 @@ unsafe extern "system" fn link_proc(
                 let bytes = unsafe {
                     std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize)
                 };
-                let units: Vec<u16> = bytes
-                    .chunks_exact(2)
-                    .map(|unit| u16::from_ne_bytes([unit[0], unit[1]]))
-                    .collect();
+                let (units, _) = bytes.as_chunks::<2>();
+                let units: Vec<u16> = units.iter().map(|&u| u16::from_ne_bytes(u)).collect();
                 let url = String::from_utf16_lossy(&units);
                 received(hwnd, |surface| send(surface, url));
                 return LRESULT(1);
