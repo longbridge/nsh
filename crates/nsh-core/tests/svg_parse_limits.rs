@@ -58,6 +58,16 @@ fn document(content: &str) -> String {
     )
 }
 
+/// Many elements that many rules set a long value for.
+fn each_takes_much(selector: &str, element: &str) -> String {
+    let rule = format!("{selector}{{font-family:{}}}", "a".repeat(100));
+    format!(
+        "<style>{}</style>{}",
+        rule.repeat(200),
+        element.repeat(20_000)
+    )
+}
+
 /// The result of reading `doc` and the most it held meanwhile.
 fn read(doc: &str) -> (Result<(), Error>, usize) {
     let before = HELD.load(Relaxed);
@@ -350,6 +360,26 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
             ),
         ),
         (
+            "rules for a class with quotes in it",
+            each_takes_much("[class=\"'a'\"]", "<a class=\"'a'\"/>"),
+        ),
+        (
+            "rules for an id among others",
+            each_takes_much("[id~=\"'a'\"]", "<a id=\"b 'a'\"/>"),
+        ),
+        (
+            "rules for a value with a space",
+            each_takes_much("[x='a b']", "<a x='a b'/>"),
+        ),
+        ("rules for a name", each_takes_much("b,a", "<a/>")),
+        (
+            "rules for the ninth attribute",
+            each_takes_much(
+                "[a='']{}[b='1']{}[c='1']{}[d='1']{}[e='1']{}[f='1']{}[g='1']{}[h='1']{}[i='1']{}[j='1']",
+                "<a j='1'/>",
+            ),
+        ),
+        (
             "many declarations for many elements",
             format!(
                 "<style>*{{{}}}</style>{}",
@@ -509,6 +539,13 @@ fn large_drawings_are_read() {
                 "<path class='c7' d='M0 0h9v9z'/><path class='c9'/>".repeat(15_000)
             ),
         ),
+        ("rules for ids", {
+            let rule = |i| format!("#p{i}{{fill:#abc;stroke-width:1px}}");
+            let path = |i| format!("<path id='p{i}' d='M0 0h9v9z'/>");
+            let rules: String = (0..200).map(rule).collect();
+            let paths: String = (0..20_000).map(path).collect();
+            format!("<style>{rules}</style>{paths}")
+        }),
         (
             "a font and classes",
             format!("<style>{classes}{font}</style>{shape}"),

@@ -554,6 +554,10 @@ fn is_known(node: &Node<'_, '_>) -> bool {
         }
 }
 
+/// An attribute and its value, or one of the values of a `class` or an `id`.
+/// Without an attribute it is the name of the element.
+pub(super) type Name<'a> = (&'a str, &'a str);
+
 /// Reads CSS as simplecss 0.2 does and counts what that takes.
 pub(super) struct Css<'a> {
     text: &'a str,
@@ -573,13 +577,13 @@ pub(super) struct Css<'a> {
     pub(super) attributes: bool,
     /// Whether one asks for the element before.
     pub(super) before: bool,
-    /// The class that the element for a selector has to have.
-    class: Option<&'a str>,
+    /// What the element for a selector has to have.
+    name: Option<Name<'a>>,
     /// The properties its declarations set.
     properties: u64,
-    /// For each selector, the class it is for, or an empty name, and what its
-    /// rule takes. It is left out where none is given.
-    pub(super) sets: Option<Vec<(&'a str, Set)>>,
+    /// For each selector, what an element has to have for it, and what its rule
+    /// takes. It is left out where none is given.
+    pub(super) sets: Option<Vec<(Option<Name<'a>>, Set)>>,
 }
 
 /// What rules take for an element that may match them.
@@ -621,7 +625,7 @@ impl<'a> Css<'a> {
             ancestors: 0,
             attributes: false,
             before: false,
-            class: None,
+            name: None,
             properties: 0,
             sets: None,
         }
@@ -668,7 +672,8 @@ impl<'a> Css<'a> {
     fn spaces(&mut self) -> bool {
         loop {
             self.skip(is_space);
-            if !self.text.as_bytes()[self.at..].starts_with(b"/*") {
+            // Nearly always something else, which one byte tells.
+            if self.peek() != Some(b'/') || !self.text.as_bytes()[self.at..].starts_with(b"/*") {
                 return true;
             }
             if !self.comment() {
@@ -873,15 +878,27 @@ impl<'a> Css<'a> {
                     open = false;
                     let start = self.at;
                     let read = self.name();
-                    if read && byte == b'.' {
-                        self.class = Some(&self.text[start..self.at]);
+                    if read {
+                        let attribute = if byte == b'#' { "id" } else { "class" };
+                        self.name = Some((attribute, &self.text[start..self.at]));
                     }
                     read
                 }
                 b'[' => {
                     self.at += 1;
                     open = false;
-                    self.name() && self.attribute()
+                    let start = self.at;
+                    let read = self.name();
+                    let (name, start) = (&self.text[start..self.at], self.at);
+                    let read = read && self.attribute();
+                    if read {
+                        // A class or an id tells more.
+                        let is_list = |it: &Name<'_>| matches!(it.0, "class" | "id");
+                        self.name = (self.name.filter(is_list))
+                            .or(named(name, &self.text[start..self.at - 1]))
+                            .or(self.name);
+                    }
+                    read
                 }
                 b':' => {
                     self.at += 1;
@@ -892,7 +909,7 @@ impl<'a> Css<'a> {
                     self.at += 1;
                     open = true;
                     self.first = 0;
-                    self.class = None;
+                    self.name = None;
                     true
                 }
                 b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' => {
@@ -908,13 +925,20 @@ impl<'a> Css<'a> {
                         self.ancestors += u32::from(!open);
                         open = true;
                         self.first = 0;
-                        self.class = None;
+                        self.name = None;
                     }
                     read
                 }
                 b'/' if self.text.as_bytes()[self.at..].starts_with(b"/*") => self.comment(),
                 b'*' | b'>' | b'+' | b'/' | b',' | b'{' => false,
-                _ => self.name() && std::mem::take(&mut open),
+                _ => {
+                    let start = self.at;
+                    let read = self.name() && std::mem::take(&mut open);
+                    if read {
+                        self.name = Some(("", &self.text[start..self.at]));
+                    }
+                    read
+                }
             };
             if !read {
                 break;
@@ -985,7 +1009,7 @@ impl<'a> Css<'a> {
                     parts,
                     ..Set::default()
                 };
-                sets.push((selector.class.unwrap_or_default(), set));
+                sets.push((selector.name, set));
             }
             self.at += selector.at;
             self.skip(is_space);
@@ -1006,6 +1030,23 @@ impl<'a> Css<'a> {
             .saturating_add(SELECTOR * selectors + BYTE * length)
             .saturating_add(DECLARATION * declarations * (selectors + 2));
     }
+}
+
+/// What an element has to have for `[attribute='value']`, of which `rest` comes
+/// after the attribute; none where that is no single value.
+fn named<'a>(attribute: &'a str, rest: &'a str) -> Option<Name<'a>> {
+    let is_list = matches!(attribute, "class" | "id");
+    let value = match rest.strip_prefix('~') {
+        Some(rest) if is_list => rest,
+        _ => rest,
+    };
+    let value = value.strip_prefix('=')?;
+    // Only the quotes around it: more are of the value.
+    let value = match value.as_bytes() {
+        [b'\'' | b'"', .., _] => &value[1..value.len() - 1],
+        _ => value,
+    };
+    (!value.is_empty() && !(is_list && value.contains(' '))).then_some((attribute, value))
 }
 
 fn is_space(byte: u8) -> bool {
