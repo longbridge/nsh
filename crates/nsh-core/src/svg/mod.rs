@@ -148,7 +148,8 @@ pub enum Error {
     /// Walking or drawing it would visit more nodes than a document may
     /// hold, or nest deeper than 1024 elements or than its references may
     /// lead: a `<use>` target counts at each use, and shared patterns, masks
-    /// and clip paths count each time they are drawn.
+    /// and clip paths count each time they are drawn. Its [`drawing`] may
+    /// also exceed the limit on path segments stored or replayed.
     TooManyNodes,
     /// The parser or the renderer panicked on it.
     Panicked,
@@ -179,8 +180,8 @@ impl fmt::Display for Error {
             ),
             Error::TooManyNodes => write!(
                 f,
-                "walking or drawing the SVG would visit more than {} nodes, or nest more than \
-                 {MAX_DEPTH} elements deep",
+                "walking or drawing the SVG would visit more than {} nodes or too many path \
+                 segments, or nest more than {MAX_DEPTH} elements deep",
                 layers::MAX_VISITS
             ),
             Error::Panicked => write!(f, "the SVG renderer panicked on this document"),
