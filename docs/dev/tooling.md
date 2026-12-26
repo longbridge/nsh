@@ -449,7 +449,9 @@ views that report it:
   test, and each view takes a pointer in its `hitSlop` too, cut where a view around it clips
   (`nsh_core::input::hit_area`, the desktops' own rule); presses of one view within 500 ms count up
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
-  `Headless::press_with` places it headless;
+  `Headless::press_with` places it headless. On Windows the pointer gives the keyboard focus to the nearest
+  stop at the hit before `PressDown` (`Screen::windows_press_focus`), unless the hit is in a
+  `focusable={false}` view. In a terminal the stop under the press takes the focus (`Screen::stop_around`);
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
   `delayLongPress` (500 ms) `LongPress`, and `PressOut` once the finger lifted, at the match's center as `press` does. The finger either
   step sends to the views listening to touches (`Headless::send_touch`) counts its `timestamp` from when it went down,
@@ -526,8 +528,10 @@ views that report it:
   The agent owns the held endpoint, and a following drag or close releases it.
 - `hold_keys` (`headless/keyboard.rs`, `app.keyboard.down` / `up`): the modifiers held, which `press_payload` and
   hover events carry; a drag's press is a full press payload (its start in the pressed view), and the mouse's drag
-  presses at once even in a scroll view. On Linux the agent holds them for its simulated
-  pointer (`input::hold`); other real targets refuse.
+  presses at once even in a scroll view. Headless, the focused view hears each modifier's `KeyDown` or `KeyUp`
+  with the modifiers held after that change. A modifier alone has no shortcut stroke, so only `KeyCapture::All`
+  captures it. Linux and Windows hold the modifiers for the simulated pointer; Linux with XTest also sends the
+  keys (`docs/dev/linux.md`). Other real targets refuse.
 - `press_key` (`headless/keyboard.rs`, `app.keyboard.press`): the keystroke as `nsh`'s `keymap` parses it for the
   environment's OS; on every environment (a hardware keyboard: phones and tablets have one too) the root's keymap
   (`MountItem::Keymap`, `Screen::keymap`) finds the binding that fires where the focus is, among the focused
@@ -552,7 +556,7 @@ views that report it:
   `Headless::modals_closed`; there a view a batch hides, `visibility: hidden` or `display: none` on it or around it,
   gives the focus up, `Headless::leave_hidden_views`), telling the
   views `Blur` / `Focus` and the view its `FOCUSED` state, and Return or Space presses the view it is on when it takes
-  presses (a press of the pointer takes it off; on such a view they reach only the focus' own bindings in the keymap
+  presses (on such a view they reach only the focus' own bindings in the keymap
   above, `Keymap::find_at`, and the application menu not at all), and on the web and Linux Shift+F10 raises `ContextMenu` with no pointer on
   the nearest view around it that listens (`pointerType: null`, at its bottom-start corner); else the focused input takes a character, Backspace or the return key, and
   on the desktops, the web and in a terminal Escape, which it reports (`KeyPress`) and which leaves it (`Blur`), as their
@@ -562,6 +566,10 @@ views that report it:
   of its JS condition), `next_frame` (on a manual clock: one frame of the clock, `wait_frame`, then a moment for a
   batch; what `waitUntil` waits for between calls there until the frames' time reaches its timeout), `idle`
   (until quiet for a while).
+
+On `DesktopCommand::Quit` the headless desktop stops the engine after applying the batch, not when the test
+drops the app. `Engine::__quit` gives the app's quit listeners the same time as on shutdown. The test keeps
+the window model and the storage, so it can check `app.quit()` and read what the listeners saved with `app.storage()`.
 
 A step first applies the batches that came since the last one (they belong to it), then, on the system's clock, has
 the engine run what the step sent (`EngineControl::flush`, again while the batches applied send more back:
@@ -1619,15 +1627,14 @@ How users get it (`website/docs/installation.md`):
 - `install.sh --source` clones the latest `main` into `~/.nsh/source`, builds the release CLI with
   Cargo's existing configuration and links to that executable. Re-running fetches `main`; dirty checkouts
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.
-- Homebrew: publishing a stable release runs `.github/workflows/packages.yml`, which fills in
+- Homebrew: publishing a stable release runs native-shell/publisher's `nsh-homebrew.yml`, which fills in
   `.github/packages/nsh.rb` with the archives' checksums and pushes it to `longbridge/homebrew-tap` as
   `Formula/nsh.rb`. It validates the tag and checksum sidecars (`.github/packages/formula.sh`), downloads and
-  verifies both archives, then installs and tests the formula on x86_64 Linux before updating the tap, in one job
-  that does not wait for the Apple-silicon install check running alongside it: every job queues behind pull request
-  CI for GitHub's runners, and waiting for two in turn left the tap up to two hours behind the release. The formula supports Apple-silicon macOS and
-  x86_64 Linux, keeps the whole distribution in `libexec` (components are added there when needed), and tests a
+  verifies both archives, then installs and tests the formula on x86_64 Linux before updating the tap.
+  `.github/workflows/packages.yml` here installs and tests it on Apple silicon and x86_64 Linux and writes nothing.
+  The formula supports Apple-silicon macOS and x86_64 Linux, keeps the whole distribution in `libexec` (components are added there when needed), and tests a
   release build and `nsh component list` through the installed symlink.
-  Pull requests and pushes to `main` that change the package files run these checks without writing to the tap.
+  It runs for pull requests that change the package files and for each stable release.
 - Scoop: `scoop install nsh` from Scoop's Main bucket, whose bot follows the GitHub releases. The release job also
   attaches `nsh.json` for `scoop install <url>`.
 - mise: `mise use nsh` from mise's registry (`github:longbridge/nsh`).
@@ -1658,26 +1665,17 @@ alternates the two builds for five rounds over `bench_calls`, `bench_components`
 `crates/nsh-engine/tests/engine`), keeps each metric's fastest value, and marks a metric more than 10% (and more than
 2ns) slower. `bench_gallery_scroll` stays out: it sleeps between frames and takes seconds.
 
-### Homebrew publishing setup and recovery
+### Homebrew publishing and recovery
 
-A maintainer must configure the existing `HOMEBREW_TAP_TOKEN` Actions secret in `longbridge/nsh` (or an organization
-secret made available to this repository). It needs **Contents: read and write** on `longbridge/homebrew-tap` only,
-and permission to push the tap's default branch under its branch rules. The NSH workflow's own `GITHUB_TOKEN` stays
-read-only: it cannot write another repository. Do not grant broader repository access or bypass branch protection.
-The job reports a specific error when the tap secret is missing; invalid or expired credentials still fail at checkout
-or push. Setting credentials is a maintainer step, separate from merging the workflow change.
+The tap is updated in native-shell/publisher only; its README lists the credential. To retry, or to sync the tap with
+a published stable release, run `gh workflow run nsh-homebrew.yml -R native-shell/publisher -f tag=vX.Y.Z` (no tag: the
+latest release). This neither builds nor publishes a release. Drafts and prereleases are refused, an unchanged formula
+makes no commit, and an older version cannot replace a newer formula.
 
-After configuring the secret, run **Packages** from the Actions page on `main`, with the published stable tag to sync
-(or leave it empty for the latest release). This only updates the tap; it does not build or publish a release. Drafts
-and prereleases are refused. Repeating a successful run makes no commit when the formula is unchanged, and an older
-version cannot replace a newer formula. Writers queue serially; if another tap contributor advances the branch during
-the update, a rejected push can be retried with a fresh run. Use a new dispatch on `main` to apply workflow fixes to an
-old release: rerunning an old failed run keeps that run's original workflow revision.
-
-For local generator regression checks, run `python3 -m unittest discover -s .github/packages -v`. The `Packages` PR
-check additionally runs Homebrew style, strict audit, installation and the formula's CLI/web-runtime smoke test on
+For local generator regression checks, run `python3 -m unittest discover -s .github/packages -v`. The `Packages`
+workflow additionally runs Homebrew style, strict audit, installation and the formula's CLI/web-runtime smoke test on
 Apple silicon, and installs and tests it on x86_64 Linux. If the Apple-silicon check fails after a release, the tap
-already has the new formula: fix it, then dispatch **Packages** again.
+already has the new formula: fix it, then run publisher's workflow again.
 
 ## Entries and `cargo run`
 

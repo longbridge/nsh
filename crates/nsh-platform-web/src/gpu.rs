@@ -16,7 +16,7 @@ thread_local! {
     /// (`MountItem::ComponentPropSlots`).
     static SLOTS: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, Vec<Arc<str>>>> =
         std::cell::RefCell::default();
-    /// Whether the runtime has the event sink.
+    /// Whether the runtime has the event and error sinks.
     static SINK_SET: Cell<bool> = const { Cell::new(false) };
     /// Whether a view without a runtime was already reported.
     static WARNED: Cell<bool> = const { Cell::new(false) };
@@ -41,6 +41,12 @@ pub(crate) fn set(id: NodeId, source: Option<&GpuSource>) -> bool {
                     EventKind::NativeEvent,
                     EventPayload::Native { name, data },
                 );
+            });
+        }));
+        runtime.set_error_sink(Box::new(|id, message| {
+            super::send(|app| {
+                app.control
+                    .dispatch_event(id, EventKind::Error, EventPayload::Error { message });
             });
         }));
     }

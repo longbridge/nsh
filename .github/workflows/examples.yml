@@ -75,8 +75,9 @@ jobs:
 
       - name: Setup Rust
         if: runner.environment == 'github-hosted'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
 
       # The self-hosted runners are shared: install the toolchain without

@@ -1796,11 +1796,22 @@ impl IValueProvider_Impl for Element_Impl {
     }
 }
 
+fn small_change(min: f64, max: f64) -> f64 {
+    (max - min) / 20.0
+}
+
 impl IRangeValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: f64) -> Result<()> {
-        let (t, (_, _, now)) = self.range()?;
+        let (t, (min, max, now)) = self.range()?;
         t.accepts_actions()?;
-        // Apps change their value in steps: one step toward the target.
+        if !(min..=max).contains(&value) {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        // Screen readers request a step with SetValue. Allow for rounding
+        // at SmallChange, but don't answer a larger jump with a single step.
+        if (value - now).abs() > small_change(min, max) * (1.0 + 1e-6) {
+            return Err(Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32)));
+        }
         let name = if value > now {
             "increment"
         } else if value < now {
@@ -1846,7 +1857,7 @@ impl IRangeValueProvider_Impl for Element_Impl {
 
     fn SmallChange(&self) -> Result<f64> {
         let (min, max, _) = self.range()?.1;
-        Ok((max - min) / 20.0)
+        Ok(small_change(min, max))
     }
 }
 
@@ -3338,6 +3349,101 @@ mod tests {
             );
         }
         crate::text_input::destroyed(surface);
+    }
+
+    #[test]
+    fn range_value_only_dispatches_steps_within_small_change() {
+        use nsh_core::{
+            AccessibilityActionDef, AccessibilityRole, AccessibilityValue, EventPayload, MountItem,
+            PayloadValue,
+        };
+
+        let surface = Surface::new(Default::default());
+        for item in [
+            MountItem::Create {
+                id: 2,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ] {
+            surface.mounter.borrow_mut().apply(&surface, &item);
+        }
+        let thumb = surface.view(2).unwrap();
+        {
+            let mut s = thumb.state_mut();
+            let a = &mut s.props.accessibility;
+            a.accessible = Some(true);
+            a.role = AccessibilityRole::Adjustable;
+            a.value = Some(AccessibilityValue {
+                min: Some(1000.0),
+                max: Some(2000.0),
+                now: Some(1010.0),
+                ..Default::default()
+            });
+            let action = |name: &str| AccessibilityActionDef {
+                name: name.into(),
+                label: None,
+            };
+            a.actions = vec![action("increment"), action("decrement")];
+            s.events.set(EventKind::AccessibilityAction, true);
+        }
+        let provider = simple(surface.key(), Some(&thumb));
+        surface.record_events();
+        // SAFETY: All calls are on the test's own live providers.
+        unsafe {
+            let range: IRangeValueProvider = provider
+                .GetPatternProvider(UIA_RangeValuePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert!(!range.IsReadOnly().unwrap().as_bool());
+            assert_eq!(range.Value().unwrap(), 1010.0);
+            assert_eq!(range.Minimum().unwrap(), 1000.0);
+            assert_eq!(range.Maximum().unwrap(), 2000.0);
+            assert_eq!(range.SmallChange().unwrap(), 50.0);
+            assert_eq!(range.LargeChange().unwrap(), 200.0);
+            for value in [1665.0, 1060.0001] {
+                assert_eq!(
+                    range.SetValue(value).unwrap_err().code(),
+                    HRESULT(UIA_E_INVALIDOPERATION as i32)
+                );
+            }
+            for value in [999.0, 2001.0, f64::NAN] {
+                assert_eq!(range.SetValue(value).unwrap_err().code(), E_INVALIDARG);
+            }
+            range.SetValue(1010.0).unwrap();
+            assert!(surface.take_events().is_empty());
+
+            for (value, name) in [
+                (1060.0, "increment"),
+                (1060.00001, "increment"),
+                (1015.0, "increment"),
+                (1005.0, "decrement"),
+            ] {
+                range.SetValue(value).unwrap();
+                let event = EventPayload::Map(vec![("actionName", PayloadValue::Str(name.into()))]);
+                assert_eq!(
+                    surface.take_events(),
+                    [(2, EventKind::AccessibilityAction, event)]
+                );
+            }
+
+            let not_enabled = HRESULT(UIA_E_ELEMENTNOTENABLED as i32);
+            thumb.state_mut().props.accessibility.actions.pop(); // Only increment remains.
+            assert!(!range.IsReadOnly().unwrap().as_bool());
+            assert_eq!(range.SetValue(1005.0).unwrap_err().code(), not_enabled);
+            thumb.state_mut().props.accessibility.state.disabled = true;
+            assert_eq!(range.SetValue(1015.0).unwrap_err().code(), not_enabled);
+            thumb.state_mut().props.accessibility.state.disabled = false;
+            thumb.state_mut().props.accessibility.actions.clear();
+            assert!(range.IsReadOnly().unwrap().as_bool());
+            assert_eq!(range.SetValue(1015.0).unwrap_err().code(), not_enabled);
+        }
+        assert!(surface.take_events().is_empty());
     }
 
     #[test]

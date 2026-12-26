@@ -29,7 +29,7 @@ use nsh_core::{
 use nsh_engine::{
     App, AppError, AppErrorKind, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine,
     EngineConfig, EngineControl, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
-    LocaleSettings, MountSink, Policy, Root, TimeZone,
+    LocaleSettings, MountSink, Root, TimeZone,
 };
 
 use crate::{
@@ -223,17 +223,12 @@ impl Host {
     /// Runs `app`, replacing the running app.
     pub(crate) fn load(self: &Arc<Self>, app: impl Into<App>) {
         let mut app = app.into();
-        let access = match &mut app {
-            App::Js(bundle) => {
-                if let Some(granted) = self.granted.lock().expect("granted").clone() {
-                    bundle.policy.granted = Some(granted);
-                }
-                bundle.policy.access()
-            }
-            // Native code reaches what the platform allows.
-            App::Rust(_) => Policy::default().access(),
-        };
-        *self.access.lock().expect("access") = Arc::new(access);
+        if let App::Js(bundle) = &mut app
+            && let Some(granted) = self.granted.lock().expect("granted").clone()
+        {
+            bundle.policy.granted = Some(granted);
+        }
+        *self.access.lock().expect("access") = Arc::new(app.access());
         let viewport = *self.viewport.lock().expect("viewport");
         if viewport.width <= px(0.0) || viewport.height <= px(0.0) {
             *self.pending.lock().expect("pending") = Some(app);
@@ -1526,7 +1521,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
         // assets (`NshView.loadAssetBundle`).
         unsafe { Bundle::bytecode(code) }
     } else {
-        Bundle::source(String::from_utf8_lossy(&code).into_owned())
+        // A file from outside the APK (`NshView.loadBundleFile`): it has no
+        // updater configuration, whatever its assets hold.
+        let mut bundle = Bundle::source(String::from_utf8_lossy(&code).into_owned());
+        bundle.updater_config = Some(Default::default());
+        bundle
     };
     if !source_map.is_null()
         && let Ok(map) = env.get_string(&source_map)
@@ -3158,12 +3157,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     if !gpu_events.is_empty()
         && let Some(control) = host.control()
     {
-        for (id, name, data) in gpu_events {
-            control.dispatch_event(
-                id,
-                EventKind::NativeEvent,
-                EventPayload::Native { name, data },
-            );
+        for (id, kind, payload) in gpu_events {
+            control.dispatch_event(id, kind, payload);
         }
     }
     if !refusals.is_empty()

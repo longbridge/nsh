@@ -2119,7 +2119,7 @@ function webBridge(token) {
   const queue = [];
   window.nsh = { postMessage(data) { data = String(data); port ? port.postMessage(data) : queue.push(data); } };
   addEventListener("message", (e) => {
-    if (port || e.source !== parent || e.data !== ${JSON.stringify(token)} || !e.ports[0]) return;
+    if (port || e.source !== parent || e.data !== "nsh:web" || !e.ports[0]) return;
     e.stopImmediatePropagation();
     port = e.ports[0];
     port.onmessage = (m) => {
@@ -2127,10 +2127,20 @@ function webBridge(token) {
       if (d && d.eval != null) { try { (0, eval)(String(d.eval)); } catch (err) { console.error(err); } }
       else if (d && d.go) history.go(d.go);
     };
+    port.postMessage(${JSON.stringify(token)});
     for (const data of queue.splice(0)) port.postMessage(data);
   });
 })();`;
 }
+
+/// The most bytes of a WebSocket's messages held for an app that does not
+/// read them (`websocketStart`).
+const WEBSOCKET_HELD = 64 * 1024 * 1024;
+
+/// What a held event counts for: a message its data and what the smallest
+/// takes, the socket's other events nothing.
+const heldSize = ([kind, value]) =>
+  kind === 1 || kind === 2 ? 256 + (typeof value === "string" ? 2 * value.length : value.byteLength) : 0;
 
 /// Measurements between dropping the measuring context (see `measure_text`):
 /// 5000 ≈ 4 seconds for a table that measures on every frame, which holds
@@ -12665,18 +12675,22 @@ class Player {
     el._web = key;
     el._port?.close();
     el._port = null;
-    el._token = html != null && js ? Math.random().toString(36).slice(2) : null;
+    el._token = html != null && js ? crypto.getRandomValues(new Uint32Array(4)).join("-") : null;
     const sandbox = ["allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-downloads"];
     if (js) sandbox.push("allow-scripts");
-    let same = false;
+    // A relative URL is the site's (`linkHref`), which no `<base href>`
+    // names when the page gives it to the player.
+    const address = url && this.siteBase ? this.linkHref(url) : url;
     if (html == null && url) {
+      // Web pages of other sites keep their own origin (their storage works).
+      // One of the player's own must not reach it, nor one that would take
+      // the player's origin for its own (`about:blank`).
       try {
-        same = new URL(url, location.href).origin === location.origin;
+        const { protocol, origin } = new URL(address, this.addressBase());
+        if (/^https?:$/.test(protocol) && origin !== location.origin) sandbox.push("allow-same-origin");
       } catch {
         // Not a URL the frame can load anyway.
       }
-      // Pages of other sites keep their own origin (their storage works); one of the player's own must not reach it.
-      if (!same) sandbox.push("allow-same-origin");
     }
     frame.setAttribute("sandbox", sandbox.join(" "));
     if (html != null) {
@@ -12706,9 +12720,7 @@ class Player {
       frame.removeAttribute("srcdoc");
       if (scroll) frame.removeAttribute("scrolling");
       else frame.setAttribute("scrolling", "no");
-      // A relative URL is the site's (`linkHref`), which no `<base href>`
-      // names when the page gives it to the player.
-      if (url) frame.src = this.siteBase ? this.linkHref(url) : url;
+      if (url) frame.src = address;
       else frame.removeAttribute("src");
     }
     // After the batch: its events may come after its props.
@@ -12725,13 +12737,24 @@ class Player {
     const frame = el._frameEl;
     if (!frame.getAttribute("src") && !frame.hasAttribute("srcdoc")) return;
     if (el._token) {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = (e) => {
-        if (el._events.has("onMessage")) this.event(el._id, "onMessage", { data: String(e.data) });
+      // The frame may show another site's page by now (a link of the HTML),
+      // which gets a port as well. Only the HTML's bridge knows the token:
+      // until the token comes back, the port's messages are not the app's
+      // and what the app sends waits here.
+      const token = el._token;
+      const { port1: port, port2 } = new MessageChannel();
+      const waiting = { held: [], postMessage(data) { this.held.push(data); }, close() { port.close(); } };
+      port.onmessage = (e) => {
+        if (el._port !== waiting || e.data !== token) return;
+        port.onmessage = (e) => {
+          if (el._events.has("onMessage")) this.event(el._id, "onMessage", { data: String(e.data) });
+        };
+        el._port = port;
+        for (const data of waiting.held) port.postMessage(data);
       };
       el._port?.close();
-      el._port = channel.port1;
-      frame.contentWindow?.postMessage(el._token, "*", [channel.port2]);
+      el._port = waiting;
+      frame.contentWindow?.postMessage("nsh:web", "*", [port2]);
     }
     this.webNavigation(el, "onLoad", false);
   }
@@ -14222,12 +14245,19 @@ class Player {
     };
     // The browser's WebSocket has no flow control: while the app's unread
     // messages fill their queue (`websocket_pause`), the socket's events
-    // wait here, in order, outside the engine's memory.
-    const hold = { paused: false, events: [], report };
+    // wait here, in order, outside the engine's memory. A peer that sends
+    // more than `WEBSOCKET_HELD` meanwhile is closed: the app reads what came
+    // before, then the error.
+    const hold = { paused: false, events: [], first: 0, size: 0, report };
     socket.nshHold = hold;
     const deliver = (...event) => {
-      if (hold.paused || hold.events.length) hold.events.push(event);
-      else report(...event);
+      if (!hold.paused && !hold.events.length) return report(...event);
+      hold.size += heldSize(event);
+      if (hold.size <= WEBSOCKET_HELD) return hold.events.push(event);
+      const message = "WebSocket closed: too many messages wait unread";
+      hold.events.push([3, message], [4, message, 1008]);
+      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+      socket.close();
     };
     socket.onopen = () => deliver(0, socket.protocol);
     socket.onmessage = (event) => deliver(typeof event.data === "string" ? 1 : 2,
@@ -14247,7 +14277,15 @@ class Player {
     // task of their own, one at a time, until it pauses the socket again.
     setTimeout(() => {
       while (!hold.paused && hold.events.length && this.websockets.get(id) === socket) {
-        hold.report(...hold.events.shift());
+        const event = hold.events[hold.first];
+        hold.events[hold.first++] = undefined;
+        // Many at once: one taken from the front of a long list moves the rest.
+        if (hold.first * 2 >= hold.events.length) {
+          hold.events.splice(0, hold.first);
+          hold.first = 0;
+        }
+        hold.size -= heldSize(event);
+        hold.report(...event);
       }
     });
   }

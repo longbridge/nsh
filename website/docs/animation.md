@@ -1092,6 +1092,8 @@ When the user asks for less motion (iOS "Reduce Motion", Android "Remove animati
 
 [Motions](#motion) follow the setting on their own: `play` and `enter` land where the motion ends at once, without moving, and the answer is that it finished (`true`), as for a motion that played. An exit still ends hidden, an entrance still ends at rest. Pass `ignoreReduceMotion: true` (`play_ignoring_reduce_motion` in Rust) for a motion that carries meaning the user needs, such as a progress spinner.
 
+[Layout animations](#layoutanimation) follow it too: views take their new places at once. Only a layout animation on the keyboard's curve (`type: "keyboard"`) still plays, because the system goes on sliding the keyboard in.
+
 Transitions, keyframe animations, animated values, keyframes and composites play as written; use these to choose a calmer alternative:
 
 ```tsx tabs

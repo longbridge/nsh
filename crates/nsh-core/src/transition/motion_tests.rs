@@ -793,7 +793,7 @@ fn every_number_of_a_style_keeps_its_own_speed() {
 fn a_value_that_jumped_has_no_speed() {
     let write: fn(&mut Style, f32) = |s, v| {
         let transform = if v < 0.0 {
-            format!("scale({})", -v)
+            format!("skewX({}deg)", -v)
         } else {
             format!("translateX({v}px)")
         };
@@ -805,18 +805,54 @@ fn a_value_that_jumped_has_no_speed() {
         .unwrap();
     };
     let read = |s: &ViewStyle| s.transform.ops()[0].value;
-    let (_, scale) = frames(
+    let (_, skew) = frames(
         Restyled::new(SPRING, 0.0, write, read),
         20,
         |view, i| match i {
             0 => view.aim(300.0),
-            // A list of another kind applies at once, while the opacity goes on.
+            // A step that does not go with it applies at once, while the opacity
+            // goes on.
             6 => view.aim(-2.0),
             9 => view.aim(-1.0),
             _ => {}
         },
     );
-    assert_eq!(scale[7..10], [2.0; 3]);
-    assert!(scale[10] <= 2.0 && scale[10] > 1.9, "{scale:?}");
-    assert!(scale[10..].windows(2).all(|w| w[1] <= w[0]), "{scale:?}");
+    assert_eq!(skew[7..10], [2.0; 3]);
+    assert!(skew[10] <= 2.0 && skew[10] > 1.9, "{skew:?}");
+    assert!(skew[10..].windows(2).all(|w| w[1] <= w[0]), "{skew:?}");
+}
+
+#[test]
+fn a_transform_step_keeps_its_speed_behind_new_ones() {
+    // `y` is sent back by a list with a step ahead of it, which moves its
+    // place: it goes on as in lists that have that step all along.
+    let y = |s: &ViewStyle| pure_translation_y(&s.transform);
+    let aim = |view: &mut Restyled, i: usize| match i {
+        0 => view.aim(300.0),
+        7 => view.aim(0.0),
+        _ => {}
+    };
+    let write = |s: &mut Style, v: f32| {
+        let list = match v {
+            0.0 => "scale(0.5) translateY(0px)".to_owned(),
+            v => format!("translateY({v}px)"),
+        };
+        s.set("transform", StyleValue::Str(&list)).unwrap();
+    };
+    let always = |s: &mut Style, v: f32| {
+        let scale = if v == 0.0 { 0.5 } else { 1.0 };
+        let list = format!("scale({scale}) translateY({v}px)");
+        s.set("transform", StyleValue::Str(&list)).unwrap();
+    };
+    let (view, got) = frames(Restyled::new(SPRING, -1.0, write, y), 20, aim);
+    let (_, expected) = frames(Restyled::new(SPRING, -1.0, always, y), 20, aim);
+    same(&got, &expected);
+    assert_eq!(view.style.transform.ops().len(), 2);
+}
+
+fn pure_translation_y(t: &crate::Transform) -> f32 {
+    let ops = t.ops().iter();
+    ops.filter(|op| op.kind == crate::TransformKind::TranslateY)
+        .map(|op| op.value)
+        .sum()
 }

@@ -1090,6 +1090,8 @@ glow.keyframes([Keyframe::new(0.4), Keyframe::new(1.0), Keyframe::new(0.4)], Key
 
 [动效](#动效)会自动遵循这一设置：`play` 和 `enter` 会立即落在动效的终点，不产生移动，结果与正常播放完一样是已完成（`true`）。退场依然以隐藏结束，入场依然以静止结束。对承载用户所需信息的动效（例如表示进度的旋转指示器），传入 `ignoreReduceMotion: true`（Rust 中用 `play_ignoring_reduce_motion`）。
 
+[布局动画](#layoutanimation)也遵循它：视图立即到达新位置。只有使用键盘曲线（`type: "keyboard"`）的布局动画照常播放，因为系统的键盘仍会滑入。
+
 过渡、关键帧动画、动画值、关键帧和组合动画按原样播放；用它们来选择更平和的替代方案：
 
 ```tsx tabs

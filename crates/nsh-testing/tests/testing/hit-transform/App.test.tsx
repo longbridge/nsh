@@ -29,6 +29,14 @@ test("a press lands on a moved target where it is drawn", async () => {
   expect(app.shows("Pressed: shifted at 10 10 on the page at 20 510")).toBe(true);
 });
 
+test("a middle click lands on a moved target where it is drawn", async () => {
+  const app = await open("./App.tsx", { platform: "macos" });
+  await app.press("Slid", { button: "middle" });
+  expect(app.shows("Pressed: middle at 60 8.5 on the page at 120 608.5")).toBe(true);
+  await app.press("Slid", { button: "middle", position: { x: 70, y: 10 } });
+  expect(app.shows("Pressed: middle at 70 10 on the page at 130 610")).toBe(true);
+});
+
 test("the mouse hovers a moved view where it is drawn", async () => {
   const app = await open("./App.tsx", { platform: "macos" });
   await app.hover("Shifted");
