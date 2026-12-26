@@ -2793,7 +2793,7 @@ Rust 函数是同步的，因为数据就在内存中：在组件运行的地方
 | Linux | `$XDG_DATA_HOME/<app id>/storage.json`（`~/.local/share/…`） |
 | Web | 浏览器的 `localStorage`，键以 app id 命名（`nsh:com.example.todo:…`） |
 
-`storage.json` 旁边的 `storage.log` 记录自上次写入文件以来的改动：每次改动只追加到这里，所以改一个键不会重写其他键；日志超过文件大小时、以及应用退出时，才会重写文件。备份或迁移时请两个文件一起。
+`storage.json` 旁边的 `storage.log` 记录自上次写入文件以来的改动：每次改动只追加到这里，所以改一个键不会重写其他键；日志超过文件大小时、删除键后不久、以及应用退出时，才会重写文件。被删除的值约一秒后从两个文件中消失（数据较多的存储反复删除键时在一分钟内；应用在此之前结束时，则在下次运行改动存储后）；被 `setItem` 替换的旧值会留到下次重写文件时。备份或迁移时请两个文件一起。
 
 损坏的 `storage.json` 会被保留为同目录下的 `storage.json.corrupt`（日志保留为 `storage.log.corrupt`），应用从空存储开始；读不了的文件则让应用的改动只留在内存中，文件本身永远不会被覆盖，这些改动的 promise 会 reject。
 
