@@ -1901,7 +1901,6 @@ fn realigning_and_cropping_year_range_keeps_keyboard_focus_in_range() {
     see(&mut app, "10-1^");
 }
 
-
 /// A value is the app's data, a server's perhaps: any date there is shows
 /// without a panic, and the months still turn from the last ones.
 #[test]
