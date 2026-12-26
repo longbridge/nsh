@@ -1441,12 +1441,13 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             (0, _) | (_, 0) => Natural::Pixels(first.width() as u32, first.height() as u32),
             (w, h) => Natural::Pixels(w, h),
         };
-        let total: u32 = delays.iter().sum();
+        // Each is any `u32` a file says.
+        let total: u64 = delays.iter().map(|&delay| u64::from(delay)).sum();
         let mut key_times = Vec::with_capacity(frames.len() + 1);
         let mut at = 0;
         for delay in &delays {
             key_times.push(at as f64 / total as f64);
-            at += delay;
+            at += u64::from(*delay);
         }
         key_times.push(1.0);
         let plays = if frames.len() > 1 {
@@ -3402,6 +3403,17 @@ mod tests {
             0x00, // Trailer
             0x3b,
         ]
+    }
+
+    #[test]
+    fn the_key_times_of_frames_that_show_for_years_are_in_order() {
+        // An ImageIO sequence of two 64 × 64 frames, each patched to show for
+        // 2^31 hundredths of a second: 2^32 together, 0 in 32 bits.
+        let bytes = include_bytes!("../tests/fixtures/long-delays.heics");
+        let picture = decoded(bytes, 0).unwrap();
+        assert_eq!(picture.frame_count(), 2);
+        assert_eq!(*picture.key_times, [0.0, 0.5, 1.0]);
+        assert_eq!(picture.duration, 42_949_672.96);
     }
 
     #[test]

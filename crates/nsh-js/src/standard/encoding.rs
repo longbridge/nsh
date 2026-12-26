@@ -6,7 +6,8 @@
 //! code units in `Buffer.byteLength`, and handle single-byte string encodings
 //! as one byte per UTF-16 code unit. `Buffer.alloc` is filled here: LLRT
 //! divides by the fill's length, so a fill of no bytes (`Buffer.alloc(8, '')`)
-//! would panic and end the process.
+//! would panic and end the process. `toString` of bytes is done here too: LLRT
+//! would panic on a `start` past the `end`.
 use quickjs_jit_stdlib::{
     encoding::Encoder,
     utils::{bytes::ObjectBytes, result::ResultExt},
@@ -16,6 +17,8 @@ use rquickjs::{
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
     function::{Args, Constructor, Params},
 };
+
+use super::bounds::{View, capped};
 
 fn is_utf16_label(label: &str) -> bool {
     [
@@ -201,6 +204,50 @@ fn encoder_label(label: &str) -> &str {
     }
 }
 
+/// `buffer.toString([encoding[, start[, end]]])` of a `Uint8Array`; `None`
+/// for other objects, which are LLRT's to refuse.
+fn text<'js>(params: &Params<'_, 'js>) -> Result<Option<String>> {
+    let cx = params.ctx();
+    let Some(view) = View::of_bytes(&params.this()) else {
+        return Ok(None);
+    };
+    let label = params
+        .arg(0)
+        .map(|label| String::from_js(cx, label))
+        .transpose()?;
+    let kind = label
+        .as_deref()
+        .and_then(|label| single_byte_encoding(label.trim_ascii()))
+        .filter(|kind| *kind != SingleByte::Windows1252);
+    let number = |i: usize| -> Result<Option<usize>> {
+        params
+            .arg(i)
+            .filter(|number| kind.is_none() || !number.is_undefined())
+            .map(|number| Ok(i32::from_js(cx, number)?.max(0) as usize))
+            .transpose()
+    };
+    let (start, end) = (number(1)?, number(2)?);
+    let Ok(view) = view else {
+        // A detached buffer has no text, as in Node.js.
+        cx.catch();
+        return Ok(Some(String::new()));
+    };
+    // SAFETY: a live buffer's bytes; no JS runs until the text is made.
+    let bytes = unsafe { view.bytes()?.as_ref() };
+    let end = end.map_or(bytes.len(), |end| end.min(bytes.len()));
+    let start = start.map_or(0, |start| start.min(bytes.len()));
+    let Some(bytes) = bytes.get(start..end) else {
+        return Ok(Some(String::new()));
+    };
+    Ok(Some(match kind {
+        Some(SingleByte::Latin1) => bytes.iter().map(|&b| char::from(b)).collect(),
+        Some(_) => bytes.iter().map(|&b| char::from(b & 0x7f)).collect(),
+        None => Encoder::from_optional_str(label.as_deref().map(encoder_label))
+            .and_then(|encoder| encoder.encode_to_string(bytes, true))
+            .or_throw(cx)?,
+    }))
+}
+
 struct Encoded<'js> {
     inner: Function<'js>,
     name: &'static str,
@@ -235,6 +282,11 @@ impl<'js> JsClass<'js> for Encoded<'js> {
             && let Some(buffer) = alloc_filled(&method.inner, &params)?
         {
             return Ok(buffer);
+        }
+        if method.name == "toString"
+            && let Some(text) = text(&params)?
+        {
+            return text.into_js(cx);
         }
         let mut args = Args::new(cx.clone(), params.len());
         args.this(params.this())?;
@@ -289,45 +341,6 @@ impl<'js> JsClass<'js> for Encoded<'js> {
                                     return inner_args.apply(&method.inner);
                                 }
                             }
-                            "toString"
-                                if matches!(kind, SingleByte::Latin1 | SingleByte::Ascii) =>
-                            {
-                                if let Ok(array) = TypedArray::<u8>::from_value(params.this()) {
-                                    let raw_start =
-                                        match params.arg(1).filter(|v| !v.is_undefined()) {
-                                            Some(v) => Some(i32::from_js(cx, v)?),
-                                            None => None,
-                                        };
-                                    let raw_end = match params.arg(2).filter(|v| !v.is_undefined())
-                                    {
-                                        Some(v) => Some(i32::from_js(cx, v)?),
-                                        None => None,
-                                    };
-                                    // SAFETY: `start` and `end` coercions have already run; no JS
-                                    // executes while `bytes` is borrowed to build `out`, so the
-                                    // backing ArrayBuffer cannot be detached or mutated.
-                                    if let Some(bytes) = unsafe { array.as_bytes() } {
-                                        let len = bytes.len();
-                                        let start =
-                                            raw_start.map_or(0, |s| (s.max(0) as usize).min(len));
-                                        let end =
-                                            raw_end.map_or(len, |e| (e.max(0) as usize).min(len));
-                                        let slice =
-                                            if start < end { &bytes[start..end] } else { &[] };
-                                        let out: String = match kind {
-                                            SingleByte::Latin1 => {
-                                                slice.iter().map(|&b| char::from(b)).collect()
-                                            }
-                                            SingleByte::Ascii => slice
-                                                .iter()
-                                                .map(|&b| char::from(b & 0x7f))
-                                                .collect(),
-                                            SingleByte::Windows1252 => unreachable!(),
-                                        };
-                                        return out.into_js(cx);
-                                    }
-                                }
-                            }
                             _ => {}
                         }
                     }
@@ -342,7 +355,11 @@ impl<'js> JsClass<'js> for Encoded<'js> {
                     encoding = Some(i + 1);
                 }
             }
-            args.push_arg(value)?;
+            args.push_arg(if method.name == "from" && i > 0 {
+                capped(cx, value)
+            } else {
+                value
+            })?;
         }
         args.apply(&method.inner)
     }

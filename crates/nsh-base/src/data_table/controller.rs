@@ -104,6 +104,17 @@ pub(crate) struct State {
     load_more_at: Option<usize>,
 }
 
+/// A drag of a column's resize handle.
+#[derive(Clone, Copy)]
+struct ColumnDrag {
+    /// The column, by its definition's place.
+    def: usize,
+    /// Its width when the drag started.
+    from: f32,
+    /// It went past [`MOVE_SLOP`]: no tap, wherever it ends.
+    moved: bool,
+}
+
 /// A drag of a title that moves its column.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MoveDrag {
@@ -177,8 +188,8 @@ pub(crate) struct Dt {
     scroll_goal_y: Rc<Cell<Option<f64>>>,
     rows_window: RowWindow,
     cols_window: RowWindow,
-    /// The width a resize drag started from.
-    resizing: Rc<RefCell<Option<(usize, f32)>>>,
+    /// The resize drag under way.
+    resizing: Rc<RefCell<Option<ColumnDrag>>>,
     /// The column whose handle was last pressed without a drag, and when:
     /// a second press within `DOUBLE_PRESS` fits the column.
     handle_tap: Rc<RefCell<Option<(usize, nsh_core::time::Instant)>>>,
@@ -2223,12 +2234,21 @@ impl Dt {
             }
             st.columns.width(def)
         };
-        *self.resizing.borrow_mut() = Some((def, width));
+        *self.resizing.borrow_mut() = Some(ColumnDrag {
+            def,
+            from: width,
+            moved: false,
+        });
     }
 
     pub(crate) fn resize_move(&self, offset: Points) {
-        let Some((def, from)) = *self.resizing.borrow() else {
-            return;
+        let (def, from) = {
+            let mut resizing = self.resizing.borrow_mut();
+            let Some(drag) = resizing.as_mut() else {
+                return;
+            };
+            drag.moved |= offset.0.abs() > MOVE_SLOP;
+            (drag.def, drag.from)
         };
         if self.st.borrow().columns.display_of(def).is_none() {
             self.resizing.borrow_mut().take();
@@ -2262,13 +2282,15 @@ impl Dt {
         }
     }
 
-    /// The drag ended at `offset`. A press that did not move the handle,
-    /// twice in a row, fits the column.
+    /// The drag ended at `offset`. A press that did not move the handle
+    /// (nor moved it and came back, as a drag the system took does), twice
+    /// in a row, fits the column.
     pub(crate) fn resize_end(&self, offset: Points) {
-        let Some((def, _)) = self.resizing.borrow_mut().take() else {
+        let Some(ColumnDrag { def, moved, .. }) = self.resizing.borrow_mut().take() else {
             return;
         };
-        if offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none() {
+        if moved || offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none()
+        {
             *self.handle_tap.borrow_mut() = None;
             return;
         }

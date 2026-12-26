@@ -476,6 +476,13 @@ pub struct TextViewCodeActionEvent {
     pub code: CodeBlock,
 }
 
+struct PendingCacheEntry {
+    source: SharedString,
+    options: MarkdownOptions,
+    extensions: Vec<MarkdownExtension>,
+    parsed: Parsed,
+}
+
 /// A document of Markdown, HTML or the app's own blocks (`markdown`,
 /// `html` or `document`), shown with texts, views and images: headings,
 /// paragraphs, emphasis, links, lists and task lists, quotes and alerts,
@@ -503,16 +510,63 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     // the blocks before are the ones made earlier, shared, so comparing
     // the documents and the rows compares pointers there.
     let read = std::cell::RefCell::new(Incremental::default());
+    // Deferred cache slot: only written to the thread-local LRU cache on
+    // unmount so live-editing a non-streaming document never flushes cached
+    // replies.
+    let cache_on_unmount: Rc<std::cell::RefCell<Option<PendingCacheEntry>>> = Rc::default();
+    let pending_cache = cache_on_unmount.clone();
+    cleanup(move || {
+        if let Some(entry) = pending_cache.borrow_mut().take() {
+            super::cache::insert(
+                &entry.source,
+                entry.options,
+                &entry.extensions,
+                entry.parsed,
+            );
+        }
+    });
     let document = computed(move || {
+        let options = props.options.get();
+        let extensions = props.extensions.get();
         let parser = || {
             Parser::new()
-                .options(props.options.get())
-                .extensions(props.extensions.get())
+                .options(options)
+                .extensions(extensions.clone())
                 .plugins(&parser_plugins)
         };
         if let Some(markdown) = props.markdown.get() {
+            if !options.streaming && parser_plugins.is_empty() {
+                let growing = cache_on_unmount.borrow().as_ref().is_some_and(|prev| {
+                    !prev.source.is_empty()
+                        && prev.options == options
+                        && prev.extensions == extensions
+                        && markdown.len() > prev.source.len()
+                        && markdown.as_bytes().starts_with(prev.source.as_bytes())
+                });
+                if !growing && let Some(cached) = super::cache::get(&markdown, options, &extensions)
+                {
+                    read.borrow_mut().clear();
+                    *cache_on_unmount.borrow_mut() = Some(PendingCacheEntry {
+                        source: markdown,
+                        options,
+                        extensions,
+                        parsed: cached.clone(),
+                    });
+                    return cached;
+                }
+                let parsed = read.borrow_mut().parse(&parser(), &markdown);
+                *cache_on_unmount.borrow_mut() = Some(PendingCacheEntry {
+                    source: markdown,
+                    options,
+                    extensions,
+                    parsed: parsed.clone(),
+                });
+                return parsed;
+            }
+            *cache_on_unmount.borrow_mut() = None;
             return read.borrow_mut().parse(&parser(), &markdown);
         }
+        *cache_on_unmount.borrow_mut() = None;
         read.borrow_mut().clear();
         if let Some(html) = props.html.get() {
             parser().html(&html).into()
@@ -3313,9 +3367,16 @@ impl TextView {
         options: Option<MarkdownOptions>,
         extensions: Option<Vec<MarkdownExtension>>,
     ) -> Document {
+        let options = options.unwrap_or_default();
+        let extensions = extensions.unwrap_or_default();
+        if !options.streaming
+            && let Some(cached) = super::cache::get(&markdown, options, &extensions)
+        {
+            return cached.document();
+        }
         Parser::new()
-            .options(options.unwrap_or_default())
-            .extensions(extensions.unwrap_or_default())
+            .options(options)
+            .extensions(extensions)
             .markdown(&markdown)
     }
 

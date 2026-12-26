@@ -45,8 +45,8 @@ others and registered them all under its specifier.
 
 Native module functions and Rust components read the engine's per-app directories with `nsh_core::data_dir()`
 and `nsh_core::cache_dir()`. The paths are available even in synchronous calls before reactive evaluation.
-The data path agrees with `process.dataDir` and `nsh_core::prelude::data_dir()` in components. Read the paths
-on the engine thread and move the owned paths into background work. See [embedding](embedding.md) for how
+The data path agrees with `process.dataDir` and `nsh_core::prelude::data_dir()` in components. `blocking`
+work reads them too; for `background` work or a thread of your own, read them first and move the owned paths there. See [embedding](embedding.md) for how
 hosts supply the roots.
 
 ## Why a list of crates

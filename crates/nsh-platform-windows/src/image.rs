@@ -132,6 +132,11 @@ use crate::{
 /// this big, and one this size already takes 256 MB).
 const MAX_DIMENSION: u32 = 8192;
 
+/// The most a still image WIC does not read takes decoded by the `image`
+/// crate: over a photo of 200 megapixels. A file tells its size in a few
+/// bytes, and the decoder makes all of it.
+pub(crate) const MAX_STILL_BYTES: u64 = 1 << 30;
+
 /// Reads `asset:/…` files for the engine (fonts), on the engine thread.
 pub(crate) struct AssetReader(pub(crate) Option<AssetBase>);
 
@@ -767,6 +772,9 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         .map_err(|e| format!("{wic_error}; {e}"))?
         .into_decoder()
         .map_err(|e| format!("{wic_error}; {e}"))?;
+    if image::ImageDecoder::total_bytes(&decoder) > MAX_STILL_BYTES {
+        return Err(format!("{wic_error}; the image is too large"));
+    }
     let orientation = image::ImageDecoder::orientation(&mut decoder)
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image =
