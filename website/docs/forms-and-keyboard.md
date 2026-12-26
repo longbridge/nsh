@@ -220,7 +220,7 @@ In Rust, each prop is a method of `input()` named in snake case (`.placeholder(.
 | `keyboardType` | `KeyboardType` | `"default"` | The keyboard layout. |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | The return key's label. |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | Automatic capitalization. |
-| `autoCorrect` | `boolean` | `true` | The system's automatic replacements and, on iOS and macOS, smart quotes, dashes and text replacement. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
+| `autoCorrect` | `boolean` | `true` | The system's autocorrection and, on iOS and macOS, smart quotes, dashes and text replacement. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
 | `spellCheck` | `boolean` | platform default | Whether misspelled words are underlined, with the system's suggestions. When unset, it follows `autoCorrect` on Android, Windows, the web and macOS multiline fields. On iOS spelling stays on by default. macOS single-line fields keep AppKit's own state. Linux ignores it and draws no underline. Passwords and read-only Windows fields never check. |
 | `autoComplete` | `AutoComplete` | | What the input holds, for autofill. |
 | `multiline` | `boolean` | `false` | Several lines; return inserts a line break unless `submitBehavior` says otherwise. |
@@ -239,8 +239,6 @@ In Rust, each prop is a method of `input()` named in snake case (`.placeholder(.
 | `ios={{ textContentType }}` | `TextContentType` | | iOS's names for `autoComplete` values. |
 
 A [`RichEditor`](../elements/rich-editor.md#corrections-and-capitals) takes `autoCapitalize` and `autoCorrect` too, both off by default.
-
-On Android, `spellCheck` off turns keyboard suggestions off, and keyboards normally stop automatic correction with them. With `spellCheck` on and `autoCorrect` off, suggestions stay and automatic correction is not requested, though some keyboards may still correct multiline fields. On Windows, automatic replacement follows spelling: with `spellCheck` off, automatic replacement is off too. With `spellCheck` on, `autoCorrect` off keeps the underlines without automatic replacement.
 
 Events:
 
@@ -297,6 +295,8 @@ The keyboard type (`.keyboard_type(..)`, TSX `keyboardType`) picks the layout:
 | `KeyboardType::Phone` | `"phone-pad"` | A phone dial pad. |
 
 On iOS, `.keyboard_appearance(KeyboardAppearance::Dark)` (TSX `ios={{ keyboardAppearance: "dark" }}`; or light, default) gives the keyboard a light or dark look regardless of the system's appearance, for a dark app in light mode. Android's keyboards always follow the system's theme.
+
+On Android, `spellCheck` off turns keyboard suggestions off, and keyboards normally stop autocorrection with them. With `spellCheck` on and `autoCorrect` off, suggestions stay and autocorrection is not requested, though some keyboards may still correct multiline fields. On Windows, `spellCheck` off also turns autocorrection off; with `spellCheck` on and `autoCorrect` off, the underlines stay without autocorrection.
 
 Autofill (`.auto_fill(AutoFill::Email)`, TSX `autoComplete`) tells the system what the field holds, so it can offer saved names, addresses, passwords and one-time codes from messages. Rust's `AutoFill` has a variant per kind (`Name`, `GivenName`, `FamilyName`, `Email`, `Tel`, `Username`, `Password`, `NewPassword`, `OneTimeCode`, `StreetAddress`, `PostalCode`, `Country`, `CreditCardNumber`, `Url`, `Birthdate`, ..., and `Off`). TSX takes these values: `"name"`, `"given-name"`, `"family-name"`, `"email"`, `"tel"`, `"username"`, `"current-password"`, `"new-password"`, `"one-time-code"`, `"street-address"`, `"postal-code"`, `"country"`, `"cc-number"`, `"cc-exp"`, `"cc-csc"`, `"url"`, `"birthdate-full"` and others, or `"off"`; iOS's own names (`"emailAddress"`, `"oneTimeCode"`, ...) are accepted too, in `autoComplete` or `ios={{ textContentType }}`.
 

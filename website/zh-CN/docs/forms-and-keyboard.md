@@ -220,7 +220,7 @@ input()
 | `keyboardType` | `KeyboardType` | `"default"` | 键盘布局。 |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | 回车键上的文字。 |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | 自动大写。 |
-| `autoCorrect` | `boolean` | `true` | 系统的自动替换，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。拼写由 `spellCheck` 控制。 |
+| `autoCorrect` | `boolean` | `true` | 系统的自动更正，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。拼写由 `spellCheck` 控制。 |
 | `spellCheck` | `boolean` | 平台默认 | 是否用下划线标出拼写错误的单词，并提供系统建议。未设置时，Android、Windows、Web 和 macOS 多行输入框跟随 `autoCorrect`。iOS 默认保持开启。macOS 单行输入框保留 AppKit 自身状态。Linux 忽略该项，不绘制下划线。密码和 Windows 只读字段从不检查。 |
 | `autoComplete` | `AutoComplete` | | 输入框内容的类型，用于自动填充。 |
 | `multiline` | `boolean` | `false` | 多行；回车插入换行（`submitBehavior` 另有设置时除外）。 |
@@ -239,8 +239,6 @@ input()
 | `ios={{ textContentType }}` | `TextContentType` | | iOS 对 `autoComplete` 取值的叫法。 |
 
 [`RichEditor`](../elements/rich-editor.md#自动更正与自动大写) 也接受 `autoCapitalize` 和 `autoCorrect`，两者默认关闭。
-
-在 Android 上，关闭 `spellCheck` 会关闭键盘建议，自动更正通常也随之停止。开启 `spellCheck` 而关闭 `autoCorrect` 时会保留键盘建议且不请求自动更正，但部分键盘仍可能自动更正多行输入框。在 Windows 上，自动替换跟随拼写开关：关闭 `spellCheck` 时，自动替换也会关闭。开启 `spellCheck` 时，关闭 `autoCorrect` 会保留下划线，但不会自动替换。
 
 事件：
 
@@ -295,6 +293,8 @@ input()
 | `KeyboardType::Phone` | `"phone-pad"` | 电话拨号盘。 |
 
 在 iOS 上，`.keyboard_appearance(KeyboardAppearance::Dark)`（TSX 的 `ios={{ keyboardAppearance: "dark" }}`；或浅色、默认）让键盘使用浅色或深色外观而不随系统外观变化，适合在浅色模式下运行的深色应用。Android 的键盘始终跟随系统主题。
+
+在 Android 上，关闭 `spellCheck` 会关闭键盘建议，键盘通常也随之停止自动更正。开启 `spellCheck` 而关闭 `autoCorrect` 时会保留键盘建议且不请求自动更正，但部分键盘仍可能自动更正多行输入框。在 Windows 上，关闭 `spellCheck` 也会关闭自动更正；开启 `spellCheck` 而关闭 `autoCorrect` 时只保留下划线，不会自动更正。
 
 自动填充（`.auto_fill(AutoFill::Email)`，TSX 的 `autoComplete`）告诉系统字段里装的是什么，系统就能提供已保存的姓名、地址、密码以及短信中的验证码。Rust 的 `AutoFill` 每种内容一个变体（`Name`、`GivenName`、`FamilyName`、`Email`、`Tel`、`Username`、`Password`、`NewPassword`、`OneTimeCode`、`StreetAddress`、`PostalCode`、`Country`、`CreditCardNumber`、`Url`、`Birthdate` 等，以及 `Off`）。TSX 接受以下取值：`"name"`、`"given-name"`、`"family-name"`、`"email"`、`"tel"`、`"username"`、`"current-password"`、`"new-password"`、`"one-time-code"`、`"street-address"`、`"postal-code"`、`"country"`、`"cc-number"`、`"cc-exp"`、`"cc-csc"`、`"url"`、`"birthdate-full"` 等，或 `"off"`。iOS 自己的名字（`"emailAddress"`、`"oneTimeCode"` 等）也可以用在 `autoComplete` 或 `ios={{ textContentType }}` 中。
 
