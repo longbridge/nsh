@@ -78,7 +78,12 @@ const CANVAS_IMAGES: usize = 1024;
 /// capability that would grant it follows (`network`, `fs`).
 pub(crate) const SOURCE_NOT_GRANTED: &str = "the source is not granted by capabilities.";
 
-use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    rc::Rc,
+    sync::{Arc, LazyLock},
+};
 
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
@@ -1052,6 +1057,8 @@ struct Node {
 
 /// The parts of a [`Node`] that few nodes set, kept apart so that the
 /// others take no room for them: a long list holds many thousands of nodes.
+/// Engines on other threads read the same defaults ([`NoRare`]): a default
+/// must not hold an `Rc`, a `Cell` or a pointer.
 struct Rare {
     /// The `style` prop as written, applied over the class styles.
     inline_style: StylePatch,
@@ -1224,10 +1231,19 @@ impl Default for Rare {
     }
 }
 
-crate::pooled_thread_local! {
-    /// What a node without its [`Rare`] parts reads of them.
-    static NO_RARE: &'static Rare = Box::leak(Box::default());
-}
+/// What a node without its [`Rare`] parts reads of them: one for the
+/// process, as each engine has a thread of its own.
+static NO_RARE: LazyLock<NoRare> = LazyLock::new(|| NoRare(Rare::default()));
+
+/// The defaults of [`Rare`].
+struct NoRare(Rare);
+
+// SAFETY: `Rare` is neither for the `Rc`s, `Cell`s and pointers a node's own
+// may hold. Its defaults hold none (each is `None` or in an empty `Vec`), and
+// they are only read, through the shared reference `Node::rare` gives.
+unsafe impl Send for NoRare {}
+// SAFETY: as above.
+unsafe impl Sync for NoRare {}
 
 impl Node {
     /// It is styled with the margin its parent's `space-*` gives it.
@@ -1244,7 +1260,7 @@ impl Node {
     fn rare(&self) -> &Rare {
         match &self.rare {
             Some(rare) => rare,
-            None => NO_RARE.with(|r| *r),
+            None => &NO_RARE.0,
         }
     }
 
