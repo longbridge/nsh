@@ -360,8 +360,12 @@
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
   while parsing, before the layer estimate runs. The count visits an element at each place it is drawn, so what an
   element refers to is read from its attributes once, before (`svg/references.rs`), and the steps are limited too
-  (`MAX_STEPS`); do not read text or look at ancestors in the walk. The system font database is scanned only when a
-  document actually lays out text; an icon without `<text>` parses without it. A raster is at most
+  (`MAX_STEPS`); do not read text or look at ancestors in the walk. usvg and resvg recurse into nested elements and
+  references, and a stack overflow ends the process, so `svg/nesting.rs` first bounds how deep: over 48 levels a
+  document is drawn on a thread with a stack for them (GCD workers have 512 KiB), over 32 Ki it is refused. The bound
+  may count too much but must never count too little: anything that could be a reference is one. The system font
+  database is scanned only when a document actually lays out text; an icon without `<text>` parses without it. A
+  raster is at most
   `svg::MAX_SIDE` (8192) pixels a side and `svg::MAX_PIXELS` (16 Mi, 64 MiB of RGBA: a full-screen image on a 5K
   display fits) in all; a larger one is drawn smaller. resvg draws each isolated group (opacity, a mask, a clip path,
   filters, a blend mode) into a layer of its own, up to the canvas (with filters, about 5 × the canvas each way), and
