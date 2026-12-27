@@ -1002,7 +1002,9 @@ clock that moves with frames (`Clock::moves_with_frames`) is the display's pace 
 platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60 s) before it runs, and while the
 engine moves it (`Driver::advance` with `frames`) the frames the app waits for run on the way, a frame apart, as a
 headless display's do; the platform's own animations run in real time, as do stubbed responses' delays (the test's
-side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's waits move it no more, and settling does not wait for the animations, which stand: on Windows, Linux and macOS
+side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's gestures
+still move it along by the time they take (`Agent::play`), its waits move it no more, and settling does not wait for
+the animations, which stand: on Windows, Linux and macOS
 the surface times them by the engine's clock meanwhile (`Surface::clock`; Linux and macOS leave image fades and
 animated images on real time, macOS's being Core Animation's own; macOS's real-time timers, a scroll offset's commit
 and the pointer's repick, keep real time too), and lets them go on from where they stood once
@@ -1411,13 +1413,15 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
 - `fetch.rs`: versions and installation in `~/.nsh/nshms` (`nsh_bundler::nshm::installed_dir`, `NSH_HOME`). crates.io
   through its sparse index and `static.crates.io` downloads, checked against the index's sha256; Git through one bare
   clone per repository (`.git/<host>/<path>`), versions from semver tags, installed with `git archive`. Each version
-  goes to its own directory (`<crate>/<version>`, `<host>/<path>/<version>` or `/<commit12>`), written to a sibling
-  and renamed, never changed once there.
+  goes to its own directory (`<crate>/<version>`, `<host>/<path>/<commit>`), written to a sibling and renamed, never
+  changed once there. The directory of a Git nshm is its whole commit, so the one a build reads is the one `nsh.lock`
+  pins without a second record to compare. `repo_dir` gives two repositories two directories: `<host>/<path>` for an
+  `https` address whose host and path are plain names, `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made again.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
-  backtracking out of dead ends. A locked Git commit that no version tag named installs again by its commit, as the
-  search installed it, not by the version its `nsh.json` says (other commits say it too); the lock's `dir` counts
-  only while it is that directory (`Locked::candidate`, `fetch::installs_at`). The app's entry decides a package's
+  backtracking out of dead ends. A locked Git nshm installs by its commit, whatever named it then; the lock's `dir` counts
+  only while it is that commit's directory (`Locked::candidate`, `fetch::installs_at`), so a lock of an earlier nsh,
+  which installed by version, has its `dir` rewritten once. The app's entry decides a package's
   origin; two nshm naming different origins
   without one is an error. Published nshm cannot depend on directories. It also rejects two packages exporting one
   specifier or platform, and specifiers of NSH's own. `nsh.lock` v2 holds each package's version, source, commit,
