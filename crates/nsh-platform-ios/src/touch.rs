@@ -41,6 +41,29 @@ use objc2_ui_kit::{
 
 use crate::target::EventTarget;
 
+/// The window `view` is in, as the view a point is read in or converted
+/// from.
+///
+/// UIKit takes no view (nil) for the window too, but gives a recognizer's
+/// pointer (a hover, a secondary click) in the coordinates of a screen that
+/// is not turned: a quarter turn off on an iPad held sideways.
+pub(crate) fn window_of(view: &UIView) -> Option<Retained<UIView>> {
+    view.window().map(Retained::into_super)
+}
+
+/// Where `touch` is in its window.
+pub(crate) fn in_window(touch: &UITouch) -> CGPoint {
+    let window = touch.window().map(Retained::into_super);
+    touch.locationInView(window.as_deref())
+}
+
+/// Where `recognizer`'s touches or pointer are in its view's window
+/// ([`window_of`]).
+pub(crate) fn recognizer_in_window(recognizer: &UIGestureRecognizer) -> CGPoint {
+    let window = recognizer.view().and_then(|view| window_of(&view));
+    recognizer.locationInView(window.as_deref())
+}
+
 /// A finger being tracked.
 pub(crate) struct Tracked {
     touch: Retained<UITouch>,
