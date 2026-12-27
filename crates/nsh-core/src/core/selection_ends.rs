@@ -806,14 +806,18 @@ mod tests {
             _ => Tag::View,
         };
         c.apply(Op::Create { id, tag }).unwrap();
+        restyle(c, id, style);
+        insert(c, parent, id);
+    }
+
+    fn restyle(c: &mut Core<Fixed>, id: NodeId, style: &[(&str, StyleValue<'_>)]) {
         let mut own = Box::<Style>::default();
         let mut patch = StylePatch::default();
-        for &(k, v) in style {
-            patch.set(&mut own, k, v).unwrap();
+        for &(key, value) in style {
+            patch.set(&mut own, key, value).unwrap();
         }
         let style = own;
         c.apply(Op::SetStyle { id, style, patch }).unwrap();
-        insert(c, parent, id);
     }
 
     fn insert(c: &mut Core<Fixed>, parent: NodeId, child: NodeId) {
@@ -1036,17 +1040,7 @@ mod tests {
             create_text(&mut c, ROOT, 3000);
             let _ = c.commit();
             assert!(kept(&c) || c.columns.contains_key(&parent), "{shape}");
-            let mut own = Box::<Style>::default();
-            let mut patch = StylePatch::default();
-            for (key, value) in row(1, 25.0) {
-                patch.set(&mut own, key, value).unwrap();
-            }
-            c.apply(Op::SetStyle {
-                id: 101,
-                style: own,
-                patch,
-            })
-            .unwrap();
+            restyle(&mut c, 101, &row(1, 25.0));
             let _ = c.commit();
             assert!(!kept(&c), "{shape}");
             small(&c, shape);
@@ -1067,6 +1061,36 @@ mod tests {
                 let _ = c.commit();
                 assert!(matches!(c.child_order(parent), ChildOrder::Sorted(_)));
                 small(&c, shape);
+                // A view with no height at the top shows and hides, and no
+                // frame moves.
+                let style = |display| {
+                    let display = ("display", StyleValue::Str(display));
+                    [
+                        absolute,
+                        ("top", number(0.0)),
+                        ("height", number(0.0)),
+                        display,
+                    ]
+                };
+                create(&mut c, 4, 702, &style("flex"));
+                let _ = c.commit();
+                let key = c.key(702).unwrap();
+                let frame = |c: &Core<Fixed>| {
+                    let frame = c.nodes[key as usize].frame;
+                    (frame.top(), frame.bottom())
+                };
+                let at = frame(&c);
+                let listed = |c: &Core<Fixed>| match c.child_order(parent) {
+                    ChildOrder::Sorted(keys) => keys.contains(&key),
+                    order => panic!("{order:?}"),
+                };
+                assert!(listed(&c));
+                for (display, shows) in [("none", false), ("flex", true)] {
+                    restyle(&mut c, 702, &style(display));
+                    let _ = c.commit();
+                    assert_eq!(frame(&c), at);
+                    assert_eq!(listed(&c), shows, "display: {display}");
+                }
             }
             c.apply(Op::Remove {
                 parent: SCROLL,
