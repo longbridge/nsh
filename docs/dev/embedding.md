@@ -6,8 +6,9 @@
   `ios` / `macos` `infoPlist` keys and `entitlements` (`crates/nsh-cli/src/apple.rs`: JSON as property list values,
   the keys NSH sets refused with what to set instead; `MinimumOSVersion` / `LSMinimumSystemVersion` are the runtime's
   minimum, `IOS_MINIMUM` / `MACOS_MINIMUM`, which an app may raise but not lower (checked when `nsh.json` is read;
-  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons and the
-  `ios.launchScreen` color and image named in `UILaunchScreen` for the version
+  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons, the
+  `ios.launchScreen` color and image named in `UILaunchScreen` and the app's own `ios/Assets.xcassets`, whose icon sets
+  are alternate icons (`--include-all-app-icons`), for the version
   declared, and the app's Rust builds for iOS and macOS compile for it unless the environment sets the deployment
   target); device builds check entitlements against the profile,
   which keeps the app's values in place of its own). iOS: `.app`, `.ipa` with `--sign <identity>
@@ -110,7 +111,7 @@
   compile all of it. Hosts packaging `classes.jar` themselves add the two rules to their own profile.
 - Fonts the host ships: `NshView.registerFont(byte[])` and `NshAppView.registerFont(_:)` register a TrueType, OpenType, WOFF or WOFF2 file with the view, before a load or while an app runs. Apps then set `fontFamily` to the family name in the file and do not import it, so the file is not packed into each bundle. The same file registered again is kept once.
 - Embedding: iOS apps link `NativeShell.xcframework` and `import NativeShell` (Swift: `NshAppView`, a `UIView`;
-  `NshTrust`, `NshPackage`, `NshLimits`, `NshError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.
+  `NshTrust`, `NshPackage`, `NshLimits`, `NshError`, `NshAppError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.
   `*Dev` / `-dev` variants can also load from a dev server. See `examples/embed-*`. An app that fetches packages itself
   reads the host profile its trust store checks them against (`signed-packages.md` "A host's profile"), to tell the
   service it fetches from which builds it runs: Swift `NshTrust.hostProfile` and Java `NshTrust.getHostProfile()`
@@ -322,8 +323,9 @@
   `EngineContext::default().with(MyLink { .. })`, at most one value per type, `Send + Sync`. The set's Rust code
   reads the context of the engine running it with `engine_context::<MyLink>()` (`Option<Arc<MyLink>>`): plain
   functions in the call, `cx` functions as ops, `async` ones in their task, after awaits too, and components. The
-  engine makes its context its thread's for its whole run (`EngineContext::enter`, as its clock); work sent to other
-  threads (`background`) reads it first and moves the value there. The engine's `host_modules` tests and the GPUI
+  engine makes its context its thread's for its whole run (`EngineContext::enter`, as its clock), and
+  `blocking` takes it to the thread its work runs on; work on other threads (`background`, or one the app starts)
+  reads it first and moves the value there. The engine's `host_modules` tests and the GPUI
   backend's window tests run two engines reading their own.
 - **The host's own picker** (`nsh_core::picker::PickerBackend`): an embedding app that has a picker of its own answers
   the apps' `Picker.pickImages` with it: `EngineConfig::picker` (GPUI: `AppView::set_picker`, from the next load) gets
@@ -581,7 +583,17 @@ NSH draws (`src/layers.rs`).
   `Notification.MediaStyle`, `navigator.mediaSession`) are process- or page-wide, so embedded views keep
   `Environment::media_session` `false` while standalone hosts (`run_app`, `AppActivity`, `DevActivity`, top-level web
   pages) turn it on: an embedded surface never claims its host app's media session.
-- **Caches.** An app's caches (today the images it downloads, `nsh_core::image::DiskCache`) live in
+- **What `fetch` keeps (macOS, iOS).** `net.rs` makes one pair of `NSURLSession`s for the process's own app, with the
+  system's shared cookies, credentials and HTTP cache, and one per embedded JS app
+  (`nsh_platform_apple::http_store::EmbeddedApp`: its directory name and HTTP cache directory), with an ephemeral
+  configuration: cookies and credentials in memory, for as long as the process runs, and an `NSURLCache` of its own in
+  `<root>/<app id>/http` (in memory only with `CacheLocation::Off`). An embedded Rust root is the host's own code and
+  uses the host's. The app's images download in its session, too (`Network::image_transport` on macOS,
+  `ImageLoader::download_with` on iOS). `MemoryOnly` keeps what `fetch` gets with credentials, or with
+  a cookie, out of the cache's files in both: its body is in a mapped file without a name (`unnamed_files.rs`), which
+  goes with the process; NSH's own image cache follows the server's caching headers alone. Hosts that want one
+  login pass a token over `nsh/host`.
+- **Caches.** An app's caches (the images it downloads, `nsh_core::image::DiskCache`, and the above) live in
   `<root>/<app id>/<kind>`, which the engine opens from `EngineConfig::cache` (`nsh_engine::CacheOptions`: a
   `CacheLocation` (`System`, `Dir`, `Off`) and a `CachePolicy` per kind (`Default`, `MaxSize(ByteSize)`, `Off`),
   sizes in `ByteSize::mib` / `gib`) and hands to the platform (`Engine::image_cache`). `EngineConfig::new` keeps none.
@@ -610,8 +622,14 @@ NSH draws (`src/layers.rs`).
   mapped to the sources when the bundle has a source map), and the signed `package` it came from (`PackageInfo`: id,
   name, version, build, SHA-256; `Bundle::package`, set by `Bundle::from_package`). `AppView::on_error` is the same
   handler with the error's text. The engine reports them through `MountSink::report`, whose default calls
-  `MountSink::report_error` with the text, so the other platforms' text callbacks (`NshAppView.onError`,
-  `NshView.ErrorListener`) are unchanged.
+  `MountSink::report_error` with the text. The iOS and Android SDKs pass the kind, the message and the stack on:
+  Swift `NshAppView.onAppError` (`NshAppError`, over `nsh_app_set_app_error_handler` and the iOS
+  `AppView::on_app_error`) and Java `NshView.setAppErrorListener` (`NshAppError`). There the text callbacks
+  (`NshAppView.onError`, `AppView::set_error_handler`, `NshView.ErrorListener`) are handlers of their own: with both
+  set, both hear each error, the text one first. What the SDK reports itself (a bundle it cannot read, an engine that
+  could not be made, a package run twice on iOS) is `Load`. On Android an engine that could not be made reaches the
+  typed listener only. The kind crosses as an integer: `app_error_kind` in `embed.rs` with `NSH_APP_ERROR_*` in
+  `nsh.h`, and in `host.rs` with the constants of `NshAppError.java`; a new `AppErrorKind` is added to both.
 
 ## TestFlight uploads
 

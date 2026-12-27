@@ -81,6 +81,11 @@ pub(crate) enum Action {
     /// or could not be.
     #[cfg(not(target_arch = "wasm32"))]
     AudioWritten(crate::core::AudioWritten),
+    /// The key that fired binding `binding` goes on to the bindings below it
+    /// ([`super::KeyBindingHandle::pass_on`]).
+    PassKey {
+        binding: u32,
+    },
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`
     /// ([`super::ElementRef::focus_back`]). With `past`, to the stop after
@@ -1223,6 +1228,16 @@ pub(crate) fn spawn_future<R: 'static>(
         output,
         detached: true,
     }
+}
+
+/// [`spawn_future`], cancelled when the task is dropped.
+pub(crate) fn spawn_scoped(
+    executor: &Rc<Executor>,
+    future: impl Future<Output = ()> + 'static,
+) -> Task<()> {
+    let mut task = spawn_future(executor, future);
+    task.detached = false;
+    task
 }
 
 /// What cancels a task, apart from its handle.

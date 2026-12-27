@@ -58,6 +58,7 @@ mod select;
 mod sheet;
 mod shortcut_input;
 mod slider;
+mod smooth_wheel;
 mod split_view;
 mod submenu;
 mod switch;

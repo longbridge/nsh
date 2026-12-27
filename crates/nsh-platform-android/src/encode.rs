@@ -30,6 +30,7 @@ use nsh_core::{
     audio::AudioCommand,
     canvas::FillRule,
     geometry::{DefiniteLength, REM_SIZE},
+    platform::Os,
 };
 use rustc_hash::FxHashSet;
 
@@ -250,13 +251,14 @@ pub(crate) fn encode(
                     e.float(v);
                 }
                 // Pressable spans: start, end, node, events (four ints,
-                // lowest first).
+                // lowest first), whether it is a stop of Tab.
                 e.int(text.links.len() as i32);
                 for l in &text.links {
                     e.int(l.start as i32);
                     e.int(l.end as i32);
                     e.int(l.node as i32);
                     mask(&mut e, l.events);
+                    e.bool(l.focus_stop);
                 }
                 // `selectable`: 1 asked for, 0 refused (`false`: out of
                 // selectable views too), 2 unset.
@@ -1594,6 +1596,7 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::None => 16,
         Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
         Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
+        Cursor::VerticalText => 19,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
@@ -1906,8 +1909,19 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
         }
         None => e.int(0),
     }
+    // Beside the accessibility state's: that one is also set by an
+    // `accessibilityState` alone, which keeps no focus from an input.
+    e.bool(p.disabled);
+    // A slider's thumb, dragged sideways: `Box.java` `keepsEdgeSwipe`.
+    e.bool(
+        a.role == AccessibilityRole::Adjustable
+            && a.orientation == Some(nsh_core::geometry::Axis::Horizontal)
+            && !p.disabled,
+    );
     e.bool(p.selectable_view);
     e.bool(p.continues_text);
+    e.float(p.selection_margins.0.0);
+    e.float(p.selection_margins.1.0);
     // A selectable view's document (0 none) and the line of it a text
     // shows (-1 none): `SelectableView.java` hands both back.
     e.int(p.selection_document.as_ref().map_or(0, |d| d.token()));
@@ -2084,6 +2098,7 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         AutoCapitalize::Characters => 3,
     });
     e.bool(c.auto_correct);
+    e.bool(c.checks_spelling(Os::Android));
     e.bool(c.multiline);
     e.int(c.max_length.map_or(-1, |m| m as i32));
     e.bool(c.editable);
@@ -3057,6 +3072,32 @@ mod tests {
     }
 
     #[test]
+    fn only_an_enabled_horizontal_slider_keeps_the_edge_swipe() {
+        use nsh_core::geometry::Axis;
+
+        let encoded = |role, orientation, disabled| {
+            let mut props = ViewProps {
+                disabled,
+                ..ViewProps::default()
+            };
+            props.accessibility.role = role;
+            props.accessibility.orientation = orientation;
+            let mut encoded = Encoded::default();
+            view_props(&mut encoded, &props);
+            // Nine words follow it by default.
+            let ints = encoded.bytes.as_chunks::<4>().0;
+            i32::from_le_bytes(ints[ints.len() - 10])
+        };
+        let (slider, tabs) = (AccessibilityRole::Adjustable, AccessibilityRole::Tablist);
+        let (sideways, upright) = (Some(Axis::Horizontal), Some(Axis::Vertical));
+        assert_eq!(encoded(slider, sideways, false), 1);
+        assert_eq!(encoded(slider, sideways, true), 0);
+        assert_eq!(encoded(slider, upright, false), 0);
+        assert_eq!(encoded(slider, None, false), 0);
+        assert_eq!(encoded(tabs, sideways, false), 0);
+    }
+
+    #[test]
     fn inputs_carry_text_layout_align_letter_spacing_and_font_settings() {
         use nsh_core::{FontVariant, InputConfig, Points, ResolvedTextStyle, TextAlign};
 
@@ -3136,5 +3177,76 @@ mod tests {
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
         assert_eq!(reset_ints[reset_ints.len() - 2..], [-1, -1]);
+    }
+
+    #[test]
+    fn inputs_encode_resolved_spelling() {
+        use nsh_core::{AutoFill, InputConfig};
+
+        let spell_for = |cfg: InputConfig| {
+            let multiline = i32::from(cfg.multiline);
+            let encoded = encode(
+                MountBatch {
+                    items: vec![MountItem::Input {
+                        id: 5,
+                        config: Box::new(cfg),
+                    }],
+                },
+                0,
+                &mut Default::default(),
+            );
+            let ints: Vec<_> = encoded
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect();
+            // Opcode, id, then the config: `autoCorrect` is index 16 and
+            // `spellCheck` index 17 before `multiline`.
+            assert_eq!(ints[18], multiline);
+            ints[17]
+        };
+        assert_eq!(
+            spell_for(InputConfig {
+                auto_correct: false,
+                ..Default::default()
+            }),
+            0,
+            "unset follows autoCorrect"
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                spell_check: Some(true),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                auto_correct: true,
+                spell_check: Some(false),
+                ..Default::default()
+            }),
+            0
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                spell_check: Some(true),
+                secure: true,
+                ..Default::default()
+            }),
+            0,
+            "a masked password"
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                spell_check: Some(true),
+                auto_fill: AutoFill::Password,
+                ..Default::default()
+            }),
+            0,
+            "a visible password"
+        );
     }
 }

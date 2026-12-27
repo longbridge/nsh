@@ -1271,6 +1271,21 @@ impl<C> LayoutTree<C> {
         &self.nodes[key(node)].unrounded
     }
 
+    /// Whether `node` starts at the very top of its layout root: neither it
+    /// nor anything around it is placed further down or up.
+    pub(crate) fn starts_at_top(&self, mut node: NodeId) -> bool {
+        loop {
+            let n = &self.nodes[key(node)];
+            if n.unrounded.location.y != 0.0 {
+                return false;
+            }
+            match n.parent.get() {
+                Some(parent) => node = parent,
+                None => return true,
+            }
+        }
+    }
+
     /// The boundaries [`Self::relayout_boundaries`] is going to lay out.
     pub(crate) fn dirty_boundaries(&self) -> &[NodeId] {
         &self.dirty_boundaries
@@ -2560,6 +2575,11 @@ where
                 (Display::Flex, true) => compute_flex_layout(view, node, inputs, around),
                 (Display::Grid, true) => compute_grid_layout(view, node, inputs),
                 (_, false) => view.measure_leaf(node, inputs, false),
+                // `Display::GridLanes`, which exists once any crate in the
+                // build turns on taffy's `grid_lanes` (#8052). Nothing in NSH
+                // sets it.
+                #[allow(unreachable_patterns)]
+                (_, true) => compute_grid_layout(view, node, inputs),
             };
             // The out-of-flow nodes this one is the containing block of, in
             // full layout passes only, as Taffy's tree does.
@@ -3153,6 +3173,9 @@ fn hash_taffy_style(s: &Style) -> u64 {
         Display::Flex => 2,
         Display::Grid => 3,
         Display::None => 4,
+        // `GridLanes`, with taffy's `grid_lanes`.
+        #[allow(unreachable_patterns)]
+        _ => 5,
     };
     let box_sizing = match s.box_sizing {
         taffy::BoxSizing::BorderBox => 0u64,
@@ -3187,6 +3210,9 @@ fn hash_taffy_style(s: &Style) -> u64 {
         FlexWrap::NoWrap => 0u64,
         FlexWrap::Wrap => 1,
         FlexWrap::WrapReverse => 2,
+        // `Balance` and `BalanceReverse`, with taffy's `flexbox_balance`.
+        #[allow(unreachable_patterns)]
+        _ => 3,
     };
     let grid_auto_flow = match s.grid_auto_flow {
         taffy::GridAutoFlow::Row => 0u64,

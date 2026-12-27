@@ -78,7 +78,12 @@ const CANVAS_IMAGES: usize = 1024;
 /// capability that would grant it follows (`network`, `fs`).
 pub(crate) const SOURCE_NOT_GRANTED: &str = "the source is not granted by capabilities.";
 
-use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    rc::Rc,
+    sync::{Arc, LazyLock},
+};
 
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
@@ -222,6 +227,19 @@ mod dirty {
     pub(super) const INPUT_MEASURE: u32 = 1 << 21;
     /// The screen's pending config changes its pop transition.
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
+}
+
+/// What a node's props say in a bit each (`Node::prop_bits`).
+mod prop_bit {
+    /// `panEnabled={false}`: its pan listeners and values are kept while
+    /// their native gesture is disabled.
+    pub(super) const PAN_DISABLED: u8 = 1;
+    /// A scroll view sets its own `smoothWheel`, which its behavior has;
+    /// without the bit the behavior has its window's
+    /// ([`super::Core::follow_smooth_wheel`]). Kept in the node, which
+    /// setting any prop writes: in [`super::ScrollState`] it would be one
+    /// more cache line.
+    pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
 }
 
 /// A layout root other than the surface's: screens, modals and header
@@ -464,6 +482,10 @@ struct ComponentState {
     /// A GPU view's renderer ([`crate::gpu`]); a native component's is
     /// its `name`.
     source: Option<crate::gpu::GpuSource>,
+    /// A named GPU renderer the registry could not resolve. Keep its name
+    /// so setting the same name again does not repeat the error.
+    missing_renderer: Option<Arc<str>>,
+    missing_reported: std::cell::Cell<bool>,
 }
 
 impl ComponentState {
@@ -970,8 +992,8 @@ struct Node {
     root: Option<Box<RootState>>,
     /// Recycling slot (or role) of a list cell.
     slot: Option<CellSlot>,
-    /// Keeps pan listeners and values while their native gesture is disabled.
-    pan_enabled: bool,
+    /// What its props say in a bit each ([`prop_bit`]).
+    prop_bits: u8,
     /// A drag source (`dragValue`): it listens to touches (`drag.rs`).
     drag_source: bool,
     /// The native view exists.
@@ -1052,6 +1074,8 @@ struct Node {
 
 /// The parts of a [`Node`] that few nodes set, kept apart so that the
 /// others take no room for them: a long list holds many thousands of nodes.
+/// Engines on other threads read the same defaults ([`NoRare`]): a default
+/// must not hold an `Rc`, a `Cell` or a pointer.
 struct Rare {
     /// The `style` prop as written, applied over the class styles.
     inline_style: StylePatch,
@@ -1138,6 +1162,9 @@ struct Rare {
     /// A text block: its attachments (inline views and images, in text
     /// order) whose native views are inside its own.
     attached: Vec<NodeId>,
+    /// Resolved horizontal auto margins `(left, right)` for a text node's
+    /// selection hit box ([`ViewProps::selection_margins`]).
+    selection_margins: (Points, Points),
     /// Paragraph settings of a text block or input; most leave them all
     /// as they are by default.
     paragraph: Paragraph,
@@ -1212,6 +1239,7 @@ impl Default for Rare {
             macos_backdrop: None,
             windows_backdrop: None,
             attached: Vec::new(),
+            selection_margins: (Points::ZERO, Points::ZERO),
             paragraph: Paragraph::default(),
             base_layout: None,
             ranked_children: Vec::new(),
@@ -1220,10 +1248,19 @@ impl Default for Rare {
     }
 }
 
-crate::pooled_thread_local! {
-    /// What a node without its [`Rare`] parts reads of them.
-    static NO_RARE: &'static Rare = Box::leak(Box::default());
-}
+/// What a node without its [`Rare`] parts reads of them: one for the
+/// process, as each engine has a thread of its own.
+static NO_RARE: LazyLock<NoRare> = LazyLock::new(|| NoRare(Rare::default()));
+
+/// The defaults of [`Rare`].
+struct NoRare(Rare);
+
+// SAFETY: `Rare` is neither for the `Rc`s, `Cell`s and pointers a node's own
+// may hold. Its defaults hold none (each is `None` or in an empty `Vec`), and
+// they are only read, through the shared reference `Node::rare` gives.
+unsafe impl Send for NoRare {}
+// SAFETY: as above.
+unsafe impl Sync for NoRare {}
 
 impl Node {
     /// It is styled with the margin its parent's `space-*` gives it.
@@ -1240,7 +1277,7 @@ impl Node {
     fn rare(&self) -> &Rare {
         match &self.rare {
             Some(rare) => rare,
-            None => NO_RARE.with(|r| *r),
+            None => &NO_RARE.0,
         }
     }
 
@@ -1262,6 +1299,12 @@ impl Node {
 impl Node {
     fn is_overlay(&self) -> bool {
         self.kind == Kind::Overlay || self.fixed_view
+    }
+
+    /// It shows in a root view or a window of its own, so what moves its
+    /// parent does not move it.
+    fn shows_apart(&self) -> bool {
+        self.is_overlay() || self.kind == Kind::Modal
     }
 
     fn is_layout_root(&self) -> bool {
@@ -1317,7 +1360,7 @@ impl Node {
     /// on it goes on to the nearest enabled listener around it.
     fn mounted_events(&self) -> EventMask {
         let mut events = self.events;
-        if !self.pan_enabled {
+        if self.prop_bits & prop_bit::PAN_DISABLED != 0 {
             events.set(EventKind::PanStart, false);
             events.set(EventKind::PanEnd, false);
         }
@@ -1470,10 +1513,12 @@ impl Node {
             .and_then(|root| root.overlay.as_ref())
             .and_then(|overlay| overlay.tab_after);
         props.key_parent = self.rare().key_parent;
+        props.selection_margins = self.rare().selection_margins;
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
         }
-        if self.states & crate::tailwind::state::DISABLED != 0 {
+        props.disabled = self.states & crate::tailwind::state::DISABLED != 0;
+        if props.disabled {
             props.accessibility.state.disabled = true;
         }
         if self.spare || self.hidden_in_text || self.left_behind {
@@ -1541,7 +1586,7 @@ impl Node {
             input: matches!(kind, Kind::Input).then(Box::default),
             root: kind.is_root().then(Box::default),
             slot: None,
-            pan_enabled: true,
+            prop_bits: 0,
             drag_source: false,
             created: false,
             culled: false,
@@ -1767,9 +1812,14 @@ struct LaidText {
 }
 
 impl<P> TextContext<P> {
+    #[cfg(test)]
     fn new(text: Arc<AttributedText>) -> Self {
+        Self::new_for(text, false)
+    }
+
+    fn new_for(text: Arc<AttributedText>, merge_paint_spans: bool) -> Self {
         Self {
-            layout_hash: text.layout_hash(),
+            layout_hash: text.layout_hash_for(merge_paint_spans),
             alignments: Default::default(),
             options: Default::default(),
             spacers: Vec::new(),
@@ -2173,6 +2223,12 @@ pub struct Core<M: TextEngine> {
     /// op, a layout, a frame set, a view made elsewhere. The columns
     /// culling found are kept while it stays (`cull.rs`).
     cull_epoch: u64,
+    /// What a view with everything selected last reported
+    /// (`selection_ends.rs`).
+    whole_selection: Option<selection_ends::WholeSelection>,
+    /// How the children of long parents a selection reached are listed
+    /// (`selection_ends.rs`).
+    child_orders: std::cell::RefCell<selection_ends::ChildOrders>,
     /// Raised when any node's intrinsic reclaimability changes without a
     /// `cull_epoch` bump (hover/press/focus state or overlay creation).
     reclaim_epoch: u64,
@@ -2394,6 +2450,12 @@ pub struct Core<M: TextEngine> {
     /// the shown overlays' `key_parent` overrides are found again
     /// ([`Core::sync_key_parents`]).
     key_ancestry_dirty: bool,
+    /// A window has had `smoothWheel` on: until one has, no scroll view
+    /// looks for its window's.
+    smooth_windows: bool,
+    /// Scroll views may have another window's `smoothWheel`, or their
+    /// window's from before it changed ([`Core::sync_smooth_wheel`]).
+    smooth_stale: bool,
     /// Mount the states nodes show as parts of a control
     /// ([`MountItem::ProjectStates`]).
     mount_projected: bool,

@@ -62,8 +62,8 @@ use windows::{
             ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
             CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
             DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOCLIP, DT_SINGLELINE, DT_VCENTER,
-            DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD, HGDIOBJ, OUT_DEFAULT_PRECIS,
-            SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+            DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD, GdiFlush, HGDIOBJ,
+            OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         System::{
             Com::{
@@ -103,6 +103,11 @@ const MAX_APP_ID: usize = 129;
 const ACTIVATED_ARG: &str = "-ToastActivated";
 /// How long after a press a window the app opens for it comes to the front.
 const FRONT_LIFETIME: Duration = Duration::from_secs(30);
+/// How long after the user called the app from another one ([`user_called`])
+/// the window it opens comes to the front: enough to load what it shows,
+/// short enough that a window opened later for something else does not take
+/// the keyboard.
+pub(crate) const CALLED_LIFETIME: Duration = Duration::from_secs(3);
 /// The largest count the overlay icon has room for.
 const MAX_BADGE: u32 = 99;
 /// The scale an icon is loaded at, over a menu icon's side: 144 pixels, the
@@ -124,8 +129,9 @@ thread_local! {
     static LISTENER: RefCell<Option<Weak<Surface>>> = const { RefCell::new(None) };
     /// Presses before the app listens.
     static PRESSES: RefCell<Vec<NotificationPress>> = const { RefCell::new(Vec::new()) };
-    /// When a press found no window to bring to the front: the next one to
-    /// show takes it ([`take_front`]).
+    /// Until when the next window to show takes the front ([`take_front`]):
+    /// a press found no window to bring there, or the user called the app
+    /// from another one ([`user_called`]).
     static FRONT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -760,7 +766,7 @@ impl INotificationActivationCallback_Impl for Activator_Impl {
 fn pressed(press: NotificationPress) {
     let listener = LISTENER.with(|l| l.borrow().as_ref().and_then(Weak::upgrade));
     let Some(surface) = listener else {
-        FRONT.set(Some(Instant::now()));
+        front_next(FRONT_LIFETIME);
         PRESSES.with(|p| p.borrow_mut().push(press));
         return;
     };
@@ -779,19 +785,30 @@ fn pressed(press: NotificationPress) {
         }
         crate::window::set_foreground(window);
     } else {
-        FRONT.set(Some(Instant::now()));
+        front_next(FRONT_LIFETIME);
     }
     surface.event(ROOT_ID, EventKind::Notification, press.into_payload());
 }
 
+/// The next window to show within `lifetime` comes to the front, or later
+/// when an earlier press left more time.
+fn front_next(lifetime: Duration) {
+    FRONT.set(FRONT.get().max(Some(Instant::now() + lifetime)));
+}
+
+/// The user called the app while another one, or the taskbar, had the
+/// keyboard (a global shortcut, a press on its tray icon): the window it opens
+/// for that comes to the front.
+pub(crate) fn user_called() {
+    front_next(CALLED_LIFETIME);
+}
+
 /// Whether the window showing at `now` comes to the front for a press, once.
 /// A press that started the app comes before its first window shows, and a
-/// process the system started for one does not get the foreground by showing
-/// a window.
+/// process the system started for one, or one the user called
+/// ([`user_called`]), does not get the foreground by showing a window.
 pub(crate) fn take_front(now: Instant) -> bool {
-    FRONT
-        .take()
-        .is_some_and(|pressed| now.saturating_duration_since(pressed) <= FRONT_LIFETIME)
+    FRONT.take().is_some_and(|until| now <= until)
 }
 
 fn answer_permission(surface: &Surface, id: u32, permission: NotificationPermission) {
@@ -892,53 +909,59 @@ fn badge_icon(label: &str, dpi: u32) -> Result<HICON> {
     let pixels = (size * size) as usize;
     // SAFETY: GDI objects made and released here. `bits` has `pixels` pixels
     // (its section is as `info` says) while the bitmap lasts, and is read
-    // and written once GDI has finished drawing into it (`GdiFlush` is
-    // implied by `DeleteDC`).
+    // and written once GDI has finished drawing into it (`GdiFlush`).
     unsafe {
         let dc = CreateCompatibleDC(None);
         let color = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
         let old_bitmap = SelectObject(dc, HGDIOBJ(color.0));
-        // Fewer digits, larger: "99+" must fit the disc.
-        let height = size * if label.len() > 2 { 5 } else { 7 } / 10;
-        let font = CreateFontW(
-            -height,
-            0,
-            0,
-            0,
-            FW_BOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Segoe UI"),
-        );
-        let old_font = SelectObject(dc, HGDIOBJ(font.0));
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
         let mut text: Vec<u16> = label.encode_utf16().collect();
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: size,
-            bottom: size,
+        // As large as the disc takes: "99+" is wider than one or two digits.
+        let mut height = size * 7 / 10;
+        let pixels = loop {
+            let font = CreateFontW(
+                -height,
+                0,
+                0,
+                0,
+                FW_BOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                w!("Segoe UI"),
+            );
+            let old_font = SelectObject(dc, HGDIOBJ(font.0));
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: size,
+                bottom: size,
+            };
+            DrawTextW(
+                dc,
+                &mut text,
+                &mut rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
+            );
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = GdiFlush();
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixels);
+            if center_text(pixels, size as usize) || height <= 1 {
+                break pixels;
+            }
+            pixels.fill(0);
+            height -= 1;
         };
-        DrawTextW(
-            dc,
-            &mut text,
-            &mut rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
-        );
-        SelectObject(dc, old_font);
-        SelectObject(dc, old_bitmap);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-        let _ = DeleteDC(dc);
-
-        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixels);
         compose_badge(pixels, size as usize);
+        SelectObject(dc, old_bitmap);
+        let _ = DeleteDC(dc);
 
         // A 32-bit color bitmap carries the alpha, so the mask stays empty.
         let mask = CreateBitmap(size, size, 1, 1, None);
@@ -954,6 +977,44 @@ fn badge_icon(label: &str, dpi: u32) -> Result<HICON> {
     }
 }
 
+/// How much of a pixel the text drawn white on black covers. Antialiased, not
+/// ClearType: every channel holds it.
+fn coverage(pixel: u32) -> u32 {
+    (pixel >> 8) & 0xFF
+}
+
+/// Moves the text in `pixels` (`size` square) to the middle, by what it
+/// paints. False, with nothing moved, when it is too large for a disc of
+/// `size` with a margin around it.
+fn center_text(pixels: &mut [u32], size: usize) -> bool {
+    let (mut left, mut top, mut right, mut bottom) = (size, size, 0, 0);
+    for (i, pixel) in pixels.iter().enumerate() {
+        // Fainter pixels are only the soft edge of the text.
+        if coverage(*pixel) >= 64 {
+            let (x, y) = (i % size, i / size);
+            (left, right) = (left.min(x), right.max(x + 1));
+            (top, bottom) = (top.min(y), bottom.max(y + 1));
+        }
+    }
+    if left >= right {
+        return true;
+    }
+    let (width, height) = (right - left, bottom - top);
+    let corner = (width as f32).hypot(height as f32) / 2.0;
+    if corner > size as f32 / 2.0 - size as f32 / 32.0 {
+        return false;
+    }
+    let shift = |start: usize, length: usize| ((size - length) / 2) as isize - start as isize;
+    let (dx, dy) = (shift(left, width), shift(top, height));
+    let drawn = pixels.to_vec();
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let x = (i % size).checked_add_signed(-dx).filter(|x| *x < size);
+        let y = (i / size).checked_add_signed(-dy).filter(|y| *y < size);
+        *pixel = x.zip(y).map_or(0, |(x, y)| drawn[y * size + x]);
+    }
+    true
+}
+
 /// Turns text drawn white on black in `pixels` (BGRA, `size` square) into the
 /// badge: white over a red disc, straight alpha as icons have it.
 fn compose_badge(pixels: &mut [u32], size: usize) {
@@ -963,8 +1024,7 @@ fn compose_badge(pixels: &mut [u32], size: usize) {
         let (x, y) = ((i % size) as f32 + 0.5, (i / size) as f32 + 0.5);
         let distance = ((x - radius).powi(2) + (y - radius).powi(2)).sqrt();
         let alpha = (radius - distance + 0.5).clamp(0.0, 1.0);
-        // Antialiased, not ClearType: every channel holds the coverage.
-        let coverage = ((*pixel >> 8) & 0xFF) as f32 / 255.0;
+        let coverage = coverage(*pixel) as f32 / 255.0;
         let [r, g, b] = RED.map(|c| (c + (255.0 - c) * coverage).round() as u32);
         *pixel = (((alpha * 255.0).round() as u32) << 24) | (r << 16) | (g << 8) | b;
     }
@@ -1181,6 +1241,91 @@ mod tests {
             assert!(!icon.is_invalid());
             // SAFETY: the icon just made.
             unsafe { DestroyIcon(icon) }.unwrap();
+        }
+    }
+
+    /// The pixels of a badge (BGRA, top-down) and its size.
+    fn badge_pixels(label: &str, dpi: u32) -> (Vec<u32>, usize) {
+        use windows::Win32::{
+            Graphics::Gdi::{BITMAP, GetDIBits, GetObjectW},
+            UI::WindowsAndMessaging::GetIconInfo,
+        };
+
+        let icon = badge_icon(label, dpi).unwrap();
+        // SAFETY: reads the bitmap of the icon just made into a buffer of its
+        // size, then releases everything.
+        unsafe {
+            let mut info = ICONINFO::default();
+            GetIconInfo(icon, &mut info).unwrap();
+            let mut bitmap = BITMAP::default();
+            GetObjectW(
+                HGDIOBJ(info.hbmColor.0),
+                size_of::<BITMAP>() as i32,
+                Some((&raw mut bitmap).cast()),
+            );
+            let size = bitmap.bmWidth;
+            let mut pixels = vec![0u32; (size * size) as usize];
+            let mut format = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: size,
+                    biHeight: -size,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dc = CreateCompatibleDC(None);
+            let lines = GetDIBits(
+                dc,
+                info.hbmColor,
+                0,
+                size as u32,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut format,
+                DIB_RGB_COLORS,
+            );
+            assert_eq!(lines, size);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+            DestroyIcon(icon).unwrap();
+            (pixels, size as usize)
+        }
+    }
+
+    #[test]
+    fn a_badges_text_keeps_a_margin_inside_its_disc() {
+        // Scales of 100% to 300%.
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            for label in ["7", "10", "88", "99", "99+"] {
+                let (pixels, size) = badge_pixels(label, dpi);
+                let radius = size as f32 / 2.0;
+                let (mut edge, mut left, mut right) = (0.0f32, size, 0);
+                let (mut top, mut bottom) = (size, 0);
+                for (i, pixel) in pixels.iter().enumerate() {
+                    // Green: 43 on the disc, 255 in the text.
+                    if coverage(*pixel) <= 96 {
+                        continue;
+                    }
+                    let (x, y) = (i % size, i / size);
+                    let from_center = (x as f32 + 0.5 - radius).hypot(y as f32 + 0.5 - radius);
+                    edge = edge.max(from_center);
+                    (left, right) = (left.min(x), right.max(x + 1));
+                    (top, bottom) = (top.min(y), bottom.max(y + 1));
+                }
+                let case = format!("{label} at {dpi} dpi, a disc of {size}");
+                assert!(edge <= radius - 0.5, "{case}: text {edge} from its center");
+                assert!(bottom >= top + size / 4, "{case}: rows {top}..{bottom}");
+                let center = |start: usize, end: usize| (start + end) as f32 / 2.0;
+                assert!(
+                    (center(left, right) - radius).abs() <= 1.0
+                        && (center(top, bottom) - radius).abs() <= 1.0,
+                    "{case}: columns {left}..{right}, rows {top}..{bottom}"
+                );
+            }
         }
     }
 

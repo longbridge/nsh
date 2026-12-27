@@ -96,6 +96,10 @@ mount(() => (
 
 编辑器框变矮时（软件键盘顶起页面、窗口被缩小等），如果光标之前就在可视区域内，编辑器会滚动以保持光标可见，像多行 `Input` 一样；光标本来就在视野之外（用户滚去了别处）时，尺寸变化不会把视图拉回光标。
 
+### 鼠标选区
+
+在桌面端，双击一个词，第二次按下鼠标时不要松开，直接拖动就能按整词选择。三击后按住拖动可以按整段选择。反向拖过起点时，最初选中的词或段落仍会保留在选区内。
+
 ### 触摸选区
 
 在 iOS 和 Android 上，编辑器像平台自己的文本视图一样选择文本。长按选中手指下的词，之后移动手指按整词扩展选区；在空白处长按则放置光标。双击选中一个词，三击选中整段。触摸产生的选区两端各有一个手柄（`selectionHandle`，主题 `primary` 色的圆点；在 iOS 上圆点连着一条同色的竖线，沿那一端所在的行），手指拖动手柄即可移动那一端。手指抬起时，系统编辑菜单在选区上方打开，提供剪切、拷贝、粘贴和全选；点按选区会再次打开它，点按光标则打开粘贴和全选。菜单只提供适用的操作：全部选中后不再提供全选，只读编辑器只提供拷贝和全选。每个操作都是编辑器的事务，因此工具栏的 `isActive` 跟随选区，`toggleMark` 作用于它，撤销可以撤回剪切或粘贴。在 iOS 17 及更高版本上，键盘的触控板（按住空格键，或在 iPad 的键盘上用两指）像在文本视图中一样移动光标：沿着一行移动，也能移到上一行或下一行，并滚动以让光标保持可见。点按、键盘、输入法和鼠标的选择方式不变。
@@ -211,6 +215,10 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 `RichSchema` 读写文档：`parse(content, format?)`（默认纯文本，也可以是 `"markdown"`、`"html"` 或 JSON）、`parseMarkdown(markdown)`、`serialize(doc, format?)`（默认 Markdown，也可以是 `"text"`、`"html"`、`"json"`）以及 `check(doc)`，它返回填好属性默认值的文档。`nodes`、`marks` 和 `topNode` 列出它的类型。Markdown 对应起步 schema 的名称（`paragraph`、`heading`、`blockquote`、`codeBlock`、`bulletList`、`orderedList`、`listItem`、`bold`、`italic`、`code`、`link`、`strike`）。
 
 粗体和斜体可以从同一处开始，在不同位置结束。例如，`**_重要_：请保存**` 导出为 Markdown 再导入后，整句仍为粗体，只有“重要”两个字同时为斜体。
+
+导出 Markdown 时，文字首尾的 Unicode 空格会移到粗体、斜体和删除线标记外。例如，`**&#160;计划**` 会导出为一个不换行空格，后面紧跟 `**计划**`。
+
+粗体、斜体和删除线可以从软换行处开始或结束。例如，取消同一段落中第二行的加粗后，RichEditor 会把结束标记 `**` 写在软换行之前。重新导入后，第一行仍是粗体。
 
 导入 `[https://example.org](/guide "Guide")` 时，链接显示 `https://example.org`，跳转地址是 `/guide`，标题是 `Guide`。
 链接文字或图片替代文字中的网址（例如 `https://example.org/file_name`）在导出 Markdown 再导入后保持原样。
@@ -493,7 +501,7 @@ const paste = new RichEditorPlugin("paste")
 ```
 
 - `transformPasted(slice)` 在内容插入前修改它，各插件依次运行。内容是 `RichSliceJSON`（`{ content, openStart, openEnd }`），优先按 schema 的规则从剪贴板的 HTML 解析，没有 HTML 时从纯文本解析。
-- `handlePaste(slice, clipboard)` 返回 `true` 表示应用已经处理了这次粘贴，编辑器不再插入内容。`clipboard` 是 `{ text, html }`，即剪贴板里的内容。应用如果要按自己的方式读取 Word 或 Google Docs 的 HTML、Markdown 或链接，就自己插入结果（`editor.run(insertContent(...))`）并返回 `true`。
+- `handlePaste(slice, clipboard)` 返回 `true` 表示应用已经处理了这次粘贴，编辑器不再插入内容。`clipboard` 是 `{ text, html }`，即剪贴板里的内容。应用如果要按自己的方式读取 Word 或 Google Docs 的 HTML、Markdown 或链接，就自己插入结果（`editor.run(insertContent(...))`）并返回 `true`。没有可插入内容的粘贴也会调用它：此时 `slice` 没有 `content`，`transformPasted` 不会运行。剪贴板里只有图片时，有些终端会发送这样的粘贴，`text` 和 `html` 都为空。
 
 应用自己清洗剪贴板里的 HTML（Word 的列表、Google Docs 的外壳、转成 HTML 的 Markdown）时，用 `editor.pasteHTML(html)`
 把结果接着粘贴进去并返回 `true`；纯文本用 `editor.pasteText(text)`。它们就是 ProseMirror 的 `pasteHTML` 和 `pasteText`：

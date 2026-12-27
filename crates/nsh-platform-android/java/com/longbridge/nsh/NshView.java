@@ -38,14 +38,24 @@ import java.nio.charset.StandardCharsets;
  * when done.
  */
 public class NshView extends FrameLayout {
-    /** Receives fatal app errors on the UI thread. */
+    /** Receives the app's errors as text on the UI thread. */
     public interface ErrorListener {
         /**
-         * Called for each fatal error.
+         * Called for each error, those the app outlives (an uncaught exception) included.
          *
-         * @param message what went wrong
+         * @param message what went wrong: the message and the stack
          */
         void onError(String message);
+    }
+
+    /** Receives the app's errors with their parts on the UI thread. Register it with {@link #setAppErrorListener}. */
+    public interface AppErrorListener {
+        /**
+         * Called for each error, those the app outlives (an uncaught exception) included.
+         *
+         * @param error what went wrong
+         */
+        void onAppError(NshAppError error);
     }
 
     /**
@@ -191,6 +201,7 @@ public class NshView extends FrameLayout {
     }
 
     private ErrorListener errorListener;
+    private AppErrorListener appErrorListener;
     /** Where `asset:/…` files come from: an http base, a directory, or APK assets. */
     private volatile String assetHttp;
     private volatile File[] assetDirs;
@@ -242,6 +253,7 @@ public class NshView extends FrameLayout {
         super(context);
         density = getResources().getDisplayMetrics().density;
         TextLayouts.cacheDir = context.getCacheDir();
+        boldText();
         // Rust code's permission requests ask through the activity in front.
         Permissions.track(context);
         // What is kept only to draw faster goes under memory pressure and in the background.
@@ -305,13 +317,26 @@ public class NshView extends FrameLayout {
     }
 
     /**
-     * Receives fatal app errors (load failures, uncaught JS exceptions) on the
-     * UI thread. They are always logged.
+     * Receives the app's errors as text (load failures, uncaught JS exceptions,
+     * which the app outlives, an app stopped by a limit) on the UI thread.
+     * They are always logged. {@link #setAppErrorListener} tells them apart.
      *
      * @param listener the listener, or null for none
      */
     public void setErrorListener(ErrorListener listener) {
         errorListener = listener;
+    }
+
+    /**
+     * Receives the app's errors with their parts on the UI thread: what went
+     * wrong, whether the app can go on ({@link NshAppError#isFatal}), the
+     * message and the stack. A listener of {@link #setErrorListener} hears
+     * them too, first. The listener may load another app in this view.
+     *
+     * @param listener the listener, or null for none
+     */
+    public void setAppErrorListener(AppErrorListener listener) {
+        appErrorListener = listener;
     }
 
     /**
@@ -526,14 +551,15 @@ public class NshView extends FrameLayout {
      * Runs a JS bundle written by `nsh build` (`bundle.js`); assets come from
      * `assets/` next to it. Bytecode only loads from the APK's own assets
      * ({@link #loadAssetBundle}) or a signed package ({@link #runPackage}):
-     * files can be replaced, and QuickJS does not validate bytecode.
+     * files can be replaced, and QuickJS does not validate bytecode. It
+     * runs as it is and takes no updates through {@code nsh/updater}.
      *
      * @param file the bundle
      * @return false (reported to the error listener) if it cannot be read
      */
     public boolean loadBundleFile(File file) {
         if (file.getName().endsWith(".nshc")) {
-            reportError("bytecode only loads from the APK's assets or a signed package (.nshpkg); load bundle.js");
+            reportLoadError("bytecode only loads from the APK's assets or a signed package (.nshpkg); load bundle.js");
             return false;
         }
         try {
@@ -547,10 +573,10 @@ public class NshView extends FrameLayout {
             assetApk = null;
             extensionAssets = installedExtensionAssets = null;
             assetDirs = new File[] {new File(file.getParentFile(), "assets")};
-            Native.load(handle, code, false, map, capabilities, app, null, null);
+            Native.load(handle, code, false, map, capabilities, app, null, null, null);
             return true;
         } catch (Exception e) {
-            reportError("cannot read bundle " + file + ": " + e);
+            reportLoadError("cannot read bundle " + file + ": " + e);
             return false;
         }
     }
@@ -587,12 +613,23 @@ public class NshView extends FrameLayout {
                 // Those already installed still run.
                 android.util.Log.e("nsh", "cannot read the app's extensions: " + e);
             }
-            Native.load(handle, code, true, null, capabilities, app, updater, extensions);
+            Native.load(handle, code, true, null, capabilities, app, updater, extensions, dir);
             return true;
         } catch (Exception e) {
-            reportError("cannot read the app bundle: " + e);
+            reportLoadError("cannot read the app bundle: " + e);
             return false;
         }
+    }
+
+    /**
+     * Launches the app {@link #loadAssetBundle} runs again, in its place: its {@code restartToPackage}. Called by native
+     * code in a function that app ran on the UI thread, so no other app has been loaded since.
+     *
+     * @param dir the directory in the APK's assets that app was loaded from
+     */
+    @SuppressWarnings("unused") // by native code
+    void relaunch(String dir) {
+        loadAssetBundle(dir);
     }
 
     /**
@@ -1032,6 +1069,7 @@ public class NshView extends FrameLayout {
             mounter.destroyComponents();
             mounter.cancelAnimations();
             endShaders();
+            mounter.forgetViews();
         });
     }
 
@@ -1166,6 +1204,23 @@ public class NshView extends FrameLayout {
         firstLayoutInWindow = false;
     }
 
+    /** The {@link TextLayouts#weightAdjustment} this view's texts are laid out with. */
+    private int weightAdjustment;
+
+    /**
+     * Follows the user's bold text: laid out texts and inputs are laid out again, canvases drawn again. Read from the
+     * application's configuration, which every view of the process agrees on.
+     */
+    private void boldText() {
+        int next = TextLayouts.weightAdjustment(getContext().getApplicationContext().getResources().getConfiguration());
+        TextLayouts.weightAdjustment = next;
+        if (next == weightAdjustment) return;
+        weightAdjustment = next;
+        if (handle == 0) return;
+        Native.fontsChanged(handle);
+        mounter.fontsChanged();
+    }
+
     /**
      * Publishes the safe area and keyboard as the parts of the system bars
      * and the keyboard that overlap this view, like UIKit's safe area: an
@@ -1173,6 +1228,7 @@ public class NshView extends FrameLayout {
      */
     private void publishEnvironment(WindowInsets insets) {
         if (handle == 0) return;
+        boldText();
         float top = 0, right = 0, bottom = 0, left = 0, ime = 0;
         if (insets != null) {
             int[] bars = SafeInsets.from(this, insets);
@@ -1907,10 +1963,33 @@ public class NshView extends FrameLayout {
         return activity == null || activity.isFinishing() || activity.isDestroyed() ? null : activity;
     }
 
-    void reportError(String message) {
-        android.util.Log.e("nsh", message);
+    /** An error of the running app, from {@code Host::report}: {@code kind} is a {@link NshAppError} value. */
+    void reportError(int kind, String message, String stack) {
+        report(new NshAppError(NshAppError.kind(kind), message, stack));
+    }
+
+    /** The app could not be loaded. */
+    void reportLoadError(String message) {
+        report(new NshAppError(NshAppError.Kind.LOAD, message, null));
+    }
+
+    /**
+     * The engine could not be made, from {@code Host::load}, which logged it. Only the listener that tells errors
+     * apart hears it: {@link ErrorListener} never did.
+     */
+    void engineFailed(String message) {
+        NshAppError error = new NshAppError(NshAppError.Kind.LOAD, message, null);
         toUi(() -> {
-            if (errorListener != null) errorListener.onError(message);
+            if (appErrorListener != null) appErrorListener.onAppError(error);
+        });
+    }
+
+    private void report(NshAppError error) {
+        String text = error.text();
+        android.util.Log.e("nsh", text);
+        toUi(() -> {
+            if (errorListener != null) errorListener.onError(text);
+            if (appErrorListener != null) appErrorListener.onAppError(error);
         });
     }
 
@@ -1998,10 +2077,10 @@ public class NshView extends FrameLayout {
     }
 
     /**
-     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan ({@link
-     * WindowGaps}). None before the window's first layout: the view's own frame is still the one it had in the window
-     * it was in before, if any (the activity made again for a configuration change), and the layout publishes the
-     * environment again ({@link #onLayout}).
+     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan, and from
+     * the nearest place inside the window when it is out of it ({@link WindowGaps}). None before the window's first
+     * layout: the view's own frame is still the one it had in the window it was in before, if any (the activity made
+     * again for a configuration change), and the layout publishes the environment again ({@link #onLayout}).
      */
     private int[] gaps() {
         View window = getRootView();

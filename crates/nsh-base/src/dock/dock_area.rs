@@ -1564,6 +1564,12 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
                                 return;
                             };
                             a.dock_drag.set(None);
+                            // Back where it started (the system took the
+                            // drag, or it never moved): the dock keeps its
+                            // size, which the area may show clamped.
+                            if *offset == Points::ZERO {
+                                return;
+                            }
                             end_dock_drag(a, placement, drag.from + *offset * sign);
                         })
                         .child(

@@ -358,7 +358,8 @@ pub(crate) struct Apk<'a> {
     /// The app may show notifications: `POST_NOTIFICATIONS` is declared.
     pub(crate) notifications: bool,
     /// Web pages may use the microphone and the camera
-    /// (`webview.media`): `RECORD_AUDIO` and `CAMERA` are declared.
+    /// (`webview.media`): `RECORD_AUDIO` with
+    /// `MODIFY_AUDIO_SETTINGS`, and `CAMERA` are declared.
     pub(crate) microphone: bool,
     pub(crate) camera: bool,
     /// Packaged APK with app self-updates configured (`nsh.json` `"updater"`):
@@ -387,6 +388,10 @@ pub(crate) struct Apk<'a> {
     /// mapped to their owning crate. Entries absent from this map have
     /// explicit app provenance and take precedence over AAR libraries.
     pub(crate) permission_owners: Option<&'a BTreeMap<String, String>>,
+    /// The features the app and its crates declare (`android.features`),
+    /// each once: the app's own word on one overrides crates and AAR
+    /// libraries.
+    pub(crate) features: &'a [crate::package::AndroidFeature],
     /// Elements the app's crates add to the manifest's `<queries>`
     /// ([`crate::module_meta`]): the other apps they start.
     pub(crate) queries: &'a [String],
@@ -517,14 +522,14 @@ pub(crate) enum Icon<'a> {
 /// Artwork stays within the central circle of 66dp.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct AdaptiveIcon {
-    /// A square PNG with a transparent background: the artwork, within
-    /// the central circle of 66dp.
+    /// An SVG or a square PNG with a transparent background: the artwork,
+    /// within the central circle of 66dp.
     pub(crate) foreground: PathBuf,
     /// What the foreground is drawn on.
     pub(crate) background: IconBackground,
-    /// A square PNG, one color on transparent: the shape the system tints
-    /// for themed icons (Android 13 and later). Without it, themed
-    /// launchers show the colored icon.
+    /// An SVG or a square PNG, one color on transparent: the shape the
+    /// system tints for themed icons (Android 13 and later). Without it,
+    /// themed launchers show the colored icon.
     pub(crate) monochrome: Option<PathBuf>,
     /// The keys of the object it does not know (`nsh.json` warns of them).
     #[serde(skip)]
@@ -532,7 +537,7 @@ pub(crate) struct AdaptiveIcon {
 }
 
 impl AdaptiveIcon {
-    /// The same, with its PNGs relative to `dir`.
+    /// The same, with its images relative to `dir`.
     pub(crate) fn relative_to(self, dir: &Path) -> Self {
         AdaptiveIcon {
             foreground: dir.join(self.foreground),
@@ -546,7 +551,7 @@ impl AdaptiveIcon {
     }
 }
 
-/// An adaptive icon's background: `"#rrggbb"` / `"#rrggbbaa"`, or a
+/// An adaptive icon's background: `"#rrggbb"` / `"#rrggbbaa"`, an SVG or a
 /// square PNG.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
@@ -596,16 +601,16 @@ fn write_icon(icon: Icon<'_>, res: &Path) -> anyhow::Result<Vec<PathBuf>> {
             let dir = res.join("mipmap-xxxhdpi");
             fs::create_dir_all(&dir)?;
             let path = dir.join("ic_launcher.png");
-            resize_png(image, &path, 192)?;
+            save_png(&read_icon(image)?, &path, 192)?;
             files.push(path);
             return Ok(files);
         }
         Icon::Adaptive(adaptive) => adaptive,
     };
-    let mut layers = vec![("ic_launcher_foreground", &adaptive.foreground)];
+    let mut layers = vec![("ic_launcher_foreground", read_icon(&adaptive.foreground)?)];
     let background = match &adaptive.background {
         IconBackground::Image(image) => {
-            layers.push(("ic_launcher_background", image));
+            layers.push(("ic_launcher_background", read_icon(image)?));
             "@mipmap/ic_launcher_background"
         }
         IconBackground::Color(Color([r, g, b, a])) => {
@@ -625,7 +630,7 @@ fn write_icon(icon: Icon<'_>, res: &Path) -> anyhow::Result<Vec<PathBuf>> {
         }
     };
     if let Some(monochrome) = &adaptive.monochrome {
-        layers.push(("ic_launcher_monochrome", monochrome));
+        layers.push(("ic_launcher_monochrome", read_icon(monochrome)?));
     }
     for (density, scale) in DENSITIES {
         let dir = res.join(format!("mipmap-{density}"));
@@ -633,7 +638,7 @@ fn write_icon(icon: Icon<'_>, res: &Path) -> anyhow::Result<Vec<PathBuf>> {
         let size = (ADAPTIVE_CANVAS_DP * scale).round() as u32;
         for (name, source) in &layers {
             let path = dir.join(format!("{name}.png"));
-            resize_png(source, &path, size)?;
+            save_png(source, &path, size)?;
             files.push(path);
         }
     }
@@ -1222,6 +1227,8 @@ fn nsh_builtin_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermissi
     for (declared, name) in [
         (apk.notifications, "POST_NOTIFICATIONS"),
         (apk.microphone, "RECORD_AUDIO"),
+        // A WebView finds no microphone without it, however the user answers.
+        (apk.microphone, "MODIFY_AUDIO_SETTINGS"),
         (apk.camera, "CAMERA"),
         (apk.request_install_packages, "REQUEST_INSTALL_PACKAGES"),
     ] {
@@ -1303,12 +1310,27 @@ fn manifest_xml(
         Cleartext::Any => r#" android:usesCleartextTraffic="true""#,
         Cleartext::Dev(_) => r#" android:networkSecurityConfig="@xml/nsh_dev_network_security""#,
     };
+    // Back as Android 13's callbacks, whose attribute the manifest of an app
+    // that targets an earlier level does not compile with: the runtime then
+    // takes it as the back key.
+    let back = if apk.target_sdk >= 33 {
+        "\n        android:enableOnBackInvokedCallback=\"true\""
+    } else {
+        ""
+    };
     let backup = if apk.backup {
         ""
     } else if data_extraction_rules(apk) {
         r#" android:allowBackup="false" android:dataExtractionRules="@xml/nsh_data_extraction_rules""#
     } else {
         r#" android:allowBackup="false""#
+    };
+    // The bold text setting is Android 12's, and its value one the manifest
+    // of an app that targets an earlier level does not compile with.
+    let bold_text = if apk.target_sdk >= 31 {
+        "|fontWeightAdjustment"
+    } else {
+        ""
     };
     let rust = if apk.rust {
         "\n        <meta-data android:name=\"com.longbridge.nsh.RUST\" android:value=\"true\" />"
@@ -1354,9 +1376,28 @@ fn manifest_xml(
             xml
         })
         .collect();
+    // With libraries they are in `additions.top`, merged with theirs.
+    let features: String = if additions.merged_crate_permissions {
+        String::new()
+    } else {
+        apk.features
+            .iter()
+            .map(|feature| {
+                let required = if feature.required {
+                    ""
+                } else {
+                    " android:required=\"false\""
+                };
+                format!(
+                    "\n    <uses-feature android:name=\"{}\"{required} />",
+                    xml_attribute(&feature.name)
+                )
+            })
+            .collect()
+    };
     let receiver = receiver_permission(apk.package);
     let permissions = format!(
-        "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{}",
+        "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{features}{}",
         additions.top
     );
     // A link opens the running app (`onNewIntent`), not another activity in
@@ -1475,8 +1516,7 @@ fn manifest_xml(
         </intent>{queries}
     </queries>
     <application android:label="{label}"{icon}{cleartext}{backup}
-        android:extractNativeLibs="{extract}"
-        android:enableOnBackInvokedCallback="true"
+        android:extractNativeLibs="{extract}"{back}
         android:supportsRtl="true"
         android:theme="{theme}">{rust}{share_meta}
         <!-- Serves the app's own files to the apps that open them
@@ -1488,7 +1528,7 @@ fn manifest_xml(
             android:grantUriPermissions="true" />{updater_provider}
         <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale{bold_text}|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -1886,9 +1926,18 @@ fn debug_keystore() -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-fn resize_png(src: &Path, dest: &Path, size: u32) -> anyhow::Result<()> {
-    let image = image::open(src).with_context(|| format!("read {}", src.display()))?;
-    crate::icon_resize::resize_exact(&image, size, size).save(dest)?;
+/// An icon's or a layer's image: an SVG drawn as the other platforms'
+/// icons are, a PNG as it is.
+fn read_icon(path: &Path) -> anyhow::Result<image::DynamicImage> {
+    if crate::package::is_svg(path) {
+        return Ok(crate::package::render_svg_icon(path)?.into());
+    }
+    image::open(path).with_context(|| format!("read {}", path.display()))
+}
+
+/// Writes `image` as a PNG `size` pixels a side.
+fn save_png(image: &image::DynamicImage, dest: &Path, size: u32) -> anyhow::Result<()> {
+    crate::icon_resize::resize_exact(image, size, size).save(dest)?;
     Ok(())
 }
 
@@ -2857,6 +2906,7 @@ mod tests {
             manifest_placeholders: Some(&NO_PLACEHOLDERS),
             permissions: &[],
             permission_owners: None,
+            features: &[],
             queries: &[],
             application: &[],
             schemes: &[],
@@ -2986,6 +3036,47 @@ mod tests {
             "{xml}"
         );
         assert!(!xml.contains("monochrome"), "{xml}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_adaptive_icons_layers_may_be_svgs() {
+        let dir = std::env::temp_dir().join(format!("nsh-android-icon-svg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Half as high as wide: centered, not stretched.
+        let svg = |name: &str, color: &str| {
+            let path = dir.join(name);
+            let shape = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10"><rect width="20" height="10" fill="{color}"/></svg>"##
+            );
+            std::fs::write(&path, shape).unwrap();
+            path
+        };
+        let adaptive = super::AdaptiveIcon {
+            foreground: svg("fg.svg", "#ff0000"),
+            background: super::IconBackground::Image(svg("bg.SVG", "#00ff00")),
+            monochrome: Some(svg("mono.svg", "#0000ff")),
+            unknown: Vec::new(),
+        };
+        let res = dir.join("res");
+        super::write_icon(super::Icon::Adaptive(&adaptive), &res).unwrap();
+        for (layer, color) in [
+            ("foreground", [255, 0, 0, 255]),
+            ("background", [0, 255, 0, 255]),
+            ("monochrome", [0, 0, 255, 255]),
+        ] {
+            let path = res
+                .join("mipmap-xxxhdpi")
+                .join(format!("ic_launcher_{layer}.png"));
+            let image = image::open(&path).unwrap().into_rgba8();
+            assert_eq!(image.dimensions(), (432, 432));
+            assert_eq!(image.get_pixel(216, 216).0, color, "{layer}");
+            assert_eq!(image.get_pixel(216, 40).0[3], 0, "{layer}");
+        }
+        std::fs::write(dir.join("fg.svg"), "<svg").unwrap();
+        let error = super::write_icon(super::Icon::Adaptive(&adaptive), &res).unwrap_err();
+        assert!(format!("{error:#}").contains("fg.svg"), "{error:#}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3141,8 +3232,16 @@ mod tests {
             ..apk(false, false)
         });
         assert!(manifest.contains("android.permission.RECORD_AUDIO"));
+        assert!(manifest.contains("android.permission.MODIFY_AUDIO_SETTINGS"));
         assert!(!manifest.contains("android.permission.CAMERA"));
-        assert!(!manifest_of(&apk(false, false)).contains("RECORD_AUDIO"));
+        let camera = manifest_of(&super::Apk {
+            camera: true,
+            ..apk(false, false)
+        });
+        assert!(camera.contains("android.permission.CAMERA"));
+        for manifest in [camera, manifest_of(&apk(false, false))] {
+            assert!(!manifest.contains("_AUDIO"), "{manifest}");
+        }
     }
 
     #[test]
@@ -3682,7 +3781,7 @@ mod tests {
             android:grantUriPermissions="true" />
         <activity android:name="com.longbridge.nsh.AppActivity" android:exported="true"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -4028,6 +4127,21 @@ mod tests {
         assert!(!super::data_extraction_rules(&old));
     }
 
+    #[test]
+    fn back_callbacks_are_declared_from_the_level_that_has_them() {
+        for (target_sdk, declared) in [(28, false), (32, false), (33, true)] {
+            let manifest = manifest_of(&super::Apk {
+                target_sdk,
+                ..apk(false, false)
+            });
+            assert_eq!(
+                manifest.contains(r#"android:enableOnBackInvokedCallback="true""#),
+                declared,
+                "{target_sdk}: {manifest}"
+            );
+        }
+    }
+
     fn text(files: &[super::ResFile], dir: &str) -> String {
         let file = files
             .iter()
@@ -4036,6 +4150,23 @@ mod tests {
         match &file.contents {
             super::ResContents::Text(text) => text.clone(),
             super::ResContents::Copy(path) => panic!("res/{dir} copies {}", path.display()),
+        }
+    }
+
+    /// `aapt2` refuses a `configChanges` value the target's SDK lacks.
+    #[test]
+    fn bold_text_is_handled_from_the_level_that_has_it() {
+        for (target_sdk, handled) in [(28, false), (30, false), (31, true)] {
+            let manifest = manifest_of(&super::Apk {
+                target_sdk,
+                ..apk(false, false)
+            });
+            let changes = if handled {
+                "|fontScale|fontWeightAdjustment|locale|"
+            } else {
+                "|fontScale|locale|"
+            };
+            assert!(manifest.contains(changes), "{target_sdk}: {manifest}");
         }
     }
 

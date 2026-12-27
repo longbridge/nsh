@@ -10,8 +10,8 @@ use std::{
 use nsh_core::{element::Os, keymap::When, prelude::*};
 
 use super::{
-    EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange, EditorPosition,
-    EditorProps, EditorSelection,
+    EditorChange, EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange,
+    EditorPosition, EditorProps, EditorSelection,
     commands::{Case, Command, EditOptions, Outcome},
     diagnostics,
     fold::FoldRange,
@@ -565,18 +565,29 @@ impl Ed {
             }
             // A text reported before the last one, from an app that passes
             // `onChange` back: an older report, the newer ones on their way.
-            // (An app that does not pass reports back sets its own texts.)
-            let key = (st.echoes && !st.unechoed.is_empty()).then(|| echo_key(value));
-            if let Some(i) = key.and_then(|key| st.unechoed.iter().position(|k| *k == key)) {
-                st.unechoed.drain(..=i);
-                return;
+            // Until a report has come back (`!st.echoes`), only the oldest
+            // pending report (`front`) counts, so an app that does not pass
+            // reports back still sets its own texts.
+            if !st.unechoed.is_empty() {
+                let key = echo_key(value);
+                let at = match st.echoes {
+                    true => st.unechoed.iter().position(|k| *k == key),
+                    false => (st.unechoed.front() == Some(&key)).then_some(0),
+                };
+                if let Some(i) = at {
+                    st.unechoed.drain(..=i);
+                    st.echoes = true;
+                    return;
+                }
             }
             st.unechoed.clear();
-            let before = st.selections.clone();
-            let changes = st.buffer.set_text(value, &before, &before);
+            let state = &mut *st;
+            let changes = state.buffer.set_text(value, &mut state.selections);
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
+            let st = &mut *st;
+            st.edit_log.reset(&st.buffer);
             changes
         };
         if !changes.is_empty() {
@@ -1551,8 +1562,8 @@ impl Ed {
     pub(crate) fn set_text(&self, text: &str) {
         let changes = {
             let mut st = self.st.borrow_mut();
-            let before = st.selections.clone();
-            let changes = st.buffer.set_text(text, &before, &before);
+            let state = &mut *st;
+            let changes = state.buffer.set_text(text, &mut state.selections);
             st.unechoed.clear();
             st.reported_pending = false;
             st.changed(&changes);
@@ -1632,20 +1643,21 @@ impl Ed {
             st.editing(1, |e| e.replace(vec![(range, text)]))
         };
         self.after(outcome);
-        // Advance from the end of the replaced range rather than calling
-        // `find(true)`: when the replacement itself contains the query, the
-        // selection spans the whole replacement so `current_match()` is `None`,
-        // and `find(true)` would search from `primary.start()` and re-select
-        // the match inside the replacement. Reading the post-edit primary
-        // selection's end also handles no-op replacements (where `e.replace`
-        // returns `Outcome::Nothing`) and `e.replace` normalizing `\r\n` to
-        // `\n`.
         {
             let mut st = self.st.borrow_mut();
+            // Start at the end of the replacement so a match inside it
+            // stays skipped. The selection accounts for no-ops and CRLF
+            // normalization, and is a caret after an insertion.
             let from = st.selections.primary().end();
-            let Some(index) = search::next_match(&st.matches, from) else {
+            let Some(mut index) = search::next_match(&st.matches, from) else {
                 return;
             };
+            // Like search::scan, skip an empty match exactly where the
+            // last one ended. With `[ ]*$` this visits each line once,
+            // whether or not the line had trailing spaces.
+            if st.matches[index] == (from..from) {
+                index = (index + 1) % st.matches.len();
+            }
             let range = st.matches[index].clone();
             st.selections = Selections::single(Selection::new(range.start, range.end));
         }
@@ -1773,7 +1785,7 @@ impl Ed {
     }
 
     fn report_text(&self) {
-        let text = {
+        let change = {
             let mut st = self.st.borrow_mut();
             let version = st.buffer.version();
             if st.reported.as_ref().is_some_and(|(v, _)| *v == version) {
@@ -1794,9 +1806,13 @@ impl Ed {
                 st.unechoed.push_back(echo_key(&last));
             }
             st.reported_pending = true;
-            text
+            let st = &mut *st;
+            EditorChange {
+                value: text,
+                edits: st.edit_log.take(&st.buffer),
+            }
         };
-        self.cx.emit(EditorEvent::Change(text));
+        self.cx.emit(EditorEvent::Change(change));
     }
 
     pub(crate) fn report_selections(&self) {

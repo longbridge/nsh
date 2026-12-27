@@ -26,9 +26,10 @@ function cumulative(levels: Level[]) {
  * Cumulative depth: bids stepping down to the left, asks to the right, the
  * spread hatched and the mid price dashed. It is calm on purpose: it redraws
  * four times a second, the price axis is a fixed span around the mid, and
- * the size axis widens at once but narrows over about a second.
+ * the size axis widens at once but narrows over about a second. While `grow`
+ * holds the chart takes the height left in its column.
  */
-export function Depth(props: { market: Market; stock: Stock }) {
+export function Depth(props: { market: Market; stock: Stock; grow?: boolean }) {
   const frame = signal(0, { equals: false });
   effect(() => {
     if (props.market.ticks() % 5 === 0) frame.set(0);
@@ -67,10 +68,10 @@ export function Depth(props: { market: Market; stock: Stock }) {
     return r ? `${compact(r.total)} shares ${r.bid ? "down" : "up"} to ${price(r.price, props.stock)}` : `cumulative, ${SPAN} ticks each way`;
   };
   return (
-    <Block title="Depth" note={note()}>
+    <Block title="Depth" note={note()} grow={props.grow}>
       <If when={!terminal}>
         <Canvas
-          style={{ height: 120 }}
+          style={{ minHeight: 120, flexGrow: 1 }}
           onLayout={(e) => (width = e.bounds.size.width)}
           {...scrub((x) => over.set(x === null || !width ? null : Math.max(0, Math.min(1, x / width))))}
           accessibilityLabel="Depth chart"

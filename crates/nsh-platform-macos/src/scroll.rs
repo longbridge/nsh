@@ -56,18 +56,20 @@
 //!
 //! Mirrored (right to left) horizontal lists keep their offsets left to
 //! right: [`NshView::place`] puts each child at the mirror image of its
-//! frame, so the shown origin is the offset negated, and wheels and the
-//! indicator are mirrored here.
+//! frame, so the shown origin is the offset negated, and wheels, keys and
+//! the indicator are mirrored here.
 
-use std::{f32::consts::PI, rc::Rc};
+use std::{f32::consts::PI, iter::successors, rc::Rc};
 
 use nsh_core::{
     Command, EventKind, EventPayload, NodeId, Points, ScrollBehavior, Size, StickyCell, ViewKind,
     geometry::{Bounds, point},
+    input::scroll_target,
     scroll::{
         EdgeFade, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
         indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
-        thumb_scroll, visible_bar_shift, visible_edges, wheel_glide::Glide,
+        thumb_scroll, visible_bar_shift, visible_edges,
+        wheel_glide::{Glide, Notches},
     },
 };
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
@@ -682,14 +684,17 @@ fn unstretched(p: f32, min: f32, max: f32, r: Rubber) -> f32 {
 /// its deltas having put content at `raw` and it showing at `p`: `(raw,
 /// shown)` after it. Past an edge a move further out stretches the content
 /// ([`stretched`]), and a move back takes the stretch back one to one, as
-/// AppKit's does (what goes past the edge then scrolls the content).
+/// AppKit's does (what goes past the edge then scrolls the content). A view
+/// that does not bounce has no stretch to take back: it stays at the edge,
+/// and a move back scrolls it at once.
 fn gesture_move(raw: f32, p: f32, d: f32, min: f32, max: f32, r: Rubber) -> (f32, f32) {
     if (p < min && d > 0.0) || (p > max && d < 0.0) {
         let shown = p + d;
         return (unstretched(shown, min, max, r), shown);
     }
     let raw = raw + d;
-    (raw, stretched(raw, min, max, r))
+    let shown = stretched(raw, min, max, r);
+    (if r.bounces { raw } else { shown }, shown)
 }
 
 /// The fingers' speed through a trackpad gesture as AppKit's scrolling
@@ -959,17 +964,26 @@ fn limit_zoom(b: &ScrollBehavior, scale: f32, rubber: bool) -> f32 {
     }
 }
 
-/// The offset reported to the engine and in events: UIKit's
-/// `contentOffset`, within the content.
+/// The offset reported to the engine and in events: the one that shows, but
+/// once the fingers lift where they left the content, which the frames then
+/// get to ([`Resampled`]).
 fn reported(state: &ViewState) -> (f32, f32) {
+    let lifted = |s: &ScrollState| !matches!(s.live.phase, Phase::Wheel { gesture: true, .. });
+    content_offset(state, |s| if lifted(s) { goal(s) } else { pos(s) })
+}
+
+/// UIKit's `contentOffset` with the view scrolled to `at`: within the
+/// content.
+fn content_offset(state: &ViewState, at: impl Fn(&ScrollState) -> Offset) -> (f32, f32) {
     let Some(s) = &state.scroll else {
         return (0.0, 0.0);
     };
+    let at = at(s);
     let (mx, my) = s.max((state.frame.size.width.0, state.frame.size.height.0));
     let inset = s.behavior.content_inset.map(|v| v.0);
     (
-        s.x.clamp(0.0, mx) - inset.left,
-        s.y.clamp(0.0, my) - inset.top,
+        at.x.clamp(0.0, mx) - inset.left,
+        at.y.clamp(0.0, my) - inset.top,
     )
 }
 
@@ -1000,7 +1014,7 @@ fn set_phase(view: &NshView, phase: Phase) {
 }
 
 /// Whether the user may scroll `view`.
-fn enabled(view: &NshView) -> bool {
+pub(crate) fn enabled(view: &NshView) -> bool {
     view.state()
         .scroll
         .as_ref()
@@ -1187,7 +1201,8 @@ fn bounce_index(
     (kind(outermost) == Some(Bounce::VerticalFit)).then_some(outermost)
 }
 
-/// Sends `kind` with the offset if JS listens to it.
+/// Sends `kind` with the offset if JS listens to it, once `onScroll` has
+/// told of that offset.
 fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
     if kind == EventKind::ScrollEnd {
         // Snapping animated values that follow it settle.
@@ -1198,29 +1213,34 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
         // A pan brought other images into sight.
         sharpen_images(view);
     }
+    if !view.state().events.contains(kind) {
+        return;
+    }
+    report(surface, view);
     let (id, x, y) = {
         let state = view.state();
-        if !state.events.contains(kind) {
-            return;
-        }
         let (x, y) = reported(&state);
         (state.id, x, y)
     };
     surface.event(id, kind, EventPayload::Scroll(point(Points(x), Points(y))));
 }
 
-/// Ends a glide, a spring back or a snap a new input interrupts
-/// (`onMomentumEnd` for a glide or a snap after a flick, as UIKit sends
-/// when a drag catches a glide).
+/// Ends what moves or holds the view as something else takes it: a glide, a
+/// spring back or a snap (`onMomentumEnd` for a glide or a snap after a
+/// flick, as UIKit sends when a drag catches a glide), or the user's drag
+/// (`onScrollDragEnd`, which letting go then does not send again).
 fn interrupt(surface: &Rc<Surface>, view: &NshView) {
     settle(surface, view);
-    let momentum = matches!(
-        phase(view),
-        Phase::Coast { momentum: true, .. } | Phase::Animate { momentum: true, .. }
-    );
+    let ended = match phase(view) {
+        Phase::Coast { momentum: true, .. } | Phase::Animate { momentum: true, .. } => {
+            Some(EventKind::MomentumEnd)
+        }
+        Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. } => Some(EventKind::ScrollDragEnd),
+        _ => None,
+    };
     set_phase(view, Phase::Idle);
-    if momentum {
-        emit(surface, view, EventKind::MomentumEnd);
+    if let Some(kind) = ended {
+        emit(surface, view, kind);
     }
 }
 
@@ -1556,12 +1576,12 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
         if s.indicator && visible.and_then(|v| thumb(s, w, h, v)).is_some() {
             s.live.shown = now(surface);
             s.live.alpha = 1.0;
-            s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
+            s.live.dark = crate::system::dark(surface);
         } else {
             s.live.alpha = 0.0;
         }
         s.live.report = true;
-        let (x, y) = reported(&state);
+        let (x, y) = content_offset(&state, pos);
         (state.id, x, y, pulled)
     };
     crate::surface::quiet(|| {
@@ -3352,7 +3372,7 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]
 
 /// `ScrollBehavior`.
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
-    let (inset, refresh, held, zoom) = {
+    let (inset, refresh, held, zoom, stopped) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -3368,9 +3388,9 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
         } else {
             1.0
         };
-        if !behavior.enabled && matches!(s.live.phase, Phase::Thumb { .. } | Phase::Wheel { .. }) {
-            s.live.phase = Phase::Idle;
-        }
+        // The user scrolls it and may not any more.
+        let stopped =
+            !behavior.enabled && matches!(s.live.phase, Phase::Thumb { .. } | Phase::Wheel { .. });
         // A refresh in progress keeps the room of the indicator now showing.
         let held = (refresh
             && !s.horizontal
@@ -3378,7 +3398,8 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
             && main(s) < 0.0
             && !matches!(s.live.phase, Phase::Wheel { gesture: true, .. }))
         .then(|| behavior.refresh_inset().0);
-        (inset, refresh, held, (zoom != s.zoom).then_some(zoom))
+        let zoom = (zoom != s.zoom).then_some(zoom);
+        (inset, refresh, held, zoom, stopped)
     };
     if let Some(zoom) = zoom {
         zoom_to(surface, view, zoom, None, false);
@@ -3391,7 +3412,10 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
         update_overlays(view);
     }
     refade(surface, view);
-    if let Some(room) = held {
+    if stopped {
+        end_input(surface, view);
+    } else if let Some(room) = held {
+        interrupt(surface, view);
         let to = current(view).with(false, -room);
         animate_to(surface, view, to, ANIMATION, false, false);
     }
@@ -3430,8 +3454,10 @@ pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool
     }
     let at = |y: f32| current(view).with(false, y);
     if refreshing && pos <= 0.5 {
+        interrupt(surface, view);
         animate_to(surface, view, at(-inset), ANIMATION, false, false);
     } else if !refreshing && pos < 0.0 {
+        interrupt(surface, view);
         animate_to(surface, view, at(0.0), ANIMATION, false, false);
     }
 }
@@ -3451,11 +3477,9 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         return zoom_to(surface, view, scale, center, animated);
     }
     let (target, animated) = {
-        let mut state = view.state_mut();
+        let state = view.state();
         let lims = limits(&state);
-        let Some(s) = state.scroll.as_mut() else {
-            return;
-        };
+        let Some(s) = &state.scroll else { return };
         let inset = s.behavior.content_inset.map(|v| v.0);
         let p = pos(s);
         let (target, animated) = match *command {
@@ -3478,11 +3502,15 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
             }
             _ => return,
         };
-        s.applied = s.applied.wrapping_add(1);
-        s.live.report = true;
         (clamp(target, lims), animated)
     };
+    // Before the scroll counts as applied: the end of a glide tells where
+    // that one was.
     interrupt(surface, view);
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.applied = s.applied.wrapping_add(1);
+        s.live.report = true;
+    }
     if animated {
         animate_to(surface, view, target, ANIMATION, false, true);
         report(surface, view);
@@ -3692,15 +3720,38 @@ fn ancestors(view: &NshView) -> impl Iterator<Item = NshView> {
 
 // Pointer drags.
 
-/// The mouse went down in `view`: a snap after a fling stops where it is,
-/// as a finger catches one on iOS. Whether it caught one.
-pub(crate) fn catch(surface: &Rc<Surface>, view: &NshView) -> bool {
-    let moving = matches!(phase(view), Phase::Animate { momentum: true, .. });
-    if moving {
+/// Stops a momentum snap, smooth mouse-wheel glide, or coast in `view` at its
+/// current visual offset so a mouse press inside it lands on a stationary
+/// control without interrupting programmatic or keyboard scroll animations.
+pub(crate) fn stop_for_press(surface: &Rc<Surface>, view: &NshView) {
+    let active = match phase(view) {
+        Phase::Animate { momentum: true, .. } => true,
+        Phase::Wheel {
+            gesture: false,
+            glide,
+            ..
+        } => now(surface) < glide.end(),
+        Phase::Coast { momentum: true, .. } => {
+            momentum_end(surface, view);
+            return;
+        }
+        _ => false,
+    };
+    if active {
         interrupt(surface, view);
         emit(surface, view, EventKind::ScrollEnd);
     }
-    moving
+}
+
+/// How a pointer at `(x, y)` hits a scroll view's scrollbar thumb.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ThumbHit {
+    /// Outside the thumb grab region.
+    None,
+    /// On the drawn indicator, or anywhere in a legacy scrollbar's grab band.
+    Drawn,
+    /// Only in the invisible extra slop around a visible overlay thumb.
+    Slop { horizontal: bool, cross_size: f32 },
 }
 
 /// Whether a release of `view` at its offset starts a refresh (pulled far
@@ -3712,7 +3763,7 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
         !s.horizontal
             && !s.live.refreshing
             && state.events.contains(EventKind::Refresh)
-            && s.behavior.refreshes(Points(main(s)))
+            && s.behavior.refreshes(Points(goal(s).y))
     };
     if refresh {
         // Shown right away, as UIRefreshControl does; JS turns it off.
@@ -3725,33 +3776,36 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
     refresh
 }
 
-/// Whether a mouse press at `(x, y)` (view coordinates) grabs `view`'s
+/// Whether a mouse press at `(x, y)` (view coordinates) hits `view`'s
 /// indicator: on the desktop it is a scroll bar, faded out or not with
-/// legacy scrollers, only while it shows with overlay ones.
-pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
+/// legacy scrollers, only while it shows with overlay ones. Distinguishes
+/// direct hits on the drawn bar from the extra invisible slop halo on
+/// overlay scrollers so callers can yield that halo to compact controls.
+pub(crate) fn thumb_hit(view: &NshView, x: f32, y: f32) -> ThumbHit {
     let state = view.state();
     let Some(s) = &state.scroll else {
-        return false;
+        return ThumbHit::None;
     };
     if !s.indicator || !s.behavior.enabled {
-        return false;
+        return ThumbHit::None;
     }
+    let overlay = overlay_scrollers(view);
     // An overlay scroller that is not showing takes no clicks (AppKit's
     // pass to the content under them): nothing is drawn there, and in a
     // short strip the band covers its controls. Legacy scrollers are always
     // there, and the indicator shows while the pointer is over the view
     // ([`hovered`]).
-    if s.live.alpha <= 0.0 && overlay_scrollers(view) {
-        return false;
+    if s.live.alpha <= 0.0 && overlay {
+        return ThumbHit::None;
     }
     let visible = view.visible_bounds();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     let Some((right, bottom)) = visible_edges(state.frame.size, visible) else {
-        return false;
+        return ThumbHit::None;
     };
     let (right, bottom) = (right.0, bottom.0);
     let Some((frame, _)) = thumb(s, w, h, visible) else {
-        return false;
+        return ThumbHit::None;
     };
     // The edge the indicator runs along, moved in by its inset.
     let bar = s.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
@@ -3774,8 +3828,80 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
             visible.size.width.0,
         )
     };
-    (edge - grab_band(size)..=edge).contains(&across)
-        && (start - THUMB_SLOP..=start + len + THUMB_SLOP).contains(&along)
+    let band = grab_band(size);
+    if !((edge - band..=edge).contains(&across)
+        && (start - THUMB_SLOP..=start + len + THUMB_SLOP).contains(&along))
+    {
+        return ThumbHit::None;
+    }
+    if !overlay {
+        return ThumbHit::Drawn;
+    }
+    let drawn = (INDICATOR_THICK + INDICATOR_EDGE).min(band);
+    if (edge - drawn..=edge).contains(&across) && (start..=start + len).contains(&along) {
+        ThumbHit::Drawn
+    } else {
+        ThumbHit::Slop {
+            horizontal: s.horizontal,
+            cross_size: size,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_start_animate(
+    surface: &Surface,
+    view: &NshView,
+    to_y: f32,
+    duration: f64,
+    momentum: bool,
+) {
+    let from = current(view);
+    set_phase(
+        view,
+        Phase::Animate {
+            from,
+            to: Offset::new(from.x, to_y),
+            start: now(surface),
+            duration,
+            momentum,
+            end: true,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn test_start_wheel_glide(surface: &Surface, view: &NshView, to_y: f32) {
+    let from = current(view);
+    let to = Offset::new(from.x, to_y);
+    let at = now(surface);
+    let glide = Glide::new(from.into(), to.into(), at);
+    set_phase(
+        view,
+        Phase::Wheel {
+            last: at,
+            total: to_y - from.y,
+            gesture: false,
+            raw: to,
+            glide,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn test_is_idle(view: &NshView) -> bool {
+    matches!(phase(view), Phase::Idle)
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_indicator_alpha(view: &NshView, alpha: f32) {
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.indicator = true;
+        s.live.alpha = alpha;
+        if s.live.indicator.is_none() {
+            s.live.indicator = Some(CALayer::new());
+        }
+    }
 }
 
 /// How close to its edge (points) a press grabs the indicator of a view
@@ -3791,7 +3917,21 @@ fn grab_band(size: f32) -> f32 {
 /// rather than as legacy bars that stay where they are. Asked at each use:
 /// AppKit follows the setting and the pointing devices that come and go.
 fn overlay_scrollers(view: &NshView) -> bool {
+    #[cfg(test)]
+    if let Some(overlay) = TEST_OVERLAY_SCROLLER.get() {
+        return overlay;
+    }
     NSScroller::preferredScrollerStyle(view.mtm()) == NSScrollerStyle::Overlay
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OVERLAY_SCROLLER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_overlay_scroller(overlay: Option<bool>) {
+    TEST_OVERLAY_SCROLLER.set(overlay);
 }
 
 /// Reveal the indicator on hover, as legacy scrollers are always there;
@@ -3823,7 +3963,7 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
             return;
         }
         s.live.alpha = 1.0;
-        s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
+        s.live.dark = crate::system::dark(surface);
     }
     update_overlays_with(view, Some(visible));
     ensure_ticking(surface, view);
@@ -3848,7 +3988,7 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
         s.live.phase = Phase::Thumb { start };
         s.live.shown = now(surface);
         s.live.alpha = 1.0;
-        s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
+        s.live.dark = crate::system::dark(surface);
     }
     update_overlays_with(view, Some(visible));
     emit(surface, view, EventKind::ScrollDragStart);
@@ -3889,18 +4029,21 @@ pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
     moved_to(surface, view, pos);
 }
 
-/// The grabbed indicator was let go: it fades from now, snapping views
-/// settle on a snap point.
+/// The grabbed indicator was let go.
 pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
-    if !matches!(phase(view), Phase::Thumb { .. }) {
-        return;
+    if matches!(phase(view), Phase::Thumb { .. }) {
+        end_input(surface, view);
     }
-    set_phase(view, Phase::Idle);
+}
+
+/// The user's scroll ends where it is: the indicator fades from now, the
+/// view springs back from past an edge or settles on a snap point.
+fn end_input(surface: &Rc<Surface>, view: &NshView) {
+    interrupt(surface, view);
     if let Some(s) = view.state_mut().scroll.as_mut() {
         s.live.shown = now(surface);
     }
     ensure_ticking(surface, view);
-    emit(surface, view, EventKind::ScrollDragEnd);
     release(surface, view, Offset::default(), 0.0);
 }
 
@@ -3971,8 +4114,9 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
 /// A wheel or trackpad scroll by `(dx, dy)` points (positive: the content
 /// moves up / left). Without [`wheel_begin`] it is a mouse wheel, which
 /// settles by itself once it stops; a `notched` one on a `smoothWheel`
-/// view glides there as Chromium's does ([`nsh_core::scroll::wheel_glide`]), others
-/// land at once as AppKit's.
+/// view glides there as Chromium's does, on a `wheelMomentum` one with
+/// momentum ([`nsh_core::scroll::wheel_glide`]), others land at once as
+/// AppKit's.
 pub(crate) fn wheel(
     surface: &Rc<Surface>,
     view: &NshView,
@@ -3998,14 +4142,14 @@ pub(crate) fn wheel(
         }
     };
     let at = now(surface);
-    let (pos, total, raw, smooth) = {
+    let (pos, total, raw, smooth, glide) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         let (min, max) = limits(&state);
         let b = &s.behavior;
         let smooth = notched
             && !gesture
-            && b.smooth_wheel
+            && (b.smooth_wheel || b.wheel_momentum)
             && !b.zooms()
             && !b.snaps()
             && !b.paging
@@ -4038,22 +4182,44 @@ pub(crate) fn wheel(
                 max.y.max(min.y),
                 Rubber::of(&state, s, false),
             );
-            (Offset::new(x, y), total, Offset::new(rx, ry), false)
+            (
+                Offset::new(x, y),
+                total,
+                Offset::new(rx, ry),
+                false,
+                Glide::default(),
+            )
+        } else if smooth && b.wheel_momentum {
+            let (glide, to) = Glide::notch(
+                glide.map(|glide| (glide, prev.into())),
+                pos(s).into(),
+                d.into(),
+                // A mouse's lines are its notches, more of them in one
+                // event as the system accelerates.
+                Notches::new(
+                    d.along(s.horizontal).abs() / (crate::input::WHEEL_LINE * k),
+                    time,
+                ),
+                at,
+                |from, d| stop_at_edges(from.into(), d.into(), (min, max)).into(),
+            );
+            let to = Offset::from(to);
+            (to, total, to, true, glide)
         } else {
             // A smooth wheel's steps add up from where the last one
             // pointed, not from where its glide has got to. Past an edge
             // (the refresh space) wheels only move back.
             let from = if smooth { prev } else { pos(s) };
             let to = stop_at_edges(from, d, (min, max));
-            (to, total, to, smooth)
+            // It glides there, in the frames ([`tick`]): on from the glide
+            // in flight, or anew from where it is.
+            let glide = match glide {
+                _ if !smooth => Glide::default(),
+                Some(g) if at < g.end() => g.retargeted(prev.into(), to.into(), at),
+                _ => Glide::new(pos(s).into(), to.into(), at),
+            };
+            (to, total, to, smooth, glide)
         }
-    };
-    // A smooth wheel glides there, in the frames ([`tick`]): on from the
-    // glide in flight, or anew from where it is.
-    let glide = match glide {
-        _ if !smooth => Glide::default(),
-        Some(g) if at < g.end() => g.retargeted(prev.into(), raw.into(), at),
-        _ => Glide::new(current(view).into(), raw.into(), at),
     };
     set_phase(
         view,
@@ -4093,6 +4259,11 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, ti
     };
     set_phase(view, Phase::Idle);
     if gesture {
+        // `onScroll` tells first of where the fingers left the content.
+        if let Some(s) = view.state_mut().scroll.as_mut() {
+            s.live.report |= goal(s) != pos(s);
+        }
+        report(surface, view);
         emit(surface, view, EventKind::ScrollDragEnd);
         pulled_to_refresh(surface, view);
     }
@@ -4323,10 +4494,10 @@ pub(crate) fn key_scroll(
         KeyMove::End => 1.0,
     };
     let (dx, dy) = if horizontal { (sign, 0.0) } else { (0.0, sign) };
-    let Some(view) = key_scroll_view(from, horizontal, dx, dy) else {
+    let Some(view) = key_scroll_view(from, dx, dy) else {
         return false;
     };
-    let (base, viewport, min, max, axis) = {
+    let (base, viewport, min, max, axis, flip) = {
         let state = view.state();
         let Some(s) = &state.scroll else {
             return false;
@@ -4338,18 +4509,22 @@ pub(crate) fn key_scroll(
             Phase::Coast { x, y, .. } => Offset::new(x.target(), y.target()),
             _ => pos(s),
         };
-        // Zoomed content moves along the key's axis.
-        let axis = if s.behavior.zooms() {
-            horizontal
+        // Zoomed content moves along the key's axis; Left and Right follow
+        // what they show in a right-to-left list.
+        let (axis, flip) = if s.behavior.zooms() {
+            (horizontal, false)
         } else {
-            s.horizontal
+            (s.horizontal, horizontal && s.mirrored)
         };
-        (base, viewport(&state, axis), min, max, axis)
+        (base, viewport(&state, axis), min, max, axis, flip)
     };
     let to = base.with(
         axis,
         key_target(
-            m,
+            match m {
+                KeyMove::Points(d) if flip => KeyMove::Points(-d),
+                m => m,
+            },
             base.along(axis),
             viewport,
             min.along(axis),
@@ -4382,26 +4557,24 @@ pub(crate) fn key_scroll(
     true
 }
 
-/// The innermost scroll view from `view` outwards that a key moving by
-/// `(dx, dy)` can move; for vertical keys one along that axis first, then
-/// a horizontal one (as vertical wheels move those).
-fn key_scroll_view(view: &NshView, horizontal: bool, dx: f32, dy: f32) -> Option<NshView> {
-    let mut chain = Vec::new();
-    let mut current = Some(view.clone());
-    while let Some(v) = current {
-        current = v.parent_view();
-        if v.kind() == ViewKind::Scroll && can_scroll(&v, dx, dy) {
-            chain.push(v);
+/// The scroll view a key moving by `(dx, dy)` moves, from `view` outwards:
+/// the one a wheel there would ([`scroll_target`]).
+fn key_scroll_view(view: &NshView, dx: f32, dy: f32) -> Option<NshView> {
+    // Zoomed content scrolls along both axes.
+    let axis = |s: &ScrollState| {
+        if s.behavior.zooms() {
+            dx != 0.0
+        } else {
+            s.horizontal
         }
-    }
-    let along = |v: &NshView| {
-        v.state()
-            .scroll
-            .as_ref()
-            .is_some_and(|s| s.horizontal == horizontal || s.behavior.zooms())
     };
-    let first = chain.iter().position(along).unwrap_or(0);
-    chain.into_iter().nth(first)
+    scroll_target(
+        successors(Some(view.clone()), NshView::parent_view).collect(),
+        Points(dx),
+        Points(dy),
+        |v| v.state().scroll.as_deref().map(axis),
+        |v| v.kind() == ViewKind::Scroll && can_scroll(v, dx, dy),
+    )
 }
 
 /// Scrolls the scroll views around `target` (animated) so that it shows,
@@ -5081,6 +5254,13 @@ mod tests {
             (-120.0, -6.0)
         );
         assert_eq!(gesture_move(-120.0, -6.0, 10.0, 0.0, 600.0, r), (4.0, 4.0));
+        // Without a bounce, fingers that went past an edge scroll back at once.
+        let past = gesture_move(580.0, 580.0, 300.0, 0.0, 600.0, rigid);
+        assert_eq!(past, (600.0, 600.0));
+        assert_eq!(
+            gesture_move(past.0, past.1, -10.0, 0.0, 600.0, rigid),
+            (590.0, 590.0)
+        );
         let refresh = Rubber {
             bounces: true,
             refresh: Some(64.0),

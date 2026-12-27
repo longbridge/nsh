@@ -168,7 +168,7 @@ function Composition(props: { account: Account; line?: boolean }) {
             <View style={{ width: 9, height: 9, borderRadius: 2.5, backgroundColor: s().color }} />
             <Text style={{ flex: 1, fontSize: 13, color: colors.muted }}>{s().label}</Text>
             <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text, fontVariant: ["tabular-nums"] }}>{usd(s().value)}</Text>
-            <Text style={{ width: 34, textAlign: "right", fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{Math.round((s().value / props.account.value()) * 100)}%</Text>
+            <Text style={{ width: 40, textAlign: "right", fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{Math.round((s().value / props.account.value()) * 100)}%</Text>
           </View>
         )}
       </Each>

@@ -161,7 +161,7 @@ fn show(container: &UIView) -> AppView {
 
 视图随父视图调整大小。`AppView::run` 替换正在运行的内容；`AppView::load` 则运行 TSX bundle（`Bundle::source`，或对应用包内的
 `bundle.nshc` 使用 `unsafe { Bundle::bytecode(bytes) }`）。`SurfaceOptions` 包含限制、授予的能力、数据目录和原生组件，与下文
-`NshAppView` 的成员对应；`AppView::set_appearance`、`set_locale`、`set_font_scale`、`set_ui_scale` 和 `set_error_handler` 对应 `appearance`、`locale`、`fontScale`、`uiScale` 和 `onError`。
+`NshAppView` 的成员对应；`AppView::set_appearance`、`set_locale`、`set_font_scale`、`set_ui_scale`、`set_error_handler` 和 `on_app_error` 对应 `appearance`、`locale`、`fontScale`、`uiScale`、`onError` 和 `onAppError`。
 `nsh package --target ios` 会为你构建这种应用，并挂载好根组件。
 
 不调用 `set_ui_sets` 时，`AppView` 提供 `nsh/base` 的核心部分（`Button`、`Checkbox`、`Switch`、`Tabs`、`Slider`、`AlertDialog`、
@@ -282,7 +282,8 @@ final class EmbedController: UIViewController {
 | 成员 | 说明 |
 |---|---|
 | `init(frame: CGRect = .zero, trace: Bool = false)` | 创建视图。`trace` 会记录每次提交的耗时。`init?(coder:)` 支持 storyboard 和 nib。 |
-| `onError: ((String) -> Void)?` | 在主线程上接收应用的致命错误（bundle 加载失败、未捕获的 JS 异常、VM 因触及限制而停止）。错误总会写入日志；开发构建还会把错误显示在应用上方。 |
+| `onError: ((String) -> Void)?` | 在主线程上以文本接收应用的错误（bundle 加载失败、未捕获的 JS 异常、VM 因触及限制而停止）。错误总会写入日志；开发构建还会把错误显示在应用上方。 |
+| `onAppError: ((NshAppError) -> Void)?` | 接收同样的错误，各部分分开给出：`kind`（`.load`、`.uncaught`、`.stopped`、`.hotUpdate`、`.asset`）、`message`、`stack`（没有调用栈时为 `nil`）和 `isFatal`；应用没有启动或已被停止时 `isFatal` 为 true。抛出未捕获异常的应用会继续运行。可以在回调里加载另一个构建：`app.onAppError = { error in if error.isFatal { showFallback() } }`。同时设置了 `onError` 时，两个都会被调用。 |
 | `limits: NshLimits` | 此后加载的应用的 VM 限制。 |
 | `handoff: Bool` | 把此后加载的应用用 [`UrlScheme.setUrl`](../modules/nsh.md#handoff) 设置的地址交给系统，Handoff 可以在用户的其他设备上接着打开它。应用自己 scheme 的地址需要在你的 Info.plist 的 `NSUserActivityTypes` 中声明 `<bundle id>.url`，它会带着 `userInfo["url"]` 中的 URL 回到另一台设备的 `scene(_:continue:)`：把它传给 `openURL(_:)`。默认关闭。 |
 | `grantCapabilities(_ json: String?) throws` | 此后加载的应用最多能做什么，JSON 格式与 `nsh.json` 的 `capabilities` 相同；`nil` 表示授予每个应用所声明的能力。JSON 无效时抛出 `NshError`。 |
@@ -294,7 +295,7 @@ final class EmbedController: UIViewController {
 | `registerFont(_ data: Data) throws` | 注册宿主自带的字体文件（TrueType、OpenType、WOFF 或 WOFF2）。应用在 `fontFamily` 里写它的字体族名，不必把文件打进 bundle。加载前注册的字体在该应用的第一帧就可用；应用运行中注册的，从下一次排版开始使用。`data` 不是字体时抛出 `NshError`。 |
 | `storageDirectory: URL?` | 此后加载的应用保存其[存储](../modules/nsh.md#storage)的目录；`nil`：`Library/Application Support/nsh/<app id>`，按应用自己的 id。 |
 | `cacheOptions: NshCacheOptions` | 此后加载的应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小：`location` 为 `.system`（`Library/Caches/nsh`，每个应用在 `<app id>`）、`.directory(URL)` 或 `.off`；`images` 为 `.default`（256 MB）、`.maxSize(megabytes:)` 或 `.off`。 |
-| `loadBundle(at url: URL) throws` | 运行 `nsh build` 写出的 bundle。资源取自同目录下的 `assets/`；同目录下的 `bundle.js.map` 和 `capabilities.json` 也会被读取。若有 `assets/nsh-updater.json`，则改为运行应用已下载的更新的[签名包](ota-updates.md)，先试运行；失败的包会报给 `onError`，之后不再运行。 |
+| `loadBundle(at url: URL) throws` | 运行 `nsh build` 写出的 bundle。资源取自同目录下的 `assets/`；同目录下的 `bundle.js.map` 和 `capabilities.json` 也会被读取。若 bundle 位于 app bundle 内且带有 `assets/nsh-updater.json`，则改为运行应用已下载的更新的[签名包](ota-updates.md)，先试运行；失败的包会报给 `onError`，之后不再运行。从其他位置加载的 bundle 按原样运行，不通过 `nsh/updater` 更新。 |
 | `run(_ package: NshPackage)` | 运行一个已验证的签名包（见下文）。一个包只能运行一次。 |
 | `loadPackage(at:trust:) async throws -> NshPackage.Info` | 在主线程之外验证指定 URL 的包，然后运行它。被拒绝时抛出原因；正在运行的应用保持不变。 |
 | `connectDevServer(_ url: URL) throws` | 开发用：从 `nsh dev` 服务器加载，每次修改后重新加载。使用不含开发支持的 `NativeShell.xcframework` 时会抛出错误。 |
@@ -313,6 +314,8 @@ final class EmbedController: UIViewController {
 > `bundle.js`（JS 源码），更好的做法是使用[签名包](./signed-packages.md)。
 
 `limits`、`handoff`、`grantCapabilities`、`storageDirectory` 和 `cacheOptions` 从下一次加载开始生效：请在 `loadBundle` / `run` 之前设置。
+
+应用的 `fetch` 所保存的内容同样属于应用自己：它的 Cookie 保存在内存中，由运行同一个应用的视图共用；它的 HTTP 缓存在图片缓存旁边的 `http` 目录中。两者都不与你的应用或其他应用共用（没有 id 的应用彼此共用，和它们的存储一样）。它的图片下载时使用同样的 Cookie。如果要让应用使用已在你的应用中登录的用户会话，请通过 [`params` 或 `handle`](#与应用通信) 把令牌交给它，由它放在请求头中发送。
 
 每个应用无需任何设置就按自己的 id 保存存储：签名包使用其发布密钥证书担保的 id，bundle 使用其 `nsh.json` 中的 `id`（`nsh build` 写在它旁边的 `app.json`）。如果宿主想把应用的数据放到自己选择的位置，设置 `storageDirectory`：
 

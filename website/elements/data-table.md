@@ -143,8 +143,9 @@ const page = signal({ start: 0, rows: load(0) });
 />
 ```
 
-For a list that grows at its end, set `hasMore`: `onLoadMore` fires once for each number of rows when the rows in view
-come within `loadMoreThreshold` (default `20`) of the last. While `loading` is true it waits, and the `loadingView`
+For a list that grows at its end, set `hasMore`: `onLoadMore` fires when the rows in view come within
+`loadMoreThreshold` (default `20`) of the last. It fires once, and again only after the number of rows changes: a load
+that fails is not repeated, and other rows, exactly as many as before, do not make it fire again. While `loading` is true it waits, and the `loadingView`
 slot shows over the rows, which still scroll, and take presses where it draws nothing. The `empty` slot shows when
 there are no rows.
 
@@ -342,7 +343,11 @@ title shows it. Because the app owns the order, sorting works the same over a mi
 ## Resizing and moving columns
 
 A drag of a column's trailing edge resizes it within its `minWidth` and `maxWidth`, and `onColumnResize({ key, width })`
-reports every step. Pressing the edge twice in a row fits the column to its widest text and title. A drag of a title moves the column, and a line shows where it will drop; `onColumnMove` reports
+reports every step. Pressing the edge twice in a row fits the column to its widest text and title.
+
+Drag a title to move its column. A line shows where it will drop. To reach a column off screen, hold the pointer
+at either edge of the scrolling columns. Move away or let go to stop scrolling.
+When the column moves, `onColumnMove` reports
 `{ key, from, to, order }`, with `order` containing every column's `key` in its current order, hidden columns included. Fixed columns stay among
 the ones fixed at their side. `resizableColumns` and `movableColumns` turn both off for the table, and a column's `resizable` and
 `movable` win over them.

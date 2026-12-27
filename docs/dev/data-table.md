@@ -75,6 +75,13 @@ table reports.
 The fixed-column separator sits above each row background and below its cells, so app-supplied cell borders
 remain visible at the fixed boundary.
 
+While a column moves, the header keeps its title mounted as the touch responder even when it scrolls out of
+the column window. The body still recycles those cells. The drop line runs `Dt::watch_move` only during a drag,
+using the same edge ramp as tab drags, measured between the fixed columns. The pointer follows the gesture
+from its position at grant, not the moving title. Both the drop line and the drop use `Dt::move_target`
+with the current scroll offset. Releasing the drag, cancelling it or changing `columns` clears `column_drag`
+and stops the timer.
+
 Rows come from `RowWindow::following` (`window.rs`): the rows and columns in view and a few past each edge. The rows'
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the
 scrolling columns are *slots* (`Slots`, `view.rs`): views made once and reused for the items the window brings into
@@ -116,7 +123,7 @@ draws no line until the pointer is on it (`PointerOnly`), so columns stand apart
 
 A column's `cellClass` and `headerClass` come after the part's classes (`column_parts`, `view.rs`), and a
 `cellClasses` entry for that cell comes after those. Two presses of a
-resize handle that moved less than `MOVE_SLOP`, within `DOUBLE_PRESS` (400 ms), fit the column (`Dt::resize_end`).
+resize handle that never moved past `MOVE_SLOP`, within `DOUBLE_PRESS` (400 ms), fit the column (`Dt::resize_end`).
 `bounces` sets the bounce of both scroll views.
 
 A resize handle supplies its hit band and a one-point indicator part. The app colors that part as its column
@@ -253,7 +260,7 @@ methods the ref's. Deliberate differences:
 - The sort cycle is unsorted, ascending, descending (gpui-component's starts descending): the order users expect.
 - `onColumnResize` reports the column's key and width at every step of a drag (gpui-component sends every width,
   keyless, once at the end).
-- `onLoadMore` fires once per number of rows and waits while `loading` (gpui-component's `load_more` comes again on
+- `onLoadMore` fires once until the number of rows changes, as `List`'s, and waits while `loading` (gpui-component's `load_more` comes again on
   every range change, for the delegate to guard).
 - One `onSelectionChange` with `{ selection }`, a `{ row?, column? }` or `null`, replaces `SelectRow` / `SelectColumn` / `SelectCell` /
   `ClearSelection`; the arrow keys skip columns that do not select (gpui-component's land on them).

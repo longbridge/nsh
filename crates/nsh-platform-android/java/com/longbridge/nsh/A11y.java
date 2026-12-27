@@ -43,6 +43,7 @@ final class A11y extends View.AccessibilityDelegate {
         "navigation", "tree", "tree item", "menu item", "menu item", "dialog", "alert dialog", null,
         "tab panel", "status",
     };
+    private static final int ROLE_IMAGE = 4;
     private static final int ROLE_ADJUSTABLE = 8;
     private static final int ROLE_HEADER = 9;
     private static final int ROLE_SWITCH = 22;
@@ -56,6 +57,8 @@ final class A11y extends View.AccessibilityDelegate {
     String label, hint, testId;
     int role;
     int state;
+    /** The {@code disabled} prop; {@link #state}'s bit is also set by an {@code accessibilityState} alone. */
+    boolean disabled;
     boolean hasValue;
     float min = Float.NaN, max = Float.NaN, now = Float.NaN;
     String valueText;
@@ -100,6 +103,11 @@ final class A11y extends View.AccessibilityDelegate {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         } else {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        }
+        if (view instanceof Box) {
+            boolean says = saysSteps();
+            ((Box) view).saysSteps = says;
+            if (says) mounter.steppers = true;
         }
         if (Build.VERSION.SDK_INT >= 28) v.setScreenReaderFocusable(accessible == 1);
         v.setContentDescription(field != null ? null : label);
@@ -147,7 +155,12 @@ final class A11y extends View.AccessibilityDelegate {
                 || !Arrays.equals(actionLabels, before.actionLabels);
         String value = shownValueText();
         // The value before a key typed in a field was the text in it too, which is another by now: nothing to say.
-        String valueBefore = field != null && value == null ? null : before.shownValueText();
+        String valueBefore = field != null && hasValue && value == null ? null : before.shownValueText();
+        if (stepped(before)) {
+            if (v.isShown()) v.announceForAccessibility(valueText);
+            // Said: until the field has its text too, it would be a state of the node.
+            valueBefore = value;
+        }
         // The state descriptions differ only if one of these does (the role picks on / off).
         boolean described = state != before.state || role != before.role || !Objects.equals(value, valueBefore);
         // Most updates change nothing of this: leave them without allocating.
@@ -194,7 +207,7 @@ final class A11y extends View.AccessibilityDelegate {
      * Sends a content change of {@code types}, a plain int: API 30's state description type is
      * sent on every level, as androidx sends it.
      */
-    private static void sendContentChange(View v, int types) {
+    static void sendContentChange(View v, int types) {
         AccessibilityEvent e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         e.setContentChangeTypes(types);
         v.sendAccessibilityEventUnchecked(e);
@@ -297,6 +310,7 @@ final class A11y extends View.AccessibilityDelegate {
             if (Build.VERSION.SDK_INT >= 30) info.setStateDescription(stateText);
             else info.getExtras().putCharSequence(A11yChanges.STATE_DESCRIPTION_KEY, stateText);
         }
+        // TalkBack takes a view with these for a scroll view, and what is in it for its items (`Mounter.saidAround`).
         if (role == ROLE_ADJUSTABLE || has("increment")) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
         if (role == ROLE_ADJUSTABLE || has("decrement")) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
         if (has("activate") || pressListener(host, Native.PRESS)) {
@@ -357,15 +371,17 @@ final class A11y extends View.AccessibilityDelegate {
                 return true;
             }
             if (pressListener(host, Native.LONG_PRESS)) {
-                mounter.event(id, Native.LONG_PRESS);
+                mounter.accessibilityLongPress(id, host);
                 return true;
             }
         }
         if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD && has("increment")) {
+            stepping();
             report("increment");
             return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD && has("decrement")) {
+            stepping();
             report("decrement");
             return true;
         }
@@ -392,6 +408,25 @@ final class A11y extends View.AccessibilityDelegate {
     private void clickedBy(View host) {
         mounter.accessibilityClicked = host;
         mounter.accessibilityClickedAt = SystemClock.uptimeMillis();
+    }
+
+    /** Notes a service's step of a field's value ({@link #stepped}). */
+    private void stepping() {
+        if (field == null) return;
+        mounter.accessibilityStepped = id;
+        mounter.accessibilitySteppedAt = SystemClock.uptimeMillis();
+    }
+
+    /**
+     * Whether a service's step changed the value of this field, whose text it is: no state of the node changes with
+     * it, and a text the app sets, unlike one typed, sends no event a service speaks, so the new value has to be said.
+     * Once a step.
+     */
+    private boolean stepped(A11y before) {
+        if (field == null || mounter.accessibilityStepped != id || !hasValue || valueText == null
+                || valueText.equals(before.valueText)) return false;
+        mounter.accessibilityStepped = 0;
+        return SystemClock.uptimeMillis() - mounter.accessibilitySteppedAt <= A11yChanges.CLICK_MS;
     }
 
     /** The widget class the node and its events report: a toggle button's, or its role's. */
@@ -448,7 +483,16 @@ final class A11y extends View.AccessibilityDelegate {
         }
     }
 
-    private boolean has(String name) {
+    /**
+     * Whether the view is one element that steps and says what is in it: by its name and value, or as an image, whose
+     * content is its picture (ARIA's {@code img}), by its name alone.
+     */
+    boolean saysSteps() {
+        return accessible == 1 && label != null && (hasValue || role == ROLE_IMAGE)
+                && (role == ROLE_ADJUSTABLE || has("increment") || has("decrement"));
+    }
+
+    boolean has(String name) {
         for (String n : actionNames) {
             if (n.equals(name)) return true;
         }

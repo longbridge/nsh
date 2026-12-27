@@ -84,6 +84,9 @@ const label = (c: Candle, period: Period) => (period === "1D" ? (c.t === 0 ? "To
 /** The same with an earlier session's date. */
 const moment = (c: Candle, period: Period) => (c.day ? `${dateOf(c.day)}, ${label(c, period)}` : label(c, period));
 
+/** The plot's width from which the periods and three averages of a three-digit price fit in a row. */
+const BESIDE = 560;
+
 /** The geometry of one drawing. */
 interface Frame {
   first: number;
@@ -370,6 +373,8 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
       </Each>
     </View>
   );
+  /** The legend beside the periods, where a card has room for both. */
+  const beside = computed(() => !!props.height && (!width() || width() >= BESIDE));
   const legend = () => (
     <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 14, rowGap: 6 }}>
       <If
@@ -394,18 +399,18 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
       flush
       head={
         <>
-          {/* As wide as its labels beside the legend; across a phone's row. */}
-          <View style={{ flexShrink: 0, flexGrow: props.height ? 0 : 1, marginStart: -5 }}>
-            <Segmented options={periods} value={period()} onChange={(v) => { pick(null); period.set(v); }} size="small" fill={!props.height} />
+          {/* As wide as its labels beside the legend; across the row over it. */}
+          <View style={{ flexShrink: 0, flexGrow: beside() ? 0 : 1, marginStart: -5 }}>
+            <Segmented options={periods} value={period()} onChange={(v) => { pick(null); period.set(v); }} size="small" fill={!beside()} />
           </View>
-          <If when={props.height}>
+          <If when={beside()}>
             <View style={{ flex: 1 }} />
             {legend()}
           </If>
         </>
       }
     >
-      <If when={!props.height}>
+      <If when={!beside()}>
         <View style={{ paddingHorizontal: 13, paddingTop: 12 }}>{legend()}</View>
       </If>
       <View style={{ height: props.height ?? HEIGHT, margin: 13 }}>

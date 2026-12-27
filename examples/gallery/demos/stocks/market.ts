@@ -29,6 +29,9 @@ const PRINTS = 11;
 /** How much of the morning's volatility a minute of live trading keeps: a
  * live minute moves the price about as far as one of the history's. */
 const CALM = 0.45;
+/** What a minute of an earlier session keeps of its distance from the day's
+ * line: a walk that turns back covers its range in steps as big as today's. */
+const PULL = 0.82;
 /** The composite's previous close. */
 export const INDEX_BASE = 4120.55;
 /** Issues in the composite (the listing and the rest, for breadth). */
@@ -190,12 +193,13 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
   const tick = prevClose < 10 ? 0.005 : 0.01;
   const days: Candle[] = [];
   let close = prevClose;
-  // Back from yesterday: a day opens where the one before it closed.
+  // Back from yesterday: a day opens where the one before it closed, and
+  // reaches about as far as today does.
   for (let d = 1; d <= 120; d++) {
-    const o = close * (1 - gauss(rand) * sigma * 6);
+    const o = close * (1 - gauss(rand) * sigma * 9);
     const c = close;
-    const h = Math.max(o, c) * (1 + rand() * sigma * 4);
-    const l = Math.min(o, c) * (1 - rand() * sigma * 4);
+    const h = Math.max(o, c) * (1 + (0.2 + rand()) * sigma * 8);
+    const l = Math.min(o, c) * (1 - (0.2 + rand()) * sigma * 8);
     days.unshift({ t: d, o: round(o, tick), h: round(h, tick), l: round(l, tick), c: round(c, tick), v: 24e6 + rand() * 36e6, a: c });
     close = o;
   }
@@ -279,7 +283,7 @@ function sessionOf(stock: Stock, day: number): Candle[] {
   // Seeded by the day alone, so every period shows the same session whenever it is opened.
   const rand = random(day * 104729 + Math.round(d.o * 1000) + Math.round(d.c * 7919));
   const walk = [0];
-  for (let i = 1; i <= SESSION; i++) walk.push(walk[i - 1] + gauss(rand));
+  for (let i = 1; i <= SESSION; i++) walk.push(walk[i - 1] * PULL + gauss(rand));
   const drift = walk[SESSION] / SESSION;
   const line = (i: number) => d.o + ((d.c - d.o) * i) / SESSION;
   let up = Infinity, down = Infinity;

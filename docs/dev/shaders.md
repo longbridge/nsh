@@ -135,7 +135,7 @@ downlevel limits backend by backend (Linux: GL, then the primary ones; Windows: 
 once; Android: the primary ones and GL at once, then GL alone; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
 an adapter that refuses its device gives the next backend its turn; on Windows a software adapter (Direct3D 12's
 WARP, its only one on Haswell's integrated GPUs and in many virtual machines) is tried only from the last entry, where
-a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Linux an OpenGL context in which wgpu loses the bindings (`loses_bindings`: NVIDIA's driver) is passed over for Vulkan; on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
 
 On Android, `VulkanGuard` records the GPU + driver + `Build.FINGERPRINT` in `files/nsh/vulkan-guard.json` before opening a Vulkan device and removes that trial marker once the first 3 Vulkan frames complete cleanly (removing the file as well when no drivers are blocked). Normal launches therefore perform no `ActivityManager` IPC and never wait before opening a renderer. Only when a previous launch died before completing those 3 frames does the next launch inspect `ActivityManager.getHistoricalProcessExitReasons` off the UI thread on Android 11+: on Android 12+ (API 31+), the driver is added to the local blocklist when the previous process exited with `REASON_CRASH_NATIVE` and its protobuf tombstone's crashing thread includes `libvulkan.so`, `vulkan.*.so` or `libvulkan_*.so` (or the trace was omitted/truncated; confirmed non-Vulkan native crashes, LMK kills, user swipes, Java crashes and ANRs do not block Vulkan); on Android 11 (API 30, no native tombstone), any `REASON_CRASH_NATIVE` blocks it; on Android 10 and below (no `ApplicationExitInfo`), dying before the first 3 completed frames blocks it. When `Build.FINGERPRINT` changes after an OS update, older blocklist entries are pruned so Vulkan is tried again.
 
@@ -264,6 +264,8 @@ one) and shadows cast by a `shadowPath` alone, which it would blur but not draw 
 path of their own and are drawn). The pictures of views AppKit has just shown again (navigation hides the screens
 under the top one) wait for the next display frame: until AppKit displays the window their layers are out of the tree,
 where they draw y up.
+What changes in an input (its text, selection, composition, scroll or focus) has the pictures around it taken
+again too.
 
 Where there is no GPU device (`Renderer::new` is `None`), and while it opens, macOS masks no children: an effect or a
 screen effect shows them as they are, a transition starts no run, and a page's or a dialog's `transitionShader`
@@ -501,7 +503,8 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   (painting writes nothing). A picture is in its view's own coordinates: under a rotated or scaled ancestor (by a CSS `zoom` too) the boxes
   come from the layout and the transforms instead. A picture's canvas is resized only when its size changes (setting a
   canvas's size reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer
-  per view.
+  per view. Pictures are painted on the GPU; a content or a backdrop with letters once more in main memory when it
+  has come to rest (`letterCanvas`, `settleLetters`).
 - **Effects.** The output canvas (`nsh-fx-out`) is appended over the children and grows by the overflow; the view
   has `nsh-fx`, which puts its children at opacity 0 (they keep their pointer events and hit testing under the
   canvas) and isolates its stacking. While `paintHost` paints them it lifts `nsh-fx` (`nsh-painting` turns CSS

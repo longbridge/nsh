@@ -476,6 +476,13 @@ pub struct TextViewCodeActionEvent {
     pub code: CodeBlock,
 }
 
+struct PendingCacheEntry {
+    source: SharedString,
+    options: MarkdownOptions,
+    extensions: Vec<MarkdownExtension>,
+    parsed: Parsed,
+}
+
 /// A document of Markdown, HTML or the app's own blocks (`markdown`,
 /// `html` or `document`), shown with texts, views and images: headings,
 /// paragraphs, emphasis, links, lists and task lists, quotes and alerts,
@@ -503,16 +510,63 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     // the blocks before are the ones made earlier, shared, so comparing
     // the documents and the rows compares pointers there.
     let read = std::cell::RefCell::new(Incremental::default());
+    // Deferred cache slot: only written to the thread-local LRU cache on
+    // unmount so live-editing a non-streaming document never flushes cached
+    // replies.
+    let cache_on_unmount: Rc<std::cell::RefCell<Option<PendingCacheEntry>>> = Rc::default();
+    let pending_cache = cache_on_unmount.clone();
+    cleanup(move || {
+        if let Some(entry) = pending_cache.borrow_mut().take() {
+            super::cache::insert(
+                &entry.source,
+                entry.options,
+                &entry.extensions,
+                entry.parsed,
+            );
+        }
+    });
     let document = computed(move || {
+        let options = props.options.get();
+        let extensions = props.extensions.get();
         let parser = || {
             Parser::new()
-                .options(props.options.get())
-                .extensions(props.extensions.get())
+                .options(options)
+                .extensions(extensions.clone())
                 .plugins(&parser_plugins)
         };
         if let Some(markdown) = props.markdown.get() {
+            if !options.streaming && parser_plugins.is_empty() {
+                let growing = cache_on_unmount.borrow().as_ref().is_some_and(|prev| {
+                    !prev.source.is_empty()
+                        && prev.options == options
+                        && prev.extensions == extensions
+                        && markdown.len() > prev.source.len()
+                        && markdown.as_bytes().starts_with(prev.source.as_bytes())
+                });
+                if !growing && let Some(cached) = super::cache::get(&markdown, options, &extensions)
+                {
+                    read.borrow_mut().clear();
+                    *cache_on_unmount.borrow_mut() = Some(PendingCacheEntry {
+                        source: markdown,
+                        options,
+                        extensions,
+                        parsed: cached.clone(),
+                    });
+                    return cached;
+                }
+                let parsed = read.borrow_mut().parse(&parser(), &markdown);
+                *cache_on_unmount.borrow_mut() = Some(PendingCacheEntry {
+                    source: markdown,
+                    options,
+                    extensions,
+                    parsed: parsed.clone(),
+                });
+                return parsed;
+            }
+            *cache_on_unmount.borrow_mut() = None;
             return read.borrow_mut().parse(&parser(), &markdown);
         }
+        *cache_on_unmount.borrow_mut() = None;
         read.borrow_mut().clear();
         if let Some(html) = props.html.get() {
             parser().html(&html).into()
@@ -1277,7 +1331,7 @@ impl Cx {
                 // Typeset, centered, scrolling sideways when wider than
                 // the view. In a text, as the one thing in its line, so a
                 // selection takes it in as it does an inline formula
-                // (#2121).
+                // (#2121), and a copy gives its source.
                 None if let Some(formula) = self.formula(tex, true) => self
                     .part(
                         scroll()
@@ -1296,6 +1350,7 @@ impl Cx {
                                                 .flex_row()
                                                 .align_middle()
                                                 .label(tex.clone())
+                                                .copy_text(format!("$$\n{tex}\n$$"))
                                                 .child(formula),
                                         ),
                                     ),
@@ -2078,17 +2133,7 @@ impl Cx {
             } else {
                 &[Part::TableCell]
             };
-            let mut placed = Vec::new();
-            let mut col = 0;
-            for cell in cells.iter() {
-                if col >= columns {
-                    break;
-                }
-                let span = cell.span().min(columns - col);
-                placed.push((col, span, cell.content.as_slice()));
-                col += span;
-            }
-            placed.extend((col..columns).map(|c| (c, 1, &[][..])));
+            let placed = super::document::placed_cells(cells, columns);
             let mut row = view().flex_row().child(bar("│ "));
             for (n, (c, span, content)) in placed.into_iter().enumerate() {
                 if n > 0 {
@@ -2251,17 +2296,7 @@ impl Cx {
             grid.push(self.grid_row_background(r, line));
             // Each cell where it starts, as wide as it spans; the columns no
             // cell covers (a short row) are empty cells.
-            let mut placed = Vec::new();
-            let mut col = 0;
-            for cell in cells.iter() {
-                if col >= columns {
-                    break;
-                }
-                let span = cell.span().min(columns - col);
-                placed.push((col, span, cell.content.as_slice()));
-                col += span;
-            }
-            placed.extend((col..columns).map(|c| (c, 1, &[][..])));
+            let placed = super::document::placed_cells(cells, columns);
             grid.extend(placed.into_iter().map(|(c, span, content)| {
                 let end = tail && r == last_row && c + span == columns;
                 let content = self.grid_content(content, &format!("{key}.{r}.{c}"), end, align(c));
@@ -2529,9 +2564,11 @@ impl Cx {
             }
             None => {
                 let t = self.paragraph(content, key, end);
+                // A stretched paragraph typesets at the final width before its animated
+                // frame gets there, clipping the last glyphs. Move the text box instead.
                 match align {
-                    ColumnAlign::Center => t.text_center(),
-                    ColumnAlign::Right => t.text_right(),
+                    ColumnAlign::Center => t.text_center().mx(auto()),
+                    ColumnAlign::Right => t.text_right().ml(auto()),
                     ColumnAlign::Left => t.text_left(),
                     ColumnAlign::None => t,
                 }
@@ -3330,9 +3367,16 @@ impl TextView {
         options: Option<MarkdownOptions>,
         extensions: Option<Vec<MarkdownExtension>>,
     ) -> Document {
+        let options = options.unwrap_or_default();
+        let extensions = extensions.unwrap_or_default();
+        if !options.streaming
+            && let Some(cached) = super::cache::get(&markdown, options, &extensions)
+        {
+            return cached.document();
+        }
         Parser::new()
-            .options(options.unwrap_or_default())
-            .extensions(extensions.unwrap_or_default())
+            .options(options)
+            .extensions(extensions)
             .markdown(&markdown)
     }
 

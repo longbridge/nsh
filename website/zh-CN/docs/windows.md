@@ -74,6 +74,7 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
   nsh\bundle.nshc         编译后的 TSX 应用
   nsh\assets\…           应用导入的资源（也包括 Rust crate 的 `assets!()`）
   nsh\app.json           窗口标题、应用 id、版本、外观和 nsh.json 中的窗口设置
+  WebView2Loader.dll     启动 WebView2；使用 nsh 的 x86_64 发布版运行器且应用可能显示 Web 视图时才有，许可证放在旁边
 .nsh\out\<Name>.zip
 .nsh\out\<Name>.iss        安装程序的 Inno Setup 脚本
 .nsh\out\<Name>-setup.exe  安装程序，装有 Inno Setup 6 时生成
@@ -208,6 +209,9 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 `AppView::set_theme_overrides(Some(json))` 把你的应用的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件，其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变；`bg-primary` 等类名立即更新样式，之后加载的应用一开始就使用它（`None` 恢复应用自己的主题；无法解析的文件返回错误，不做任何改动）。
 
 原生组件通过 `AppView::register_component` 注册，见[原生组件](./native-components.md#在-windows-上注册rust)。
+
+在 `NativeComponent::window` 中返回嵌入 `AppView` 的 `hwnd()` 的组件，会按视图顺序叠放在你的窗口合成树中：之后绘制的内容（对话框、菜单、后面的兄弟节点）覆盖它，位于圆角裁剪父节点中的组件也会被裁成相同的圆角。嵌入视图内部的 web view 和组合组件同样叠放在它里面。它的窗口保留焦点、IME、UI Automation 和输入处理，并在你的内容盖住组件时将指针交还给你的窗口。用 `MoveWindow` 放置 `AppView::new(Some(parent), ..)` 的纯 Win32 宿主保持原有的 HWND swap chain 与不透明背景不变。
+
 `set_ui_sets(sets)` 设置每个引擎提供的 UI 集合：NSH 的（`nsh_base::registry()`）和你的 crate 的（`my_app::registry()`，
 由 `#[native_module]` 生成），这样视图加载的 TSX 也能导入你的 Rust 组件和模块。
 
@@ -250,6 +254,8 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 | F11、Alt+F4 | 让有键盘焦点的窗口全屏（该窗口可调整大小并可最大化时）、关闭窗口（`nsh package` 和 `nsh run` 的应用） |
 | Ctrl+R、F5 | 重新加载最新的构建（`nsh run`） |
 
+在可选文本和 `RichEditor` 中，双击中文或日文时，Windows 会用系统词典选中整个词。例如，在「选择这一句话」中双击「择」，就会选中「选择」。
+
 快捷键适用于任何键盘布局（在西里尔或希腊字母布局下，Ctrl+C 是美式布局中输入 C 的那个键）。确认输入法组合文字（中文、日文等）的回车
 不会提交。`onKeyPress` 报告的与 React Native 一致：输入的文字、`"Enter"`、`"Backspace"` 和 `"Escape"`；粘贴的文字不报告。
 
@@ -263,8 +269,9 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 - **`mixBlendMode` 和 `backdropFilter`** 会绘制，但在带 `filter` 或 3D 变换的视图内部不生效。
 - **`borderCurve: "continuous"`** 让视图的背景、边框、阴影和裁剪都使用平滑圆角。WebView2 等独立原生表面仍使用圆弧。
 - **文本**：彩色 emoji 只支持 COLR 字体；小型大写字母只在字体提供时可用。
-- **文本输入**：键盘类型和自动填充不适用（没有软键盘）；Tab 在文本框之间切换。右键打开编辑菜单（撤销、剪切、复制、粘贴、删除、
-  全选），可选中的文本右键也有菜单（复制、全选）。
+- **文本输入**：手指点按 `Input` 或 `Editor` 会打开 Windows 的触摸键盘，是否打开由“设置 > 时间和语言 > 输入 > 触摸键盘”
+  决定（默认是没有连接键盘时）；`focus()` 不会打开它。键盘类型和自动填充不适用；Tab 在文本框之间切换。右键打开编辑菜单
+  （撤销、剪切、复制、粘贴、删除、全选），可选中的文本右键也有菜单（复制、全选）。
 - **输入辅助视图**和**状态栏**（桌面上没有对应物）。
 
 ## 另见

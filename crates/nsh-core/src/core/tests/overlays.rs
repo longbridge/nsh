@@ -915,6 +915,177 @@ fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
 }
 
 #[test]
+fn closing_anchored_overlay_keeps_its_side_while_resizing_until_reopened() {
+    use StyleValue::Number;
+
+    use crate::{OverlayProp, overlay::OverlayAnchor};
+
+    let mut c = core();
+    c.set_overlay_area(Some(rect(0.0, 0.0, 320.0, 480.0)));
+    add(&mut c, 2, Tag::Overlay, ROOT_ID, &[]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(120.0)), ("height", Number(100.0))],
+    );
+    apply(
+        &mut c,
+        vec![overlay_prop(
+            2,
+            OverlayProp::Anchor(OverlayAnchor::Point(point(px(160.0), px(440.0)))),
+        )],
+    );
+    let batch = c.commit().unwrap();
+    // Default placement is Bottom, flipped to Top because 100pt does not fit below y=440.
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 100.0)));
+
+    // Shrinking while closing stays on Top anchored at y=440 instead of flipping below.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 420.0, 120.0, 20.0)));
+
+    // Growing while closing expands upward above y=440 rather than covering the trigger.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[("width", Number(120.0)), ("height", Number(200.0))],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 240.0, 120.0, 200.0)));
+
+    // Reopening lets placement choose sides normally again.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(false)),
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 440.0, 120.0, 20.0)));
+}
+
+#[test]
+fn closing_anchored_overlay_keeps_last_anchor_when_trigger_is_removed() {
+    use StyleValue::Number;
+
+    use crate::{OverlayProp, overlay::OverlayAnchor};
+
+    let mut c = core();
+    c.set_overlay_area(Some(rect(0.0, 0.0, 320.0, 480.0)));
+    add(
+        &mut c,
+        3,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("position", StyleValue::Str("absolute")),
+            ("left", Number(120.0)),
+            ("top", Number(440.0)),
+            ("width", Number(80.0)),
+            ("height", Number(20.0)),
+        ],
+    );
+    add(&mut c, 2, Tag::Overlay, ROOT_ID, &[]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(120.0)), ("height", Number(100.0))],
+    );
+    apply(
+        &mut c,
+        vec![overlay_prop(2, OverlayProp::Anchor(OverlayAnchor::Node(3)))],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 3,
+            },
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 420.0, 120.0, 20.0)));
+}
+
+#[test]
+fn closing_unanchored_overlay_keeps_following_its_insets_and_size() {
+    use StyleValue::Number;
+
+    use crate::OverlayProp;
+
+    let mut c = core();
+    c.set_viewport(Size::new(px(320.0), px(480.0)));
+    add(
+        &mut c,
+        2,
+        Tag::Overlay,
+        ROOT_ID,
+        &[
+            ("left", Number(0.0)),
+            ("right", Number(0.0)),
+            ("bottom", Number(200.0)),
+        ],
+    );
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(320.0)), ("height", Number(100.0))],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 180.0, 320.0, 100.0)));
+
+    // Docked panel with bottom: 200 -> 0 (keyboard leaving) while closing.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            style_op(
+                2,
+                &[
+                    ("left", Number(0.0)),
+                    ("right", Number(0.0)),
+                    ("bottom", Number(0.0)),
+                ],
+            ),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 380.0, 320.0, 100.0)));
+
+    // Docked panel at bottom: 0 whose content shrinks 100 -> 60 stays on the bottom edge.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[("width", Number(320.0)), ("height", Number(60.0))],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 420.0, 320.0, 60.0)));
+}
+
+#[test]
 fn anchored_overlays_go_beside_their_anchor_and_follow_it() {
     use StyleValue::Number;
     let mut c = core();
@@ -2146,6 +2317,44 @@ fn a_tooltip_element_that_is_a_hint_overlay_is_the_tooltip_itself() {
     c.commit();
     assert_eq!(c.nodes[c.key(4).unwrap() as usize].parent, NO_KEY);
     assert_ne!(c.overlay_state.tooltips[&2].overlay, 4);
+}
+
+#[test]
+fn a_hint_tooltip_in_a_long_view_leaves_no_released_child() {
+    // Enough children for a released one to be let go of later: the hint
+    // the core made in the view gives way to the app's in the commit.
+    for tag in [Tag::Text, Tag::View] {
+        let mut c = core_on(crate::platform::Os::MacOs);
+        add(&mut c, 2, tag, ROOT_ID, &[]);
+        for i in 0..40 {
+            add(&mut c, 100 + i, Tag::View, 2, &[]);
+        }
+        give_hint_tooltip(&mut c, 2, 300, std::time::Duration::ZERO);
+        apply(
+            &mut c,
+            vec![
+                Op::CreateText {
+                    id: 302,
+                    text: "Saves it".into(),
+                },
+                Op::Insert {
+                    parent: 300,
+                    child: 302,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            named_in(&batch, 2),
+            Some(Some("Saves it".into())),
+            "{tag:?}"
+        );
+        let key = c.key(2).unwrap();
+        let children = &c.nodes[key as usize].children;
+        assert_eq!(children.len(), 41, "{tag:?}: its own and the tooltip");
+        assert!(children.iter().all(|&k| c.own_child(key, k)), "{tag:?}");
+    }
 }
 
 #[test]

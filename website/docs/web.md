@@ -76,7 +76,8 @@ HTTP requests through the same network stack as JS's `fetch` (the browser's here
 
 The build needs the Rust target and a clang that compiles to WebAssembly, as the runtime's own build does:
 `rustup target add wasm32-unknown-unknown`, plus `clang` and `llvm-ar` (on macOS, an LLVM toolchain such as
-Homebrew's `llvm`, through `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`).
+Homebrew's `llvm`, through `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`). On Windows, LLVM installed in
+`C:\Program Files\LLVM\` is found without adding it to `PATH`.
 
 ### Browser APIs from Rust
 
@@ -84,10 +85,14 @@ A crate can call the browser's own APIs through [wasm-bindgen](https://wasm-bind
 its `web-sys` and `js-sys` crates, behind `#[cfg(target_arch = "wasm32")]`: a WebSocket, `IndexedDB`, the
 clipboard, any Web API, and JS of the crate's own (`#[wasm_bindgen(inline_js = …)]`, `module = "/js/…"`). When the
 app's web runtime calls JS this way (including `JsValue` conversions), `nsh` runs the `wasm-bindgen` CLI on it and
-ships its glue and the crate's JS next to the runtime, in development and in published sites alike. The CLI's version is the one of the `wasm-bindgen`
-crate the runtime links, which `nsh` names: `cargo install wasm-bindgen-cli --version <version> --locked` installs it
-(`NSH_WASM_BINDGEN` names a CLI elsewhere than on `PATH`). A runtime that links wasm-bindgen and calls no JS through
-it (through a dependency's default features) builds as every other runtime does.
+ships its glue and the crate's JS next to the runtime, in development and in published sites alike.
+A runtime that links wasm-bindgen but makes no such calls needs no CLI.
+
+The CLI must match the version of the `wasm-bindgen` crate the runtime links. Set `NSH_WASM_BINDGEN` to use a
+specific executable. Otherwise `nsh` looks for a matching CLI on `PATH`. For 0.2.129, if none matches, `nsh`
+downloads the official build, checks its SHA-256 and caches it on macOS and Linux (x86-64 and Arm64) and
+Windows (x86-64). For other versions or hosts, or to build offline, install the matching CLI ahead of time
+with `cargo install wasm-bindgen-cli --version <version> --locked`.
 
 The crate names the APIs it uses as `web-sys` features, and pinning `wasm-bindgen` keeps its version, and so the
 CLI's, the same from build to build:
@@ -273,7 +278,8 @@ At a path with several segments (`/sports/football`), the page loads its files f
 An app published for the web runs like a packaged native app: as a release, with the capabilities its `nsh.json` declares
 ([Sandbox and capabilities](./sandbox-and-capabilities.md)), a TSX app on the browser's JavaScript engine. When they restrict `network`, the page also carries a
 Content-Security-Policy `connect-src` with the declared hosts (and the page's own origin, and the origin of `--asset-url`), so the browser itself
-refuses requests and redirect hops to any other host. An error that keeps it from starting is shown on the page;
+refuses requests and redirect hops to any other host. When they list the hosts web views may show, its `frame-src`
+holds them to those hosts ([`webview`](./sandbox-and-capabilities.md#webview)). An error that keeps it from starting is shown on the page;
 later errors go to the browser's console.
 
 #### Under a strict content policy
@@ -509,7 +515,7 @@ The host looks each name up as it is in a table of its functions, as above, and 
 
 Events sent before the app runs, such as from `createHost` itself, are delivered in order as soon as it starts, so the app's top-level `host.on` listeners receive them. An event sent before a listener registers is not replayed to it: an app reads the state it starts with through a call (`host.call("user.info")`) and follows its changes through events.
 
-The host module runs in the app's page and shares its Content-Security-Policy: when the app's capabilities restrict `network`, the page's `connect-src` holds the page's origin, the origin of `--asset-url`, the hosts `capabilities.network` lists and the hosts `web.connect` lists. `web.connect` names the hosts the host module's own requests (`fetch`, `XMLHttpRequest`, `WebSocket`) reach, as patterns like those of `capabilities.network.hosts` (`api.example.com`, `*.example.com`, `"*"`), as `api.example.com` above; the app's own requests stay checked against its `capabilities`.
+The host module runs in the app's page and shares its Content-Security-Policy: when the app's capabilities restrict `network`, the page's `connect-src` holds the page's origin, the origin of `--asset-url`, the hosts `capabilities.network` lists and the hosts `web.connect` lists. `web.connect` names the hosts the host module's own requests (`fetch`, `XMLHttpRequest`, `WebSocket`) reach, as patterns like those of `capabilities.network.hosts` (`api.example.com`, `*.example.com`, `"*"`), as `api.example.com` above; the app's own requests stay checked against its `capabilities`. When the page has a `frame-src` for the app's [web views](./sandbox-and-capabilities.md#webview), a frame (`<iframe>`) the host module adds shows only the hosts `capabilities.webview` lists too.
 
 The module is copied as it is, so it imports other code by absolute URL. The app still needs its `host` [capability](./sandbox-and-capabilities.md) for each function it calls. `nsh run --target web` runs it on the development page, and `nsh test` runs the same module for every app its tests open, headless or in a browser (`--target web`), so the app and its host are tested together ([Testing](./testing-and-trace.md#the-pages-host)).
 

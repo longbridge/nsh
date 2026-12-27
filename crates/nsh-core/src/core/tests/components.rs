@@ -8432,6 +8432,31 @@ fn ShaderCheck() -> impl IntoElement {
         .child(when(shaders_available, || text("shader")).otherwise(|| text("canvas")))
 }
 
+#[test]
+fn a_rust_gpu_view_receives_the_missing_renderer_error() {
+    #[component]
+    fn MissingRenderer() -> impl IntoElement {
+        let message = signal(String::new());
+        view()
+            .child(
+                gpu_view()
+                    .renderer_named("test/missing")
+                    .on_error(move |event: &GpuViewErrorEvent| message.set(event.message.clone())),
+            )
+            .child(text(move || message.get()))
+    }
+
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<MissingRenderer>(|| ()));
+    c.commit().unwrap();
+    let events = js_events(&mut c);
+    let [(id, EventKind::Error, payload)] = &events[..] else {
+        panic!("expected a missing renderer: {events:?}");
+    };
+    assert!(c.component_event(*id, EventKind::Error, payload));
+    assert!(texts(&c.commit().unwrap())[0].contains("test/missing"));
+}
+
 #[component]
 fn RefusedFill() -> impl IntoElement {
     let message = signal(String::new());

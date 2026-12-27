@@ -66,12 +66,12 @@ use crate::{
         task::{Action, Task, act_after},
     },
     geometry::{Bounds, Point, Points, Size, point, px, rect},
-    keymap::{KeyBinding, Keystroke, When},
+    keymap::{Key as KeyName, KeyBinding, Keystroke, Modifiers, When},
     mount::MountItem,
     ops::{Op, OverlayProp},
     overlay::{
         HINT_DELAY, HINT_ENDLESS, HINT_GRACE_PERIOD, OverlayAnchor, OverlayConfig, Placed,
-        Placement, TooltipContent, inset, place, place_fitted,
+        Placement, TooltipContent, inset, place, place_fitted, place_fitted_on, place_on,
     },
     props::PointerEvents,
 };
@@ -142,18 +142,23 @@ pub(super) struct CoreTooltip {
     content: Option<NodeId>,
 }
 
+/// The binding id of Escape, whatever modifiers are held, while a drag and
+/// drop goes on (`drag.rs`). Not an overlay's: matched in a table the end
+/// of the drag has since replaced, it cancels nothing else.
+pub(super) const DRAG_ESCAPE_BINDING: u32 = u32::MAX;
+
 /// The binding id of Escape while an overlay listens to `onCancel`, in the
 /// main window ([`crate::ROOT_ID`]): above any JS gives and any view's
 /// ([`crate::element::keys::FIRST_ID`] counts up). The other windows'
 /// count down from it by their root's id ([`escape_binding`]).
-pub(super) const ESCAPE_BINDING: u32 = u32::MAX;
+pub(super) const ESCAPE_BINDING: u32 = DRAG_ESCAPE_BINDING - 1;
 
 /// The binding id of Escape in window `window` (its root node), derived
 /// from the window itself: a key the platform matched in a table since
 /// replaced still names the window it was pressed in. Node ids count up
 /// from [`crate::ROOT_ID`] and stay far below 2^31, and JS's binding ids
 /// are below [`crate::element::keys::FIRST_ID`] (2^31) while the views'
-/// count up from it, so these, counting down from `u32::MAX`, stay apart
+/// count up from it, so these, counting down from [`ESCAPE_BINDING`], stay apart
 /// from both (`Core::keymap` checks it in debug builds).
 pub(super) fn escape_binding(window: NodeId) -> u32 {
     debug_assert!(window >= crate::ROOT_ID);
@@ -2395,6 +2400,11 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let _ = self.release(made.overlay);
+            // The commit has let go of released children already: what it
+            // reads next (names, texts) finds no released one in `id`.
+            if let Ok(key) = self.key(id) {
+                self.flush_detached_node(key);
+            }
             let mut made = made;
             made.overlay = content;
             self.overlay_state.tooltips.insert(id, made);
@@ -2426,7 +2436,9 @@ impl<M: TextEngine> Core<M> {
     /// the main window or one of the app's own open now. A window closed
     /// since the key was matched is none: the id is no binding any more.
     pub(super) fn escape_window(&self, binding: u32) -> Option<NodeId> {
-        let window = (ESCAPE_BINDING - binding).checked_add(crate::ROOT_ID)?;
+        let window = ESCAPE_BINDING
+            .checked_sub(binding)?
+            .checked_add(crate::ROOT_ID)?;
         (window == crate::ROOT_ID || self.window_ids.values().any(|(root, _)| *root == window))
             .then_some(window)
     }
@@ -2435,38 +2447,60 @@ impl<M: TextEngine> Core<M> {
     /// listens to `onCancel`: it fires only for a key pressed there, as a
     /// view's binding of its window does. Hints bind no key, as the
     /// desktops' tooltips take none: Escape does with one shown what it
-    /// does without it.
+    /// does without it. Last, over those, the bindings of a drag and drop
+    /// going on ([`Self::drag_key_bindings`]).
     pub(super) fn overlay_key_bindings(&self) -> Vec<KeyBinding> {
-        let Ok(escape) = Keystroke::parse_with("escape", false) else {
-            return Vec::new();
+        let escape = Keystroke {
+            modifiers: Modifiers::default(),
+            key: KeyName::Escape,
         };
-        // A drag and drop going on is cancelled by Escape in its window
-        // (`drag.rs`), as a popup there is.
-        let dragging = self
-            .drag
-            .escape_window()
-            .filter(|w| !self.overlay_state.cancel.contains(w));
         self.overlay_state
             .cancel
             .iter()
-            .copied()
-            .chain(dragging)
-            .filter_map(|window| {
-                // The focused content takes Escape itself: no binding above
-                // it in its window.
-                if self.overlay_state.escape_to_focus == Some(window) {
-                    return None;
-                }
-                let binding = KeyBinding::new(escape_binding(window), escape, When::Always, false);
-                // Without windows of the app's own there is one window,
-                // whatever the platform names it.
-                Some(if self.window_ids.is_empty() {
-                    binding
-                } else {
-                    binding.in_window(window)
+            // The focused content takes Escape itself: no binding above it
+            // in its window.
+            .filter(|&&window| self.overlay_state.escape_to_focus != Some(window))
+            .map(|&window| self.escape_in(window, escape_binding(window), escape))
+            .chain(self.drag_key_bindings())
+            .collect()
+    }
+
+    /// Escape in the window of the drag and drop going on (`drag.rs`),
+    /// alone and with every combination of modifiers: a user holds them to
+    /// say what a drag does (Ctrl or Option to copy, Shift or Command to
+    /// move), and Escape cancels it all the same.
+    fn drag_key_bindings(&self) -> impl Iterator<Item = KeyBinding> + '_ {
+        self.drag
+            .escape_window()
+            .into_iter()
+            .flat_map(move |window| {
+                (0..16u8).map(move |held| {
+                    let keystroke = Keystroke {
+                        modifiers: Modifiers {
+                            ctrl: held & 1 != 0,
+                            alt: held & 2 != 0,
+                            shift: held & 4 != 0,
+                            cmd: held & 8 != 0,
+                            alt_graph: false,
+                        },
+                        key: KeyName::Escape,
+                    };
+                    self.escape_in(window, DRAG_ESCAPE_BINDING, keystroke)
                 })
             })
-            .collect()
+    }
+
+    /// Binding `id` of `keystroke` (Escape) pressed in `window`, in a text
+    /// input too.
+    fn escape_in(&self, window: NodeId, id: u32, keystroke: Keystroke) -> KeyBinding {
+        let binding = KeyBinding::new(id, keystroke, When::Always, false);
+        // Without windows of the app's own there is one window, whatever
+        // the platform names it.
+        if self.window_ids.is_empty() {
+            binding
+        } else {
+            binding.in_window(window)
+        }
     }
 
     /// The window (root node) whose top shown overlay listening to
@@ -3033,6 +3067,13 @@ impl<M: TextEngine> Core<M> {
         let (config, Some(host)) = (state.config, state.host) else {
             return frame.origin;
         };
+        let closing = state.closing;
+        let locked_side = closing
+            .then(|| state.placed.map(|(placed, _)| placed.placement))
+            .flatten();
+        let last_anchor = closing
+            .then(|| state.native_anchor.map(|anchor| anchor.bounds))
+            .flatten();
         let resolved_anchor = self.resolved_anchor(key);
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
@@ -3081,6 +3122,10 @@ impl<M: TextEngine> Core<M> {
                     _ => None,
                 }
             }
+        };
+        let anchor = match resolved_anchor {
+            OverlayAnchor::None => None,
+            _ => anchor.or(last_anchor),
         };
         let Some(anchor) = anchor else {
             // A terminal stacks an overlay's boxes over the page by its
@@ -3196,10 +3241,28 @@ impl<M: TextEngine> Core<M> {
                 };
                 let rtl = self.nodes[key as usize].rtl;
                 let horizontal = config.placement.is_horizontal();
-                match self.natural_extent(key, horizontal, frame.size, area, ring) {
+                match (
+                    locked_side,
+                    self.natural_extent(key, horizontal, frame.size, area, ring),
+                ) {
                     // Its size follows the room it is told: the side is
-                    // chosen at its natural size.
-                    Some(natural) => {
+                    // chosen at its natural size (or kept on its opened
+                    // side while closing so exiting content cannot flip).
+                    (Some(side), Some(natural)) => {
+                        let natural = match horizontal {
+                            true => Size {
+                                width: natural + ring.width * 2.0,
+                                ..framed
+                            },
+                            false => Size {
+                                height: natural + ring.height * 2.0,
+                                ..framed
+                            },
+                        };
+                        place_fitted_on(anchor, natural, area, &config, side, rtl)
+                    }
+                    (Some(side), None) => place_on(anchor, framed, area, &config, side, rtl),
+                    (None, Some(natural)) => {
                         let natural = match horizontal {
                             true => Size {
                                 width: natural + ring.width * 2.0,
@@ -3212,7 +3275,7 @@ impl<M: TextEngine> Core<M> {
                         };
                         place_fitted(anchor, natural, area, &config, rtl)
                     }
-                    None => place(anchor, framed, area, &config, rtl),
+                    (None, None) => place(anchor, framed, area, &config, rtl),
                 }
             }
         };

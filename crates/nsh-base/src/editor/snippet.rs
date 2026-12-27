@@ -5,9 +5,10 @@
 //! The subset is the one language servers send in practice: `$n`, `${n}`,
 //! `${n:default}`, choices (`${n|one,two|}`), variables (`$VAR`, `${VAR}`
 //! and `${VAR:default}`), `$0` and the escapes `\$`, `\}` and `\\`. A choice
-//! inserts its first text, a variable its default or nothing, and a nested
-//! placeholder its default: the editor asks neither the app nor the
-//! environment for values. A malformed construct stays as it is.
+//! also recognizes `\,` and `\|` and inserts its first text. A variable
+//! inserts its default or nothing. A nested placeholder inserts its
+//! default. The editor asks neither the app nor the environment for values.
+//! A malformed construct stays as it is.
 
 use std::{borrow::Cow, ops::Range};
 
@@ -40,6 +41,7 @@ impl Parsed {
         let mut parser = Parser {
             source: &source,
             at: 0,
+            depth: 0,
             text: String::new(),
             placeholders: Vec::new(),
         };
@@ -87,9 +89,15 @@ impl Parsed {
     }
 }
 
+/// How deep placeholders nest in the defaults of others: reading one
+/// recurses. Deeper ones go in as they were written.
+const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     source: &'a str,
     at: usize,
+    /// How many defaults are being read.
+    depth: usize,
     text: String,
     placeholders: Vec<Placeholder>,
 }
@@ -101,7 +109,7 @@ impl Parser<'_> {
         while let Some(c) = self.source[self.at..].chars().next() {
             match c {
                 '}' if stop_at_brace => return,
-                '\\' => self.escape(),
+                '\\' => self.escape(false),
                 '$' => self.dollar(),
                 c => {
                     self.text.push(c);
@@ -111,10 +119,10 @@ impl Parser<'_> {
         }
     }
 
-    fn escape(&mut self) {
+    fn escape(&mut self, in_choice: bool) {
         self.at += 1;
         match self.source[self.at..].chars().next() {
-            Some(c @ ('$' | '}' | '\\')) => {
+            Some(c) if matches!(c, '$' | '}' | '\\') || in_choice && matches!(c, ',' | '|') => {
                 self.text.push(c);
                 self.at += c.len_utf8();
             }
@@ -133,8 +141,10 @@ impl Parser<'_> {
             self.at = after;
             let number = self.number();
             self.placeholder(number, self.text.len());
-        } else if next == b'{' {
+        } else if next == b'{' && self.depth < MAX_DEPTH {
+            self.depth += 1;
             self.braced();
+            self.depth -= 1;
         } else if next.is_ascii_alphabetic() || next == b'_' {
             self.at = after;
             self.variable();
@@ -225,7 +235,7 @@ impl Parser<'_> {
                     self.skip_choices();
                     return;
                 }
-                '\\' => self.escape(),
+                '\\' => self.escape(true),
                 c => {
                     self.text.push(c);
                     self.at += c.len_utf8();
@@ -319,12 +329,37 @@ mod tests {
         );
     }
 
+    /// Defaults nested past the depth read stay as written, on the stack of
+    /// a small thread too.
+    #[test]
+    fn deeply_nested_placeholders_stay_as_written() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let nested = |n: usize| format!("{}x{}", "${1:".repeat(n), "}".repeat(n));
+                assert_eq!(text(&nested(MAX_DEPTH)), "x");
+                assert!(text(&nested(MAX_DEPTH + 1)).starts_with("${1:x"));
+                assert!(text(&"${1:".repeat(50_000)).starts_with("${1:"));
+                assert!(text(&"${VAR:".repeat(50_000)).starts_with("${VAR:"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn choices_variables_and_nested_placeholders_use_their_text() {
         assert_eq!(
             text(r"${1|one,two|} ${VAR:seen} $VAR ${2:outer ${3:inner}}"),
             "one seen  outer inner"
         );
+    }
+
+    #[test]
+    fn commas_and_pipes_are_escapable_only_in_choices() {
+        assert_eq!(text(r"${1|甲\|乙\,丙,丁|}"), "甲|乙,丙");
+        assert_eq!(text(r"${1|a\\,b\|c|} end"), "a\\ end");
+        assert_eq!(text(r"\,\| ${1:\,\|}"), r"\,\| \,\|");
     }
 
     #[test]

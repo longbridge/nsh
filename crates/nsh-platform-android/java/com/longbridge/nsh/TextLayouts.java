@@ -122,11 +122,42 @@ final class TextLayouts {
     private static final android.util.LruCache<String, Typeface> VARIED = new android.util.LruCache<>(64);
 
     /**
-     * {@link #typeface(String, int, boolean)} with variable font axes set, in
+     * How much heavier the user wants text ("Bold text",
+     * {@link #weightAdjustment}), 0 for as it is: added to every weight
+     * NSH's own text is laid out and drawn in. The system's, so one for the
+     * process.
+     */
+    static volatile int weightAdjustment;
+
+    /** What Android 12 and later adds to a {@code TextView}'s weights as {@code config} has it, 0 for nothing. */
+    static int weightAdjustment(android.content.res.Configuration config) {
+        if (android.os.Build.VERSION.SDK_INT < 31) return 0;
+        int adjustment = config.fontWeightAdjustment;
+        return adjustment == android.content.res.Configuration.FONT_WEIGHT_ADJUSTMENT_UNDEFINED ? 0 : adjustment;
+    }
+
+    /** {@code weight} as it is drawn: with {@link #weightAdjustment}. */
+    private static int adjusted(int weight) {
+        int adjustment = weightAdjustment;
+        return adjustment == 0 ? weight : clamp(weight + adjustment);
+    }
+
+    /** The typeface NSH's own text of a style is drawn with: {@link #plainTypeface}, as heavy as the user wants text. */
+    static Typeface typeface(String family, int weight, boolean italic, String axes) {
+        return plainTypeface(family, adjusted(weight), italic, axes);
+    }
+
+    /** {@link #typeface(String, int, boolean, String)} without variable font axes. */
+    static Typeface typeface(String family, int weight, boolean italic) {
+        return plainTypeface(family, adjusted(weight), italic);
+    }
+
+    /**
+     * {@link #plainTypeface(String, int, boolean)} with variable font axes set, in
      * Android's syntax ({@code 'GRAD' 150, 'wdth' 75}); null for none.
      */
-    static Typeface typeface(String family, int weight, boolean italic, String axes) {
-        if (axes == null) return typeface(family, weight, italic);
+    static Typeface plainTypeface(String family, int weight, boolean italic, String axes) {
+        if (axes == null) return plainTypeface(family, weight, italic);
         String key = family + '/' + weight + (italic ? "i" : "") + '/' + axes;
         int generation;
         synchronized (RESOLVED) {
@@ -141,8 +172,12 @@ final class TextLayouts {
         return resolved;
     }
 
-    /** The typeface of a family (registered, system or default) at a weight. */
-    static Typeface typeface(String family, int weight, boolean italic) {
+    /**
+     * The typeface of a family (registered, system or default) at a weight,
+     * whatever the user's bold text: what a {@code TextView}, which makes its
+     * typeface heavier itself, is given.
+     */
+    static Typeface plainTypeface(String family, int weight, boolean italic) {
         String key = family + '/' + weight + (italic ? "i" : "");
         synchronized (RESOLVED) {
             Typeface cached = RESOLVED.get(key);
@@ -412,7 +447,7 @@ final class TextLayouts {
 
     /** The axes a paint itself has to be given for `axes` ({@link PaintAxes}); null when the typeface has them. */
     static String paintAxes(int weight, String axes) {
-        return axes != null && PaintAxes.HELD ? settings(weight, axes) : null;
+        return axes != null && PaintAxes.HELD ? settings(adjusted(weight), axes) : null;
     }
 
     /** The axes of a font at `weight`: `axes` (may be null), whose own `wght` wins, as in CSS. */
@@ -451,8 +486,8 @@ final class TextLayouts {
         final int maxLines;
         final TextUtils.TruncateAt ellipsize;
         final float density;
-        /** How far each paragraph's first line starts in, in pixels. */
-        final float indent;
+        /** How far each paragraph's first line starts in, in pixels: its leading margin, which is whole. */
+        final int indent;
         /** The paragraph's line height in pixels (its strut's), or 0. */
         float lineHeightPx;
         /** Natural width (px), computed once. */
@@ -476,7 +511,7 @@ final class TextLayouts {
 
         Prepared(CharSequence text, TextPaint paint, Layout.Alignment alignment, boolean justify,
                  boolean endAligned, int maxLines, TextUtils.TruncateAt ellipsize, float density,
-                 float indent, TextDirectionHeuristic direction) {
+                 int indent, TextDirectionHeuristic direction) {
             this.direction = direction;
             this.text = text;
             this.paint = paint;
@@ -508,9 +543,19 @@ final class TextLayouts {
                 // spacing (`tracking-tight`) makes a line wider than its sum
                 // of advances, and text laid out at that sum wraps.
                 // The first line's margin has to fit beside the text too.
-                desired = (int) Math.ceil(w + negativeSpacing() + (text.length() > 0 ? indent : 0));
+                desired = wholeWidth(w + (text.length() > 0 ? indent : 0));
             }
             return desired;
+        }
+
+        /**
+         * The whole pixels a line of {@code advances} takes with {@link #negativeSpacing} added back. The sum is often a
+         * whole number that float rounding puts slightly lower or higher. Rounded up from the lower one, the line would
+         * not fit: a thousandth of a pixel is added first.
+         */
+        int wholeWidth(float advances) {
+            float spacing = negativeSpacing();
+            return (int) Math.ceil(spacing > 0 ? advances + spacing + 1e-3f : advances);
         }
 
         /** The largest negative letter spacing of any run, as positive px. */
@@ -973,7 +1018,7 @@ final class TextLayouts {
             measured = PrecomputedText.create(s, params);
         }
         Prepared prepared = new Prepared(measured, paint, alignment, align == ALIGN_JUSTIFY, endAligned, maxLines,
-                truncate, density, Math.max(0.0f, indent) * density, direction);
+                truncate, density, margin, direction);
         if (owner != null) owner.prepared = prepared;
         if (text.length() > 0) prepared.lineHeightPx = Math.max(0, strutLineHeight * density);
         return prepared;
@@ -1030,7 +1075,7 @@ final class TextLayouts {
         // The negative letter spacing `desired()` adds back is not in the
         // lines' widths: without it the box is too narrow for the line, and
         // the final layout breaks it.
-        float w = (float) Math.ceil(Math.min(max + p.negativeSpacing(), width)) / p.density;
+        float w = Math.min(p.wholeWidth(max), width) / p.density;
         int top = layout.getLineTop(lines);
         // Lines all on the line height's grid (`linePixels`): the exact
         // height, as a view of `lines` times the line height, which the
@@ -1773,7 +1818,12 @@ final class TextLayouts {
         }
 
         private void apply(TextPaint paint) {
-            paint.setTypeface(typeface);
+            if (paint.getTypeface() != typeface) {
+                paint.setTypeface(typeface);
+                // It drops the axes a paint holds, but getFontVariationSettings still returns them, and setting the same
+                // ones again is skipped.
+                if (axes != null) paint.setFontVariationSettings(null);
+            }
             paint.setLetterSpacing(letterSpacing(spacingPx, paint.getTextSize()));
             paint.setFontFeatureSettings(features);
             // No work while it does not change: null on every paint before Android 16.

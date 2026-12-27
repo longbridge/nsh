@@ -5,6 +5,7 @@ use super::*;
 impl<M: TextEngine> Core<M> {
     /// Moves `key` (and its subtree) into or out of an inline context.
     pub(super) fn set_inline(&mut self, key: Key, inline: bool) {
+        let merge_paint_spans = self.merge_paint_spans();
         let node = &mut self.nodes[key as usize];
         if node.inline == inline {
             return;
@@ -43,7 +44,10 @@ impl<M: TextEngine> Core<M> {
                         .map(|b| *b)
                 }
                 .unwrap_or_default();
-                let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
+                let cx = LeafContext::Text(Box::new(TextContext::new_for(
+                    Arc::default(),
+                    merge_paint_spans,
+                )));
                 let layout = self.layout.new_leaf_with_context(style, cx);
                 self.layout.set_tag(layout, key);
                 node.layout = Some(layout);
@@ -70,6 +74,8 @@ impl<M: TextEngine> Core<M> {
         let has_attachments = self.attachment_blocks.contains(&key);
         let node = &mut self.nodes[key as usize];
         if node.created || node.layout.is_none() {
+            // Put back, or moved: maybe to another window.
+            self.smooth_stale |= self.smooth_windows;
             return;
         }
         let was_opaque_overlay = node.is_overlay();
@@ -418,6 +424,7 @@ impl<M: TextEngine> Core<M> {
             || node.hidden_in_text
             || node.list.as_ref().is_some_and(|l| l.parent)
             || node.has_overlay_props()
+            || node.rare().selection_margins != (Points::ZERO, Points::ZERO)
         {
             flags |= dirty::VIEW_PROPS;
         }
@@ -445,6 +452,9 @@ impl<M: TextEngine> Core<M> {
             component.slots_changed.set(!component.slots.is_empty());
             flags |= dirty::COMPONENT;
         }
+        if flags & dirty::SCROLL != 0 && self.smooth_windows && self.follow_smooth_wheel(key) {
+            flags |= dirty::SCROLL_BEHAVIOR;
+        }
         flags
     }
 
@@ -452,17 +462,30 @@ impl<M: TextEngine> Core<M> {
     /// Sets GPU view `key`'s renderer: sent with its `Create`, or now when
     /// it is made already, with every prop again (a new renderer starts
     /// from none).
-    pub(super) fn set_gpu_source(&mut self, key: Key, source: Option<crate::gpu::GpuSource>) {
+    pub(super) fn set_gpu_source(
+        &mut self,
+        key: Key,
+        source: Option<crate::gpu::GpuSource>,
+        missing: Option<Arc<str>>,
+    ) {
         let node = &mut self.nodes[key as usize];
         let (id, created) = (node.id, node.created);
         let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut()) else {
             return;
         };
-        if component.source == source {
+        let changed = component.source != source;
+        if !changed && component.missing_renderer == missing {
             return;
         }
+        component.missing_renderer = missing;
+        component.missing_reported.set(false);
         component.source = source.clone();
         if !created {
+            return;
+        }
+        if !changed {
+            // Only the missing name changed. There is no renderer to mount.
+            self.mark(key, dirty::COMPONENT);
             return;
         }
         self.mount.push(MountItem::GpuView { id, source });
@@ -570,6 +593,25 @@ impl<M: TextEngine> Core<M> {
                     id,
                     events: node.mounted_events(),
                 });
+            }
+            // gpuView sets the name before the listener. Wait until both
+            // are in place, dropping a failure replaced before this commit.
+            if flags & (dirty::COMPONENT | dirty::EVENTS) != 0
+                && node.kind == Kind::GpuView
+                && let Some(component) = &node.rare().component
+                && let Some(name) = &component.missing_renderer
+                && !component.missing_reported.get()
+                && node.mounted_events().contains(EventKind::Error)
+                && self.in_tree(key)
+            {
+                component.missing_reported.set(true);
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    EventKind::Error,
+                    EventPayload::Error {
+                        message: format!("No GPU renderer is registered as `{name}`"),
+                    },
+                ));
             }
             if flags & dirty::IMAGE != 0
                 && let Some(image) = &node.rare().image
@@ -712,7 +754,7 @@ impl<M: TextEngine> Core<M> {
             }
             if flags & dirty::PAN != 0 {
                 let mut values = node.rare().gestures;
-                if !node.pan_enabled {
+                if node.prop_bits & prop_bit::PAN_DISABLED != 0 {
                     values.pan_x = None;
                     values.pan_y = None;
                 }
@@ -943,7 +985,10 @@ impl<M: TextEngine> Core<M> {
         } else {
             // Measured once per placeholder and style.
             let hash = cx.layout_hash;
-            let mut empty = TextContext::new(Arc::new(self.input_text(key, "", false)));
+            let mut empty = TextContext::new_for(
+                Arc::new(self.input_text(key, "", false)),
+                self.merge_paint_spans(),
+            );
             let size = measure_text(&self.text_engine, &mut self.measure_cache, &mut empty, max);
             let input = self.nodes[key as usize]
                 .input

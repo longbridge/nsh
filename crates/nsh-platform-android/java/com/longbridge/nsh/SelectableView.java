@@ -45,6 +45,8 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private static native String nativeText(long handle, SelectableView area);
 
+    private static native String nativeCopy(long handle, SelectableView area, long host, int id);
+
     private static native int[] nativeEnds(long handle, SelectableView area);
 
     private static native int nativeStart(long handle, SelectableView area);
@@ -548,11 +550,14 @@ final class SelectableView implements SelectionHandle.Owner {
         return out;
     }
 
-    /** The texts' content boxes in the area (dp: x, y, width, height each); updates {@link #origins}. */
+    /**
+     * The texts' content boxes and horizontal selection margins in the area
+     * (dp: x, y, width, height, leftMargin, rightMargin each); updates {@link #origins}.
+     */
     private float[] frames() {
         int n = texts.size();
         if (origins.length != n * 2) origins = new float[n * 2];
-        float[] out = new float[n * 4];
+        float[] out = new float[n * 6];
         float d = mounter.density;
         view.getLocationOnScreen(at);
         for (int i = 0; i < n; i++) {
@@ -561,10 +566,12 @@ final class SelectableView implements SelectionHandle.Owner {
             float x = at2[0] - at[0] + t.contentX(), y = at2[1] - at[1] + t.contentY();
             origins[i * 2] = x;
             origins[i * 2 + 1] = y;
-            out[i * 4] = x / d;
-            out[i * 4 + 1] = y / d;
-            out[i * 4 + 2] = t.contentWidth() / d;
-            out[i * 4 + 3] = t.contentHeight() / d;
+            out[i * 6] = x / d;
+            out[i * 6 + 1] = y / d;
+            out[i * 6 + 2] = t.contentWidth() / d;
+            out[i * 6 + 3] = t.contentHeight() / d;
+            out[i * 6 + 4] = t.selectionMarginLeft;
+            out[i * 6 + 5] = t.selectionMarginRight;
         }
         return out;
     }
@@ -641,6 +648,11 @@ final class SelectableView implements SelectionHandle.Owner {
         boolean changed = nativeGesture(handle, this, frames(), kind, x, y);
         if (changed) update();
         return changed;
+    }
+
+    /** The selected text, as a copy takes it: from the engine when some of the area's texts have no view. */
+    private String copied() {
+        return nativeCopy(handle, this, mounter.handle(), id);
     }
 
     private int[] bounds() {
@@ -981,7 +993,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     return true;
                 }
                 if (itemId == android.R.id.copy) {
-                    String copied = nativeText(handle, SelectableView.this);
+                    String copied = copied();
                     if (copied != null && !copied.isEmpty()) SystemUi.setClipboard(view.getContext(), copied);
                     clear();
                     return true;
@@ -992,7 +1004,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     return true;
                 }
                 if (itemId == android.R.id.shareText) {
-                    SystemUi.shareText(view.getContext(), nativeText(handle, SelectableView.this));
+                    SystemUi.shareText(view.getContext(), copied());
                     clear();
                     return true;
                 }
@@ -1000,7 +1012,7 @@ final class SelectableView implements SelectionHandle.Owner {
                 if (process != null && android.content.Intent.ACTION_PROCESS_TEXT.equals(process.getAction())) {
                     android.content.Context context = view.getContext();
                     android.content.Intent send = new android.content.Intent(process)
-                            .putExtra(android.content.Intent.EXTRA_PROCESS_TEXT, nativeText(handle, SelectableView.this))
+                            .putExtra(android.content.Intent.EXTRA_PROCESS_TEXT, copied())
                             .putExtra(android.content.Intent.EXTRA_PROCESS_TEXT_READONLY, true);
                     if (SystemUi.activity(context) == null) {
                         send.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);

@@ -22,12 +22,17 @@
 
 use std::{
     collections::VecDeque,
-    io::Cursor,
+    io::{BufRead, Cursor, Seek},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::Duration,
 };
 
-use image::{AnimationDecoder, ImageFormat, RgbaImage, metadata::LoopCount};
+use image::{
+    AnimationDecoder, ImageDecoder, ImageError, ImageFormat, ImageResult, RgbaImage,
+    codecs::gif::GifDecoder,
+    error::{LimitError, LimitErrorKind},
+    metadata::LoopCount,
+};
 
 /// Frames of an animated image decoded at most (as iOS; longer ones stop
 /// at the last of them).
@@ -45,6 +50,11 @@ pub const MAX_STREAMS: usize = 4;
 
 /// The longest side a frame decodes at.
 const MAX_DIMENSION: u32 = 8192;
+
+/// The largest canvas decoded, in bytes: [`MAX_DIMENSION`] a side. A file
+/// tells its canvas in a few bytes, and the decoders make all of it before
+/// a frame shrinks to the size shown.
+const MAX_CANVAS_BYTES: u64 = MAX_DIMENSION as u64 * MAX_DIMENSION as u64 * 4;
 
 /// Frames a stream decodes ahead of the one showing.
 const AHEAD: usize = 2;
@@ -282,6 +292,28 @@ pub fn decode<F: Clone + Send + 'static>(
     }))
 }
 
+/// Fails for a canvas over [`MAX_CANVAS_BYTES`].
+fn check_canvas(decoder: &impl ImageDecoder) -> ImageResult<()> {
+    let (w, h) = decoder.dimensions();
+    if u64::from(w).saturating_mul(u64::from(h)) > MAX_CANVAS_BYTES / 4 {
+        return Err(ImageError::Limits(LimitError::from_kind(
+            LimitErrorKind::DimensionError,
+        )));
+    }
+    Ok(())
+}
+
+/// The decoder of a GIF, whose frames may each be larger than its canvas:
+/// it holds the canvas, a frame and the two together at most.
+fn gif_decoder<R: BufRead + Seek>(bytes: R) -> ImageResult<GifDecoder<R>> {
+    let mut decoder = GifDecoder::new(bytes)?;
+    check_canvas(&decoder)?;
+    let mut limits = image::Limits::no_limits();
+    limits.max_alloc = Some(3 * MAX_CANVAS_BYTES);
+    decoder.set_limits(limits)?;
+    Ok(decoder)
+}
+
 /// The frames of `bytes` and its plays (0: forever); `None` for a still
 /// WebP.
 fn open(bytes: &[u8], format: ImageFormat) -> Result<Option<(image::Frames<'_>, u32)>, String> {
@@ -289,7 +321,7 @@ fn open(bytes: &[u8], format: ImageFormat) -> Result<Option<(image::Frames<'_>, 
     let error = |e: image::ImageError| e.to_string();
     let (frames, loops) = match format {
         ImageFormat::Gif => {
-            let decoder = image::codecs::gif::GifDecoder::new(cursor).map_err(error)?;
+            let decoder = gif_decoder(cursor).map_err(error)?;
             let loops = decoder.loop_count();
             (decoder.into_frames(), loops)
         }
@@ -299,6 +331,7 @@ fn open(bytes: &[u8], format: ImageFormat) -> Result<Option<(image::Frames<'_>, 
             if !decoder.has_animation() {
                 return Ok(None);
             }
+            check_canvas(&decoder).map_err(error)?;
             let loops = decoder.loop_count();
             (decoder.into_frames(), loops)
         }
@@ -508,7 +541,7 @@ fn read<F>(
     if decoder.as_ref().is_none_or(|&(_, at)| at > index) {
         let bytes = OwnedBytes(source.bytes.clone());
         let frames = match source.format {
-            ImageFormat::Gif => image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
+            ImageFormat::Gif => gif_decoder(Cursor::new(bytes))
                 .map_err(|e| e.to_string())?
                 .into_frames(),
             #[cfg(feature = "animation")]
@@ -625,6 +658,67 @@ mod tests {
         );
         assert_eq!(format(b"\x89PNG\r\n"), None);
         assert_eq!(format(b"RIFF"), None);
+    }
+
+    /// A GIF of one 1 × 1 frame that says it is `side` a side, and its
+    /// frame `frame`.
+    fn claims(side: u16, frame: u16) -> Vec<u8> {
+        let (s, f) = (side.to_le_bytes(), frame.to_le_bytes());
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend([s[0], s[1], s[0], s[1], 0x80, 0, 0]);
+        bytes.extend([0, 0, 0, 255, 255, 255]);
+        bytes.extend([0x2c, 0, 0, 0, 0, f[0], f[1], f[0], f[1], 0]);
+        bytes.extend([2, 2, 0x44, 1, 0, 0x3b]);
+        bytes
+    }
+
+    #[test]
+    fn a_canvas_too_large_is_refused_before_it_is_made() {
+        let read = |bytes: &[u8]| {
+            decode(bytes, ImageFormat::Gif, 64, true, rgba).map(|d| d.unwrap().natural)
+        };
+        assert_eq!(read(&claims(1, 1)), Ok((1, 1)));
+        // 400 MB, which the decoder's own limit lets through.
+        assert!(read(&claims(10_000, 1)).is_err());
+        // 16 GiB each: of the canvas, and of a frame over a small one.
+        assert!(read(&claims(u16::MAX, 1)).is_err());
+        assert!(read(&claims(1, u16::MAX)).is_err());
+        // A long strip is no more than a square of the same bytes.
+        let mut strip = claims(64, 1);
+        strip[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(read(&strip), Ok((65_535, 64)));
+    }
+
+    #[cfg(feature = "animation")]
+    #[test]
+    fn a_webp_canvas_too_large_is_refused_before_it_is_made() {
+        // A frame of 16 × 16 pixels on a canvas `side` a side.
+        let webp = |side: u32| {
+            let mut still = Vec::new();
+            image::codecs::webp::WebPEncoder::new_lossless(&mut still)
+                .encode(&[255; 16 * 16 * 4], 16, 16, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            let chunk = |name: &[u8], body: &[u8]| {
+                [name, &(body.len() as u32).to_le_bytes(), body].concat()
+            };
+            let side = &(side - 1).to_le_bytes()[..3];
+            let frame = [
+                &[0, 0, 0, 0, 0, 0, 15, 0, 0, 15, 0, 0, 100, 0, 0, 0],
+                &still[12..],
+            ];
+            let body = [
+                b"WEBP".to_vec(),
+                chunk(b"VP8X", &[&[2, 0, 0, 0], side, side].concat()),
+                chunk(b"ANIM", &[0; 6]),
+                chunk(b"ANMF", &frame.concat()),
+            ];
+            chunk(b"RIFF", &body.concat())
+        };
+        let read = |side| {
+            decode(&webp(side), ImageFormat::WebP, 64, true, rgba).map(|d| d.unwrap().natural)
+        };
+        assert_eq!(read(32), Ok((32, 32)));
+        assert!(read(10_000).is_err());
     }
 
     #[test]

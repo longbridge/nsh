@@ -910,8 +910,8 @@ pub(crate) fn cut_stops(
 }
 
 /// `a` mixed with `b` by `t` (0: `a`) with premultiplied alpha, as CSS
-/// interpolates gradients: a fade to transparent keeps its hue.
-fn mix(a: Color, b: Color, t: f32) -> Color {
+/// interpolates colors: a fade to transparent keeps its hue.
+pub(crate) fn mix(a: Color, b: Color, t: f32) -> Color {
     let channel = |c: Color, shift: u32| ((c.0 >> shift) & 0xff) as f32;
     let (alpha_a, alpha_b) = (channel(a, 0), channel(b, 0));
     let alpha = alpha_a + (alpha_b - alpha_a) * t;
@@ -1574,6 +1574,9 @@ pub enum Cursor {
     SeResize,
     /// Move the southwest corner (`sw-resize`).
     SwResize,
+    /// Select vertical text (`vertical-text`): [`Cursor::Text`]'s I-beam
+    /// lying on its side.
+    VerticalText,
 }
 
 impl Cursor {
@@ -1609,6 +1612,7 @@ impl Cursor {
             Cursor::NwResize => "nw-resize",
             Cursor::SeResize => "se-resize",
             Cursor::SwResize => "sw-resize",
+            Cursor::VerticalText => "vertical-text",
         }
     }
 
@@ -1618,7 +1622,8 @@ impl Cursor {
             "auto" => Cursor::Auto,
             "default" | "context-menu" | "alias" | "copy" | "cell" => Cursor::Default,
             "pointer" => Cursor::Pointer,
-            "text" | "vertical-text" => Cursor::Text,
+            "text" => Cursor::Text,
+            "vertical-text" => Cursor::VerticalText,
             "wait" => Cursor::Wait,
             "progress" => Cursor::Progress,
             "help" => Cursor::Help,
@@ -1669,7 +1674,7 @@ impl TransitionProps {
     /// `maskImage` (CSS's `mask-image`): gradients of the same shape and
     /// stop count, stop by stop.
     pub const MASK: u8 = 64;
-    /// `filter`: a lone `blur()` radius (including to or from `none`).
+    /// `filter`: matching functions in order, including to or from `none`.
     pub const FILTER: u8 = 128;
     /// Everything that can transition.
     pub const ALL: u8 = 0xff;

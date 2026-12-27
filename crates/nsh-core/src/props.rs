@@ -505,6 +505,11 @@ pub struct ViewProps {
     /// recycles its cells, so in the tree they are not in their rows'
     /// order. Scroll views read their content so without it.
     pub screen_order: Option<crate::geometry::Axis>,
+    /// The `disabled` prop. `accessibility.state.disabled` says it too, but
+    /// also what the app only tells assistive technologies
+    /// (`accessibilityState`). Set by the core.
+    #[doc(hidden)]
+    pub disabled: bool,
     /// Which touches the view and its subtree receive.
     pub pointer_events: PointerEvents,
     /// Extends the touch area beyond the view's bounds.
@@ -594,6 +599,12 @@ pub struct ViewProps {
     /// and a double or triple click selects across them
     /// ([`crate::selection::SelectionTexts::continues`]).
     pub continues_text: bool,
+    /// Horizontal auto margins `(left, right)` placing a text box inside its
+    /// container, in the view's points: expands the text's hit box for
+    /// selection without stretching its drawn frame
+    /// ([`crate::selection::SelectionTexts::hit_frame`]).
+    #[doc(hidden)]
+    pub selection_margins: (Points, Points),
     /// Every line of the code a selectable view shows, when it mounts only
     /// those in view (`Element::__selection_document`): what a selection
     /// and its copy cover. Hidden: only components set it.
@@ -1008,7 +1019,8 @@ pub struct LayoutTransition {
 }
 
 /// Animates the layout changes of the next commit
-/// (`LayoutAnimation.configureNext`).
+/// (`LayoutAnimation.configureNext`). With reduced motion they happen at
+/// once, unless they follow the software keyboard ([`LayoutCurve::Keyboard`]).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LayoutAnimation {
     /// Views inserted by the commit.

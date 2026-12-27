@@ -138,7 +138,7 @@ pub(super) struct RegionState {
     placeholder_index: Option<Box<FxHashMap<SharedString, usize>>>,
     /// The slot whose fill it is part of, in content of the nested
     /// component `parent`.
-    fill: Option<&'static str>,
+    pub(super) fill: Option<&'static str>,
     /// The branch of a `when` or a `catch_error` its elements are of, as
     /// applied.
     branch: Option<bool>,
@@ -332,20 +332,21 @@ impl<M: TextEngine> Core<M> {
 
     /// Records what was applied to node `id` of a view with bindings (its
     /// parts with the bindings' first values): what their patches apply
-    /// against.
+    /// against. The props move here, and `attrs` keeps its refs alone.
     pub(super) fn keep_bound(
         inst: &mut Instance,
         id: NodeId,
-        attrs: &Attrs,
+        attrs: &mut Attrs,
         style: &StyleRefinement,
         classes: Classes,
         text: Option<(SharedString, NodeId)>,
         value: Option<Node>,
     ) {
+        let refs = attrs.refs();
         inst.bound.insert(
             id,
             Box::new(BoundNode {
-                attrs: attrs.clone(),
+                attrs: std::mem::replace(attrs, refs),
                 style: style.clone(),
                 classes,
                 text,
@@ -1409,23 +1410,25 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Releases the regions owned by a host's view (the host goes).
-    pub(super) fn release_regions(&mut self, regions: rustc_hash::FxHashSet<u32>) {
+    /// `deleted`: its node is deleted next.
+    pub(super) fn release_regions(&mut self, regions: rustc_hash::FxHashSet<u32>, deleted: bool) {
         // Their nodes go too (a region inside another is released with it).
         for region in regions {
             #[cfg(test)]
             self.components
                 .region_release_work
                 .set(self.components.region_release_work.get() + 1);
-            self.release_region(region);
+            self.release_region(region, deleted);
         }
     }
 
-    /// Releases region `region`'s nodes (its placeholder goes).
-    pub(super) fn release_region(&mut self, region: u32) {
+    /// Releases region `region`'s nodes (its placeholder goes). `deleted`:
+    /// the view they are in is deleted next.
+    pub(super) fn release_region(&mut self, region: u32, deleted: bool) {
         if let Some(state) = self.components.regions.remove(&region) {
             self.components.record_released_region(state.host, region);
             for e in state.children {
-                self.release_expanded(e);
+                self.release_expanded_in(e, deleted);
             }
         }
     }

@@ -90,6 +90,8 @@ struct Entry {
     text: std::sync::Arc<AttributedText>,
     /// The content box, in the area's coordinates.
     frame: Bounds<Points>,
+    /// The selection hit box, in the area's coordinates.
+    hit_frame: Bounds<Points>,
     /// It continues the text before it (`ViewProps::continues_text`).
     continues: bool,
     /// The list marker beside it (`selection::marker_of`).
@@ -134,6 +136,10 @@ impl SelectionTexts for AreaTexts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.entries[i].frame
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.entries[i].hit_frame
     }
 
     fn offset_at(&self, i: usize, at: Point<Points>) -> u32 {
@@ -222,6 +228,22 @@ impl AreaTexts {
                         *chrome = Some((content.text.to_string(), frame));
                         continue;
                     }
+                    let (ml, mr) = text.selection_margins();
+                    let hit_frame = if ml == Points::ZERO && mr == Points::ZERO {
+                        frame
+                    } else {
+                        let left = f64::from(ml.0.max(0.0));
+                        let right = f64::from(mr.0.max(0.0));
+                        let hit_rect = CGRect::new(
+                            CGPoint::new(rect.origin.x - left, rect.origin.y),
+                            CGSize::new(rect.size.width + left + right, rect.size.height),
+                        );
+                        let hr = text.convertRect_toView(hit_rect, Some(area));
+                        bounds(
+                            pt(hr.origin),
+                            size(px(hr.size.width as f32), px(hr.size.height as f32)),
+                        )
+                    };
                     out.push(Entry {
                         continues: text.continues_text(),
                         line: text.document_line(),
@@ -229,6 +251,7 @@ impl AreaTexts {
                         marker: marker_of(chrome.take().as_ref(), frame),
                         text: content,
                         frame,
+                        hit_frame,
                     });
                 } else {
                     walk(&child, area, out, chrome);
@@ -429,6 +452,12 @@ pub(crate) struct AreaIvars {
 }
 
 define_class!(
+    #[unsafe(super(UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    pub(crate) struct SelectionHandle;
+);
+
+define_class!(
     /// The selection of one area: its model, gestures, handles and menu,
     /// and the responder its Copy and Select All go to.
     #[unsafe(super(UIView, UIResponder, NSObject))]
@@ -519,7 +548,15 @@ define_class!(
             let (text, html) = {
                 let texts = self.ivars().texts.borrow();
                 let model = self.ivars().model.borrow();
-                (model.text(&*texts), model.html(&*texts))
+                // The engine makes it when some of the area's texts have no
+                // view (`EngineControl::selection_copy`).
+                let mounted = || (model.text(&*texts), model.html(&*texts));
+                match &*self.ivars().control.borrow() {
+                    Some(control) => {
+                        control.selection_copy(self.ivars().id.get(), &model, mounted)
+                    }
+                    None => mounted(),
+                }
             };
             // Bold, italic and links go as HTML too, for rich text editors.
             match html {
@@ -1550,7 +1587,12 @@ impl AreaResponder {
             let new = || {
                 UIView::initWithFrame(UIView::alloc(mtm), CGRect::new(CGPoint::ZERO, CGSize::ZERO))
             };
-            let (view, stem, knob) = (new(), new(), new());
+            let handle = SelectionHandle::alloc(mtm).set_ivars(());
+            // SAFETY: UIView's designated initializer.
+            let handle: Retained<SelectionHandle> = unsafe {
+                msg_send![super(handle), initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO)]
+            };
+            let (view, stem, knob) = (Retained::into_super(handle), new(), new());
             stem.setUserInteractionEnabled(false);
             knob.setUserInteractionEnabled(false);
             knob.layer().setCornerRadius(KNOB / 2.0);

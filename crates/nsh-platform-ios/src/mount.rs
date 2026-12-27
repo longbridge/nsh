@@ -521,6 +521,40 @@ fn set_pan(view: &UIView, shift: CGFloat, motion: KeyboardMotion, mtm: MainThrea
     });
 }
 
+/// `rect` with the margin an input, or its caret, keeps from the keyboard.
+fn with_keyboard_margin(rect: CGRect) -> CGRect {
+    let margin = 12.0;
+    CGRect::new(
+        CGPoint::new(rect.origin.x, rect.origin.y - margin),
+        CGSize::new(rect.size.width, rect.size.height + 2.0 * margin),
+    )
+}
+
+/// The part of `caret`, where it is in the text of `input`, that the box of
+/// the input shows, in the coordinates of [`Input::view`]. None where the
+/// input has scrolled the caret away, and for an editor's sink, whose editor
+/// scrolls to the caret it draws.
+fn shown_caret(input: &Input, caret: CGRect) -> Option<CGRect> {
+    if input.is_sink() {
+        return None;
+    }
+    let editor = input.editor_view();
+    let caret = editor.convertRect_toView(caret, Some(input.view()));
+    let shown = editor.frame();
+    let top = caret.origin.y.max(shown.origin.y);
+    let bottom = (caret.origin.y + caret.size.height).min(shown.origin.y + shown.size.height);
+    // A line wider than its input scrolls to the caret only after the caret
+    // moved past the edge.
+    let right = shown.origin.x + shown.size.width - caret.size.width;
+    let left = caret.origin.x.min(right).max(shown.origin.x);
+    (top < bottom).then(|| {
+        CGRect::new(
+            CGPoint::new(left, top),
+            CGSize::new(caret.size.width, bottom - top),
+        )
+    })
+}
+
 /// Sets the bottom inset of `scroll`'s content to `bottom` and of its
 /// vertical indicator to `indicator` (the app's own insets plus the room
 /// kept for the keyboard), and scrolls `reveal` (a rectangle in its
@@ -801,7 +835,7 @@ pub(crate) struct Mounter {
     image_scale: CGFloat,
     target: Retained<EventTarget>,
     animator: Animator,
-    images: ImageLoader,
+    pub(crate) images: ImageLoader,
     /// `OffscreenCanvas` renders waiting for their images.
     offscreen: crate::canvas::Offscreen,
     notification_icons: crate::image::NotificationIcons,
@@ -817,6 +851,11 @@ pub(crate) struct Mounter {
     mac_idiom: bool,
     /// The focused input.
     focused: Option<NodeId>,
+    /// Where the focused input's caret was in its text when the scroll view
+    /// around it last followed the caret ([`Mounter::follow_caret`]).
+    followed_caret: Cell<Option<(NodeId, CGRect)>>,
+    /// The size of the focused input after the last batch.
+    focused_size: Cell<Option<(NodeId, CGSize)>>,
     /// Height of the software keyboard over the surface.
     keyboard: f32,
     /// How the keyboard last moved (`LayoutCurve::Keyboard`).
@@ -849,6 +888,9 @@ pub(crate) struct Mounter {
     batch_motion: f64,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
+    /// Those of them placed without an animation, where a move the batch
+    /// gives them starts: a shared element at its pair's frame.
+    placed: Vec<NodeId>,
     /// The inputs whose value from JS the current batch dropped as stale:
     /// a selection JS set with it in the batch is stale too (its offsets
     /// are for the text JS had, not for what the user typed since).
@@ -1049,6 +1091,8 @@ impl Mounter {
             mac_idiom: UIDevice::currentDevice(mtm).userInterfaceIdiom()
                 == UIUserInterfaceIdiom::Mac,
             focused: None,
+            followed_caret: Cell::new(None),
+            focused_size: Cell::new(None),
             keyboard: 0.0,
             keyboard_motion: KeyboardMotion {
                 start: f64::NEG_INFINITY,
@@ -1063,6 +1107,7 @@ impl Mounter {
             follow_runs: Cell::new(0),
             batch_motion: 0.0,
             created: Vec::new(),
+            placed: Vec::new(),
             stale_values: Vec::new(),
             leaving: Vec::new(),
             leaving_run: 0,
@@ -1168,6 +1213,7 @@ impl Mounter {
         self.frame_content = None;
         self.carried.clear();
         self.created.clear();
+        self.placed.clear();
         self.stale_values.clear();
         self.finish_navigation();
         self.batch_motion = 0.0;
@@ -1378,8 +1424,11 @@ impl Mounter {
         }
     }
 
-    /// Reports the focused input's caret if the batch moved it (the input
-    /// was laid out again: its text wraps elsewhere).
+    /// What the batch did to the focused input's caret: an input of another
+    /// size (it grew with its text) has it brought back into view, and
+    /// `onCaretMove` hears where the layout put it. A caret the user moves
+    /// comes through [`EventTarget::caret_moved`]; every batch comes here, so
+    /// one that leaves the input as it is asks the text system nothing.
     fn focused_caret_moved(&self) {
         let Some(id) = self.focused else { return };
         let Some(Slot {
@@ -1390,16 +1439,57 @@ impl Mounter {
         else {
             return;
         };
-        if !events.contains(EventKind::CaretMove) {
+        let view = input.editor_view();
+        let size = Some((id, view.bounds().size));
+        let resized = self.focused_size.replace(size) != size;
+        let listens = events.contains(EventKind::CaretMove);
+        if !resized && !listens {
             return;
         }
-        let view = input.editor_view();
         view.layoutIfNeeded();
-        let Some(caret) = crate::input::caret(view) else {
+        if resized {
+            self.follow_caret(id, true);
+        }
+        if listens
+            && let Some(caret) = crate::input::caret(view)
+            && crate::input::caret_changed(view, caret)
+        {
+            self.input_event(id, EventKind::CaretMove, EventPayload::caret(caret));
+        }
+    }
+
+    /// Scrolls the scroll view around the focused input `id`, if any, to
+    /// the caret when it moved in the text (the user typed or put it
+    /// elsewhere) or the input was `resized` (it grew with its text). A
+    /// text area scrolls to its caret itself, but one as tall as its text
+    /// has nothing to scroll. A text area that scrolls only shows its text,
+    /// and the caret with it, elsewhere: the page stays.
+    pub(crate) fn follow_caret(&self, id: NodeId, resized: bool) {
+        if self.focused != Some(id) {
+            return;
+        }
+        let (Some(Native::Input(input)), Some((_, scroll))) =
+            (self.slot(id).map(|s| &s.native), self.scroll_around(id))
+        else {
             return;
         };
-        if crate::input::caret_changed(view, caret) {
-            self.input_event(id, EventKind::CaretMove, EventPayload::caret(caret));
+        let editor = input.editor_view();
+        if crate::input::selects_text(editor) {
+            // Either end may be the one that moves, so the page stays. It
+            // follows the caret this collapses to, wherever that is.
+            self.followed_caret.set(None);
+            return;
+        }
+        let Some(caret) = crate::input::caret_in_text(editor) else {
+            return;
+        };
+        let Some(shown) = shown_caret(input, caret) else {
+            return;
+        };
+        let followed = Some((id, caret));
+        if self.followed_caret.replace(followed) != followed || resized {
+            let shown = input.view().convertRect_toView(shown, Some(&scroll));
+            scroll.scrollRectToVisible_animated(with_keyboard_margin(shown), false);
         }
     }
 
@@ -1897,13 +1987,16 @@ impl Mounter {
                 // A shared element's move clips its children, and may scale
                 // them, until it ends; any other frame ends that.
                 let update = self.layout_animation.and_then(|a| a.update);
+                if update.is_none() && self.created.contains(&id) {
+                    self.placed.push(id);
+                }
                 let followed = self.follow_content(id, content, update.is_some());
                 if let Some(s) = self.slot(id) {
                     let view = s.native.view();
                     let from = view.bounds().size;
                     let moves = match update {
                         // Views that already had a frame move; new ones appear.
-                        Some(t) if !self.created.contains(&id) && from != CGSize::ZERO => {
+                        Some(t) if !self.appears(id) && from != CGSize::ZERO => {
                             let target = view.retain();
                             // A shared element's content follows the move
                             // until it ends ([`Mounter::content_followed`]).
@@ -2045,7 +2138,12 @@ impl Mounter {
             MountItem::Events { id, events } => self.set_events(id, events),
             MountItem::Appearance { appearance } => {
                 if let Some(root) = self.slot(nsh_core::ROOT_ID) {
-                    crate::system::set_appearance(appearance, root.native.view());
+                    let view = root.native.view();
+                    let apply = || crate::system::set_appearance(appearance, view);
+                    match view.downcast_ref::<crate::surface::RootView>() {
+                        Some(root) => root.with_app_appearance(apply),
+                        None => apply(),
+                    }
                 }
             }
             MountItem::LayoutDirection { rtl } => {
@@ -2649,7 +2747,7 @@ impl Mounter {
             (Command::WebViewRequest(request), Native::Web(web)) => web.web_request(&request),
             (Command::Seek(seconds), Native::Video(video)) => video.seek(seconds),
             (Command::Focus | Command::FocusInPlace, Native::Input(input)) => {
-                input.editor_view().becomeFirstResponder();
+                crate::input::take_asked_focus(input.editor_view());
                 crate::keyboard::request_focus(input.editor_view());
             }
             (Command::Blur, Native::Input(input)) => {
@@ -3355,11 +3453,16 @@ impl Mounter {
             }) => {
                 let editor = input.editor_view();
                 let rect = editor.convertRect_toView(editor.bounds(), Some(&scroll));
-                let margin = 12.0;
-                Some(CGRect::new(
-                    CGPoint::new(rect.origin.x, rect.origin.y - margin),
-                    CGSize::new(rect.size.width, rect.size.height + 2.0 * margin),
-                ))
+                let rect = with_keyboard_margin(rect);
+                let insets = scroll.adjustedContentInset();
+                let kept = insets.top + insets.bottom - scroll.contentInset().bottom;
+                let room = frame.size.height - kept - base - covered;
+                // One taller than what the keyboard leaves shows its caret.
+                let caret = (rect.size.height > room && !crate::input::selects_text(editor))
+                    .then(|| shown_caret(input, crate::input::caret_in_text(editor)?))
+                    .flatten()
+                    .map(|caret| input.view().convertRect_toView(caret, Some(&scroll)));
+                Some(caret.map_or(rect, with_keyboard_margin))
             }
             _ => None,
         };
@@ -4068,6 +4171,7 @@ impl Mounter {
                 EventPayload::FileDropAt {
                     uris,
                     page_position,
+                    modifiers: Default::default(),
                 },
             );
         }
@@ -5481,6 +5585,20 @@ impl Mounter {
         }
     }
 
+    /// Takes the app's alerts and modals off the screen, at once: UIKit
+    /// presents them, so they would stay over what comes after the app.
+    pub(crate) fn close_modals(&mut self) {
+        crate::system::close_dialogs(&self.dialogs);
+        let mut modals: Vec<NodeId> = self.modal_attached.iter().map(|&(id, _)| id).collect();
+        // The lowest first: it takes the ones above it along.
+        modals.sort_by_cached_key(|&id| self.modal(id).map_or(0, ModalHost::depth));
+        for id in modals {
+            if let Some(modal) = self.modal_mut(id) {
+                modal.dismiss(true, || {});
+            }
+        }
+    }
+
     fn modal_mut(&mut self, id: NodeId) -> Option<&mut ModalHost> {
         match self.slot_mut(id) {
             Some(Slot {
@@ -6439,6 +6557,9 @@ impl Mounter {
         let Some(s) = self.slot_mut(id) else { return };
         s.key_capture = props.key_capture.clone();
         s.disabled = props.accessibility.state.disabled;
+        if let Native::Input(input) = &s.native {
+            input.set_disabled(props.disabled);
+        }
         s.key_parent = props.key_parent;
         s.long_press_delay = props.long_press_delay;
         s.pan_scroll_handoff = props.pan_scroll_handoff;
@@ -7165,6 +7286,12 @@ impl Mounter {
         }
     }
 
+    /// Whether an animated frame puts view `id` in its place at once: it is
+    /// new in this batch, and the core did not place it where a move starts.
+    fn appears(&self, id: NodeId) -> bool {
+        self.created.contains(&id) && !self.placed.contains(&id)
+    }
+
     /// Fades or grows in the views a layout animation created.
     fn animate_appearing(&mut self, animation: &LayoutAnimation) {
         let Some(t) = animation.create else { return };
@@ -7212,11 +7339,11 @@ impl Mounter {
         content: Option<(NodeId, nsh_core::SharedResize, nsh_core::Size<Points>)>,
         animates: bool,
     ) -> Option<(nsh_core::SharedResize, nsh_core::Size<Points>, u64)> {
-        let created = self.created.contains(&id);
+        let appears = self.appears(id);
         let s = self.views.get_mut(id as usize)?;
         let view = s.native.view();
         // As the frame handler decides that the view moves.
-        let moves = animates && !created && view.bounds().size != CGSize::ZERO;
+        let moves = animates && !appears && view.bounds().size != CGSize::ZERO;
         let followed = content.filter(|_| moves).map(|(_, resize, size)| {
             let run = self.follow_runs.get().wrapping_add(1);
             self.follow_runs.set(run);

@@ -5,11 +5,15 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.graphics.Color;
+import android.os.Bundle;
+import android.os.SystemClock;
 import android.text.format.DateUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.widget.ImageButton;
 import android.widget.ImageView;
@@ -28,6 +32,8 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
     /** How long they show after the last touch, and how far the buttons jump: `MediaController`'s. */
     private static final int TIMEOUT = 3000, REWIND = 5000, FORWARD = 15000;
     private static final int STEPS = 1000;
+    /** How long after a screen reader's step the seek bar may send its event (before API 30 it sends it later). */
+    private static final int STEPPED = 500;
 
     private final MediaController.MediaPlayerControl player;
     private final AccessibilityManager accessibility;
@@ -36,10 +42,15 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
     private final TextView time, duration;
     private final SeekBar seek;
     private boolean dragging;
+    /** The seek bar follows the player: nothing the user did. */
+    private boolean following;
+    /** When a screen reader or a key last moved the seek bar. */
+    private long steppedAt = -STEPPED;
     /** What the play / pause button shows, so an update that changes nothing sets nothing. */
     private boolean playing;
     private final Runnable hide = this::hide;
     private final Runnable tick = this::tick;
+    private final AccessibilityManager.TouchExplorationStateChangeListener exploring = this::exploring;
 
     VideoControls(Context context, MediaController.MediaPlayerControl player) {
         super(context);
@@ -71,6 +82,8 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
         seek.setProgressTintList(white);
         seek.setProgressBackgroundTintList(white);
         seek.setOnSeekBarChangeListener(this);
+        seek.setAccessibilityDelegate(quiet);
+        seek.setOnKeyListener(this::stepping);
         times.addView(seek, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
         duration = label(times);
         addView(times, new LayoutParams(LayoutParams.MATCH_PARENT, dp(32)));
@@ -103,6 +116,7 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
         TextView t = new TextView(getContext());
         t.setTextColor(Color.WHITE);
         t.setTextSize(12);
+        t.setAccessibilityDelegate(QUIET_TEXT);
         row.addView(t, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         return t;
     }
@@ -150,6 +164,28 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
         setVisibility(GONE);
     }
 
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        accessibility.addTouchExplorationStateChangeListener(exploring);
+        exploring(accessibility.isTouchExplorationEnabled());
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        accessibility.removeTouchExplorationStateChangeListener(exploring);
+        super.onDetachedFromWindow();
+    }
+
+    /**
+     * A screen reader has the controls up from the start: a video without a label is no stop of its own, so there would
+     * be nothing to tap for them.
+     */
+    private void exploring(boolean on) {
+        if (on) show();
+        else if (isShowing()) stay();
+    }
+
     /** Shows it for as long as from a first touch. With a screen reader on it stays: finding a button takes longer. */
     private void stay() {
         removeCallbacks(hide);
@@ -171,10 +207,57 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
         if (!dragging) {
             int position = player.getCurrentPosition();
             time.setText(DateUtils.formatElapsedTime(position / 1000));
+            following = true;
             seek.setProgress(length > 0 ? (int) ((long) position * STEPS / length) : 0);
+            following = false;
         }
         removeCallbacks(tick);
         if (playing) postDelayed(tick, 250);
+    }
+
+    /**
+     * Has a screen reader say where the seek bar goes only when its user moves it. While the video plays the bar moves
+     * four times a second, and TalkBack on it would talk over the video without a pause.
+     */
+    private final AccessibilityDelegate quiet = new AccessibilityDelegate() {
+        @Override
+        public boolean performAccessibilityAction(View host, int action, Bundle args) {
+            steppedAt = SystemClock.uptimeMillis();
+            return super.performAccessibilityAction(host, action, args);
+        }
+
+        @Override
+        public void sendAccessibilityEventUnchecked(View host, AccessibilityEvent event) {
+            boolean moved = dragging || (!following && SystemClock.uptimeMillis() - steppedAt < STEPPED);
+            if (!moved) {
+                if (event.getEventType() == AccessibilityEvent.TYPE_VIEW_SELECTED) return;
+                refreshOnly(event);
+            }
+            super.sendAccessibilityEventUnchecked(host, event);
+        }
+    };
+
+    /** Notes an arrow key before the seek bar takes it: the bar sends its event before it calls its listener. */
+    private boolean stepping(View bar, int key, KeyEvent event) {
+        if (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            steppedAt = SystemClock.uptimeMillis();
+        }
+        return false;
+    }
+
+    /** The same for the time, whose text changes every second. */
+    private static final AccessibilityDelegate QUIET_TEXT = new AccessibilityDelegate() {
+        @Override
+        public void sendAccessibilityEventUnchecked(View host, AccessibilityEvent event) {
+            refreshOnly(event);
+            super.sendAccessibilityEventUnchecked(host, event);
+        }
+    };
+
+    /** Has services read the view of a content change again, and say nothing. */
+    private static void refreshOnly(AccessibilityEvent event) {
+        if (event.getEventType() != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return;
+        event.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED);
     }
 
     private void tick() {

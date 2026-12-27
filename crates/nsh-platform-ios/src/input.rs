@@ -16,6 +16,7 @@ use nsh_core::{
     ReturnKeyType, SubmitBehavior, TextAlign,
     element::PropEnum,
     geometry::{point, px, size},
+    platform::Os,
     text_edit::clip_chars,
 };
 use nsh_engine::EngineControl;
@@ -106,6 +107,10 @@ pub(crate) struct InputIvars {
     /// `autoFocus` was asked for while the view had no window, where UIKit
     /// answers `false` to `becomeFirstResponder`: taken once it is in one.
     focus_when_shown: Cell<bool>,
+    /// The input is `disabled` ([`refuses_focus`]).
+    disabled: Cell<bool>,
+    /// The core is giving the input the focus ([`take_asked_focus`]).
+    focus_asked: Cell<bool>,
     /// The text area's focus as last reported ([`Area::set_focus`]).
     /// UIKit calls the delegate's did-begin / did-end-editing only for an
     /// editable text view, so a read-only one reports its own focus; with
@@ -182,6 +187,8 @@ impl Default for InputIvars {
             select_on_focus: Cell::new(false),
             focus_selected: Cell::new(None),
             focus_when_shown: Cell::new(false),
+            disabled: Cell::new(false),
+            focus_asked: Cell::new(false),
             focus_reported: Cell::new(false),
             editable_changing: Cell::new(false),
             resize: Cell::new(None),
@@ -448,13 +455,24 @@ define_class!(
             }
         }
 
-        /// UIKit's focus engine passes over an input inside a `disabled`
-        /// view, as Tab does ([`crate::keyboard::in_disabled_subtree`]).
+        /// A tap on a disabled input moves no focus ([`refuses_focus`]).
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let native: bool = unsafe { msg_send![super(self), canBecomeFirstResponder] };
+            native && !refuses_focus(self.as_ref())
+        }
+
+        /// UIKit's focus engine passes over a disabled input and one inside
+        /// a `disabled` view, as Tab does ([`refuses_focus`],
+        /// [`crate::keyboard::in_disabled_subtree`]).
         #[unsafe(method(canBecomeFocused))]
         fn can_become_focused(&self) -> bool {
             // SAFETY: calling the superclass implementation.
             let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
-            native && !crate::keyboard::in_disabled_subtree(self.as_ref())
+            native
+                && !refuses_focus(self.as_ref())
+                && !crate::keyboard::in_disabled_subtree(self.as_ref())
         }
 
         #[unsafe(method(didMoveToWindow))]
@@ -1217,13 +1235,24 @@ define_class!(
             }
         }
 
-        /// UIKit's focus engine passes over an input inside a `disabled`
-        /// view, as Tab does ([`crate::keyboard::in_disabled_subtree`]).
+        /// A tap on a disabled input moves no focus ([`refuses_focus`]).
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let native: bool = unsafe { msg_send![super(self), canBecomeFirstResponder] };
+            native && !refuses_focus(self.as_ref())
+        }
+
+        /// UIKit's focus engine passes over a disabled input and one inside
+        /// a `disabled` view, as Tab does ([`refuses_focus`],
+        /// [`crate::keyboard::in_disabled_subtree`]).
         #[unsafe(method(canBecomeFocused))]
         fn can_become_focused(&self) -> bool {
             // SAFETY: calling the superclass implementation.
             let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
-            native && !crate::keyboard::in_disabled_subtree(self.as_ref())
+            native
+                && !refuses_focus(self.as_ref())
+                && !crate::keyboard::in_disabled_subtree(self.as_ref())
         }
 
         /// A read-only text area can take the focus (its text is still
@@ -1546,6 +1575,41 @@ fn ivars_of(view: &UIView) -> Option<&InputIvars> {
         .or_else(|| view.downcast_ref::<Area>().map(|a| a.ivars()))
 }
 
+/// Whether input view `view` refuses the focus a tap or a key would give it:
+/// its input is disabled, or a view around it is. The core blurs one that
+/// has the focus as it turns disabled, but UIKit would still give it to one
+/// tapped later: the app would hear a focus and a blur, and an [`Area`]'s
+/// caret would move.
+fn refuses_focus(view: &UIView) -> bool {
+    let Some(ivars) = ivars_of(view) else {
+        return false;
+    };
+    if ivars.focus_asked.get() {
+        return false;
+    }
+    let mut around = view.superview();
+    while let Some(v) = around {
+        if v.downcast_ref::<crate::native_view::NshView>()
+            .is_some_and(|v| v.disabled())
+        {
+            return true;
+        }
+        around = v.superview();
+    }
+    ivars.disabled.get()
+}
+
+/// Gives `view` the focus the core asks for (`focus()`, `autoFocus`). The
+/// core asks for none on an input that is disabled as the update ends; in
+/// the middle of its batch the view around it may not be enabled yet
+/// ([`refuses_focus`]).
+pub(crate) fn take_asked_focus(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    ivars.focus_asked.set(true);
+    view.becomeFirstResponder();
+    ivars.focus_asked.set(false);
+}
+
 /// Takes the focus `autoFocus` asks for. UIKit answers `false` to
 /// `becomeFirstResponder` for a view that has no window yet, and that answer
 /// used to be dropped: an input mounted together with the container it arrives
@@ -1556,7 +1620,7 @@ fn auto_focus_now(view: &UIView) {
     let Some(ivars) = ivars_of(view) else { return };
     if view.window().is_some() {
         ivars.focus_when_shown.set(false);
-        view.becomeFirstResponder();
+        take_asked_focus(view);
     } else {
         ivars.focus_when_shown.set(true);
     }
@@ -1568,7 +1632,7 @@ fn take_owed_focus(view: &UIView) {
     let Some(ivars) = ivars_of(view) else { return };
     if ivars.focus_when_shown.get() && view.window().is_some() {
         ivars.focus_when_shown.set(false);
-        view.becomeFirstResponder();
+        take_asked_focus(view);
     }
 }
 
@@ -2165,6 +2229,11 @@ pub(crate) fn selection(view: &UIView) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether text of an input view is selected, rather than a caret in it.
+pub(crate) fn selects_text(view: &UIView) -> bool {
+    selection(view).is_none_or(|(start, end)| start != end)
+}
+
 /// Whether an input view's text is selected, all of it.
 fn selects_all(view: &UIView) -> bool {
     // SAFETY: UITextField and UITextView adopt UITextInput.
@@ -2176,16 +2245,22 @@ fn selects_all(view: &UIView) -> bool {
     length > 0 && selection(view) == Some((0, length as u32))
 }
 
+/// The caret at the end of the selection of an input view, in the view's own
+/// coordinates: where it is in the text, however far that is scrolled.
+pub(crate) fn caret_in_text(view: &UIView) -> Option<CGRect> {
+    // SAFETY: UITextField and UITextView adopt UITextInput; both input
+    // classes answer `nshCaretRectForPosition:`.
+    unsafe {
+        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
+        let end: Retained<AnyObject> = msg_send![&range?, end];
+        Some(msg_send![view, nshCaretRectForPosition: &*end])
+    }
+}
+
 /// The caret at the end of the selection of an input view, in the input's
 /// coordinates (its container), drawn or not.
 pub(crate) fn caret(view: &UIView) -> Option<Bounds<Points>> {
-    // SAFETY: UITextField and UITextView adopt UITextInput; both input
-    // classes answer `nshCaretRectForPosition:`.
-    let rect: CGRect = unsafe {
-        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
-        let end: Retained<AnyObject> = msg_send![&range?, end];
-        msg_send![view, nshCaretRectForPosition: &*end]
-    };
+    let rect = caret_in_text(view)?;
     let rect = match view.superview() {
         Some(container) => view.convertRect_toView(rect, Some(&container)),
         None => rect,
@@ -2614,7 +2689,12 @@ impl Input {
 
     /// Selects `start..end` of the text.
     pub(crate) fn select(&self, start: u32, end: u32) {
-        set_selection(self.editor_view(), start, end);
+        // A queued replacement can race the start of composition. Moving the
+        // caret would disturb the IME even though insert_text rejects the edit.
+        let view = self.editor_view();
+        if marked_text(view).is_none() {
+            set_selection(view, start, end);
+        }
     }
 
     /// Puts the caret where a tap at `at` (the input's coordinates) would
@@ -2646,6 +2726,13 @@ impl Input {
         }
     }
 
+    /// Whether the input is `disabled` ([`refuses_focus`]).
+    pub(crate) fn set_disabled(&self, disabled: bool) {
+        if let Some(ivars) = ivars_of(self.editor_view()) {
+            ivars.disabled.set(disabled);
+        }
+    }
+
     /// Applies a configuration; switching `multiline` swaps the editor.
     pub(crate) fn configure(
         &mut self,
@@ -2669,6 +2756,7 @@ impl Input {
             let help = ivars_of(self.editor_view())
                 .map(|i| i.help.take())
                 .unwrap_or_default();
+            let disabled = ivars_of(self.editor_view()).is_some_and(|i| i.disabled.get());
             self.editor_view().removeFromSuperview();
             self.editor = if config.multiline {
                 Editor::Area {
@@ -2689,6 +2777,7 @@ impl Input {
             if let Some(ivars) = ivars_of(self.editor_view()) {
                 ivars.sink_text.replace(sink_text);
                 ivars.help.replace(help);
+                ivars.disabled.set(disabled);
             }
             self.set_text(&text);
             self.set_content(self.content);
@@ -3107,6 +3196,11 @@ impl Input {
         }
     }
 
+    /// Whether the input is another view's sink ([`is_sink`]).
+    pub(crate) fn is_sink(&self) -> bool {
+        self.config.as_ref().is_some_and(is_sink)
+    }
+
     /// What return does (`submitBehavior`, resolved by the core).
     pub(crate) fn submit(&self) -> SubmitBehavior {
         self.config
@@ -3184,14 +3278,14 @@ fn traits(view: &AnyObject, config: &InputConfig) {
     // underlines and inline predictions (iOS 17) would show at the sink
     // instead, on top of the editor's text.
     let sink = is_sink(config);
-    let (spelling, predictions) = if sink {
-        (UITextSpellCheckingType::No, UITextInlinePredictionType::No)
-    } else {
-        (
-            UITextSpellCheckingType::Default,
-            UITextInlinePredictionType::Default,
-        )
-    };
+    let (spelling, predictions) = (
+        spell_checking_type(config, sink),
+        if sink {
+            UITextInlinePredictionType::No
+        } else {
+            UITextInlinePredictionType::Default
+        },
+    );
     // SAFETY: UITextField and UITextView adopt UITextInputTraits; each
     // setter takes the NSInteger-backed enum (BOOL, or string) passed here;
     // `inlinePredictionType`, new in iOS 17, only where the view has it.
@@ -3212,6 +3306,18 @@ fn traits(view: &AnyObject, config: &InputConfig) {
         let content_type =
             content_type(config.auto_fill).map_or(std::ptr::null(), |t| t as *const NSString);
         send(view, sel!(setTextContentType:), content_type);
+    }
+}
+
+/// Unset leaves the choice to UIKit, which underlines nothing while
+/// autocorrection is off (seen on iOS 26.5).
+fn spell_checking_type(config: &InputConfig, sink: bool) -> UITextSpellCheckingType {
+    if sink || !config.checks_spelling(Os::Ios) {
+        UITextSpellCheckingType::No
+    } else if config.spell_check.is_some() {
+        UITextSpellCheckingType::Yes
+    } else {
+        UITextSpellCheckingType::Default
     }
 }
 
@@ -3855,6 +3961,7 @@ fn keyboard_traits_changed(old: &InputConfig, new: &InputConfig) -> bool {
         || old.return_key != new.return_key
         || old.auto_capitalize != new.auto_capitalize
         || old.auto_correct != new.auto_correct
+        || old.spell_check != new.spell_check
         || old.auto_fill != new.auto_fill
         || is_sink(old) != is_sink(new)
 }
@@ -3926,18 +4033,61 @@ mod tests {
         assert!(!is_sink(&c));
     }
 
+    #[test]
+    fn spell_checking_type_follows_config_and_sink() {
+        let mut config = InputConfig::default();
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::Default
+        );
+        assert_eq!(
+            spell_checking_type(&config, true),
+            UITextSpellCheckingType::No,
+            "a sink's spelling belongs to its editor"
+        );
+        config.auto_correct = false;
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::Default,
+            "unset keeps iOS's default spelling even with autoCorrect off"
+        );
+        config.spell_check = Some(true);
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::Yes
+        );
+        config.spell_check = Some(false);
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::No
+        );
+        config.spell_check = Some(true);
+        config.secure = true;
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::No
+        );
+        config.secure = false;
+        config.auto_fill = AutoFill::Password;
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::No
+        );
+    }
+
     /// A focused input's keyboard is reloaded for what it shows (a
     /// RichEditor's sink entering a code block turns its corrections and
     /// capitals off), not for every new configuration.
     #[test]
     fn only_a_change_the_keyboard_shows_reloads_it() {
         let old = InputConfig::default();
-        let changes: [fn(&mut InputConfig); 7] = [
+        let changes: [fn(&mut InputConfig); 8] = [
             |c| c.keyboard = KeyboardType::Email,
             |c| c.keyboard_appearance = KeyboardAppearance::Dark,
             |c| c.return_key = ReturnKeyType::Send,
             |c| c.auto_capitalize = AutoCapitalize::None,
             |c| c.auto_correct = !c.auto_correct,
+            |c| c.spell_check = Some(false),
             |c| c.auto_fill = AutoFill::Email,
             |c| {
                 c.caret_hidden = true;

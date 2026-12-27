@@ -1934,13 +1934,20 @@ pub fn after_render(f: impl FnOnce() + 'static) {
 
 /// Runs blocking `f` on the runtime's blocking threads (in a task: await
 /// its result; `tokio::task::spawn_blocking`), starting at once, whether
-/// called from a task, a render, an effect or a handler. Not in
-/// WebAssembly: code that should also run on the web uses the engine's
-/// services instead ([`fetch`], [`timer`]).
+/// called from a task, a render, an effect or a handler. `f` reads the
+/// host's values as its caller does (`engine_context`,
+/// [`crate::data_dir`]); they live until it returns, which can be after
+/// their engine stopped. Not in WebAssembly: code that should also run on
+/// the web uses the engine's services instead ([`fetch`], [`timer`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn blocking<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
 ) -> tokio::task::JoinHandle<R> {
+    let context = super::engine_context::current_context();
+    let f = move || {
+        let _context = context.as_ref().map(super::EngineContext::enter);
+        f()
+    };
     // Tasks are polled in the runtime's context; outside a task the
     // surface's runtime is the one they would be.
     match tokio::runtime::Handle::try_current() {
@@ -2114,6 +2121,13 @@ impl KeyBindingHandle {
         if let Some(keys) = self.keys.upgrade() {
             keys.borrow_mut().set_pass_through(self.id, pass_through);
         }
+    }
+
+    /// The key that fired this binding goes on to the next binding below it,
+    /// for a handler that turns out to have no use for it.
+    #[doc(hidden)]
+    pub fn pass_on(&self) {
+        act_if_running(Action::PassKey { binding: self.id });
     }
 }
 

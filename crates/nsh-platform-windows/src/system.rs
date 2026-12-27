@@ -14,8 +14,9 @@
 //!
 //! The environment follows, re-read on every `WM_SETTINGCHANGE` (and
 //! theme, color and DWM colorization changes, [`settings_changed`]):
-//! - the color scheme: the app's appearance (`nsh.json` `"appearance"`,
-//!   `setColorScheme`; [`set_appearance`]) when it forces one, else
+//! - the color scheme, whatever appearance the app forces over it
+//!   (`nsh.json` `"appearance"`, `setColorScheme`; [`set_appearance`]: the
+//!   core resolves it, and [`dark`] does for what this backend draws):
 //!   `AppsUseLightTheme` (Settings > Personalization > Colors), live;
 //! - the locale (`Intl`'s default): the user's regional format
 //!   (`GetUserDefaultLocaleName`), what number and date formats follow on
@@ -129,7 +130,8 @@ use windows::{
                 GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
             },
             Registry::{
-                HKEY, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW,
+                HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_ANY, RRF_RT_REG_BINARY,
+                RRF_RT_REG_DWORD, RegGetValueW,
             },
             SystemInformation::OSVERSIONINFOW,
             Threading::GetCurrentProcessId,
@@ -167,7 +169,7 @@ use crate::{
     input::{Cursor, KeyEvent, PointerKind},
     render::{DrawCx, rect_f},
     richedit::{self, Editor, LineMetrics, Props},
-    surface::Surface,
+    surface::{Next, Surface},
     view::{Hosted, ItemPointer, NshView},
 };
 
@@ -267,10 +269,12 @@ pub(crate) fn taskbar_dark() -> bool {
     ) != Some(1)
 }
 
-/// True when the surface draws in its dark appearance. The environment is
-/// kept current by this module, so drawing never reads the registry.
+/// True when the surface draws in its dark appearance: the app's, else the
+/// system's. The environment is kept current by this module, so drawing
+/// never reads the registry.
 pub(crate) fn dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == ColorScheme::Dark
+    let system = surface.environment.get().color_scheme;
+    surface.appearance.get().resolve(system) == ColorScheme::Dark
 }
 
 /// The color behind the app's views (the default theme's background).
@@ -335,8 +339,14 @@ pub(crate) fn environment_applied(surface: &Surface) {
 /// `MountItem::Appearance`: the app forces light or dark (or follows the
 /// system again).
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: Appearance) {
-    if surface.appearance.replace(appearance) != appearance {
+    let first = !surface.appearance_set.replace(true);
+    let changed = surface.appearance.replace(appearance) != appearance;
+    if changed || first {
         update(surface, settings());
+    }
+    if changed {
+        // What the backend draws follows it, though the system's stayed.
+        environment_applied(surface);
     }
 }
 
@@ -567,7 +577,12 @@ fn update(surface: &Surface, settings: Settings) {
     } else {
         ColorScheme::Light
     };
-    env.color_scheme = surface.appearance.get().resolve(system);
+    // The core resolves the appearance the app set over it.
+    env.color_scheme = if surface.appearance_set.get() {
+        system
+    } else {
+        surface.appearance.get().resolve(system)
+    };
     env.accent_color = ACCENT
         .with(Cell::get)
         .map(|(light, dark)| AdaptiveColor::new(light, dark));
@@ -830,8 +845,15 @@ fn accent(dark: bool) -> Color {
 /// Opens `url` with the app registered for its scheme (`ShellExecuteW`'s
 /// `open`): whether one took it. The URL passed `nsh_core::open_url`'s
 /// check, so it names no file or program to run: `ShellExecuteW` would
-/// run one given its path, which is why the check takes no `C:/…`.
+/// run one given its path, which is why the check takes no `C:/…`. It also
+/// tries what is no URL of a registered scheme as a name of the shell's, so
+/// only a scheme an app registered ([`is_url_scheme`]) reaches it.
 pub(crate) fn open_url(url: &str) -> bool {
+    let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+    if !is_url_scheme(scheme) {
+        log::debug!("windows: no app opens `{scheme}:` URLs");
+        return false;
+    }
     // SAFETY: plain call with valid NUL-terminated strings.
     let instance = unsafe {
         ShellExecuteW(
@@ -845,6 +867,26 @@ pub(crate) fn open_url(url: &str) -> bool {
     };
     // Above 32 is success; the rest are error codes.
     instance.0 as isize > 32
+}
+
+/// Whether an app, installed or packaged, registered `scheme` for its URLs:
+/// Windows marks the scheme's class with a value named `URL Protocol`.
+fn is_url_scheme(scheme: &str) -> bool {
+    // SAFETY: plain call with valid NUL-terminated strings; it only asks
+    // whether the value is there.
+    !scheme.is_empty()
+        && unsafe {
+            RegGetValueW(
+                HKEY_CLASSES_ROOT,
+                &HSTRING::from(scheme),
+                w!("URL Protocol"),
+                RRF_RT_ANY,
+                None,
+                None,
+                None,
+            )
+        }
+        .is_ok()
 }
 
 /// `Linking.openURL`: opens `url` on a thread of its own (a
@@ -893,7 +935,7 @@ fn clipboard_written(surface: &Rc<Surface>, written: bool) {
 }
 
 /// A command not addressed to a kind of view.
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
     match command {
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
         Command::SetClipboard(text) => {
@@ -964,7 +1006,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             *format,
         ),
         Command::OpenUrl { id, url } => open_url_later(surface, *id, url),
-        Command::Back => crate::navigation::default_back(surface),
+        Command::Back => crate::navigation::default_back(surface, id),
         Command::ExitApp => {
             // Closing destroys the window, whose handler stops the surface:
             // not while the surface is applying this batch, so the message
@@ -1352,9 +1394,9 @@ fn fade(surface: &Rc<Surface>, serial: u64, to: f32, secs: f64, remove: bool) {
     };
     let from = kind.opacity().get();
     let mut start = None;
-    surface.on_draw_frame(move |surface, now| {
+    surface.on_frame(move |surface, now| {
         let Some((_, kind)) = find(serial) else {
-            return false;
+            return Next::Done;
         };
         let t0 = *start.get_or_insert(now);
         let t = ((now - t0) / secs).clamp(0.0, 1.0) as f32;
@@ -1365,12 +1407,15 @@ fn fade(surface: &Rc<Surface>, serial: u64, to: f32, secs: f64, remove: bool) {
         }
         if t < 1.0 {
             // A newer fade took over (a dialog answered while fading in).
-            return !matches!(&kind, OverlayKind::Dialog(d) if d.closing.get() && !remove);
+            if matches!(&kind, OverlayKind::Dialog(d) if d.closing.get() && !remove) {
+                return Next::Done;
+            }
+            return Next::At(t0 + secs + 0.001);
         }
         if remove {
             drop_overlay(surface, serial);
         }
-        false
+        Next::Done
     });
 }
 
@@ -4595,7 +4640,7 @@ fn finalize_straight_bgra_dib_pixels(pixels: &mut [u8], row_bytes: usize) {
 /// Runs `f` with COM initialized on this thread when needed, balancing
 /// `CoUninitialize` after `f` returns (and its local COM objects drop) so
 /// caller threads never retain TLS COM objects or alter their COM apartment.
-fn with_com_mta<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_com_mta<T>(f: impl FnOnce() -> T) -> T {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     // SAFETY: initializes COM on this thread when needed; balanced below if
     // it succeeded (`S_OK` or `S_FALSE`), after all local COM objects drop.
@@ -5228,6 +5273,20 @@ pub(crate) fn clipboard_has_paste_payload(listens: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_registered_schemes_open() {
+        // Others depend on the apps installed: a CI image has no `mailto`.
+        for scheme in ["http", "HTTPS"] {
+            assert!(is_url_scheme(scheme), "{scheme}");
+        }
+        for scheme in ["", "shell", "calc.exe", "txtfile", "nsh-unregistered"] {
+            assert!(!is_url_scheme(scheme), "{scheme}");
+        }
+        // Windows shows its own "Get an app" dialog for this one, and says
+        // it opened.
+        assert!(!open_url("nsh-unregistered:x"));
+    }
 
     #[test]
     fn an_ending_session_puts_the_app_in_the_background() {
