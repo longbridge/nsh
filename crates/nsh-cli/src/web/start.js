@@ -23,7 +23,7 @@
 const app = JSON.parse(document.getElementById("nsh-app").textContent);
 const url = (path) => new URL(path, document.baseURI).href;
 for (const key of ["wasm", "glue", "code", "host"]) if (app[key]) app[key] = url(app[key]);
-for (const urls of [app.assets, app.data, app.chunks, app.imports]) for (const key in urls) urls[key] = url(urls[key]);
+for (const urls of [app.assets, app.data, app.chunks, app.imports, app.locales]) for (const key in urls) urls[key] = url(urls[key]);
 for (const name in app.sides) app.sides[name].url = url(app.sides[name].url);
 const status = document.getElementById("status");
 const fonts = new Map();
@@ -77,7 +77,43 @@ const loadFont = (font) => {
   return loads.get(font);
 };
 
+// The app's translations, a file per language (`app.locales`): the one it
+// shows in is there before it starts, another one is fetched when the app
+// first shows in it. The language `setLocale` chose is remembered, as the next
+// visit starts with it; before that it is the browser's.
+const localeKey = `nsh-locale:${app.id}`;
+const tables = {};
+const loadLocale = async (tag) => (tables[tag] = await (await get(app.locales[tag])).json());
+function firstLocale() {
+  const has = (tag) => {
+    for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (app.locales[tag]) return tag;
+  };
+  let chosen = null;
+  try { chosen = localStorage.getItem(localeKey); } catch { /* Storage is off. */ }
+  for (const tag of [chosen, ...navigator.languages]) {
+    if (!tag) continue;
+    let found = has(tag);
+    // `zh-CN` is `zh-Hans`, which its app chooses as it starts.
+    if (!found) try { found = has(new Intl.Locale(tag).maximize().toString()); } catch { /* Not a tag. */ }
+    if (found) return found;
+  }
+  return has("en");
+}
+const locales = app.locales && {
+  tables,
+  load: loadLocale,
+  chosen: (tag) => {
+    try {
+      if (tag === null) localStorage.removeItem(localeKey);
+      else localStorage.setItem(localeKey, tag);
+    } catch { /* Storage is off: the next visit starts with the browser's. */ }
+  },
+};
+
 try {
+  const locale = locales && firstLocale();
+  const texts = locale ? loadLocale(locale) : undefined;
+  texts?.catch(() => {});
   const { createPlayer } = await import(url(app.runtime));
   let host;
   const [loaded, hostModule] = await Promise.all([
@@ -88,6 +124,9 @@ try {
       assets: app.assets,
       data: app.data,
       sides: app.sides,
+      locales,
+      // nsh.json `web.lazyFonts`: downloaded when text first shows in them.
+      lazyFonts: app.lazyFonts,
       // A side module the head's script requested (the entry's).
       prefetched: (url) => (requested.has(url) ? take(url) : undefined),
       // nsh.json `web.history`; without it the player's default.
@@ -107,6 +146,7 @@ try {
       },
     }),
     app.host ? import(app.host) : null,
+    texts,
     ...app.fonts.map(loadFont),
     // The fonts of the chunks the entry imports statically.
     ...(app.entryChunks ?? []).flatMap(id => (app.chunkFonts[id] ?? []).map(loadFont)),

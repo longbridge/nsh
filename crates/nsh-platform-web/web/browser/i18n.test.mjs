@@ -7,7 +7,9 @@ import { createI18n } from "./i18n.js";
 
 /** `nsh/i18n` on a stand-in graph and environment; `calls` records what
  * reaches the engine. */
-function i18n(wake = () => {}) {
+function i18n(arg) {
+  const wake = typeof arg === "function" ? arg : () => {};
+  const apart = typeof arg === "function" ? undefined : arg;
   const calls = [];
   let locale = "en-US", languages = ["en-US"];
   const reactive = {
@@ -20,7 +22,11 @@ function i18n(wake = () => {}) {
   };
   const env = { api: { locale: () => locale, localeSettings: () => ({ languages }) },
     showLocale(tag) { locale = tag; languages = [tag, ...languages]; } };
-  const created = createI18n(reactive, (op, args) => { calls.push([op, ...args]); }, env, wake);
+  const created = createI18n(reactive, (op, args) => { calls.push([op, ...args]); }, env, wake, apart);
+  if (apart) {
+    created.setup(JSON.stringify({ locales: ["de", "en", "zh-Hans"] }));
+    return { ...created.api, calls, prefer(list) { languages = list; } };
+  }
   created.setup(JSON.stringify({ translations: {
     en: { hello: "Hello", greet: "Hello, %{name}!", "only.en": "English" },
     zh: { hello: "你好" },
@@ -47,6 +53,30 @@ test("text shows in the first preferred language the app has", () => {
   assert.equal(t("hello"), "妳好");
   prefer(["fr"]);
   assert.equal(t("hello"), "Hello");
+});
+
+test("a language kept apart loads when the app first shows in it", async () => {
+  const asked = [], chosen = [];
+  let arrive;
+  const { t, setLocale, availableLocales, calls } = i18n({
+    tables: { en: { hello: "Hello" } },
+    load: tag => { asked.push(tag); return new Promise(resolve => { arrive = resolve; }); },
+    chosen: tag => chosen.push(tag),
+  });
+  assert.deepEqual(JSON.parse(calls[0][1]).translations, { de: {}, en: { hello: "Hello" }, "zh-Hans": {} });
+  assert.deepEqual(availableLocales(), ["de", "en", "zh-Hans"]);
+  assert.equal(t("hello"), "Hello");
+  assert.deepEqual(asked, []);
+  setLocale("zh-Hans");
+  // The texts that showed stay until the new ones are here.
+  assert.equal(t("hello"), "Hello");
+  assert.deepEqual(asked, ["zh-Hans"]);
+  assert.deepEqual(chosen, ["zh-Hans"]);
+  arrive({ hello: "你好" });
+  await new Promise(resolve => setTimeout(resolve));
+  assert.equal(t("hello"), "你好");
+  assert.deepEqual(asked, ["zh-Hans"]);
+  assert.deepEqual(calls.at(-1), [409, JSON.stringify({ "zh-Hans": { hello: "你好" } })]);
 });
 
 test("setLocale checks its tag and tells the engine", () => {

@@ -343,6 +343,7 @@ pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildEr
         app: AppInfo::default(),
         asset_root_from: None,
         validate_output: false,
+        translations_apart: false,
         extension: None,
     })?;
     Ok(bundle.native_use)
@@ -380,6 +381,7 @@ fn compile_with(
         app,
         asset_root_from: None,
         validate_output: skip_bytecode,
+        translations_apart: skip_bytecode,
         extension: None,
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);

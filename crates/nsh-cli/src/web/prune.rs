@@ -29,6 +29,32 @@ pub(crate) fn exports(wasm: &[u8]) -> anyhow::Result<Vec<String>> {
     Ok(names)
 }
 
+/// The functions `wasm`'s `name` section names: `<index> <name>` lines, by
+/// index (`nsh package --symbols`).
+pub(crate) fn symbols(wasm: &[u8]) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload.context("the web runtime is not a WebAssembly module")?;
+        let Payload::CustomSection(custom) = &payload else {
+            continue;
+        };
+        let KnownCustom::Name(names) = custom.as_known() else {
+            continue;
+        };
+        for subsection in names {
+            if let wasmparser::Name::Function(functions) = subsection? {
+                for naming in functions {
+                    let naming = naming?;
+                    let _ = writeln!(out, "{} {}", naming.index, naming.name);
+                }
+            }
+        }
+    }
+    ensure!(!out.is_empty(), "the web runtime names no functions");
+    Ok(out)
+}
+
 /// `wasm` as it is, without the custom sections a linked runtime leaves
 /// out ([`dropped_custom`]): for the main module wasm-bindgen wrote
 /// (`web::link`), which has none of the linker's sections left to read.
@@ -1690,7 +1716,7 @@ pub(super) mod tests {
         assert_eq!(bodies, 4);
 
         let (customs, imports, exports) = outline(&split.main);
-        // What wasm-bindgen reads: the features, the globals' names.
+        // What wasm-bindgen reads: the features, the functions' and globals' names.
         assert_eq!(customs, ["target_features", "name"]);
         assert_eq!(
             imports,
@@ -1719,11 +1745,15 @@ pub(super) mod tests {
         }
         // `g`, `a` and the two forwarders.
         assert_eq!(bodies, 4);
-        // The functions' names are gone with their indices.
-        let mut globals = vec![7, 18, 1, 0];
-        put_uleb(&mut globals, 15);
-        globals.extend_from_slice(b"__stack_pointer");
-        assert_eq!(names.unwrap(), globals);
+        // The functions' names, by their new indices, then the globals'.
+        let mut expected = vec![1, 13, 4];
+        for (func, name) in [(2, b'h'), (3, b'k'), (4, b'g'), (5, b'a')] {
+            expected.extend([func, 1, name]);
+        }
+        expected.extend([7, 18, 1, 0]);
+        put_uleb(&mut expected, 15);
+        expected.extend_from_slice(b"__stack_pointer");
+        assert_eq!(names.unwrap(), expected);
         Validator::new().validate_all(&split.main).unwrap();
 
         // What wasm-bindgen writes must still have what the side module
