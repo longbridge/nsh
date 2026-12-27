@@ -991,6 +991,9 @@ browsers' touches into what phones report:
   way to scroll, the mouse has the wheel, the keyboard and the scroll bar. Its drags go to pans, the responder system
   and selectable text (`pointerDown` only takes touches and pens in zoomable views, which pan themselves; a press
   elsewhere has its `mousedown` prevented, so it selects no page text).
+- **Selection of fields** (`selectionChanged`): reported on `select`, `keyup` and `pointerup`, and before an edit
+  (`beforeinput`, `compositionstart`), so that the core hears where a text goes before the text: a click in a selected
+  text moves the caret after its `pointerup`, a key before its `keyup`.
 - **Presses on fields**: a field takes its own presses (the caret, a selection, the focus are the browser's), and so
   does its input's padding around it, which gives the field the focus (`mouseDown`); only an `Input` that listens to
   presses hears them, after the focus the press gives, and no view around it does, as on Linux and Windows

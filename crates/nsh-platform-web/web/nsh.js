@@ -10609,7 +10609,12 @@ class Player {
   }
 
   wireInput(el, field) {
-    field.addEventListener("beforeinput", (e) => this.beforeInput(field, e));
+    field.addEventListener("beforeinput", (e) => {
+      // Where the edit is made: a click moves the caret after its
+      // `pointerup`, a key before its `keyup`.
+      if (!field._composing) this.selectionChanged(el, field);
+      this.beforeInput(field, e);
+    });
     field.addEventListener("input", () => this.textChanged(el, field));
     field.addEventListener("scroll", () => this.inputScrolled(el, field), { passive: true });
     if (typeof ResizeObserver === "function") {
@@ -10620,6 +10625,7 @@ class Player {
     // and commits its text as typed (pinyin letters instead of the
     // characters chosen).
     field.addEventListener("compositionstart", (e) => {
+      this.selectionChanged(el, field);
       field._composing = true;
       this.fieldLimit(field);
       this.compositionChanged(el, field, e.data ?? "");
@@ -10800,6 +10806,8 @@ class Player {
     if (field.value === field._known) return;
     field._known = field.value;
     field._count++;
+    // The last selection reported was in the text before.
+    el._selection = null;
     this.event(el._id, "onChangeText", { text: field.value, count: field._count });
   }
 
@@ -10981,6 +10989,9 @@ class Player {
             text.charCodeAt(caret) >= 0xdc00 && text.charCodeAt(caret) <= 0xdfff) caret--;
         field.setSelectionRange(caret, caret);
         this.selectionChanged(el, field);
+      } else {
+        // The last selection reported was in the text before.
+        el._selection = null;
       }
       this.fieldLimit(field);
     }
