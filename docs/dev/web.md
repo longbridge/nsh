@@ -1438,7 +1438,12 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   its origin unless it is the player's own (which must not reach it either); the browser hides what such a page
   does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
   the frame again. Navigations inside a frame are not checked against the `webview` capability (the core checks the
-  source it is given).
+  source it is given). `focus()` on a web view that is no stop of Tab focuses the `<iframe>` (`focusPressable`): a page
+  of another origin cannot take the keyboard from the app on its own, and Chrome drops the page's focused element as
+  the focus leaves the frame, so the page puts its caret back in its window's `focus` event
+  (`crates/nsh-platform-web/tests/web-focus`, `--target web` only). A page still loading hears no focus the frame
+  has already, so the frame gives it up and takes it again as the page loads (`webLoaded`): after a `focus()` that
+  came first, and when a new source or `reload` replaces the page that had the keyboard.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source
