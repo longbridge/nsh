@@ -5261,13 +5261,14 @@ expect Add new 0-0
 # its text.
 tap id:select
 expect Selected: true new 0-0 alpha
-# A patch of two files: each under the app's header, told the file.
+# The second file comes from git diff --no-prefix. Its b/ is a directory.
+# Each file has its own header and collapses independently.
 expect File 0 a.ts modified +1 -1
-expect File 1 b.ts added +1 -0
+expect File 1 b/a.ts added +1 -0
 expect BETA
 # The files, and their changes counted across them.
 tap id:files
-expect Files: a.ts@0 b.ts@1 hunks 0:0 1:1
+expect Files: a.ts@0 b/a.ts@1 hunks 0:0 1:1
 # A line's file and its number in that file, from either side; none past the last.
 tap id:line-info
 expect Line info: 1:1 0:2 null
@@ -5276,6 +5277,7 @@ tap id:file-0
 expect Toggled: a.ts true
 expect File 0 a.ts modified +1 -1 collapsed
 absent BETA
+expect gamma
 tap id:file-0
 expect Toggled: a.ts false
 expect BETA

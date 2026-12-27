@@ -50,10 +50,10 @@ const FILES = `diff --git a/a.ts b/a.ts
  alpha
 -beta
 +BETA
-diff --git a/b.ts b/b.ts
+diff --git b/a.ts b/a.ts
 new file mode 100644
 --- /dev/null
-+++ b/b.ts
++++ b/a.ts
 @@ -0,0 +1 @@
 +gamma
 `;

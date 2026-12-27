@@ -61,7 +61,10 @@ and one separator, so a big text with few changes lays out in time proportional 
 
 `patch.rs` reads the files of a unified diff: `git diff` and `git format-patch` (renames, copies, modes, new,
 deleted and binary files; text before the first file, a commit message, is skipped) and `diff -u`. Errors name the
-patch's line. A `DiffView` shows every file of the patch: its hunks' lines only (`FilePatch::texts`), so nothing
+patch's line. Identical paths in a `diff --git` header mean Git omitted the prefixes (`--no-prefix`), so an
+`a/` or `b/` in the path names a directory. For renames and copies the extended headers give the repository
+paths directly, with or without `--no-prefix`.
+A `DiffView` shows every file of the patch: its hunks' lines only (`FilePatch::texts`), so nothing
 collapses, each hunk under a separator of its header (the text after the second `@@`, a function's name), and the
 lines numbered as in the files (each side's `numbers`). Each file's path decides its language when `language` is not
 set (`language` is every file's). A patch's texts are excerpts, so reverting and accepting hunks act only on

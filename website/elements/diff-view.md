@@ -94,6 +94,9 @@ const PATCH = `diff --git a/src/total.rs b/src/total.rs
 
 ## Files of a patch
 
+Use the paths from `files()` to address files. For a Git patch, `path` and `oldPath` omit Git's `a/` and `b/`
+prefixes. With `git diff --no-prefix`, a directory named `a` or `b` stays in the path.
+
 A patch of several files shows each file under a header row: by default its path (`old → new` when renamed), its
 added and deleted line counts, and `▾`, and a press on it collapses the file to its header (`▸`) or expands it.
 `renderFileHeader` draws the headers the app's way (and shows one above a patch of a single file too), told the file
