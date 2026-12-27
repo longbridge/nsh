@@ -166,6 +166,10 @@ const NATIVE_STOPS = "a[href], button, input, select, textarea, summary, [conten
  * `tabindex` of 0 or more among them are. */
 const TAB_STOPS = "[tabindex], input, textarea, select, button, [contenteditable]";
 
+/** The place of `el` in the core's tree order (`op_tord`), a sticky cell's
+ * for its track; undefined for an element that is no view's. */
+const treeOrder = (el) => (el._cell ?? el)._order;
+
 /**
  * The HTML element a view or text is drawn as, from what its props say it
  * is: a heading (`role="header"`, `h1` to `h6` by `accessibilityLevel`,
@@ -4686,7 +4690,7 @@ class Player {
       const kids = [];
       for (const child of host.children) {
         if (child._pinned) continue;
-        const f = (child._list ? child.firstElementChild : child)?._frame;
+        const f = (child._cell ?? child)._frame;
         if (!f || (child._id === undefined && !child._list)) continue;
         const at = kids.length;
         kids.push(horizontal ? [f[0], f[0] + f[2], f[1], f[1] + f[3], child, at] : [f[1], f[1] + f[3], f[0], f[0] + f[2], child, at]);
@@ -4775,7 +4779,8 @@ class Player {
       const horizontal = scroll?._screenOrder ? scroll._screenOrder === "horizontal" : !!scroll?._horizontal;
       const kids = [];
       for (const child of host.children) {
-        const f = (child._list ? child.firstElementChild : child)?._frame;
+        if (child._pinned) continue;
+        const f = (child._cell ?? child)._frame;
         if (f && (child._id !== undefined || child._list)) kids.push(horizontal ? [f[0], f[1], child] : [f[1], f[0], child]);
       }
       kids.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
@@ -6734,7 +6739,8 @@ class Player {
   /** The views in the core's logical tree order (`MountItem::TreeOrder`),
    * which `zIndex` leaves alone where it moves a view after its siblings
    * in the DOM: Tab follows it (`overlayTab`, `tabStops`, #6276).
-   * `restacked` while some view comes after a sibling it precedes. */
+   * `restacked` while some view comes after a sibling it precedes; a
+   * sticky cell's track is its place among them (`treeOrder`). */
   op_tord([, ids]) {
     let restacked = false;
     // Views no longer in the tree keep no place in it.
@@ -6750,9 +6756,9 @@ class Player {
     this.ordered = ordered;
     for (let i = 0; i < ids.length && !restacked; i++) {
       const el = this.view(ids[i]);
-      let prev = el?.previousElementSibling;
-      while (prev && prev._order == null) prev = prev.previousElementSibling;
-      if (prev && prev._order > i) restacked = true;
+      let prev = (el?._track ?? el)?.previousElementSibling;
+      while (prev && treeOrder(prev) == null) prev = prev.previousElementSibling;
+      if (prev && treeOrder(prev) > i) restacked = true;
     }
     this.restacked = restacked;
   }
@@ -9077,6 +9083,7 @@ class Player {
         const track = document.createElement("div");
         track.className = "nsh-track";
         track._list = el;
+        track._cell = cell;
         if (range[2]) {
           // A built-in bar pins to the viewport in both axes: outside the
           // pull/zoom layer, with a zero-size sticky anchor whose box adds
@@ -15646,12 +15653,12 @@ class Player {
         const slots = [];
         const views = [];
         children.forEach((child, i) => {
-          if (child._order != null) {
+          if (treeOrder(child) != null) {
             slots.push(i);
             views.push(child);
           }
         });
-        views.sort((a, b) => a._order - b._order);
+        views.sort((a, b) => treeOrder(a) - treeOrder(b));
         slots.forEach((slot, i) => (children[slot] = views[i]));
       }
       const rest = [];
