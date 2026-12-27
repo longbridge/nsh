@@ -5046,9 +5046,11 @@ class Player {
   detach(el, parent) {
     if (el._dying || el._removedFrom) return;
     if (el._kind === "screen" && parent?._kind === "stack") {
+      this.wheelGone(el);
       el._removedFrom = parent;
       this.changedStacks.add(parent);
     } else if (this.layoutAnimation?.delete && parent && !this.navigated(el, parent)) {
+      this.wheelGone(el);
       const entry = [el, this.layoutAnimation.delete];
       el._dying = entry;
       el.style.pointerEvents = "none";
@@ -12348,6 +12350,7 @@ class Player {
     if (el._leaving) return;
     this.endNavShader(this.root);
     this.endPresentation(el);
+    this.wheelGone(el);
     el._leaving = true;
     const motion = this.modalMotion(el);
     // Through its `transitionShader`: pictured as it shows, then gone under it at once.
@@ -16337,8 +16340,8 @@ class Player {
     const lock = this.wheelLock;
     const scrolling = !!lock && now - lock.t <= 200 && lock.el.isConnected;
     let heard = this.wheelHeard;
-    if (heard && (now - heard.t >= 200 || !heard.el.isConnected || this.leavingTree(heard.el)
-      || !heard.el._events?.has("onWheel") || (!heard.takes && !scrolling))) heard = null;
+    if (heard && (now - heard.t >= 200 || !heard.el.isConnected || !heard.el._events?.has("onWheel")
+      || (!heard.takes && !scrolling))) heard = null;
     if (!heard) {
       let [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
       if (takes && !e.ctrlKey) takes = this.wheelAlong(el, e);
@@ -16360,6 +16363,12 @@ class Player {
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
     });
     return takes;
+  }
+
+  /** `el` starts to animate out: a listener in it hears no more of the
+   * scroll it has (`wheelEvent`). */
+  wheelGone(el) {
+    if (this.wheelHeard && el.contains(this.wheelHeard.el)) this.wheelHeard = null;
   }
 
   /** Whether listener `el` takes wheel `e` along its axis

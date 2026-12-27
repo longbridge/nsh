@@ -1049,6 +1049,7 @@ test('one scroll stays on the listener that observes its start', (t) => {
   const [first, second] = [4, 5].map((id) => ({
     _id: id, _kind: 'scroll', _behavior: { enabled: false }, _events: new Set(['onWheel']),
     parentNode: el, isConnected: true, getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    style: {}, contains(other) { return other === this; },
   }));
   p.views.set(4, first);
   p.views.set(5, second);
@@ -1063,18 +1064,20 @@ test('one scroll stays on the listener that observes its start', (t) => {
   wheelOver(first);
   wheelOver(second);
   assert.deepEqual(heard, [4, 4]);
-  // The first one is removed and only fades out: the row under the pointer
-  // hears the rest.
-  first._dying = true;
-  wheelOver(second);
-  wheelOver(el);
-  assert.deepEqual(heard, [4, 4, 5, 5]);
   // Nothing scrolled by the last event: the next one is for the listener
   // under the pointer.
-  first._dying = null;
   p.wheelLock = null;
+  wheelOver(second);
+  assert.deepEqual(heard, [4, 4, 5]);
+  // That one is removed and only fades out: the row under the pointer
+  // hears the rest.
+  p.layoutAnimation = { delete: {} };
+  p.disappearing = [];
+  p.detach(second, el);
+  assert.ok(second._dying && second.isConnected);
   wheelOver(first);
-  assert.deepEqual(heard, [4, 4, 5, 5, 4]);
+  wheelOver(el);
+  assert.deepEqual(heard, [4, 4, 5, 4, 4]);
 });
 
 test('a wheel the browser would scroll the same way is its own', (t) => {
