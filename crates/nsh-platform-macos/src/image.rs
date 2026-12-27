@@ -61,7 +61,10 @@ use nsh_core::{
         loader::{Context, Get, Priority, Ticket, Transport, loader},
     },
 };
-use nsh_platform_apple::image_source::{self, source_size};
+use nsh_platform_apple::{
+    http_store,
+    image_source::{self, source_size},
+};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
     rc::{Retained, Weak},
@@ -77,9 +80,9 @@ use objc2_core_graphics::{
     CGImageComponentInfo, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{
-    NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSObject, NSObjectProtocol, NSString,
-    NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
-    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSCachedURLResponse, NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSObject,
+    NSObjectProtocol, NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse,
+    NSURLSession, NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use objc2_image_io::{
@@ -153,14 +156,21 @@ fn context(surface: &Surface, uri: &str) -> Context {
         disk: remote
             .then(|| surface.image_cache.borrow().clone())
             .flatten(),
-        transport: None,
+        transport: surface.image_transport.borrow().clone(),
     }
 }
 
 /// Has the core loader download with `NSURLSession` ([`UrlSession`]), for
 /// every load of the process (the engine's `svg()` too).
 pub(crate) fn install_transport() {
-    nsh_core::image::loader::set_transport(Arc::new(UrlSession));
+    nsh_core::image::loader::set_transport(transport(NSURLSession::sharedSession));
+}
+
+/// Downloads images in the session `session` returns, with its cookies.
+pub(crate) fn transport(
+    session: impl Fn() -> Retained<NSURLSession> + Send + Sync + 'static,
+) -> Arc<dyn Transport> {
+    Arc::new(UrlSession(session))
 }
 
 /// What a download's delegate hears (on the session's queue).
@@ -243,6 +253,17 @@ define_class!(
     }
 
     unsafe impl NSURLSessionDataDelegate for ImageDownload {
+        #[unsafe(method(URLSession:dataTask:willCacheResponse:completionHandler:))]
+        fn will_cache_response(
+            &self,
+            session: &NSURLSession,
+            task: &NSURLSessionDataTask,
+            proposed: &NSCachedURLResponse,
+            completion: &block2::DynBlock<dyn Fn(*mut NSCachedURLResponse)>,
+        ) {
+            http_store::store_image(session, task, proposed, completion);
+        }
+
         #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
         fn did_receive_response(
             &self,
@@ -294,15 +315,16 @@ fn cache_headers(response: &NSHTTPURLResponse) -> CacheHeaders {
     CacheHeaders::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
-/// Downloads with the shared `NSURLSession`: the system's proxies,
+/// Downloads with an `NSURLSession`, the shared one or an embedded app's
+/// ([`crate::net::embedded_network`]): the system's proxies,
 /// authentication and App Transport Security apply. The core loader keeps
 /// the policy; this keeps its limits: every redirect checked
 /// ([`nsh_core::image::loader::redirect`]), at most
 /// [`nsh_core::image::loader::MAX_BYTES`], a [`nsh_core::image::loader::TIMEOUT`]
 /// a request, and the task cancelled as soon as nobody waits for it.
-struct UrlSession;
+struct UrlSession<S>(S);
 
-impl Transport for UrlSession {
+impl<S: Fn() -> Retained<NSURLSession> + Send + Sync> Transport for UrlSession<S> {
     fn get(&self, get: Get<'_>) -> Result<Fetched, String> {
         use nsh_core::image::loader::{MAX_BYTES, TIMEOUT};
         let ns = NSURL::URLWithString(&NSString::from_str(get.url))
@@ -328,7 +350,7 @@ impl Transport for UrlSession {
                 &NSString::from_str(name),
             );
         }
-        let task = NSURLSession::sharedSession().dataTaskWithRequest(&request);
+        let task = (self.0)().dataTaskWithRequest(&request);
         // The task keeps its delegate until it completes.
         task.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         task.resume();

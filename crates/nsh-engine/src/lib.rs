@@ -1754,6 +1754,27 @@ pub trait Network: Send + Sync + 'static {
     /// Starts `request`: its response head, then its body in chunks as they
     /// arrive, are reported to `events`.
     fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask>;
+
+    /// [`Network::fetch`] for a request made with `credentials: "omit"`: it
+    /// goes without the cookies the stack keeps, and the stack keeps none of
+    /// its answer. As `fetch` unless a stack that keeps cookies says
+    /// otherwise.
+    #[doc(hidden)]
+    fn fetch_without_cookies(
+        &self,
+        request: HttpRequest,
+        events: FetchEvents,
+    ) -> Box<dyn FetchTask> {
+        self.fetch(request, events)
+    }
+
+    /// How the images of an app on this stack download, when not as the
+    /// process's do: with the cookies of its `fetch`.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn image_transport(&self) -> Option<Arc<dyn nsh_core::image::loader::Transport>> {
+        None
+    }
 }
 
 /// Reads the app's bundled files (`asset:/…` URIs): from the app's
@@ -4002,8 +4023,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             media_files,
             // The same cache as the platform's ([`Engine::image_cache`]).
             disk: resources.image_cache,
-            // The platform's, if it set one ([`nsh_core::image::loader::set_transport`]).
-            transport: None,
+            // `None`: the platform's, if it set one
+            // ([`nsh_core::image::loader::set_transport`]).
+            transport: (config.network.as_ref()).and_then(|network| network.image_transport()),
         };
         #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
         core.set_image_context(image_context.clone());
@@ -5756,6 +5778,9 @@ struct Inflight {
     hop: u64,
     /// Requests whose redirects the engine follows (to check each hop).
     followed: Option<access::Followed>,
+    /// Whether its hops go with the network stack's cookies
+    /// ([`Network::fetch_without_cookies`]).
+    cookies: bool,
     /// The `asset:/` URL a download of a bundled file answers at
     /// ([`asset_response_url`]): a status other than a success fails it, as
     /// a file the host does not have does. The download is a request to
@@ -5799,7 +5824,7 @@ impl Net {
         self.abandoned = abandoned;
         let mut tasks = std::mem::take(&mut self.tasks);
         for (id, request) in tasks.drain(..) {
-            if let Err(refused) = self.request(Requester::Task(id), request) {
+            if let Err(refused) = self.request(Requester::Task(id), request, true) {
                 core.fetch_refused(id, refused.message, refused.url);
             }
         }
@@ -5811,7 +5836,12 @@ impl Net {
             let who = Requester::Js(id);
             match op {
                 FetchOp::Start(request) => {
-                    if let Err(refused) = self.request(who, request) {
+                    if let Err(refused) = self.request(who, request, true) {
+                        script.fetch_refused(id, &refused.message, &refused.url);
+                    }
+                }
+                FetchOp::StartWithoutCookies(request) => {
+                    if let Err(refused) = self.request(who, request, false) {
                         script.fetch_refused(id, &refused.message, &refused.url);
                     }
                 }
@@ -5851,8 +5881,14 @@ impl Net {
     }
 
     /// Makes `who`'s request, if the app may (else why not). Bundled files
-    /// are the app's own: their requests need no capability.
-    fn request(&mut self, who: Requester, mut request: HttpRequest) -> Result<(), access::Refused> {
+    /// are the app's own: their requests need no capability. `cookies`: with
+    /// those the network stack keeps ([`Network::fetch_without_cookies`]).
+    fn request(
+        &mut self,
+        who: Requester,
+        mut request: HttpRequest,
+        cookies: bool,
+    ) -> Result<(), access::Refused> {
         if is_asset(&request.url) {
             self.asset(who, request);
             return Ok(());
@@ -5874,15 +5910,21 @@ impl Net {
         if request.follow_redirects && !browser_follows {
             let hop = access::hop(&request);
             let followed = access::Followed { request, hops: 0 };
-            self.start(who, hop, Some(followed));
+            self.start(who, hop, Some(followed), cookies);
         } else {
-            self.start(who, request, None);
+            self.start(who, request, None, cookies);
         }
         Ok(())
     }
 
     /// Hands one request (or redirect hop) to the network.
-    fn start(&mut self, id: Requester, request: HttpRequest, followed: Option<access::Followed>) {
+    fn start(
+        &mut self,
+        id: Requester,
+        request: HttpRequest,
+        followed: Option<access::Followed>,
+        cookies: bool,
+    ) {
         self.hops += 1;
         let hop = self.hops;
         let Some(network) = &self.network else {
@@ -5896,13 +5938,17 @@ impl Net {
             let _ = tx.send(Message::Fetch(id, hop, Box::new(event)));
             notify.wake();
         });
-        let task = network.fetch(request, events);
+        let task = match cookies {
+            true => network.fetch(request, events),
+            false => network.fetch_without_cookies(request, events),
+        };
         self.track(
             id,
             Inflight {
                 task,
                 hop,
                 followed,
+                cookies,
                 asset: None,
                 reading: false,
             },
@@ -5924,6 +5970,7 @@ impl Net {
                 task: Box::new(AssetTask),
                 hop,
                 followed: None,
+                cookies: true,
                 asset: None,
                 reading: true,
             },
@@ -6023,7 +6070,7 @@ impl Net {
                     Some(url) => {
                         self.inflight.remove(&who);
                         let uri = request.url.clone();
-                        self.start(who, HttpRequest { url, ..request }, None);
+                        self.start(who, HttpRequest { url, ..request }, None, true);
                         if let Some(download) = self.inflight.get_mut(&who) {
                             download.asset = Some(uri);
                         }
@@ -6103,9 +6150,9 @@ impl Net {
                     }
                     access::Next::Hop(request) => {
                         let i = self.inflight.remove(&id)?;
-                        let followed = i.followed;
+                        let (followed, cookies) = (i.followed, i.cookies);
                         i.task.cancel();
-                        self.start(id, request, followed);
+                        self.start(id, request, followed, cookies);
                         None
                     }
                 }

@@ -835,7 +835,7 @@ pub(crate) struct Mounter {
     image_scale: CGFloat,
     target: Retained<EventTarget>,
     animator: Animator,
-    images: ImageLoader,
+    pub(crate) images: ImageLoader,
     /// `OffscreenCanvas` renders waiting for their images.
     offscreen: crate::canvas::Offscreen,
     notification_icons: crate::image::NotificationIcons,
