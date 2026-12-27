@@ -963,14 +963,17 @@ impl Dt {
     pub(crate) fn col_window(&self) -> Vec<usize> {
         let visible = self.visible_cols();
         let st = self.st.borrow();
-        let n = st.columns.len();
         let fixed = st.columns.fixed_len();
         if visible.is_empty() {
             return Vec::new();
         }
-        let window = self.cols_window.rows(visible, n);
-        (window.start.max(fixed)..window.end.min(st.columns.end_start()))
-            .map(|d| st.columns.def(d))
+        // Of the scrolling columns alone: it keeps its length next to the
+        // fixed ones too.
+        let count = st.columns.end_start().saturating_sub(fixed);
+        let visible = visible.start.saturating_sub(fixed)..visible.end.saturating_sub(fixed);
+        self.cols_window
+            .rows(visible, count)
+            .map(|d| st.columns.def(fixed + d))
             .collect()
     }
 

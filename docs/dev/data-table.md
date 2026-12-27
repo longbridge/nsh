@@ -78,7 +78,10 @@ remain visible at the fixed boundary.
 Rows come from `RowWindow::following` (`window.rs`): the rows and columns in view and a few past each edge. The rows'
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the
 scrolling columns are *slots* (`Slots`, `view.rs`): views made once and reused for the items the window brings into
-reach, so no view is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change.
+reach, so no slot is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change. The
+window keeps its length as it moves, and `assign_slots` gives the slot of an item that left to one that came, so what
+`renderCell` drew for the one is replaced by what it draws for the other in one commit, in the same holder. The
+content itself is made for each item: its signals, inputs and focus are that row's, never the next one's.
 
 `onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
 `Dt::report` reads the same geometry for visible ranges, content and viewport sizes,

@@ -73,6 +73,11 @@ impl RowWindow {
     /// once (rows whose cells are many views, each a text a platform lays
     /// out: one jump of a table's window took ~20 ms on Android, a stall of
     /// several frames while the scroll view moved on).
+    ///
+    /// Its length stays as it moves. The rows in view are one more or less
+    /// as the viewport's edges cross rows at different offsets: a window
+    /// that followed that would let a row go some frames before the next
+    /// one comes, and drop what the row's views hold to make it again.
     pub(crate) fn following(margin: usize) -> Self {
         RowWindow {
             window: Rc::default(),
@@ -91,8 +96,17 @@ impl RowWindow {
     /// side.
     pub(crate) fn rows(&self, visible: Range<usize>, count: usize) -> Range<usize> {
         if self.follow {
-            return visible.start.saturating_sub(self.margin).min(count)
-                ..(visible.end + self.margin).min(count);
+            let start = visible.start.saturating_sub(self.margin).min(count);
+            let end = (visible.end + self.margin).min(count).max(start);
+            // One row longer when the last one was.
+            let last = self.window.get();
+            let len = end - start + usize::from(last.end - last.start == end - start + 1);
+            let len = len.min(count);
+            // Moved no further than it takes to cover them.
+            let start = last.start.clamp(end.saturating_sub(len), start.min(count - len));
+            let end = start + len;
+            self.window.set(Window { start, end, ..last });
+            return start..end;
         }
         let mut w = self.window.get();
         let page = visible.len();
@@ -192,6 +206,24 @@ mod tests {
         assert_eq!(w.rows(101..141, 1000), 97..145);
         assert_eq!(w.rows(0..40, 1000), 0..44);
         assert_eq!(w.rows(980..1000, 1000), 976..1000);
+    }
+
+    #[test]
+    fn a_following_window_keeps_its_length() {
+        let w = RowWindow::following(4);
+        assert_eq!(w.rows(100..141, 1000), 96..145);
+        // The first row left the view, the next one is not in it yet.
+        assert_eq!(w.rows(101..141, 1000), 96..145);
+        assert_eq!(w.rows(101..142, 1000), 97..146);
+        // Back up.
+        assert_eq!(w.rows(100..141, 1000), 96..145);
+        // Shorter at an end of the rows, and once the viewport is smaller.
+        assert_eq!(w.rows(0..41, 1000), 0..45);
+        assert_eq!(w.rows(100..110, 1000), 96..114);
+        // Never past the rows there are.
+        assert_eq!(w.rows(2..12, 12), 0..12);
+        assert_eq!(w.rows(1..11, 11), 0..11);
+        assert_eq!(w.rows(0..0, 0), 0..0);
     }
 
     #[test]
