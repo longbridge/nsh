@@ -1579,10 +1579,12 @@ impl<C> LayoutTree<C> {
         self.nodes[key(node)].reads_parent.width
     }
 
-    /// Whether the maximum width of the box of `node` is a percentage.
+    /// Whether the maximum width of the box of `node` is a percentage that
+    /// keeps it in the width around it.
     pub(crate) fn has_percent_maximum(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(self.laid_out(node))];
-        is_percent(n.style.max_size.width.into_raw())
+        let max = n.style.max_size.width.into_raw();
+        is_percent(max) && max.value() <= 1.0
     }
 
     /// What `node` and the boxes it is in leave of `width`, the one around
@@ -1669,9 +1671,9 @@ pub(crate) struct Restyled {
 }
 
 /// Whether `style` has percentages of a width that boxes which take theirs
-/// from it leave nothing to be of. A maximum of all the width, or of more, is
-/// not one: it is kept to where these boxes are, which costs a layout only
-/// where they are wider than what is around them.
+/// from it leave nothing to be of. A maximum of all the width is not one: it
+/// is kept to where these boxes are, which costs a layout only where they are
+/// wider than what is around them. Nor is a minimum of none of it.
 fn has_shares(style: &Style) -> bool {
     let sides = |r: Rect<CompactLength>| {
         [r.left, r.right, r.top, r.bottom]
@@ -1679,9 +1681,10 @@ fn has_shares(style: &Style) -> bool {
             .any(is_percent)
     };
     let max = style.max_size.width.into_raw();
-    is_percent(max) && max.value() < 1.0
+    let min = style.min_size.width.into_raw();
+    is_percent(max) && max.value() != 1.0
+        || is_percent(min) && min.value() > 0.0
         || is_percent(style.size.width.into_raw())
-        || is_percent(style.min_size.width.into_raw())
         || is_percent(style.inset.left.into_raw())
         || is_percent(style.inset.right.into_raw())
         || sides(style.padding.map(|v| v.into_raw()))

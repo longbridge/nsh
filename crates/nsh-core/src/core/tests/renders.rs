@@ -424,20 +424,20 @@ fn a_render_in_a_paragraph_sits_by_its_contents_vertical_align() {
 /// paragraph's width, though the boxes around it are as wide as it is.
 #[test]
 fn a_render_in_a_paragraph_takes_its_share_of_the_paragraphs_width() {
+    fn sizes(batch: &MountBatch) -> ((f32, f32), (f32, f32)) {
+        let chip = frame_of(batch, 12).expect("the content's frame").size;
+        let attached = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { text, .. } => text.attachments.first(),
+            _ => None,
+        });
+        let attached = attached.expect("the text is built again");
+        (
+            (chip.width.0, chip.height.0),
+            (attached.width.0, attached.height.0),
+        )
+    }
     fn check<C: crate::element::Component<Props = MentionProps>>() {
         let name = std::any::type_name::<C>();
-        let sizes = |batch: &MountBatch| {
-            let chip = frame_of(batch, 12).expect("the content's frame").size;
-            let attached = batch.items.iter().find_map(|i| match i {
-                MountItem::Text { text, .. } => text.attachments.first(),
-                _ => None,
-            });
-            let attached = attached.expect("the text is built again");
-            (
-                (chip.width.0, chip.height.0),
-                (attached.width.0, attached.height.0),
-            )
-        };
         // 320 points of text: half of them, in a shape of its own, beside
         // a margin.
         let (mut c, batch) = core_with_mention::<C>(&[
@@ -467,6 +467,13 @@ fn a_render_in_a_paragraph_takes_its_share_of_the_paragraphs_width() {
     }
     check::<Mention>();
     check::<FramedMention>();
+    // A maximum of more than all of it, which the text has room for.
+    let (_, batch) = core_with_mention::<Mention>(&[
+        ("width", StyleValue::Number(700.0)),
+        ("maxWidth", StyleValue::Str("150%")),
+        ("height", StyleValue::Number(20.0)),
+    ]);
+    assert_eq!(sizes(&batch), ((480.0, 20.0), (480.0, 20.0)));
 }
 
 /// A [`Mention`] with a width of its own.
