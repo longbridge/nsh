@@ -2986,8 +2986,10 @@ fn ratio_held(item: &Style, container: &Style, inputs: &LayoutInput) -> Option<f
     }
     let percent =
         is_percent(cross.into_raw()) || is_percent(min.into_raw()) || is_percent(max.into_raw());
+    // Taffy knows some of these sizes where `percents_across` does not, such
+    // as one that the container's own ratio gives.
     let of = if percent {
-        percents_across(container, inputs)
+        Some(percents_across(container, inputs)?)
     } else {
         None
     };
@@ -2997,8 +2999,8 @@ fn ratio_held(item: &Style, container: &Style, inputs: &LayoutInput) -> Option<f
 }
 
 /// What percentages of the size across the flex container laid out with
-/// `inputs` are of in its items, as Taffy has it: `None` where that size
-/// comes from the items.
+/// `inputs` are of in its items, as Taffy has it: `None` where neither
+/// `inputs` nor a size of its own gives that.
 fn percents_across(container: &Style, inputs: &LayoutInput) -> Option<f32> {
     let row = is_row(container.flex_direction);
     let none = |_, _| 0.0;
@@ -3656,12 +3658,27 @@ mod tests {
         assert_eq!((size(item).width, size(item).height), (400.0, 200.0));
     }
 
+    /// The size of an item styled `item`, alone in a root styled `around`.
+    fn size_in(around: Style, item: Style) -> (f32, f32) {
+        let mut tree = LayoutTree::<()>::with_capacity(0);
+        let item = tree.new_leaf(item);
+        let root = tree.new_with_children(around, &[item]);
+        let space = Size {
+            width: AvailableSpace::MaxContent,
+            height: AvailableSpace::MaxContent,
+        };
+        tree.compute_layout_with_measure(root, space, |input, _, _, style, _| {
+            taffy::compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO)
+        });
+        let size = tree.unrounded_layout(item).size;
+        (size.width, size.height)
+    }
+
     /// The minimum of an item with an `aspectRatio` is a percentage of what
     /// the scroll bar of the column it is in leaves of its width.
     #[test]
     fn a_minimum_across_is_of_what_a_scroll_bar_leaves() {
-        let mut tree = LayoutTree::<()>::with_capacity(0);
-        let item = tree.new_leaf(Style {
+        let item = Style {
             size: Size {
                 width: Dimension::length(20.0),
                 height: Dimension::auto(),
@@ -3672,7 +3689,7 @@ mod tests {
             },
             aspect_ratio: Some(1.0),
             ..Style::DEFAULT
-        });
+        };
         let column = Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
@@ -3687,16 +3704,37 @@ mod tests {
             },
             ..Style::DEFAULT
         };
-        let root = tree.new_with_children(column, &[item]);
-        let space = Size {
-            width: AvailableSpace::MaxContent,
-            height: AvailableSpace::MaxContent,
+        assert_eq!(size_in(column, item), (45.0, 45.0));
+    }
+
+    /// The maximum of an item with an `aspectRatio` holds where only the
+    /// ratio of the row it is in gives what it is a percentage of.
+    #[test]
+    fn a_maximum_across_holds_in_a_row_with_a_ratio() {
+        let item = Style {
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(200.0),
+            },
+            min_size: Size::zero(),
+            max_size: Size {
+                width: LengthPercentageAuto::auto(),
+                height: LengthPercentageAuto::percent(0.5),
+            },
+            flex_basis: Dimension::percent(0.25),
+            aspect_ratio: Some(1.0),
+            ..Style::DEFAULT
         };
-        tree.compute_layout_with_measure(root, space, |input, _, _, style, _| {
-            taffy::compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO)
-        });
-        let size = tree.unrounded_layout(item).size;
-        assert_eq!((size.width, size.height), (45.0, 45.0));
+        let row = Style {
+            display: Display::Flex,
+            size: Size {
+                width: Dimension::length(100.0),
+                height: Dimension::auto(),
+            },
+            aspect_ratio: Some(1.0),
+            ..Style::DEFAULT
+        };
+        assert_eq!(size_in(row, item), (25.0, 50.0));
     }
 
     #[test]
