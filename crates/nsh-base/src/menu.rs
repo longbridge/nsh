@@ -3889,6 +3889,8 @@ fn list_submenu(menu: MenuContext, row: MenuRow, props: SubmenuProps) -> AnyElem
         });
     }
     cleanup(move || Lifted::remove(lifted, id));
+    // A `MenuItem` as the trigger opens the submenu instead of selecting.
+    provide_context(SubmenuTrigger(menu.level));
     view()
         .child(when(
             move || menu.shown(),

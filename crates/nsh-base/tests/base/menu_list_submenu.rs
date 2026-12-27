@@ -414,3 +414,53 @@ fn a_menu_inside_a_row_keeps_its_own_submenu() {
     app.press("Folder").unwrap();
     app.wait_for("text:chose:Folder").unwrap();
 }
+
+/// A list whose submenus have a `MenuItem` as their trigger.
+#[component]
+fn ItemTriggers() -> impl IntoElement {
+    let chose = signal(String::new());
+    let choose = move |label: String| {
+        menu_item()
+            .on_select({
+                let label = label.clone();
+                move || chose.update(|c| c.push_str(&label))
+            })
+            .child(view().h(px(30.0)).child(text(label)))
+    };
+    view()
+        .pt(px(40.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(view().test_id("open").h(px(30.0)).child(text("Open")))
+                .child(
+                    menu_list()
+                        .count(ROWS)
+                        .render_item(move |e: &MenuListEntry| {
+                            let i = e.index;
+                            submenu()
+                                .trigger(choose(format!("Row {i}")))
+                                .child(choose(format!("In {i}")))
+                        })
+                        .w(px(200.0))
+                        .h(px(150.0)),
+                ),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+}
+
+/// A `MenuItem` that is the trigger of a row's submenu opens it, as outside
+/// of a list, and selects nothing.
+#[test]
+fn an_item_as_the_trigger_of_a_rows_submenu_opens_it_in_a_sheet() {
+    let mut app = start_phone(nsh_testing::windowed_root::<ItemTriggers>());
+    app.press("id:open").unwrap();
+    app.wait_for("Row 1").unwrap();
+    settle(&mut app);
+    app.press("Row 1").unwrap();
+    app.wait_for("In 1").unwrap();
+    settle(&mut app);
+    app.press("In 1").unwrap();
+    // Every choice there was.
+    app.wait_for("text:chose:In 1").unwrap();
+}
