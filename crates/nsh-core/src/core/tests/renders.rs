@@ -487,23 +487,37 @@ fn LimitedMention(props: MentionProps) -> impl IntoElement {
     }))
 }
 
-/// Where a box around a render's content has a width or a limit of its own,
-/// the content's percentages are of that one.
+/// A [`Mention`] with a padding of its own.
+#[component]
+fn PaddedMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(dynamic(move || -> Option<Rendered> {
+        let render = props.render_item.get();
+        render.map(|r| r.render("a", "Ann".to_owned()).p(px(10.0)))
+    }))
+}
+
+/// Where a box around a render's content has a width, a limit or a padding
+/// of its own, the content's percentages are of what that leaves.
 #[test]
 fn a_render_in_a_paragraph_takes_its_share_of_a_sized_box_around_it() {
-    let width = |batch: MountBatch| {
-        let chip = frame_of(&batch, 12).expect("the content's frame");
-        chip.size.width.0
-    };
-    let height = ("height", StyleValue::Number(20.0));
-    let half = [("width", StyleValue::Str("50%")), height];
-    assert_eq!(width(core_with_mention::<SizedMention>(&half).1), 50.0);
-    let all = [
-        ("width", StyleValue::Number(400.0)),
-        ("maxWidth", StyleValue::Str("100%")),
-        height,
-    ];
-    assert_eq!(width(core_with_mention::<LimitedMention>(&all).1), 100.0);
+    fn check<C: crate::element::Component<Props = MentionProps>>(room: f32) {
+        let name = std::any::type_name::<C>();
+        let width = |chip: [(&str, StyleValue<'_>); 2]| {
+            let height = ("height", StyleValue::Number(20.0));
+            let (_, batch) = core_with_mention::<C>(&[chip[0], chip[1], height]);
+            let chip = frame_of(&batch, 12).expect("the content's frame");
+            chip.size.width.0
+        };
+        let half = ("width", StyleValue::Str("50%"));
+        let wide = ("width", StyleValue::Number(400.0));
+        let held = ("maxWidth", StyleValue::Str("100%"));
+        assert_eq!(width([half, held]), room / 2.0, "{name}");
+        assert_eq!(width([wide, held]), room, "{name}");
+    }
+    check::<SizedMention>(100.0);
+    check::<LimitedMention>(100.0);
+    // 320 points of text less 20.
+    check::<PaddedMention>(300.0);
 }
 
 /// A view in a paragraph whose padding is a share of the paragraph's width
