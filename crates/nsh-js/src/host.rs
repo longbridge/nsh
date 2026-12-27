@@ -2269,7 +2269,12 @@ fn json_object(
 ) -> web::js::R<web::js::V> {
     let object = web::js::new_object(cx)?;
     for (key, item) in fields {
-        web::js::define(cx, object.raw(), key, json_raw(cx, item, lists)?, true)?;
+        let item = match item {
+            // Directly: two calls a level make deep objects slower.
+            nsh_core::JsonValue::Object(fields) => json_object(cx, fields, lists)?,
+            item => json_raw(cx, item, lists)?,
+        };
+        web::js::define(cx, object.raw(), key, item, true)?;
     }
     Ok(object)
 }
