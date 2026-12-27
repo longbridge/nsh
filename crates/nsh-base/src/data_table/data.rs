@@ -42,13 +42,9 @@ pub(crate) enum Cell {
 /// unchanged, and equal rows always hash alike.
 impl PartialEq for Cell {
     fn eq(&self, other: &Self) -> bool {
-        // Numeric columns can compare the bits without dispatching on
-        // the other payloads at each place.
-        if let Cell::Number(b) = other {
-            return matches!(self, Cell::Number(a) if a.to_bits() == b.to_bits());
-        }
         match (self, other) {
             (Cell::Empty, Cell::Empty) => true,
+            (Cell::Number(a), Cell::Number(b)) => a.to_bits() == b.to_bits(),
             (Cell::Bool(a), Cell::Bool(b)) => a == b,
             (Cell::Text(a), Cell::Text(b)) => a == b,
             _ => false,
@@ -277,7 +273,10 @@ impl Sparse {
 pub struct DataTableRows {
     len: usize,
     /// Columns by the field of object rows they hold.
-    named: Vec<(Arc<str>, Column)>,
+    named: Vec<Column>,
+    /// Keys in the same order. A lookup by name only needs the column
+    /// headers once the map has supplied the index.
+    keys: Vec<Arc<str>>,
     names: FxHashMap<Arc<str>, usize>,
     /// Dense JS columns in the order the map visits them. Rows with
     /// custom cells hash every field, in this order, on each update.
@@ -339,7 +338,7 @@ impl DataTableRows {
     /// The column of field `key` made of `cells`, in place of what it held.
     fn set_column(&mut self, key: &str, cells: impl Iterator<Item = Cell>) {
         let index = self.named_column(key);
-        self.named[index].1.set(index, self.len, cells);
+        self.named[index].set(index, self.len, cells);
         // A new key can reorder the map and a replacement can be sparse.
         self.hash_order.clear();
     }
@@ -362,7 +361,7 @@ impl DataTableRows {
         // A named column can come from another row in a mix of objects and arrays.
         if !self.named.is_empty()
             && let Some(&c) = self.names.get(key)
-            && let Some(cell) = self.named[c].1.get(row)
+            && let Some(cell) = self.named[c].get(row)
             && (self.indexed.is_empty() || !matches!(cell, Cell::Empty))
         {
             return cell;
@@ -399,7 +398,8 @@ impl DataTableRows {
         }
         let mut h = FxHasher::default();
         for &c in &self.hash_order {
-            let (key, col) = &self.named[c];
+            let key = &self.keys[c];
+            let col = &self.named[c];
             key.hash(&mut h);
             hash_cell(col.cells.get(row), &mut h);
         }
@@ -416,7 +416,7 @@ impl DataTableRows {
         let mut h = FxHasher::default();
         for (key, &c) in &self.names {
             key.hash(&mut h);
-            hash_cell(self.named[c].1.get(row), &mut h);
+            hash_cell(self.named[c].get(row), &mut h);
         }
         if self.indexed_masks.is_empty() {
             for column in &self.indexed {
@@ -441,7 +441,8 @@ impl DataTableRows {
     fn add_named(&mut self, key: &str) -> usize {
         let index = self.named.len();
         let key: Arc<str> = key.into();
-        self.named.push((key.clone(), Column::default()));
+        self.keys.push(key.clone());
+        self.named.push(Column::default());
         self.names.insert(key, index);
         index
     }
@@ -469,10 +470,10 @@ impl DataTableRows {
                 }
             }
         }
-        if count == 0 && self.named.iter().all(|(_, column)| column.sparse.is_none()) {
+        if count == 0 && self.named.iter().all(|column| column.sparse.is_none()) {
             self.hash_order = self.names.values().copied().collect();
         } else {
-            for (_, column) in &mut self.named {
+            for column in &mut self.named {
                 column.finish();
             }
         }
@@ -517,7 +518,10 @@ impl DataTableRows {
 
 impl PartialEq for DataTableRows {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.named == other.named && self.indexed == other.indexed
+        self.len == other.len
+            && self.keys == other.keys
+            && self.named == other.named
+            && self.indexed == other.indexed
     }
 }
 
@@ -592,13 +596,13 @@ impl DataTableRows {
                 // order, missing field or duplicate falls back to the map.
                 let mut in_order = self.named.len() == cells.len();
                 for (i, (key, cell)) in cells.iter().enumerate() {
-                    let c = if in_order && self.named[i].0.as_ref() == key {
+                    let c = if in_order && self.keys[i].as_ref() == key {
                         i
                     } else {
                         in_order = false;
                         self.named_column(key)
                     };
-                    self.named[c].1.put(c, r, || cell.clone(), rows);
+                    self.named[c].put(c, r, || cell.clone(), rows);
                 }
             }
         }
@@ -725,7 +729,7 @@ impl JsValue for DataTableRows {
         let named = self
             .names
             .iter()
-            .map(|(k, &c)| (k.to_string(), &self.named[c].1));
+            .map(|(k, &c)| (k.to_string(), &self.named[c]));
         let indexed = self
             .indexed
             .iter()
@@ -869,8 +873,7 @@ mod tests {
             let cell = Cell::Number(r as f64);
             rows.put(r, &RowCells::Object(vec![(format!("id{r}"), cell)]));
         }
-        let places =
-            |rows: &DataTableRows| rows.named.iter().map(|(_, c)| c.places()).sum::<usize>();
+        let places = |rows: &DataTableRows| rows.named.iter().map(Column::places).sum::<usize>();
         assert!(places(&rows) <= DENSE_PLACES + ROWS);
         rows.finish();
         assert!(places(&rows) <= DENSE_PLACES + ROWS);
@@ -886,7 +889,7 @@ mod tests {
         rows.put(0, &RowCells::Object(wide.collect()));
         rows.put(999_999, &RowCells::Array(vec![(4_095, Cell::Bool(true))]));
         rows.finish();
-        assert!(rows.named.iter().map(|(_, c)| c.places()).sum::<usize>() <= DENSE_PLACES + 4_096);
+        assert!(rows.named.iter().map(Column::places).sum::<usize>() <= DENSE_PLACES + 4_096);
         assert_eq!(rows.indexed.iter().map(Column::places).sum::<usize>(), 1);
         assert_eq!(rows.cell(0, "c4095", 0), &Cell::Bool(true));
         assert_eq!(rows.cell(1, "c4095", 4_095), &Cell::Empty);
