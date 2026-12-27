@@ -1436,7 +1436,10 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   `onMessage` and `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
   message. The injected scripts are `<script>`s at the start and end (after a doctype). A URL loads as it is, keeping
   its origin unless it is the player's own (which must not reach it either); the browser hides what such a page
-  does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
+  does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. A source
+  that comes before a first page has loaded gets a new `<iframe>` over the last one, which goes as the new page comes
+  in (`op_web`): Chrome drops a navigation that starts as the first page commits in a process of its own, and that page
+  stays. `reload` loads
   the frame again. Navigations inside a frame are not checked against the `webview` capability (the core checks the
   source it is given).
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
