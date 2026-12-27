@@ -31,8 +31,10 @@ pub const PRESS_RETENTION: Points = Points(8.0);
 #[doc(hidden)]
 pub const TAP_SLOP: Points = Points(24.0);
 /// Mouse wheel notches this close together (ms) are one scroll: they stay
-/// on the scroll view the first one moved.
+/// on the scroll view the first one moved while the pointer stays near it.
 pub const WHEEL_LATCH: f64 = 200.0;
+/// How far the pointer can drift before the next notch picks a new view.
+const WHEEL_SLOP: Points = Points(10.0);
 /// A precise (touchpad) scroll without phases ends once its deltas stop
 /// for this long (ms).
 pub const TOUCHPAD_IDLE: f64 = 150.0;
@@ -1549,7 +1551,7 @@ pub enum WheelStep {
 
 /// One scroll of the wheel or the touchpad stays where it went, as a
 /// scroll view's does: a view that took it as `onWheel`
-/// ([`wheel_listener`]) keeps the rest of it wherever the pointer goes,
+/// ([`wheel_listener`]) keeps the rest of a gesture or run of notches,
 /// and a scroll a scroll view has started is not taken over by a listener
 /// that comes under the pointer meanwhile (which then only observes). The
 /// backends keep one per surface and decide each event with it before
@@ -1558,6 +1560,9 @@ pub enum WheelStep {
 #[derive(Debug, Clone)]
 pub struct WheelLatch<V> {
     state: Option<Latched<V>>,
+    /// Pointer at the first notch and time of the last, even when a
+    /// native scroll view took the wheel.
+    run: Option<(Point<Points>, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1579,11 +1584,34 @@ enum Latched<V> {
 
 impl<V> Default for WheelLatch<V> {
     fn default() -> Self {
-        Self { state: None }
+        Self {
+            state: None,
+            run: None,
+        }
     }
 }
 
 impl<V: Clone> WheelLatch<V> {
+    /// Before routing a wheel step, let go of the listener if the pointer
+    /// moved away from where the notches began. The native scroll view
+    /// must let go too when this returns true. Gestures keep their target.
+    pub fn retarget(&mut self, step: WheelStep, at: Point<Points>) -> bool {
+        let WheelStep::Discrete { time, .. } = step else {
+            self.run = None;
+            return false;
+        };
+        let start = self
+            .run
+            .filter(|(_, last)| time - last < WHEEL_LATCH)
+            .map_or(at, |(start, _)| start);
+        let moved = (at.x.0 - start.x.0).hypot(at.y.0 - start.y.0) >= WHEEL_SLOP.0;
+        self.run = Some((if moved { at } else { start }, time));
+        if moved {
+            self.state = None;
+        }
+        moved
+    }
+
     /// The view `step` goes to as `onWheel`, and whether it takes it
     /// (nothing scrolls), as [`wheel_listener`] answers but for the scroll
     /// it is part of: `find` is that answer where the pointer is now,
@@ -1697,6 +1725,7 @@ impl<V: Clone> WheelLatch<V> {
     /// Forgets the scroll (a new touch on the touchpad, the surface reset).
     pub fn clear(&mut self) {
         self.state = None;
+        self.run = None;
     }
 }
 
@@ -2543,6 +2572,26 @@ mod tests {
         let (scale, rotation) = pinch.at(p(0.0, 0.0), p(0.0, 20.0));
         assert!((scale - 2.0).abs() < 1e-5);
         assert!((rotation.0.to_degrees() - 90.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn wheel_notches_follow_the_pointer_after_it_leaves_the_first_notch() {
+        let mut latch = WheelLatch::default();
+        let mut notch = |x, time, view| {
+            let step = WheelStep::Discrete {
+                horizontal: false,
+                precise: false,
+                time,
+            };
+            let moved = latch.retarget(step, p(x, 0.0));
+            let target = latch.route(step, true, false, |_| true, || Some((view, true)));
+            (moved, target.unwrap().0)
+        };
+        assert_eq!(notch(0.0, 0.0, 1), (false, 1));
+        assert_eq!(notch(5.0, 50.0, 2), (false, 1));
+        assert_eq!(notch(10.0, 100.0, 2), (true, 2));
+        assert_eq!(notch(15.0, 150.0, 1), (false, 2));
+        assert_eq!(notch(50.0, 150.0 + WHEEL_LATCH, 1), (false, 1));
     }
 
     #[test]

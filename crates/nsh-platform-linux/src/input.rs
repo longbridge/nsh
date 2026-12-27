@@ -1139,6 +1139,14 @@ fn wheel_event(
         return false;
     }
     let input = &surface.input;
+    if !matches!(step, WheelStep::Discrete { precise: true, .. })
+        && input
+            .wheel_listener
+            .borrow_mut()
+            .retarget(step, point(Points(x), Points(y)))
+    {
+        input.latch.borrow_mut().take();
+    }
     let scrolling = input.wheel.borrow().as_ref().is_some_and(|w| !w.held)
         || match step {
             WheelStep::Discrete {

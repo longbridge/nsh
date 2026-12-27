@@ -1356,6 +1356,15 @@ pub(crate) fn wheel_event(
         },
     };
     let moved = delta.xy() != (0.0, 0.0);
+    if moved
+        && !event.precise
+        && input
+            .wheel_listener
+            .borrow_mut()
+            .retarget(step, nsh_core::geometry::point(Points(x), Points(y)))
+    {
+        input.latch.borrow_mut().take();
+    }
     let scrolling = input.wheel.borrow().is_some()
         || input
             .momentum
@@ -4858,6 +4867,40 @@ mod tests {
             s.behavior.enabled = true;
         }
         (surface, scroll)
+    }
+
+    #[test]
+    fn mouse_notches_retarget_inside_the_surface() {
+        let (surface, _) = scrolling_surface();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 600.0, 400.0);
+        let right = view(
+            &surface.root,
+            3,
+            ViewKind::Scroll,
+            rect(300.0, 0.0, 300.0, 400.0),
+        );
+        right.state_mut().scroll.as_mut().unwrap().behavior.enabled = true;
+        right.state_mut().scroll.as_mut().unwrap().content =
+            nsh_core::geometry::size(Points(300.0), Points(2000.0));
+        let turn = |x, time| {
+            let event = WheelEvent {
+                x,
+                y: 100.0,
+                dx: 0.0,
+                dy: 48.0,
+                precise: false,
+                notches: 1.0,
+                time,
+                modifiers: Modifiers::default(),
+            };
+            let delta = nsh_core::WheelDelta::Lines(nsh_core::geometry::point(0.0, 3.0));
+            assert!(!wheel_event(&surface, &event, delta, None));
+            assert!(wheel(&surface, event));
+            surface.input.latch.borrow().as_ref().unwrap().0.id()
+        };
+        assert_eq!(turn(295.0, 1.0), 2);
+        assert_eq!(turn(304.0, 1.05), 2);
+        assert_eq!(turn(305.0, 1.10), 3);
     }
 
     fn pad(surface: &Rc<Surface>, dy: f32, time: f64, phase: GesturePhase) {
