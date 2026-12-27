@@ -231,11 +231,12 @@ pub(crate) fn params_string(cx: Ctx, v: Raw) -> R<String> {
 fn update(cx: Ctx, this: Raw) -> R<()> {
     let (url, query) = {
         let p = params(cx, this)?;
+        // Parameters of no URL: no query to write out at each change.
+        if p.url.is_undefined() {
+            return Ok(());
+        }
         (p.url.clone_ref(), serialize(&p.list))
     };
-    if url.is_undefined() {
-        return Ok(());
-    }
     let mut u = url_of(cx, url.raw())?;
     if query.is_empty() {
         u.url.set_query(None);

@@ -186,7 +186,7 @@ fn window_bar() -> impl IntoElement {
 Android 上的默认路径分别为 `filesDir/nsh/<app id>` 和 `cacheDir/nsh/<app id>`。
 
 在 Web 上或未配置目录的无界面测试中，相应的函数返回 `None`。关闭磁盘缓存时，`cache_dir()` 返回 `None`。
-写入前请先创建目录。需要在后台任务中使用时，请先在引擎线程读取路径，再将返回的 `PathBuf` 传给后台任务。
+写入前请先创建目录。在 `blocking` 中也可以直接调用 `nsh_core::data_dir()` 和 `nsh_core::cache_dir()`。在 `background` 中或自己创建的线程上，它们返回 `None`：请先读取路径，再将返回的 `PathBuf` 传过去。
 
 ```rust
 let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));

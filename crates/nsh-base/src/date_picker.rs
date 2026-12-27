@@ -37,7 +37,10 @@ use std::rc::Rc;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use nsh_core::{
     AccessibilityValue,
-    element::{JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, Style, TextPartStyle, TsTypes},
+    element::{
+        JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, Style, TextPartStyle, TsTypes,
+        linked_signal,
+    },
     geometry::Axis,
     keymap::When,
     prelude::*,
@@ -663,24 +666,19 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         DatePickerValue::Uncontrolled => own.get(),
     });
     let default_time = move || props.default_time.get().map_or(NaiveTime::MIN, |t| t.0);
-    // The times of the start and end, as the user left them: a value's
-    // own, else the default. A time the user set that the value does not
-    // hold (no day picked yet, or the app keeps its value) shows until the
-    // value changes: derived, not copied by an effect.
-    let edited = signal(None::<(DateTime, (NaiveTime, NaiveTime))>);
-    let times = computed(move || {
+    // A time entered before a day is picked, or while the app keeps its
+    // value, lasts until the value changes. Restoring a previous value
+    // (Cancel) must not bring its discarded draft back with it.
+    let picked = linked_signal(move || {
         let v = current.get();
-        if let Some(times) = edited.with(|e| e.filter(|(at, _)| *at == v).map(|(_, t)| t)) {
-            return times;
-        }
-        let fallback = default_time();
-        let start = v.start().map_or(fallback, |v| v.time());
-        let end = v.end().map_or(start, |v| v.time());
-        (start, end)
+        (v.start().map(|v| v.time()), v.end().map(|v| v.time()))
     });
-    let set_times = move |t: (NaiveTime, NaiveTime)| {
-        edited.set(Some((current.get_untracked(), t)));
-    };
+    let times = computed(move || {
+        let (start, end) = picked.get();
+        let start = start.unwrap_or_else(default_time);
+        (start, end.unwrap_or(start))
+    });
+    let set_times = move |(start, end)| picked.set((Some(start), Some(end)));
     let date = computed(move || current.with(DateTime::date).shaped(props.range.get()));
     // The popup edits the time: a single date with a precision.
     let edits_time = computed(move || props.time_precision.get().is_some() && !props.range.get());

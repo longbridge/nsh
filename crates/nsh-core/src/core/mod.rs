@@ -469,6 +469,10 @@ struct ComponentState {
     /// A GPU view's renderer ([`crate::gpu`]); a native component's is
     /// its `name`.
     source: Option<crate::gpu::GpuSource>,
+    /// A named GPU renderer the registry could not resolve. Keep its name
+    /// so setting the same name again does not repeat the error.
+    missing_renderer: Option<Arc<str>>,
+    missing_reported: std::cell::Cell<bool>,
 }
 
 impl ComponentState {

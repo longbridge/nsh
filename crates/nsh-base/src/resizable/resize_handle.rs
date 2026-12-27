@@ -95,7 +95,8 @@ pub enum HandleEdge {
 }
 
 /// What a band reports of a drag: its start, the pointer's offset since
-/// along the band's axis, and its end with the last offset.
+/// along the band's axis, and its end with the last offset (none when the
+/// system took the drag: a move back to where it started comes first).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Drag {
     Start,
@@ -170,6 +171,17 @@ pub(crate) fn band(
                 offset(e)
             };
             end_active(by);
+        }
+    };
+    // The system took the pointer (a call, the notification shade, another
+    // window): what was dragged goes back to where the drag started.
+    let cancel = {
+        let (drag, end_active) = (drag.clone(), end_active.clone());
+        move |_: &ResponderEvent| {
+            if state.get_untracked() == ResizeHandleState::Dragging {
+                drag(Drag::Move(Points::ZERO));
+            }
+            end_active(Points::ZERO);
         }
     };
     let band = view()
@@ -250,8 +262,8 @@ pub(crate) fn band(
             moved(Drag::Move(by));
         }
     })
-    .on_responder_release(finish.clone())
-    .on_responder_terminate(finish)
+    .on_responder_release(finish)
+    .on_responder_terminate(cancel)
 }
 
 /// One Cell of the terminal's grid, when the app runs in a terminal.
@@ -437,8 +449,9 @@ pub enum ResizeHandleEvent {
     /// down (right and down are positive).
     #[args(offset)]
     DragMove(Points),
-    /// The drag ended (the pointer lifted, or the system took it), with
-    /// its last offset.
+    /// The drag ended, with its last offset. When the system took the
+    /// pointer, a move back to 0 comes first and it ends there: what was
+    /// resized is as it was when the drag started.
     #[args(offset)]
     DragEnd(Points),
     /// The pointer came over it, left it, pressed or dragged it.

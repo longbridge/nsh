@@ -1313,18 +1313,7 @@ impl<M: TextEngine> Core<M> {
                         },
                         size.height,
                     );
-                    let trials = std::cell::Cell::new(0);
-                    let text = Arc::new(fitted(
-                        engine,
-                        &cx.text,
-                        &cx.alignments,
-                        &cx.options,
-                        fit_size,
-                        min,
-                        &trials,
-                    ));
-                    cache.prepares += trials.get() + 1;
-                    let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
+                    let (text, prepared) = fitted(engine, cache, cx, fit_size, min);
                     let text_layout = engine.layout(&prepared, fit_size);
                     commit_text(
                         engine,

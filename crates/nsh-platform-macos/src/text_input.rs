@@ -68,6 +68,7 @@ use nsh_core::{
     Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, PayloadValue,
     Points, SubmitBehavior, TextAlign, ViewKind,
     geometry::{Point, Size, px},
+    platform::Os,
     tailwind::state,
     text_edit::{char_len, clip_chars},
 };
@@ -527,8 +528,18 @@ impl Ctx {
         }
     }
 
+    /// AppKit changed what the editor shows: the shader pictures holding it
+    /// are taken again. A blinking caret does not come here, so an input at
+    /// rest costs an effect around it nothing.
+    fn shows_anew(&self) {
+        if let Some((_, view, _)) = self.get() {
+            crate::shader::editor_changed(&view);
+        }
+    }
+
     /// A text view's text scrolled, or its size or the viewport's changed.
     fn scrolled(&self) {
+        self.shows_anew();
         if let Some((surface, view, input)) = self.get() {
             report_scroll(&surface, &view, &input);
         }
@@ -606,6 +617,7 @@ impl Ctx {
     /// (unmarking leaves the text as it is: the selection or the commands
     /// that unmark come here too).
     fn composition_changed(&self) {
+        self.shows_anew();
         let Some(input) = self.input.upgrade() else {
             return;
         };
@@ -694,6 +706,7 @@ impl Ctx {
 
     /// The caret or selection may have moved.
     fn selection_changed(&self) {
+        self.shows_anew();
         let Some((surface, view, input)) = self.get() else {
             return;
         };
@@ -856,6 +869,7 @@ impl Ctx {
 
     /// Focus entered or left the editor.
     fn focus_changed(&self, focused: bool) {
+        self.shows_anew();
         let Some((surface, view, input)) = self.get() else {
             return;
         };
@@ -916,6 +930,11 @@ impl Ctx {
         }
         if input.focused.replace(focused) == focused {
             return;
+        }
+        if focused && !crate::popup::refocusing() {
+            // A click into the field moves the focus without NSH: a
+            // component, or a web view whose page had it, blurs now.
+            crate::native::focus_moved(Some(view.ns()));
         }
         set_focused(&surface, &view, focused);
         if focused {
@@ -1722,6 +1741,9 @@ macro_rules! define_field {
                     if let Some(input) = &input {
                         input.focusing.set(true);
                     }
+                    if let Some(window) = self.window() {
+                        crate::popup::focus_enters(&window);
+                    }
                     // SAFETY: NSResponder's method, on the field.
                     let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
                     if let Some(input) = &input {
@@ -2270,6 +2292,9 @@ define_text_view!(
 
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
+            if let Some(window) = self.window() {
+                crate::popup::focus_enters(&window);
+            }
             // SAFETY: NSTextView's own method.
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok && let Some(cx) = self.ivars().get() {
@@ -2412,6 +2437,17 @@ define_text_view!(
                 unsafe { actual.write(range) };
             }
             window.convertRectToScreen(self.convertRect_toView(visible, None))
+        }
+
+        /// The spelling checker answered, a little after the text changed:
+        /// nothing else says that the underlines came or went.
+        #[unsafe(method(setSpellingState:range:))]
+        fn set_spelling_state(&self, state: objc2_foundation::NSInteger, range: NSRange) {
+            // SAFETY: NSTextView's own method, with the arguments it was given.
+            let _: () = unsafe { msg_send![super(self), setSpellingState: state, range: range] };
+            if let Some(cx) = self.ivars().get() {
+                cx.shows_anew();
+            }
         }
 
         /// A paste (Edit > Paste, Command+V, the context menu): reported,
@@ -2888,9 +2924,11 @@ fn text_area_pasting(area: &TextArea, pasteboard: &NSPasteboard) -> bool {
 
 define_text_view!(
     /// The field editor of a single-line input ([`FieldCell`]): AppKit's
-    /// shared one, but for pastes, which an input reports (`onPaste`).
+    /// shared one, but for pastes, which an input reports (`onPaste`). Its
+    /// ivars own the spelling override state of this window's editor.
     #[unsafe(super(NSTextView, NSText, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<FieldSpelling>]
     #[name = "NshFieldEditor"]
     struct FieldEditor;
     surface = editor_surface;
@@ -2956,6 +2994,17 @@ define_text_view!(
                     msg_send![super(self), setMarkedText: string, selectedRange: selected, replacementRange: replacement]
                 };
             });
+        }
+
+        /// The spelling checker answered, a little after the text changed:
+        /// nothing else says that the underlines came or went.
+        #[unsafe(method(setSpellingState:range:))]
+        fn set_spelling_state(&self, state: objc2_foundation::NSInteger, range: NSRange) {
+            // SAFETY: NSTextView's own method, with the arguments it was given.
+            let _: () = unsafe { msg_send![super(self), setSpellingState: state, range: range] };
+            if let Some(cx) = field_ctx(self) {
+                cx.shows_anew();
+            }
         }
 
         /// A paste (Edit > Paste, Command+V, the context menu): reported,
@@ -3144,11 +3193,17 @@ macro_rules! define_field_cell {
                     // SAFETY: NSCell's own setup of the editor it returns.
                     let text: Retained<NSText> =
                         unsafe { msg_send![super(self), setUpFieldEditorAttributes: text] };
-                    if let Some(view) = text.downcast_ref::<NSTextView>()
+                    if let Some(view) = text.downcast_ref::<NSTextView>() {
+                        if let Some(cx) = cell_ctx(self)
+                            && let Some(input) = cx.input.upgrade()
+                        {
+                            let config = input.config.borrow();
+                            apply_field_spelling(view, &config);
+                        }
                         // SAFETY: AppKit's getter on the main thread.
-                        && let Some(layout) = unsafe { view.layoutManager() }
-                    {
-                        layout.setUsesFontLeading(false);
+                        if let Some(layout) = unsafe { view.layoutManager() } {
+                            layout.setUsesFontLeading(false);
+                        }
                     }
                     text
                 }
@@ -3344,6 +3399,123 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpellingSwitches {
+    spelling: bool,
+    correction: bool,
+    quotes: bool,
+    dashes: bool,
+    replacement: bool,
+}
+
+impl SpellingSwitches {
+    fn from_config(config: &InputConfig) -> Self {
+        spelling_switches(config, AutomaticCorrections::read)
+    }
+
+    fn apply(self, text: &NSTextView) {
+        text.setContinuousSpellCheckingEnabled(self.spelling);
+        text.setAutomaticSpellingCorrectionEnabled(self.correction);
+        text.setAutomaticQuoteSubstitutionEnabled(self.quotes);
+        text.setAutomaticDashSubstitutionEnabled(self.dashes);
+        text.setAutomaticTextReplacementEnabled(self.replacement);
+    }
+}
+
+/// The user's Keyboard > Text Input substitution preferences; `autoCorrect`
+/// decides whether they apply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AutomaticCorrections {
+    quotes: bool,
+    dashes: bool,
+    replacement: bool,
+}
+
+impl AutomaticCorrections {
+    fn read() -> Self {
+        Self {
+            quotes: NSSpellChecker::isAutomaticQuoteSubstitutionEnabled(),
+            dashes: NSSpellChecker::isAutomaticDashSubstitutionEnabled(),
+            replacement: NSSpellChecker::isAutomaticTextReplacementEnabled(),
+        }
+    }
+}
+
+/// The spelling a single-line field forces; `None` leaves AppKit's state alone.
+fn field_spelling(config: &InputConfig) -> Option<bool> {
+    if config.secure || config.visible_password() || config.spell_check.is_some() {
+        Some(config.checks_spelling(Os::MacOs))
+    } else {
+        None
+    }
+}
+
+/// The spelling override of a window's shared field editor: AppKit's own
+/// value is saved when an explicit or password field first overrides the
+/// editor, and restored once when an unset field takes it back. The state
+/// lives on the window's [`FieldEditor`], so closing the window drops it with
+/// the editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FieldSpelling {
+    appkit: Option<bool>,
+}
+
+impl FieldSpelling {
+    /// The next state and the value to write to AppKit, if any. `required` is
+    /// the spelling NSH forces; `None` leaves an unset field to AppKit and
+    /// restores its saved value only while an override is active, so an
+    /// AppKit change made while no override is active stays.
+    fn plan(self, current: bool, required: Option<bool>) -> (Self, Option<bool>) {
+        match required {
+            Some(enabled) => {
+                let appkit = self.appkit.or(Some(current));
+                (Self { appkit }, (current != enabled).then_some(enabled))
+            }
+            None => match self.appkit {
+                Some(appkit) => (Self::default(), (current != appkit).then_some(appkit)),
+                None => (self, None),
+            },
+        }
+    }
+}
+
+/// Applies a single-line field's spelling to its editor.
+fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
+    let required = field_spelling(config);
+    if let Some(editor) = view.downcast_ref::<FieldEditor>() {
+        let current = view.isContinuousSpellCheckingEnabled();
+        let (state, write) = editor.ivars().get().plan(current, required);
+        editor.ivars().set(state);
+        if let Some(enabled) = write {
+            view.setContinuousSpellCheckingEnabled(enabled);
+        }
+    } else if let Some(enabled) = required
+        && view.isContinuousSpellCheckingEnabled() != enabled
+    {
+        view.setContinuousSpellCheckingEnabled(enabled);
+    }
+}
+
+/// The spelling and correction switches for a multiline field's editor.
+fn spelling_switches(
+    config: &InputConfig,
+    read_automatic: impl FnOnce() -> AutomaticCorrections,
+) -> SpellingSwitches {
+    let correction = config.auto_correct && !config.visible_password();
+    let automatic = if correction {
+        read_automatic()
+    } else {
+        AutomaticCorrections::default()
+    };
+    SpellingSwitches {
+        spelling: config.checks_spelling(Os::MacOs),
+        correction,
+        quotes: correction && automatic.quotes,
+        dashes: correction && automatic.dashes,
+        replacement: correction && automatic.replacement,
+    }
+}
+
 /// Reports the text an undo or redo changed in an input. AppKit's text
 /// views change their text without `textDidChange:` (nor a field's
 /// `controlTextDidChange:`) when the undo manager replays an edit, so JS
@@ -3411,7 +3583,7 @@ fn field_editor(mtm: MainThreadMarker, window: &objc2_app_kit::NSWindow) -> Reta
         {
             return editor.clone();
         }
-        let this = FieldEditor::alloc(mtm).set_ivars(());
+        let this = FieldEditor::alloc(mtm).set_ivars(Cell::new(FieldSpelling::default()));
         // SAFETY: NSTextView's initializer (it makes its own text system).
         let editor: Retained<FieldEditor> =
             unsafe { msg_send![super(this), initWithFrame: ns_rect(0.0, 0.0, 0.0, 0.0)] };
@@ -4194,6 +4366,7 @@ impl InputState {
         // start and selects from there on release. A multiline input's
         // TextKit 2 view must not be asked for its `layoutManager`.
         if let Editor::Line { .. } = &*self.editor.borrow() {
+            apply_field_spelling(&view, &config);
             // SAFETY: the field editor's layout objects, on the main thread.
             unsafe {
                 if let (Some(layout), Some(container)) =
@@ -4619,7 +4792,7 @@ fn warm_text() {
     let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), ns_rect(0.0, 0.0, 100.0, 40.0));
     text.setRichText(false);
     text.setAllowsUndo(true);
-    text.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(13.0)));
+    text.setFont(crate::text::ns_system_font(13.0, 400).as_deref());
     text.setString(&NSString::from_str("Aa"));
     scroller.setDocumentView(Some(&text));
     // SAFETY: NSTextView's TextKit 2 objects and their methods, when it has
@@ -4758,22 +4931,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             text.setBaseWritingDirection(direction);
             text.setEditable(config.editable);
             text.setSelectable(true);
-            // Never in a password shown as plain text.
-            let correct = config.auto_correct && !config.visible_password();
-            text.setContinuousSpellCheckingEnabled(correct);
-            text.setAutomaticSpellingCorrectionEnabled(correct);
-            // Smart quotes, dashes and text replacement are the system's
-            // corrections too: off with `autoCorrect`, else the user's
-            // settings (Keyboard › Text Input), so typed code stays as typed.
-            text.setAutomaticQuoteSubstitutionEnabled(
-                correct && NSSpellChecker::isAutomaticQuoteSubstitutionEnabled(),
-            );
-            text.setAutomaticDashSubstitutionEnabled(
-                correct && NSSpellChecker::isAutomaticDashSubstitutionEnabled(),
-            );
-            text.setAutomaticTextReplacementEnabled(
-                correct && NSSpellChecker::isAutomaticTextReplacementEnabled(),
-            );
+            SpellingSwitches::from_config(config).apply(text);
             apply_paragraph(text, storage, &style);
             apply_kern(text, Some(storage), input_kern(&config.style));
             let applied = apply_text_locale(text, Some(storage), config.locale);
@@ -5416,6 +5574,32 @@ fn sync_view(view: &NshView, lifted: &mut bool) {
     }
 }
 
+/// Lays out and draws the editors of `views` that show, all in visible
+/// windows, for a picture taken before AppKit's own pass of this turn. Only
+/// the window's display puts the layers a text view just made into the
+/// tree, once the view is laid out: a view's own display leaves them out.
+/// It draws what is due, which that pass then finds done.
+pub(crate) fn draw_now(views: Vec<NshView>) {
+    let pads: Vec<_> = views
+        .iter()
+        .filter_map(|view| Some(view.state().input.as_ref()?.pad.clone()))
+        .filter(|pad| !pad.isHiddenOrHasHiddenAncestor())
+        .filter_map(|pad| Some((pad.window()?, pad)))
+        .collect();
+    for (_, pad) in &pads {
+        pad.layoutSubtreeIfNeeded();
+    }
+    for (window, _) in &pads {
+        window.displayIfNeeded();
+    }
+}
+
+/// `window` became the key one or no longer is: AppKit colors the selection
+/// of its focused input anew and shows or hides the caret.
+pub(crate) fn window_key_changed(window: &objc2_app_kit::NSWindow) {
+    let _ = with_focused(window, |_, cx| cx.shows_anew());
+}
+
 /// The view's own box (its content space starts at its top left).
 fn bounds_of(frame: Bounds<Points>) -> Bounds<Points> {
     Bounds {
@@ -5474,6 +5658,7 @@ fn surroundings(view: &NshView, bounds: Bounds<Points>, content: Bounds<Points>)
 fn set_hidden(input: &InputState, hidden: bool) {
     if input.pad.isHidden() != hidden {
         input.pad.setHidden(hidden);
+        input.cx.shows_anew();
     }
 }
 
@@ -5598,6 +5783,7 @@ fn place(view: &NshView, input: &InputState) {
             }
         }
     }
+    input.cx.shows_anew();
 }
 
 /// The insertion point at UTF-16 offset `at` in `text_view`'s coordinates,
@@ -5828,6 +6014,7 @@ fn clip_pad(input: &InputState, clips: Vec<PadClip>) {
     if *input.clips.borrow() == clips {
         return;
     }
+    input.cx.shows_anew();
     input.pad.setWantsLayer(true);
     let layer = input.pad.layer().expect("a layer-backed input pad");
     let mut mask: Option<Retained<CALayer>> = None;
@@ -6002,10 +6189,12 @@ fn place_pad(
                 if current.rect != rect || !beside {
                     host.set_raised(&input.pad, rect, lifted.anchor.ns());
                     current.rect = rect;
+                    input.cx.shows_anew();
                 }
                 if (current.alpha - alpha).abs() > 1e-4 {
                     input.pad.setAlphaValue(alpha as CGFloat);
                     current.alpha = alpha;
+                    input.cx.shows_anew();
                 }
             }
         } else {
@@ -6043,6 +6232,7 @@ fn place_pad(
         None => host.set_native(&input.pad, rect),
     }
     fit_bounds();
+    input.cx.shows_anew();
     input.pad.setAlphaValue(alpha as CGFloat);
     *input.lift.borrow_mut() = target.map(|l| Lift {
         host: objc2::rc::Weak::new(l.host.ns()),
@@ -6121,6 +6311,7 @@ pub(crate) fn animated(view: &NshView) {
         }
         Editor::Area { view, .. } => view.setTextColor(Some(&color)),
     }
+    input.cx.shows_anew();
 }
 
 /// A growing input already reveals its selection in `place`. A constrained
@@ -6748,6 +6939,127 @@ fn input_text(string: &NSString, range: NSRange) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_line_spelling_overrides_only_explicit_and_passwords() {
+        let mut config = InputConfig::default();
+        config.auto_correct = false;
+        assert_eq!(
+            field_spelling(&config),
+            None,
+            "unset leaves AppKit's own state, not autoCorrect"
+        );
+        config.spell_check = Some(true);
+        assert_eq!(field_spelling(&config), Some(true));
+        config.spell_check = Some(false);
+        config.auto_correct = true;
+        assert_eq!(field_spelling(&config), Some(false));
+        config.spell_check = Some(true);
+        config.secure = true;
+        assert_eq!(field_spelling(&config), Some(false));
+        config.secure = false;
+        config.auto_fill = nsh_core::AutoFill::Password;
+        assert_eq!(field_spelling(&config), Some(false));
+    }
+
+    #[test]
+    fn field_spelling_saves_once_and_restores_once() {
+        let (state, write) = FieldSpelling::default().plan(true, None);
+        assert_eq!(state, FieldSpelling::default());
+        assert_eq!(write, None);
+
+        let (state, write) = FieldSpelling::default().plan(false, Some(true));
+        assert_eq!(state.appkit, Some(false));
+        assert_eq!(write, Some(true));
+        let (state, write) = state.plan(true, Some(true));
+        assert_eq!(state.appkit, Some(false));
+        assert_eq!(write, None);
+        let (state, write) = state.plan(true, Some(false));
+        assert_eq!(state.appkit, Some(false));
+        assert_eq!(write, Some(false));
+
+        let (state, write) = state.plan(false, None);
+        assert_eq!(state, FieldSpelling::default());
+        assert_eq!(write, Some(false));
+        let (state, write) = state.plan(true, None);
+        assert_eq!(state, FieldSpelling::default());
+        assert_eq!(write, None);
+
+        let (state, write) = FieldSpelling::default().plan(true, Some(false));
+        assert_eq!(state.appkit, Some(true));
+        assert_eq!(write, Some(false));
+        let (state, write) = state.plan(false, None);
+        assert_eq!(state, FieldSpelling::default());
+        assert_eq!(write, Some(true));
+        assert_eq!(
+            FieldSpelling::default(),
+            FieldSpelling { appkit: None },
+            "a new window's editor starts with no saved override"
+        );
+    }
+
+    #[test]
+    fn auto_correct_and_spell_check_are_separate_switches() {
+        let all = AutomaticCorrections {
+            quotes: true,
+            dashes: true,
+            replacement: true,
+        };
+        let mut config = InputConfig::default();
+        config.auto_correct = false;
+        config.spell_check = Some(true);
+        let reads = Cell::new(0);
+        let switches = spelling_switches(&config, || {
+            reads.set(reads.get() + 1);
+            all
+        });
+        assert_eq!(reads.get(), 0);
+        assert_eq!(
+            switches,
+            SpellingSwitches {
+                spelling: true,
+                correction: false,
+                quotes: false,
+                dashes: false,
+                replacement: false,
+            }
+        );
+        config.auto_correct = true;
+        config.spell_check = Some(false);
+        let reads = Cell::new(0);
+        let switches = spelling_switches(&config, || {
+            reads.set(reads.get() + 1);
+            AutomaticCorrections {
+                quotes: true,
+                dashes: false,
+                replacement: true,
+            }
+        });
+        assert_eq!(reads.get(), 1);
+        assert_eq!(
+            switches,
+            SpellingSwitches {
+                spelling: false,
+                correction: true,
+                quotes: true,
+                dashes: false,
+                replacement: true,
+            }
+        );
+        config.spell_check = Some(true);
+        config.secure = true;
+        let switches = spelling_switches(&config, || all);
+        assert!(!switches.spelling);
+        assert!(switches.correction);
+        config.secure = false;
+        config.auto_fill = nsh_core::AutoFill::Password;
+        let switches = spelling_switches(&config, || all);
+        assert!(!switches.spelling);
+        assert!(!switches.correction);
+        assert!(!switches.quotes);
+        assert!(!switches.dashes);
+        assert!(!switches.replacement);
+    }
 
     #[test]
     fn input_text_preserves_unicode_and_replaces_incomplete_surrogates() {

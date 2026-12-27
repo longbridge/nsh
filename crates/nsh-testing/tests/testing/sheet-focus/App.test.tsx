@@ -5,8 +5,10 @@ for (const platform of ["macos", "windows", "linux", "web"] as const) {
     const app = await open("./App.tsx", { platform });
     await app.press("id:open");
     await app.waitFor("first");
-    await app.waitFor("log first");
-    expect(app.shows("log first")).toBe(true);
+    // Windows focuses the trigger on pointer down, before the sheet opens.
+    const expected = platform === "windows" ? "log open first" : "log first";
+    await app.waitFor(expected);
+    expect(app.shows(expected)).toBe(true);
   });
 
   test(`a sheet opened from the keyboard focuses its first control on ${platform}`, async () => {

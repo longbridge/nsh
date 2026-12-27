@@ -182,7 +182,7 @@ with a `side`, `"old"` or `"new"`: the text its `range` counts in. Lines count f
 as JS strings and the `Editor` count them. A decoration's `class` and `style` style its range's text. Its `lineClass`
 and `lineStyle` style the rows of its lines on its side, over the change's tint and behind the text. Its `token` colors
 the text as the built-in highlighting colors that kind of token (`comment`, `keyword`, `string`, `number`, `title`,
-`attr`, `built`, `deletion`). `highlighting={false}` turns the built-in highlighter off: the texts are not parsed, and
+`attr`, `built`, `deletion`, `bold`, `italic`, `operator`). `highlighting={false}` turns the built-in highlighter off: the texts are not parsed, and
 the decorations color them alone.
 
 ```tsx tabs

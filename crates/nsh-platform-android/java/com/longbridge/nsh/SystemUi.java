@@ -399,7 +399,7 @@ final class SystemUi {
     private static android.widget.EditText textField(AlertDialog.Builder b, Activity activity, String input,
             String placeholder, boolean selectAll, int textColor, int hintColor) {
         android.content.Context context = b.getContext();
-        android.widget.EditText field = new android.widget.EditText(context);
+        android.widget.EditText field = new ClipEditText(context);
         field.setSingleLine(true);
         // Not full screen in landscape: the alert stays in sight, as the app's inputs do (InputBox).
         field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
@@ -632,9 +632,11 @@ final class SystemUi {
                             || d.hasMimeType(android.content.ClipDescription.MIMETYPE_TEXT_HTML));
             return text ? "" : null;
         }
-        android.content.ClipData clip = clipboard.getPrimaryClip();
+        android.content.ClipData clip = ClipboardReads.clip(context);
         if (clip == null || clip.getItemCount() == 0) return null;
-        CharSequence text = clip.getItemAt(0).coerceToText(context);
+        android.content.ClipData.Item item = clip.getItemAt(0);
+        CharSequence text = ClipboardReads.text(context, item,
+                item.getUri() == null ? null : ShareReceiver.ownAuthorities(context));
         return text != null && text.length() > 0 ? text.toString() : null;
     }
 }

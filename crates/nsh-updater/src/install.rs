@@ -32,6 +32,7 @@
 //! [`Installation::can_install`]: the app sends the user to the download.
 
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     ffi::OsString,
     fs,
@@ -258,7 +259,7 @@ impl Installation {
             target: self.root.clone(),
             executable: PathBuf::new(),
         };
-        unpack(archive, &staged.scratch)?;
+        unpack(archive, &staged.scratch, LIMITS)?;
         staged.new = single_entry(&staged.scratch)?;
         staged.executable = self.check_new(&staged.new)?;
         staged.target = self.target(&staged.new);
@@ -493,28 +494,78 @@ fn staging(parent: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("no free staging directory"))
 }
 
-/// Unpacks an archive; entries outside `into` are refused by both readers.
-fn unpack(archive: &Path, into: &Path) -> Result<(), Error> {
+/// What an update may unpack to: far more than an app holds, and less than
+/// a small archive can be made to fill a disk with.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// The bytes of its files.
+    bytes: u64,
+    /// The parts of its entries' paths: `App/bin/app` is three, as an entry
+    /// also makes the directories it is in.
+    parts: u64,
+}
+
+const LIMITS: Limits = Limits {
+    bytes: 8 << 30,
+    parts: 1_000_000,
+};
+
+/// The most parts one path may have: far more than an app's, which go about
+/// ten deep.
+const MAX_DEPTH: usize = 64;
+
+impl Limits {
+    /// Takes the entry at `path`, of `bytes` bytes, from what is left.
+    fn take(&mut self, path: &[u8], bytes: u64) -> std::io::Result<()> {
+        // `\` separates too on Windows.
+        let parts = path.split(|b| matches!(b, b'/' | b'\\'));
+        // An entry without a name counts as well.
+        let parts = parts.filter(|part| !part.is_empty()).count().max(1);
+        if parts > MAX_DEPTH {
+            return Err(std::io::Error::other("a path is too deep"));
+        }
+        self.parts = self
+            .parts
+            .checked_sub(parts as u64)
+            .ok_or_else(|| std::io::Error::other("too many files"))?;
+        self.bytes = self.bytes.checked_sub(bytes).ok_or_else(too_large)?;
+        Ok(())
+    }
+}
+
+fn too_large() -> std::io::Error {
+    std::io::Error::other("the files are too large")
+}
+
+/// Unpacks an archive; entries outside `into` are refused by both readers,
+/// and so is an archive over `limits`. Files keep their permissions, but not
+/// the set-user-ID, set-group-ID and sticky bits, which no app needs.
+fn unpack(archive: &Path, into: &Path, limits: Limits) -> Result<(), Error> {
     let mut file = fs::File::open(archive)?;
     let mut magic = [0u8; 2];
     std::io::Read::read_exact(&mut file, &mut magic)?;
     std::io::Seek::rewind(&mut file)?;
-    match &magic {
-        [0x1f, 0x8b] => {
-            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
-            tar.set_preserve_permissions(true);
-            unpack_tar(&mut tar, into).map_err(|e| Error::Install(format!("unpack: {e}")))
-        }
-        _ if is_tar(&mut file)? => {
-            let mut tar = tar::Archive::new(file);
-            tar.set_preserve_permissions(true);
-            unpack_tar(&mut tar, into).map_err(|e| Error::Install(format!("unpack: {e}")))
-        }
-        b"PK" => zip::ZipArchive::new(file)
-            .and_then(|mut zip| zip.extract(into))
-            .map_err(|e| Error::Install(format!("unpack: {e}"))),
-        _ => Err(Error::Install("not a .tar.gz, .tar or .zip".into())),
+    let unpacked = match &magic {
+        [0x1f, 0x8b] => unpack_tar(flate2::read::GzDecoder::new(file), into, limits),
+        _ if is_tar(&mut file)? => unpack_tar(file, into, limits),
+        b"PK" => unpack_zip(file, into, limits),
+        _ => return Err(Error::Install("not a .tar.gz, .tar or .zip".into())),
+    };
+    unpacked.map_err(|e| Error::Install(format!("unpack: {e}")))
+}
+
+/// Unpacks a `.zip` whose entries declare no more than `limits`. An entry
+/// that holds more than it declares fails while it is extracted ([`zip`]
+/// 9.0.1 and later).
+fn unpack_zip(file: fs::File, into: &Path, mut limits: Limits) -> std::io::Result<()> {
+    let mut zip = zip::ZipArchive::new(file)?;
+    for index in 0..zip.len() {
+        let entry = zip.by_index_raw(index)?;
+        limits.take(entry.name_raw(), entry.size())?;
     }
+    // It clears the bits above the permissions itself.
+    zip.extract(into)?;
+    Ok(())
 }
 
 /// Whether `file` is a plain `.tar` (a patched update, [`crate::delta`]):
@@ -528,25 +579,63 @@ fn is_tar(file: &mut fs::File) -> std::io::Result<bool> {
     Ok(tar)
 }
 
+/// What the headers of one `.tar` entry may take, long names and extended
+/// attributes included: [`tar`] reads those into memory, whatever their size.
+const MAX_TAR_HEADERS: u64 = 1 << 20;
+
+/// A reader that fails once it read `left` bytes.
+struct Bounded<'a, R> {
+    inner: R,
+    left: &'a Cell<u64>,
+}
+
+impl<R: std::io::Read> std::io::Read for Bounded<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let left = self.left.get().checked_sub(n as u64);
+        self.left.set(left.ok_or_else(too_large)?);
+        Ok(n)
+    }
+}
+
 /// As [`tar::Archive::unpack`], without the AppleDouble files (`._<name>`)
 /// macOS's `tar` adds for a file's extended attributes, every file having
 /// some there: beside the app they are a second entry, in it they break its
 /// signature.
-fn unpack_tar<R: std::io::Read>(tar: &mut tar::Archive<R>, into: &Path) -> std::io::Result<()> {
+fn unpack_tar(tar: impl std::io::Read, into: &Path, mut limits: Limits) -> std::io::Result<()> {
+    // Without `set_preserve_permissions`: permissions are kept, the bits
+    // above them are not.
+    let left = Cell::new(MAX_TAR_HEADERS);
+    let mut tar = tar::Archive::new(Bounded {
+        inner: tar,
+        left: &left,
+    });
     let mut directories = Vec::new();
     for entry in tar.entries()? {
         let mut entry = entry?;
-        let path = entry.path()?;
-        if path
+        limits.take(&entry.path_bytes(), entry.size())?;
+        // Its contents, unpacked here or skipped on the way to the next
+        // entry, then that entry's headers.
+        left.set(entry.size().saturating_add(MAX_TAR_HEADERS));
+        let apple_double = entry
+            .path()?
             .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("._"))
-        {
+            .is_some_and(|name| name.to_string_lossy().starts_with("._"));
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            if !apple_double {
+                directories.push(entry);
+            }
             continue;
         }
-        if entry.header().entry_type().is_dir() {
-            directories.push(entry);
-        } else {
+        if !apple_double {
             entry.unpack_in(into)?;
+        }
+        if kind.is_gnu_sparse() {
+            // Its size counts holes the archive does not store: what is left
+            // of that is not for the next entry's headers.
+            std::io::copy(&mut entry, &mut std::io::sink())?;
+            left.set(MAX_TAR_HEADERS);
         }
     }
     // Last and deepest first: a directory's mode may not let files in.
@@ -1953,6 +2042,206 @@ mod tests {
         staged.finish().unwrap();
         assert_eq!(version(&root), "2.0.0");
         assert_eq!(left_beside(dir.path()), Vec::<String>::new());
+    }
+
+    /// An app of a program and `zeros` bytes that compress to almost
+    /// nothing, as a `.tar.gz` and a `.zip`; the program is set-user-ID.
+    fn archives_of_zeros(dir: &Path, zeros: usize) -> [PathBuf; 2] {
+        use std::io::Write as _;
+        let files = [
+            ("App/app", 0o4755, &b"#!"[..]),
+            ("App/zeros", 0o640, &vec![0; zeros]),
+        ];
+
+        let gz_path = dir.join("app.tar.gz");
+        let gz = flate2::write::GzEncoder::new(
+            fs::File::create(&gz_path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut tar = tar::Builder::new(gz);
+        for (name, mode, bytes) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(mode);
+            header.set_size(bytes.len() as u64);
+            tar.append_data(&mut header, name, bytes).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+
+        let zip_path = dir.join("app.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        for (name, mode, bytes) in files {
+            // `unix_permissions` keeps the permissions alone.
+            let options = zip::write::SimpleFileOptions::default().unix_permissions(mode);
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        // The set-user-ID bit, in the central directory's external attributes.
+        let mut bytes = fs::read(&zip_path).unwrap();
+        let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        bytes[central + 41] |= 0o4000u16.to_le_bytes()[1];
+        fs::write(&zip_path, bytes).unwrap();
+
+        [gz_path, zip_path]
+    }
+
+    #[test]
+    fn an_archive_unpacks_within_its_limits() {
+        const ZEROS: usize = 1 << 20;
+        let dir = TempDir::new();
+        let exact = Limits {
+            bytes: ZEROS as u64 + 2,
+            // `App/app` and `App/zeros`.
+            parts: 4,
+        };
+        for (i, archive) in archives_of_zeros(dir.path(), ZEROS).iter().enumerate() {
+            assert!(fs::metadata(archive).unwrap().len() < 20_000);
+            let unpacked = |name: &str, limits| {
+                let into = dir.path().join(format!("{name}-{i}"));
+                fs::create_dir(&into).unwrap();
+                (unpack(archive, &into, limits), into)
+            };
+
+            let (result, into) = unpacked("exact", exact);
+            result.unwrap();
+            assert_eq!(fs::read(into.join("App/zeros")).unwrap(), vec![0; ZEROS]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = |name| {
+                    let meta = fs::metadata(into.join("App").join(name)).unwrap();
+                    meta.permissions().mode() & 0o7777
+                };
+                assert_eq!((mode("app"), mode("zeros")), (0o755, 0o640));
+            }
+
+            let bytes = Limits {
+                bytes: exact.bytes - 1,
+                ..exact
+            };
+            let (result, into) = unpacked("bytes", bytes);
+            assert!(result.unwrap_err().to_string().contains("too large"));
+            assert!(!into.join("App/zeros").exists());
+
+            let parts = Limits { parts: 3, ..exact };
+            let (result, into) = unpacked("parts", parts);
+            assert!(result.unwrap_err().to_string().contains("too many"));
+            assert!(!into.join("App/zeros").exists());
+        }
+    }
+
+    #[test]
+    fn an_archive_with_a_too_deep_path_is_refused() {
+        let dir = TempDir::new();
+        for (extra, unpacks) in [(0, true), (1, false)] {
+            // `App/`, the directories and `f`.
+            let name = format!("App/{}f", "a/".repeat(MAX_DEPTH - 2 + extra));
+            let mut tar = tar::Builder::new(fs::File::create(dir.path().join("tar")).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(0);
+            tar.append_data(&mut header, &name, std::io::empty())
+                .unwrap();
+            tar.finish().unwrap();
+            let zip = fs::File::create(dir.path().join("zip")).unwrap();
+            let mut zip = zip::ZipWriter::new(zip);
+            zip.start_file(&name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.finish().unwrap();
+            for archive in ["tar", "zip"] {
+                let into = dir.path().join(format!("{archive}-{extra}"));
+                fs::create_dir(&into).unwrap();
+                let result = unpack(&dir.path().join(archive), &into, LIMITS);
+                assert_eq!(into.join(&name).exists(), unpacks, "{archive}");
+                match result {
+                    Ok(()) => assert!(unpacks),
+                    Err(e) => assert!(e.to_string().contains("too deep"), "{e}"),
+                }
+            }
+        }
+    }
+
+    /// Adds a name of twice what an entry's headers may take, which is read
+    /// into memory whole before its entry is known.
+    fn append_endless_name(tar: &mut tar::Builder<Vec<u8>>) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::GNULongName);
+        header.set_size(2 * MAX_TAR_HEADERS);
+        header.set_cksum();
+        let name = vec![b'a'; 2 * MAX_TAR_HEADERS as usize];
+        tar.append(&header, &name[..]).unwrap();
+    }
+
+    #[test]
+    fn a_tar_with_an_endless_name_is_refused() {
+        let dir = TempDir::new();
+        let mut tar = tar::Builder::new(Vec::new());
+        append_endless_name(&mut tar);
+        let tar = tar.into_inner().unwrap();
+        let refused = unpack_tar(&tar[..], dir.path(), LIMITS).unwrap_err();
+        assert!(refused.to_string().contains("too large"), "{refused}");
+    }
+
+    /// A sparse file's size is not what the archive stores for it, so it
+    /// leaves no room for the headers after it.
+    #[test]
+    fn a_sparse_file_leaves_the_limit_of_the_next_headers() {
+        const SIZE: u64 = 8 * MAX_TAR_HEADERS;
+        for name in ["sparse", "._sparse"] {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_path(name).unwrap();
+            header.set_mode(0o644);
+            header.set_size(0);
+            header.set_entry_type(tar::EntryType::GNUSparse);
+            let gnu = header.as_gnu_mut().unwrap();
+            gnu.set_real_size(SIZE);
+            // One block, empty and at the end: all before it is a hole.
+            gnu.sparse[0].offset = *format!("{SIZE:011o}\0").as_bytes().as_array().unwrap();
+            gnu.sparse[0].numbytes = *b"00000000000\0";
+            header.set_cksum();
+            tar.append(&header, std::io::empty()).unwrap();
+
+            let dir = TempDir::new();
+            unpack_tar(&tar.get_ref()[..], dir.path(), LIMITS).unwrap();
+            let unpacked = fs::metadata(dir.path().join(name)).ok().map(|m| m.len());
+            assert_eq!(unpacked, (name == "sparse").then_some(SIZE));
+
+            append_endless_name(&mut tar);
+            let tar = tar.into_inner().unwrap();
+            let refused = unpack_tar(&tar[..], dir.path(), LIMITS).unwrap_err();
+            assert!(refused.to_string().contains("too large"), "{refused}");
+        }
+    }
+
+    /// The declared sizes are what is held to the limits, so a file may not
+    /// hold more: the `zip` crate stops there.
+    #[test]
+    fn a_zip_that_understates_its_size_is_refused() {
+        let dir = TempDir::new();
+        let [_, archive] = archives_of_zeros(dir.path(), 1 << 20);
+        // The uncompressed sizes in the central directory become 1.
+        let mut bytes = fs::read(&archive).unwrap();
+        let mut at = 0;
+        while let Some(next) = bytes[at..].windows(4).position(|w| w == b"PK\x01\x02") {
+            at += next;
+            bytes[at + 24..at + 28].copy_from_slice(&1u32.to_le_bytes());
+            at += 4;
+        }
+        fs::write(&archive, bytes).unwrap();
+        let into = dir.path().join("into");
+        fs::create_dir(&into).unwrap();
+        let refused = unpack(&archive, &into, LIMITS).unwrap_err();
+        assert!(
+            refused.to_string().contains("larger than its declared"),
+            "{refused}"
+        );
+        // The one byte it declares, of 1 MiB.
+        let written = fs::read_dir(into.join("App"))
+            .unwrap()
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum::<u64>();
+        assert!(written < 100_000, "{written}");
     }
 
     #[test]

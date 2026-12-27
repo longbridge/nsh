@@ -1230,6 +1230,16 @@ pub(crate) fn spawn_future<R: 'static>(
     }
 }
 
+/// [`spawn_future`], cancelled when the task is dropped.
+pub(crate) fn spawn_scoped(
+    executor: &Rc<Executor>,
+    future: impl Future<Output = ()> + 'static,
+) -> Task<()> {
+    let mut task = spawn_future(executor, future);
+    task.detached = false;
+    task
+}
+
 /// What cancels a task, apart from its handle.
 pub(crate) struct TaskHandle {
     executor: Weak<Executor>,

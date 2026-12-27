@@ -429,3 +429,13 @@ expect usp.forEach=[a2,a1,b3,c1]
 expect done
 covers [globals] URL
 covers [globals] URLSearchParams
+
+# web-intl
+tap id:case-web-intl
+expect intl.number=1,234.5
+expect intl.numberInstance=true
+expect intl.date=1/1/1970
+expect intl.timeZone=true
+expect intl.collator=ab
+expect intl.list=threw TypeError
+expect intl.relative=threw TypeError

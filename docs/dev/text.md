@@ -28,7 +28,13 @@
   encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
   also inherit the setting.
   macOS inputs follow it too, for their text and placeholders ([macOS](macos.md)). `adjustsFontSizeToFit` shrinks
-  the fonts (down to `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
+  the fonts (down to `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`): the core
+  tries the scale the text's size at full scale gives and a few around it (`text_measure.rs` `fitted`). Only the
+  smallest scale tells that a text fits at none. It goes first when the whole lines the box has room for say that the
+  text may not fit, and with hard line breaks. A text on one line goes by its widths otherwise, and any other goes to
+  the smallest once the estimate does not fit. So a text that fits at none is typeset no more often than by a
+  bisection. Fonts are not as wide as their size says and line heights are
+  rounded, so a size measured at one scale only suggests that of another.
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
   CoreText positions it from the same top edge as an unconstrained line; the view's drawing bounds clip the
@@ -56,9 +62,12 @@
   On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
   the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
   though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.
-  With `Tail`, a content-width measurement of that cut line includes the paragraph and `…` (still capped
-  by any width constraint); text not cut before another paragraph keeps the single measuring pass.
-  `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line.
+  A box sized by its content holds that line and its `…`, typeset once more to know their width (still capped by
+  any width constraint). A line that wraps holds the rest of its paragraph, cut at the box, so the box takes all the
+  width there is, as on the web, and nothing else is typeset; as wide as the words before the break, it would cut the
+  line a second time.
+  `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line, and a box sized by its
+  content is as wide as that line, up to the width there is.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
   engine. A line broken inside a paragraph keeps its width within the box; a caret after its break-space stands
