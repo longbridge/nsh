@@ -16,7 +16,7 @@ use nsh_core::{
     Color,
     canvas::LineCap,
     element::{CanvasArg, Painter, Radians},
-    geometry::{point, size},
+    geometry::{Bounds, point, size},
     prelude::*,
 };
 use nsh_platform_macos::{
@@ -39,8 +39,9 @@ static PLAIN: AtomicBool = AtomicBool::new(false);
 
 /// What each canvas strokes, by its test ID: those with an animated angle
 /// first.
-const SHAPES: [&str; 7] = [
-    "butt", "edge", "path", "round", "ellipse", "constant", "line",
+const SHAPES: [&str; 11] = [
+    "butt", "edge", "path", "round", "ellipse", "constant", "line", "gray", "hidden", "cleared",
+    "clipped",
 ];
 const ANIMATED: usize = 4;
 
@@ -88,7 +89,34 @@ fn stroke(shape: &str, width: f32, color: Color, end: &AnimatedValue) -> Painter
             .move_to(8.0, 40.0)
             .line_to(72.0, 40.0)
             .stroke(),
-        _ => p.begin_path().arc(40.0, 40.0, 32.0, 0.0, end()).stroke(),
+        _ => {
+            let p = p.begin_path().arc(40.0, 40.0, 32.0, 0.0, end()).stroke();
+            // With more, in another color, seen or not.
+            let red = rgb(0xe04020);
+            let (at, side) = (point(px(30.0), px(30.0)), size(px(10.0), px(10.0)));
+            match shape {
+                "gray" => p
+                    .stroke_color(rgb(0x808080))
+                    .begin_path()
+                    .arc(40.0, 40.0, 20.0, 0.0, 4.0)
+                    .stroke(),
+                "hidden" => p
+                    .fill_color(rgba(0xe0402000))
+                    .fill_rect(30.0, 30.0, 10.0, 10.0)
+                    .fill_color(red),
+                "cleared" => p
+                    .fill_color(red)
+                    .fill_rect(30.0, 30.0, 10.0, 10.0)
+                    .clear_rect(Bounds::new(at, side)),
+                "clipped" => p
+                    .begin_path()
+                    .rect(Bounds::new(point(px(0.0), px(0.0)), side))
+                    .clip()
+                    .fill_color(red)
+                    .fill_rect(30.0, 30.0, 10.0, 10.0),
+                _ => p,
+            }
+        }
     }
 }
 
@@ -217,7 +245,7 @@ pub(super) fn run() {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(120.0, 120.0), NSSize::new(560.0, 80.0)),
+            NSRect::new(NSPoint::new(120.0, 120.0), NSSize::new(880.0, 80.0)),
             NSWindowStyleMask::Titled,
             NSBackingStoreType::Buffered,
             false,
@@ -228,7 +256,7 @@ pub(super) fn run() {
     let app = platform::AppView::new(
         mtm,
         platform::AppOptions {
-            size: (560, 80),
+            size: (880, 80),
             ..Default::default()
         },
     );
@@ -247,7 +275,7 @@ pub(super) fn run() {
     ] {
         ANIMATES.store(phase == "animated", Ordering::SeqCst);
         PLAIN.store(phase == "plain", Ordering::SeqCst);
-        for color in [0x20a040, 0x2040c0, 0x171717, 0xe5e5e5] {
+        for color in [0x20a040, 0x2040c0, 0x171717, 0xe5e5e5, 0xff4020] {
             COLOR.store(color, Ordering::SeqCst);
             // The pictures of the color before are gone.
             spin(Duration::from_millis(300));

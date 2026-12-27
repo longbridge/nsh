@@ -38,7 +38,7 @@
 //! pixels as points (as a canvas bitmap's CSS pixels).
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -734,7 +734,7 @@ impl CanvasState {
             unsafe { CGContext::begin_transparency_layer(Some(cx), None) };
         }
         let mut replay = Replay::new(cx, self, base);
-        replay.flattens = flattens;
+        replay.flattens = flattens.then_some(ops);
         for (i, op) in ops.iter().enumerate() {
             if suffix
                 && i < split
@@ -765,8 +765,8 @@ impl CanvasState {
 
     /// Whether Core Animation may keep what is painted now as coverage and
     /// one color (A8) rather than as colors, drawing it on the GPU: it does
-    /// for a drawing in one color, or in grays, but not when it draws again
-    /// only part of a picture it holds, as animated slots do.
+    /// for [`one_color`] drawings, but not when it draws again only part of
+    /// a picture it holds, as animated slots do.
     fn may_flatten(&self, asynchronous: bool) -> bool {
         asynchronous && self.painted.get().is_none()
     }
@@ -825,7 +825,7 @@ impl CanvasState {
             .then(|| canvas.prefix(cx, drawing, split, size, scale, asynchronous))
             .flatten();
         let mut replay = Replay::new(cx, canvas, base);
-        replay.flattens = flattens;
+        replay.flattens = flattens.then_some(ops);
         // Clearing and composite operations combine with what the canvas drew,
         // as on a canvas bitmap: never with what is behind it (AppKit may draw
         // views into one context, as when caching a display for a snapshot).
@@ -1063,8 +1063,10 @@ struct Replay<'a> {
     path: CFRetained<CGMutablePath>,
     /// Whether the current path is one arc and nothing else.
     lone_arc: bool,
-    /// [`CanvasState::may_flatten`].
-    flattens: bool,
+    /// All it replays, when that [`CanvasState::may_flatten`].
+    flattens: Option<&'a [CanvasOp]>,
+    /// Whether that is [`one_color`], once asked.
+    one_color: OnceCell<bool>,
     /// The view's space in the context's base space ([`draw`]).
     base: CGAffineTransform,
 }
@@ -1082,6 +1084,69 @@ enum Mode {
 /// Whether `op` adds an arc of a circle or an ellipse.
 fn is_arc(op: &PathOp) -> bool {
     matches!(op, PathOp::Arc { .. } | PathOp::Ellipse { .. })
+}
+
+/// Whether Core Animation may keep `ops` as coverage and one color, or as
+/// grays: `false` once two of them surely paint in two colors that are not
+/// both gray (it counts what a clip or the canvas's edge hides, and not what
+/// is transparent). Where that takes more than their colors to tell, `true`.
+fn one_color(ops: &[CanvasOp]) -> bool {
+    let gray = |c: u32| c >> 24 == (c >> 16) & 0xff && c >> 24 == (c >> 8) & 0xff;
+    let solid = |paint: &Paint| match paint {
+        Paint::Color(c) if c.0 & 0xff == 0xff => Some(c.0),
+        _ => None,
+    };
+    let mut first = None;
+    let (mut fill, mut stroke) = (Some(Color::BLACK.0), Some(Color::BLACK.0));
+    let mut stack = Vec::new();
+    // Whether the current path has anything to paint.
+    let mut path = false;
+    for op in ops {
+        let color = match op {
+            CanvasOp::Save => {
+                stack.push((fill, stroke));
+                continue;
+            }
+            CanvasOp::Restore => {
+                (fill, stroke) = stack.pop().unwrap_or((fill, stroke));
+                continue;
+            }
+            CanvasOp::BeginPath => {
+                path = false;
+                continue;
+            }
+            CanvasOp::Path(_) => {
+                path = true;
+                continue;
+            }
+            CanvasOp::FillStyle(paint) => {
+                fill = solid(paint);
+                continue;
+            }
+            CanvasOp::StrokeStyle(paint) => {
+                stroke = solid(paint);
+                continue;
+            }
+            CanvasOp::Fill(p, _) if p.as_ref().map_or(path, |p| !p.is_empty()) => fill,
+            CanvasOp::Stroke(p) if p.as_ref().map_or(path, |p| !p.is_empty()) => stroke,
+            CanvasOp::FillRect(_) => fill,
+            CanvasOp::StrokeRect(_) => stroke,
+            // Under these a paint may leave nothing.
+            CanvasOp::GlobalAlpha(_)
+            | CanvasOp::Composite(_)
+            | CanvasOp::ClearRect(_)
+            | CanvasOp::Scale(..)
+            | CanvasOp::Transform(_)
+            | CanvasOp::SetTransform(_) => return true,
+            _ => continue,
+        };
+        let Some(color) = color else { continue };
+        let first = *first.get_or_insert(color);
+        if color != first && !(gray(color) && gray(first)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// What a paint fills or strokes.
@@ -1134,7 +1199,8 @@ impl<'a> Replay<'a> {
             stack: Vec::new(),
             path: CGMutablePath::new(),
             lone_arc: false,
-            flattens: false,
+            flattens: None,
+            one_color: OnceCell::new(),
             base,
         }
     }
@@ -1625,8 +1691,15 @@ impl<'a> Replay<'a> {
                         // a picture kept as coverage holds the coverage: a
                         // dark arc nearly vanished (#8597). A move after the
                         // arc, which draws nothing, has it drawn as other
-                        // paths are.
-                        if lone_arc && self.flattens && s.cap == LineCap::Butt {
+                        // paths are, which costs a little more: only where
+                        // the red is not the coverage already.
+                        if lone_arc
+                            && s.cap == LineCap::Butt
+                            && color.0 >> 24 != 0xff
+                            && self
+                                .flattens
+                                .is_some_and(|ops| *self.one_color.get_or_init(|| one_color(ops)))
+                        {
                             let end = CGContext::path_current_point(c);
                             CGContext::move_to_point(c, end.x, end.y);
                         }
@@ -2118,6 +2191,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_drawing_in_one_color_or_in_grays_may_be_kept_as_coverage() {
+        let c = Num::Const;
+        let rect = || CanvasOp::FillRect([c(0.0), c(0.0), c(10.0), c(10.0)]);
+        let fill = |color| CanvasOp::FillStyle(Paint::Color(Color(color)));
+        let stroke = |color| CanvasOp::StrokeStyle(Paint::Color(Color(color)));
+        let line = || {
+            [
+                CanvasOp::BeginPath,
+                CanvasOp::Path(PathOp::MoveTo(c(0.0), c(0.0))),
+                CanvasOp::Path(PathOp::LineTo(c(9.0), c(9.0))),
+                CanvasOp::Stroke(None),
+            ]
+        };
+        let one = |ops: &[&[CanvasOp]]| one_color(&ops.concat());
+        let blue = [fill(0x2040c0ff), stroke(0x2040c0ff)];
+        let red = [fill(0xe04020ff), stroke(0xe04020ff)];
+        assert!(one(&[&blue, &line(), &[rect()]]));
+        assert!(!one(&[&blue, &line(), &red, &[rect()]]));
+        assert!(!one(&[&blue, &line(), &red, &line()]));
+        // The initial color is black.
+        assert!(!one(&[&line(), &red, &line()]));
+        // Grays are kept as gray and coverage.
+        assert!(one(&[&line(), &[stroke(0x808080ff)], &line()]));
+        // Not painted with, not opaque, or with nothing to paint.
+        assert!(one(&[&blue, &line(), &red]));
+        assert!(one(&[&blue, &line(), &[fill(0xe0402000), rect()]]));
+        assert!(one(&[
+            &blue,
+            &line(),
+            &red,
+            &[CanvasOp::BeginPath, CanvasOp::Stroke(None)]
+        ]));
+        assert!(one(&[
+            &blue,
+            &line(),
+            &[CanvasOp::GlobalAlpha(c(0.0))],
+            &red,
+            &[rect()]
+        ]));
+        // `restore` brings the color back.
+        assert!(one(&[
+            &blue,
+            &line(),
+            &[CanvasOp::Save],
+            &red,
+            &[CanvasOp::Restore, rect()]
+        ]));
     }
 
     #[test]
