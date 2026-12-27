@@ -9548,8 +9548,8 @@ fn a_span_takes_its_hover_and_press_styles_where_the_pointer_is() {
     assert!(style_at(&t, 5).decoration.underline);
     assert!(!style_at(&t, 4).decoration.underline, "only the span's run");
     assert!(!style_at(&t, 17).decoration.underline);
-    // The keyboard focus coming and going under the pointer: a platform
-    // reports nothing else of a link.
+    // The keyboard focus coming and going under the pointer: nothing else
+    // of a platform's report counts for a link.
     c.set_states(docs.node, crate::tailwind::state::FOCUSED);
     let t = paragraph(&mut c).expect("the span focused");
     assert!(style_at(&t, 5).decoration.underline);

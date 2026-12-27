@@ -453,8 +453,9 @@ impl<M: TextEngine> Core<M> {
     pub fn set_states(&mut self, id: NodeId, mut states: u16) {
         let Ok(key) = self.key(id) else { return };
         if self.is_text_span(key) {
-            // Of a link a platform reports the focus alone: its hover and
-            // press are the core's own ([`Self::span_state`]).
+            // Of a link's states a platform's report counts for the focus
+            // alone: its hover and press are the core's own
+            // ([`Self::span_state`]).
             let kept = self.nodes[key as usize].states & (state::HOVERED | state::PRESSED);
             states = states & state::FOCUSED | kept;
         }
