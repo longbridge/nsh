@@ -1439,6 +1439,149 @@ function scaleFilter(filter, sx, sy = sx) {
 }
 
 /**
+ * Pixel outset `[left, top, right, bottom]` added by an already-scaled CSS
+ * `filter` string (`blur`, `drop-shadow`) in backing-store pixels. Returns
+ * `null` for `url(...)` SVG filters whose reach cannot be determined here.
+ */
+function filterOutset(filter) {
+  if (!filter || !/(?:blur|drop-shadow|url)\(/i.test(filter)) return [0, 0, 0, 0];
+  if (/(?:^|[\s)])url\(/i.test(filter)) return null;
+  let left = 0, top = 0, right = 0, bottom = 0;
+  let i = 0;
+  while (i < filter.length) {
+    const rest = filter.slice(i);
+    const m = /(blur|drop-shadow)\(/i.exec(rest);
+    if (!m) break;
+    const matchStart = i + m.index;
+    if (matchStart > 0 && !/[\s)]/.test(filter[matchStart - 1])) {
+      i = matchStart + m[0].length;
+      continue;
+    }
+    const fn = m[1].toLowerCase();
+    const start = matchStart + m[0].length;
+    let depth = 1;
+    let end = start;
+    while (end < filter.length && depth > 0) {
+      const ch = filter[end++];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+    }
+    if (depth !== 0) return null;
+    const args = filter.slice(start, end - 1);
+    if (fn === "blur") {
+      const sigma = Math.max(0, parseFloat(args) || 0);
+      if (sigma > 0) {
+        const r = Math.ceil(sigma * 3.5) + 2;
+        left += r;
+        top += r;
+        right += r;
+        bottom += r;
+      }
+    } else {
+      const lens = [0, 0, 0];
+      let li = 0;
+      let d = 0;
+      let j = 0;
+      while (j < args.length && li < 3) {
+        const ch = args[j];
+        if (ch === "(") {
+          d += 1;
+          j += 1;
+          continue;
+        }
+        if (ch === ")") {
+          d -= 1;
+          j += 1;
+          continue;
+        }
+        if (d === 0 && (j === 0 || /[\s)]/.test(args[j - 1]))) {
+          const lm = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?(?=$|[\s)])/i.exec(args.slice(j));
+          if (lm && (lm[2] || parseFloat(lm[1]) === 0)) {
+            lens[li++] = parseFloat(lm[1]) || 0;
+            j += lm[0].length;
+            continue;
+          }
+        }
+        j += 1;
+      }
+      const [ox, oy, blur] = lens;
+      const r = blur > 0 ? Math.ceil(blur * 3.5) + 2 : 0;
+      left += Math.max(0, r - ox);
+      right += Math.max(0, r + ox);
+      top += Math.max(0, r - oy);
+      bottom += Math.max(0, r + oy);
+    }
+    i = end;
+  }
+  return [left, top, right, bottom];
+}
+
+/** Post-multiplies affine matrix `m` by a view's `zoom` and `transform`, matching `paintTree`. */
+function stepMatrix(m, at, zoom, x, y, t) {
+  let { a, b, c, d, e, f } = m;
+  if (zoom !== 1) {
+    e += a * at[0] + c * at[1];
+    f += b * at[0] + d * at[1];
+    a *= zoom;
+    b *= zoom;
+    c *= zoom;
+    d *= zoom;
+  }
+  if (at && t) {
+    const ox = x + t.x;
+    const oy = y + t.y;
+    const [ta, tb, tc, td, te, tf] = t.matrix;
+    const te2 = ox + te - ta * ox - tc * oy;
+    const tf2 = oy + tf - tb * ox - td * oy;
+    return {
+      a: a * ta + c * tb,
+      b: b * ta + d * tb,
+      c: a * tc + c * td,
+      d: b * tc + d * td,
+      e: a * te2 + c * tf2 + e,
+      f: b * te2 + d * tf2 + f,
+    };
+  }
+  return { a, b, c, d, e, f };
+}
+
+/** Maps local box `[x0, y0, x1, y1]` through affine matrix `m` into backing-store pixel AABB `[px0, py0, px1, py1]`. */
+function boxInPixels(m, x0, y0, x1, y1) {
+  const ax0 = m.a * x0, ax1 = m.a * x1;
+  const cy0 = m.c * y0, cy1 = m.c * y1;
+  const bx0 = m.b * x0, bx1 = m.b * x1;
+  const dy0 = m.d * y0, dy1 = m.d * y1;
+  return [
+    Math.min(ax0, ax1) + Math.min(cy0, cy1) + m.e,
+    Math.min(bx0, bx1) + Math.min(dy0, dy1) + m.f,
+    Math.max(ax0, ax1) + Math.max(cy0, cy1) + m.e,
+    Math.max(bx0, bx1) + Math.max(dy0, dy1) + m.f,
+  ];
+}
+
+/** Union of two nullable `[x0, y0, x1, y1]` bounds. */
+function unionBounds(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return [
+    Math.min(a[0], b[0]),
+    Math.min(a[1], b[1]),
+    Math.max(a[2], b[2]),
+    Math.max(a[3], b[3]),
+  ];
+}
+
+/** Intersection of two `[x0, y0, x1, y1]` bounds, or `null` when empty. */
+function clipBounds(a, c) {
+  if (!a || !c) return null;
+  const x0 = Math.max(a[0], c[0]);
+  const y0 = Math.max(a[1], c[1]);
+  const x1 = Math.min(a[2], c[2]);
+  const y1 = Math.min(a[3], c[3]);
+  return x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null;
+}
+
+/**
  * `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where
  * its parent's content starts (`contentOrigin`). All in `el`'s own points: a
  * CSS `zoom` of its own scales the place in its parent as it scales the box.
@@ -7905,13 +8048,14 @@ class Player {
       d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
-    // One under a transform or a filter paints its own, in its own coordinates or filter group.
-    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el) && !this.filteredAbove(d.el));
+    const c = (this._sharedBackdrop ??= document.createElement("canvas"));
+    const cx = c.getContext("2d");
+    const canFilter = Boolean(cx && "filter" in cx);
+    // One under a transform or a filter (where the context applies it) paints its own, in its own coordinates or filter group.
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el) && !(canFilter && this.filteredAbove(d.el)));
     if (apart.length < 2) return;
     for (const set of this.backdropSets(apart)) {
       const { x, y, w, h, at, ratio } = set;
-      const c = (this._sharedBackdrop ??= document.createElement("canvas"));
-      const cx = c.getContext("2d");
       c._letters = false;
       c._part = { width: w, height: h };
       const limit = 4 * w * h;
@@ -8017,15 +8161,159 @@ class Player {
   }
 
   /**
-   * A scratch canvas sized to `cx`'s active viewport for painting a CSS
-   * `filter` group at the current nesting depth (`_filterDepth`): pooled per
-   * depth so nested filtered views never clobber an outer group, and kept in
-   * main memory (`letterCanvas`) for steady pictures (`settleLetters`).
+   * Painted backing-store pixel bounds of `el` and its descendants (matching
+   * `paintTree`'s transforms, clipping, and stop checks without mutating a
+   * `stop` `Map`). `applyOwnFilter` expands the bounds by `el`'s own filter
+   * outset for nested filtered children.
    */
-  filterCanvas(cx) {
+  elementBounds(el, cs, base, m, at, x, y, w, h, stop, owner, stamp, applyOwnFilter) {
+    const cm = stepMatrix(m, at, cs.zoom, x, y, cs.transform);
+    const tinted = el._kind === "image" && Boolean(el._tint && el._src);
+    const isRun = Boolean(el.classList?.contains("nsh-run") && el.textContent);
+    const drawsBox = (w > 0 && h > 0 && (
+      (cs.background && !tinted) ||
+      tinted ||
+      (el.tagName === "IMG" && el.complete && el.naturalWidth) ||
+      (el.tagName === "CANVAS" && el.width && el.height && !el._tainted)
+    )) || Boolean(cs.border || cs.borders);
+    let bounds = null;
+    if (cs.outline) {
+      const [ow, , offset] = cs.outline;
+      const pad = Math.max(0, offset + ow);
+      bounds = boxInPixels(cm, x - pad, y - pad, x + w + pad, y + h + pad);
+    } else if (isRun) {
+      const fontPx = parseFloat(/(\d+(?:\.\d+)?)px/.exec(cs.font)?.[1]) || 16;
+      const pad = Math.max(4, fontPx * 0.5);
+      bounds = boxInPixels(cm, x - pad, y - pad, x + w + pad, y + h + pad);
+    } else if (drawsBox) {
+      bounds = boxInPixels(cm, x, y, x + w, y + h);
+    }
+    let done = false;
+    // A clipping box with its own opaque/painted bounds already encloses every descendant.
+    if (cs.clips && cs.background && !tinted && w > 0 && h > 0) {
+      done = !(stop instanceof Map) && Boolean(stop && el.contains?.(stop));
+    } else if (el.children?.length) {
+      const sub = this.treeBounds(el, base, cm, stop, owner, stamp, at && contentOrigin(el, x, y));
+      const childBounds = sub.bounds && cs.clips
+        ? clipBounds(sub.bounds, w > 0 && h > 0 ? boxInPixels(cm, x, y, x + w, y + h) : null)
+        : sub.bounds;
+      bounds = unionBounds(bounds, childBounds);
+      done = sub.done;
+    }
+    if (applyOwnFilter && cs.filter && bounds) {
+      const sx = Math.hypot(cm.a, cm.b);
+      const sy = Math.hypot(cm.c, cm.d);
+      const out = filterOutset(scaleFilter(cs.filter, sx, sy));
+      if (!out) bounds = [-Infinity, -Infinity, Infinity, Infinity];
+      else {
+        bounds[0] -= out[0];
+        bounds[1] -= out[1];
+        bounds[2] += out[2];
+        bounds[3] += out[3];
+      }
+    }
+    return { bounds, done };
+  }
+
+  /** Painted backing-store pixel bounds of `node`'s children (`elementBounds`). */
+  treeBounds(node, base, m, stop, owner, touched, within) {
+    const stops = stop instanceof Map ? stop : null;
+    const veiled = node.classList?.contains("nsh-fx");
+    let bounds = null;
+    for (const child of node.children) {
+      if (!stops && child === stop) return { bounds, done: true };
+      if (node._kind === "image" && node._tint && node._src && (child === node._img || (child === node._ph && node._loaded))) continue;
+      if (child._shaderOutput && (child.parentElement === owner || (child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx")))) continue;
+      if (child.classList.contains("nsh-nav-shader")) continue;
+      if (veiled && !child.classList.contains("nsh-fx-out")) continue;
+      const stamp = this.stampOf(child, touched);
+      const cs = this.paintStyle(child, stamp);
+      if (!cs.shown) continue;
+      const t = cs.transform;
+      if (cs.opacity <= 0 || cs.hidden || t?.away) {
+        if (!stops && stop && child.contains?.(stop)) return { bounds, done: true };
+        continue;
+      }
+      let at = within;
+      const zoom = cs.zoom;
+      if ((t?.turns || zoom !== 1) && !at) {
+        const r = node.getBoundingClientRect();
+        at = contentOrigin(node, r.left - base.left, r.top - base.top);
+      }
+      let x, y, w, h;
+      if (at) {
+        [x, y, w, h] = layoutBox(child);
+        if (zoom === 1) {
+          x += at[0];
+          y += at[1];
+        }
+      } else {
+        const r = child.getBoundingClientRect();
+        x = r.left - base.left;
+        y = r.top - base.top;
+        w = r.width;
+        h = r.height;
+      }
+      const sub = this.elementBounds(child, cs, base, m, at, x, y, w, h, stop, owner, stamp, true);
+      bounds = unionBounds(bounds, sub.bounds);
+      if (sub.done) return { bounds, done: true };
+    }
+    return { bounds, done: false };
+  }
+
+  /**
+   * Backing-store pixel region `{ x, y, w, h, m, filter }` needed to paint
+   * and composite filtered `child` onto `cx`, bounded by its painted area
+   * and the scaled filter outset, intersected with `cx`'s active viewport
+   * while keeping any input halo needed across the viewport edge.
+   */
+  filterRegion(cx, child, cs, base, at, x, y, w, h, stop, owner, stamp) {
     const cw = cx.canvas?._part?.width ?? cx.canvas?.width ?? 0;
     const ch = cx.canvas?._part?.height ?? cx.canvas?.height ?? 0;
     if (!(cw > 0 && ch > 0)) return null;
+    const rawM = cx.getTransform?.() ?? null;
+    if (!rawM || !Number.isFinite(rawM.a) || !Number.isFinite(rawM.d)) {
+      const dpr = globalThis.devicePixelRatio || 1;
+      return { x: 0, y: 0, w: cw, h: ch, m: null, filter: scaleFilter(cs.filter, dpr, dpr) };
+    }
+    const m = { a: rawM.a, b: rawM.b || 0, c: rawM.c || 0, d: rawM.d, e: rawM.e || 0, f: rawM.f || 0 };
+    const cm = stepMatrix(m, at, cs.zoom, x, y, cs.transform);
+    const sx = Math.hypot(cm.a, cm.b);
+    const sy = Math.hypot(cm.c, cm.d);
+    const scaled = scaleFilter(cs.filter, sx, sy);
+    const out = filterOutset(scaled);
+    if (!out) return { x: 0, y: 0, w: cw, h: ch, m, filter: scaled };
+    const { bounds } = this.elementBounds(child, cs, base, m, at, x, y, w, h, stop, owner, stamp, false);
+    if (!bounds) return { empty: true };
+    const bx0 = bounds[0] - 1, by0 = bounds[1] - 1, bx1 = bounds[2] + 1, by1 = bounds[3] + 1;
+    const [extL, extT, extR, extB] = out;
+    const dx0 = Math.max(0, Math.floor(bx0 - extL));
+    const dy0 = Math.max(0, Math.floor(by0 - extT));
+    const dx1 = Math.min(cw, Math.ceil(bx1 + extR));
+    const dy1 = Math.min(ch, Math.ceil(by1 + extB));
+    if (dx1 <= dx0 || dy1 <= dy0) return { empty: true };
+    // Keep input pixels just outside the viewport when a blur or drop-shadow reaches back in.
+    const sx0 = Math.max(bx0, dx0 - extR);
+    const sy0 = Math.max(by0, dy0 - extB);
+    const sx1 = Math.min(bx1, dx1 + extL);
+    const sy1 = Math.min(by1, dy1 + extT);
+    const rx0 = Math.floor(Math.min(dx0, sx0));
+    const ry0 = Math.floor(Math.min(dy0, sy0));
+    const rx1 = Math.ceil(Math.max(dx1, sx1));
+    const ry1 = Math.ceil(Math.max(dy1, sy1));
+    return { x: rx0, y: ry0, w: rx1 - rx0, h: ry1 - ry0, m, filter: scaled };
+  }
+
+  /**
+   * A scratch canvas sized to `region` for painting a CSS `filter` group at
+   * the current nesting depth (`_filterDepth`): pooled per depth so nested
+   * filtered views never clobber an outer group, and kept in main memory
+   * (`letterCanvas`) for steady pictures (`settleLetters`). Shrinks after a
+   * second of smaller demand (`fitSharedCanvas` pattern).
+   */
+  filterCanvas(cx, region) {
+    const { w: rw, h: rh } = region;
+    if (!(rw > 0 && rh > 0)) return null;
     const steady = Boolean(cx.canvas?._steady);
     const depth = this._filterDepth || 0;
     const pool = (this[steady ? "_steadyFilterCanvases" : "_filterCanvases"] ??= []);
@@ -8037,15 +8325,29 @@ class Player {
       if (!fcx) return null;
       pool[depth] = c = next;
     }
-    const limit = 4 * cw * ch;
-    if (c.width >= cw && c.height >= ch && c.width * c.height <= limit) {
+    const clearW = Math.min(c.width, rw + 2);
+    const clearH = Math.min(c.height, rh + 2);
+    if (c.width < rw || c.height < rh) {
+      c.width = Math.max(c.width || 0, rw);
+      c.height = Math.max(c.height || 0, rh);
+      c._smaller = null;
+    } else if (c.width * c.height <= 4 * rw * rh) {
+      c._smaller = null;
       fcx.setTransform(1, 0, 0, 1, 0, 0);
-      fcx.clearRect(0, 0, c.width, c.height);
+      fcx.clearRect(0, 0, clearW, clearH);
     } else {
-      const gw = Math.max(c.width || 0, cw);
-      const gh = Math.max(c.height || 0, ch);
-      c.width = gw * gh <= limit ? gw : cw;
-      c.height = gw * gh <= limit ? gh : ch;
+      const now = performance.now();
+      const smaller = (c._smaller ??= { since: now, w: 0, h: 0 });
+      smaller.w = Math.max(smaller.w, rw);
+      smaller.h = Math.max(smaller.h, rh);
+      if (now - smaller.since >= 1000) {
+        c.width = smaller.w;
+        c.height = smaller.h;
+        c._smaller = null;
+      } else {
+        fcx.setTransform(1, 0, 0, 1, 0, 0);
+        fcx.clearRect(0, 0, clearW, clearH);
+      }
     }
     if (steady) {
       fcx.direction = "ltr";
@@ -8053,8 +8355,8 @@ class Player {
     }
     c._steady = steady;
     c._letters = cx.canvas._letters;
-    c._part = { width: cw, height: ch };
-    return { canvas: c, cx: fcx, w: cw, h: ch };
+    c._part = { width: rw, height: rh };
+    return { canvas: c, cx: fcx, x: region.x, y: region.y, w: rw, h: rh, m: region.m, filter: region.filter };
   }
 
   /**
@@ -8129,8 +8431,21 @@ class Player {
         h = r.height;
       }
       const radii = cs.radii.map((v) => Math.min(v, w / 2, h / 2));
-      const filter = cs.filter;
-      const scratch = filter ? this.filterCanvas(cx) : null;
+      const filter = cs.filter && "filter" in cx ? cs.filter : null;
+      const region = filter ? this.filterRegion(cx, child, cs, base, at, x, y, w, h, stop, owner, stamp) : null;
+      if (region?.empty) {
+        if (stops) {
+          for (const [el, snap] of stops) {
+            if (child.contains(el)) {
+              snap();
+              stops.delete(el);
+            }
+          }
+          if (stops.size === 0) return true;
+        } else if (stop && child.contains(stop)) return true;
+        continue;
+      }
+      const scratch = region ? this.filterCanvas(cx, region) : null;
       const dst = scratch ? scratch.cx : cx;
       const shape = () => {
         dst.beginPath();
@@ -8139,16 +8454,18 @@ class Player {
       dst.save();
       if (scratch) this._filterDepth = (this._filterDepth || 0) + 1;
       let done = false;
-      let sx = 1, sy = 1;
       try {
-        let m = null;
         if (scratch) {
-          m = cx.getTransform?.() ?? null;
-          if (m && Number.isFinite(m.a) && Number.isFinite(m.d)) {
-            dst.setTransform(m.a, m.b || 0, m.c || 0, m.d, m.e || 0, m.f || 0);
-          } else {
-            m = null;
+          if (scratch.canvas.width > scratch.w || scratch.canvas.height > scratch.h) {
             dst.setTransform(1, 0, 0, 1, 0, 0);
+            dst.beginPath();
+            dst.rect(0, 0, scratch.w, scratch.h);
+            dst.clip();
+          }
+          if (scratch.m) {
+            dst.setTransform(scratch.m.a, scratch.m.b, scratch.m.c, scratch.m.d, scratch.m.e - scratch.x, scratch.m.f - scratch.y);
+          } else {
+            dst.setTransform(1, 0, 0, 1, -scratch.x, -scratch.y);
           }
         }
         if (zoom !== 1) {
@@ -8159,15 +8476,6 @@ class Player {
           dst.translate(x + t.x, y + t.y);
           dst.transform(...t.matrix);
           dst.translate(-x - t.x, -y - t.y);
-        }
-        if (scratch) {
-          const fm = m ? dst.getTransform?.() : null;
-          if (fm && Number.isFinite(fm.a) && Number.isFinite(fm.d)) {
-            sx = Math.hypot(fm.a, fm.b || 0);
-            sy = Math.hypot(fm.c || 0, fm.d);
-          } else {
-            sx = sy = globalThis.devicePixelRatio || 1;
-          }
         }
         const groupAlpha = scratch ? 1 : alpha;
         dst.globalAlpha = groupAlpha;
@@ -8257,9 +8565,13 @@ class Player {
         if (scratch.canvas._letters && cx.canvas) cx.canvas._letters = true;
         cx.save();
         cx.setTransform(1, 0, 0, 1, 0, 0);
+        // Clip to the bounded region so Blink/Skia sizes its internal filter layer to the view instead of the full canvas.
+        cx.beginPath();
+        cx.rect(scratch.x, scratch.y, scratch.w, scratch.h);
+        cx.clip();
         cx.globalAlpha = alpha;
-        cx.filter = scaleFilter(filter, sx, sy);
-        cx.drawImage(scratch.canvas, 0, 0, scratch.w, scratch.h, 0, 0, scratch.w, scratch.h);
+        cx.filter = scratch.filter;
+        cx.drawImage(scratch.canvas, 0, 0, scratch.w, scratch.h, scratch.x, scratch.y, scratch.w, scratch.h);
         cx.restore();
       }
       if (done) return true;

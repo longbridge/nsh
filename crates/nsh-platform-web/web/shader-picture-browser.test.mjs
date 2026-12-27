@@ -1452,3 +1452,135 @@ test('backdrops preserve filters behind and inside a filtered container', { skip
   close(got.inRed, [100, 0, 0, 255], 2, 'inRed');
   close(got.inBlue, [0, 0, 200, 255], 2, 'inBlue');
 });
+
+test('bounded filter regions preserve overflowing children, clip hidden ones, handle viewport edges, and isolate pool reuse', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const differPremul = (a, b) => {
+      const p = data(a), q = data(b);
+      if (p.length !== q.length) return 'sizes';
+      let most = 0;
+      for (let i = 0; i < p.length; i += 4) {
+        const pa = p[i + 3], qa = q[i + 3];
+        most = Math.max(most, Math.abs(pa - qa));
+        for (let c = 0; c < 3; c++) {
+          most = Math.max(most, Math.abs(Math.round(p[i + c] * pa / 255) - Math.round(q[i + c] * qa / 255)));
+        }
+      }
+      return most;
+    };
+    const reference = (w, h, k, draw, filter) => {
+      const src = document.createElement('canvas');
+      src.width = Math.round(w * k);
+      src.height = Math.round(h * k);
+      const scx = src.getContext('2d');
+      scx.setTransform(k, 0, 0, k, 0, 0);
+      draw(scx);
+      const dst = document.createElement('canvas');
+      dst.width = src.width;
+      dst.height = src.height;
+      const dcx = dst.getContext('2d');
+      dcx.filter = filter;
+      dcx.drawImage(src, 0, 0);
+      return dst;
+    };
+
+    // 1. Overflow visible child + blur/drop-shadow vs overflow hidden clipped child in a large picture.
+    const host = add(root, [0, 0, 260, 140]);
+    const vis = add(host, [20, 30, 40, 40], 'background:rgb(0,200,0);overflow:visible;filter:blur(3px) drop-shadow(rgba(0,0,255,0.8) 10px 6px 2px)');
+    add(vis, [30, 5, 50, 25], 'background:rgb(255,0,0)');
+    const clip = add(host, [150, 30, 40, 40], 'background:rgb(0,200,0);overflow:hidden;filter:brightness(0.5)');
+    add(clip, [25, 5, 50, 25], 'background:rgb(255,0,0)');
+    mount(host, 1, 0);
+    await frames(4);
+    const out1 = host._shaderCanvas;
+    const k1 = out1.width / 260;
+    const ref1 = document.createElement('canvas');
+    ref1.width = out1.width;
+    ref1.height = out1.height;
+    const r1cx = ref1.getContext('2d');
+    const visRef = reference(260, 140, k1, (g) => {
+      g.fillStyle = 'rgb(0,200,0)'; g.fillRect(20, 30, 40, 40);
+      g.fillStyle = 'rgb(255,0,0)'; g.fillRect(50, 35, 50, 25);
+    }, 'blur(' + 3 * k1 + 'px) drop-shadow(rgba(0,0,255,0.8) ' + 10 * k1 + 'px ' + 6 * k1 + 'px ' + 2 * k1 + 'px)');
+    const clipRef = reference(260, 140, k1, (g) => {
+      g.save(); g.beginPath(); g.rect(150, 30, 40, 40); g.clip();
+      g.fillStyle = 'rgb(0,200,0)'; g.fillRect(150, 30, 40, 40);
+      g.fillStyle = 'rgb(255,0,0)'; g.fillRect(175, 35, 50, 25);
+      g.restore();
+    }, 'brightness(0.5)');
+    r1cx.drawImage(visRef, 0, 0);
+    r1cx.drawImage(clipRef, 0, 0);
+    const overflowDiff = differPremul(out1, ref1);
+    const clippedOutside = pixel(out1, 205, 45).split(',').map(Number);
+    player.dropShader(host);
+    host.remove();
+
+    // 2. Blurred view straddling the top-left viewport edge matches an unclipped full-pad blur (CSS ground truth).
+    const edgeHost = add(root, [0, 0, 120, 120]);
+    add(edgeHost, [-16, -12, 48, 44], 'background:rgb(255,0,0);filter:blur(6px)');
+    mount(edgeHost, 1, 0);
+    await frames(4);
+    const out2 = edgeHost._shaderCanvas;
+    const k2 = out2.width / 120;
+    const pad = 64;
+    const padded = reference(120 + pad * 2, 120 + pad * 2, k2, (g) => {
+      g.fillStyle = 'rgb(255,0,0)';
+      g.fillRect(pad - 16, pad - 12, 48, 44);
+    }, 'blur(' + 6 * k2 + 'px)');
+    const ref2 = document.createElement('canvas');
+    ref2.width = out2.width;
+    ref2.height = out2.height;
+    ref2.getContext('2d').drawImage(padded, Math.round(pad * k2), Math.round(pad * k2), out2.width, out2.height, 0, 0, out2.width, out2.height);
+    const edgeDiff = differPremul(out2, ref2);
+    const edgeCorner = pixel(out2, 2, 2).split(',').map(Number);
+    player.dropShader(edgeHost);
+    edgeHost.remove();
+
+    // 3. Pool reuse: paint a large bright 240x240 filtered view, then a small 40x40 blurred view.
+    const poolHost = add(root, [0, 0, 260, 260]);
+    const big = add(poolHost, [0, 0, 240, 240], 'background:rgb(0,255,255);filter:brightness(1)');
+    mount(poolHost, 1, 0);
+    await frames(4);
+    big.remove();
+    add(poolHost, [80, 80, 40, 40], 'background:rgb(255,0,0);filter:blur(6px)');
+    poolHost._shader.stale |= 1;
+    await frames(4);
+    const out3 = poolHost._shaderCanvas;
+    const k3 = out3.width / 260;
+    const ref3 = reference(260, 260, k3, (g) => { g.fillStyle = 'rgb(255,0,0)'; g.fillRect(80, 80, 40, 40); }, 'blur(' + 6 * k3 + 'px)');
+    const poolDiff = differPremul(out3, ref3);
+    player.dropShader(poolHost);
+    poolHost.remove();
+
+    // 4. Simulated Safari/iOS without CanvasRenderingContext2D.prototype.filter.
+    const desc = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, 'filter');
+    const savedPool = player._filterCanvases;
+    player._filterCanvases = undefined;
+    let noFilterPool;
+    let noFilterCenter;
+    delete CanvasRenderingContext2D.prototype.filter;
+    try {
+      const noFilterHost = add(root, [0, 0, 80, 80]);
+      add(noFilterHost, [20, 20, 40, 40], 'background:rgb(200,100,50);filter:brightness(0.5) blur(4px)');
+      mount(noFilterHost, 1, 0);
+      await frames(4);
+      noFilterPool = player._filterCanvases;
+      noFilterCenter = pixel(noFilterHost._shaderCanvas, 40, 40).split(',').map(Number);
+      player.dropShader(noFilterHost);
+      noFilterHost.remove();
+    } finally {
+      Object.defineProperty(CanvasRenderingContext2D.prototype, 'filter', desc);
+      player._filterCanvases = savedPool;
+    }
+
+    return { overflowDiff, clippedOutside, edgeDiff, edgeCorner, poolDiff, noFilterPool: noFilterPool ?? null, noFilterCenter };
+  `);
+  assert.ok(got.overflowDiff <= 4, `overflowDiff=${got.overflowDiff}`);
+  assert.equal(got.clippedOutside[3], 0, `clipped child leaked outside: ${got.clippedOutside}`);
+  // Skia downsamples sigma > 4 Gaussian blurs at 1/2x with grid phase tied to the clipped saveLayer bounds.
+  assert.ok(got.edgeDiff <= 8, `edgeDiff=${got.edgeDiff}`);
+  assert.ok(got.edgeCorner[3] >= 245, `edgeCorner=${got.edgeCorner}`);
+  assert.ok(got.poolDiff <= 4, `poolDiff=${got.poolDiff}`);
+  assert.equal(got.noFilterPool, null, 'must not allocate scratch canvases when cx lacks filter');
+  assert.deepEqual(got.noFilterCenter, [200, 100, 50, 255]);
+});

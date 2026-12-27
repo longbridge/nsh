@@ -7180,6 +7180,7 @@ test("paintTree pools filter scratch canvases by depth and steady mode and propa
   const created = [];
   const makeMockCanvas = (label, initialTransform = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }) => {
     const draws = [];
+    const clears = [];
     const stack = [];
     let transform = { ...initialTransform };
     const canvas = {
@@ -7187,6 +7188,7 @@ test("paintTree pools filter scratch canvases by depth and steady mode and propa
       width: 0,
       height: 0,
       draws,
+      clears,
       getContext(kind, options) {
         if (kind === "2d" && options) this.options = options;
         return kind === "2d" ? cx : null;
@@ -7217,8 +7219,11 @@ test("paintTree pools filter scratch canvases by depth and steady mode and propa
       setTransform(a, b, c, d, e, f) {
         transform = { a, b, c, d, e, f };
       },
-      clearRect() {},
+      clearRect(x, y, w, h) {
+        clears.push([x, y, w, h]);
+      },
       beginPath() {},
+      rect() {},
       roundRect() {},
       fill() {},
       clip() {},
@@ -7301,8 +7306,11 @@ test("paintTree pools filter scratch canvases by depth and steady mode and propa
     assert.equal(created.length, 2, "nested filters allocate one scratch canvas per depth");
     assert.equal(player._filterCanvases.length, 2);
     assert.notEqual(player._filterCanvases[0], player._filterCanvases[1]);
-    assert.deepEqual(player._filterCanvases[0]._part, { width: 200, height: 100 });
-    assert.deepEqual(player._filterCanvases[1]._part, { width: 200, height: 100 });
+    // Both outer (80x40 @ 2x + blur(8px) halo, including 1px AA margin) and inner (40x20 @ 2x) are bounded.
+    assert.ok(player._filterCanvases[0]._part.width < 200, "outer width bounded");
+    assert.ok(player._filterCanvases[0]._part.height <= 101, "outer height bounded");
+    assert.ok(player._filterCanvases[1]._part.width < 120, "inner width bounded");
+    assert.ok(player._filterCanvases[1]._part.height < 80, "inner height bounded");
     assert.equal(player._filterCanvases[0].options, undefined);
     assert.equal(player._filterCanvases[0].draws.length, 1);
     assert.equal(player._filterCanvases[0].draws[0].target, player._filterCanvases[1]);
@@ -7312,6 +7320,16 @@ test("paintTree pools filter scratch canvases by depth and steady mode and propa
     assert.equal(gpuDest.canvas.draws[0].target, player._filterCanvases[0]);
     assert.equal(gpuDest.canvas.draws[0].filter, "blur(8px)", "blur scales by the 2x CTM");
     assert.equal(gpuDest.canvas.draws[0].globalAlpha, 0.5);
+    assert.deepEqual(gpuDest.canvas.draws[0].args, [
+      0,
+      0,
+      player._filterCanvases[0]._part.width,
+      player._filterCanvases[0]._part.height,
+      -1,
+      -1,
+      player._filterCanvases[0]._part.width,
+      player._filterCanvases[0]._part.height,
+    ]);
     assert.equal(gpuDest.canvas._letters, true, "propagates _letters from nested filtered text");
     assert.equal(player._filterDepth, 0);
 
@@ -7381,7 +7399,7 @@ test("shareBackdrops excludes backdrop readers inside a filtered ancestor", () =
   player.shaderViews = new Set([plain1, plain2, inFilter1, inFilter2]);
   player.shaderDraws = () => true;
   player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
-  player._sharedBackdrop = { width: 0, height: 0, getContext: () => ({ setTransform() {}, clearRect() {} }) };
+  player._sharedBackdrop = { width: 0, height: 0, getContext: () => ({ filter: "none", setTransform() {}, clearRect() {} }) };
   let paints = 0;
   player.paintHost = () => {
     paints += 1;
@@ -7416,6 +7434,238 @@ test("shareBackdrops excludes backdrop readers inside a filtered ancestor", () =
     assert.equal(player.filteredAbove(plain1), true);
   } finally {
     [globalThis.getComputedStyle, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("paintTree and shareBackdrops skip filter scratch paths when the 2D context lacks filter", () => {
+  const { player } = fakePlayer();
+  let created = 0;
+  const fills = [];
+  const makeNoFilterCx = () => ({
+    canvas: { width: 200, height: 200, _steady: false, _letters: false },
+    globalAlpha: 1,
+    fillStyle: "",
+    getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+    setTransform() {},
+    clearRect() {},
+    beginPath() {},
+    rect() {},
+    roundRect() {},
+    fill() {
+      fills.push(this.fillStyle);
+    },
+    clip() {},
+    save() {},
+    restore() {},
+    drawImage() {
+      assert.fail("must not composite a scratch canvas when cx lacks filter");
+    },
+  });
+  const child = {
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 20, top: 20, width: 60, height: 60 }),
+  };
+  const host = { children: [child] };
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement: () => {
+      created += 1;
+      return { width: 0, height: 0, getContext: makeNoFilterCx };
+    },
+  };
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: "visible",
+    backgroundColor: el === child ? "rgb(200, 0, 0)" : "transparent",
+    borderTopWidth: "0px",
+    filter: el === child ? "brightness(0.5) blur(4px)" : "none",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const dest = makeNoFilterCx();
+    assert.equal("filter" in dest, false);
+    player.paintTree(dest, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created, 0, "allocates no scratch canvas");
+    assert.equal(player._filterCanvases, undefined);
+    assert.deepEqual(fills, ["rgb(200, 0, 0)"], "paints directly onto cx");
+
+    // shareBackdrops also shares readers under a filtered ancestor when cx lacks filter.
+    player.root = { parentElement: null, classList: { contains: () => false } };
+    const filteredParent = { parentElement: player.root, classList: { contains: () => false } };
+    const mkReader = (left) => ({
+      parentElement: filteredParent,
+      isConnected: true,
+      _shaderVisible: true,
+      _frame: [left, 0, 40, 40],
+      _shader: { layer: { role: 0, overflow: 0 }, stale: 2, dirty: false, pictures: [] },
+      classList: { contains: () => false },
+      getBoundingClientRect: () => ({ left, top: 0, width: 40, height: 40, right: left + 40, bottom: 40 }),
+    });
+    const r1 = mkReader(0);
+    const r2 = mkReader(50);
+    player.shaderViews = new Set([r1, r2]);
+    player.shaderDraws = () => true;
+    player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
+    player._sharedBackdrop = { width: 0, height: 0, getContext: makeNoFilterCx };
+    let paints = 0;
+    player.paintHost = () => { paints += 1; };
+    player.watchPaint = () => {};
+    player.turned = () => false;
+    globalThis.getComputedStyle = (el) => ({
+      display: "block",
+      opacity: "1",
+      visibility: "visible",
+      backgroundColor: "transparent",
+      borderTopWidth: "0px",
+      filter: el === filteredParent ? "brightness(0.5)" : "none",
+    });
+    player.shareBackdrops();
+    assert.equal(paints, 1);
+    assert.equal(Boolean(r1._shader.stale & 2), false);
+    assert.equal(Boolean(r2._shader.stale & 2), false);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("paintTree bounds filter scratch clears and copies to the painted region and skips empty/offscreen views", () => {
+  const { player } = fakePlayer();
+  const created = [];
+  const makeMock = () => {
+    const draws = [];
+    const clears = [];
+    const stack = [];
+    let transform = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+    const canvas = {
+      width: 0,
+      height: 0,
+      draws,
+      clears,
+      getContext: (kind) => (kind === "2d" ? cx : null),
+    };
+    const cx = {
+      canvas,
+      globalAlpha: 1,
+      filter: "none",
+      fillStyle: "",
+      getTransform: () => ({ ...transform }),
+      setTransform(a, b, c, d, e, f) {
+        transform = { a, b, c, d, e, f };
+      },
+      clearRect(x, y, w, h) {
+        clears.push([x, y, w, h]);
+      },
+      beginPath() {},
+      rect() {},
+      roundRect() {},
+      fill() {},
+      clip() {},
+      save() {
+        stack.push({ transform: { ...transform }, globalAlpha: this.globalAlpha, filter: this.filter });
+      },
+      restore() {
+        const s = stack.pop();
+        if (!s) return;
+        transform = s.transform;
+        this.globalAlpha = s.globalAlpha;
+        this.filter = s.filter;
+      },
+      drawImage(target, ...args) {
+        draws.push({ target, filter: this.filter, args });
+      },
+    };
+    return { canvas, cx };
+  };
+  const rect = (left, top, width, height) => ({ left, top, width, height });
+  const node = (r, children = []) => ({
+    children,
+    classList: { contains: () => false },
+    contains: (target) => children.some((c) => c === target || c.contains(target)),
+    getBoundingClientRect: () => r,
+  });
+
+  const small = node(rect(100, 100, 60, 60));
+  const overflowChild = node(rect(360, 300, 50, 20));
+  const overflowGroup = node(rect(300, 300, 40, 40), [overflowChild]);
+  const clippedChild = node(rect(560, 300, 120, 20));
+  const clippedGroup = node(rect(500, 300, 40, 40), [clippedChild]);
+  const wrapperChild = node(rect(120, 520, 24, 24));
+  const transparentWrapper = node(rect(0, 500, 600, 200), [wrapperChild]);
+  const emptyTransparent = node(rect(0, 0, 800, 800));
+  const offscreen = node(rect(950, 100, 40, 40));
+  const host = node(rect(0, 0, 800, 800), [small, overflowGroup, clippedGroup, transparentWrapper, emptyTransparent, offscreen]);
+
+  const styles = new Map([
+    [small, { backgroundColor: "rgb(255, 0, 0)", filter: "drop-shadow(rgba(0, 0, 0, 0.5) 12px 6px 2px)" }],
+    [overflowGroup, { backgroundColor: "rgb(0, 255, 0)", overflowX: "visible", overflowY: "visible", filter: "blur(4px)" }],
+    [overflowChild, { backgroundColor: "rgb(0, 0, 255)" }],
+    [clippedGroup, { backgroundColor: "rgb(0, 255, 0)", overflowX: "hidden", overflowY: "hidden", filter: "brightness(0.5)" }],
+    [clippedChild, { backgroundColor: "rgb(0, 0, 255)" }],
+    [transparentWrapper, { backgroundColor: "transparent", filter: "brightness(0.5)" }],
+    [wrapperChild, { backgroundColor: "rgb(255, 0, 0)" }],
+    [emptyTransparent, { backgroundColor: "transparent", filter: "blur(4px)" }],
+    [offscreen, { backgroundColor: "rgb(255, 0, 0)", filter: "blur(4px)" }],
+  ]);
+
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement: () => {
+      const m = makeMock();
+      created.push(m.canvas);
+      return m.canvas;
+    },
+  };
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: "visible",
+    backgroundColor: "transparent",
+    borderTopWidth: "0px",
+    overflowX: "visible",
+    overflowY: "visible",
+    filter: "none",
+    ...styles.get(el),
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const dest = makeMock();
+    dest.canvas.width = 800;
+    dest.canvas.height = 800;
+    player.paintTree(dest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+
+    // Only the 4 visible painted filtered views produce draws; emptyTransparent and offscreen are skipped.
+    assert.equal(created.length, 1, "reuses one pooled scratch canvas");
+    assert.equal(dest.canvas.draws.length, 4);
+
+    // 1. small (60x60 at 100,100) + drop-shadow(rgba(...) 12px 6px 2px) => r = ceil(7)+2 = 9
+    //    dx0 = 99-0 = 99, dy0 = 99-3 = 96, dx1 = 161+21 = 182, dy1 = 161+15 = 176 -> 83x80
+    const d0 = dest.canvas.draws[0].args;
+    assert.deepEqual(d0, [0, 0, 83, 80, 99, 96, 83, 80]);
+
+    // 2. overflowGroup (40x40 at 300,300) + overflowChild (360..410, 300..320) + blur(4px) => r = 16
+    //    bounds = 299..411 x 299..341 -> 283..427 x 283..357 -> 144x74
+    const d1 = dest.canvas.draws[1].args;
+    assert.deepEqual(d1, [0, 0, 144, 74, 283, 283, 144, 74]);
+
+    // 3. clippedGroup (40x40 at 500,300), overflow hidden, brightness(0.5) => 42x42 (child ignored)
+    const d2 = dest.canvas.draws[2].args;
+    assert.deepEqual(d2, [0, 0, 42, 42, 499, 299, 42, 42]);
+
+    // 4. transparentWrapper (0..600) wrapping wrapperChild (24x24 at 120,520) => 26x26
+    const d3 = dest.canvas.draws[3].args;
+    assert.deepEqual(d3, [0, 0, 26, 26, 119, 519, 26, 26]);
+
+    // Bounded clearRect (never clears the full 800x800 destination size).
+    for (const [, , cw, ch] of created[0].clears) {
+      assert.ok(cw < 200 && ch < 120, `expected bounded clear, got ${cw}x${ch}`);
+    }
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio] = saved;
   }
 });
 
