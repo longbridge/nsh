@@ -373,6 +373,7 @@ fn focused_signal(cx: *mut JsContext) -> JsValue {
     let w = windows(cx);
     if nullish(w.focused.get()) {
         w.focused.set(reactive::new_signal(cx, number(0.0)));
+        w.focused_id.set(focused_node(cx));
     }
     w.focused.get()
 }
@@ -865,13 +866,16 @@ pub(crate) fn platform_event(cx: *mut JsContext, id: NodeId, event: &WindowEvent
                 (dup(cx, w.state), w.last.replace(state))
             };
             let value = state_value(cx, Some(&state));
-            let focus_changed = previous.map(|p| p.focused) != Some(state.focused);
-            reactive::batch_with(cx, || {
-                reactive::set_signal(cx, signal, value);
-                if focus_changed {
+            if previous.map(|p| p.focused) != Some(state.focused)
+                && !nullish(windows(cx).focused.get())
+            {
+                reactive::batch_with(cx, || {
+                    reactive::set_signal(cx, signal, value);
                     sync_focused(cx);
-                }
-            });
+                });
+            } else {
+                reactive::set_signal(cx, signal, value);
+            }
             free(cx, signal);
             state_changed(cx, id, previous.as_ref(), Some(&state));
         }
