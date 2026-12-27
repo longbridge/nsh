@@ -548,6 +548,19 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * The fold across the window while the display is partly folded, which the app then reads as a {@code "division"}
+     * among {@code reservedRegions()}; {@code null}: flat, or none. Android tells of it in the Jetpack library
+     * WindowManager only ({@code FoldingFeature}, its state {@code HALF_OPENED}), which the embedding app brings.
+     *
+     * @param bounds the fold in the window's pixels; a hinge that hides nothing is a line, with no width or no height
+     */
+    public void setWindowFold(android.graphics.Rect bounds) {
+        if (java.util.Objects.equals(fold, bounds)) return;
+        fold = bounds == null ? null : new android.graphics.Rect(bounds);
+        publishEnvironment(getRootWindowInsets());
+    }
+
+    /**
      * Runs a JS bundle written by `nsh build` (`bundle.js`); assets come from
      * `assets/` next to it. Bytecode only loads from the APK's own assets
      * ({@link #loadAssetBundle}) or a signed package ({@link #runPackage}):
@@ -1283,6 +1296,14 @@ public class NshView extends FrameLayout {
         boolean ownScale = hostFontScale > 0 && !Float.isInfinite(hostFontScale);
         float fontScale = ownScale ? hostFontScale : c.fontScale;
         float reported = modalKeyboard > 0 ? modalKeyboard : ime;
+        float[] division = new float[4];
+        if (fold != null) {
+            int[] inWindow = new int[2];
+            getLocationInWindow(inWindow);
+            // A line is a pixel thick, or it would be no region at all.
+            division = new float[] {(fold.left - inWindow[0]) / density, (fold.top - inWindow[1]) / density,
+                Math.max(1, fold.width()) / density, Math.max(1, fold.height()) / density};
+        }
         float[] values = {
             top / density, right / density, bottom / density, left / density, reported / density, (float) keyboardDuration, fontScale,
             android.text.TextUtils.getLayoutDirectionFromLocale(java.util.Locale.getDefault()) == LAYOUT_DIRECTION_RTL ? 1 : 0,
@@ -1304,6 +1325,7 @@ public class NshView extends FrameLayout {
             c.keyboard != Configuration.KEYBOARD_NOKEYS && c.keyboard != Configuration.KEYBOARD_UNDEFINED
                     && c.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO ? 1 : 0,
             folds() ? 1 : 0,
+            division[0], division[1], division[2], division[3],
         };
         Native.environment(handle, withFontCurve(values, !ownScale), dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
@@ -1541,6 +1563,9 @@ public class NshView extends FrameLayout {
 
     /** The host's additional safe-area insets (px: top, right, bottom, left). */
     private int[] additional = new int[4];
+
+    /** {@link #setWindowFold}'s. */
+    private android.graphics.Rect fold;
 
     /** The safe-area insets last published (dp: top, right, bottom, left). */
     private float[] safe = new float[4];
