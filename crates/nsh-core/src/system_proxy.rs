@@ -3,14 +3,16 @@
 //! (`nsh_engine::net`), and remote images (`image::loader`). ureq reads the
 //! environment's proxy only; the callers ask here when it names none.
 //!
-//! The settings are read for each request, so a proxy that is turned on or
-//! off while the app runs counts from the next one, as in a browser.
+//! The settings are kept until Windows reports a change of them, which is
+//! asked for at each request: a proxy that is turned on or off while the app
+//! runs counts from the next one, as in a browser.
 //!
 //! - **`https` only.** ureq opens a `CONNECT` tunnel for every request, and
 //!   many proxies refuse one to port 80. Plain `http` stays direct.
 //! - **Loopback is always direct**, as in WinINet: the dev server is there.
 //! - **Not read:** a setup script (PAC) and automatic detection.
 
+use rustc_hash::FxHashMap;
 use url::{Host, Url};
 
 /// Where Windows keeps the settings, under `HKEY_CURRENT_USER`.
@@ -20,14 +22,58 @@ const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 /// The URL of the proxy that Windows sets for `url`; `None`: connect directly.
 #[cfg(windows)]
 pub fn for_url(url: &str) -> Option<String> {
-    let url = target(url)?;
-    let (servers, mut bypass) = registry::read(KEY)?;
-    // ureq reads it only along with a proxy of the environment's own.
-    if let Ok(hosts) = std::env::var("NO_PROXY") {
-        bypass.push(';');
-        bypass.push_str(&hosts);
+    use std::sync::{Mutex, PoisonError};
+
+    static WATCH: Mutex<Option<registry::Watch>> = Mutex::new(None);
+
+    let origin = origin(url)?;
+    let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
+    registry::current(&mut watch, KEY)?.proxy(origin)
+}
+
+/// `https://host:port` of an `https` URL.
+fn origin(url: &str) -> Option<&str> {
+    const SCHEME: &str = "https://";
+    let scheme = url.get(..SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
     }
-    choose(&url, &servers, &bypass)
+    let host = &url[SCHEME.len()..];
+    let end = host.find(['/', '\\', '?', '#']).unwrap_or(host.len());
+    Some(&url[..SCHEME.len() + end])
+}
+
+/// `ProxyServer` and `ProxyOverride`, while the proxy is on.
+#[derive(Debug, Default)]
+struct Settings {
+    servers: String,
+    bypass: String,
+    /// What was found for each origin: an app asks for the same few again
+    /// and again.
+    found: FxHashMap<String, Option<String>>,
+}
+
+impl Settings {
+    /// The proxy for the URLs of `origin`.
+    fn proxy(&mut self, origin: &str) -> Option<String> {
+        /// Origins kept, for an app that visits ever more of them.
+        const MAX: usize = 256;
+        if let Some(found) = self.found.get(origin) {
+            return found.clone();
+        }
+        let proxy = target(origin).and_then(|url| {
+            // ureq reads it only along with a proxy of the environment's own.
+            if std::env::var("NO_PROXY").is_ok_and(|hosts| lists(&hosts, &url)) {
+                return None;
+            }
+            choose(&url, &self.servers, &self.bypass)
+        });
+        if self.found.len() >= MAX {
+            self.found.clear();
+        }
+        self.found.insert(origin.to_owned(), proxy.clone());
+        proxy
+    }
 }
 
 /// `url` when a proxy may carry it: `https`, and not to this machine.
@@ -44,10 +90,18 @@ fn target(url: &str) -> Option<Url> {
 /// The proxy for `url` out of `servers` (`ProxyServer`), unless `bypass`
 /// (`ProxyOverride`) lists its host.
 fn choose(url: &Url, servers: &str, bypass: &str) -> Option<String> {
-    let bypassed = bypass
+    if lists(bypass, url) {
+        None
+    } else {
+        server(servers)
+    }
+}
+
+/// Whether an entry of the bypass list `bypass` names the host of `url`.
+fn lists(bypass: &str, url: &Url) -> bool {
+    bypass
         .split(|c: char| c == ';' || c == ',' || c.is_whitespace())
-        .any(|entry| !entry.is_empty() && bypasses(entry, url));
-    if bypassed { None } else { server(servers) }
+        .any(|entry| !entry.is_empty() && bypasses(entry, url))
 }
 
 /// The proxy for `https` in `servers`: one for everything
@@ -136,73 +190,178 @@ fn matches(pattern: &str, text: &str) -> bool {
 
 #[cfg(windows)]
 mod registry {
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::{
-        Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS},
-        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW},
+        Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0},
+        System::{
+            Registry::{
+                HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, KEY_QUERY_VALUE, REG_NOTIFY_CHANGE_LAST_SET,
+                REG_NOTIFY_THREAD_AGNOSTIC, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey,
+                RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW,
+            },
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
     };
 
-    /// The proxies and the bypass list in `key`, while the proxy is on.
-    pub(super) fn read(key: &str) -> Option<(String, String)> {
-        let key = wide(key);
-        if number(&key, "ProxyEnable")? == 0 {
-            return None;
+    use super::Settings;
+
+    /// The settings in a key and the event that Windows signals when a value
+    /// of the key changes. Reading them takes several microseconds, asking
+    /// the event a fraction of one.
+    pub(super) struct Watch {
+        key: HKEY,
+        changed: HANDLE,
+        settings: Option<Settings>,
+        /// Whether the event reports the next change.
+        watched: bool,
+    }
+
+    // SAFETY: handles of the process, which any thread may use.
+    unsafe impl Send for Watch {}
+
+    /// The settings in `key` now. `watch` keeps them for the next call; it is
+    /// `None` as long as there is no such key.
+    pub(super) fn current<'a>(watch: &'a mut Option<Watch>, key: &str) -> Option<&'a mut Settings> {
+        if !watch.as_mut().is_some_and(Watch::update) {
+            // Not open yet, or the key was deleted since.
+            *watch = Watch::open(key);
+            watch.as_mut()?.update();
         }
-        let bypass = string(&key, "ProxyOverride").unwrap_or_default();
-        Some((string(&key, "ProxyServer")?, bypass))
+        watch.as_mut()?.settings.as_mut()
+    }
+
+    impl Watch {
+        fn open(key: &str) -> Option<Self> {
+            let mut opened: HKEY = null_mut();
+            // SAFETY: the name ends in a zero; `opened` receives the handle.
+            let status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    wide(key).as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE | KEY_NOTIFY,
+                    &mut opened,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            // Reset by the wait that sees it, and signaled at first: nothing
+            // is read yet.
+            // SAFETY: no attributes and no name.
+            let changed = unsafe { CreateEventW(null(), 0, 1, null()) };
+            if changed.is_null() {
+                // SAFETY: opened above, and not used again.
+                unsafe { RegCloseKey(opened) };
+                return None;
+            }
+            Some(Self {
+                key: opened,
+                changed,
+                settings: None,
+                watched: true,
+            })
+        }
+
+        /// Reads the settings again if they changed. `false`: their next
+        /// change would go unnoticed.
+        fn update(&mut self) -> bool {
+            // SAFETY: the event is open as long as `self`.
+            if unsafe { WaitForSingleObject(self.changed, 0) } != WAIT_OBJECT_0 {
+                return self.watched;
+            }
+            // Before reading, so that a change meanwhile signals again. Not
+            // tied to this thread, which may end with its request.
+            // SAFETY: both handles are open as long as `self`.
+            let status = unsafe {
+                RegNotifyChangeKeyValue(
+                    self.key,
+                    0,
+                    REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC,
+                    self.changed,
+                    1,
+                )
+            };
+            self.watched = status == ERROR_SUCCESS;
+            self.settings = self.read();
+            self.watched
+        }
+
+        fn read(&self) -> Option<Settings> {
+            if self.number("ProxyEnable")? == 0 {
+                return None;
+            }
+            Some(Settings {
+                servers: self.string("ProxyServer")?,
+                bypass: self.string("ProxyOverride").unwrap_or_default(),
+                ..Settings::default()
+            })
+        }
+
+        fn number(&self, name: &str) -> Option<u32> {
+            let mut value = 0u32;
+            let mut size = size_of::<u32>() as u32;
+            // SAFETY: the name ends in a zero, and `value` holds `size` bytes.
+            let status = unsafe {
+                RegGetValueW(
+                    self.key,
+                    null(),
+                    wide(name).as_ptr(),
+                    RRF_RT_REG_DWORD,
+                    null_mut(),
+                    (&raw mut value).cast(),
+                    &mut size,
+                )
+            };
+            (status == ERROR_SUCCESS).then_some(value)
+        }
+
+        fn string(&self, name: &str) -> Option<String> {
+            let name = wide(name);
+            let mut data = vec![0u16; 256];
+            loop {
+                let mut size = size_of_val(data.as_slice()) as u32;
+                // SAFETY: the name ends in a zero, and `data` holds `size` bytes.
+                let status = unsafe {
+                    RegGetValueW(
+                        self.key,
+                        null(),
+                        name.as_ptr(),
+                        RRF_RT_REG_SZ,
+                        null_mut(),
+                        data.as_mut_ptr().cast(),
+                        &mut size,
+                    )
+                };
+                match status {
+                    ERROR_SUCCESS => {
+                        let len = data.iter().position(|&u| u == 0).unwrap_or(data.len());
+                        return Some(String::from_utf16_lossy(&data[..len]));
+                    }
+                    // `size` is what it takes now; it may grow again.
+                    ERROR_MORE_DATA => {
+                        data = vec![0; (size as usize).div_ceil(2).max(data.len() * 2)]
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            // SAFETY: both are open, and not used again.
+            unsafe {
+                RegCloseKey(self.key);
+                CloseHandle(self.changed);
+            }
+        }
     }
 
     /// `text` with a terminating zero.
     pub(super) fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
-    }
-
-    fn number(key: &[u16], name: &str) -> Option<u32> {
-        let mut value = 0u32;
-        let mut size = size_of::<u32>() as u32;
-        // SAFETY: both names end in a zero, and `value` holds `size` bytes.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                wide(name).as_ptr(),
-                RRF_RT_REG_DWORD,
-                null_mut(),
-                (&raw mut value).cast(),
-                &mut size,
-            )
-        };
-        (status == ERROR_SUCCESS).then_some(value)
-    }
-
-    fn string(key: &[u16], name: &str) -> Option<String> {
-        let name = wide(name);
-        let mut data = vec![0u16; 256];
-        loop {
-            let mut size = size_of_val(data.as_slice()) as u32;
-            // SAFETY: both names end in a zero, and `data` holds `size` bytes.
-            let status = unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    key.as_ptr(),
-                    name.as_ptr(),
-                    RRF_RT_REG_SZ,
-                    null_mut(),
-                    data.as_mut_ptr().cast(),
-                    &mut size,
-                )
-            };
-            match status {
-                ERROR_SUCCESS => {
-                    let len = data.iter().position(|&u| u == 0).unwrap_or(data.len());
-                    return Some(String::from_utf16_lossy(&data[..len]));
-                }
-                // `size` is what it takes now; it may grow again.
-                ERROR_MORE_DATA => data = vec![0; (size as usize).div_ceil(2).max(data.len() * 2)],
-                _ => return None,
-            }
-        }
     }
 }
 
@@ -211,7 +370,15 @@ mod tests {
     use super::*;
 
     fn proxy(url: &str, servers: &str, bypass: &str) -> Option<String> {
-        choose(&target(url)?, servers, bypass)
+        let mut settings = Settings {
+            servers: servers.to_owned(),
+            bypass: bypass.to_owned(),
+            ..Settings::default()
+        };
+        let origin = origin(url)?;
+        let first = settings.proxy(origin);
+        assert_eq!(settings.proxy(origin), first, "{url}");
+        first
     }
 
     #[test]
@@ -244,8 +411,22 @@ mod tests {
             "https://[::1]:8443/",
             "asset:/logo.png",
             "not a url",
+            "https:/é",
         ] {
             assert_eq!(proxy(url, "127.0.0.1:8800", ""), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn an_origin_ends_before_the_path() {
+        for (url, expected) in [
+            ("https://a.com", Some("https://a.com")),
+            ("https://a.com:81/b?c#d", Some("https://a.com:81")),
+            ("HTTPS://a.com?b=/", Some("HTTPS://a.com")),
+            ("https://a.com#b", Some("https://a.com")),
+            ("http://a.com/", None),
+        ] {
+            assert_eq!(origin(url), expected, "{url}");
         }
     }
 
@@ -284,8 +465,8 @@ mod tests {
     /// The registry as Windows writes it, in a key of the test's own.
     #[cfg(windows)]
     #[test]
-    fn the_settings_are_read_from_the_registry() {
-        use registry::{read, wide};
+    fn a_change_of_the_settings_counts_at_once() {
+        use registry::{current, wide};
         use windows_sys::Win32::System::Registry::{
             HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RegDeleteTreeW, RegSetKeyValueW,
         };
@@ -306,24 +487,51 @@ mod tests {
             assert_eq!(status, 0, "{name}");
         };
         let text = |s: &str| -> Vec<u8> { wide(s).iter().flat_map(|u| u.to_le_bytes()).collect() };
+        // SAFETY: deletes the key made by `set`.
+        let delete = || unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(&key).as_ptr()) };
         // Longer than the first buffer.
         let bypass = "*.example.com;".repeat(200);
 
-        let missing = read(&key);
+        let mut watch = None;
+        // Each on a thread of its own, as requests are.
+        let mut read = || {
+            std::thread::scope(|s| {
+                let read = s.spawn(|| {
+                    let settings = current(&mut watch, &key)?;
+                    Some((settings.servers.clone(), settings.bypass.clone()))
+                });
+                read.join().unwrap()
+            })
+        };
+        let missing = read();
         set("ProxyServer", REG_SZ, &text("127.0.0.1:8800"));
         set("ProxyEnable", REG_DWORD, &0u32.to_le_bytes());
-        let off = read(&key);
+        let off = read();
         set("ProxyEnable", REG_DWORD, &1u32.to_le_bytes());
-        let on = read(&key);
+        let on = (read(), read());
         set("ProxyOverride", REG_SZ, &text(&bypass));
-        let with_bypass = read(&key);
-        // SAFETY: deletes the key made above.
-        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(&key).as_ptr()) };
+        let with_bypass = read();
+        set("ProxyEnable", REG_DWORD, &0u32.to_le_bytes());
+        let off_again = (read(), read());
+        delete();
+        let deleted = read();
+        set("ProxyServer", REG_SZ, &text("127.0.0.1:8801"));
+        set("ProxyEnable", REG_DWORD, &1u32.to_le_bytes());
+        let created_again = read();
+        delete();
+        set("ProxyServer", REG_SZ, &text("127.0.0.1:8802"));
+        set("ProxyEnable", REG_DWORD, &1u32.to_le_bytes());
+        let replaced = read();
+        delete();
 
-        let server = || "127.0.0.1:8800".to_owned();
+        let set_to = |port: u16, bypass: &str| Some((format!("127.0.0.1:{port}"), bypass.into()));
         assert_eq!(missing, None);
         assert_eq!(off, None);
-        assert_eq!(on, Some((server(), String::new())));
-        assert_eq!(with_bypass, Some((server(), bypass)));
+        assert_eq!(on, (set_to(8800, ""), set_to(8800, "")));
+        assert_eq!(with_bypass, set_to(8800, &bypass));
+        assert_eq!(off_again, (None, None));
+        assert_eq!(deleted, None);
+        assert_eq!(created_again, set_to(8801, ""));
+        assert_eq!(replaced, set_to(8802, ""));
     }
 }
