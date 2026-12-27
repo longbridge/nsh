@@ -422,6 +422,10 @@ fn is_small<'a>(
     /// The most text of a document that [`Rules::are_tiny_copied`] may be true
     /// for, about, so that it is not asked in vain.
     const LITTLE: usize = 8 << 10;
+    /// The elements that take less to go through than most stylesheets, and the
+    /// bytes of a longer one that take about as much to read as an element.
+    const FEW: u64 = 64;
+    const ELEMENT: u64 = 8;
 
     let has_entities = has_entities(doc);
     let is_plain = !sheets.uses && !has_entities;
@@ -450,13 +454,17 @@ fn is_small<'a>(
         Some((all, nested)) => all.map(|all| (all, nested)),
         None => (!sheets.uses).then_some((0, 0)),
     };
-    let mut is_tiny_icon = |mut rules: Rules<'_>| {
+    let mut is_tiny_icon = |rules: &mut Rules<'_>| {
         copied.filter(|_| is_icon).is_some_and(|copied| {
             (rules.copies, rules.nested) = copied;
             rules.are_tiny_copied(doc, sheets, &mut found)
         })
     };
-    if is_tiny_icon(quick.unwrap_or_else(|| Rules::of_any(sheets))) {
+    let mut quick = quick.unwrap_or_else(|| Rules::of_any(sheets));
+    // Reading the stylesheets takes longer than to look at few elements.
+    let bytes = sheets.texts().map(|text| text.len() as u64).sum::<u64>();
+    let is_few = is_plain && bytes > 0 && sheets.elements <= FEW.max(bytes / ELEMENT);
+    if is_tiny_icon(&mut quick) || is_few && quick.fit(doc, sheets, true) {
         return Ok(true);
     }
     let texts: Vec<_> = sheets.texts().collect();
@@ -473,7 +481,7 @@ fn is_small<'a>(
     }
     let mut rules = Rules::of(&css);
     rules.is_plain = is_plain;
-    if is_plain && rules.are_tiny(doc, sheets) || is_tiny_icon(Rules::of(&css)) {
+    if is_plain && rules.are_tiny(doc, sheets) || is_tiny_icon(&mut Rules::of(&css)) {
         return Ok(true);
     }
     let inherits = texts.iter().any(|text| text.contains(INHERIT));
