@@ -1367,7 +1367,9 @@ impl Node {
             events.set(EventKind::PressOutside, false);
         }
         // A text that can be cut only hears the pointer.
-        if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
+        if self.overlay_watched & !(overlay::watch::CUT | overlay::watch::MOVE) != 0
+            || self.drag_source
+        {
             events.set(EventKind::Touch, true);
         }
         if self.input.as_ref().is_some_and(|i| i.reports_selection) {
@@ -1389,6 +1391,9 @@ impl Node {
         if self.overlay_watched & (overlay::watch::HINT | overlay::watch::CUT) != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
+        }
+        if self.overlay_watched & overlay::watch::MOVE != 0 {
+            events.set(EventKind::MouseMove, true);
         }
         // A list that follows its end listens to the scroll lifecycle
         // itself (`ListState::scroll_lifecycle`), whether JS subscribed

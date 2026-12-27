@@ -180,6 +180,10 @@ pub(crate) struct Input {
     /// Where the pointer last was (root coordinates), for events GTK
     /// gives no position (wheels, touchpad gestures).
     last: Cell<Option<(f32, f32)>>,
+    /// The last pointer event told of where the pointer was already
+    /// ([`dispatch`]): what it is found over then came to it
+    /// (`MouseEvent::at_rest`).
+    at_rest: Cell<bool>,
     /// The modifier and button state of the last pointer or modifier key
     /// event, for the mouse events of views the pointer comes over or
     /// leaves.
@@ -790,7 +794,10 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
     // happen where the pointer is.
     let point = match root_point(&event_root(surface), event) {
         Some(p) => {
-            surface.input.last.set(Some(p));
+            // After a layout GTK sends a motion to where the pointer is
+            // already, for what came under it.
+            let last = surface.input.last.replace(Some(p));
+            surface.input.at_rest.set(last == Some(p));
             Some(p)
         }
         None if matches!(ty, T::Scroll | T::TouchpadPinch | T::TouchpadHold) => {
@@ -1740,6 +1747,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
     | Simulated::Hover(x, y)
     | Simulated::ContextMenu(x, y)) = action;
     surface.input.last.set(Some((x, y)));
+    surface.input.at_rest.set(false);
     if matches!(action, Simulated::Down(..) | Simulated::ContextMenu(..)) {
         pointer_input(surface);
     }
@@ -2250,7 +2258,8 @@ fn hover_link(surface: &Surface, link: Option<(NshView, nsh_core::TextLink)>, x:
                 point(Points(x), Points(y)),
                 modifiers(state),
                 pressed_button(surface, state),
-            );
+            )
+            .at_rest(input.at_rest.get());
             surface.event(l.node, kind, EventPayload::Mouse(with_pen(event)));
         }
     }
@@ -3875,7 +3884,8 @@ fn mouse_event(
         return;
     }
     let button = pressed_button(surface, state);
-    let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
+    let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button)
+        .at_rest(surface.input.at_rest.get());
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 

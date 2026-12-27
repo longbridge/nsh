@@ -1867,6 +1867,62 @@ fn a_click_that_focuses_the_trigger_leaves_its_tooltip_to_the_pointer() {
 }
 
 #[test]
+fn a_tooltip_the_content_brings_under_the_pointer_waits_for_it_to_move() {
+    use StyleValue::Number;
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    give_tooltip(&mut c, 2, 4, "Saves it");
+    c.commit();
+    let still = EventPayload::Mouse(crate::MouseEvent::default().at_rest(true));
+    let moved = EventPayload::Mouse(crate::MouseEvent::default());
+    // Whether the trigger is asked for the pointer's moves (`None`: no
+    // change), and whether its tooltip shows after the delay.
+    let hears = |c: &mut Core<FakeEngine>, kind, event| {
+        // The platforms tell touches on the root.
+        let id = if kind == EventKind::Touch { ROOT_ID } else { 2 };
+        c.component_event(id, kind, event);
+        let moves = c
+            .commit()
+            .and_then(|b| mounts_listening(&b, 2, EventKind::MouseMove));
+        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(500));
+        c.run_component_tasks();
+        c.commit();
+        (moves, tooltip_shown(c, 2))
+    };
+    // A scroll brought the trigger under the pointer. A modifier key is told
+    // as a move where the pointer rests.
+    assert_eq!(
+        hears(&mut c, EventKind::MouseEnter, &still),
+        (Some(true), false)
+    );
+    assert_eq!(hears(&mut c, EventKind::MouseMove, &still), (None, false));
+    assert_eq!(
+        hears(&mut c, EventKind::MouseMove, &moved),
+        (Some(false), true)
+    );
+    // Gone from under the pointer before it moved, or pressed: nothing is
+    // left waiting for a move.
+    let press = touch_down(vec![2, ROOT_ID]);
+    for (kind, event) in [(EventKind::MouseLeave, &still), (EventKind::Touch, &press)] {
+        hears(&mut c, EventKind::MouseLeave, &moved);
+        clock.advance_to(crate::time::now() + std::time::Duration::from_secs(1));
+        assert_eq!(
+            hears(&mut c, EventKind::MouseEnter, &still),
+            (Some(true), false)
+        );
+        assert_eq!(hears(&mut c, kind, event), (Some(false), false));
+        assert_eq!(hears(&mut c, EventKind::MouseMove, &moved), (None, false));
+    }
+}
+
+#[test]
 fn a_click_into_a_field_shows_its_focus_but_leaves_its_tooltip_to_the_pointer() {
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
     let mut c = core();

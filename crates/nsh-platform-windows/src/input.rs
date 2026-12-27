@@ -374,6 +374,9 @@ pub(crate) struct Input {
     /// The pointer device of [`Self::last`] (mouse or pen), used by
     /// content-driven hover repicks.
     last_key: Cell<Key>,
+    /// The content moved since the mouse or pen did ([`content_moved`]): what
+    /// it is found over then came to it (`MouseEvent::at_rest`).
+    pub(crate) at_rest: Cell<bool>,
     /// The pen state of the last mouse-style pointer event at [`Self::last`],
     /// `None` when the mouse moved last (used for modifier-only `onMouseMove`).
     last_pen: Cell<Option<PenPointer>>,
@@ -1770,7 +1773,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     match event.kind {
         PointerKind::Down => {
             if hovers && event.button == 1 {
-                surface.input.last.set(Some((root_id, x, y)));
+                remember_pointer(surface, (root_id, x, y));
                 let pointer_type = if event.pen {
                     nsh_core::PointerType::Pen
                 } else {
@@ -1794,7 +1797,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 crate::selectable_view::window_pressed(surface, x, y);
             }
             if hovers {
-                surface.input.last.set(Some((root_id, x, y)));
+                remember_pointer(surface, (root_id, x, y));
                 match event.button {
                     0 => {}
                     // The mouse's or stylus's back button goes back, as in browsers.
@@ -1833,7 +1836,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
         PointerKind::Move => {
             if hovers {
-                surface.input.last.set(Some((root_id, x, y)));
+                remember_pointer(surface, (root_id, x, y));
                 surface.input.aux_clicks.borrow_mut().move_pointer(
                     &root_id,
                     &key,
@@ -1848,7 +1851,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
         PointerKind::Up => {
             if hovers {
-                surface.input.last.set(Some((root_id, x, y)));
+                remember_pointer(surface, (root_id, x, y));
                 if let Some(released) = released_button(event.button) {
                     mouse_up(surface, x, y, event.modifiers, released, pen);
                     if let Some(aux) = AuxClickButton::from_mouse_button(released) {
@@ -3866,6 +3869,15 @@ fn clear_root_pointer(
     }
 }
 
+/// The mouse or pen is at `at` now: a root view and a place in it. Windows
+/// tells of a move where it is already when a window above it goes: that is
+/// none.
+fn remember_pointer(surface: &Surface, at: (NodeId, f32, f32)) {
+    if surface.input.last.replace(Some(at)) != Some(at) {
+        surface.input.at_rest.set(false);
+    }
+}
+
 /// The resting pointer and the root view of the window that owns it, when
 /// that window is eligible for a hover/cursor repick.
 fn pointer_root(surface: &Surface) -> Option<((f32, f32), NshView)> {
@@ -3914,6 +3926,7 @@ fn pointer_root(surface: &Surface) -> Option<((f32, f32), NshView)> {
 /// Non-scroll changes coalesce into one repick on the next message-loop turn.
 pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
     let input = &surface.input;
+    input.at_rest.set(true);
     let Some(((x, y), root)) = pointer_root(surface) else {
         return;
     };
@@ -4272,7 +4285,7 @@ fn hover_link(
             surface.event(
                 l.node,
                 kind,
-                mouse_payload(&view, at, modifiers, button, pen),
+                mouse_payload(surface, &view, at, modifiers, button, pen),
             );
         }
     }
@@ -4294,7 +4307,8 @@ fn hover_event(
         (s.id, s.events.contains(kind))
     };
     if listens {
-        surface.event(id, kind, mouse_payload(view, at, modifiers, button, pen));
+        let payload = mouse_payload(surface, view, at, modifiers, button, pen);
+        surface.event(id, kind, payload);
     }
 }
 
@@ -4324,7 +4338,7 @@ fn mouse_moved(
             }
             state.id
         };
-        let payload = mouse_payload(&view, (x, y), modifiers, button, pen);
+        let payload = mouse_payload(surface, &view, (x, y), modifiers, button, pen);
         surface.event(id, EventKind::MouseMove, payload);
     }
 }
@@ -4537,6 +4551,7 @@ pub(crate) fn released_button(button: u8) -> Option<MouseButton> {
 /// `onMouseEnter` / `onMouseMove` / `onMouseLeave` hear it: the position
 /// in the view (its transforms undone) and in the root view.
 fn mouse_payload(
+    surface: &Surface,
     view: &NshView,
     (x, y): (f32, f32),
     modifiers: Modifiers,
@@ -4544,7 +4559,7 @@ fn mouse_payload(
     pen: Option<PenPointer>,
 ) -> EventPayload {
     EventPayload::Mouse(with_pen(
-        mouse_at(view, (x, y), modifiers.core(), button),
+        mouse_at(view, (x, y), modifiers.core(), button).at_rest(surface.input.at_rest.get()),
         pen,
     ))
 }
@@ -5890,6 +5905,7 @@ mod tests {
 
     #[test]
     fn mouse_events_are_local_to_the_view() {
+        let surface = Surface::new(Default::default());
         let root = root();
         let s = view(&root, 2, ViewKind::Scroll, rect(10.0, 10.0, 200.0, 200.0));
         s.state_mut().scroll.as_mut().unwrap().y = Points(40.0);
@@ -5898,9 +5914,14 @@ mod tests {
             ctrl: true,
             ..Modifiers::default()
         };
-        let EventPayload::Mouse(e) =
-            mouse_payload(&c, (20.0, 30.0), modifiers, Some(MouseButton::Left), None)
-        else {
+        let EventPayload::Mouse(e) = mouse_payload(
+            &surface,
+            &c,
+            (20.0, 30.0),
+            modifiers,
+            Some(MouseButton::Left),
+            None,
+        ) else {
             panic!("not a mouse event");
         };
         assert!((e.position.x.0 - 5.0).abs() < 1e-4, "{:?}", e.position);
@@ -8658,6 +8679,59 @@ mod tests {
         assert_eq!(deadline, at2);
         // An unarmed non-scroll batch schedules immediately on the next turn.
         assert_eq!(repick_deadline(false, 0.0, 2000.0, false), 2000.0);
+    }
+
+    #[test]
+    fn what_comes_under_a_resting_pointer_is_told_from_what_it_moves_to() {
+        use nsh_core::{EventMask, MountBatch, MountItem};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+        let mut events = EventMask::default();
+        events.set(EventKind::MouseEnter, true);
+        events.set(EventKind::MouseMove, true);
+        let frame = |x| MountItem::Frame {
+            id: 2,
+            frame: rect(x, 0.0, 100.0, 40.0),
+        };
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                frame(200.0),
+                MountItem::Events { id: 2, events },
+            ],
+        });
+        let heard = || -> Vec<(EventKind, bool)> {
+            surface
+                .take_events()
+                .into_iter()
+                .filter_map(|(_, kind, payload)| match payload {
+                    EventPayload::Mouse(mouse) => Some((kind, mouse.at_rest)),
+                    _ => None,
+                })
+                .collect()
+        };
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert!(heard().is_empty());
+        surface.apply_for_test(&MountBatch {
+            items: vec![frame(0.0)],
+        });
+        pump_messages();
+        assert_eq!(heard(), [(EventKind::MouseEnter, true)]);
+        // The move Windows makes up where the pointer is already is none.
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert_eq!(heard(), [(EventKind::MouseMove, true)]);
+        mouse_move_at(&surface, 51.0, 20.0);
+        assert_eq!(heard(), [(EventKind::MouseMove, false)]);
     }
 
     #[test]

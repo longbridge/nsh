@@ -189,6 +189,9 @@ pub(crate) struct Pointer {
     backdrop: Option<NodeId>,
     hovered: Vec<NodeId>,
     last: Option<MouseInput>,
+    /// The content moved since the mouse did: what it is found over then came
+    /// to it (`MouseEvent::at_rest`).
+    at_rest: bool,
     overlay_buttons: [bool; 3],
     drag: Option<Drag>,
     active_states: Vec<NodeId>,
@@ -551,12 +554,10 @@ impl Pointer {
             .find(|g| g.id == id)
             .map_or_else(Point::default, |g| g.frame.origin);
         let pressed = self.drag.is_some().then_some(nsh_core::MouseButton::Left);
-        EventPayload::Mouse(nsh_core::MouseEvent::new(
-            page - origin,
-            page,
-            modifiers,
-            pressed,
-        ))
+        EventPayload::Mouse(
+            nsh_core::MouseEvent::new(page - origin, page, modifiers, pressed)
+                .at_rest(self.at_rest),
+        )
     }
 
     /// Hovers `hovered`, reporting whether that changed anything: a view
@@ -597,9 +598,16 @@ impl Pointer {
         changed
     }
 
+    /// Hovers what the content brought under the pointer's last position;
+    /// true when the hovered views changed.
+    pub(crate) fn rehover(&mut self, cx: &mut PointerContext<'_>) -> bool {
+        self.at_rest = true;
+        self.hover_under(cx)
+    }
+
     /// Hovers what is under the pointer's last position; true when the
     /// hovered views changed.
-    pub(crate) fn rehover(&mut self, cx: &mut PointerContext<'_>) -> bool {
+    fn hover_under(&mut self, cx: &mut PointerContext<'_>) -> bool {
         let scope = crate::navigation::focus_scope(cx.tree);
         self.aux_clicks.cancel_removed(|&id| {
             !visible_target(cx.tree, id) || !crate::keyboard::contains(cx.tree, scope, id)
@@ -697,7 +705,8 @@ impl Pointer {
 
     pub(crate) fn handle(&mut self, mouse: MouseInput, mut cx: PointerContext<'_>) -> Handled {
         self.last = Some(mouse);
-        let rehovered = self.rehover(&mut cx);
+        self.at_rest = false;
+        let rehovered = self.hover_under(&mut cx);
         if matches!(mouse.kind, MouseKind::Move) {
             for &id in &self.hovered {
                 if cx

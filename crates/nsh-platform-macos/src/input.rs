@@ -199,6 +199,9 @@ pub(crate) struct Input {
     /// A Control-click (the secondary click) is down: its left-button
     /// release is the secondary button's (`onMouseUp` reports `right`).
     control_click: Cell<bool>,
+    /// The content moved since the mouse did ([`content_moved`]): what it is
+    /// found over then came to it (`MouseEvent::at_rest`).
+    at_rest: Cell<bool>,
     /// Hovered views and the cursor are picked again on the main queue
     /// (what is under the mouse moved).
     repick: Cell<bool>,
@@ -223,7 +226,7 @@ pub(crate) struct Input {
     hosted_last: Cell<Option<MouseMark>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct PointerPosition {
     root: NodeId,
     x: f32,
@@ -976,7 +979,8 @@ fn hover_link(surface: &Surface, view: Option<&NshView>, x: f32, y: f32) {
                 point(Points(x), Points(y)),
                 mouse.modifiers,
                 mouse.pressed,
-            );
+            )
+            .at_rest(input.at_rest.get());
             surface.event(l.node, kind, EventPayload::Mouse(event));
         }
     }
@@ -995,6 +999,11 @@ fn remember_pointer(surface: &Surface, position: PointerPosition, event: &NSEven
         && previous.root != position.root
     {
         leave_pointer_root(surface, previous.root, Mouse::of(event), false);
+    }
+    // AppKit tells of a mouse at rest as well: that it entered a window it
+    // is in, or which cursor to show.
+    if event.r#type() == NSEventType::MouseMoved || surface.input.last.get() != Some(position) {
+        surface.input.at_rest.set(false);
     }
     surface.input.last.set(Some(position));
 }
@@ -1188,6 +1197,7 @@ const REPICK_MS: f64 = 120.0;
 /// wait a frame.
 pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
     let input = &surface.input;
+    input.at_rest.set(true);
     let Some((position, root)) = pointer_root(surface) else {
         input.cursor_dirty.set(false);
         return;
@@ -4455,7 +4465,7 @@ fn mouse_event(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f3
     if !listens {
         return;
     }
-    let event = mouse_at(surface, view, x, y, mouse);
+    let event = mouse_at(surface, view, x, y, mouse).at_rest(surface.input.at_rest.get());
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 

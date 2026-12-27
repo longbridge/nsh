@@ -31,13 +31,14 @@
 //! while the overlay is in the view on a desktop; the pointer resting on it
 //! for the hint's delay shows the hint (a task of the components' executor
 //! wakes the engine then), the pointer leaving or pressing it hides it, as
-//! GPUI's tooltips do. Once the pointer showed one, it moves on without
-//! waiting: the pointer coming to an anchor within the hint's grace period
-//! after it left one whose hint it showed, or while one it showed is still
-//! in the view, shows it at once ([`Core::hint_skips_delay`],
-//! `gpui-base`'s `TooltipDefaults` grace period, Radix's
-//! `skipDelayDuration`); a press on an anchor ends the period, and the
-//! focus starts none. In every idiom the focus the keyboard moved
+//! GPUI's tooltips do. An anchor the content brings under the pointer waits
+//! for the pointer to move ([`Overlays::resting`]). Once the pointer showed
+//! one, it moves on without waiting: the pointer coming to an anchor within
+//! the hint's grace period after it left one whose hint it showed, or while
+//! one it showed is still in the view, shows it at once
+//! ([`Core::hint_skips_delay`], `gpui-base`'s `TooltipDefaults` grace
+//! period, Radix's `skipDelayDuration`); a press on an anchor ends the
+//! period, and the focus starts none. In every idiom the focus the keyboard moved
 //! shows it too, as WAI-ARIA's tooltips: the focus that Tab, an arrow, a
 //! shortcut or the app's `focus()` after a key brought to its anchor (or
 //! into it, outside an overlay, the nearest hint's) shows it at once until
@@ -59,8 +60,8 @@ use taffy::NodeId as LayoutId;
 
 use super::{Core, Key, Kind, NO_KEY, definite};
 use crate::{
-    ContextMenuEvent, EventKind, EventPayload, NodeId, PayloadValue, PointerType, Prop, ROOT_ID,
-    Tag, TextEngine, TouchEvent, TouchPhase,
+    ContextMenuEvent, EventKind, EventPayload, MouseEvent, NodeId, PayloadValue, PointerType, Prop,
+    ROOT_ID, Tag, TextEngine, TouchEvent, TouchPhase,
     element::{
         HintReason,
         task::{Action, Task, act_after},
@@ -89,6 +90,9 @@ pub(super) mod watch {
     /// The pointer coming and going, for all of a text that can be cut
     /// (`cut_text.rs`).
     pub(in crate::core) const CUT: u8 = 8;
+    /// The pointer moving, for a hint whose anchor came under it at rest
+    /// ([`super::Overlays::resting`]).
+    pub(in crate::core) const MOVE: u8 = 16;
 }
 
 /// How far from its anchor an overlay whose platform places it may go, for
@@ -318,6 +322,10 @@ pub(super) struct Overlays {
     /// leaves the child, or the child stops listening to it:
     /// [`Core::sync_hovered_anchors`]).
     pub(super) hovered_anchors: Vec<Key>,
+    /// The anchors the content brought under the pointer at rest: nobody
+    /// points at them, so their hints wait for the pointer to move on them
+    /// ([`watch::MOVE`]).
+    pub(super) resting: Vec<NodeId>,
     /// The cut text the pointer is on, with the hint made for it
     /// (`cut_text.rs`).
     pub(super) cut_text: Option<super::cut_text::CutText>,
@@ -1744,15 +1752,49 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The pointer came over node `id`, moved on it or left it (`kind`), at
-    /// `at` in its root view: the hints it anchors wait for it to rest, or
-    /// hide. A hint on a link of a text follows the pointer while it waits,
-    /// so it shows below where the pointer rests, as the systems' tooltips
-    /// do, not where it happened to come over the link's line.
-    pub(super) fn overlay_hover(&mut self, id: NodeId, kind: EventKind, at: Option<Point<Points>>) {
+    /// The pointer (`mouse`) came over node `id`, moved on it or left it
+    /// (`kind`): the hints it anchors wait for it to rest, or hide. When the
+    /// content came under the pointer instead, they wait for it to move first,
+    /// as Radix's and GPUI's tooltips do: a scroll or an update under a pointer
+    /// left somewhere brings up none. A hint on a link of a text follows the
+    /// pointer while it waits, so it shows below where the pointer rests, as
+    /// the systems' tooltips do, not where it happened to come over the link's
+    /// line.
+    pub(super) fn overlay_hover(
+        &mut self,
+        id: NodeId,
+        mut kind: EventKind,
+        mouse: Option<&MouseEvent>,
+    ) {
         let Ok(anchor) = self.key(id) else {
             return;
         };
+        let at = mouse.map(|m| m.page_position);
+        let at_rest = kind != EventKind::MouseLeave && mouse.is_some_and(|m| m.at_rest);
+        if self.nodes[anchor as usize].overlay_watched & watch::MOVE != 0 {
+            if at_rest {
+                return;
+            }
+            self.overlay_state.resting.retain(|&r| r != id);
+            self.watch_moves(anchor, false);
+            if kind == EventKind::MouseLeave {
+                return;
+            }
+            // Its first move is what brings the pointer over the node.
+            kind = EventKind::MouseEnter;
+        }
+        if kind == EventKind::MouseEnter
+            && at_rest
+            && self.nodes[anchor as usize].overlay_watched & (watch::HINT | watch::CUT) != 0
+        {
+            // Those that went meanwhile told nothing.
+            let mut resting = std::mem::take(&mut self.overlay_state.resting);
+            resting.retain(|&r| self.key(r).is_ok());
+            resting.push(id);
+            self.overlay_state.resting = resting;
+            self.watch_moves(anchor, true);
+            return;
+        }
         if kind == EventKind::MouseEnter {
             self.show_cut_text(anchor);
         }
@@ -1863,6 +1905,28 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 self.hide_cut_text(id);
+            }
+        }
+    }
+
+    /// Whether node `key` hears the pointer move (`on`), for the hints it
+    /// anchors. A link of a text hears it as it is.
+    fn watch_moves(&mut self, key: Key, on: bool) {
+        let watched = &mut self.nodes[key as usize].overlay_watched;
+        if on {
+            *watched |= watch::MOVE;
+        } else {
+            *watched &= !watch::MOVE;
+        }
+        self.mark(key, super::dirty::EVENTS);
+    }
+
+    /// A press acts on what the content brought under the pointer: its hints
+    /// wait for the pointer to come anew, as after any press.
+    fn press_resting(&mut self) {
+        for id in std::mem::take(&mut self.overlay_state.resting) {
+            if let Ok(key) = self.key(id) {
+                self.watch_moves(key, false);
             }
         }
     }
@@ -2036,6 +2100,7 @@ impl<M: TextEngine> Core<M> {
     /// click. It shows again only once the pointer comes to an anchor anew.
     /// A hint the keyboard focus shows stays.
     pub(super) fn overlay_pressed(&mut self) {
+        self.press_resting();
         if self.overlay_state.active_hints.is_empty() {
             return;
         }
@@ -2630,6 +2695,7 @@ impl<M: TextEngine> Core<M> {
         if touch.phase != TouchPhase::Start {
             return;
         }
+        self.press_resting();
         if !self.overlay_state.hinting.is_empty() {
             self.hint_touches(touch);
         }

@@ -5970,7 +5970,9 @@ class Player {
    * The `MouseEvent` payload of `el` for the mouse at `e`'s `clientX` /
    * `clientY`, with `e`'s modifiers and held button: the position in `el`
    * with its transforms undone, null when they leave no area, unless
-   * `always`, which takes its box's offset then.
+   * `always`, which takes its box's offset then. `atRest`: the mouse is where
+   * it last moved to, so the content came to it (the browser enters what a
+   * scroll or an update brings under it).
    */
   mouseEvent(el, e, always = false) {
     let position = this.mousePoint(el, e);
@@ -5991,6 +5993,7 @@ class Player {
       pressure: e.pressure ?? (held ? 0.5 : 0),
       tiltX: e.tiltX || 0,
       tiltY: e.tiltY || 0,
+      atRest: this.hover?.[0] === e.clientX && this.hover[1] === e.clientY,
     };
   }
 
