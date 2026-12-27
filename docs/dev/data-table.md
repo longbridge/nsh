@@ -169,6 +169,11 @@ The app holds as many rows as it likes: `rowCount` is the table's length and `da
 empty until it arrives. The demo in the gallery (`DataTableDemo.tsx`) serves a million stocks of sixty columns in pages
 of 120 rows, formatting only the rows a new page brings.
 
+`DataTableRows` reads ordinary columns by row index, including fields that only some objects supply. In a large
+table, rarely used columns can store just the values and their row numbers. A column that fills up as rows arrive
+switches to direct indexing during the read. Both forms support the same lookups, custom cell updates and exports.
+When each row has a field of its own, the space for cells grows linearly after a fixed allowance.
+
 A range copy reads the supplied rows directly in display column order and writes empty fields for unloaded values.
 A rectangle uses the same 100,000-row limit as a column copy. It copies every selected column in each of the
 first 100,000 rows of the range.
