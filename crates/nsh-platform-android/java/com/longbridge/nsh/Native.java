@@ -259,9 +259,10 @@ final class Native {
     /**
      * {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}),
      * {@code updater}: its {@code nsh-updater.json}, {@code extensions}: the directory of the extensions it ships
-     * ({@code *.nshpkg}); null for none.
+     * ({@code *.nshpkg}), {@code dir}: the directory of the APK's assets it is launched from again
+     * ({@link NshView#relaunch}); null for none.
      */
-    static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater, String extensions);
+    static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater, String extensions, String dir);
 
     static native boolean connectDevServer(long handle, String url);
 

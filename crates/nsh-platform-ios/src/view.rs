@@ -421,11 +421,12 @@ impl Inner {
     }
 
     pub(crate) fn load(this: &Rc<Inner>, app: App) {
-        // A launched app can be launched again in this view.
+        // A launched app can be launched again in this view, when its files
+        // are the app's own: others may have changed.
         #[cfg(feature = "js")]
         let app = match app {
             App::Js(bundle) => App::Js(match bundle.launcher() {
-                Some(launcher) => {
+                Some(launcher) if launcher.is_inside(crate::in_app_bundle) => {
                     let view = this.this.clone();
                     bundle.with_relaunch(move || {
                         let mtm = MainThreadMarker::new().expect("called on the main thread");
@@ -434,7 +435,7 @@ impl Inner {
                         }
                     })
                 }
-                None => bundle,
+                _ => bundle,
             }),
             app => app,
         };

@@ -375,8 +375,8 @@ export function UpdateBanner() {
 `restartToPackage()` ends this run as when the user quits the app and starts the package. On the desktop the app starts
 again, as with `Application.restart()`. On iOS and Android, where an app cannot start itself, the package takes its place
 in the same process: the app begins at its first screen, with everything it stored and nothing it only had in memory, so
-save an unsent draft first and restart when the user asks for it. A user who does not restart gets the package the next
-time they open the app.
+save an unsent draft first and restart when the user asks for it. While another view of the same process runs the app
+too, the call rejects there. A user who does not restart gets the package the next time they open the app.
 
 `runningPackage()` says what this run's code is, and `shellInfo()` what runs it: the installed app's own version and
 build and its NSH runtime. Both are for an About screen or error reports:

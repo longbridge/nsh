@@ -298,8 +298,9 @@ Restarts the app into the downloaded package. This run ends as when the user qui
 on failure. On macOS, Windows and Linux the app starts again as `Application.restart()` does. On iOS and Android, where
 an app cannot start itself, the package takes this run's place in the same process and view: the app begins at its first
 screen, what it stored stays and what it only had in memory is gone. The first run is a [trial](#at-the-next-start)
-either way. With the updater enabled, a missing package gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`: call `downloadPackage()`
-first.
+either way. While another view of the same process runs the app too, the call rejects on iOS and Android with
+`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, and the package runs from the app's next start. With the updater enabled, a
+missing package gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`: call `downloadPackage()` first.
 
 ### runningPackage
 

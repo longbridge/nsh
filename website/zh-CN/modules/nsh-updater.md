@@ -211,6 +211,7 @@ function restartToPackage(): Promise<void>;
 ```
 
 重启应用并进入下载好的包。本次运行像用户退出应用时那样结束，所以 Promise 仅在失败时结束。在 macOS、Windows 和 Linux 上，应用会像调用 `Application.restart()` 一样重新启动。iOS 和 Android 上的应用无法自己重新启动，新包会在同一个进程和视图中接替本次运行：应用从第一个页面开始，已保存的数据都在，只存在于内存中的内容会丢失。两种情况下，新包的第一次运行都是[试运行](#下次启动时)。
+在 iOS 和 Android 上，如果同一进程中还有另一个视图在运行该应用，调用会以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，新包会在应用下次启动时运行。
 启用更新功能后，若还没有下载好的包，调用会以 `ERR_NSH_UPDATE_NOT_DOWNLOADED` 拒绝：请先调用 `downloadPackage()`。
 
 ### runningPackage

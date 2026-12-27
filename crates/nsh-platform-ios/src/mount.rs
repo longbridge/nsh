@@ -5584,6 +5584,20 @@ impl Mounter {
         }
     }
 
+    /// Takes the app's alerts and modals off the screen, at once: UIKit
+    /// presents them, so they would stay over what comes after the app.
+    pub(crate) fn close_modals(&mut self) {
+        crate::system::close_dialogs(&self.dialogs);
+        let mut modals: Vec<NodeId> = self.modal_attached.iter().map(|&(id, _)| id).collect();
+        // The lowest first: it takes the ones above it along.
+        modals.sort_by_cached_key(|&id| self.modal(id).map_or(0, ModalHost::depth));
+        for id in modals {
+            if let Some(modal) = self.modal_mut(id) {
+                modal.dismiss(true, || {});
+            }
+        }
+    }
+
     fn modal_mut(&mut self, id: NodeId) -> Option<&mut ModalHost> {
         match self.slot_mut(id) {
             Some(Slot {

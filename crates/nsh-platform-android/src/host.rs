@@ -391,12 +391,19 @@ impl Host {
         }
     }
 
-    /// Has the view launch its app again (`NshView.relaunch`, UI thread).
+    /// Has the view launch the app in `dir` of the APK's assets again
+    /// (`NshView.relaunch`, UI thread).
     #[cfg(feature = "js")]
-    fn relaunch(&self) {
+    fn relaunch(&self, dir: &str) {
         with_env(|env| {
-            env.call_method(self.view.as_obj(), "relaunch", "()V", &[])
-                .map(drop)
+            let dir = env.new_string(dir)?;
+            env.call_method(
+                self.view.as_obj(),
+                "relaunch",
+                "(Ljava/lang/String;)V",
+                &[(&dir).into()],
+            )
+            .map(drop)
         });
     }
 
@@ -1526,6 +1533,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     app: JString<'_>,
     updater: JString<'_>,
     extensions: JString<'_>,
+    dir: JString<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1577,15 +1585,17 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
         crate::package::extensions(&mut env, host, &mut bundle, &extensions);
         // `restartToPackage`: the view reads the APK's bundle again and
         // comes back here. The engine has this, and the host the engine.
-        let view = Arc::downgrade(host);
-        bundle = bundle.with_relaunch(move || {
-            if let Some(host) = view.upgrade() {
-                host.relaunch();
-            }
-        });
+        if let Ok(dir) = env.get_string(&dir).map(String::from) {
+            let view = Arc::downgrade(host);
+            bundle = bundle.with_relaunch(move || {
+                if let Some(host) = view.upgrade() {
+                    host.relaunch(&dir);
+                }
+            });
+        }
     }
     #[cfg(not(feature = "js"))]
-    let _ = (updater, extensions);
+    let _ = (updater, extensions, dir);
     host.load(bundle);
 }
 

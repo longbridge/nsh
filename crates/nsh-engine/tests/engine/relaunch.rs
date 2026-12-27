@@ -175,6 +175,26 @@ impl Test {
             .expect("the app says something")
     }
 
+    /// Another view that launches the app in this process, as [`Test::start`]
+    /// did the first; what it says.
+    fn second_view(&self) -> (Arc<View>, mpsc::Receiver<Sent>) {
+        let resources = self.dir.join("nsh");
+        let launch = updates::launch(
+            Bundle::read(&resources.join("bundle.js")).unwrap(),
+            &resources,
+            Some(&self.view.data),
+            &HostProfile::new(env!("CARGO_PKG_VERSION")),
+        );
+        let (tx, sent) = mpsc::channel();
+        let view = Arc::new(View {
+            engine: Mutex::new(None),
+            data: self.view.data.clone(),
+            sent: Mutex::new(tx),
+        });
+        View::load(&view, launch.bundle);
+        (view, sent)
+    }
+
     /// Runs what the engine hands the main thread until the app says
     /// something.
     fn said(&self) -> AppError {
@@ -282,4 +302,102 @@ fn a_restart_that_comes_too_late_leaves_the_next_app_alone() {
     restart.run();
     assert!(test.view.engine.lock().unwrap().is_none());
     assert_eq!(test.package(updates::NEXT), second);
+}
+
+#[test]
+fn a_view_does_not_restart_under_another_one_of_the_app() {
+    let test = Test::start("relaunch-shared");
+    assert_eq!(test.said().message, "Error: runs shipped");
+    let (other, _said) = test.second_view();
+    let second = test.download(2, CODE);
+    // What restarting would have deleted or put on trial stays.
+    assert_eq!(
+        test.said().message,
+        "Error: refused: ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"
+    );
+    assert!(test.view.engine.lock().unwrap().is_some());
+    assert_eq!(test.package(updates::NEXT), second);
+    assert_eq!(test.package(updates::TRYING), None);
+    other.stop();
+}
+
+#[test]
+fn a_trial_ends_only_for_its_own_package() {
+    let test = Test::start("relaunch-identity");
+    assert_eq!(test.said().message, "Error: runs shipped");
+    let quiet = "setTimeout(() => { throw new Error('runs'); }, 0);";
+    test.download(2, quiet);
+    assert_eq!(test.said().message, "Error: runs");
+
+    // Another view launches the app, which puts the next package on a trial
+    // of its own, then the first one stops.
+    let third = test.download(3, quiet);
+    let (other, said) = test.second_view();
+    assert!(matches!(
+        said.recv_timeout(Duration::from_secs(5)),
+        Ok(Sent::Error(_))
+    ));
+    assert_eq!(test.package(updates::TRYING), third);
+    test.view.stop();
+    assert_eq!(test.package(updates::TRYING), third);
+    assert_eq!(test.package(updates::CURRENT), None);
+
+    other.stop();
+    assert_eq!(test.package(updates::CURRENT), third);
+}
+
+#[test]
+fn a_script_the_stop_cuts_off_passes_no_trial() {
+    let test = Test::start("relaunch-cut-off");
+    assert_eq!(test.said().message, "Error: runs shipped");
+    let hangs =
+        "setTimeout(() => { setTimeout(() => { for (;;) {} }, 0); throw new Error('hangs'); }, 0);";
+    let second = test.download(2, hangs);
+    assert_eq!(test.said().message, "Error: hangs");
+    std::thread::sleep(Duration::from_millis(50));
+    test.view.stop();
+    assert_eq!(test.package(updates::CURRENT), None);
+    // The next launch goes back.
+    assert_eq!(test.package(updates::TRYING), second);
+}
+
+#[test]
+fn a_trial_waits_for_a_script_that_ends_soon() {
+    let test = Test::start("relaunch-busy");
+    assert_eq!(test.said().message, "Error: runs shipped");
+    let busy = "setTimeout(() => { setTimeout(() => { \
+                const end = Date.now() + 120; while (Date.now() < end) {} }, 0); \
+                throw new Error('busy'); }, 0);";
+    let second = test.download(2, busy);
+    assert_eq!(test.said().message, "Error: busy");
+    std::thread::sleep(Duration::from_millis(30));
+    test.view.stop();
+    assert_eq!(test.package(updates::CURRENT), second);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restart_runs_the_app_that_was_loaded() {
+    let test = Test::start("relaunch-link");
+    assert_eq!(test.said().message, "Error: runs shipped");
+    // Loaded again through a link, which names another app by the restart.
+    let (nsh, link) = (test.dir.join("nsh"), test.dir.join("link"));
+    std::os::unix::fs::symlink(&nsh, &link).unwrap();
+    let launch = updates::launch(
+        Bundle::read(&link.join("bundle.js")).unwrap(),
+        &link,
+        Some(&test.view.data),
+        &HostProfile::new(env!("CARGO_PKG_VERSION")),
+    );
+    View::load(&test.view, launch.bundle);
+    assert_eq!(test.said().message, "Error: runs shipped");
+    let other = test.dir.join("other");
+    std::fs::create_dir_all(other.join("assets")).unwrap();
+    std::fs::write(other.join("bundle.js"), "throw new Error('another app')").unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+
+    let second = test.download(2, CODE);
+    assert_eq!(test.said().message, "Error: runs 2");
+    assert_eq!(test.package(updates::TRYING), second);
 }

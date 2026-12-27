@@ -312,6 +312,11 @@ impl Host {
         }
     }
 
+    /// Whether the stop flag ([`Host::set_stop_flag`]) cut a script off.
+    pub fn cut_off(&self) -> bool {
+        self.budget.cut_off()
+    }
+
     /// Why the VM was stopped, if it was: it ran out of memory, or the app
     /// went over a quota. No JS runs after that; the views stay as they are.
     pub fn fatal(&self) -> Option<String> {

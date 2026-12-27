@@ -188,10 +188,12 @@ pub trait UpdaterHost: Send + Sync + 'static {
     /// Runs the app's launcher again in this process, in place of the
     /// running app: what `restartToPackage` calls, on the platform's main
     /// thread, where an app cannot start itself again (iOS, Android). It
-    /// stops this engine, then runs what a start would. `None` (the
-    /// default): a downloaded package runs from the app's next start.
+    /// stops this engine, then runs what a start would. It answers false,
+    /// having done nothing, while another engine of this process runs from
+    /// the same updates (another view of the app). `None` (the default): a
+    /// downloaded package runs from the app's next start.
     #[doc(hidden)]
-    fn relaunch(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+    fn relaunch(&self) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
         None
     }
 
@@ -579,7 +581,10 @@ impl Updater {
     /// `Application.restart()` does. On iOS and Android, where an app cannot
     /// start itself, the package takes this run's place in the same process
     /// and view: the app's state is gone, what it stored stays, and it
-    /// begins at its first screen. With the updater enabled, rejects with
+    /// begins at its first screen. While another view of the same process
+    /// runs the app too, it rejects there with
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and the package runs from the
+    /// app's next start. With the updater enabled, rejects with
     /// `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no downloaded package.
     pub(crate) fn restart_to_package(sys: System) -> Later<()> {
         Later::new(native::restart_to_package(sys))
@@ -2623,13 +2628,17 @@ mod native {
         // may have replaced this one by then, which dropped this future.
         let running = Arc::new(());
         let run = Arc::downgrade(&running);
-        crate::element::run_on_main_thread(move || {
-            if run.strong_count() > 0 {
-                relaunch();
-            }
-        })
-        .await
-        .map_err(|err| JsError::Error(format!("cannot restart into the package: {err}")))?;
+        let relaunched =
+            crate::element::run_on_main_thread(move || run.strong_count() == 0 || relaunch())
+                .await
+                .map_err(|err| JsError::Error(format!("cannot restart into the package: {err}")))?;
+        if !relaunched {
+            return Err(JsError::Error(
+                "another view of this process runs the app: the package runs from its next start"
+                    .into(),
+            )
+            .with_code(codes::UNAVAILABLE));
+        }
         // It stopped this engine.
         std::future::pending::<()>().await;
         drop(running);

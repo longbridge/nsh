@@ -214,6 +214,8 @@ pub(crate) struct Budget {
     tripped: Rc<Cell<Option<Phase>>>,
     /// The running call's kind.
     phase: Rc<Cell<Phase>>,
+    /// [`Budget::cut_off`].
+    cut_off: Rc<Cell<bool>>,
 }
 
 /// A call's clock ([`Budget::run`]), stopped when it drops.
@@ -236,7 +238,13 @@ impl Budget {
             deadline: Rc::default(),
             tripped: Rc::default(),
             phase: Rc::new(Cell::new(Phase::Call)),
+            cut_off: Rc::default(),
         }
+    }
+
+    /// A call was cut off because the engine is stopping.
+    pub(crate) fn cut_off(&self) -> bool {
+        self.cut_off.get()
     }
 
     pub(crate) fn limits(&self) -> &Limits {
@@ -305,11 +313,13 @@ impl Budget {
         let deadline = self.deadline.clone();
         let tripped = self.tripped.clone();
         let phase = self.phase.clone();
+        let cut_off = self.cut_off.clone();
         Box::new(move || {
             if stop
                 .as_ref()
                 .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
             {
+                cut_off.set(true);
                 return true;
             }
             match deadline.get() {

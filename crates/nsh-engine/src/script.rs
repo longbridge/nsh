@@ -894,6 +894,12 @@ mod imp {
             self.host.fatal()
         }
 
+        /// Whether stopping the engine cut a script off.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn cut_off(&self) -> bool {
+            self.host.cut_off()
+        }
+
         pub(crate) fn stop(&self, reason: String) {
             self.host.stop(reason);
         }
@@ -1096,6 +1102,11 @@ mod stub {
         }
 
         pub(crate) fn fatal(&self) -> Option<String> {
+            match *self {}
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn cut_off(&self) -> bool {
             match *self {}
         }
 

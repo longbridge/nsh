@@ -210,8 +210,6 @@ public class NshView extends FrameLayout {
     private volatile File[] extensionAssets;
     /** The same of the extensions the app installed while it runs, which come first; or null. */
     private volatile File[] installedExtensionAssets;
-    /** The directory of the APK whose app {@link #loadAssetBundle} launched last, for {@link #relaunch}. */
-    private String launched;
     private TextView status;
     private View errorView;
 
@@ -575,7 +573,7 @@ public class NshView extends FrameLayout {
             assetApk = null;
             extensionAssets = installedExtensionAssets = null;
             assetDirs = new File[] {new File(file.getParentFile(), "assets")};
-            Native.load(handle, code, false, map, capabilities, app, null, null);
+            Native.load(handle, code, false, map, capabilities, app, null, null, null);
             return true;
         } catch (Exception e) {
             reportLoadError("cannot read bundle " + file + ": " + e);
@@ -597,7 +595,6 @@ public class NshView extends FrameLayout {
      * @return false (reported to the error listener) if it cannot be read
      */
     public boolean loadAssetBundle(String dir) {
-        launched = dir;
         try {
             byte[] code = Net.readAll(getContext().getAssets().open(dir + "/bundle.nshc"));
             // Null when the app declares no capabilities / has no id.
@@ -616,7 +613,7 @@ public class NshView extends FrameLayout {
                 // Those already installed still run.
                 android.util.Log.e("nsh", "cannot read the app's extensions: " + e);
             }
-            Native.load(handle, code, true, null, capabilities, app, updater, extensions);
+            Native.load(handle, code, true, null, capabilities, app, updater, extensions, dir);
             return true;
         } catch (Exception e) {
             reportLoadError("cannot read the app bundle: " + e);
@@ -627,10 +624,12 @@ public class NshView extends FrameLayout {
     /**
      * Launches the app {@link #loadAssetBundle} runs again, in its place: its {@code restartToPackage}. Called by native
      * code in a function that app ran on the UI thread, so no other app has been loaded since.
+     *
+     * @param dir the directory in the APK's assets that app was loaded from
      */
     @SuppressWarnings("unused") // by native code
-    void relaunch() {
-        loadAssetBundle(launched);
+    void relaunch(String dir) {
+        loadAssetBundle(dir);
     }
 
     /**

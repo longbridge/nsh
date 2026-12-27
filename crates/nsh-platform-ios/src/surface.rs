@@ -1465,7 +1465,10 @@ impl RootView {
             drop(header);
             drop(engine);
             // Queued batches become no-ops.
-            mounter.get(self.mtm()).borrow_mut().take();
+            let mounter = mounter.get(self.mtm()).borrow_mut().take();
+            if let Some(mut mounter) = mounter {
+                mounter.close_modals();
+            }
         }
         for view in self.subviews() {
             view.removeFromSuperview();
