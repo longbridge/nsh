@@ -1098,6 +1098,8 @@ Things that were found the hard way. Read the section of the area you change bef
   `startScroll` and duration), and any command stops the glide in flight.
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
+  A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is
+  measured at the nearest place inside it (`WindowGaps`), where a page comes to rest, not where it is.
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK allows cleartext
   only to `127.0.0.1` via `android:networkSecurityConfig` (`res/xml/nsh_dev_network_security.xml`) unless `nsh.json` sets
   `android.usesCleartextTraffic` to `true`, which emits `android:usesCleartextTraffic="true"` instead; `nsh-dev.aar` sets
