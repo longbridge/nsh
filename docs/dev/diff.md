@@ -82,6 +82,12 @@ only whitespace shows its header and lines with no change counted. Indexes stay 
   and its lines count in that file's texts. `stats()` and `onStatsChange` are the sum of the files'.
 - **Hunk headers.** Their separators' `gap` counts across files.
 
+When Git reports a file change without a hunk, `join` keeps its summary in `FileSection`. It checks the patch's
+hunks, not the model's: `ignoreWhitespace` can leave no changes but all the source lines. `Files::rows` places one
+`Row::Summary` under the built-in file header, or includes the path in the summary when there is no header.
+With `renderFileHeader` it emits no summary row. The summary spans both sides and collapses with the file,
+but is not a `fileHeader` part and contributes no lines to selection or statistics.
+
 A header row (`Row::File`, one row tall) is above each file when the patch has several files or the app sets
 `renderFileHeader` (told the `DiffFile`: `path`, `oldPath` for renames and copies, `status`, `binary`, `added`,
 `deleted`, `hunks`, `firstHunk`, `collapsed`). A collapsed file shows its header only; collapsed paths stay collapsed

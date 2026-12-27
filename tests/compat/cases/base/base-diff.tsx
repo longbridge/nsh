@@ -23,7 +23,7 @@
 // as the ref's `hunkBounds` gives it), and the ref scrolls them to an
 // offset (`setScrollOffset`) and reads it (`scrollOffset`): an overview
 // ruler's parts. With `ignoreWhitespace`, a line that changed only in
-// whitespace counts no change.
+// whitespace counts no change. A pure rename shows both paths.
 import { Text, View, signal } from "nsh";
 import { DiffView, type DiffHunkBounds, type DiffViewRef } from "nsh/base";
 
@@ -244,6 +244,10 @@ export default function BaseDiff() {
           const stats = await whitespaceDiff.stats();
           whitespace.set(`${stats.added} ${stats.deleted} ${stats.hunks}`);
         }}
+      />
+      <DiffView
+        patch={"diff --git a/old.ts b/new.ts\nsimilarity index 100%\nrename from old.ts\nrename to new.ts\n"}
+        style={{ width: 390, height: 20 }}
       />
     </View>
   );

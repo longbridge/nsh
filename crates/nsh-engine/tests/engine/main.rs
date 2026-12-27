@@ -60,6 +60,8 @@ mod platform;
 mod plot;
 mod process;
 mod pump_bench;
+#[cfg(feature = "updater")]
+mod relaunch;
 mod resizable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod rich_editor_paste;

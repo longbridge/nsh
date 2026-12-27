@@ -169,11 +169,15 @@ mod reload_prompt;
 #[cfg(target_os = "macos")]
 mod removed_focus;
 #[cfg(target_os = "macos")]
+mod rgba_pages_bench;
+#[cfg(target_os = "macos")]
 mod scaled_input;
 #[cfg(target_os = "macos")]
 mod screen_density;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod screenshot_images;
+#[cfg(target_os = "macos")]
+mod scroll_direction;
 #[cfg(target_os = "macos")]
 mod scroll_hover;
 #[cfg(all(target_os = "macos", feature = "dev"))]
@@ -295,6 +299,8 @@ fn main() {
                 caret_report::run();
             } else if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
+            } else if std::env::var_os("NSH_RGBA_PAGES_BENCH").is_some() {
+                rgba_pages_bench::run();
             } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
                 window_escape::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
@@ -594,6 +600,8 @@ fn main() {
                 window_hover::run();
             } else if std::env::var_os("NSH_NESTED_BOUNCE_CHECK_ONLY").is_some() {
                 nested_bounce::run();
+            } else if std::env::var_os("NSH_SCROLL_DIRECTION_CHECK_ONLY").is_some() {
+                scroll_direction::run();
             } else if std::env::var_os("NSH_NESTED_INDICATOR_CHECK_ONLY").is_some() {
                 nested_indicator::run();
             } else if std::env::var_os("NSH_PRESS_MOMENTUM_CHECK_ONLY").is_some() {
@@ -760,6 +768,7 @@ fn main() {
                 selection_menu::run();
                 selection_press::run();
                 nested_bounce::run();
+                scroll_direction::run();
                 nested_indicator::run();
                 nested_run_loop::run();
                 backdrop_text::run();
