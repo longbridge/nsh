@@ -5,11 +5,12 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES };`)}`
+const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES, webBridge } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES, webBridge };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -12363,6 +12364,148 @@ test("a web view's relative URL is the site's where the page names its base", ()
     globalThis.document = savedDocument;
   }
 });
+
+/** A player with one web view that reports, on an engine whose overlay
+ * Escape binding is `engine.escape`; `posted` is what the page was told. */
+function reportingPlayer(t) {
+  const { player, sent } = fakePlayer();
+  const engine = { escape: -1, presses: [], commands: [] };
+  Object.assign(player.wasm, {
+    nsh_overlay_escape: () => engine.escape,
+    nsh_press_on_native: (...args) => { engine.presses.push(args); return -1; },
+    nsh_key_command: (id) => { engine.commands.push(id); return -1; },
+  });
+  const posted = [];
+  const frame = {
+    offsetWidth: 200,
+    offsetHeight: 100,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 400, height: 50 }),
+  };
+  const el = { _id: 8, _frameEl: frame, _reports: true, _port: { postMessage: (data) => posted.push(data) } };
+  frame.parentNode = el;
+  player.root = { children: [], contains: (node) => node === frame };
+  player.reporting = new Set([el]);
+  player.windowLayer = () => null;
+  player.pointTransform = () => [5, 5, 1, 1];
+  return { player, sent, engine, posted, frame, el };
+}
+
+const modal = (config, events = []) =>
+  ({ _kind: "modal", _id: 3, _modal: config, _events: new Set(events) });
+
+test("a web view's page is told when an Escape would close something", (t) => {
+  const { player, engine, posted } = reportingPlayer(t);
+  player.syncPages();
+  player.syncPages();
+  engine.escape = 0xffffffff;
+  player.syncPages();
+  engine.escape = -1;
+  player.syncPages();
+  assert.deepEqual(posted, [{ closes: false }, { closes: true }, { closes: false }]);
+  for (const [config, events, closes] of [
+    [{}, [], true],
+    [{ closeOnEscape: false }, [], false],
+    [{ closeOnEscape: false }, ["onRequestClose"], true],
+    [{ closeOnEscape: true, closing: true }, [], false],
+  ]) {
+    player.root.children = [modal(config, events)];
+    assert.equal(player.escapeCloses(), closes, JSON.stringify([config, events]));
+  }
+});
+
+test("a press a web view's page reports is placed in the window", (t) => {
+  const { player, engine, el } = reportingPlayer(t);
+  // The frame is drawn at twice its width and half its height.
+  player.pageInput(el, { press: [30, 40] });
+  player.pageInput(el, { press: [Number.NaN, 1] });
+  player.pageInput(el, { press: ["1", 2] });
+  assert.deepEqual(engine.presses, [[8, 65, 35]]);
+});
+
+test("an Escape a web view's page reports cancels the overlay, else the modal", (t) => {
+  const { player, engine, el } = reportingPlayer(t);
+  let backs = 0;
+  player.back = () => { backs++; };
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[], 0]);
+  player.root.children = [modal({})];
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[], 1]);
+  engine.escape = 0xffffffff;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[0xffffffff], 1]);
+});
+
+test("focus going into a page that reports nothing is a press on its web view", (t) => {
+  const { player, engine, frame, el } = reportingPlayer(t);
+  const savedDocument = globalThis.document;
+  globalThis.document = { activeElement: frame };
+  try {
+    player.blurredIntoPage();
+    assert.deepEqual(engine.presses, [], "a page that reports tells its own presses");
+    el._reports = false;
+    player.blurredIntoPage();
+    assert.deepEqual(engine.presses, [[8, 205, 40]]);
+    globalThis.document = { activeElement: {} };
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 1);
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
+const bridgeFile = await readFile(new URL("browser/web-bridge.js", import.meta.url), "utf8");
+
+for (const [copy, script] of [["inline", webBridge("secret")], ["file", bridgeFile]]) {
+  test(`a web view's bridge takes Escape only while something closes on it (${copy})`, () => {
+    const listeners = {};
+    const sent = [];
+    const parent = {};
+    const window = {};
+    const port = { postMessage: (data) => sent.push(data) };
+    runInNewContext(script, {
+      window,
+      parent,
+      document: { currentScript: { dataset: { nshToken: "secret" } } },
+      addEventListener: (type, listener) => (listeners[type] ??= []).push(listener),
+    });
+    const fire = (type, fields = {}) => {
+      const event = { type, isTrusted: true, prevented: false, stopped: false, ...fields };
+      event.preventDefault = () => { event.prevented = true; };
+      event.stopImmediatePropagation = () => { event.stopped = true; };
+      for (const listener of listeners[type]) listener(event);
+      return event;
+    };
+    const taken = (type, fields) => {
+      const event = fire(type, { key: "Escape", ...fields });
+      assert.equal(event.prevented, event.stopped);
+      return event.prevented;
+    };
+    // What it sends was made in the script's own realm.
+    const told = () => JSON.parse(JSON.stringify(sent.splice(0)));
+    fire("message", { source: parent, data: "nsh:web", ports: [port] });
+    assert.deepEqual(told(), ["secret"]);
+    window.nsh.postMessage({ escape: true });
+    assert.deepEqual(told(), ["[object Object]"]);
+    assert.equal(taken("keydown"), false);
+    assert.equal(taken("keyup"), false);
+    fire("pointerdown", { clientX: 4, clientY: 5 });
+    fire("pointerdown", { isTrusted: false, clientX: 1, clientY: 1 });
+    assert.deepEqual(told(), [{ press: [4, 5] }]);
+    port.onmessage({ data: { closes: true } });
+    for (const fields of [{ isTrusted: false }, { isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { metaKey: true }]) {
+      assert.equal(taken("keydown", fields), false, JSON.stringify(fields));
+    }
+    assert.equal(taken("keydown"), true);
+    // What was open closed: the held key is still not the page's.
+    port.onmessage({ data: { closes: false } });
+    assert.equal(taken("keydown", { repeat: true }), true);
+    assert.equal(taken("keyup"), true);
+    assert.deepEqual(told(), [{ escape: true }]);
+    assert.equal(taken("keydown"), false);
+    assert.deepEqual(told(), []);
+  });
+}
 
 test("window blur resets hoverButtons and cancels all active pointers", () => {
   const windowListeners = new Map();

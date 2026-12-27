@@ -146,7 +146,7 @@ pub(super) struct CoreTooltip {
 /// main window ([`crate::ROOT_ID`]): above any JS gives and any view's
 /// ([`crate::element::keys::FIRST_ID`] counts up). The other windows'
 /// count down from it by their root's id ([`escape_binding`]).
-pub(super) const ESCAPE_BINDING: u32 = u32::MAX;
+pub(super) const ESCAPE_BINDING: u32 = crate::keymap::OVERLAY_ESCAPE;
 
 /// The binding id of Escape in window `window` (its root node), derived
 /// from the window itself: a key the platform matched in a table since

@@ -773,6 +773,11 @@ impl From<bool> for OverFocused {
     }
 }
 
+/// The id of the main window's Escape binding while an overlay listens to
+/// `onCancel`, which a platform looks for to tell it from the app's own.
+#[doc(hidden)]
+pub const OVERLAY_ESCAPE: u32 = u32::MAX;
+
 /// One binding of a [`Keymap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyBinding {

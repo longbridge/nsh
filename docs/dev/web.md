@@ -1439,6 +1439,15 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
   the frame again. Navigations inside a frame are not checked against the `webview` capability (the core checks the
   source it is given).
+  The HTML's bridge also tells the player what its page gets events of its own for: each press (`press`, placed in
+  the window and reported as `nsh_press_on_native`, so overlays hear `onPressOutside`; the page still gets the
+  click) and, while an overlay or a modal would close on it (`closes`, which the player sends ahead, `syncPages`,
+  as the key cannot wait for an answer), a plain Escape (`escape`: the overlay's binding, `nsh_overlay_escape`,
+  else back for the modal). That Escape, its repeats and its release are kept from the page, and the focus stays
+  in it; otherwise the key is the page's, also when the app has an `escape` binding of its own. A page without the
+  bridge (another site's, or without scripts) reports nothing: the focus moving into it from the app (the window's
+  `blur`) counts as a press on its view, but once it has the focus neither a press in it nor Escape closes
+  anything. `crates/nsh-platform-web/tests/web-overlay` checks this in Chrome.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source

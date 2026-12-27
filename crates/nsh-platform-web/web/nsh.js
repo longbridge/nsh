@@ -2121,6 +2121,29 @@ function webBridge(token) {
   let port = null;
   const queue = [];
   window.nsh = { postMessage(data) { data = String(data); port ? port.postMessage(data) : queue.push(data); } };
+  // What the player cannot hear from this frame goes to it as objects; the
+  // page's own messages are strings.
+  let closes = false, taken = false;
+  addEventListener("pointerdown", (e) => {
+    if (e.isTrusted && port) port.postMessage({ press: [e.clientX, e.clientY] });
+  }, true);
+  const escape = (e) => {
+    if (!e.isTrusted || e.key !== "Escape") return;
+    const down = e.type === "keydown" && !e.repeat;
+    if (down) {
+      taken = closes && !!port && !e.isComposing && e.keyCode !== 229
+        && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+    }
+    // Its repeats and release are kept from the page with it.
+    if (taken) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (down) port.postMessage({ escape: true });
+    }
+    if (e.type === "keyup") taken = false;
+  };
+  addEventListener("keydown", escape, true);
+  addEventListener("keyup", escape, true);
   addEventListener("message", (e) => {
     if (port || e.source !== parent || e.data !== "nsh:web" || !e.ports[0]) return;
     e.stopImmediatePropagation();
@@ -2129,6 +2152,7 @@ function webBridge(token) {
       const d = m.data;
       if (d && d.eval != null) { try { (0, eval)(String(d.eval)); } catch (err) { console.error(err); } }
       else if (d && d.go) history.go(d.go);
+      else if (d && d.closes != null) closes = !!d.closes;
     };
     port.postMessage(${JSON.stringify(token)});
     for (const data of queue.splice(0)) port.postMessage(data);
@@ -3840,6 +3864,7 @@ class Player {
     this.floats = [];
     this.fileOperations.clear();
     // Replacing an app skips the individual view deletions.
+    this.reporting?.clear();
     for (const el of this.gpuViews ?? []) this.dropGpu(el, el._id);
     for (const el of [...(this.componentViews ?? [])]) this.dropComponent(el);
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
@@ -3918,6 +3943,8 @@ class Player {
       this.deferred = [];
       for (const g of deferred) this.call(g);
     }
+    // Here, not in `apply`: a batch of shortcuts alone has nothing for the DOM.
+    this.syncPages();
   }
 
   /** The engine wants a frame (`request_frame`): the native animations
@@ -5069,6 +5096,7 @@ class Player {
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
     if (el._kind === "scroll") this.scrolls?.delete(el);
+    this.reporting?.delete(el);
     if (el._shader) this.dropShader(el);
     if (el._canvas) {
       this.drawQueue?.delete(el);
@@ -12675,6 +12703,7 @@ class Player {
       if (child === this.live || child === this.values || child.classList.contains("nsh-error")) continue;
       child.inert = (child._kind === "modal" && !!child._leaving) || (!!top && child !== top);
     }
+    this.syncPages();
   }
 
   // Web views and videos
@@ -12700,6 +12729,7 @@ class Player {
     el._web = key;
     el._port?.close();
     el._port = null;
+    this.stopReporting(el);
     el._token = html != null && js ? crypto.getRandomValues(new Uint32Array(4)).join("-") : null;
     const sandbox = ["allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-downloads"];
     if (js) sandbox.push("allow-scripts");
@@ -12772,16 +12802,91 @@ class Player {
       port.onmessage = (e) => {
         if (el._port !== waiting || e.data !== token) return;
         port.onmessage = (e) => {
-          if (el._events.has("onMessage")) this.event(el._id, "onMessage", { data: String(e.data) });
+          if (typeof e.data !== "string") this.pageInput(el, e.data);
+          else if (el._events.has("onMessage")) this.event(el._id, "onMessage", { data: e.data });
         };
         el._port = port;
+        el._reports = true;
+        el._closes = undefined;
+        (this.reporting ??= new Set()).add(el);
+        this.syncPages();
         for (const data of waiting.held) port.postMessage(data);
       };
       el._port?.close();
       el._port = waiting;
+      // Until the token comes back the frame may show a page that reports
+      // nothing.
+      this.stopReporting(el);
       frame.contentWindow?.postMessage("nsh:web", "*", [port2]);
     }
     this.webNavigation(el, "onLoad", false);
+  }
+
+  stopReporting(el) {
+    el._reports = false;
+    this.reporting?.delete(el);
+  }
+
+  /** Whether an Escape would close something open: an overlay, or a modal. */
+  escapeCloses() {
+    if (!this.trapped && this.wasm?.nsh_overlay_escape?.() >= 0) return true;
+    return this.modalCloses();
+  }
+
+  modalCloses() {
+    const modal = this.root?.children ? this.topModal() : null;
+    // A `Sheet` closes through `onRequestClose`, without `closeOnEscape`.
+    return !!modal && !this.modalGoing(modal)
+      && !!((modal._modal?.closeOnEscape ?? true) || modal._events?.has("onRequestClose"));
+  }
+
+  /** Tells the pages that report whether to leave Escape to the player,
+   * which they must know before the key comes. */
+  syncPages() {
+    if (!this.reporting?.size) return;
+    const closes = this.escapeCloses();
+    for (const el of this.reporting) {
+      if (el._closes === closes) continue;
+      el._closes = closes;
+      el._port?.postMessage({ closes });
+    }
+  }
+
+  /** What the bridge in web view `el`'s page reports: a press or an Escape,
+   * which the player's page gets no event of. */
+  pageInput(el, data) {
+    if (this.stopping || !this.wasm || !data) return;
+    if (Array.isArray(data.press)) {
+      const [x, y] = data.press;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      // The page's coordinates are the frame's own, which a transform
+      // around it scales.
+      const frame = el._frameEl;
+      const rect = frame.getBoundingClientRect();
+      const sx = frame.offsetWidth ? rect.width / frame.offsetWidth : 1;
+      const sy = frame.offsetHeight ? rect.height / frame.offsetHeight : 1;
+      this.pressOnPage(el, rect.left + x * sx, rect.top + y * sy);
+    } else if (data.escape === true) {
+      const id = this.wasm.nsh_overlay_escape?.() ?? -1;
+      if (id >= 0) this.call((w) => w.nsh_key_command(id));
+      else if (this.modalCloses()) this.back();
+    }
+  }
+
+  pressOnPage(el, clientX, clientY) {
+    const [x, y] = this.point({ clientX, clientY, target: el._frameEl });
+    this.call((w) => w.nsh_press_on_native(el._id, x, y));
+  }
+
+  /** The window's focus went into a page that cannot report its presses
+   * (another site's, or without scripts): taking the focus was one. */
+  blurredIntoPage() {
+    if (this.stopping || !this.wasm) return;
+    const frame = globalThis.document?.activeElement;
+    const el = frame?.parentNode;
+    if (!el || el._frameEl !== frame || el._reports || !this.root.contains(frame)) return;
+    const rect = frame.getBoundingClientRect();
+    this.pressOnPage(el, rect.left + rect.width / 2, rect.top + rect.height / 2);
   }
 
   op_video([, id, src, poster, paused, muted, volume, rate, repeat, fit, controls, progressInterval]) {
@@ -15048,6 +15153,8 @@ class Player {
         this.areaSelectionChanged();
       }
       if (this.keyPress) this.keyPressEnd(false);
+      // Firefox moves `activeElement` after the event.
+      setTimeout(() => this.blurredIntoPage(), 0);
     });
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
