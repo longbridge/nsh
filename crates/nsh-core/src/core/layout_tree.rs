@@ -3013,6 +3013,17 @@ fn percents_across(container: &Style, inputs: &LayoutInput) -> Option<f32> {
     for edge in edges {
         insets += edge.resolve_or_zero(of.width, none);
     }
+    // The scroll bar's gutter, as Taffy reserves it.
+    let scrolls = if row {
+        container.overflow.x
+    } else {
+        container.overflow.y
+    };
+    let gutter = if scrolls == Overflow::Scroll {
+        container.scrollbar_width
+    } else {
+        0.0
+    };
     let (known, definite) = if row {
         (
             inputs.known_dimensions.height,
@@ -3051,7 +3062,7 @@ fn percents_across(container: &Style, inputs: &LayoutInput) -> Option<f32> {
         }
         None => None,
     };
-    outer.map(|outer| (outer - insets).max(0.0))
+    outer.map(|outer| (outer - insets - gutter).max(0.0))
 }
 
 /// A flex container being laid out.
@@ -3546,7 +3557,8 @@ mod tests {
     use rustc_hash::FxHashSet;
     use taffy::{
         AlignItems, AvailableSpace, Dimension, Display, FlexDirection, GridPlacement,
-        JustifyContent, LengthPercentage, LengthPercentageAuto, Line, Rect, Size, Style,
+        JustifyContent, LengthPercentage, LengthPercentageAuto, Line, Overflow, Point, Rect, Size,
+        Style,
     };
 
     use super::{LayoutTree, SHARED_SETS, SHARED_WAYS, hash_taffy_style};
@@ -3642,6 +3654,49 @@ mod tests {
         let size = |node| tree.unrounded_layout(node).size;
         assert_eq!((size(root).width, size(root).height), (200.0, 200.0));
         assert_eq!((size(item).width, size(item).height), (400.0, 200.0));
+    }
+
+    /// The minimum of an item with an `aspectRatio` is a percentage of what
+    /// the scroll bar of the column it is in leaves of its width.
+    #[test]
+    fn a_minimum_across_is_of_what_a_scroll_bar_leaves() {
+        let mut tree = LayoutTree::<()>::with_capacity(0);
+        let item = tree.new_leaf(Style {
+            size: Size {
+                width: Dimension::length(20.0),
+                height: Dimension::auto(),
+            },
+            min_size: Size {
+                width: LengthPercentageAuto::percent(0.5),
+                height: LengthPercentageAuto::length(0.0),
+            },
+            aspect_ratio: Some(1.0),
+            ..Style::DEFAULT
+        });
+        let column = Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            overflow: Point {
+                x: Overflow::Hidden,
+                y: Overflow::Scroll,
+            },
+            scrollbar_width: 10.0,
+            size: Size {
+                width: Dimension::length(100.0),
+                height: Dimension::length(200.0),
+            },
+            ..Style::DEFAULT
+        };
+        let root = tree.new_with_children(column, &[item]);
+        let space = Size {
+            width: AvailableSpace::MaxContent,
+            height: AvailableSpace::MaxContent,
+        };
+        tree.compute_layout_with_measure(root, space, |input, _, _, style, _| {
+            taffy::compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO)
+        });
+        let size = tree.unrounded_layout(item).size;
+        assert_eq!((size.width, size.height), (45.0, 45.0));
     }
 
     #[test]
