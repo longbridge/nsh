@@ -105,9 +105,11 @@ native shell) is behind.
 | `canInstall` | Whether `downloadUpdate` and `installAndRestart` work in this run (`installOnQuit` is desktop only): a packaged desktop app installed where the user can write, or a direct Android `.apk` build with `REQUEST_INSTALL_PACKAGES` when the manifest offers a verified APK (`sha256`). False on iOS, in Android `.aab` store builds, for store links, and under a directory only the system writes (a system package) |
 | `shell` | Whether only the installed app is behind: this run's [package](#checkforpackage) is already this version or later, so the update brings a newer runtime and native shell, not newer code. Apps that update by package can offer it as a quieter, optional step |
 
-It rejects when the source cannot be reached or its manifest is not acceptable: a bad or missing signature when
-`publicKey` is set, a URL that is not HTTPS. A manifest of the same or an older version is not an
-update, so a stale manifest cannot downgrade the app.
+It rejects when the source cannot be reached or its manifest is not acceptable. It also rejects a bad or missing
+signature when `publicKey` is set, a disallowed URL, and a plain-HTTP file outside the manifest's origin (scheme, host
+and port). A manifest URL is HTTPS or plain HTTP to a loopback address (`127.0.0.1`, `localhost` or `[::1]`). A runtime
+feed may also use plain HTTP with `"allowHttp": true`. A manifest of the same or an older version is not an update, so
+a stale manifest cannot downgrade the app.
 
 `channel` checks one of the [channels](#channels) `nsh.json` names instead of the default source. It is a name, never
 an address: a name the package does not declare rejects before any request. `downloadUpdate` and `installAndRestart`
@@ -270,8 +272,9 @@ rejects as `checkForUpdate` does.
 `url` checks that manifest instead, for an app built with `updater.source` or `updater.packages.source` set to `"runtime"`
 ([A feed chosen at run time](../docs/ota-updates.md#a-feed-chosen-at-run-time)). The signatures are checked against the
 keys in `nsh.json` as for any source, and `downloadPackage` downloads what this check found. It rejects for an app
-without `"source": "runtime"`, for a URL that is not HTTPS (or plain HTTP with `"allowHttp": true`), and for a URL with
-a user name or password. An app with `"source": "runtime"` and no `github` or `url` must pass `url`.
+without `"source": "runtime"`, or for a URL with a user name or password. The feed URL is HTTPS, loopback plain HTTP, or
+plain HTTP with `"allowHttp": true`. Plain-HTTP files named by the manifest stay on its origin. An app with
+`"source": "runtime"` and no `github` or `url` must pass `url`.
 
 ### downloadPackage
 
@@ -467,15 +470,15 @@ file; with it, unsigned manifests are refused. `channels` names other manifests 
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `github` | string | `owner/repo`: the manifest is the asset `latest.json` of its latest release. Drafts and prereleases are skipped |
-| `url` | string | The manifest's HTTPS URL on your own host; archives' relative URLs resolve next to it |
+| `url` | string | The manifest's HTTPS URL on your own host (or loopback plain HTTP URL for local testing). Relative URLs resolve next to it |
 | `source` | `"runtime"` | The app names the manifest in `checkForUpdate({ url })` or `checkForPackage({ url })`. Requires `publicKey` |
-| `allowHttp` | boolean | Allows plain HTTP for runtime feeds named by `source: "runtime"` |
-| `channels` | object | Channel name (letters, digits, `-`, `_`, `.`) to the HTTPS URL of its manifest, for `checkForUpdate({ channel })`. Requires `publicKey` |
+| `allowHttp` | boolean | Allows plain HTTP for runtime feeds named by `source: "runtime"` outside loopback. Loopback plain HTTP needs no option |
+| `channels` | object | Channel name (letters, digits, `-`, `_`, `.`) to the HTTPS (or loopback plain HTTP) URL of its manifest, for `checkForUpdate({ channel })`. Requires `publicKey` |
 | `publicKey` | string | The Ed25519 key that signs the manifests (`latest.json.sig`). Required with `url` and `channels` |
 | `replaces` | string[] | Ids the app had before: apps installed under them take this app's manifests. Any other app refuses them |
 | `packages.roots` | string[] | Root public keys (`nsh keygen`'s `root.pub`) whose certified release keys sign the app's [OTA packages](#ota-updates). Without it the app runs no packages |
 | `packages.source` | `"runtime"` | The app's code names the package manifest at each check: `checkForPackage({ url })`. Requires `publicKey`; `github` and `url` become optional |
-| `packages.allowHttp` | boolean | With `source: "runtime"`: the feed may be plain HTTP. Its signature, notes and package stay on its origin when served over plain HTTP |
+| `packages.allowHttp` | boolean | With `source: "runtime"`: the package feed may be plain HTTP outside loopback. Loopback plain HTTP needs no option. Plain-HTTP files named by the manifest stay on its origin |
 
 `nsh package` checks the keys and writes the source settings and the app's `build` into the package.
 `version` must be semver. `nsh update-manifest` writes `latest.json` and its signature for one release's archives and package

@@ -127,18 +127,20 @@ must be signed with it, and the package must be signed by a key one of the roots
 can only offer packages that fail these checks. `"github"` and `"url"` become optional. Without them,
 `checkForPackage()` needs `url`, and `checkForUpdate()` rejects: there is no source for a new app.
 
-Feeds must be HTTPS. For a server on a private network without TLS, add `"allowHttp": true` next to `"source"`.
-Plain HTTP keeps the signature checks, but anyone on the network can see the update traffic, and can block it. NSH
-limits what else they can do:
+Runtime feeds use HTTPS, or plain HTTP to a loopback address (`127.0.0.1`, `localhost` or `[::1]`). For a server on a
+private network without TLS, add `"allowHttp": true` next to `"source"`. Plain HTTP keeps the signature checks, but
+anyone on the network can see the update traffic, and can block it. NSH limits what else they can do:
 
-- The manifest's signature, its notes and the package must come from the feed's own origin (scheme, host and port).
-  The built-in transport follows redirects to the same origin, HTTPS, or loopback HTTP for local testing.
+- The manifest's signature is fetched beside it. A manifest's plain-HTTP archive, patch, localized notes and package
+  URLs stay on its own origin (scheme, host and port). An HTTPS manifest points to its files over HTTPS, even on
+  loopback. The built-in transport follows redirects to the same origin, HTTPS, or loopback HTTP for local testing.
 - A package whose build is not newer than the code the app runs is never offered, and the app refuses builds older
   than one it already accepted ([Rollback protection](#rollback-protection)). Replaying an old, validly signed
   manifest offers nothing.
 - A feed URL with a user name or password is refused. NSH adds no credentials to update requests.
 
-`allowHttp` applies only to runtime feeds. `"url"`, `"github"` and `"channels"` stay HTTPS.
+`allowHttp` applies only to runtime feeds. In `nsh.json`, `"url"` and `"channels"` accept HTTPS or plain HTTP to a
+loopback address (`127.0.0.1`, `localhost` or `[::1]`). `"github"` uses HTTPS.
 
 ### A service that chooses the package
 
@@ -532,8 +534,9 @@ running package com.example.notes 1.2.1 (build 13), shipped build 12
    The app runs it on trial; after 10 seconds it is `current.nshpkg`. A package whose `App.tsx` throws at the top level
    tries the rollback: the app reports the error, and the next start runs the code before it.
 
-To try the whole flow, serve `latest.json` and the package from your machine (`"url": "http://127.0.0.1:8000/latest.json"`
-with a `publicKey`; plain HTTP is allowed only to this machine) and call `checkForUpdates()`.
+To try the whole flow, serve `latest.json` and the package from your machine with
+`"url": "http://127.0.0.1:8000/latest.json"` and a `publicKey`. The loopback manifest and its plain-HTTP files share the
+same origin. Call `checkForUpdates()`.
 
 ## See also
 

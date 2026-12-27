@@ -68,8 +68,7 @@ beta 的清单用 `nsh update-manifest --channel beta …` 生成，这样只有
 `checkForPackage({ url })` 使用这项授权。两种检查可以使用同一份签名清单，也可以使用各自的清单。
 每次检查时都传入地址的应用可以省略 `nsh.json` 里的 `github` 和 `url`。
 
-明文 HTTP 更新源需要在 `updater` 下显式配置 `"allowHttp": true`。签名与清单放在同一目录。
-通过明文 HTTP 获取的压缩包、增量补丁、更新说明和 OTA 包必须与清单同源。NSH 内置的下载客户端允许重定向到 HTTPS，或从 HTTP 跳转到同源 HTTP，也允许跳转到本机的 HTTP 地址以便本地测试。应用仍使用打包时配置的公钥验签。
+`nsh.json` 的 `url` 和 `channels`，以及 `checkForUpdate({ url })` 或 `checkForPackage({ url })` 的运行时更新源，可以使用指向回环地址（`127.0.0.1`、`localhost` 或 `[::1]`）的明文 HTTP，不需要 `"allowHttp": true`。回环地址以外的明文 HTTP 运行时更新源需要在 `updater` 下显式配置 `"allowHttp": true`。签名与清单放在同一目录。清单引用的压缩包、增量补丁、多语言更新说明和 OTA 包使用明文 HTTP 时必须与清单同源（协议、主机和端口相同）。HTTPS 地址可指向任意主机。NSH 内置的下载客户端允许重定向到 HTTPS，或从 HTTP 跳转到同源 HTTP，也允许跳转到本机的 HTTP 地址以便本地测试。应用仍使用打包时配置的公钥验签。
 
 ## 使用
 
@@ -151,7 +150,7 @@ if (await checkForPackage()) {
 - 应用：`id` 不同的清单会被拒绝，所以多个应用可以共用一把签名密钥。如果应用换过 `id`，在新应用的 `nsh.json` 里列出以前的 id（`"updater": { "replaces": ["com.example.old"] }`），用旧 id 安装的应用就会接受它的清单。
 - 频道：用 `nsh update-manifest --channel beta` 生成的清单只有 `checkForUpdate({ channel: "beta" })` 会接受。没加 `--channel` 的清单在任何来源都会被接受。
 - 版本号：只提供更新的版本，旧清单无法让应用降级。
-- URL：只允许 HTTPS（明文 HTTP 仅限本机测试）。
+- URL：HTTPS，或与清单同源的明文 HTTP。
 - 压缩包的大小和 SHA-256。
 - 新应用：必须是一个可运行的应用（可执行文件，macOS 上还有代码签名）。它的可执行文件名可以和已安装的不同，所以更新可以给应用改名。
 - 当前进程就是这个包本身：运行在其他应用内的 NSH 模块无法替换宿主。

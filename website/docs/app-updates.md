@@ -74,10 +74,12 @@ Pass the manifest URL to `checkForUpdate({ url })`. With `packages.roots` config
 the same opt-in for OTA. You can pass the same manifest URL to both checks, or use separate signed manifests.
 `github` and `url` in `nsh.json` are optional when the app supplies the URL at each check.
 
-Add `"allowHttp": true` under `updater` for a plain-HTTP runtime feed. Its signature is fetched beside the manifest.
-Archives, patches, notes and OTA packages served over plain HTTP must stay on the manifest's origin. NSH's built-in
-transport follows redirects to HTTPS, same-origin HTTP from an HTTP hop, or loopback HTTP for local testing. The app
-still verifies the manifest with its packaged key.
+`nsh.json` `url`/`channels` and runtime feed URLs in `checkForUpdate({ url })` or `checkForPackage({ url })` may use
+plain HTTP to a loopback address (`127.0.0.1`, `localhost` or `[::1]`). For a plain-HTTP runtime feed outside loopback,
+add `"allowHttp": true` under `updater`. The manifest's signature is fetched beside it. A manifest's plain-HTTP archive,
+patch, localized notes and OTA package URLs stay on its own origin (scheme, host and port). Its HTTPS URLs may point
+anywhere. NSH's built-in transport follows redirects to HTTPS, same-origin HTTP from an HTTP hop, or loopback HTTP for
+local testing. The app still verifies the manifest with its packaged key.
 
 ## Use it
 
@@ -194,7 +196,7 @@ device.
 - The channel: a manifest written with `nsh update-manifest --channel beta` is taken only by
   `checkForUpdate({ channel: "beta" })`. One written without `--channel` is taken from any source.
 - The version: only a newer one is offered, so an old manifest cannot downgrade the app.
-- URLs: HTTPS only (plain HTTP only to this machine, for local tests).
+- URLs: HTTPS, or plain HTTP on the manifest's own origin.
 - The archive's size and SHA-256.
 - The new app: one runnable app (its executable, and on macOS its code signature). Its executable name may differ from
   the installed app's, so an update can rename the app.

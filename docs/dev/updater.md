@@ -164,21 +164,22 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   anything.
 - **Channels are names, not URLs.** An app with a beta (or any opt-in) release needs its code to pick a second
   manifest at run time, which the user chooses in its settings. `"channels"` keeps the choice of *where* in the
-  package: the code passes a name, `Config::channel` looks it up, and every channel needs HTTPS and `publicKey` as
-  `url` does. Only the source changes, so the id, the signature and the newer-version check hold on every channel,
-  and leaving one never downgrades. The manifest names its channel (`nsh update-manifest --channel`) only when asked to:
-  a stable release is often the same signed file in every channel, and a beta moved to the default source must be
-  written again without it. `checkForPackage` reads only the default source, unless the app opts in to
+  package: the code passes a name, `Config::channel` looks it up, and every channel uses the same URL rules and
+  `publicKey` as `url`. Only the source changes, so the id, the signature and the newer-version check hold on every
+  channel, and leaving one never downgrades. The manifest names its channel (`nsh update-manifest --channel`) only when
+  asked to: a stable release is often the same signed file in every channel, and a beta moved to the default source
+  must be written again without it. `checkForPackage` reads only the default source, unless the app opts in to
   runtime feeds (below).
-- **Runtime feeds are an opt-in exception** (#3298). A build serving several self-hosted servers learns the feed
+- **Runtime feeds are an opt-in exception.** A build serving several self-hosted servers learns the feed
   at run time. `updater.source: "runtime"` lets `checkForUpdate({ url })` and `checkForPackage({ url })` name the
   manifest. `updater.packages.source` keeps its OTA-only scope. The packaged configuration supplies `publicKey`
   and any package roots. `Config::app_feed` and `Config::package_feed` share URL validation. Each check uses
   the manifest it selected and continues to compare the installed version or package build, respectively.
-  With `allowHttp`, plain-HTTP assets stay on the manifest's origin. The built-in transport accepts redirects to
-  HTTPS or loopback, and redirects between plain-HTTP URLs on the same origin (`updater_redirect_allowed` in
-  `nsh-engine`). URLs with user info are refused
-  when selecting a runtime feed. Packaged `github`, `url`, and `channels` retain their existing rules.
+  A manifest's plain-HTTP file URLs stay on its own origin, whether the feed is a loopback source or opts in with
+  `allowHttp`; an HTTPS manifest's files use HTTPS. The built-in transport accepts redirects to HTTPS or loopback, and
+  redirects between plain-HTTP URLs on the same origin (`updater_redirect_allowed` in `nsh-engine`). URLs with user info
+  are refused when selecting a runtime feed. Packaged `github` uses HTTPS; `url` and `channels` accept HTTPS or loopback
+  plain HTTP.
 - **Extensions update by the packages' rules** (`extensions.md`). `checkForExtension(id, { url })` takes a feed only
   under `"extensions": { "source": "runtime" }` (`Config::extension_feed`); `Config::check_extension` wants the
   manifest's `id` to be the extension's and its package newer than the installed build

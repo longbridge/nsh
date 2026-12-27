@@ -82,7 +82,7 @@ interface AppUpdate {
 | `canInstall` | 本次运行中 `downloadUpdate` 和 `installAndRestart` 是否可用（`installOnQuit` 仅桌面端）：装在用户可写位置的桌面打包应用，或声明了 `REQUEST_INSTALL_PACKAGES` 且清单提供了带 `sha256` 的 APK 的直发 Android `.apk` 为 true；iOS、Android `.aab` 商店构建、商店链接和装在只有系统可写目录的系统包上为 false |
 | `shell` | 是否只有已安装的应用落后：本次运行的[包](#checkforpackage)已是该版本或更高，更新带来的是更新的运行时和原生外壳，而不是新代码。用包更新的应用可以把它作为更安静的可选步骤提供 |
 
-来源无法访问或清单不可接受时会 reject：设置了 `publicKey` 但签名错误或缺失、URL 不是 HTTPS。版本相同或更旧的清单不算更新，因此过期的清单无法让应用降级。
+来源无法访问或清单不可接受时会 reject：设置了 `publicKey` 但签名错误或缺失、URL 不在允许范围内，或清单引用的明文 HTTP 文件与清单不同源（协议、主机和端口相同）。清单地址可以是 HTTPS 或指向回环地址（`127.0.0.1`、`localhost` 或 `[::1]`）的明文 HTTP。运行时更新源还可以配置 `"allowHttp": true` 使用明文 HTTP。版本相同或更旧的清单不算更新，因此过期的清单无法让应用降级。
 
 `channel` 改查 `nsh.json` 声明的某个[频道](#频道)，而不是默认来源。它只能是名字，不能是地址：包里没有声明的名字在发出任何请求之前就会 reject。`downloadUpdate`、`installAndRestart` 和 `installOnQuit` 使用上一次检查找到的结果，不管它读的是哪个来源。
 
@@ -194,7 +194,7 @@ interface PackageUpdate {
 
 像 `checkForUpdate` 一样获取清单，当其中的包构建号比当前运行的更新（正在运行的包的构建号，否则是应用自带的构建号），并且应用能运行它时，返回这个包：应用的运行时、链接的 Rust nshm 和运行时部件满足清单条目写明的包的需要。没有新包（应用无法运行的条目会在日志里写明原因）、应用没有信任任何包根密钥，或运行在不更新的环境（Web、`nsh run`）时返回 `null`。出错时与 `checkForUpdate` 一样拒绝。
 
-传入 `url` 时改为检查这个清单，前提是应用构建时将 `updater.source` 或 `updater.packages.source` 设为 `"runtime"`（见[运行时指定的更新源](../docs/ota-updates.md#运行时指定的更新源)）。签名仍按 `nsh.json` 里的密钥校验，和其他来源一样；`downloadPackage` 下载的是这次检查找到的包。应用没有 `"source": "runtime"`、URL 不是 HTTPS（配了 `"allowHttp": true` 时可以是明文 HTTP），或 URL 带用户名或密码时拒绝。配了 `"source": "runtime"` 又没有 `github` 或 `url` 的应用必须传 `url`。
+传入 `url` 时改为检查这个清单，前提是应用构建时将 `updater.source` 或 `updater.packages.source` 设为 `"runtime"`（见[运行时指定的更新源](../docs/ota-updates.md#运行时指定的更新源)）。签名仍按 `nsh.json` 里的密钥校验，和其他来源一样。`downloadPackage` 下载的是这次检查找到的包。应用没有 `"source": "runtime"` 或 URL 带用户名或密码时拒绝。更新源地址可以是 HTTPS、回环明文 HTTP，或配置了 `"allowHttp": true` 的明文 HTTP。清单引用的明文 HTTP 文件必须与清单同源。配了 `"source": "runtime"` 又没有 `github` 或 `url` 的应用必须传 `url`。
 
 ### downloadPackage
 
@@ -366,15 +366,15 @@ export const install = () =>
 | 键 | 类型 | 含义 |
 | --- | --- | --- |
 | `github` | string | `owner/repo`：清单是其最新 Release 的附件 `latest.json`，跳过 draft 和 prerelease |
-| `url` | string | 自己服务器上清单的 HTTPS 地址；压缩包的相对地址相对它解析 |
+| `url` | string | 自己服务器上清单的 HTTPS 地址（本地测试可用回环明文 HTTP）。相对地址相对它解析 |
 | `source` | `"runtime"` | 应用在 `checkForUpdate({ url })` 或 `checkForPackage({ url })` 中指定清单。需要 `publicKey` |
-| `allowHttp` | boolean | 配合 `source: "runtime"`，允许使用明文 HTTP 运行时更新源 |
-| `channels` | object | 频道名（字母、数字、`-`、`_`、`.`）到它的清单 HTTPS URL，供 `checkForUpdate({ channel })` 使用。需要 `publicKey` |
+| `allowHttp` | boolean | 配合 `source: "runtime"`，允许回环地址以外的明文 HTTP 运行时更新源。回环地址上的明文 HTTP 无需此配置 |
+| `channels` | object | 频道名（字母、数字、`-`、`_`、`.`）到它的清单 HTTPS 或回环明文 HTTP URL，供 `checkForUpdate({ channel })` 使用。需要 `publicKey` |
 | `publicKey` | string | 给清单签名（`latest.json.sig`）的 Ed25519 公钥。使用 `url` 或 `channels` 时必填 |
 | `replaces` | string[] | 应用以前用过的 id：用这些 id 安装的应用会接受这个应用的清单，其他应用会拒绝 |
 | `packages.roots` | string[] | 根公钥（`nsh keygen` 的 `root.pub`），由它们认证的发布密钥为应用的 [OTA 包](#ota-更新)签名。没有它时应用不运行任何包 |
 | `packages.source` | `"runtime"` | 应用代码在每次检查时指定包清单：`checkForPackage({ url })`。需要 `publicKey`；`github` 和 `url` 可以不写 |
-| `packages.allowHttp` | boolean | 配合 `source: "runtime"`：更新源可以是明文 HTTP。通过明文 HTTP 提供的签名、说明和包必须与清单同源 |
+| `packages.allowHttp` | boolean | 配合 `source: "runtime"`：包更新源可以在回环地址以外使用明文 HTTP。回环地址上的明文 HTTP 无需此配置。清单引用的明文 HTTP 文件必须与清单同源 |
 
 `nsh package` 会校验更新配置，并把它和应用的 `build` 一起写入包。`version` 必须是 semver。`nsh update-manifest` 为一个版本的压缩包和包生成 `latest.json` 和签名（[CLI](../docs/cli.md#nsh-update-manifest)）。
 

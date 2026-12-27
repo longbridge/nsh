@@ -98,13 +98,13 @@ if (await checkForPackage({ url })) {
 
 代码能决定的只有这个 URL，密钥仍然来自应用本身：必须配 `publicKey`，清单要用它签名，包要由某个根密钥认证的发布密钥签名。服务器填错了或被人控制，也只能给出通不过这些校验的包。这时 `"github"` 和 `"url"` 可以不写；不写时 `checkForPackage()` 必须传 `url`，`checkForUpdate()` 会 reject，因为没有新应用的来源。
 
-更新源必须是 HTTPS。内网服务器没有 TLS 时，在 `"source"` 旁边加上 `"allowHttp": true`。明文 HTTP 下签名校验照常进行，但网络上的人能看到更新流量，也能拦下它。NSH 限制了他们还能做的事：
+运行时更新源使用 HTTPS，也可以使用指向回环地址（`127.0.0.1`、`localhost` 或 `[::1]`）的明文 HTTP。内网服务器没有 TLS 时，在 `"source"` 旁边加上 `"allowHttp": true`。明文 HTTP 下签名校验照常进行，但网络上的人能看到更新流量，也能拦下它。NSH 限制了他们还能做的事：
 
-- 通过明文 HTTP 提供的签名、多语言说明和包必须与清单同源（协议、主机和端口相同）。内置下载客户端允许重定向到同源、HTTPS 或用于本地测试的回环 HTTP 地址。
+- 清单的签名与清单放在一起。清单引用的压缩包、补丁、多语言说明和包使用明文 HTTP 时必须与清单同源（协议、主机和端口相同）。HTTPS 清单中的文件地址均使用 HTTPS，回环地址也一样。内置下载客户端允许重定向到同源、HTTPS 或用于本地测试的回环 HTTP 地址。
 - 构建号不比当前运行代码新的包永远不会提供；已经接受过的构建之前的旧构建，应用也会拒绝（[回滚保护](#回滚保护)）。重放一份旧的、签名有效的清单，什么也拿不到。
 - 带用户名或密码的更新源 URL 会被拒绝。NSH 不给更新请求加任何凭据。
 
-`allowHttp` 只对运行时指定的更新源生效；`"url"`、`"github"` 和 `"channels"` 仍然只能是 HTTPS。
+`allowHttp` 只对运行时指定的更新源生效。`nsh.json` 的 `"url"` 和 `"channels"` 可以是 HTTPS 或指向回环地址（`127.0.0.1`、`localhost` 或 `[::1]`）的明文 HTTP。`"github"` 使用 HTTPS。
 
 ### 由服务端选择包
 
@@ -442,7 +442,7 @@ running package com.example.notes 1.2.1 (build 13), shipped build 12
 
    应用会试运行它，10 秒后它成为 `current.nshpkg`。若要试回滚，可以让包的 `App.tsx` 在顶层抛出异常：应用会报告错误，下次启动运行之前的代码。
 
-要试完整流程，可以在本机提供 `latest.json` 和包（`"url": "http://127.0.0.1:8000/latest.json"`，并配 `publicKey`；明文 HTTP 只允许访问本机），然后调用 `checkForUpdates()`。
+要试完整流程，可以在本机提供 `latest.json` 和包，配置 `"url": "http://127.0.0.1:8000/latest.json"` 和 `publicKey`。回环清单和它引用的明文 HTTP 文件同源。然后调用 `checkForUpdates()`。
 
 ## 另请参阅
 

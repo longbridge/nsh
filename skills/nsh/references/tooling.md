@@ -263,10 +263,11 @@ nsh package --target web              # static site
 With your own host, `"updater": { "url": "https://dl.example.com/app/latest.json", "publicKey": "<keys/update.pub>" }`; the key is required there. A beta for users who opt in: add `"channels": { "beta": "<its latest.json URL>" }` (needs `publicKey`) and call `checkForUpdate({ channel: "beta" })`; the code can pass only a declared name.
 
 For app and OTA feeds chosen at run time, set `updater.source` to `"runtime"` and supply `publicKey`.
-Pass `url` to `checkForUpdate` or `checkForPackage`. Add `updater.allowHttp: true` for a plain-HTTP runtime feed
-on its own origin. See `website/docs/app-updates.md`.
+Pass `url` to `checkForUpdate` or `checkForPackage`. Loopback plain HTTP (`127.0.0.1`, `localhost` or `[::1]`) needs no
+option. Add `updater.allowHttp: true` for a plain-HTTP runtime feed outside loopback. A manifest's plain-HTTP files stay
+on its origin (scheme, host and port). An HTTPS manifest points to its files over HTTPS. See `website/docs/app-updates.md`.
 
-OTA packages from a server the user picks at run time: `"packages": { "roots": [...], "source": "runtime" }` (needs `publicKey`; `github`/`url` become optional), then `checkForPackage({ url })`. Add `"allowHttp": true` only for a plain-HTTP feed on a private network; its plain-HTTP files must stay on its origin. See `website/docs/ota-updates.md` for redirect rules.
+OTA packages from a server the user picks at run time: `"packages": { "roots": [...], "source": "runtime" }` (needs `publicKey`, and `github`/`url` become optional), then `checkForPackage({ url })`. Add `"allowHttp": true` for a plain-HTTP OTA feed outside loopback. Its plain-HTTP files stay on the manifest's origin. See `website/docs/ota-updates.md` for redirect rules.
 
 ```tsx
 import { openUrl } from "nsh";
