@@ -53,6 +53,7 @@ public final class PlainLineTest extends android.app.Instrumentation {
         failed += run("a plain line is what its runs lay out to", PlainLineTest::sameAsRuns);
         failed += run("its styles are its runs'", PlainLineTest::styles);
         failed += run("a line is cut as its runs are", PlainLineTest::cut);
+        failed += run("a text in boxes of several widths is cut for each", PlainLineTest::boxes);
         failed += run("any other text is laid out from its runs", PlainLineTest::otherTexts);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
         android.os.Bundle result = new android.os.Bundle();
@@ -305,6 +306,31 @@ public final class PlainLineTest extends android.app.Instrumentation {
             }
         }
         return all > 10000 && spaces > 100 ? null : "only " + all + " cuts, " + spaces + " before a space: the check proves nothing";
+    }
+
+    /** A text in boxes of four widths in turn is cut once for each, whether it is measured or laid out first. */
+    private static String boxes() {
+        for (String text : CUT) for (int first = 0; first < 2; first++) {
+            Text t = line(text);
+            Object plain = t.prepare(false), runs = t.prepare(true);
+            int natural = Math.round(width(TextLayouts.measure(plain, Float.NaN)) * t.density);
+            Object[] made = new Object[4];
+            for (int turn = 0; turn < 12; turn++) {
+                float box = natural * (turn % 4 + 1) / 5 / t.density;
+                if (first == 0 && TextLayouts.measure(plain, box) != TextLayouts.measure(runs, box)) return t + ": measures otherwise in " + box;
+                Layout a = (Layout) TextLayouts.layout(plain, box, 100), b = (Layout) TextLayouts.layout(runs, box, 100);
+                if (!a.getText().toString().equals(b.getText().toString())) return t + ": shows " + a.getText() + " in " + box;
+                if (TextLayouts.measure(plain, box) != TextLayouts.measure(runs, box)) return t + ": measures otherwise after its layout in " + box;
+                if (turn > 3 && made[turn % 4] != a) return t + ": is cut again in " + box;
+                made[turn % 4] = a;
+            }
+        }
+        Text none = line("A");
+        none.size = 0;
+        Object plain = none.prepare(false);
+        TextLayouts.measure(plain, -1);
+        TextLayouts.layout(plain, -1, 100);
+        return null;
     }
 
     private static String otherTexts() {

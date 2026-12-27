@@ -989,7 +989,7 @@ final class TextLayouts {
         private PlainLine line;
         /** Its ellipsis's advance, once it is cut. */
         private float ellipsis = Float.NaN;
-        /** The last two lines {@link #cut} made: of the box it is measured in, and of the one it is laid out in. */
+        /** The last lines {@link #cut} made, each in a box of its width: as many as {@link Prepared} keeps layouts. */
         private PlainLine[] cutLines;
         /** Their {@link #measure}, taken before the UI thread has them: measuring a {@code Layout} writes to it. */
         private long[] cutSizes;
@@ -1025,15 +1025,14 @@ final class TextLayouts {
         }
 
         /** Where {@link #cutLines} has its line in a box less than {@link #natural} wide. It makes that array. */
-        private int cut(int widthPx) {
-            int box = Math.max(0, widthPx);
+        private int cut(int box) {
             if (cutLines == null) {
-                cutLines = new PlainLine[2];
-                cutSizes = new long[2];
+                cutLines = new PlainLine[4];
+                cutSizes = new long[4];
             }
             for (int i = 0; i < cutLines.length; i++) if (cutLines[i] != null && cutLines[i].getWidth() == box) return i;
             int slot = nextCut;
-            nextCut = 1 - nextCut;
+            nextCut = (nextCut + 1) % cutLines.length;
             PlainLine line = cutLine(box);
             cutLines[slot] = line;
             cutSizes[slot] = size((int) Math.ceil(Math.min(line.getLineWidth(0), box)), height, 1, lineHeightPx, density);
@@ -1273,7 +1272,7 @@ final class TextLayouts {
     static long measure(Object prepared, float maxWidthDp) {
         if (prepared instanceof Plain) {
             Plain plain = (Plain) prepared;
-            int width = Float.isNaN(maxWidthDp) ? plain.natural : toPixels(maxWidthDp, plain.density, false);
+            int width = Float.isNaN(maxWidthDp) ? plain.natural : Math.max(0, toPixels(maxWidthDp, plain.density, false));
             if (width >= plain.natural) return plain.size;
             int cut = plain.cut(width);
             return plain.cutSizes[cut];
@@ -1331,7 +1330,7 @@ final class TextLayouts {
     static Object layout(Object prepared, float widthDp, float heightDp) {
         if (prepared instanceof Plain) {
             Plain plain = (Plain) prepared;
-            int width = toPixels(widthDp, plain.density, true);
+            int width = Math.max(0, toPixels(widthDp, plain.density, true));
             if (width >= plain.natural) return plain.line(width);
             int cut = plain.cut(width);
             return plain.cutLines[cut];
