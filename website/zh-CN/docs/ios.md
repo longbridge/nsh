@@ -92,7 +92,7 @@ nsh package --target ios --sign "Apple Distribution: Example Inc (ABCDE12345)" -
 ## 应用事件
 
 独立应用的 `UIApplicationDelegate` 归 NSH 所有。应用 crate 或 [nshm](./nshm.md) 的 Rust 代码用
-`nsh_platform_ios::on_application_event` 接收它的启动和远程通知回调。在 `#[native_module]` 入口里调用一次：入口在主线程上、应用启动前执行；
+`nsh_platform_ios::on_application_event` 接收它的启动、远程通知和后台传输回调。在 `#[native_module]` 入口里调用一次：入口在主线程上、应用启动前执行；
 每次调用都会再添加一个处理函数，所以重新运行入口的代码（它的 `registry()`）会重复添加。crate 只在 iOS 上依赖 `nsh-platform-ios`，
 版本和来源与它的其他 NSH crate 一致（[从应用的 crate 注册](./native-components.md#从应用的-crate-注册)）：
 
@@ -117,11 +117,15 @@ nsh_platform_ios::on_application_event(|event| match event {
 });
 ```
 
-事件有 `Launched`（带启动选项）、`RegisteredForRemoteNotifications`、`FailedToRegisterForRemoteNotifications` 和
-`RemoteNotification`。NSH 只负责转交：申请远程通知（`registerForRemoteNotifications`）由应用自己的代码调用。
+事件有 `Launched`（带启动选项）、`RegisteredForRemoteNotifications`、`FailedToRegisterForRemoteNotifications`、
+`RemoteNotification` 和 `BackgroundUrlSession`。NSH 只负责转交：申请远程通知（`registerForRemoteNotifications`）由应用自己的代码调用。
 `aps-environment` entitlement 来自应用签名所用的描述文件，`remote-notification` 后台模式由应用写在 `nsh.json` 里
 （[Info.plist 键与 entitlements](./packaging.md#infoplist-键与-entitlements)）；`nsh-extra` 的 [`push`](./nshm.md#push) feature 会自己加上这个后台模式。没有处理函数的应用，其 delegate 不实现这些方法。
 把 NSH 嵌入自己 UIKit 应用的应用保留自己的 delegate，在那里接收这些回调。
+
+后台 `NSURLSession` 的传输在应用挂起或没有运行时结束，系统会叫醒应用，应用收到 `BackgroundUrlSession`。如果应用里已经没有这个 session，
+就用事件里的 `identifier` 重新创建一个。留一份 `completion` 的克隆，等 session 的 delegate 收到
+`URLSessionDidFinishEventsForBackgroundURLSession:` 再放掉：最后一份克隆被丢弃时，系统就知道应用处理完了。
 
 ## 嵌入 iOS 应用
 
