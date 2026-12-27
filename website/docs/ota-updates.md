@@ -454,7 +454,8 @@ fix: apps run it from the start after they downloaded it.
 Which keys an app trusts is fixed when it is built. To stop trusting a release key, for example one that leaked, make a
 new root, certify a new release key with it, and ship a new app build with only the new root in `"packages": { "roots" }`.
 That build runs none of the packages certified by the old root, those already installed included. Apps in the field
-trust the old root until they are updated to it.
+trust the old root until they are updated to it. Builds accepted under the old root no longer count for
+[rollback protection](#rollback-protection), except those an app built with NSH 0.11 or earlier accepted.
 
 OTA updates do not apply [revocation lists](./signed-packages.md#revoke-keys-and-packages): `nsh revoke` is for host
 apps that open packages with `NshTrust` and give it the list.
