@@ -1527,6 +1527,34 @@ mod tests {
     }
 
     #[test]
+    fn toggle_list_off_stops_at_items_directly_in_the_document() {
+        let s = crate::rich_editor::model::SchemaSpec::from_json(&json!({
+            "nodes": [
+                ["doc", {"content": "item+"}],
+                ["list", {"content": "item+"}],
+                ["item", {"content": "paragraph list?"}],
+                ["paragraph", {"content": "text*"}],
+                ["text", {}]
+            ]
+        }))
+        .unwrap();
+        let (list, item) = (s.node_type("list").unwrap(), s.node_type("item").unwrap());
+        let nested = n(&s, "list", vec![n(&s, "item", vec![p(&s, "b")])]);
+        let doc = n(&s, "doc", vec![n(&s, "item", vec![p(&s, "a"), nested])]);
+        let toggle = toggle_list(list, item, false, Attrs::new());
+        let out = apply(&state(doc, 7, 7), toggle.as_ref()).unwrap();
+        let expected = n(
+            &s,
+            "doc",
+            vec![
+                n(&s, "item", vec![p(&s, "a")]),
+                n(&s, "item", vec![p(&s, "b")]),
+            ],
+        );
+        assert!(out.doc().eq(&expected), "{:?}", out.doc().to_json());
+    }
+
+    #[test]
     fn set_node_clears_a_list_first() {
         let s = schema();
         let (bullet, _, item) = list_names(&s);

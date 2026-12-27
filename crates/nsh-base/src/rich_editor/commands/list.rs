@@ -10,7 +10,7 @@ use super::{
 };
 use crate::rich_editor::{
     model::{Attrs, Fragment, Node, NodeRange, NodeType, ResolvedPos, Slice, marks_kept_on_split},
-    state::{EditorState, Selection, Transaction},
+    state::{Selection, Transaction},
     transform::{ReplaceAroundStep, Transform, can_join, can_split, find_wrapping, lift_target},
 };
 
@@ -124,9 +124,9 @@ fn do_wrap_in_list(
 }
 
 /// Splits the list item of `item_ty` around the cursor; the new item gets
-/// `item_attrs`. In an empty block at the end of a nested item, splits the
-/// outer item instead; in an empty block of an outer list it does nothing,
-/// so that the next command can lift the item.
+/// `item_attrs`. In an empty block at the end of a nested list, splits the
+/// outer item instead; in an empty block at the end of any other item it
+/// does nothing, so that the next command can lift the item.
 pub fn split_list_item(item_ty: NodeType, item_attrs: Option<Attrs>) -> BoxCommand {
     command(move |state, mut dispatch| {
         let selection = state.selection();
@@ -150,7 +150,7 @@ pub fn split_list_item(item_ty: NodeType, item_attrs: Option<Attrs>) -> BoxComma
         {
             // An empty last block of an item: in a nested list, split the
             // outer item; otherwise leave it to the lifting command.
-            if d == 3
+            if d <= 3
                 || from.node(d - 3).ty() != &item_ty
                 || from.index(d - 2) != from.node(d - 2).child_count() - 1
             {
@@ -246,18 +246,8 @@ pub fn split_list_item(item_ty: NodeType, item_attrs: Option<Attrs>) -> BoxComma
     })
 }
 
-// The range of list items of `item_ty` around the selection.
-fn item_range(state: &EditorState, item_ty: &NodeType) -> Option<NodeRange> {
-    let selection = state.selection();
-    item_range_between(selection.resolved_from(), selection.resolved_to(), item_ty)
-}
-
 // The range of list items of `item_ty` around `from..to`.
-fn item_range_between(
-    from: &ResolvedPos,
-    to: &ResolvedPos,
-    item_ty: &NodeType,
-) -> Option<NodeRange> {
+fn item_range(from: &ResolvedPos, to: &ResolvedPos, item_ty: &NodeType) -> Option<NodeRange> {
     let is_item_list = |node: &Node| {
         node.child_count() > 0
             && node
@@ -267,11 +257,21 @@ fn item_range_between(
     from.block_range(to, Some(&is_item_list))
 }
 
+// The range of list items of `item_ty` around `from..to` in a list that they
+// can leave. A schema may put items directly in the document, which has
+// nothing around it to lift them into.
+fn lifted_range(from: &ResolvedPos, to: &ResolvedPos, item_ty: &NodeType) -> Option<NodeRange> {
+    item_range(from, to, item_ty).filter(|range| range.depth > 0)
+}
+
 /// Lifts the selected list items of `item_ty` out of their list: into the
 /// outer list when nested, out of lists otherwise.
 pub fn lift_list_item(item_ty: NodeType) -> BoxCommand {
     command(move |state, mut dispatch| {
-        let Some(range) = item_range(state, &item_ty) else {
+        let selection = state.selection();
+        let Some(range) =
+            lifted_range(selection.resolved_from(), selection.resolved_to(), &item_ty)
+        else {
             return false;
         };
         if dispatch.is_none() {
@@ -300,13 +300,14 @@ pub(crate) fn lift_list_item_at(
     let (Ok(from), Ok(to)) = (tr.doc().resolve(from), tr.doc().resolve(to)) else {
         return false;
     };
-    let Some(range) = item_range_between(&from, &to, item_ty) else {
+    let Some(range) = lifted_range(&from, &to, item_ty) else {
         return false;
     };
     lift_range(tr, item_ty, range)
 }
 
-// `range` (in `tr`'s document, `tr` holding no steps yet) out of its list.
+// `range` (a `lifted_range` in `tr`'s document, `tr` holding no steps yet)
+// out of its list.
 fn lift_range(tr: &mut Transform, item_ty: &NodeType, range: NodeRange) -> bool {
     if range.from.node(range.depth - 1).ty() == item_ty {
         lift_to_outer_list(tr, item_ty, range)
@@ -431,7 +432,9 @@ fn lift_out_of_list(tr: &mut Transform, range: &NodeRange) -> bool {
 /// item before them.
 pub fn sink_list_item(item_ty: NodeType) -> BoxCommand {
     command(move |state, mut dispatch| {
-        let Some(range) = item_range(state, &item_ty) else {
+        let selection = state.selection();
+        let Some(range) = item_range(selection.resolved_from(), selection.resolved_to(), &item_ty)
+        else {
             return false;
         };
         let start_index = range.start_index();
@@ -443,10 +446,19 @@ pub fn sink_list_item(item_ty: NodeType) -> BoxCommand {
         if node_before.ty() != &item_ty {
             return false;
         }
+        let nested_before = node_before
+            .last_child()
+            .is_some_and(|child| child.ty() == parent.ty());
+        // Items directly in the document would nest in a node of its type,
+        // which an item has a place for only where the document is a list.
+        let end = node_before.child_count();
+        if range.depth == 0
+            && !nested_before
+            && !node_before.can_replace_with(end, end, parent.ty(), None)
+        {
+            return false;
+        }
         if dispatch.is_some() {
-            let nested_before = node_before
-                .last_child()
-                .is_some_and(|child| child.ty() == parent.ty());
             let inner = if nested_before {
                 match item_ty.create(None, Fragment::empty(), vec![]) {
                     Ok(item) => Fragment::from(vec![item]),
@@ -510,12 +522,16 @@ pub fn split_list_item_keep_marks(item_ty: NodeType, item_attrs: Option<Attrs>) 
 #[cfg(test)]
 mod tests {
     use super::{super::test_util::*, *};
+    use crate::rich_editor::{
+        model::{Schema, SchemaSpec},
+        state::EditorState,
+    };
 
-    fn list(s: &crate::rich_editor::model::Schema, items: Vec<Node>) -> Node {
+    fn list(s: &Schema, items: Vec<Node>) -> Node {
         n(s, "bulletList", items)
     }
 
-    fn item(s: &crate::rich_editor::model::Schema, content: Vec<Node>) -> Node {
+    fn item(s: &Schema, content: Vec<Node>) -> Node {
         n(s, "listItem", content)
     }
 
@@ -610,5 +626,100 @@ mod tests {
             )],
         );
         assert!(apply(&state(empty, 8, 8), split_list_item(item_ty, None).as_ref()).is_none());
+    }
+
+    // A schema whose document `top` holds the items itself, each of them
+    // `item_content`.
+    fn items_schema(top: &str, item_content: &str) -> Schema {
+        SchemaSpec::from_json(&serde_json::json!({
+            "topNode": top,
+            "nodes": [
+                [top, {"content": "list_item+"}],
+                ["list_item", {"content": item_content}],
+                ["paragraph", {"content": "text*"}],
+                ["text", {}]
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn items_in_doc(texts: &[&str]) -> Node {
+        let s = items_schema("doc", "paragraph+");
+        let items = texts
+            .iter()
+            .map(|text| n(&s, "list_item", vec![p(&s, text)]))
+            .collect();
+        n(&s, "doc", items)
+    }
+
+    // The command `make` builds for the document's items does not apply,
+    // neither when only asked nor when run.
+    fn assert_does_nothing(state: &EditorState, make: impl Fn(NodeType) -> BoxCommand) {
+        let command = make(state.schema().node_type("list_item").unwrap());
+        assert!(!command(state, None), "asked without a dispatch");
+        let mut dispatched = false;
+        assert!(
+            !command(state, Some(&mut |_| dispatched = true)),
+            "run with a dispatch"
+        );
+        assert!(!dispatched, "a transaction was dispatched");
+    }
+
+    #[test]
+    fn split_list_item_leaves_an_empty_item_directly_in_the_document() {
+        let split = |item_ty| split_list_item(item_ty, None);
+        assert_does_nothing(&state(items_in_doc(&[""]), 2, 2), split);
+        assert_does_nothing(&state(items_in_doc(&["a", ""]), 7, 7), split);
+        // With text, the item splits in two as one in a list does.
+        let doc = items_in_doc(&["ab"]);
+        let item_ty = doc.child(0).ty().clone();
+        let split = apply(&state(doc, 3, 3), split_list_item(item_ty, None).as_ref()).unwrap();
+        let texts: Vec<_> = split
+            .doc()
+            .content()
+            .iter()
+            .map(Node::text_content)
+            .collect();
+        assert_eq!(texts, ["a", "b"]);
+    }
+
+    #[test]
+    fn lift_list_item_leaves_items_directly_in_the_document() {
+        assert_does_nothing(&state(items_in_doc(&[""]), 2, 2), lift_list_item);
+        // One of several, and more than one.
+        assert_does_nothing(&state(items_in_doc(&["a", "b"]), 7, 7), lift_list_item);
+        assert_does_nothing(&state(items_in_doc(&["a", "b"]), 2, 8), lift_list_item);
+    }
+
+    #[test]
+    fn sink_list_item_leaves_items_directly_in_the_document() {
+        assert_does_nothing(&state(items_in_doc(&["a", "b"]), 7, 7), sink_list_item);
+    }
+
+    #[test]
+    fn items_of_a_document_that_is_the_list_sink_and_lift() {
+        let s = items_schema("list", "paragraph list?");
+        let item = |content| n(&s, "list_item", content);
+        let flat = n(
+            &s,
+            "list",
+            vec![item(vec![p(&s, "a")]), item(vec![p(&s, "b")])],
+        );
+        let nested = n(
+            &s,
+            "list",
+            vec![item(vec![
+                p(&s, "a"),
+                n(&s, "list", vec![item(vec![p(&s, "b")])]),
+            ])],
+        );
+        let item_ty = s.node_type("list_item").unwrap();
+        let sink = sink_list_item(item_ty.clone());
+        let sunk = apply(&state(flat.clone(), 7, 7), sink.as_ref()).unwrap();
+        assert!(sunk.doc().eq(&nested), "{:?}", sunk.doc().to_json());
+        let lifted = apply(&sunk, lift_list_item(item_ty).as_ref()).unwrap();
+        assert!(lifted.doc().eq(&flat), "{:?}", lifted.doc().to_json());
+        // The outermost items have nowhere to go.
+        assert_does_nothing(&lifted, lift_list_item);
     }
 }
