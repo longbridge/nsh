@@ -1458,12 +1458,12 @@ mod tests {
     fn a_git_nshm_past_its_versions_tag_is_ambiguous() {
         let root = temp("untagged");
         let url = "https://example.com/acme/gauge";
-        let repo = root.join(".git").join("example.com/acme/gauge");
-        fs::create_dir_all(&repo).unwrap();
+        let work = root.join("gauge");
+        fs::create_dir_all(&work).unwrap();
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")
                 .arg("-C")
-                .arg(&repo)
+                .arg(&work)
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
                 .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
                 .args(args)
@@ -1482,6 +1482,11 @@ mod tests {
         let tagged = git(&["rev-parse", "HEAD"]);
         git(&["commit", "-q", "--allow-empty", "-m", "two"]);
         let after = git(&["rev-parse", "HEAD"]);
+        // The clone `nsh` keeps of it.
+        let clone = root.join(".git").join("example.com/acme/gauge");
+        let clone = clone.to_str().unwrap();
+        git(&["clone", "-q", "--bare", ".", clone]);
+        git(&["-C", clone, "config", "remote.origin.url", url]);
         let locked = |version: &str, commit: &str| LockedRust {
             name: "acme-gauge".into(),
             version: version.into(),

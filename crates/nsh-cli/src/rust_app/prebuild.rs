@@ -303,7 +303,7 @@ impl SharedInputs {
                 .iter()
                 .map(|c| {
                     // `~/.nsh/nshms/<name>/<version>`, a Git one's
-                    // directory its revision.
+                    // directory its commit.
                     let version = c
                         .dir
                         .file_name()

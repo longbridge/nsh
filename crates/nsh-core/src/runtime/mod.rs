@@ -17,7 +17,7 @@ use crate::element::Registry;
 mod accessibility;
 mod android;
 mod app_settings;
-mod audio;
+pub(crate) mod audio;
 mod clipboard;
 mod desktop;
 mod desktop_files;

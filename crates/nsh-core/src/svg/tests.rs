@@ -42,6 +42,19 @@ fn scratch(test: &str) -> PathBuf {
 }
 
 #[test]
+fn a_namespace_may_end_in_any_character() {
+    // With a `use`, however short, the namespaces are checked.
+    for name in ["urn:é", "urn:名", "é", ""] {
+        for quote in ['"', '\''] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:x={quote}{name}{quote} width="10" height="10"><defs><rect id="a" width="1" height="1"/></defs><use href="#a"/></svg>"##
+            );
+            assert_eq!(size(svg.as_bytes()), Ok(pt(10.0, 10.0)), "{svg}");
+        }
+    }
+}
+
+#[test]
 fn svg_raster_sniffs_bytes_not_names() {
     assert!(sniff(ICON));
     assert!(

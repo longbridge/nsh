@@ -534,11 +534,12 @@ impl Headless {
             {
                 let toward_start = if horizontal { tx } else { ty } > Points::ZERO;
                 let offset = self.scroll_offset(view);
+                let (start, end) = self.screen.scroll_range(view);
                 let pulls = !horizontal && self.screen.hears(view, EventKind::Refresh);
                 let stuck = if toward_start {
-                    offset <= Points::ZERO && !pulls
+                    offset <= start && !pulls
                 } else {
-                    offset >= self.screen.scroll_end(view)
+                    offset >= end
                 };
                 if stuck {
                     continue;
@@ -568,16 +569,16 @@ impl Headless {
     /// its content, or past its top only as far as a pull to refresh
     /// rubber-bands it when it listens to `onRefresh`.
     fn scroll_dragged(&mut self, view: NodeId, raw: Points) {
-        let end = self.screen.scroll_end(view);
+        let (start, end) = self.screen.scroll_range(view);
         let pulls = !self.scroll_horizontal(view) && self.screen.hears(view, EventKind::Refresh);
         let dim = self
             .screen
             .bounds_in_root(view)
             .map_or(Points::ZERO, |b| b.size.height);
-        let offset = if pulls && raw < Points::ZERO {
-            nsh_core::scroll::dragged(raw, Points::ZERO, end, dim, true)
+        let offset = if pulls && raw < start {
+            nsh_core::scroll::dragged(raw, start, end, dim, true)
         } else {
-            raw.clamp(Points::ZERO, end)
+            raw.clamp(start, end)
         };
         self.scroll_to(view, offset);
     }
@@ -586,18 +587,19 @@ impl Headless {
     /// when pulled far enough past its top, and settles within its content.
     fn scroll_released(&mut self, view: NodeId) {
         let offset = self.scroll_offset(view);
+        let (start, _) = self.screen.scroll_range(view);
         self.send(view, EventKind::ScrollDragEnd, self.scroll_payload(view));
         if !self.scroll_horizontal(view)
             && self.screen.hears(view, EventKind::Refresh)
             && self
                 .screen
                 .scroll(view)
-                .is_some_and(|s| s.behavior.refreshes(offset))
+                .is_some_and(|s| s.behavior.refreshes(offset - start))
         {
             self.send(view, EventKind::Refresh, EventPayload::None);
         }
-        if offset < Points::ZERO {
-            self.scroll_to(view, Points::ZERO);
+        if offset < start {
+            self.scroll_to(view, start);
         }
         self.animator.scroll_ended(view, &mut self.screen);
         self.send(view, EventKind::ScrollEnd, self.scroll_payload(view));
@@ -618,8 +620,9 @@ impl Headless {
         self.engine.control().scroll(view, point(x, y), applied);
         self.animator.scrolled(view, point(x, y), &mut self.screen);
         if !horizontal {
+            let (start, _) = self.screen.scroll_range(view);
             self.animator
-                .pulled(view, Points((-y.0).max(0.0)), &mut self.screen);
+                .pulled(view, (start - y).max(Points::ZERO), &mut self.screen);
         }
     }
 

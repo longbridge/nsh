@@ -43,6 +43,8 @@ interface UpdatePromptOptions {
 
 提示把用户选择的「跳过这个版本」和「以后自动下载并安装更新」保存在应用的数据目录。传 `quiet: true`（启动时或后台检查）时，已是最新版本、检查失败或用户跳过了这个版本都不显示任何东西；用户选择自动更新后，更新会在后台下载，并在应用退出时安装，不再询问。不传时（「检查更新…」菜单项），用户也会看到已是最新版本或检查失败的提示。提示显示后或没有需要显示的内容时 resolve，从不 reject。
 
+这个菜单项随时可用。另一个检查还在进行时（例如网络慢时的启动检查），提示会等它结束再检查；期间重复点击只给出一次结果，多余的调用立即 resolve。更新正在下载或安装时，提示窗口会回到最前，没有窗口时用提示框说明更新正在进行。已打开的提示始终安装它显示的版本，即使之后的检查又找到了更新的版本。
+
 ```tsx
 promptForUpdate({ quiet: true }); // 启动时
 <Button onPress={() => promptForUpdate()}><Text>Check for Updates…</Text></Button>;
@@ -97,7 +99,7 @@ interface AppUpdate {
 const update = await checkForUpdate(wantsBeta() ? { channel: "beta" } : undefined);
 ```
 
-每个频道和默认来源按同样的规则检查：同一个 `publicKey`，只给更新的版本。所以离开频道不会降级：装着 `1.3.0-beta.2` 的应用改查默认来源后，拿到的是 `1.3.0`，不是 `1.2.0`。每个频道的清单照常用 `nsh update-manifest` 生成；频道里压缩包的相对 URL 按它自己的清单所在位置解析。
+每个频道和默认来源按同样的规则检查：同一个 `publicKey`，只给更新的版本。所以离开频道不会降级：装着 `1.3.0-beta.2` 的应用改查默认来源后，拿到的是 `1.3.0`，不是 `1.2.0`。频道的清单用 `nsh update-manifest --channel <名字>` 生成，应用就只从那个频道接受它。没加 `--channel` 的清单在任何来源都会被接受，所以面向所有人的版本可以在每个频道放同一个文件。频道里压缩包的相对 URL 按它自己的清单所在位置解析。
 
 ## downloadUpdate
 
@@ -319,7 +321,7 @@ interface InstalledExtension {
 
 ## 进行中的调用
 
-同一时间只运行一个检查、下载或安装：其中一个进行时再调用任何一个都会 reject。进行期间请禁用按钮。
+同一时间只运行一个检查、下载或安装。检查进行时的调用会等它结束，所以启动时的检查不会妨碍用户自己发起的检查。下载或安装进行时的调用会 reject：进行期间请禁用按钮。
 
 ```tsx
 import { openUrl, signal } from "nsh";
@@ -369,6 +371,7 @@ export const install = () =>
 | `allowHttp` | boolean | 配合 `source: "runtime"`，允许使用明文 HTTP 运行时更新源 |
 | `channels` | object | 频道名（字母、数字、`-`、`_`、`.`）到它的清单 HTTPS URL，供 `checkForUpdate({ channel })` 使用。需要 `publicKey` |
 | `publicKey` | string | 给清单签名（`latest.json.sig`）的 Ed25519 公钥。使用 `url` 或 `channels` 时必填 |
+| `replaces` | string[] | 应用以前用过的 id：用这些 id 安装的应用会接受这个应用的清单，其他应用会拒绝 |
 | `packages.roots` | string[] | 根公钥（`nsh keygen` 的 `root.pub`），由它们认证的发布密钥为应用的 [OTA 包](#ota-更新)签名。没有它时应用不运行任何包 |
 | `packages.source` | `"runtime"` | 应用代码在每次检查时指定包清单：`checkForPackage({ url })`。需要 `publicKey`；`github` 和 `url` 可以不写 |
 | `packages.allowHttp` | boolean | 配合 `source: "runtime"`：更新源可以是明文 HTTP。通过明文 HTTP 提供的签名、说明和包必须与清单同源 |

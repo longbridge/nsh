@@ -155,14 +155,14 @@ fn check_namespaces(text: &str, repeated: usize, entity: usize) -> Result<(), Er
         };
         count += 1;
         let value = value.trim_start();
-        let length = value
+        let namespace = value
             .chars()
             .next()
             .filter(|quote| matches!(quote, '"' | '\''))
-            .and_then(|quote| value[1..].find(quote))
-            .unwrap_or(0);
-        let entities = references(&value[..length]).saturating_mul(entity);
-        if length.saturating_add(entities) > MAX_NAMESPACE {
+            .and_then(|quote| value[1..].split_once(quote))
+            .map_or("", |(namespace, _)| namespace);
+        let entities = references(namespace).saturating_mul(entity);
+        if namespace.len().saturating_add(entities) > MAX_NAMESPACE {
             return Err(Error::TooManyNodes);
         }
         prefixes.insert(prefix);

@@ -290,7 +290,7 @@ impl SurfaceGpu {
                 views.with_frame(id, |f| show_pixels(layer, f));
             }
         }
-        send_events(control, views.take_events());
+        send_events(control, views.take_view_events());
         if !views.wants_frame() {
             self.pause();
             // Re-check after clearing `ticking` to close the window with
@@ -298,7 +298,7 @@ impl SurfaceGpu {
             let trailing = self
                 .views
                 .as_mut()
-                .map(GpuViews::take_events)
+                .map(GpuViews::take_view_events)
                 .unwrap_or_default();
             send_events(control, trailing);
             if self.views.as_ref().is_some_and(GpuViews::wants_frame) {
@@ -327,7 +327,7 @@ impl SurfaceGpu {
         let events = self
             .views
             .as_mut()
-            .map(GpuViews::take_events)
+            .map(GpuViews::take_view_events)
             .unwrap_or_default();
         send_events(control, events);
         self.reveal();
@@ -357,13 +357,9 @@ fn schedule_ready(
     });
 }
 
-fn send_events(control: &EngineControl, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
-    for (id, name, data) in events {
-        control.dispatch_event(
-            id,
-            EventKind::NativeEvent,
-            EventPayload::Native { name, data },
-        );
+fn send_events(control: &EngineControl, events: Vec<(NodeId, EventKind, EventPayload)>) {
+    for (id, kind, payload) in events {
+        control.dispatch_event(id, kind, payload);
     }
 }
 
