@@ -402,10 +402,20 @@ impl<M: TextEngine> Core<M> {
     /// [`Self::dirty_moved_orders`] for the watches that follow their
     /// elements' placement, of the parents nodes left or came to. One
     /// released since is skipped: as it went, the parent it left was noted.
-    /// Elements that leave with what holds them all (a page with its groups,
-    /// a group's only element) are not noticed.
+    /// A whole group can leave with its container. In that case the parent
+    /// it left is above the container, so check the container itself too.
     fn dirty_relinked_orders(&self, orders: &[Order], relinked: &[NodeId]) {
-        self.dirty_orders_above(orders.iter().filter(|o| o.placement), relinked, false);
+        let placed = || orders.iter().filter(|o| o.placement);
+        self.dirty_orders_above(placed(), relinked, false);
+        for order in placed().filter(|o| !o.dirty.get()) {
+            if order
+                .container
+                .get()
+                .is_some_and(|id| !self.key(id).is_ok_and(|key| self.in_tree(key)))
+            {
+                order.dirty.set(true);
+            }
+        }
     }
 
     /// Marks those of `orders` whose container is one of `parents` or above

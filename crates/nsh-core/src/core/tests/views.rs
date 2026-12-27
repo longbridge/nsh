@@ -1287,6 +1287,41 @@ fn a_placement_watch_hears_an_element_leave_with_a_released_wrapper_and_come_bac
     );
 }
 
+/// Both items stay alive inside their group while the flap is closed.
+#[component]
+fn FlappedGroup() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let open = signal(true);
+    OPEN.with(|o| o.set(Some(open)));
+    let _ = crate::element::watch_placement(
+        move || refs.to_vec(),
+        move |_, away| {
+            AWAY.with(|a| a.borrow_mut().push(away.to_vec()));
+            false
+        },
+    );
+    flap().open(open).child(
+        view()
+            .child(view().element_ref(&refs[0]))
+            .child(view().element_ref(&refs[1])),
+    )
+}
+
+#[test]
+fn a_placement_watch_follows_a_group_out_of_the_tree_and_back() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    for shown in [false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+        AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
+    }
+}
+
 thread_local! {
     static STOPS: Cell<Option<[crate::element::ElementRef; 2]>> = const { Cell::new(None) };
 }
