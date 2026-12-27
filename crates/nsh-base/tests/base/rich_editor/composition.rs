@@ -230,9 +230,11 @@ fn an_app_change_ends_the_composition_without_carrying_it_into_the_new_content()
             compose(&mut app, false, "");
             assert_eq!(doc_text(editor.state().doc()), expected);
             see(&mut app, "Transitions [true, false]");
-            // The next message starts clean.
+            // The next message starts clean. On Linux the platform still
+            // holds the commit, which made the value set before it stale.
+            let held = if held_in_sink { "" } else { "にほん" };
             compose(&mut app, true, "か");
-            sink_text(&mut app, "か");
+            sink_text(&mut app, &format!("{held}か"));
             compose(&mut app, false, "");
             see(&mut app, "Transitions [true, false, true, false]");
             let text = doc_text(editor.state().doc());
@@ -531,9 +533,74 @@ fn a_commit_that_reads_otherwise_is_not_typed_after_a_send() {
             compose(&mut app, false, "");
             app.wait(Duration::from_millis(80)).unwrap();
             assert_eq!(doc_text(editor.state().doc()), "", "{os:?}");
-            sink_text(&mut app, "x");
+            sink_text(&mut app, if commits { "nihaox" } else { "x" });
             reads(&mut app, &editor, "x");
         }
+    }
+}
+
+/// The app sends "ni" while the platform already has the next keys: it
+/// reports them before it hears of the end, then commits all of it. The next
+/// message has what followed "ni", not "ni" again. A word chosen meanwhile
+/// is typed whole: nothing says which part of it was sent.
+#[test]
+fn keys_typed_as_the_app_sends_go_into_the_next_message() {
+    for os in [Os::Linux, Os::Windows] {
+        for (on, commit, next) in [
+            ("ni'h", "nih", "h"),
+            ("ni h", "nih", "h"),
+            ("ni", "ni", ""),
+            ("n", "n", ""),
+            ("ni'hao", "你好", "你好"),
+        ] {
+            let (mut app, editor) = composing_on(os, "ab");
+            compose(&mut app, true, "ni");
+            reads(&mut app, &editor, "abni");
+            let mut tr = editor.state().tr();
+            let end = tr.doc().content().size() - 1;
+            tr.delete(1, end).unwrap();
+            editor.dispatch(tr).unwrap();
+            app.wait_until("it ends", Duration::from_secs(5), |_| !editor.composing())
+                .unwrap();
+            compose(&mut app, true, on);
+            assert!(!editor.composing(), "{os:?} {on}");
+            sink_text(&mut app, commit);
+            compose(&mut app, false, "");
+            app.wait(Duration::from_millis(80)).unwrap();
+            assert_eq!(doc_text(editor.state().doc()), next, "{os:?} {on}");
+            // The platform still holds the commit.
+            compose(&mut app, true, "ao");
+            reads(&mut app, &editor, &format!("{next}ao"));
+            sink_text(&mut app, &format!("{commit}奥"));
+            compose(&mut app, false, "");
+            reads(&mut app, &editor, &format!("{next}奥"));
+        }
+    }
+}
+
+/// As above, between brackets the input method typed: what the platform holds
+/// after the caret is neither typed into the next draft nor taken from it.
+#[test]
+fn keys_typed_between_brackets_as_the_app_sends_go_into_the_next_draft() {
+    for os in [Os::Linux, Os::Windows] {
+        let (mut app, editor) = composing_on(os, "ab");
+        sink_text(&mut app, "（）");
+        reads(&mut app, &editor, "ab（）");
+        sink_caret(&mut app, 1);
+        compose(&mut app, true, "ni");
+        reads(&mut app, &editor, "ab（ni）");
+        let mut tr = editor.state().tr();
+        let end = tr.doc().content().size() - 1;
+        tr.insert_text("hello", Some(1), Some(end));
+        editor.dispatch(tr).unwrap();
+        app.wait_until("it ends", Duration::from_secs(5), |_| !editor.composing())
+            .unwrap();
+        compose(&mut app, true, "ni'h");
+        sink_text(&mut app, "（nih）");
+        compose(&mut app, false, "");
+        reads(&mut app, &editor, "helloh");
+        sink_text(&mut app, "（nihx）");
+        reads(&mut app, &editor, "hellohx");
     }
 }
 

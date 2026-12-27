@@ -348,6 +348,49 @@ struct Dropped {
     /// a text before that is the commit, whatever it reads (Microsoft Pinyin
     /// shows "ni'hao" and commits "nihao").
     open: bool,
+    /// The sink's text around the composed text, as the platform last
+    /// reported it.
+    before: String,
+    after: String,
+    /// The platform reported a longer composed text since: keys the user
+    /// typed before it heard of the end. The commit has them after
+    /// `composed`, and the document does not.
+    went_on: bool,
+}
+
+impl Dropped {
+    /// What the platform's commit, in its whole `text`, has of keys typed
+    /// after the document took the composed text. `emptied`: texts it may
+    /// have composed in instead ([`Sink::emptied`]).
+    fn since<'a>(&self, text: &'a str, emptied: &[String]) -> &'a str {
+        if !self.went_on {
+            return "";
+        }
+        let text = text.strip_suffix(&*self.after).unwrap_or(text);
+        let after = |before: &str| typed_after(&self.composed, text.strip_prefix(before)?);
+        after(&self.before)
+            .or_else(|| emptied.iter().rev().find_map(|old| after(old)))
+            .unwrap_or_else(|| text.strip_prefix(&*self.before).unwrap_or(text))
+    }
+}
+
+/// What `text`, which an input method composes or commits, has after
+/// `composed`, the text the document already has of the composition. The
+/// marks an input method shows between syllables ("ni'hao", "ni hao") do not
+/// count, as its commit leaves them out. `None` when it is another text ("你"
+/// for "ni").
+fn typed_after<'a>(composed: &str, text: &'a str) -> Option<&'a str> {
+    let mark = |c: &char| matches!(c, '\'' | ' ');
+    let mut rest = text.chars();
+    for c in composed.chars().filter(|c| !mark(c)) {
+        match rest.find(|t| !mark(t)) {
+            Some(t) if t == c => {}
+            Some(_) => return None,
+            // Some of it was deleted.
+            None => return Some(""),
+        }
+    }
+    Some(rest.as_str().trim_start_matches(|c| mark(&c)))
 }
 
 /// An input method's composition in the sink. Its text goes into the
@@ -1719,22 +1762,41 @@ impl Rv {
             sink.pointer_ends.clear();
             // A composition the app's change ended, committed by the platform
             // after all: in the text it held, or in the value set since.
-            sink.dropped.take().is_some_and(|dropped| {
-                dropped.open
-                    || text == dropped.held
-                    || text.strip_suffix(dropped.composed.as_str()) == Some(sink.text.as_str())
-            })
+            sink.dropped
+                .take()
+                .filter(|dropped| {
+                    dropped.open
+                        || text == dropped.held
+                        || text.strip_suffix(dropped.composed.as_str()) == Some(sink.text.as_str())
+                })
+                .map(|dropped| {
+                    let since = dropped.since(text, &sink.emptied);
+                    // Between brackets the input method typed, the sink's
+                    // caret stands before what follows it.
+                    let caret = text
+                        .strip_suffix(&*dropped.after)
+                        .filter(|_| !dropped.after.is_empty())
+                        .map(str::len);
+                    (since, dropped.open.then_some(caret))
+                })
         };
-        if ended {
+        if let Some((since, kept)) = ended {
             // Its text is not typed: the document had it as the app changed
-            // it. The sink is set again.
+            // it. Only what the user typed since is.
             let mut sink = self.sink.borrow_mut();
             text.clone_into(&mut sink.text);
-            sink.caret = None;
+            sink.caret = kept.flatten();
             sink.emptied.clear();
             drop(sink);
             self.sink_value.set(text.to_owned());
-            return self.empty_sink();
+            // The commit made the value set as the composition was dropped
+            // stale: the platform holds `text`. Emptied now, the next
+            // composition can start before the platform hears of it, and its
+            // commit would bring `text` along.
+            if kept.is_none() {
+                self.empty_sink();
+            }
+            return self.text_input(since, false);
         }
         if !self.sink.borrow().composing {
             return self.sink_edited(text);
@@ -2555,6 +2617,13 @@ impl Rv {
                     composed: std::mem::take(&mut composition.composed),
                     held: sink.text.clone(),
                     open: composition.apart,
+                    before: composition
+                        .platform
+                        .strip_suffix(&*composition.after)
+                        .unwrap_or(&composition.platform)
+                        .to_owned(),
+                    after: composition.after.clone(),
+                    went_on: false,
                 });
                 // What the platform holds: the text it last reported, or that
                 // with the composed text in it. `empty_sink` replaces it and
@@ -2624,6 +2693,17 @@ impl Rv {
             self.sync_state();
         }
         let was = self.sink.borrow().composing;
+        if composing && !was {
+            // Reported before the platform heard that the app's change ended
+            // it: no new composition. Its commit says what was typed.
+            if let Some(dropped) = &mut self.sink.borrow_mut().dropped
+                && dropped.open
+                && let Some(since) = typed_after(&dropped.composed, text)
+            {
+                dropped.went_on |= !since.is_empty();
+                return;
+            }
+        }
         if composing {
             if !was {
                 self.start_composition(text, start);
