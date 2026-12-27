@@ -2420,9 +2420,9 @@ section in one frame.
 
 A deleted subtree leaves its window with its root at once; on macOS the views are freed over the next frames, at most
 1 ms a frame (`nsh-platform-macos` `mount.rs`, `release_later`), not in the frame that shows what replaced them. If
-that has not caught up after 4 s (`RELEASE_WITHIN`), as in a hidden app the system slows down, a frame frees more: the
-share of what waits that the time since the last frame is of those 4 s (a display frame a sixtieth at most), so deleted
-views never pile up.
+what waits does not get fewer from one 4 s (`RELEASE_WITHIN`) to the next, as in a hidden app the system slows down, a
+frame frees more: the share of what waits that the time since the last frame is of those 4 s (a display frame a sixtieth
+at most). What waits then stays at about what the app deletes in 4 s.
 
 Reproduce: `cargo test -p nsh-core --release --lib -- --ignored big_rows_bench --nocapture` (a 480 pt list of rows of
 420 views each, 5 rows bound). Linux x64, release:

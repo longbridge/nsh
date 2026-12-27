@@ -143,32 +143,59 @@ impl Released {
 const SPARE_TEXTS: usize = 1024;
 
 /// The time a frame spends releasing deleted views ([`release_later`]),
-/// more only once they are [`overdue`].
+/// more only once it falls behind ([`Pace`]).
 const RELEASE_TIME: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// How long freeing at [`RELEASE_TIME`] a frame may take to catch up with
-/// what was deleted, in seconds, before a frame frees what is [`overdue`]:
-/// far longer than even a large page takes.
+/// How often to look whether freeing at [`RELEASE_TIME`] a frame gets ahead
+/// of what is deleted, and once it does not, the time whose deletions may
+/// wait, in seconds.
 const RELEASE_WITHIN: f64 = 4.0;
 
-/// The most of the waiting views a display frame frees because they are
-/// [`overdue`], however late it comes: fewer than [`RELEASE_TIME`] frees
-/// anyway, for all but a pile no page leaves.
-const OVERDUE_DRAWN: f64 = 1.0 / 60.0;
+/// The most of the waiting views a display frame frees because it is
+/// behind, however late it comes: about what [`RELEASE_TIME`] frees anyway
+/// while less than a few large pages wait. A frame of the deadline timer has
+/// no such limit even if the window shows: one said to show may get no
+/// display frames at all.
+const BEHIND_DRAWN: f64 = 1.0 / 60.0;
 
-/// How many of the `waiting` views a frame frees whatever time that takes,
-/// `last` seconds after the frame before it, when some have been waiting
-/// for `waited` seconds without a break: none until [`RELEASE_WITHIN`],
-/// then the share of them that `last` is of it. What waits then stays at
-/// about what is deleted in that time, however rarely frames come and
-/// however long freeing one view takes. `drawn`: a display frame
-/// ([`OVERDUE_DRAWN`]).
-fn overdue(waiting: usize, waited: f64, last: f64, drawn: bool) -> usize {
-    if waited <= RELEASE_WITHIN {
-        return 0;
+/// Whether the views waiting to be freed get fewer.
+struct Pace {
+    /// When that was last looked at, and how many waited: `None` the first
+    /// time, when batches may just have deleted them.
+    looked: f64,
+    waited: Option<usize>,
+    /// They did not. Stays so until none wait.
+    behind: bool,
+}
+
+impl Pace {
+    fn new(now: f64) -> Self {
+        Self {
+            looked: now,
+            waited: None,
+            behind: false,
+        }
     }
-    let most = if drawn { OVERDUE_DRAWN } else { 1.0 };
-    (waiting as f64 * (last / RELEASE_WITHIN).clamp(0.0, most)).ceil() as usize
+
+    /// How many of the `waiting` views a frame at `now` frees whatever time
+    /// that takes, `last` seconds after the frame before it: none while they
+    /// get fewer, so a page however large is freed at [`RELEASE_TIME`] a
+    /// frame. Once behind, the share of them that `last` is of
+    /// [`RELEASE_WITHIN`]: what waits then stays at about what is deleted in
+    /// that time, however rarely frames come and however long freeing one
+    /// view takes. `drawn`: a display frame ([`BEHIND_DRAWN`]).
+    fn owed(&mut self, waiting: usize, now: f64, last: f64, drawn: bool) -> usize {
+        if !self.behind && now - self.looked >= RELEASE_WITHIN {
+            self.behind = self.waited.is_some_and(|before| waiting >= before);
+            self.waited = Some(waiting);
+            self.looked = now;
+        }
+        if !self.behind {
+            return 0;
+        }
+        let most = if drawn { BEHIND_DRAWN } else { 1.0 };
+        (waiting as f64 * (last / RELEASE_WITHIN).clamp(0.0, most)).ceil() as usize
+    }
 }
 
 impl Mounter {
@@ -1439,6 +1466,13 @@ impl crate::sight::Tree for MounterPlanned<'_> {
 /// new page. Nothing reads them any longer: they are out of the view table
 /// and their window, and every module let go of them in
 /// [`MountItem::Delete`].
+///
+/// An app can delete views faster than that: a window that does not show
+/// gets a frame about every 54 ms, rarer still once the system slows the
+/// app down (App Nap), and batches do not wait for the freeing. Left to pile
+/// up, AppKit takes longer to make and to free each, until no frame comes at
+/// all (#8563). So once what waits does not get fewer, a frame frees what is
+/// [owed](Pace::owed) as well.
 fn release_later(surface: &Rc<Surface>, released: &Rc<Released>) {
     // None deleted, or already waiting for a frame callback.
     if released.views.borrow().is_empty() || Rc::strong_count(released) > 1 {
@@ -1446,14 +1480,14 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<Released>) {
     }
     let released = released.clone();
     let after = surface.now();
-    let mut last = after;
+    let (mut last, mut pace) = (after, Pace::new(after));
     surface.add_release_callback(move |surface, now| {
         // Not in the frame that applied the batch.
         if now <= after {
             return crate::surface::Next::At(after + 0.004);
         }
         let drawn = surface.display_frame();
-        let mut overdue = overdue(released.waiting(), now - after, now - last, drawn);
+        let mut owed = pace.owed(released.waiting(), now, now - last, drawn);
         last = now;
         let start = std::time::Instant::now();
         loop {
@@ -1477,8 +1511,8 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<Released>) {
             let mut spare = released.spare.take();
             view.recycle(&mut spare, SPARE_TEXTS);
             released.spare.replace(spare);
-            overdue = overdue.saturating_sub(1);
-            if overdue == 0 && start.elapsed() >= RELEASE_TIME {
+            owed = owed.saturating_sub(1);
+            if owed == 0 && start.elapsed() >= RELEASE_TIME {
                 return crate::surface::Next::At(now + 0.004);
             }
         }
@@ -1499,16 +1533,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_frame_frees_its_share_of_a_backlog_only_once_it_lasts() {
-        // A page still being freed at 1 ms a frame, however large.
-        assert_eq!(overdue(30_000, 3.9, 0.054, false), 0);
-        // Then a frame's share: 0.4 s of 4 s, all of it after 4 s or more.
-        assert_eq!(overdue(1_000, 5.0, 0.4, false), 100);
-        assert_eq!(overdue(1_000, 20.0, 15.0, false), 1_000);
+    fn a_page_that_gets_freed_is_never_behind() {
+        // Six pages replaced at once, freed at 1 ms a hidden frame.
+        let mut pace = Pace::new(0.0);
+        for frame in 1..=180 {
+            let waiting = 18_000 - 100 * (frame - 1);
+            let now = frame as f64 * 0.054;
+            assert_eq!(pace.owed(waiting, now, 0.054, false), 0);
+        }
+    }
+
+    #[test]
+    fn a_frame_frees_its_share_of_a_backlog_that_does_not_shrink() {
+        let mut pace = Pace::new(0.0);
+        assert_eq!(pace.owed(1_000, 4.0, 0.4, false), 0);
+        // Not fewer 4 s later: 0.4 s of 4 s, all of them after 4 s or more.
+        assert_eq!(pace.owed(1_000, 8.0, 0.4, false), 100);
+        assert_eq!(pace.owed(900, 8.4, 0.4, false), 90);
+        assert_eq!(pace.owed(1_000, 23.4, 15.0, false), 1_000);
         // A display frame that comes late still frees little.
-        assert_eq!(overdue(6_000, 20.0, 15.0, true), 100);
-        // A clock a test holds, or a timestamp before the last frame's.
-        assert_eq!(overdue(1_000, 5.0, 0.0, false), 0);
-        assert_eq!(overdue(1_000, 5.0, -0.1, false), 0);
+        assert_eq!(pace.owed(6_000, 38.4, 15.0, true), 100);
+        // A timestamp before the last frame's.
+        assert_eq!(pace.owed(1_000, 38.3, -0.1, false), 0);
     }
 }

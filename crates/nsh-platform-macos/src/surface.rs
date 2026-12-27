@@ -2929,9 +2929,9 @@ mod tests {
             surface.frame(start + f64::from(second), 1.0, false);
             most = most.max(surface.mounter.borrow().waiting_to_be_freed());
         }
-        // About what four seconds delete, plus what waited until then.
+        // What eight seconds delete, until freeing is found to be behind.
         assert!(
-            most <= 8 * EACH as usize,
+            most <= 10 * EACH as usize,
             "{most} deleted views waited to be freed, {EACH} deleted a second"
         );
         for frame in 1..=600 {
