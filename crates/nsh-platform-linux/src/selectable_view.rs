@@ -658,7 +658,8 @@ pub(crate) fn released(surface: &Surface) {
     }
     // X11 / Wayland: what is selected is the primary selection.
     if let Some((area, text)) = selected_text(surface, drag.area) {
-        area.primary_clipboard().set_text(&text);
+        area.primary_clipboard()
+            .set_text(&crate::text::sanitize_nul(&text));
     }
     if let Some(area) = view_of(surface, drag.area) {
         let texts = collect(&area);
@@ -826,7 +827,7 @@ fn copy(surface: &Rc<Surface>, id: NodeId) {
     match selected(surface, id, true) {
         // Bold, italic and links are kept in a rich text editor.
         Some((_, text, Some(html))) => crate::system::set_clipboard_html(&text, &html),
-        Some((area, text, None)) => area.clipboard().set_text(&text),
+        Some((area, text, None)) => area.clipboard().set_text(&crate::text::sanitize_nul(&text)),
         None => {}
     }
 }
