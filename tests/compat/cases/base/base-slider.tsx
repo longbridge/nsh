@@ -91,9 +91,9 @@ function App() {
         {...parts}
       />
       <Slider
-        defaultValue={1e-10}
+        defaultValue={1}
         step={1e-10}
-        max={1e-8}
+        max={2}
         accessibilityLabel="Fine"
         {...parts}
       />
