@@ -220,8 +220,9 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   and those below it move, as in a list that is not inverted; a row measured for the first time (scrolled in at the
   top) and one the top cuts through grow upwards, keeping the rows under them.
 - **Prefetch** (`ListState::prefetch`, raised by the core for lists that listen): after a window update, the
-  6 rows (`PREFETCH_LOOKAHEAD`) just past the render window in the direction of travel (the sign of
-  `ListState::lead`; towards the end until the user scrolls back) less the rows the last lookahead held, as
+  6 rows (`PREFETCH_LOOKAHEAD`) just past the render window in the direction of travel (`ListState::forward`;
+  towards the end until the user scrolls back, preserved when `lead` decays to zero at rest) less the rows the last
+  lookahead held, as
   `onPrefetch({ first, last })` item ranges, at most two (a lookahead grown on both sides). The list keeps only the
   last lookahead and the count it was taken at: an idle list reports nothing, a row that leaves and comes back is
   reported again, and a change of the items starts over. The event goes out with the commit's other events, after its
@@ -320,9 +321,30 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   component's list binds its first window's viewport alone and its overscan in the next round of the same commit, within
   the cap the viewport's rows set; the overscan's views are paced as any list's (`pace.rs`). So costly rows do not fill
   the full window with cells first. Lowering the cap later keeps the cells made for a wider window for recycling.
+  When tall-row tracking is active and measured items average well above `estimatedItemSize` (over 3×),
+  `ListState::update_window` bounds the unmeasured rows bound per round around an instant pinned target
+  (`scrollToEnd` / `scrollToIndex`, not animated pins whose offset still shows the reading viewport) or the viewport
+  edge in the scroll direction by the measured mean stride (`cap_unmeasured_range`), keeping any already-bound rows
+  that still overlap the viewport bound so rows inserted in view never drop visible cells. Tracking (`TallSizes`:
+  the running sum and a four-entry recent-measurement window keyed by item index) is allocated lazily only once a
+  measured item exceeds 4× `estimatedItemSize` (or after `set_estimated` lowers the estimate), so ordinary
+  variable-height lists (such as 40–200 pt rows on the 50 pt default estimate) pay a single null check and exit
+  `cap_unmeasured_range` in O(1); `SparseSizes::effective_measured` takes the smaller of the all-measured mean and
+  the recent-window mean (evicting removed entries and shifting surviving keys on splices/reorders), letting
+  mixed-height lists where tall outliers are followed by short rows converge quickly.
 - **Paced binding** (the runtime's lists): what shows binds in the commit that assigns it (the viewport, sticky items,
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'
-  lists bind in the core, unpaced.
+  lists bind in the core, unpaced. On turns that scrolled, `pace.rs::sight` widens a list's visible span by one step
+  ahead in the scroll direction (`ListState::sight_span`, matching scroll views' `SIGHT_STEPS` and mirrored for
+  inverted lists), so views entering on the next frame materialize with their cells while views further ahead in the
+  lookahead still pace nearest-first within `PACE_VIEWS`; idle lists use their viewport alone, and `lead` decays to
+  zero when updates arrive without new scroll reports (or on `ScrollEnd`, while keeping `forward` updated from the
+  latest step). Multiple scroll reports coalesced before a commit accumulate their turn displacement
+  (`ListState::turn_step`) into `sight_lead` (consulted only by `pace.rs::sight` when views actually wait in
+  `pace.waiting`, so the first heavy-row turn of a fling still materializes one full turn step ahead), while
+  updating `lead` (`urgent_span`) from the coalesced sum only when `pace.waiting` was non-empty when the turn's
+  first scroll report arrived so plain lists with no waiting views keep per-report cell binding; a single report
+  longer than the viewport stays a jump and binds only the viewport.
 - **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `list(..)`) and
   `List`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.
