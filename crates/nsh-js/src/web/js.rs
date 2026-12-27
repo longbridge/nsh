@@ -8,6 +8,7 @@
 
 use std::{
     ffi::{CStr, CString, c_int, c_void},
+    mem::MaybeUninit,
     ptr::{self, NonNull},
 };
 
@@ -401,33 +402,109 @@ pub(crate) fn new_array(cx: Ctx, items: Vec<V>) -> R<V> {
     })
 }
 
-/// An array of `make` for each of `items`, every one a property of its own
-/// whatever the prototypes have. `make` runs no app code.
-pub(crate) fn array_of<T>(cx: Ctx, items: &[T], make: impl Fn(&T) -> R<V>) -> R<V> {
-    /// As many go through a buffer of their own (4 KiB). More would hold a
-    /// long array twice.
-    const BUFFERED: usize = 256;
-    /// As many go through the stack.
-    const SMALL: usize = 8;
-    /// Values owned until the array takes them.
-    struct Buffer(Ctx, Vec<Raw>);
-    impl Drop for Buffer {
-        fn drop(&mut self) {
-            for value in self.1.drain(..) {
-                // SAFETY: owned values of a live context.
-                unsafe { qjs::JS_FreeValue(self.0, value) };
-            }
+/// As many items go through [`Items`] (4 KiB). More would hold a long array
+/// twice.
+const ITEMS: usize = 256;
+
+/// A buffer for [`Items::new`].
+pub(crate) const ITEM_BUFFER: [MaybeUninit<Raw>; ITEMS] = [const { MaybeUninit::uninit() }; ITEMS];
+
+/// The items of the arrays being made, owned until their array takes them. One
+/// buffer for nested arrays too, which would hold one per level.
+pub(crate) struct Items<'a> {
+    cx: Ctx,
+    /// The first `len` are owned values.
+    values: &'a mut [MaybeUninit<Raw>],
+    len: usize,
+    /// Whether a long array's items can be assigned, once known.
+    assign: Option<bool>,
+}
+
+impl Drop for Items<'_> {
+    fn drop(&mut self) {
+        for value in &self.values[..self.len] {
+            // SAFETY: owned values of a live context.
+            unsafe { qjs::JS_FreeValue(self.cx, value.assume_init()) };
+        }
+    }
+}
+
+impl<'a> Items<'a> {
+    /// `buffer` has room for [`ITEMS`].
+    pub(crate) fn new(cx: Ctx, buffer: &'a mut [MaybeUninit<Raw>]) -> Items<'a> {
+        Items {
+            cx,
+            values: buffer,
+            len: 0,
+            assign: None,
         }
     }
 
-    if items.len() > BUFFERED {
+    /// An array of `make` for each of `items`, every one a property of its own
+    /// whatever the prototypes have. `make` runs no app code.
+    #[inline]
+    pub(crate) fn array_of<T>(
+        &mut self,
+        items: &[T],
+        make: impl Fn(&mut Items, &T) -> R<V>,
+    ) -> R<V> {
+        if items.len() > ITEMS {
+            self.array_one_by_one(items, make)
+        } else if items.len() > self.values.len() - self.len {
+            self.array_with_more_room(items, make)
+        } else {
+            self.array_at_once(items, make)
+        }
+    }
+
+    /// [`Items::array_of`] through the buffer, which has the room.
+    #[inline(never)]
+    fn array_at_once<T>(&mut self, items: &[T], make: impl Fn(&mut Items, &T) -> R<V>) -> R<V> {
+        let start = self.len;
+        for item in items {
+            let value = make(self, item)?.take();
+            self.values[self.len].write(value);
+            self.len += 1;
+        }
+        // The array's, no more the buffer's.
+        self.len = start;
+        let values = self.values[start..].as_ptr().cast::<Raw>();
+        // SAFETY: the array takes the values from `start` on, also when it
+        // cannot be made.
+        V::checked(self.cx, unsafe {
+            qjs::JS_NewArrayFrom(self.cx, items.len() as c_int, values)
+        })
+    }
+
+    /// [`Items::array_of`] through another buffer: the outer arrays' items
+    /// fill this one.
+    #[inline(never)]
+    fn array_with_more_room<T>(
+        &mut self,
+        items: &[T],
+        make: impl Fn(&mut Items, &T) -> R<V>,
+    ) -> R<V> {
+        let mut buffer = Vec::with_capacity(ITEMS);
+        let mut more = Items::new(self.cx, buffer.spare_capacity_mut());
+        more.array_at_once(items, make)
+    }
+
+    /// [`Items::array_of`] without the buffer.
+    #[inline(never)]
+    fn array_one_by_one<T>(&mut self, items: &[T], make: impl Fn(&mut Items, &T) -> R<V>) -> R<V> {
+        let cx = self.cx;
         let array = new_array(cx, Vec::new())?;
-        let assign = !inherits_an_index(cx, array.raw())?;
+        // Assigned where no prototype has the index, an item becomes the
+        // array's own too, and faster. The prototypes stay as they are:
+        // `make` runs no app code.
+        let assign = match self.assign {
+            Some(assign) => assign,
+            None => !inherits_an_index(cx, array.raw())?,
+        };
+        self.assign = Some(assign);
         for (i, item) in items.iter().enumerate() {
-            let value = make(item)?.take();
-            // SAFETY: a live array, which takes the value. Assigned where no
-            // prototype has the index, so it becomes the array's own; that is
-            // faster than defining it.
+            let value = make(self, item)?.take();
+            // SAFETY: a live array, which takes the value.
             let r = unsafe {
                 if assign {
                     qjs::JS_SetPropertyUint32(cx, array.raw(), i as u32, value)
@@ -440,37 +517,8 @@ pub(crate) fn array_of<T>(cx: Ctx, items: &[T], make: impl Fn(&T) -> R<V>) -> R<
                 return Err(Throw);
             }
         }
-        return Ok(array);
+        Ok(array)
     }
-    if items.len() <= SMALL {
-        // Without the heap: a deep list holds a buffer per level.
-        let mut values = [qjs::JS_UNDEFINED; SMALL];
-        for (i, item) in items.iter().enumerate() {
-            match make(item) {
-                Ok(value) => values[i] = value.take(),
-                Err(Throw) => {
-                    for &value in &values[..i] {
-                        // SAFETY: owned values of a live context.
-                        unsafe { qjs::JS_FreeValue(cx, value) };
-                    }
-                    return Err(Throw);
-                }
-            }
-        }
-        // SAFETY: the array takes the values, also when it cannot be made.
-        return V::checked(cx, unsafe {
-            qjs::JS_NewArrayFrom(cx, items.len() as c_int, values.as_mut_ptr())
-        });
-    }
-    let mut buffer = Buffer(cx, Vec::with_capacity(items.len()));
-    for item in items {
-        buffer.1.push(make(item)?.take());
-    }
-    let mut values = std::mem::take(&mut buffer.1);
-    // SAFETY: the array takes the values, also when it cannot be made.
-    V::checked(cx, unsafe {
-        qjs::JS_NewArrayFrom(cx, values.len() as c_int, values.as_mut_ptr())
-    })
 }
 
 /// Whether an item assigned to `array` may meet a prototype's: one has an

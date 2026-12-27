@@ -2221,7 +2221,8 @@ fn map_object<'js>(
 
 /// JSON as a JS value (owned), for natives.
 pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -> qjs::JSValue {
-    match json_raw(raw, json) {
+    let mut buffer = web::js::ITEM_BUFFER;
+    match json_raw(raw, json, &mut web::js::Items::new(raw, &mut buffer)) {
         Ok(value) => value.take(),
         Err(web::js::Throw) => qjs::JS_UNDEFINED,
     }
@@ -2229,7 +2230,9 @@ pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -
 
 /// JSON (a native component's event data) as a JS value.
 fn json_value<'js>(cx: &Ctx<'js>, json: &nsh_core::JsonValue) -> rquickjs::Result<Value<'js>> {
-    match json_raw(cx.as_raw().as_ptr(), json) {
+    let raw = cx.as_raw().as_ptr();
+    let mut buffer = web::js::ITEM_BUFFER;
+    match json_raw(raw, json, &mut web::js::Items::new(raw, &mut buffer)) {
         // SAFETY: a value of this context, whose ownership moves in.
         Ok(value) => Ok(unsafe { Value::from_raw(cx.clone(), value.take()) }),
         Err(web::js::Throw) => Err(rquickjs::Error::Exception),
@@ -2239,7 +2242,11 @@ fn json_value<'js>(cx: &Ctx<'js>, json: &nsh_core::JsonValue) -> rquickjs::Resul
 /// JSON as `JSON.parse` makes it: every item and key is a property of its
 /// own. Assigned, `__proto__` would be the object's prototype, and a key or
 /// an index that a prototype has an accessor for would go to its setter.
-fn json_raw(cx: web::js::Ctx, json: &nsh_core::JsonValue) -> web::js::R<web::js::V> {
+fn json_raw(
+    cx: web::js::Ctx,
+    json: &nsh_core::JsonValue,
+    lists: &mut web::js::Items,
+) -> web::js::R<web::js::V> {
     use nsh_core::JsonValue as J;
     use web::js::{self, V};
     Ok(match json {
@@ -2247,15 +2254,24 @@ fn json_raw(cx: web::js::Ctx, json: &nsh_core::JsonValue) -> web::js::R<web::js:
         J::Bool(b) => V::bool(*b),
         J::Number(n) => V::num(n.as_f64().unwrap_or(0.0)),
         J::String(s) => js::string(cx, s)?,
-        J::Array(items) => js::array_of(cx, items, |item| json_raw(cx, item))?,
-        J::Object(fields) => {
-            let object = js::new_object(cx)?;
-            for (key, item) in fields {
-                js::define(cx, object.raw(), key, json_raw(cx, item)?, true)?;
-            }
-            object
-        }
+        J::Array(items) => lists.array_of(items, |lists, item| json_raw(cx, item, lists))?,
+        J::Object(fields) => json_object(cx, fields, lists)?,
     })
+}
+
+/// [`json_raw`] of an object. Not inlined: a level of lists would hold its
+/// stack too.
+#[inline(never)]
+fn json_object(
+    cx: web::js::Ctx,
+    fields: &serde_json::Map<String, nsh_core::JsonValue>,
+    lists: &mut web::js::Items,
+) -> web::js::R<web::js::V> {
+    let object = web::js::new_object(cx)?;
+    for (key, item) in fields {
+        web::js::define(cx, object.raw(), key, json_raw(cx, item, lists)?, true)?;
+    }
+    Ok(object)
 }
 
 /// A `Point` (`{ x, y }`).
@@ -6233,6 +6249,54 @@ source.set(2);"#,
                 assert_eq!(out, "10000 10000 0", "{prototypes}");
             });
         }
+    }
+
+    /// Lists in lists, whose items wait in one buffer together: around as many
+    /// as it holds, and more than one holds.
+    #[test]
+    fn nested_json_lists_keep_their_items() {
+        let wide = |len: usize, depth: usize, last: bool| {
+            (0..depth).fold(serde_json::json!("end"), |inner, level| {
+                let mut items: Vec<_> = (1..len).map(|i| (level * 1000 + i).into()).collect();
+                items.insert(if last { items.len() } else { 0 }, inner);
+                items.into()
+            })
+        };
+        let host = Host::with_options(HostOptions {
+            harden: false,
+            ..HostOptions::default()
+        })
+        .unwrap();
+        host.cx.with(|cx| {
+            for (len, depth) in [
+                (1, 100),
+                (2, 100),
+                (9, 60),
+                (128, 3),
+                (255, 3),
+                (256, 3),
+                (257, 3),
+            ] {
+                for last in [false, true] {
+                    let json =
+                        serde_json::json!({ "a": wide(len, depth, last), "b": [[], [1], {}] });
+                    // Refuses an item assigned to an array that has none there.
+                    let refuse = "Object.defineProperty(Array.prototype, 3,
+                        { set() { throw Error('assigned'); }, configurable: true }); 0";
+                    cx.eval::<i32, _>(refuse).unwrap();
+                    let value = json_value(&cx, &json).unwrap();
+                    cx.globals().set("value", value).unwrap();
+                    let out: String = cx
+                        .eval("delete Array.prototype[3]; JSON.stringify(value)")
+                        .unwrap();
+                    assert_eq!(
+                        out,
+                        json.to_string(),
+                        "{len} items, {depth} deep, last: {last}"
+                    );
+                }
+            }
+        });
     }
 
     #[test]
