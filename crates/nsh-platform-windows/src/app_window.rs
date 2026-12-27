@@ -4859,6 +4859,64 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    /// A page of one window keeps the Win32 focus as a control of another
+    /// gets the focus in a background app, which may not move it: the keys
+    /// go to the control all the same.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn background_keys_go_to_the_focused_window_not_to_another_windows_page() {
+        use windows::{
+            Win32::UI::{
+                Input::KeyboardAndMouse::{GetFocus, SetFocus},
+                WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_CHILD},
+            },
+            core::w,
+        };
+        std::thread::spawn(|| {
+            crate::window::run_in_background();
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            let with_page = open_test_window(surface, 7, None);
+            open_test_window(surface, 8, None);
+            // SAFETY: a child window of this thread's own window, as a page's.
+            let page = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD,
+                    0,
+                    0,
+                    40,
+                    20,
+                    Some(with_page),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            // SAFETY: plain calls on this thread's windows.
+            unsafe {
+                let _ = SetFocus(Some(page));
+                assert_eq!(GetFocus(), page);
+            }
+            {
+                let _seven = enter(surface, 7);
+                assert_eq!(crate::synth::focused_child(surface), Some(page));
+            }
+            {
+                let _eight = enter(surface, 8);
+                assert_eq!(crate::synth::focused_child(surface), None);
+            }
+            close_all(surface);
+            // SAFETY: destroying the test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn release_surface_unplaces_composed_items_on_app_window() {
         struct ComposedProbe {
