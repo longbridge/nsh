@@ -470,7 +470,8 @@ fn parse_tree(
 /// element, so counting only the source `<text>` nodes undercounts what usvg
 /// lays out. This walk expands both references, memoising a target's
 /// expansion by (element, inside text) so a fan-out is counted once per target
-/// rather than once per path. Text in a resource (a clip path, mask, pattern,
+/// rather than once per path; one that a cycle cut short is kept only where the
+/// same elements are being expanded. Text in a resource (a clip path, mask, pattern,
 /// marker or filter) is laid out when the resource is converted, not where it
 /// is written, so a reference from an element adds the resource's expansion;
 /// a marker is laid out once per vertex. The document is also walked no deeper
@@ -616,8 +617,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
 
     /// If `target` is in a cycle entered elsewhere, which ends inside it, the
     /// result is not all of it: a reference to it from another place lays out
-    /// more. It is right as long as the same elements are being expanded, and
-    /// is kept for that long: the siblings of the reference need no other walk.
+    /// more. It is kept as long as the same elements are being expanded: the
+    /// siblings of the reference need no other walk. That is also right if what
+    /// is known or counted has grown since, which only changes how often the
+    /// walk repeats a resource usvg converts once.
     #[inline(never)]
     fn expand_unknown(
         &mut self,

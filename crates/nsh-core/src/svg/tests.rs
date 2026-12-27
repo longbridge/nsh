@@ -832,8 +832,8 @@ fn svg_safety_text_in_a_cycle_is_bounded() {
 fn svg_safety_long_resource_links_in_a_cycle_are_bounded() {
     // Seven groups lead to each other, so each is counted in every order of the
     // others, and `f0` to `f3` with it: their `href`s lead back to the filter
-    // that all of it is in, so no count of them can be kept. Each link is a
-    // step, or a small document takes minutes.
+    // that all of it is in, so a count of them is kept for one order only. Each
+    // link is a step, or a small document takes minutes.
     let count = 7;
     let doc = |links: usize| {
         let links: String = (0..links)
