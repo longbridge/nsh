@@ -476,6 +476,39 @@ fn a_render_in_a_paragraph_takes_its_share_of_the_paragraphs_width() {
     assert_eq!(sizes(&batch), ((480.0, 20.0), (480.0, 20.0)));
 }
 
+/// A view whose limits are percentages keeps its width where they leave it as
+/// it is, also after a width of the text that they did not.
+#[test]
+fn a_render_in_a_paragraph_keeps_the_width_its_shares_allow() {
+    let width = |c: &mut Core<FakeEngine>, text: f32| {
+        c.set_viewport(size_pt(text, 480.0));
+        let batch = c.commit().unwrap();
+        frame_of(&batch, 12)
+            .expect("the content's frame")
+            .size
+            .width
+            .0
+    };
+    // At most half as much again as the text.
+    let (mut c, _) = core_with_mention::<Mention>(&[
+        ("width", StyleValue::Number(300.0)),
+        ("maxWidth", StyleValue::Str("150%")),
+        ("height", StyleValue::Number(20.0)),
+    ]);
+    for (text, wide) in [(100.0, 150.0), (240.0, 300.0), (160.0, 240.0)] {
+        assert_eq!(width(&mut c, text), wide, "in {text}");
+    }
+    // At least a fifth of it.
+    let (mut c, _) = core_with_mention::<Mention>(&[
+        ("width", StyleValue::Number(40.0)),
+        ("minWidth", StyleValue::Str("20%")),
+        ("height", StyleValue::Number(20.0)),
+    ]);
+    for (text, wide) in [(150.0, 40.0), (400.0, 80.0), (100.0, 40.0)] {
+        assert_eq!(width(&mut c, text), wide, "in {text}");
+    }
+}
+
 /// A [`Mention`] with a width of its own.
 #[component]
 fn SizedMention(props: MentionProps) -> impl IntoElement {

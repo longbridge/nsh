@@ -1553,9 +1553,9 @@ impl<C> LayoutTree<C> {
     /// what the boxes it is in leave of `width`, the one around them all,
     /// until [`Self::restore_style`]. These boxes take their width from
     /// `node`, which leaves its percentages nothing to be of. `None` where
-    /// `node` has none of them ([`has_shares`]), or they are of another width
-    /// (`node` is out of the flow, or one of the boxes has a width of its
-    /// own).
+    /// `node` has none of them ([`has_shares`]), they change nothing
+    /// ([`kept_width`]), or they are of another width (`node` is out of the
+    /// flow, or one of the boxes has a width of its own).
     pub(crate) fn fix_percentages(&mut self, node: NodeId, width: f32) -> Option<Restyled> {
         let node = self.laid_out(node);
         let n = &self.nodes[key(node)];
@@ -1563,6 +1563,12 @@ impl<C> LayoutTree<C> {
             return None;
         }
         let room = self.room_in(n.parent.get()?, width)?;
+        // Unless it still has the width that another one around it made it.
+        if let Some(kept) = kept_width(&n.style, room)
+            && (n.cache.is_empty() || n.unrounded.size.width == kept)
+        {
+            return None;
+        }
         let restyled = self.restyle(node, |style| resolve_percentages(style, room));
         // Laid out around it in another width before, or in none.
         let mut around = self.nodes[key(node)].parent.get();
@@ -1689,6 +1695,40 @@ fn has_shares(style: &Style) -> bool {
         || is_percent(style.inset.right.into_raw())
         || sides(style.padding.map(|v| v.into_raw()))
         || sides(style.margin.map(|v| v.into_raw()))
+}
+
+/// The width of `style`, where it is a length that the percentages in `style`
+/// leave as it is, be they of `room` or of a box that takes its width from it.
+fn kept_width(style: &Style, room: f32) -> Option<f32> {
+    let none = |_, _| 0.0;
+    let sides = |r: Rect<CompactLength>| {
+        [r.left, r.right, r.top, r.bottom]
+            .into_iter()
+            .any(is_percent)
+    };
+    let width = style.size.width.maybe_resolve(None, none)?;
+    let max = style.max_size.width.into_raw();
+    if is_percent(max) && (max.value() < 1.0 || max.value() * room < width) {
+        return None;
+    }
+    let min = style.min_size.width.into_raw();
+    if is_percent(min) && min.value() > 0.0 {
+        // That box is as wide as this one only without a margin, and with a
+        // width that is all of this one's.
+        let margin = style.margin.resolve_or_zero(Some(room), none);
+        if min.value() > 1.0
+            || min.value() * room > width
+            || margin.horizontal_axis_sum() != 0.0
+            || style.box_sizing != BoxSizing::BorderBox
+        {
+            return None;
+        }
+    }
+    let apart = sides(style.padding.map(|v| v.into_raw()))
+        || sides(style.margin.map(|v| v.into_raw()))
+        || is_percent(style.inset.left.into_raw())
+        || is_percent(style.inset.right.into_raw());
+    (!apart).then_some(width)
 }
 
 /// Makes the percentages of a width in `style` lengths, of `width`.
