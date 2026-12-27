@@ -816,6 +816,12 @@ impl FontScaling {
         Self { scale, curve }
     }
 
+    /// Text of each size grows by its own factor.
+    #[inline]
+    pub(crate) fn is_curved(&self) -> bool {
+        self.curve.is_some()
+    }
+
     /// The size text of `size` is drawn at. Sizes between two of the
     /// curve's are interpolated; the ones past its ends grow as the end does.
     pub fn drawn(&self, size: Points) -> Points {
@@ -835,9 +841,20 @@ impl FontScaling {
 
     /// How many times its size text of `size` is drawn at: the scale for a
     /// size no text has.
+    #[inline]
     pub fn multiplier(&self, size: Points) -> f32 {
-        if self.curve.is_some() && size.0.is_finite() && size > Points::ZERO {
-            self.drawn(size).0 / size.0
+        match &self.curve {
+            Some(curve) => self.curved_multiplier(curve, size),
+            None => self.scale,
+        }
+    }
+
+    /// Out of line: most text has no curve.
+    #[cold]
+    #[inline(never)]
+    fn curved_multiplier(&self, curve: &[Points; 9], size: Points) -> f32 {
+        if size.0.is_finite() && size > Points::ZERO {
+            map_size(&FONT_CURVE_SIZES, curve, size).0 / size.0
         } else {
             self.scale
         }

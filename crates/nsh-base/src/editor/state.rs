@@ -1467,14 +1467,16 @@ impl State {
         })
         .collect();
         let height = self.display.row_height(row);
-        // The core grows the row's line height as the editor's font.
-        let grown = (self.font_scaling).multiplier(self.font_scaling.undrawn(self.font.size));
         RowContent {
             spans,
             folded,
             cut,
             line_decorations,
-            line_height: (height != self.line_height()).then(|| height / grown),
+            // The core grows it as it grows the editor's font.
+            line_height: (height != self.line_height()).then(|| {
+                let size = self.font_scaling.undrawn(self.font.size);
+                height / self.font_scaling.multiplier(size)
+            }),
         }
     }
 
