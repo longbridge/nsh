@@ -2542,7 +2542,7 @@ impl Message {
     /// Whether the platform sends this once a display frame while something
     /// moves, for the engine to answer within that frame: a frame it asked
     /// for, a scroll, a zoom, a window being resized, a gesture or a mouse
-    /// moving over a view that listens. A collection between two of them
+    /// (or a file drag) moving over a view that listens. A collection between two of them
     /// drops frames ([`IDLE_GC_LONGEST_ANIMATING`]).
     fn paces_frames(&self) -> bool {
         matches!(
@@ -2557,6 +2557,7 @@ impl Message {
                     _,
                     EventKind::Touch
                         | EventKind::MouseMove
+                        | EventKind::FileDragOver
                         | EventKind::Wheel
                         | EventKind::Pinch
                         | EventKind::BackProgress
@@ -4208,7 +4209,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             mouse_moves: Vec::new(),
             mouse_moved: None,
             key_path: Vec::new(),
-            sets_seen: FxHashMap::default(),
+            sets_seen: SetsSeen::default(),
             resized: None,
             roots_resized: Vec::new(),
             screen: ScreenLengths {
@@ -5633,17 +5634,17 @@ struct State<M: TextEngine> {
     scroll_events: FxHashMap<NodeId, ScrollEvent>,
     /// Touch moves not delivered yet: those queued in one frame become one.
     touch_move: Option<(NodeId, Box<nsh_core::TouchEvent>)>,
-    /// Mouse moves not delivered yet: the latest per view, in the order they
-    /// came; sent once per [`MOUSE_MOVE_INTERVAL`] at most, and before
+    /// Mouse moves (`onMouseMove`, `onFileDragOver`) not delivered yet: the
+    /// latest per view, in the order they came; sent once per [`MOUSE_MOVE_INTERVAL`] at most, and before
     /// any other event.
-    mouse_moves: Vec<(NodeId, EventPayload)>,
+    mouse_moves: Vec<(NodeId, EventKind, EventPayload)>,
     /// When `mouse_moves` were last delivered.
     mouse_moved: Option<Instant>,
     /// The views a key transition reaches: the core fills it, and the
     /// engine notifies each (a buffer reused between events).
     key_path: Vec<NodeId>,
-    /// [`keep_last_sets`]'s buffer, reused.
-    sets_seen: FxHashMap<(u8, NodeId, u32), usize>,
+    /// [`keep_last_sets`]'s buffers, reused.
+    sets_seen: SetsSeen,
     /// The viewport size a resize set this turn ([`MountSink::resized`]).
     resized: Option<Size<Points>>,
     /// The roots [`EngineControl::set_root_size`] sized this turn, each
@@ -6266,7 +6267,7 @@ impl<M: TextEngine> State<M> {
         }
     }
 
-    /// When the pending `onMouseMove`s are due.
+    /// When the pending `onMouseMove`s and `onFileDragOver`s are due.
     fn next_mouse_move(&self) -> Option<Instant> {
         if self.mouse_moves.is_empty() {
             return None;
@@ -6277,7 +6278,7 @@ impl<M: TextEngine> State<M> {
         )
     }
 
-    /// Delivers the pending `onMouseMove`s: to the Rust components whose
+    /// Delivers the pending `onMouseMove`s and `onFileDragOver`s: to the Rust components whose
     /// parts they are on, the others to JS.
     fn dispatch_mouse_moves(&mut self, script: Option<&Script>) {
         if self.mouse_moves.is_empty() {
@@ -6287,15 +6288,12 @@ impl<M: TextEngine> State<M> {
         // Drained in place, its capacity kept for the next frame's moves:
         // only input (`handle`) queues one, never their listeners.
         let mut moves = std::mem::take(&mut self.mouse_moves);
-        for (id, payload) in moves.drain(..) {
-            if self
-                .core
-                .component_event(id, EventKind::MouseMove, &payload)
-            {
+        for (id, event, payload) in moves.drain(..) {
+            if self.core.component_event(id, event, &payload) {
                 continue;
             }
             if let Some(script) = script {
-                script.dispatch_event(id, EventKind::MouseMove, &payload);
+                script.dispatch_event(id, event, &payload);
             }
         }
         self.mouse_moves = moves;
@@ -7263,15 +7261,18 @@ fn handle_in_app_points<M: TextEngine>(
             if state.trace {
                 log::info!(target: "nsh::perf", "event {event:?} on view {id}");
             }
-            // Mouse moves wait for the frame, the latest per view; any other
+            // Mouse moves (a file drag's too) wait for the frame, the latest per view; any other
             // event comes after the moves before it (a view hears where the
             // mouse went before it hears it leave). A drag on the desktops
             // also sends a touch move with each mouse move: that is the same
             // motion, not an event after it.
-            if event == EventKind::MouseMove {
-                match state.mouse_moves.iter_mut().find(|(v, _)| *v == id) {
-                    Some((_, pending)) => *pending = payload,
-                    None => state.mouse_moves.push((id, payload)),
+            if matches!(event, EventKind::MouseMove | EventKind::FileDragOver) {
+                let same = |(view, kind, _): &&mut (NodeId, EventKind, EventPayload)| {
+                    *view == id && *kind == event
+                };
+                match state.mouse_moves.iter_mut().find(same) {
+                    Some((_, _, pending)) => *pending = payload,
+                    None => state.mouse_moves.push((id, event, payload)),
                 }
                 return true;
             }
@@ -7736,44 +7737,67 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// the paced ones) relay and restyle the same cells. Frames apart from
 /// each other by a layout animation are all kept: the platform animates
 /// each with the one before it (a list's rows set where they showed, then
-/// slide: `nsh_core`'s `list_motion.rs`). A view focused in between keeps
-/// what was last set before its focus too: a platform may refuse a focus to
-/// a view without an area, or one that takes no focus yet, and nothing asks
-/// again once the later item places it. Once per turn, with `last` the
-/// reused buffer.
-fn keep_last_sets(
-    frame: &mut Vec<nsh_core::MountItem>,
-    last: &mut FxHashMap<(u8, NodeId, u32), usize>,
-) {
-    use nsh_core::{Command, MountItem};
+/// slide: `nsh_core`'s `list_motion.rs`). But an animation that goes on
+/// after something was applied at once is still the one before. A view
+/// focused in between keeps what was last set before its focus too: a
+/// platform may refuse a focus to a view without an area, or one that takes
+/// no focus yet, and nothing asks again once the later item places it. Once
+/// per turn, with `seen` the reused buffers.
+fn keep_last_sets(frame: &mut Vec<nsh_core::MountItem>, seen: &mut SetsSeen) {
+    use nsh_core::{Command, LayoutAnimation, MountItem};
+    let SetsSeen { last, replaced } = seen;
     last.clear();
-    let mut before_focus = Vec::new();
-    let mut repeated = false;
-    let mut run = 0;
+    replaced.clear();
+    // The run of items under one layout animation, by number, and the one
+    // it interrupts to apply something at once.
+    let mut run = (0, None);
+    let mut interrupted = None;
+    let mut runs = 0;
     for (k, item) in frame.iter().enumerate() {
-        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
-        if let Some(key) = sets_whole(item, run) {
-            repeated |= last.insert(key, k).is_some();
+        if let MountItem::LayoutAnimation(animation) = item {
+            let animation = Some(*animation);
+            let goes_on = interrupted.take().filter(|&(_, a)| a == animation);
+            let next = goes_on.unwrap_or_else(|| {
+                runs += 1;
+                (runs, animation)
+            });
+            if animation == Some(LayoutAnimation::default()) {
+                interrupted = Some(run);
+            }
+            run = next;
+        } else if let Some(key) = sets_whole(item, run.0) {
+            replaced.extend(last.insert(key, k));
         } else if let MountItem::Command {
             id,
             command: Command::Focus | Command::FocusInPlace,
         } = *item
         {
             // Its frame, style and events: what a focus depends on.
-            let sets = [(0, id, run), (2, id, 0), (4, id, 0)];
-            before_focus.extend(sets.iter().filter_map(|key| last.remove(key)));
+            let around = interrupted.unwrap_or(run);
+            for key in [(0, id, run.0), (0, id, around.0), (2, id, 0), (4, id, 0)] {
+                last.remove(&key);
+            }
         }
     }
-    if !repeated {
+    if replaced.is_empty() {
         return;
     }
-    let (mut k, mut run) = (0, 0);
-    frame.retain(|item| {
+    replaced.sort_unstable();
+    let mut replaced = replaced.drain(..).peekable();
+    let mut k = 0;
+    frame.retain(|_| {
         k += 1;
-        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
-        sets_whole(item, run)
-            .is_none_or(|key| last.get(&key) == Some(&(k - 1)) || before_focus.contains(&(k - 1)))
+        replaced.next_if_eq(&(k - 1)).is_none()
     });
+}
+
+/// What [`keep_last_sets`] works with.
+#[derive(Default)]
+struct SetsSeen {
+    /// The last item that sets each part ([`sets_whole`]), by its place.
+    last: FxHashMap<(u8, NodeId, u32), usize>,
+    /// The items a later one replaces.
+    replaced: Vec<usize>,
 }
 
 /// The part of a view an item sets whole, and the view: of two such items
@@ -8352,6 +8376,33 @@ mod tests {
             })
             .collect();
         assert_eq!(frames, [50.0, 20.0]);
+
+        // Frames of two rounds under one animation are of one move, with
+        // what applied at once between them.
+        let moved = |update, between: Vec<MountItem>| -> Vec<(u32, f32)> {
+            let mut frame = vec![animation(update), at(4, 50.0)];
+            super::extend_frame(&mut frame, between);
+            super::extend_frame(&mut frame, vec![animation(update), at(4, 20.0)]);
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .filter_map(|m| match m {
+                    MountItem::Frame { id, frame } => Some((*id, frame.origin.y.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let applied = || vec![animation(None), at(6, 9.0), at(6, 0.0)];
+        assert_eq!(moved(eased, applied()), [(6, 0.0), (4, 20.0)]);
+        // An animation set again is another move, and so is one that equals
+        // nothing (an app's `NaN`).
+        assert_eq!(moved(eased, Vec::new()), [(4, 50.0), (4, 20.0)]);
+        let not_a_number = eased.map(|t| nsh_core::LayoutTransition {
+            duration_ms: f32::NAN,
+            ..t
+        });
+        let frames = moved(not_a_number, applied());
+        assert_eq!(frames, [(4, 50.0), (6, 0.0), (4, 20.0)]);
     }
 
     #[test]
@@ -8377,7 +8428,7 @@ mod tests {
             command: Command::Focus,
         };
         // Each item as its view, and where its frame is (`None`: events,
-        // or the focus).
+        // the focus, or a layout animation).
         let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
             super::keep_last_sets(&mut frame, &mut Default::default());
             frame
@@ -8386,6 +8437,7 @@ mod tests {
                     MountItem::Frame { id, frame } => ('f', *id, frame.origin.y.0),
                     MountItem::Events { id, .. } => ('e', *id, 0.0),
                     MountItem::Command { id, .. } => ('c', *id, 0.0),
+                    MountItem::LayoutAnimation(_) => ('a', 0, 0.0),
                     _ => unreachable!(),
                 })
                 .collect()
@@ -8423,6 +8475,15 @@ mod tests {
             kept(frame),
             [('f', 4, 2.0), ('e', 4, 0.0), ('c', 4, 0.0), ('c', 4, 0.0)]
         );
+        // Also what an animation set that goes on after the focus.
+        let [at_once, eased] = [Default::default(), nsh_core::LayoutAnimation::LINEAR];
+        let mut frame = vec![MountItem::LayoutAnimation(eased)];
+        frame.extend(set(4, 1.0));
+        frame.extend([MountItem::LayoutAnimation(at_once), focus(4)]);
+        frame.push(MountItem::LayoutAnimation(eased));
+        frame.extend(set(4, 2.0));
+        let frames: Vec<_> = kept(frame).into_iter().filter(|m| m.0 == 'f').collect();
+        assert_eq!(frames, [('f', 4, 1.0), ('f', 4, 2.0)]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

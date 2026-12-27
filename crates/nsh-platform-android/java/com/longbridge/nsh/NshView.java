@@ -2077,10 +2077,10 @@ public class NshView extends FrameLayout {
     }
 
     /**
-     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan ({@link
-     * WindowGaps}). None before the window's first layout: the view's own frame is still the one it had in the window
-     * it was in before, if any (the activity made again for a configuration change), and the layout publishes the
-     * environment again ({@link #onLayout}).
+     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan, and from
+     * the nearest place inside the window when it is out of it ({@link WindowGaps}). None before the window's first
+     * layout: the view's own frame is still the one it had in the window it was in before, if any (the activity made
+     * again for a configuration change), and the layout publishes the environment again ({@link #onLayout}).
      */
     private int[] gaps() {
         View window = getRootView();

@@ -120,6 +120,7 @@ final class Native {
     static final int AUX_CLICK = 107;
     static final int MEDIA_SESSION = 108;
     static final int TEXT_INPUT = 109;
+    static final int FILE_DRAG_OVER = 110;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -436,7 +437,7 @@ final class Native {
      * Which view hears a mouse wheel as {@code onWheel} ({@code nsh_core::input::WheelLatch}): {@code views} from the
      * one under the pointer outwards, {@code kinds} 1 listens, 2 scrolls natively, {@code pan} the
      * {@code panActivation} of the first that listens ({@link Mounter#panActivation}) or null; {@code alive}: the view
-     * that took the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
+     * that heard the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
      * never), along {@code scrolledHorizontal}. Returns the view, plus {@link #WHEEL_TAKEN} when it takes the wheel
      * and nothing scrolls; -1 for none.
      */

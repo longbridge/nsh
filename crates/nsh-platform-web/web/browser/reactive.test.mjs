@@ -2103,17 +2103,19 @@ test("native file drops preserve URIs, links and optional page position", { skip
   try {
     const uris = ["file:///tmp/hello.txt", "file:///tmp/world.txt"];
     const mimeTypes = ["text/plain", "text/plain"];
+    const modifiers = { control: false, alt: false, shift: false, platform: false, altGraph: false };
     assert.deepEqual(f.fileDropEvents(), [
-      { uris, mimeTypes, files: [], links: [] },
-      { uris, mimeTypes, files: [], links: [], pagePosition: { x: 30, y: 40 } },
+      { uris, mimeTypes, files: [], links: [], modifiers },
+      { uris, mimeTypes, files: [], links: [], pagePosition: { x: 30, y: 40 }, modifiers: { ...modifiers, shift: true } },
       {
         uris: ["file:///tmp/notes.pdf"],
         mimeTypes: ["application/pdf", "image/png"],
         files: [],
         links: ["https://example.com/a.png", "http://example.org/page"],
         pagePosition: { x: 12, y: 34 },
+        modifiers,
       },
-      { uris: [], mimeTypes: ["text/plain"], files: [], links: [] },
+      { uris: [], mimeTypes: ["text/plain"], files: [], links: [], modifiers },
     ]);
   } finally { f.close(); }
 });

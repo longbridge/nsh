@@ -2407,6 +2407,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_fileDrop(
         EventPayload::FileDropAt {
             uris: list,
             page_position: point(px(x), px(y)),
+            modifiers: Default::default(),
         }
     } else {
         EventPayload::FileDrop(list)

@@ -332,20 +332,21 @@ impl<M: TextEngine> Core<M> {
 
     /// Records what was applied to node `id` of a view with bindings (its
     /// parts with the bindings' first values): what their patches apply
-    /// against.
+    /// against. The props move here, and `attrs` keeps its refs alone.
     pub(super) fn keep_bound(
         inst: &mut Instance,
         id: NodeId,
-        attrs: &Attrs,
+        attrs: &mut Attrs,
         style: &StyleRefinement,
         classes: Classes,
         text: Option<(SharedString, NodeId)>,
         value: Option<Node>,
     ) {
+        let refs = attrs.refs();
         inst.bound.insert(
             id,
             Box::new(BoundNode {
-                attrs: attrs.clone(),
+                attrs: std::mem::replace(attrs, refs),
                 style: style.clone(),
                 classes,
                 text,

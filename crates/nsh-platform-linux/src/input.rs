@@ -1119,10 +1119,10 @@ fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
 /// A wheel by `(dx, dy)` (`lines`: notches, else points) at `(x, y)` (root
 /// coordinates), `step` of its scroll: the nearest view around the one
 /// under it that listens to `onWheel` hears it ([`input::wheel_listener`]),
-/// and one scroll stays where it went ([`WheelLatch`]: a view that took it
-/// keeps it while it keeps coming, a touchpad scroll until it stops; a
-/// scroll going on in a scroll view is only observed). Returns whether
-/// that view takes the wheel, so nothing scrolls natively.
+/// and one scroll stays where it went ([`WheelLatch`]: the view that heard
+/// it first hears it while it keeps coming, a touchpad scroll until it
+/// stops; a scroll going on in a scroll view is only observed). Returns
+/// whether that view takes the wheel, so nothing scrolls natively.
 #[allow(clippy::too_many_arguments)]
 fn wheel_event(
     surface: &Rc<Surface>,
@@ -1139,6 +1139,14 @@ fn wheel_event(
         return false;
     }
     let input = &surface.input;
+    if !matches!(step, WheelStep::Discrete { precise: true, .. })
+        && input
+            .wheel_listener
+            .borrow_mut()
+            .retarget(step, point(Points(x), Points(y)))
+    {
+        input.latch.borrow_mut().take();
+    }
     let scrolling = input.wheel.borrow().as_ref().is_some_and(|w| !w.held)
         || match step {
             WheelStep::Discrete {
@@ -2250,8 +2258,12 @@ fn hover_link(surface: &Surface, link: Option<(NshView, nsh_core::TextLink)>, x:
 
 /// A point in root coordinates in `view`'s.
 fn local(surface: &Surface, view: &NshView, x: f32, y: f32) -> (f32, f32) {
-    event_root(surface)
-        .compute_point(view, &graphene::Point::new(x, y))
+    local_in(&event_root(surface), view, x, y)
+}
+
+/// A point in `root`'s coordinates in `view`'s.
+fn local_in(root: &NshView, view: &NshView, x: f32, y: f32) -> (f32, f32) {
+    root.compute_point(view, &graphene::Point::new(x, y))
         .map_or((x, y), |p| (p.x(), p.y()))
 }
 
@@ -3633,12 +3645,8 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().taker().is_some_and(inside) {
-        input.wheel_listener.borrow_mut().clear();
-    }
-    if input.pinch_listener.borrow().taker().is_some_and(inside) {
-        input.pinch_listener.borrow_mut().clear();
-    }
+    input.wheel_listener.borrow_mut().removed(inside);
+    input.pinch_listener.borrow_mut().removed(inside);
     let keys: Vec<Key> = input
         .pointers
         .borrow()
@@ -3866,14 +3874,26 @@ fn mouse_event(
     if !listens {
         return;
     }
-    let (location_x, location_y) = local(surface, view, x, y);
-    let event = nsh_core::MouseEvent::new(
+    let button = pressed_button(surface, state);
+    let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
+    surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
+}
+
+/// The mouse at `(x, y)` in `root` over `view`.
+pub(crate) fn mouse_at(
+    root: &NshView,
+    view: &NshView,
+    (x, y): (f32, f32),
+    modifiers: nsh_core::keymap::Modifiers,
+    button: Option<MouseButton>,
+) -> nsh_core::MouseEvent {
+    let (location_x, location_y) = local_in(root, view, x, y);
+    nsh_core::MouseEvent::new(
         point(Points(location_x), Points(location_y)),
         point(Points(x), Points(y)),
-        modifiers(state),
-        pressed_button(surface, state),
-    );
-    surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
+        modifiers,
+        button,
+    )
 }
 
 /// The mouse button held down: the one `state` holds (GDK's button masks),

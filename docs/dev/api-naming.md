@@ -131,8 +131,9 @@ go elsewhere under these rules rather than into them.
   `onLoadStart`, `onScrollDragStart`, `onMomentumEnd`), never `Begin`. The mouse coming over a view and leaving it is
   `onMouseEnter` / `onMouseLeave`, its moves over it `onMouseMove` (the DOM's `mouseenter` / `mouseleave` /
   `mousemove`, GPUI's `MouseMoveEvent`; decided by the user, 2026-10-27, replacing React Native's `onHoverIn` /
-  `onHoverOut` of 2026-10-21), as a file drag over it is `onFileDragEnter` / `onFileDragLeave` (the DOM's
-  `dragenter`). The `hover` state keeps CSS's name (`:hover`, `hoverStyle`, `hover:`): states are CSS's, events the
+  `onHoverOut` of 2026-10-21), as a file drag over it is `onFileDragEnter` / `onFileDragOver` /
+  `onFileDragLeave` (the DOM's `dragenter` / `dragover` / `dragleave`; `onFileDragOver` takes a `MouseEvent`, as the
+  DOM's `DragEvent` is one, decided by the user, 2026-12-27). The `hover` state keeps CSS's name (`:hover`, `hoverStyle`, `hover:`): states are CSS's, events the
   DOM's.
 - **Geometry**: shapes are GPUI's, the types Rust already has (`nsh_core::geometry`, `geometry.md`), exported by
   `nsh` with the same fields: `Point { x, y }`, `Size { width, height }`, `Bounds { origin: Point, size: Size }`,

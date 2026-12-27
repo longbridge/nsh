@@ -219,6 +219,18 @@ fn weight(w: u16) -> pango::Weight {
     }
 }
 
+/// Replaces interior NUL bytes with U+FFFD before passing text to Pango,
+/// GTK, or GDK C-string APIs. `glib-rs`'s `ToGlibPtr` panics with
+/// `GStrInteriorNulError` on interior NULs; U+FFFD keeps the UTF-16 code unit
+/// length unchanged so selection and caret offsets stay aligned.
+pub(crate) fn sanitize_nul(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\0') {
+        std::borrow::Cow::Owned(s.replace('\0', "\u{fffd}"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 /// The UTF-16 offset of every byte offset of `text` that starts a
 /// character (and of its end); other entries are those of the character
 /// they are in.
@@ -1711,7 +1723,8 @@ impl TextEngine for PangoTextEngine {
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> Prepared {
-        let s = text.text.as_str();
+        let sanitized = sanitize_nul(text.text.as_str());
+        let s = sanitized.as_ref();
         let rtl = match text.writing_direction {
             Some(rtl) => rtl,
             None => match pango::find_base_dir(s) {
@@ -3704,7 +3717,7 @@ impl Selection {
             {
                 // X11 / Wayland: what is selected is the primary selection.
                 if let Some(text) = selected_text(&view) {
-                    view.primary_clipboard().set_text(&text);
+                    view.primary_clipboard().set_text(&sanitize_nul(&text));
                 }
             }
         });
@@ -4015,7 +4028,7 @@ pub(crate) fn has_selection(view: &NshView) -> bool {
 /// Copies the selection to the clipboard.
 fn copy(view: &NshView) {
     if let Some(text) = selected_text(view) {
-        view.clipboard().set_text(&text);
+        view.clipboard().set_text(&sanitize_nul(&text));
     }
 }
 
@@ -6628,6 +6641,44 @@ mod tests {
         assert_eq!(rects[2].origin.y, l.lines[1].info.y);
         l.range_rects(4..4, &mut rects);
         assert_eq!(rects.len(), 3);
+    }
+
+    #[test]
+    fn layout_and_measure_handle_interior_nul_without_panicking() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new("sans-serif")),
+            font_size: Points(14.0),
+            ..Default::default()
+        };
+        let bold = ResolvedTextStyle {
+            font_weight: 700,
+            ..style
+        };
+        let rich = text(&[("hello\0", style), ("world\0!", bold)]);
+        let prepared = engine.prepare(&rich);
+        let measured = engine.measure(&prepared, Some(Points(200.0)));
+        assert!(measured.width.0 > 0.0 && measured.height.0 > 0.0);
+        let layout = engine.layout(&prepared, measured);
+        let linux = layout.downcast::<LinuxLayout>().expect("linux layout");
+        assert!(!linux.lines.is_empty());
+        // Replacing `\0` with U+FFFD keeps UTF-16 code unit indices aligned
+        // with the original string (`"hello\0world\0!"` -> 13 UTF-16 units).
+        let caret = engine
+            .caret_rect(&layout, TextPosition::new(6, Affinity::Downstream))
+            .expect("caret rect");
+        assert!(caret.origin.x.0 > 0.0);
+        let mut rects = Vec::new();
+        engine.range_rects(&layout, 6..11, &mut rects);
+        assert!(!rects.is_empty());
+
+        // Multi-paragraph text with `\0` also exercises `configure`'s ellipsis cut.
+        let mut multi = text(&[("first\0line\nsecond\0line", style)]);
+        multi.max_lines = 1;
+        multi.ellipsize = EllipsizeMode::Tail;
+        let prepared = engine.prepare(&multi);
+        let measured = engine.measure(&prepared, Some(Points(200.0)));
+        assert!(measured.width.0 > 0.0 && measured.height.0 > 0.0);
     }
 }
 

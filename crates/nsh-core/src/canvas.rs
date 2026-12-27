@@ -1820,7 +1820,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_keeps_fractional_advances_through_rc() {
+    fn canvas_keeps_fractional_advances_through_rc_and_ui_scale() {
         struct Rounded;
         impl TextEngine for Rounded {
             type Prepared = Points;
@@ -1850,6 +1850,13 @@ mod tests {
         assert_eq!(measure_line(&Rounded, &font, "a"), Points(7.25));
         assert_eq!(measure_line(&rc, &font, "a"), Points(7.25));
         assert_eq!(measure_line(&rc, &font, "a "), Points(14.5));
+
+        // Rounded always advances by 7.25 platform points per character.
+        let scaled = crate::text::UiScaled::new(rc);
+        for scale in [1.25, 1.0, 0.8] {
+            scaled.set_scale(scale);
+            assert_eq!(measure_line(&scaled, &font, "a"), Points(7.25) / scale);
+        }
     }
 
     fn consts(op: &PathOp) -> Vec<f32> {
