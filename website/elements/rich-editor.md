@@ -316,6 +316,10 @@ Bold and italic can start together and end at different points. After you export
 When you export Markdown, leading and trailing Unicode spaces move outside bold, italic and strikethrough marks.
 For example, `**&#160;Plan**` becomes a nonbreaking space followed by `**Plan**`.
 
+Bold, italic and strikethrough can start or end at a soft break.
+If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
+The first line stays bold when you import the Markdown again.
+
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
 The link points to `/guide` and has the title `Guide`.
 URLs such as `https://example.org/file_name` stay intact in link text and image alt text
