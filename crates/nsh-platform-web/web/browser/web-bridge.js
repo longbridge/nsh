@@ -6,12 +6,14 @@
   const token = document.currentScript.dataset.nshToken;
   let port = null;
   const queue = [];
-  window.nsh = { postMessage(data) { data = String(data); port ? port.postMessage(data) : queue.push(data); } };
+  const text = String, { apply } = Reflect, post = MessagePort.prototype.postMessage;
+  const tell = (data) => apply(post, port, [data]);
+  window.nsh = { postMessage(data) { port ? tell(text(data)) : queue.push(text(data)); } };
   // What the player cannot hear from this frame goes to it as objects; the
   // page's own messages are strings.
   let closes = false, taken = false;
   addEventListener("pointerdown", (e) => {
-    if (e.isTrusted && port) port.postMessage({ press: [e.clientX, e.clientY] });
+    if (e.isTrusted && port) tell({ press: [e.clientX, e.clientY] });
   }, true);
   const escape = (e) => {
     if (!e.isTrusted || e.key !== "Escape") return;
@@ -24,7 +26,7 @@
     if (taken) {
       e.preventDefault();
       e.stopImmediatePropagation();
-      if (down) port.postMessage({ escape: true });
+      if (down) tell({ escape: true });
     }
     if (e.type === "keyup") taken = false;
   };
@@ -40,7 +42,7 @@
       else if (d && d.go) history.go(d.go);
       else if (d && d.closes != null) closes = !!d.closes;
     };
-    port.postMessage(token);
-    for (const data of queue.splice(0)) port.postMessage(data);
+    tell(token);
+    for (const data of queue.splice(0)) tell(text(data));
   });
 })();

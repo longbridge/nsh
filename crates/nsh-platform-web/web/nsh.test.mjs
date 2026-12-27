@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
+import { createContext, runInContext } from "node:vm";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
@@ -12380,6 +12380,7 @@ function reportingPlayer(t) {
     offsetWidth: 200,
     offsetHeight: 100,
     getBoundingClientRect: () => ({ left: 10, top: 20, width: 400, height: 50 }),
+    closest: () => null,
   };
   const el = { _id: 8, _frameEl: frame, _reports: true, _port: { postMessage: (data) => posted.push(data) } };
   frame.parentNode = el;
@@ -12409,7 +12410,7 @@ test("a web view's page is told when an Escape would close something", (t) => {
     [{ closeOnEscape: true, closing: true }, [], false],
   ]) {
     player.root.children = [modal(config, events)];
-    assert.equal(player.escapeCloses(), closes, JSON.stringify([config, events]));
+    assert.equal(player.modalCloses(), closes, JSON.stringify([config, events]));
   }
 });
 
@@ -12423,9 +12424,13 @@ test("a press a web view's page reports is placed in the window", (t) => {
 });
 
 test("an Escape a web view's page reports cancels the overlay, else the modal", (t) => {
-  const { player, engine, el } = reportingPlayer(t);
-  let backs = 0;
+  const { player, engine, frame, el } = reportingPlayer(t);
+  const savedDocument = globalThis.document;
+  t.after(() => { globalThis.document = savedDocument; });
+  globalThis.document = { activeElement: frame };
+  let backs = 0, bound = -1;
   player.back = () => { backs++; };
+  player.wasm.nsh_key = () => bound;
   player.pageInput(el, { escape: true });
   assert.deepEqual([engine.commands, backs], [[], 0]);
   player.root.children = [modal({})];
@@ -12434,6 +12439,62 @@ test("an Escape a web view's page reports cancels the overlay, else the modal", 
   engine.escape = 0xffffffff;
   player.pageInput(el, { escape: true });
   assert.deepEqual([engine.commands, backs], [[0xffffffff], 1]);
+  // The app's own binding goes first, as for a key the player hears.
+  engine.escape = -1;
+  bound = 7;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[0xffffffff, 7], 1]);
+  // One that passes the key on (`passThrough`).
+  bound = -3 - 8;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[0xffffffff, 7, 8], 2]);
+});
+
+test("a page that cannot have the user's input reports none", (t) => {
+  const { player, engine, frame, el } = reportingPlayer(t);
+  const savedDocument = globalThis.document;
+  t.after(() => { globalThis.document = savedDocument; });
+  globalThis.document = { activeElement: {} };
+  let backs = 0;
+  player.back = () => { backs++; };
+  player.wasm.nsh_key = () => -1;
+  player.root.children = [modal({})];
+  player.pageInput(el, { escape: true });
+  engine.escape = 0xffffffff;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[], 0], "the keyboard is not in the page");
+  frame.closest = (selector) => (selector === "[inert]" ? {} : null);
+  player.pageInput(el, { press: [30, 40] });
+  assert.deepEqual(engine.presses, [], "the page is under a modal");
+});
+
+test("an engine call looks for the top modal only when an overlay opens or closes", (t) => {
+  const { player, engine, posted } = reportingPlayer(t);
+  player.schedule = () => {};
+  let looked = 0;
+  player.topModal = () => { looked++; return null; };
+  player.syncPages();
+  looked = 0;
+  player.call(() => {});
+  player.call(() => {});
+  assert.equal(looked, 0);
+  player.call(() => { engine.escape = 0xffffffff; });
+  player.call(() => { engine.escape = -1; });
+  player.call(() => {});
+  assert.equal(looked, 1);
+  assert.deepEqual(posted, [{ closes: false }, { closes: true }, { closes: false }]);
+});
+
+test("a modal that changes whether Escape closes it tells the pages", (t) => {
+  const { player, posted } = reportingPlayer(t);
+  const el = { ...modal({}), isConnected: false };
+  player.root.children = [el];
+  player.view = () => el;
+  player.syncPages();
+  player.op_mc([0, 3, 0, false]);
+  player.op_mc([0, 3, 0, true]);
+  player.op_mc([0, 3, 0, true, true]);
+  assert.deepEqual(posted, [{ closes: true }, { closes: false }, { closes: true }, { closes: false }]);
 });
 
 test("focus going into a page that reports nothing is a press on its web view", (t) => {
@@ -12462,13 +12523,18 @@ for (const [copy, script] of [["inline", webBridge("secret")], ["file", bridgeFi
     const sent = [];
     const parent = {};
     const window = {};
-    const port = { postMessage: (data) => sent.push(data) };
-    runInNewContext(script, {
+    class MessagePort { postMessage(data) { sent.push(data); } }
+    const port = new MessagePort();
+    const realm = createContext({
       window,
+      MessagePort,
       parent,
       document: { currentScript: { dataset: { nshToken: "secret" } } },
       addEventListener: (type, listener) => (listeners[type] ??= []).push(listener),
     });
+    runInContext(script, realm);
+    // The page can replace what the bridge calls, but not make it send an object.
+    runInContext("String = (data) => data; Array.prototype.push = function () { this[this.length] = { escape: true }; }", realm);
     const fire = (type, fields = {}) => {
       const event = { type, isTrusted: true, prevented: false, stopped: false, ...fields };
       event.preventDefault = () => { event.prevented = true; };
@@ -12483,8 +12549,9 @@ for (const [copy, script] of [["inline", webBridge("secret")], ["file", bridgeFi
     };
     // What it sends was made in the script's own realm.
     const told = () => JSON.parse(JSON.stringify(sent.splice(0)));
+    window.nsh.postMessage("early");
     fire("message", { source: parent, data: "nsh:web", ports: [port] });
-    assert.deepEqual(told(), ["secret"]);
+    assert.deepEqual(told(), ["secret", "[object Object]"]);
     window.nsh.postMessage({ escape: true });
     assert.deepEqual(told(), ["[object Object]"]);
     assert.equal(taken("keydown"), false);

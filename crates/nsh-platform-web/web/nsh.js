@@ -2120,12 +2120,16 @@ function webBridge(token) {
   return `(() => {
   let port = null;
   const queue = [];
-  window.nsh = { postMessage(data) { data = String(data); port ? port.postMessage(data) : queue.push(data); } };
+  // Kept from before the page runs, which can replace them: what it sends
+  // must stay a string.
+  const text = String, { apply } = Reflect, post = MessagePort.prototype.postMessage;
+  const tell = (data) => apply(post, port, [data]);
+  window.nsh = { postMessage(data) { port ? tell(text(data)) : queue.push(text(data)); } };
   // What the player cannot hear from this frame goes to it as objects; the
   // page's own messages are strings.
   let closes = false, taken = false;
   addEventListener("pointerdown", (e) => {
-    if (e.isTrusted && port) port.postMessage({ press: [e.clientX, e.clientY] });
+    if (e.isTrusted && port) tell({ press: [e.clientX, e.clientY] });
   }, true);
   const escape = (e) => {
     if (!e.isTrusted || e.key !== "Escape") return;
@@ -2138,7 +2142,7 @@ function webBridge(token) {
     if (taken) {
       e.preventDefault();
       e.stopImmediatePropagation();
-      if (down) port.postMessage({ escape: true });
+      if (down) tell({ escape: true });
     }
     if (e.type === "keyup") taken = false;
   };
@@ -2154,8 +2158,8 @@ function webBridge(token) {
       else if (d && d.go) history.go(d.go);
       else if (d && d.closes != null) closes = !!d.closes;
     };
-    port.postMessage(${JSON.stringify(token)});
-    for (const data of queue.splice(0)) port.postMessage(data);
+    tell(${JSON.stringify(token)});
+    for (const data of queue.splice(0)) tell(text(data));
   });
 })();`;
 }
@@ -3943,8 +3947,9 @@ class Player {
       this.deferred = [];
       for (const g of deferred) this.call(g);
     }
-    // Here, not in `apply`: a batch of shortcuts alone has nothing for the DOM.
-    this.syncPages();
+    // Here, not in `apply`: a batch of shortcuts alone has nothing for the
+    // DOM. What changes a modal syncs by itself: this runs on every call.
+    if (this.reporting?.size && this.overlayCloses() !== this.overlayClosed) this.syncPages();
   }
 
   /** The engine wants a frame (`request_frame`): the native animations
@@ -5794,6 +5799,8 @@ class Player {
     if (!el) return;
     const listened = el === this.root && el._events?.has("onBackPress");
     el._events = new Set(events);
+    // `onRequestClose` closes one too (`modalCloses`).
+    if (el._kind === "modal") this.syncPages();
     if (el === this.root && listened !== el._events.has("onBackPress")) {
       // The app started or stopped hearing the back button: its entry
       // (`holdsBack`) comes or goes.
@@ -12265,6 +12272,7 @@ class Player {
     // so the turn's address can take it over (`takeOverEntry`); opened
     // again on its way out it gets one again.
     if (closing !== wasClosing && el.isConnected) this.syncHistorySoon();
+    this.syncPages();
     if (el.isConnected && !el._leaving) this.placeModal(el);
     // Its config comes after its insert in the batch that presents it: it
     // starts out of sight the way it now comes in.
@@ -12827,10 +12835,8 @@ class Player {
     this.reporting?.delete(el);
   }
 
-  /** Whether an Escape would close something open: an overlay, or a modal. */
-  escapeCloses() {
-    if (!this.trapped && this.wasm?.nsh_overlay_escape?.() >= 0) return true;
-    return this.modalCloses();
+  overlayCloses() {
+    return !this.trapped && this.wasm?.nsh_overlay_escape?.() >= 0;
   }
 
   modalCloses() {
@@ -12844,7 +12850,8 @@ class Player {
    * which they must know before the key comes. */
   syncPages() {
     if (!this.reporting?.size) return;
-    const closes = this.escapeCloses();
+    this.overlayClosed = this.overlayCloses();
+    const closes = this.overlayClosed || this.modalCloses();
     for (const el of this.reporting) {
       if (el._closes === closes) continue;
       el._closes = closes;
@@ -12853,9 +12860,12 @@ class Player {
   }
 
   /** What the bridge in web view `el`'s page reports: a press or an Escape,
-   * which the player's page gets no event of. */
+   * which the player's page gets no event of. The page could have sent it
+   * itself, so one it cannot have got from the user does not count: a press
+   * under a modal, or a key while the keyboard is elsewhere. */
   pageInput(el, data) {
     if (this.stopping || !this.wasm || !data) return;
+    if (el._frameEl.closest("[inert]")) return;
     if (Array.isArray(data.press)) {
       const [x, y] = data.press;
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
@@ -12866,10 +12876,16 @@ class Player {
       const sx = frame.offsetWidth ? rect.width / frame.offsetWidth : 1;
       const sy = frame.offsetHeight ? rect.height / frame.offsetHeight : 1;
       this.pressOnPage(el, rect.left + x * sx, rect.top + y * sy);
-    } else if (data.escape === true) {
+    } else if (data.escape === true && document.activeElement === el._frameEl) {
       const id = this.wasm.nsh_overlay_escape?.() ?? -1;
       if (id >= 0) this.call((w) => w.nsh_key_command(id));
-      else if (this.modalCloses()) this.back();
+      else if (this.modalCloses()) {
+        // The app's own binding first, as in `keyDown`.
+        const found = this.shortcut({ key: "Escape", code: "Escape" }, true);
+        if (found >= 0) this.call((w) => w.nsh_key_command(found));
+        else if (found <= -3) this.call((w) => w.nsh_key_command(-3 - found));
+        if (found < 0) this.back();
+      }
     }
   }
 
