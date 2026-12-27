@@ -30,7 +30,8 @@
 //! shadow (`ignoresMouseEvents`, as the pointer moves), and a press
 //! elsewhere than the window's root view or its panels (its title bar,
 //! another window, another app) is a press beyond the root view, which
-//! closes the menus that watch presses.
+//! closes the menus that watch presses. So is another window or app that
+//! takes the keyboard without a press (Command-Tab, [`key_resigned`]).
 //!
 //! Ordering a panel out holds the main thread for about a frame, so a
 //! click-through overlay (a tooltip) leaves its panel in place, empty, for
@@ -45,6 +46,7 @@ use std::{
 };
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use nsh_core::{Bounds, NodeId, PointerEvents, Points, geometry::point};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
@@ -54,10 +56,10 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSBackingStoreType, NSColor, NSEvent, NSEventMask,
-    NSPanel, NSResponder, NSScreen, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode, NSWindowSharingType,
-    NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSApplication, NSBackingStoreType, NSColor, NSEvent,
+    NSEventMask, NSPanel, NSResponder, NSScreen, NSTextView, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode,
+    NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_graphics::{kCGDockWindowLevel, kCGMainMenuWindowLevel};
 use objc2_foundation::{NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
@@ -752,6 +754,7 @@ fn key_changed(panel: &NSWindow) {
     {
         if !panel.isKeyWindow() {
             crate::input::cancel_press_on_blur(&surface, root);
+            key_resigned(&surface, root);
         }
         let target = if root == nsh_core::ROOT_ID {
             crate::window_state::Target::Main
@@ -1025,6 +1028,36 @@ fn press_beyond_all() {
         }
         press_beyond(surface, root);
     }
+}
+
+/// `root`'s window or the panel of one of its overlays stopped being the key
+/// window. AppKit resigns one before it makes the other key, so the next
+/// turn tells who has the keyboard: another window or app closes the
+/// overlays as a click there does. An alert or a color panel over the
+/// window, which can never be the main window, leaves them open until it is
+/// pressed. So does the user of an app a test drives, who may leave it.
+pub(crate) fn key_resigned(surface: &Surface, root: NodeId) {
+    if surface.testing() || !any_open() {
+        return;
+    }
+    let key = surface.key();
+    DispatchQueue::main().exec_async(move || {
+        let owner = OPEN.with_borrow(|o| {
+            o.iter()
+                .find(|p| p.surface == key && p.root_id == root)
+                .map(|p| p.owner.clone())
+        });
+        let Some(owner) = owner else {
+            return;
+        };
+        if owner.isKeyWindow() || panel_is_key(&owner) {
+            return;
+        }
+        let now = NSApplication::sharedApplication(MainThreadMarker::from(&*owner)).keyWindow();
+        if now.is_none_or(|window| window.canBecomeMainWindow()) {
+            press_beyond(key, root);
+        }
+    });
 }
 
 /// A press beyond root view `root` of surface `surface`: its overlays
