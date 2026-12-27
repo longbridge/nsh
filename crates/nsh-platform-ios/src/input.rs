@@ -2229,6 +2229,11 @@ pub(crate) fn selection(view: &UIView) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether text of an input view is selected, rather than a caret in it.
+pub(crate) fn selects_text(view: &UIView) -> bool {
+    selection(view).is_none_or(|(start, end)| start != end)
+}
+
 /// Whether an input view's text is selected, all of it.
 fn selects_all(view: &UIView) -> bool {
     // SAFETY: UITextField and UITextView adopt UITextInput.
@@ -2240,16 +2245,22 @@ fn selects_all(view: &UIView) -> bool {
     length > 0 && selection(view) == Some((0, length as u32))
 }
 
+/// The caret at the end of the selection of an input view, in the view's own
+/// coordinates: where it is in the text, however far that is scrolled.
+pub(crate) fn caret_in_text(view: &UIView) -> Option<CGRect> {
+    // SAFETY: UITextField and UITextView adopt UITextInput; both input
+    // classes answer `nshCaretRectForPosition:`.
+    unsafe {
+        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
+        let end: Retained<AnyObject> = msg_send![&range?, end];
+        Some(msg_send![view, nshCaretRectForPosition: &*end])
+    }
+}
+
 /// The caret at the end of the selection of an input view, in the input's
 /// coordinates (its container), drawn or not.
 pub(crate) fn caret(view: &UIView) -> Option<Bounds<Points>> {
-    // SAFETY: UITextField and UITextView adopt UITextInput; both input
-    // classes answer `nshCaretRectForPosition:`.
-    let rect: CGRect = unsafe {
-        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
-        let end: Retained<AnyObject> = msg_send![&range?, end];
-        msg_send![view, nshCaretRectForPosition: &*end]
-    };
+    let rect = caret_in_text(view)?;
     let rect = match view.superview() {
         Some(container) => view.convertRect_toView(rect, Some(&container)),
         None => rect,
@@ -3183,6 +3194,11 @@ impl Input {
         if let Editor::Area { view, placeholder } = &self.editor {
             placeholder.setHidden(view.text().length() > 0);
         }
+    }
+
+    /// Whether the input is another view's sink ([`is_sink`]).
+    pub(crate) fn is_sink(&self) -> bool {
+        self.config.as_ref().is_some_and(is_sink)
     }
 
     /// What return does (`submitBehavior`, resolved by the core).
