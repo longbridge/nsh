@@ -108,7 +108,8 @@ use windows::{
             DWRITE_MEASURING_MODE, DWRITE_RENDERING_MODE_ALIASED, DWRITE_STRIKETHROUGH,
             DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_UNDERLINE, DWRITE_WORD_WRAPPING_NO_WRAP,
             IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteRenderingParams,
-            IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+            IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextRenderer,
+            IDWriteTextRenderer_Impl, IDWriteTypography,
         },
     },
     core::{HSTRING, Interface},
@@ -3207,8 +3208,18 @@ struct TextCache {
     /// it (app-registered fonts, aliases, fallback list), by family,
     /// weight and italic.
     families: FxHashMap<FamilyKey, Rc<crate::text::ResolvedFamily>>,
+    /// Configured `IDWriteTextFormat` objects (and their resolved families)
+    /// by family, weight, italic and size bits; `fontVariantNumeric` is
+    /// applied on the layout so plain and tabular fonts share a format.
+    formats: FxHashMap<FormatKey, (Rc<crate::text::ResolvedFamily>, IDWriteTextFormat)>,
+    /// `IDWriteTypography` objects by `FontVariant` bitmask.
+    typographies: FxHashMap<u32, IDWriteTypography>,
     layouts: FxHashMap<(Arc<str>, FontKey), TextEntry>,
 }
+
+/// What configures a canvas `IDWriteTextFormat`: family, weight, italic and
+/// clamped font size bits (excluding `fontVariantNumeric`).
+type FormatKey = (Option<Arc<str>>, u16, bool, u32);
 
 /// A [`CanvasFont`] as a hash key.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -3241,12 +3252,27 @@ impl TextCache {
         if self.families.len() > 64 {
             self.families.clear();
         }
+        if self.formats.len() > 64 {
+            self.formats.clear();
+        }
+        if self.typographies.len() > 64 {
+            self.typographies.clear();
+        }
     }
 
-    fn layout(&mut self, text: &Arc<str>, font: &CanvasFont) -> Option<TextEntry> {
-        let key = (text.clone(), FontKey::new(font));
-        if let Some(entry) = self.layouts.get(&key) {
-            return Some(entry.clone());
+    fn format(
+        &mut self,
+        font: &CanvasFont,
+    ) -> windows::core::Result<(Rc<crate::text::ResolvedFamily>, IDWriteTextFormat)> {
+        let size = font.size.0.max(0.1);
+        let key: FormatKey = (
+            font.family.clone(),
+            font.weight,
+            font.italic,
+            size.to_bits(),
+        );
+        if let Some(entry) = self.formats.get(&key) {
+            return Ok(entry.clone());
         }
         // The family the text engine resolves (`measureText` measures
         // there): registered fonts come from their own collection, the
@@ -3262,7 +3288,76 @@ impl TextCache {
                 ))
             })
             .clone();
-        let entry = match make_layout(text, font, &family) {
+        let factory = gfx::dwrite();
+        // SAFETY: COM calls on the shared factory with valid family metadata.
+        let format = unsafe {
+            let format = factory.CreateTextFormat(
+                &family.name,
+                family.collection.as_ref(),
+                DWRITE_FONT_WEIGHT(font.weight as i32),
+                if font.italic {
+                    DWRITE_FONT_STYLE_ITALIC
+                } else {
+                    DWRITE_FONT_STYLE_NORMAL
+                },
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                &HSTRING::new(),
+            )?;
+            if let Some(fallback) = &family.fallback
+                && let Ok(format1) = format.cast::<IDWriteTextFormat1>()
+            {
+                let _ = format1.SetFontFallback(fallback);
+            }
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format
+        };
+        let entry = (family, format);
+        self.formats.insert(key, entry.clone());
+        Ok(entry)
+    }
+
+    fn typography(
+        &mut self,
+        variant: nsh_core::FontVariant,
+    ) -> windows::core::Result<IDWriteTypography> {
+        let key = variant.0 as u32;
+        if let Some(typography) = self.typographies.get(&key) {
+            return Ok(typography.clone());
+        }
+        let factory = gfx::dwrite();
+        // SAFETY: COM calls on the shared factory with valid OpenType tags.
+        let typography = unsafe {
+            let typography = factory.CreateTypography()?;
+            for tag in variant.tags() {
+                let b = tag.as_bytes();
+                let tag = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                typography.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG(tag),
+                    parameter: 1,
+                })?;
+            }
+            typography
+        };
+        self.typographies.insert(key, typography.clone());
+        Ok(typography)
+    }
+
+    fn layout(&mut self, text: &Arc<str>, font: &CanvasFont) -> Option<TextEntry> {
+        let key = (text.clone(), FontKey::new(font));
+        if let Some(entry) = self.layouts.get(&key) {
+            return Some(entry.clone());
+        }
+        let entry = (|| -> windows::core::Result<TextEntry> {
+            let (family, format) = self.format(font)?;
+            let typography = if font.variant.0 != 0 {
+                Some(self.typography(font.variant)?)
+            } else {
+                None
+            };
+            make_layout(text, font, &family, &format, typography.as_ref())
+        })();
+        let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
                 log::debug!("canvas: no layout for {text:?}: {e}");
@@ -3274,51 +3369,25 @@ impl TextCache {
     }
 }
 
-/// `text` on one line in `font` of `family`.
+/// `text` on one line in `font` of `family`, reusing `format` and `typography`.
 fn make_layout(
     text: &str,
     font: &CanvasFont,
     family: &crate::text::ResolvedFamily,
+    format: &IDWriteTextFormat,
+    typography: Option<&IDWriteTypography>,
 ) -> windows::core::Result<TextEntry> {
     let factory = gfx::dwrite();
     let wide: Vec<u16> = text.encode_utf16().collect();
     // SAFETY: COM calls on the shared factory with valid strings and
     // ranges; out values are locals.
     unsafe {
-        let format = factory.CreateTextFormat(
-            &family.name,
-            family.collection.as_ref(),
-            DWRITE_FONT_WEIGHT(font.weight as i32),
-            if font.italic {
-                DWRITE_FONT_STYLE_ITALIC
-            } else {
-                DWRITE_FONT_STYLE_NORMAL
-            },
-            DWRITE_FONT_STRETCH_NORMAL,
-            font.size.0.max(0.1),
-            &HSTRING::new(),
-        )?;
-        if let Some(fallback) = &family.fallback
-            && let Ok(format1) = format.cast::<IDWriteTextFormat1>()
-        {
-            let _ = format1.SetFontFallback(fallback);
-        }
-        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        let layout = factory.CreateTextLayout(&wide, &format, f32::MAX / 4.0, f32::MAX / 4.0)?;
+        let layout = factory.CreateTextLayout(&wide, format, f32::MAX / 4.0, f32::MAX / 4.0)?;
         family.apply_canvas_presentation(&layout, &wide, font);
         // `fontVariantNumeric` (tabular figures in charts...).
-        if font.variant.0 != 0 {
-            let typography = factory.CreateTypography()?;
-            for tag in font.variant.tags() {
-                let b = tag.as_bytes();
-                let tag = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                typography.AddFontFeature(DWRITE_FONT_FEATURE {
-                    nameTag: DWRITE_FONT_FEATURE_TAG(tag),
-                    parameter: 1,
-                })?;
-            }
+        if let Some(typography) = typography {
             layout.SetTypography(
-                &typography,
+                typography,
                 DWRITE_TEXT_RANGE {
                     startPosition: 0,
                     length: wide.len() as u32,
@@ -4868,5 +4937,86 @@ mod tests {
         })
         .join()
         .expect("canvas svg dpi rescale thread panicked");
+    }
+
+    #[test]
+    fn text_cache_reuses_format_and_typography_and_trims() {
+        let mut cache = TextCache::default();
+        let plain = CanvasFont {
+            size: Points(14.0),
+            ..Default::default()
+        };
+        let mut tabular = plain.clone();
+        tabular.variant = nsh_core::FontVariant::parse("tabular-nums").unwrap_or_default();
+
+        let a: Arc<str> = "123.45".into();
+        let b: Arc<str> = "678.90".into();
+        let e1 = cache.layout(&a, &plain).unwrap();
+        let e2 = cache.layout(&b, &tabular).unwrap();
+        assert_eq!(cache.formats.len(), 1, "plain and tabular share one format");
+        assert_eq!(cache.families.len(), 1);
+        assert_eq!(
+            cache.typographies.len(),
+            usize::from(tabular.variant.0 != 0)
+        );
+        assert!(e1.width > 0.0 && e2.width > 0.0);
+
+        // A second string with tabular figures reuses both cached objects.
+        let c: Arc<str> = "999.00".into();
+        let e3 = cache.layout(&c, &tabular).unwrap();
+        assert_eq!(cache.formats.len(), 1);
+        assert_eq!(
+            cache.typographies.len(),
+            usize::from(tabular.variant.0 != 0)
+        );
+        assert!(e3.width > 0.0);
+
+        // A different size reuses the resolved family and adds one format.
+        let mut larger = plain.clone();
+        larger.size = Points(18.0);
+        assert!(cache.layout(&a, &larger).is_some());
+        assert_eq!(cache.families.len(), 1);
+        assert_eq!(cache.formats.len(), 2);
+
+        // `trim()` keeps formats/typographies bounded.
+        for i in 0..70 {
+            let mut f = plain.clone();
+            f.size = Points(10.0 + i as f32 * 0.25);
+            let _ = cache.layout(&a, &f);
+        }
+        assert!(cache.formats.len() > 64);
+        cache.trim();
+        assert!(cache.formats.is_empty());
+    }
+
+    /// `cargo test --release -p nsh-platform-windows --lib bench_canvas_text_cache_miss -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_canvas_text_cache_miss() {
+        use std::{hint::black_box, time::Instant};
+        let samples: Vec<Arc<str>> = (0..500)
+            .map(|i| Arc::from(format!("Label {i:04}: 42.5%")))
+            .collect();
+        let font = CanvasFont {
+            size: Points(14.0),
+            variant: nsh_core::FontVariant::parse("tabular-nums").unwrap_or_default(),
+            ..Default::default()
+        };
+        let mut cache = TextCache::default();
+        // Warm family resolution.
+        for s in &samples[..4] {
+            black_box(cache.layout(s, &font).unwrap().width);
+        }
+        let t0 = Instant::now();
+        for _ in 0..8 {
+            cache.layouts.clear();
+            for s in &samples {
+                black_box(cache.layout(s, &font).unwrap().width);
+            }
+        }
+        println!(
+            "canvas_layout_miss_4000_ms: {:.3}",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }
