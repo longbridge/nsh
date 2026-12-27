@@ -205,6 +205,7 @@ elsewhere (`keymap`'s keystrokes).
 |---|---|---|
 | Arrows, with Shift to select | Arrows, with Shift to select | Move by character and row |
 | `alt+left` / `alt+right` | `ctrl+left` / `ctrl+right` | Move by word |
+| `cmd+right` | `ctrl+right` | Accept the next word while an inline suggestion is visible |
 | `cmd+left` / `cmd+right`, `home` / `end`, `ctrl+a` / `ctrl+e` | `home` / `end` | The line's first non-blank character (then its start) / the line's end |
 | `cmd+up` / `cmd+down` | `ctrl+home` / `ctrl+end` | The start / end of the text |
 | `pageup` / `pagedown` | `pageup` / `pagedown` | Up / down a page |
@@ -714,7 +715,12 @@ it near the bottom of the window):
 
 A pause in typing (`inlineCompletionDelay`, 300 ms by default) with no list showing asks for an inline completion:
 `onInlineCompletionRequest({ id, offset, position })`. `presentInlineCompletion(id, text)` shows `text` at the caret in
-a muted color, Tab inserts it, and Escape, an edit or a move clears it.
+a muted color. While the suggestion is visible, press Ctrl+Right (Cmd+Right on macOS) to insert the next word,
+Tab to insert the whole suggestion or Escape to dismiss it. Editing the text or moving the caret also clears it.
+
+For example, with `request.user.name`, pressing the word shortcut twice inserts `request` and then `.user`.
+The editor still shows `.name` at the caret. Each press is one undo step. The editor uses the same word
+boundaries as `moveWordRight` and includes any leading spaces.
 
 ```tsx
 let editor!: EditorRef;
