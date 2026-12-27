@@ -1183,7 +1183,8 @@ pub enum ScrollShare {
     /// Its axis; the other view takes its own.
     Axis,
     /// The whole scroll or nothing: it snaps or pages, and a list scrolled
-    /// at an angle would turn the page it is on.
+    /// at an angle would turn the page it is on, or it has a
+    /// `directionalLockEnabled`.
     Alone,
     /// Both axes: its content zooms.
     Both,

@@ -236,6 +236,9 @@ pub struct ScrollBehavior {
     /// Points a mouse wheel's line scrolls; 0 for the platform's own
     /// (`wheelLineHeight`).
     pub wheel_line_height: Points,
+    /// It shares no touchpad scroll with a view that scrolls across it
+    /// (`directionalLockEnabled`).
+    pub directional_lock: bool,
     /// Room around the content.
     pub content_inset: EdgeInsets,
     /// How far the scroll indicator keeps from each edge of the view: its
@@ -290,6 +293,7 @@ impl Default for ScrollBehavior {
             smooth_wheel: false,
             wheel_momentum: false,
             wheel_line_height: Points::ZERO,
+            directional_lock: false,
             content_inset: EdgeInsets::default(),
             scrollbar_inset: EdgeInsets::default(),
             fading_edge: crate::FadingEdge::default(),
@@ -342,7 +346,7 @@ impl ScrollBehavior {
         use crate::input::ScrollShare;
         if self.zooms() {
             ScrollShare::Both
-        } else if self.snaps() || self.paging {
+        } else if self.snaps() || self.paging || self.directional_lock {
             ScrollShare::Alone
         } else {
             ScrollShare::Axis

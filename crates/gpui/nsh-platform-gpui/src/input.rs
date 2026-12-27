@@ -4044,8 +4044,11 @@ fn touchpad_hold(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
         return;
     };
     // The innermost is held; those around it (a table's rows around its
-    // columns) may glide too.
-    for around in views.filter(|v| scroll_share(v) == ScrollShare::Axis) {
+    // columns) may glide too. One that snaps goes on to its stop.
+    for around in views.filter(|v| {
+        let state = v.state();
+        (state.scroll.as_ref()).is_some_and(|s| !s.behavior.snaps() && !s.behavior.paging)
+    }) {
         crate::scroll::catch(surface, &around);
     }
     let mut wheel = Wheel::new(view.clone(), CrossScroll::default(), time, true);
@@ -5089,8 +5092,11 @@ mod tests {
 
     #[test]
     fn resting_fingers_stop_both_glides_of_a_diagonal_scroll() {
-        for rests in [false, true] {
+        for (rests, locked) in [(false, false), (true, false), (false, true), (true, true)] {
             let (surface, rows, columns) = two_axes();
+            let mut state = rows.state_mut();
+            state.scroll.as_mut().unwrap().behavior.directional_lock = locked;
+            drop(state);
             let input = |dx: f32, dy: f32, time: f64, step: WheelInput| {
                 wheel_input(&surface, 100.0, 100.0, dx, dy, time, step)
             };
@@ -5107,8 +5113,9 @@ mod tests {
             if rests {
                 touchpad_hold(&surface, 100.0, 100.0, 1100.0);
             }
+            // Rows with a directional lock have the scroll to themselves.
             let glides = [&rows, &columns].map(|v| crate::scroll::catch(&surface, v));
-            assert_eq!(glides, [!rests; 2]);
+            assert_eq!(glides, [!rests, !rests && !locked]);
         }
     }
 
