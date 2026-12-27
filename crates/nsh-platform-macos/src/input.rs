@@ -4831,16 +4831,15 @@ fn gesture_event(
     let input = &surface.input;
     if phase.contains(NSEventPhase::MayBegin) {
         // Fingers resting on the trackpad stop what moves; lifting them
-        // without scrolling ends that (`Cancelled`).
+        // without scrolling ends that (`Cancelled`). They hold no view whose
+        // scrolling is off: it takes no gesture, and one switched on before
+        // they move would miss the beginning of it.
         end_momentum(surface);
         if let Some(w) = input.wheel.borrow_mut().take() {
             stop_wheel(surface, &w, time);
         }
-        let scroll = pick(&event_root(surface), x, y).and_then(|hit| {
-            chain(&hit.view)
-                .into_iter()
-                .find(|v| v.kind() == ViewKind::Scroll)
-        });
+        let scroll = pick(&event_root(surface), x, y)
+            .and_then(|hit| chain(&hit.view).into_iter().find(crate::scroll::enabled));
         if let Some(view) = scroll {
             crate::scroll::wheel_begin(surface, &view);
             let mut wheel = new_wheel(Some(view), time);
@@ -5824,6 +5823,75 @@ mod tests {
         let wheel = NSEvent::eventWithCGEvent(&cg).expect("wheel NSEvent");
         forward_to_host(&surface, &wheel, true);
         assert_momentum_stop_revisited(&scroll, &offscreen);
+    }
+
+    /// Fingers rest on a row whose scrolling is off, in a list: they hold
+    /// the list. The app switches it on before they move, and the row takes
+    /// all of the gesture, up to the system's momentum that glides it.
+    #[test]
+    fn resting_fingers_hold_no_view_whose_scrolling_is_off() {
+        use nsh_core::{Bounds, MountItem, Point, Points, Size, ViewKind};
+        use nsh_engine::Environment;
+
+        const LIST_ID: u32 = 10;
+        const ROW_ID: u32 = 20;
+
+        let _guard = detached_views_lock();
+        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let frame = Bounds::new(Point::default(), Size::new(Points(300.0), Points(200.0)));
+        surface.root.state_mut().frame = frame;
+        surface.root.place();
+        for (id, parent, content) in [
+            (LIST_ID, ROOT_ID, Size::new(Points(300.0), Points(2000.0))),
+            (ROW_ID, LIST_ID, Size::new(Points(900.0), Points(200.0))),
+        ] {
+            for item in [
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame { id, frame },
+                MountItem::ScrollContent { id, size: content },
+            ] {
+                surface.mounter.borrow_mut().apply(&surface, &item);
+            }
+        }
+        let view = |id| surface.mounter.borrow().views.get(&id).cloned().unwrap();
+        let (list, row) = (view(LIST_ID), view(ROW_ID));
+        let switch = |on: bool| {
+            let mut state = row.state_mut();
+            let s = state.scroll.as_mut().unwrap();
+            s.horizontal = true;
+            s.behavior.enabled = on;
+        };
+        let gesture = |phase, dx, time| {
+            gesture_event(&surface, phase, 100.0, 100.0, dx, 0.0, time);
+        };
+
+        switch(false);
+        gesture(NSEventPhase::MayBegin, 0.0, 1000.0);
+        let held = surface
+            .input
+            .wheel
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.view.clone());
+        assert!(held == Some(list));
+
+        switch(true);
+        gesture(NSEventPhase::Began, 10.0, 1200.0);
+        for i in 1..5 {
+            gesture(NSEventPhase::Changed, 10.0, 1200.0 + 16.0 * f64::from(i));
+        }
+        gesture(NSEventPhase::Ended, 0.0, 1280.0);
+        assert!(crate::scroll::momentum_begin(&surface, &row));
     }
 
     fn press_in_scroll_fixture() -> (Rc<Surface>, NshView, NshView, NshView) {

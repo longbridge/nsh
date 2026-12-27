@@ -1014,7 +1014,7 @@ fn set_phase(view: &NshView, phase: Phase) {
 }
 
 /// Whether the user may scroll `view`.
-fn enabled(view: &NshView) -> bool {
+pub(crate) fn enabled(view: &NshView) -> bool {
     view.state()
         .scroll
         .as_ref()
