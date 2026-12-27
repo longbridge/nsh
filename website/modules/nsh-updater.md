@@ -298,9 +298,9 @@ Restarts the app into the downloaded package. This run ends as when the user qui
 on failure. On macOS, Windows and Linux the app starts again as `Application.restart()` does. On iOS and Android, where
 an app cannot start itself, the package takes this run's place in the same process and view: the app begins at its first
 screen, what it stored stays and what it only had in memory is gone. The first run is a [trial](#at-the-next-start)
-either way. While another view of the same process runs the app too, the call rejects on iOS and Android with
-`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, and the package runs from the app's next start. With the updater enabled, a
-missing package gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`: call `downloadPackage()` first.
+either way. While another view of the same process runs the app too, or loaded it and has yet to show it, the call
+rejects on iOS and Android with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, and the package runs from the app's next start.
+With the updater enabled, a missing package gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`: call `downloadPackage()` first.
 
 ### runningPackage
 
@@ -339,10 +339,11 @@ development runs, where `packages` is `false`.
 
 The app runs the newest package that verifies and is newer than the build it shipped with. The first run of a new
 package is a trial: once it has run 10 seconds past its first frame, or the user quits it, it becomes the installed
-package. If it fails to start or its VM stops, or the app crashes before, the app goes back to the package it ran
-before (or the code it shipped with) and deletes the new one. A package runs as the installed app: its id, URL
-schemes and update source, and at most the capabilities the installed app declares. An app update with a newer build
-replaces the packages of older builds.
+package. If it fails to start or its VM stops, or the app crashes before, the app goes back to the package it ran before
+(or the code it shipped with) and deletes the new one. So it does when the user quits and the app's code, a `quit`
+listener for example, blocks for more than 200 ms and has to be cut off; one that awaits a promise does not count
+against it. A package runs as the installed app: its id, URL schemes and update source, and at most the capabilities the
+installed app declares. An app update with a newer build replaces the packages of older builds.
 
 ```tsx
 import { checkForPackage, downloadPackage, restartToPackage } from "nsh/updater";
