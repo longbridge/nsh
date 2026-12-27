@@ -448,6 +448,14 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
                 "</g>".repeat(900)
             ),
         ),
+        (
+            "many elements in one with a long class",
+            format!(
+                "<style>.x&gt;a{{fill:red}}</style><g class='{}y'>{}</g>",
+                " ".repeat(200_000),
+                "<a/>".repeat(60_000)
+            ),
+        ),
         ("long names that differ at the end", {
             let name = "a".repeat(100_000);
             let uses = |id: &str| format!("<use href='#{id}'/>").repeat(100);
