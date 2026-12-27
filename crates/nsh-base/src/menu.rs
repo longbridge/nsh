@@ -145,9 +145,6 @@ struct MenuContext {
     sheet: bool,
     /// Sheet: the submenus shown, innermost last.
     path: Signal<Vec<u32>>,
-    /// Sheet: the rows of [`MenuList`]s whose submenu was opened, which the
-    /// sheet places outside of their list.
-    lifted: Signal<Vec<Lifted>>,
     /// The submenu the items under this context are in (0: the menu).
     level: u32,
     /// Desktops: the submenu of this level that is open, of the ones that
@@ -598,26 +595,38 @@ impl Rows {
 struct MenuRow {
     rows: Rc<Rows>,
     index: usize,
+}
+
+/// The rows of a sheet's [`MenuList`]s whose submenu was opened, which the
+/// sheet places outside of their list. Provided in a sheet only, as
+/// [`RowAgain`] is: an item of a popup copies neither.
+#[derive(Clone, Copy)]
+struct LiftedRows(Signal<Vec<Lifted>>);
+
+/// What a sheet places a list's row again with ([`Lifted`]).
+#[derive(Clone)]
+struct RowAgain {
     render: Renderer<MenuListEntry>,
     /// The run that made the row in its cell.
     cell: Owner,
+}
+
+/// What `render` draws for row `index`. Placed twice (see [`Lifted`])
+/// `render_item` runs once: the two share what it made, not what a component
+/// in it makes.
+fn row_content(render: &Renderer<MenuListEntry>, index: usize) -> Rendered {
+    render.render(
+        index.to_string(),
+        MenuListEntry {
+            index: index as u32,
+        },
+    )
 }
 
 impl MenuRow {
     /// Its list is among the items of `menu`'s level.
     fn is_in(&self, menu: &MenuContext) -> bool {
         self.rows.level == menu.level && self.rows.path == Some(menu.path)
-    }
-
-    /// The row's content. Placed twice (see [`Lifted`]) `render_item` runs
-    /// once: the two share what it made, not what a component in it makes.
-    fn content(&self) -> Rendered {
-        self.render.render(
-            self.index.to_string(),
-            MenuListEntry {
-                index: self.index as u32,
-            },
-        )
     }
 }
 
@@ -634,6 +643,7 @@ struct Lifted {
     /// The `Submenu` in the list.
     of: u32,
     row: MenuRow,
+    again: RowAgain,
     /// A press on the trigger opened it, not asked for yet.
     pressed: Rc<Cell<bool>>,
 }
@@ -664,9 +674,9 @@ impl Lifted {
                 let l = l.get_untracked();
                 dynamic(move || {
                     // As in its cell, whatever is provided on the way there.
-                    l.row.cell.__provide_context_here();
+                    l.again.cell.__provide_context_here();
                     provide_context(l.clone());
-                    l.row.content()
+                    row_content(&l.again.render, l.row.index)
                 })
             },
         )
@@ -1318,7 +1328,7 @@ impl Items {
         let key = self.next.get() + 1;
         self.next.set(key);
         let row = use_context::<MenuRow>().filter(|r| r.rows.level == level);
-        if let Some(MenuRow { rows, index, .. }) = row {
+        if let Some(MenuRow { rows, index }) = row {
             rows.items.borrow_mut().push(RowItem {
                 key,
                 index,
@@ -2031,11 +2041,13 @@ fn surface(
             }
         });
     }
+    if sheet {
+        provide_context(LiftedRows(lifted));
+    }
     provide_context(MenuContext {
         close,
         sheet,
         path,
-        lifted,
         level: 0,
         open_sub,
         open: computed(move || open.get()),
@@ -3792,6 +3804,7 @@ pub fn MenuList(props: MenuListProps, cx: Scope<NoEvent>) -> impl IntoElement {
     let menu = use_context::<MenuContext>();
     let list = element_ref();
     let count = props.count;
+    let in_sheet = menu.as_ref().is_some_and(|m| m.sheet);
     let rows = Rc::new(Rows {
         list,
         count,
@@ -3823,14 +3836,17 @@ pub fn MenuList(props: MenuListProps, cx: Scope<NoEvent>) -> impl IntoElement {
             dynamic(move || {
                 let index = at.index();
                 let render = render.get()?;
-                let row = MenuRow {
+                if in_sheet {
+                    provide_context(RowAgain {
+                        render: render.clone(),
+                        cell: Owner::current(),
+                    });
+                }
+                provide_context(MenuRow {
                     rows: rows.clone(),
                     index,
-                    render,
-                    cell: Owner::current(),
-                };
-                provide_context(row.clone());
-                Some(row.content())
+                });
+                Some(row_content(&render, index))
             })
         },
     )
@@ -3855,7 +3871,12 @@ pub fn MenuList(props: MenuListProps, cx: Scope<NoEvent>) -> impl IntoElement {
 /// A `Submenu` in a sheet's [`MenuList`]: the row's trigger, which has the
 /// sheet place the row outside of the list ([`Lifted`]), as the app's `open`
 /// does.
-fn list_submenu(menu: MenuContext, row: MenuRow, props: SubmenuProps) -> AnyElement {
+fn list_submenu(
+    menu: MenuContext,
+    LiftedRows(lifted): LiftedRows,
+    (row, again): (MenuRow, RowAgain),
+    props: SubmenuProps,
+) -> AnyElement {
     let next = menu.next;
     let new_id = move || {
         next.with(|n| {
@@ -3863,12 +3884,13 @@ fn list_submenu(menu: MenuContext, row: MenuRow, props: SubmenuProps) -> AnyElem
             *n
         })
     };
-    let (id, lifted) = (new_id(), menu.lifted);
+    let id = new_id();
     let lift = move |pressed: bool| {
         let row = Lifted {
             key: new_id(),
             of: id,
             row: row.clone(),
+            again: again.clone(),
             pressed: Rc::new(Cell::new(pressed)),
         };
         lifted.update(|l| {
@@ -3976,15 +3998,19 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
     };
     // A row of a sheet's list, placed outside of it to open; in the list it
     // is only the trigger.
-    let lifted = match menu.sheet {
-        true => use_context::<Lifted>().filter(|l| l.row.is_in(&menu)),
-        false => None,
+    let (rows, lifted) = match menu.sheet {
+        true => (
+            use_context::<LiftedRows>(),
+            use_context::<Lifted>().filter(|l| l.row.is_in(&menu)),
+        ),
+        false => (None, None),
     };
-    if menu.sheet
-        && lifted.is_none()
+    if lifted.is_none()
+        && let Some(rows) = rows
         && let Some(row) = use_context::<MenuRow>().filter(|r| r.is_in(&menu))
+        && let Some(again) = use_context::<RowAgain>()
     {
-        return list_submenu(menu, row, props);
+        return list_submenu(menu, rows, (row, again), props);
     }
     let id = menu.next.with(|n| {
         *n += 1;
@@ -4155,7 +4181,7 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         };
         // A list's row, placed outside of the list to open: no trigger.
         let is_lifted = lifted.is_some();
-        if let Some(Lifted { of, pressed, .. }) = lifted {
+        if let (Some(Lifted { of, pressed, .. }), Some(LiftedRows(rows))) = (lifted, rows) {
             let was = stored(false);
             effect(move || {
                 let on = path.with(|p| p.contains(&id));
@@ -4164,7 +4190,7 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
                         request(true, OpenChangeReason::TriggerPress);
                     }
                     if was.replace(on) && !on {
-                        Lifted::remove(menu.lifted, of);
+                        Lifted::remove(rows, of);
                     }
                 });
             });
