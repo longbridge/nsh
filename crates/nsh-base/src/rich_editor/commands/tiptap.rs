@@ -1025,34 +1025,60 @@ fn lift_out_of_lists(item_ty: NodeType) -> BoxCommand {
         let Some(dispatch) = dispatch else {
             return true;
         };
-        // Textblocks by their index in the document: lifting keeps their
-        // order and count.
+        // Where the text of each textblock starts and ends. They are known by
+        // their index: lifting keeps their order and count.
         let textblocks = |doc: &Node| {
-            let mut starts = Vec::new();
+            let mut blocks = Vec::new();
             doc.descendants(&mut |node, pos, _, _| {
                 if node.is_textblock() {
-                    starts.push(pos + 1);
+                    blocks.push((pos + 1, pos + 1 + node.content().size()));
                     return false;
                 }
                 true
             });
-            starts
+            blocks
         };
         let selection = state.selection();
-        let place = |pos: usize, starts: &[usize]| {
-            let i = starts.partition_point(|&s| s <= pos).saturating_sub(1);
-            (i, pos - starts.get(i).copied().unwrap_or(0))
+        let blocks = textblocks(state.doc());
+        // The blocks the selection touches. An item selected as a node starts
+        // before its first block and ends after its last.
+        let first = blocks.partition_point(|&(_, end)| end < selection.from());
+        let after = blocks.partition_point(|&(start, _)| start <= selection.to());
+        let place = |pos: usize| {
+            let i = blocks.partition_point(|&(start, _)| start <= pos);
+            let i = i.saturating_sub(1).max(first).min(after - 1);
+            let (start, end) = blocks[i];
+            (i, pos.clamp(start, end) - start)
         };
-        let starts = textblocks(state.doc());
-        let (first, _) = place(selection.from(), &starts);
-        let (last, _) = place(selection.to(), &starts);
-        let anchor = place(selection.anchor(), &starts);
-        let head = place(selection.head(), &starts);
         let mut whole = state.tr();
-        for index in first..=last {
-            // At most as many lifts as lists can nest.
-            for _ in 0..64 {
-                let Some(&start) = textblocks(whole.doc()).get(index) else {
+        // Lifts the item around `from..to` once; none when a step fails.
+        let lift_once = |whole: &mut Transaction, from: usize, to: usize| {
+            let mut lifted = Transform::new(whole.doc().clone());
+            if !lift_list_item_at(&mut lifted, &item_ty, from, to) {
+                return Some(false);
+            }
+            for step in lifted.steps {
+                whole.step(step).ok()?;
+            }
+            Some(true)
+        };
+        // At most as many lifts as lists can nest.
+        const LIFTS: usize = 64;
+        if first >= after {
+            // A rule or an image: it has no text to go by.
+            for _ in 0..LIFTS {
+                let from = whole.mapping.map(selection.from(), 1);
+                let to = whole.mapping.map(selection.to(), -1).max(from);
+                match lift_once(&mut whole, from, to) {
+                    Some(true) => {}
+                    Some(false) => break,
+                    None => return false,
+                }
+            }
+        }
+        for index in first..after {
+            for _ in 0..LIFTS {
+                let Some(&(start, _)) = textblocks(whole.doc()).get(index) else {
                     break;
                 };
                 let in_item = whole
@@ -1062,14 +1088,10 @@ fn lift_out_of_lists(item_ty: NodeType) -> BoxCommand {
                 if !in_item {
                     break;
                 }
-                let mut lifted = Transform::new(whole.doc().clone());
-                if !lift_list_item_at(&mut lifted, &item_ty, start, start) {
-                    break;
-                }
-                for step in lifted.steps {
-                    if whole.step(step).is_err() {
-                        return false;
-                    }
+                match lift_once(&mut whole, start, start) {
+                    Some(true) => {}
+                    Some(false) => break,
+                    None => return false,
                 }
             }
         }
@@ -1080,15 +1102,18 @@ fn lift_out_of_lists(item_ty: NodeType) -> BoxCommand {
                 break;
             }
         }
-        let starts = textblocks(whole.doc());
-        let at = |(i, offset): (usize, usize)| starts.get(i).map(|s| s + offset);
-        if let (Some(anchor), Some(head)) = (at(anchor), at(head)) {
-            let size = whole.doc().content().size();
-            whole.set_selection(TextSelection::create(
-                whole.doc(),
-                anchor.min(size),
-                Some(head.min(size)),
-            ));
+        if first < after {
+            let (anchor, head) = (place(selection.anchor()), place(selection.head()));
+            let blocks = textblocks(whole.doc());
+            let at = |(i, offset): (usize, usize)| blocks.get(i).map(|(start, _)| start + offset);
+            if let (Some(anchor), Some(head)) = (at(anchor), at(head)) {
+                let size = whole.doc().content().size();
+                whole.set_selection(TextSelection::create(
+                    whole.doc(),
+                    anchor.min(size),
+                    Some(head.min(size)),
+                ));
+            }
         }
         dispatch(whole);
         true
@@ -1425,6 +1450,73 @@ mod tests {
     }
 
     #[test]
+    fn toggle_list_lifts_only_the_item_selected_as_a_node() {
+        let s = schema();
+        let (bullet, _, item) = list_names(&s);
+        let doc = n(&s, "doc", vec![list(&s, &bullet, &item, &["ab", "c", "d"])]);
+        let toggle = toggle_list(bullet.clone(), item.clone(), false, Attrs::new());
+        let toggled = |pos: usize| {
+            let mut tr = state(doc.clone(), 3, 3).tr();
+            tr.set_selection(NodeSelection::create(&doc, pos));
+            let selected = state(doc.clone(), 3, 3).apply(tr).unwrap();
+            let after = apply(&selected, toggle.as_ref()).unwrap();
+            let blocks: Vec<String> = (0..after.doc().child_count())
+                .map(|i| {
+                    let block = after.doc().child(i);
+                    format!("{}:{}", block.ty().name(), block.text_content())
+                })
+                .collect();
+            let (from, to) = (after.selection().from(), after.selection().to());
+            let text = after.doc().text_between(from, to, None, None);
+            (blocks.join(" "), text)
+        };
+        // The items are at 1, 7 and 12. The selection stays on the item's text.
+        assert_eq!(
+            toggled(1),
+            ("paragraph:ab bulletList:cd".into(), "ab".into())
+        );
+        assert_eq!(
+            toggled(7),
+            ("bulletList:ab paragraph:c bulletList:d".into(), "c".into())
+        );
+        assert_eq!(
+            toggled(12),
+            ("bulletList:abc paragraph:d".into(), "d".into())
+        );
+    }
+
+    #[test]
+    fn toggle_list_lifts_a_selected_leaf_out_of_every_list() {
+        let s = schema();
+        let (bullet, _, item) = list_names(&s);
+        let ul = |items: Vec<Node>| bullet.create(None, Fragment::from(items), vec![]).unwrap();
+        let li = |blocks: Vec<Node>| item.create(None, Fragment::from(blocks), vec![]).unwrap();
+        let rule = named(&s, &["horizontalRule"])
+            .create(None, Fragment::empty(), vec![])
+            .unwrap();
+        let inner = ul(vec![li(vec![p(&s, "a"), rule.clone()])]);
+        let doc = n(&s, "doc", vec![ul(vec![li(vec![p(&s, "x"), inner])])]);
+        // ul 0, li 1, p 2, ul 5, li 6, p 7, rule 10.
+        assert_eq!(doc.node_at(10).unwrap().ty(), rule.ty());
+        let mut tr = state(doc.clone(), 3, 3).tr();
+        tr.set_selection(NodeSelection::create(&doc, 10));
+        let selected = state(doc, 3, 3).apply(tr).unwrap();
+        let toggle = toggle_list(bullet.clone(), item.clone(), false, Attrs::new());
+        let after = apply(&selected, toggle.as_ref()).unwrap();
+        let first = ul(vec![li(vec![p(&s, "x")])]);
+        assert_eq!(
+            after.doc().to_string(),
+            n(&s, "doc", vec![first, p(&s, "a"), rule.clone()]).to_string()
+        );
+        let at = after.selection().from();
+        assert_eq!(after.doc().node_at(at).unwrap().ty(), rule.ty());
+        assert!(
+            after.selection().as_node().is_some(),
+            "the rule stays selected"
+        );
+    }
+
+    #[test]
     fn toggle_list_converts_every_level_of_a_nested_list() {
         let s = schema();
         let (bullet, ordered, item) = list_names(&s);
@@ -1524,6 +1616,34 @@ mod tests {
         let joined = apply(&state(doc, 8, 8), toggle.as_ref()).unwrap();
         assert_eq!(joined.doc().child_count(), 1);
         assert_eq!(joined.doc().child(0).child_count(), 3);
+    }
+
+    #[test]
+    fn toggle_list_off_stops_at_items_directly_in_the_document() {
+        let s = crate::rich_editor::model::SchemaSpec::from_json(&json!({
+            "nodes": [
+                ["doc", {"content": "item+"}],
+                ["list", {"content": "item+"}],
+                ["item", {"content": "paragraph list?"}],
+                ["paragraph", {"content": "text*"}],
+                ["text", {}]
+            ]
+        }))
+        .unwrap();
+        let (list, item) = (s.node_type("list").unwrap(), s.node_type("item").unwrap());
+        let nested = n(&s, "list", vec![n(&s, "item", vec![p(&s, "b")])]);
+        let doc = n(&s, "doc", vec![n(&s, "item", vec![p(&s, "a"), nested])]);
+        let toggle = toggle_list(list, item, false, Attrs::new());
+        let out = apply(&state(doc, 7, 7), toggle.as_ref()).unwrap();
+        let expected = n(
+            &s,
+            "doc",
+            vec![
+                n(&s, "item", vec![p(&s, "a")]),
+                n(&s, "item", vec![p(&s, "b")]),
+            ],
+        );
+        assert!(out.doc().eq(&expected), "{:?}", out.doc().to_json());
     }
 
     #[test]
@@ -1754,5 +1874,16 @@ mod tests {
         let out = apply(&state(doc.clone(), 8, 8), join_item_backward().as_ref()).unwrap();
         assert_eq!(out.doc().child(0).child_count(), 1);
         assert!(apply(&state(doc, 3, 3), join_item_backward().as_ref()).is_none());
+    }
+
+    #[test]
+    fn cut_refuses_an_inverted_range() {
+        let s = schema();
+        let st = state(n(&s, "doc", vec![p(&s, "hello"), p(&s, "cd")]), 1, 1);
+        for (from, to) in [(5, 2), (8, 1), (7, 0)] {
+            let mut dispatched = false;
+            assert!(!cut(from, to, 9)(&st, Some(&mut |_| dispatched = true)));
+            assert!(!dispatched);
+        }
     }
 }

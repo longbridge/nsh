@@ -270,6 +270,22 @@ impl App {
         }
     }
 
+    /// What the app may reach: a JS app its policy's grant, a Rust app what
+    /// its root declares (`nsh.json` `capabilities`); either without a
+    /// declaration what an app without one reaches. The engine and the
+    /// platforms' web views and image loads all check this one.
+    #[doc(hidden)]
+    pub fn access(&self) -> Access {
+        match self {
+            App::Rust(root) => Policy {
+                declared: root.capabilities_ref().cloned(),
+                ..Policy::default()
+            }
+            .access(),
+            App::Js(bundle) => bundle.policy.access(),
+        }
+    }
+
     /// The main window's launch options (`nsh.json` `"window"`): a JS app's
     /// bundle's ([`Bundle::main_window`]), a Rust app's root's
     /// ([`nsh_core::element::Root::main_window`]). Runners open the main
@@ -361,9 +377,11 @@ pub struct Bundle {
     pub package: Option<Arc<PackageInfo>>,
     /// The update configuration `nsh/updater` reads (`nsh-updater.json`,
     /// as `nsh package` wrote it), from the installed app's own resources;
-    /// `None`: the file among the app's assets, if any. A packaged app
-    /// running a newer package of its code sets the shipped one
-    /// (`updates::launch`).
+    /// `None`: the file among the app's assets, if any, except for a signed
+    /// package ([`Bundle::package`]), whose assets are not the installed
+    /// app's; empty: none, whatever the assets hold (code a host loads from
+    /// outside its own resources). A packaged app running a newer package
+    /// of its code sets the shipped one (`updates::launch`).
     pub updater_config: Option<Arc<[u8]>>,
     /// Told how the app fares, while it has not proved it runs: a package
     /// of a packaged app's code running for the first time
@@ -1372,9 +1390,14 @@ const _: () = assert!(
 impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     fn config(&self) -> Option<Vec<u8>> {
         if let Some(config) = &self.config {
-            return Some(config.to_vec());
+            return (!config.is_empty()).then(|| config.to_vec());
         }
-        // Only a package has it; a dev server answers nothing for it.
+        // A package the host opened itself is not the installed app: it has
+        // nothing to update, whatever its assets hold.
+        if self.running.is_some() {
+            return None;
+        }
+        // Only a packaged app has it; a dev server answers nothing for it.
         self.assets.as_ref()?.read("asset:/nsh-updater.json").ok()
     }
 
@@ -3096,6 +3119,30 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
     }
+
+    /// Stops the app while the headless host keeps its final state for
+    /// inspection. Test harness plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __quit(&mut self) {
+        // A batch can ask to quit in the turn that registered a listener,
+        // before the engine thread has published its listener flag.
+        self.shutdown(true);
+    }
+
+    fn shutdown(&mut self, wait_for_listeners: bool) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if wait_for_listeners {
+            self.host.request_shutdown(&self.control.tx);
+            let deadline = Instant::now() + QUIT_TIMEOUT + QUIT_GRACE;
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.host.shutdown(&self.control.tx, &self.stop);
+        let _ = thread.join();
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3104,22 +3151,10 @@ impl Drop for Engine {
         // Dropped on the platform's main thread: a script still running is
         // aborted rather than waited for, after the app's quit listeners
         // had their time (GPUI's shutdown waits for its quit observers so).
-        if self
-            .quit_listeners
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            self.host.request_shutdown(&self.control.tx);
-            let deadline = Instant::now() + QUIT_TIMEOUT + QUIT_GRACE;
-            while self.thread.as_ref().is_some_and(|t| !t.is_finished())
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        self.host.shutdown(&self.control.tx, &self.stop);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown(
+            self.quit_listeners
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
     }
 }
 
@@ -3628,7 +3663,7 @@ struct LaunchResources {
 
 impl LaunchResources {
     fn open(config: &EngineConfig) -> Self {
-        let access = Arc::new(app_access(&config.app));
+        let access = Arc::new(config.app.access());
         let bundle_paths = match &config.app {
             App::Js(bundle) => Some(bundle_system_paths(config, bundle)),
             App::Rust(_) => None,
@@ -7439,20 +7474,6 @@ fn release_spare_ops(ops: &mut Vec<Op>) {
     }
 }
 
-/// What `app` may reach: a JS app its policy's grant, a Rust app what its
-/// root declares (`nsh.json` `capabilities`); either without a declaration
-/// what an app without one reaches.
-fn app_access(app: &App) -> Access {
-    match app {
-        App::Js(bundle) => bundle.policy.access(),
-        App::Rust(root) => Policy {
-            declared: root.capabilities_ref().cloned(),
-            ..Policy::default()
-        }
-        .access(),
-    }
-}
-
 /// The roots local media files are read under, as `fs/promises` reads
 /// files (where the platform has a file system for apps: the native OSes).
 fn media_files_with(
@@ -7493,6 +7514,34 @@ fn media_files_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rust_app_reaches_what_its_root_declares() {
+        use nsh_core::{
+            access::{Access, Capabilities, WebMedia},
+            element::{IntoElement, Root, component, view},
+        };
+
+        #[component]
+        fn Empty() -> impl IntoElement {
+            view()
+        }
+        let app = |root| super::App::Rust(root);
+        // Without a declaration, what any app without one reaches.
+        assert_eq!(app(Root::of::<Empty>()).access(), Access::all());
+        let declared = Capabilities::from_json(&serde_json::json!({
+            "webview": { "hosts": ["example.com"], "media": ["camera"] }
+        }))
+        .unwrap();
+        let access = app(Root::of::<Empty>().capabilities(declared)).access();
+        assert!(access.allows_webview("https://example.com/"));
+        assert!(!access.allows_webview("https://example.org/"));
+        assert!(access.allows_web_media(WebMedia::Camera));
+        assert!(!access.allows_web_media(WebMedia::Microphone));
+        // One without `webview` shows none.
+        let access = app(Root::of::<Empty>().capabilities(Capabilities::default())).access();
+        assert!(!access.allows_webviews());
+    }
+
     #[test]
     fn desktop_launch_belongs_only_to_the_standalone_engine() {
         use nsh_core::element::desktop::launch;
@@ -8395,6 +8444,37 @@ mod updater_range_tests {
             events.push("unsatisfiable".into());
         }
         Ok((events, body))
+    }
+
+    #[test]
+    fn only_the_installed_app_names_its_updater_configuration() {
+        use nsh_core::runtime::UpdaterHost;
+        struct Own;
+        impl Assets for Own {
+            fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+                assert_eq!(uri, "asset:/nsh-updater.json");
+                Ok(b"assets".to_vec())
+            }
+        }
+        let (_, mut host) = host_with(|_| Vec::new());
+        host.assets = Some(Arc::new(Own));
+        assert_eq!(host.config().as_deref(), Some(&b"assets"[..]));
+        // Loaded from outside the host's resources: none.
+        host.config = Some(Arc::from(&b""[..]));
+        assert_eq!(host.config(), None);
+        // A package the host opened: none.
+        host.config = None;
+        host.running = Some(Arc::new(PackageInfo {
+            id: "com.example.mini".into(),
+            name: "Mini".into(),
+            version: "1.0.0".into(),
+            build: 1,
+            sha256: String::new(),
+        }));
+        assert_eq!(host.config(), None);
+        // A package of the installed app's code: the shipped one.
+        host.config = Some(Arc::from(&b"shipped"[..]));
+        assert_eq!(host.config().as_deref(), Some(&b"shipped"[..]));
     }
 
     #[test]

@@ -364,11 +364,12 @@ Writes a split bundle (`native-pipeline.md`, "Split bundles"): `bundle.js` / `.m
 package`, `publish`, the dev server) the bundle holds the whole app.
 
 Hosts serve a chunk the bundle does not hold through `MountSink::load_chunk` (`AppOptions::chunks` on macOS):
-`nsh-macos-host --bundle <path>` reads it from the bundle's directory, the packaged macOS runner from
-`NSH_CHUNK_DIR` (a writable directory an app fills with its own delivered modules — the bundle's resources are
-read-only). File reads run on a global dispatch queue and reply through the requesting engine's
-`EngineControl`, keeping AppKit responsive and replies tied to that engine across app reloads. Chunks always load
-as source: files can be replaced, so bytecode only comes from an app's signed resources (`Bundle::read`).
+`nsh-macos-host --bundle <path>` reads it from the bundle's directory, a debug build of the packaged macOS runner
+from `NSH_CHUNK_DIR`. A release build ignores the variable, as it does `NSH_APP_DIR`: `nsh package` puts the whole app
+in one bundle, and code delivered later comes as a signed package (`signed-packages.md`). File reads run on a global
+dispatch queue and reply through the requesting engine's `EngineControl`, keeping AppKit responsive and replies tied
+to that engine across app reloads. Chunks always load as source: files can be replaced, so bytecode only comes from
+an app's signed resources (`Bundle::read`).
 
 ## Headless runs
 
@@ -406,13 +407,18 @@ error, never a bare string, so adding a prefix cannot change what an existing se
 written `text:tapped: solo`. `Screen::resolve` lists the matches where a user would look first: the top modal (the last one
 presented, wherever it is in the tree, for presses, Tab and backs too), then the rest in tree
 order below the root (a scroll view's content in the order it is on screen, as the platforms' Tab and
-screen readers take it: a list's recycled cells are not in their rows' order in the tree), of a stack only its top screen, and only the views that show (`Screen::shown`, as Playwright's
-visibility): with an area (a `display: none` view has none), outside `visibility: hidden` (`ViewStyle::hidden`), not
+screen readers take it: a list's recycled cells are not in their rows' order in the tree), of a stack only its top screen, and only the views that show
+(`Screen::shown`): with an area (a `display: none` view has none), outside `visibility: hidden` (`ViewStyle::hidden`), not
 clipped away by `overflow: hidden`, a scroll view the user cannot scroll (`ScrollBehavior::enabled`) or the window
 (`Screen::set_viewport`: the headless viewport; on a host the platform's, which `Agent::sync_viewport` tells the model
 before each step). A scroll view the user can scroll shows all of its content (scrolling brings it in), a modal shows
-over the window wherever it is in the tree, header items and input accessories wherever the platform puts them;
-`opacity` and transforms aside. The spans of a text that take presses (`AttributedText::links`: a nested
+over the window wherever it is in the tree, header items and input accessories wherever the platform puts them.
+For selectors and `texts()`, `Screen::shown` checks each box and clip after applying the view's and its ancestors'
+transforms (`Geometry::Drawn`), regardless of `opacity`. It keeps the matrices on the current path and projects the
+four corners as `drawn_bounds_in_root` does. The start of scrollable content is measured along the scroll view's own
+axis. Tab and keyboard focus use the same walk without transforms (`Geometry::Layout`), as the desktops do: a
+drawer translated off screen keeps its Tab stops and a focused view in it still takes keys.
+The spans of a text that take presses (`AttributedText::links`: a nested
 `<Text onPress>`, a `TextView`'s links) are views of the model too (`Screen::set_spans`), inside their text view (or
 the span around them), found by their characters (`text:`, a bare string) and pressed as the platform presses them:
 the events go to the span's node; they are not texts of their own (`texts()` lists the text view's).
@@ -449,7 +455,9 @@ views that report it:
   test, and each view takes a pointer in its `hitSlop` too, cut where a view around it clips
   (`nsh_core::input::hit_area`, the desktops' own rule); presses of one view within 500 ms count up
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
-  `Headless::press_with` places it headless;
+  `Headless::press_with` places it headless. On Windows the pointer gives the keyboard focus to the nearest
+  stop at the hit before `PressDown` (`Screen::windows_press_focus`), unless the hit is in a
+  `focusable={false}` view. In a terminal the stop under the press takes the focus (`Screen::stop_around`);
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
   `delayLongPress` (500 ms) `LongPress`, and `PressOut` once the finger lifted, at the match's center as `press` does. The finger either
   step sends to the views listening to touches (`Headless::send_touch`) counts its `timestamp` from when it went down,
@@ -526,8 +534,10 @@ views that report it:
   The agent owns the held endpoint, and a following drag or close releases it.
 - `hold_keys` (`headless/keyboard.rs`, `app.keyboard.down` / `up`): the modifiers held, which `press_payload` and
   hover events carry; a drag's press is a full press payload (its start in the pressed view), and the mouse's drag
-  presses at once even in a scroll view. On Linux the agent holds them for its simulated
-  pointer (`input::hold`); other real targets refuse.
+  presses at once even in a scroll view. Headless, the focused view hears each modifier's `KeyDown` or `KeyUp`
+  with the modifiers held after that change. A modifier alone has no shortcut stroke, so only `KeyCapture::All`
+  captures it. Linux and Windows hold the modifiers for the simulated pointer; Linux with XTest also sends the
+  keys (`docs/dev/linux.md`). Other real targets refuse.
 - `press_key` (`headless/keyboard.rs`, `app.keyboard.press`): the keystroke as `nsh`'s `keymap` parses it for the
   environment's OS; on every environment (a hardware keyboard: phones and tablets have one too) the root's keymap
   (`MountItem::Keymap`, `Screen::keymap`) finds the binding that fires where the focus is, among the focused
@@ -552,7 +562,7 @@ views that report it:
   `Headless::modals_closed`; there a view a batch hides, `visibility: hidden` or `display: none` on it or around it,
   gives the focus up, `Headless::leave_hidden_views`), telling the
   views `Blur` / `Focus` and the view its `FOCUSED` state, and Return or Space presses the view it is on when it takes
-  presses (a press of the pointer takes it off; on such a view they reach only the focus' own bindings in the keymap
+  presses (on such a view they reach only the focus' own bindings in the keymap
   above, `Keymap::find_at`, and the application menu not at all), and on the web and Linux Shift+F10 raises `ContextMenu` with no pointer on
   the nearest view around it that listens (`pointerType: null`, at its bottom-start corner); else the focused input takes a character, Backspace or the return key, and
   on the desktops, the web and in a terminal Escape, which it reports (`KeyPress`) and which leaves it (`Blur`), as their
@@ -562,6 +572,10 @@ views that report it:
   of its JS condition), `next_frame` (on a manual clock: one frame of the clock, `wait_frame`, then a moment for a
   batch; what `waitUntil` waits for between calls there until the frames' time reaches its timeout), `idle`
   (until quiet for a while).
+
+On `DesktopCommand::Quit` the headless desktop stops the engine after applying the batch, not when the test
+drops the app. `Engine::__quit` gives the app's quit listeners the same time as on shutdown. The test keeps
+the window model and the storage, so it can check `app.quit()` and read what the listeners saved with `app.storage()`.
 
 A step first applies the batches that came since the last one (they belong to it), then, on the system's clock, has
 the engine run what the step sent (`EngineControl::flush`, again while the batches applied send more back:
@@ -922,7 +936,9 @@ batch applied to a `Screen` once more on the main thread, in development hosts o
 
 The host's side is `nsh_testing::agent` (feature `agent`: no QuickJS, no network; the dev hosts link it). Its
 `Model` keeps the headless driver's `Screen`, fed every batch the surface applied and every error the app reported,
-so selectors resolve the same everywhere; the `Agent` takes each step on a thread of its own: it resolves the
+so selectors use the same rules. Headless, `Animator::show` also gives the model the current values of transforms
+driven by `Animated`. With `--target` the platform runs the animations and the model receives no per-frame values:
+it uses layout for those entries and still applies the other transforms. The `Agent` takes each step on a thread of its own: it resolves the
 selector on the model, scrolls the view into view when it is not (the innermost scroll view around it, inside the modal it is in, that
 hides it and can still move it, a gesture at a time: one already at the end a gesture would move it towards,
 `Native::scroll_room`, is not dragged past it, where a pull to refresh starts or a page sheet closes; a view under
@@ -987,7 +1003,9 @@ clock that moves with frames (`Clock::moves_with_frames`) is the display's pace 
 platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60 s) before it runs, and while the
 engine moves it (`Driver::advance` with `frames`) the frames the app waits for run on the way, a frame apart, as a
 headless display's do; the platform's own animations run in real time, as do stubbed responses' delays (the test's
-side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's waits move it no more, and settling does not wait for the animations, which stand: on Windows, Linux and macOS
+side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's gestures
+still move it along by the time they take (`Agent::play`), its waits move it no more, and settling does not wait for
+the animations, which stand: on Windows, Linux and macOS
 the surface times them by the engine's clock meanwhile (`Surface::clock`; Linux and macOS leave image fades and
 animated images on real time, macOS's being Core Animation's own; macOS's real-time timers, a scroll offset's commit
 and the pointer's repick, keep real time too), and lets them go on from where they stood once
@@ -1396,13 +1414,15 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
 - `fetch.rs`: versions and installation in `~/.nsh/nshms` (`nsh_bundler::nshm::installed_dir`, `NSH_HOME`). crates.io
   through its sparse index and `static.crates.io` downloads, checked against the index's sha256; Git through one bare
   clone per repository (`.git/<host>/<path>`), versions from semver tags, installed with `git archive`. Each version
-  goes to its own directory (`<crate>/<version>`, `<host>/<path>/<version>` or `/<commit12>`), written to a sibling
-  and renamed, never changed once there.
+  goes to its own directory (`<crate>/<version>`, `<host>/<path>/<commit>`), written to a sibling and renamed, never
+  changed once there. The directory of a Git nshm is its whole commit, so the one a build reads is the one `nsh.lock`
+  pins without a second record to compare. `repo_dir` gives two repositories two directories: `<host>/<path>` for an
+  `https` address whose host and path are plain names, `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made again.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
-  backtracking out of dead ends. A locked Git commit that no version tag named installs again by its commit, as the
-  search installed it, not by the version its `nsh.json` says (other commits say it too); the lock's `dir` counts
-  only while it is that directory (`Locked::candidate`, `fetch::installs_at`). The app's entry decides a package's
+  backtracking out of dead ends. A locked Git nshm installs by its commit, whatever named it then; the lock's `dir` counts
+  only while it is that commit's directory (`Locked::candidate`, `fetch::installs_at`), so a lock of an earlier nsh,
+  which installed by version, has its `dir` rewritten once. The app's entry decides a package's
   origin; two nshm naming different origins
   without one is an error. Published nshm cannot depend on directories. It also rejects two packages exporting one
   specifier or platform, and specifiers of NSH's own. `nsh.lock` v2 holds each package's version, source, commit,
