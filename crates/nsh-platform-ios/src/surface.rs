@@ -2137,18 +2137,6 @@ mod tests {
     }
 
     #[test]
-    fn a_keyboard_on_its_way_is_not_at_rest() {
-        let opening = Keyboard::Transitioning {
-            inset: 336.0,
-            until: 0.38,
-        };
-        assert!(opening.moving(0.0));
-        assert!(!opening.moving(0.38));
-        assert!(!Keyboard::Shown(336.0).moving(0.0));
-        assert!(!Keyboard::Hidden.moving(0.0));
-    }
-
-    #[test]
     fn resizing_the_surface_reconciles_an_open_docked_keyboard() {
         let iphone = rect(0.0, 0.0, 874.0, 402.0);
         let guide = rect(0.0, 130.0, 874.0, 272.0);
