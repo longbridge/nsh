@@ -1685,6 +1685,47 @@ pub(crate) fn release(surface: &Rc<Surface>, id: NodeId) {
     nav.restore_focus(surface, &host, window, restore);
 }
 
+/// Root `root` opened in a window of its own: the modals presented for it
+/// earlier in the batch (a dialog open from the first render is inserted
+/// before the command that opens the window holding it) went to the
+/// surface's root, which may never show; they move into the window's,
+/// where they are sized next and shown at the end of the batch. The focus
+/// they took over there goes back.
+pub(crate) fn window_opened(surface: &Rc<Surface>, root: &NshView) {
+    let mut nav = surface.nav.borrow_mut();
+    let window = root.id();
+    let waiting: Vec<NodeId> = nav
+        .order
+        .iter()
+        .copied()
+        .filter(|id| {
+            nav.modals
+                .get(id)
+                .is_some_and(|m| m.config.window == window)
+        })
+        .collect();
+    if waiting.is_empty() {
+        return;
+    }
+    let mut restores = Vec::new();
+    for id in waiting {
+        let Some(m) = nav.modals.get_mut(&id) else {
+            continue;
+        };
+        let Some(view) = &m.view else { continue };
+        if view.parent().is_some() {
+            drop_focus(view);
+            view.unparent();
+        }
+        view.insert_before(root, None::<&gtk::Widget>);
+        restores.extend(m.restore.take().and_then(|w| w.upgrade()));
+    }
+    nav.scope_focus(surface);
+    for restore in restores {
+        nav.restore_focus(surface, &surface.root, ROOT_ID, Some(restore));
+    }
+}
+
 /// The enclosing [`NshView`] of `widget` inside `host` (`None` if detached or
 /// at `host` itself).
 fn enclosing_view(widget: &gtk::Widget, host: &NshView) -> Option<NshView> {

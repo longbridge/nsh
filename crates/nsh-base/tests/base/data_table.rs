@@ -3926,3 +3926,127 @@ fn a_load_that_fails_is_not_repeated() {
         app.screen().texts()
     );
 }
+
+/// A table whose `selection` the app gives before its rows have loaded.
+#[component]
+fn SelectionBeforeRows() -> impl IntoElement {
+    let len = signal(0_usize);
+    let table = component_ref::<nsh_base::DataTable>();
+    let shown = signal(String::new());
+    let mut selection = DataTableSelection::default();
+    selection.row = Some(1);
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .row_selectable(true)
+                .columns(vec![column("symbol")])
+                .data(move || {
+                    let symbols = ["AAPL", "MSFT"].into_iter().take(len.get());
+                    DataTableRows::new(len.get()).texts("symbol", symbols)
+                })
+                .selection(Some(selection))
+                .component_ref(&table),
+        )
+        .child(view().on_press(move || len.set(2)).child(text("Load")))
+        .child(view().on_press(move || len.set(0)).child(text("Clear")))
+        .child(
+            view()
+                .on_press(move || {
+                    if let Some(api) = table.api::<DataTableApi>() {
+                        shown.set(format!("{:?}", api.selection().and_then(|s| s.row)));
+                    }
+                })
+                .child(text("Ask")),
+        )
+        .child(text(move || format!("Selected {}", shown.get())))
+}
+
+#[test]
+fn a_selection_given_before_the_rows_applies_once_they_load() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        SelectionBeforeRows,
+    >()));
+    app.press("Load").unwrap();
+    app.wait_for("MSFT").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+    // It comes back with the rows, selected again by a press or not.
+    app.press("text:MSFT").unwrap();
+    app.press("Clear").unwrap();
+    app.press("Load").unwrap();
+    app.wait_for("MSFT").unwrap();
+    app.press("Clear").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+    app.press("Load").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+    // The user's own selection is not replaced by it on the next load.
+    app.press("text:AAPL").unwrap();
+    app.press("Clear").unwrap();
+    app.press("Load").unwrap();
+    app.wait_for("MSFT").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+}
+
+/// A table whose `selection` names a column its first columns lack.
+#[component]
+fn SelectionBeforeColumns() -> impl IntoElement {
+    let columns = signal(vec![column("loading")]);
+    let table = component_ref::<nsh_base::DataTable>();
+    let shown = signal(String::new());
+    let mut selection = DataTableSelection::default();
+    selection.column = Some(1);
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .column_selectable(true)
+                .columns(columns)
+                .data(DataTableRows::new(1).texts("symbol", ["AAPL"]))
+                .selection(Some(selection))
+                .component_ref(&table),
+        )
+        .child(
+            view()
+                .on_press(move || columns.set(vec![column("symbol"), column("last")]))
+                .child(text("Load")),
+        )
+        .child(
+            view()
+                .on_press(move || columns.set(Vec::new()))
+                .child(text("Clear")),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    if let Some(api) = table.api::<DataTableApi>() {
+                        shown.set(format!("{:?}", api.selection().and_then(|s| s.column)));
+                    }
+                })
+                .child(text("Ask")),
+        )
+        .child(text(move || format!("Selected {}", shown.get())))
+}
+
+#[test]
+fn a_selection_given_before_its_column_applies_once_it_is_there() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        SelectionBeforeColumns,
+    >()));
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+    app.press("Load").unwrap();
+    app.wait_for("AAPL").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+    // And again after the columns were taken away.
+    app.press("Clear").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+    app.press("Load").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+}

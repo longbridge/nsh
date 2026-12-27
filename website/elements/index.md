@@ -187,7 +187,9 @@ the taps to the pressable view around it; inside scroll views a press-in waits a
 
 `PressEvent` is `{ position, pagePosition, modifiers, clickCount }`: where the pointer was in the view and in its root
 view (`Point`s), the modifier keys held when the press began and the consecutive clicks (2 for a double click). Where
-the platform reports no pointer, it is the view's origin with no keys and one click.
+the platform reports no pointer, it is the view's origin with no keys and a `clickCount` of 0. A long press a screen
+reader makes on Android is at the view's bottom-start corner, as `onContextMenu`'s without a pointer, so a menu placed
+there opens below the view.
 
 The style key `pointerEvents` (`.pointer_events(PointerEvents::BoxNone)` in Rust, the classes `pointer-events-*`)
 decides which touches the view and the views in it receive: `"none"` neither (a view inside that sets `"auto"` takes
@@ -787,7 +789,7 @@ of its own.
 | `measure()` | `measure()` | `ViewRef` | [Where the view is](../docs/touch-and-gestures.md#where-a-view-is-measure). |
 | `reveal({ vertical?, horizontal?, animated? })` | `reveal(options)` | `ViewRef` | [Scrolls the scroll views around the view](../docs/scrolling.md#revealing-a-view) so it shows. |
 | `setSelection(start, end?)` | `set_selection(start, end)` | `InputRef` | Selects `start..end` in UTF-16 units; a caret without `end`. |
-| `insertText(text)` | `insert_text(text)` | `InputRef` | Inserts `text` in place of the selection as the user's edit, one step of the undo history (iOS, macOS, Linux, the web, headless tests). |
+| `insertText(text)` | `insert_text(text)` | `InputRef` | Inserts `text` in place of the selection as the user's edit, one step of the undo history (iOS, macOS, Linux, Windows, Android, the web, headless tests). |
 | `scrollTo({ x?, y?, animated? })` | `scroll_to(point, animated)` | `ScrollRef`, `ListRef` | Scrolls to an offset. |
 | `zoomTo({ scale, x?, y?, animated? })` | `zoom_to(scale, center, animated)` | `ScrollRef` (a zoomable `<Scroll>`) | Zooms to `scale` around a content point. |
 | `scrollToOffset({ offset, animated? })` | `scroll_to_offset(offset, animated)` | `ListRef` | Scrolls to an offset along the list's axis. |

@@ -306,7 +306,8 @@ mount(()=>{
 
         class CorsHandler(http.server.SimpleHTTPRequestHandler):
             def end_headers(self):
-                self.send_header("Access-Control-Allow-Origin", page_origin)
+                # Any origin: a sandboxed page's is `null`.
+                self.send_header("Access-Control-Allow-Origin", "*")
                 super().end_headers()
 
         cdn = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
@@ -317,6 +318,10 @@ mount(()=>{
         # for a frame a second after it started, once the browser has judged its hidden realm.
         (root / "embed.html").write_text(
             f'<!doctype html><iframe src="{page_origin}/index.html" style="width:800px;height:600px"></iframe>')
+        # The same page with an opaque origin: the app runs in its document, without an import map.
+        (root / "sandbox.html").write_text(
+            f'<!doctype html><iframe sandbox="allow-scripts" src="http://127.0.0.1:{cdn.server_port}/index.html" '
+            'style="width:800px;height:600px"></iframe>')
         (root / "cdn-origin").write_text(f"http://127.0.0.1:{cdn.server_port}")
         (root / "frames.js").write_text(APP_SOURCE + '''
 setTimeout(()=>requestAnimationFrame(time=>parent.harness.events.push(`frame:${run}:${typeof time}`)),1000);
@@ -1165,6 +1170,21 @@ async def check_embedded_frames(page):
         await embedder.close()
 
 
+async def check_sandboxed_source(page):
+    embedder = await page.context.new_page()
+    try:
+        await embedder.goto(page.url.replace("/index.html", "/sandbox.html"))
+        frame = next(f for f in embedder.frames if f != embedder.main_frame)
+        await frame.wait_for_function("window.ready")
+        assert await frame.evaluate("self.origin") == "null"
+        # The app shares the page's window, whose parent is another origin's.
+        await start(frame, "sandboxed", APP_SOURCE.replace("parent.harness", "harness"), source=True)
+        assert await frame.locator("script[type=importmap]").count() == 0
+        await stopped(frame, ["sandboxed"])
+    finally:
+        await embedder.close()
+
+
 def lifecycle_cases():
     return [
         ("module", check_module, ()),
@@ -1191,6 +1211,7 @@ def lifecycle_cases():
                                                   code="throw 0;", expected_error="0"), ()),
         ("cleanup-failure", check_cleanup_failure, ()),
         ("embedded-frames", check_embedded_frames, ()),
+        ("sandboxed-source", check_sandboxed_source, ()),
     ]
 
 

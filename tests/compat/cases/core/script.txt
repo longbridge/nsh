@@ -99,6 +99,9 @@ tap id:case-core-gpu-view
 expect Over the scene
 frame id:scene 0 64 200 100
 frame id:label 10 10 180 17
+listens id:scene onError
+expect Scene unavailable
+expect No renderer event
 covers [nsh] gpuView
 # core-shader
 tap id:case-core-shader

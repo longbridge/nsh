@@ -1215,16 +1215,28 @@ impl Mounter {
 
     fn command(&mut self, surface: &Rc<Surface>, id: NodeId, command: &Command) {
         let view = self.views.get(&id);
+        if matches!(
+            command,
+            Command::Focus | Command::FocusInPlace | Command::Blur
+        ) {
+            crate::native::end_waiting_focus(surface, id, view, command);
+        }
         match command {
-            // An input edits; a pressable takes the keyboard focus as Tab
-            // gives it.
+            // An input edits; a web view hands the keyboard to its page; a
+            // pressable takes the keyboard focus as Tab gives it.
             Command::Focus => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if view.kind() == ViewKind::WebView => {
+                    crate::native::command(surface, view, command);
+                }
                 Some(view) if id != ROOT_ID => crate::input::focus_control(surface, view),
                 _ => {}
             },
             Command::FocusInPlace => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if view.kind() == ViewKind::WebView => {
+                    crate::native::command(surface, view, command);
+                }
                 Some(view) if id != ROOT_ID => crate::input::focus_control_in_place(surface, view),
                 _ => {}
             },

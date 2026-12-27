@@ -1016,6 +1016,12 @@ fn a_gpu_view_of_an_unknown_renderer_draws_nothing() {
                 id: 2,
                 prop: Prop::Component("test/missing".into()),
             },
+            // gpuView sets the renderer name before spreading the view props.
+            Op::Listen {
+                id: 2,
+                event: EventKind::Error,
+                enabled: true,
+            },
             Op::Insert {
                 parent: ROOT_ID,
                 child: 2,
@@ -1031,6 +1037,42 @@ fn a_gpu_view_of_an_unknown_renderer_draws_nothing() {
             ..
         }
     )));
+    assert!(matches!(
+        &js_events(&mut c)[..],
+        [(2, EventKind::Error, EventPayload::Error { message })] if message.contains("test/missing")
+    ));
+
+    let named = |name: &str| Op::SetProp {
+        id: 2,
+        prop: Prop::Component(name.into()),
+    };
+    c.apply(named("test/missing")).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::ComponentProp("exposure".into(), Some(serde_json::json!(2))),
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
+
+    // Replaced before commit: a working renderer supersedes the failure.
+    c.apply(named("test/other")).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::GpuRenderer(Some(crate::gpu::GpuSource::new(1_u8))),
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
+
+    c.apply(named("test/missing")).unwrap();
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 2,
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
 }
 
 /// An inline child view inside a wrapping text is mounted as a real subview
