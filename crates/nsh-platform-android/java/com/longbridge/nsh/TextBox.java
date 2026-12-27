@@ -341,6 +341,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
         return true;
     }
 
+    /** Not where an element around it says it ({@link Mounter#saidAround}). */
+    @Override
+    public boolean isImportantForAccessibility() {
+        return super.isImportantForAccessibility() && !mounter.saidAround(this);
+    }
+
     /** Screen readers read the text (unless a label replaces it). */
     @Override
     public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
@@ -666,12 +672,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
      * Tells accessibility services that the text is another, as `TextView.setText` does: they hold the node they read,
      * and TalkBack speaks a live region's change from this event alone. A label is read in the text's place, and
      * reports its own changes. In a list's cell that now shows another row no text changed, which a live region would
-     * speak: the cell has them read again ({@link Mounter#inCellShown}).
+     * speak: the cell has them read again ({@link Mounter#inCellShown}). One an element around it says ({@link
+     * Mounter#saidAround}) still reports: a live region may be around both.
      */
     private void reportText() {
         AccessibilityManager manager = mounter.host.accessibility();
         if (manager == null || !manager.isEnabled() || getContentDescription() != null || !isShown()
-                || !isImportantForAccessibility() || mounter.inCellShown(this)) return;
+                || !super.isImportantForAccessibility() || mounter.inCellShown(this)) return;
         if (getAccessibilityLiveRegion() != ACCESSIBILITY_LIVE_REGION_NONE) {
             A11y.sendContentChange(this, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT);
         } else if (getParent() != null) {

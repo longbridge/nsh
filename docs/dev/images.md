@@ -99,18 +99,18 @@
   evicting the entry releases its bitmaps (`on_evict`). macOS (`nsh-platform-macos` `image.rs`): ImageIO thumbnails
   (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks; an upright image
   at its own size draws straight into its surface, with no thumbnail in between) and the bucket's SVG raster; each
-  frame of an 8-bit sRGB / Display P3 image, still or animated (and SVG / transparent RGBA decodes), is backed by a
+  frame of an 8-bit sRGB / Display P3 image, still or animated (and SVG and RGBA pictures), is backed by a
   single non-volatile `'BGRA'` `IOSurface` handed directly to Core Animation (tagged with `kIOSurfaceColorSpace`),
   reserving one page-rounded store instead of two, for at most `MAX_SURFACES` (12,000) frames at once: macOS gives a
   process 16,384 surfaces, and one-page frames would take nearly all of them as they fill the budget; frames past it,
-  HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
+  HDR / >8-bit, non-sRGB/P3 and
   filtered pictures keep `CGImage` backing and reserve two page-rounded stores per frame (decoded pixels plus Core
   Animation's display copy, a conservative estimate, not a process footprint cap); a tint mask shows the same surface;
   secondary consumers (filters, canvas, menu icons) materialize a `CGImage` on demand;
   a blur and the view's color matrix are baked into a variant (an entry of its own in the same budget, keyed by the decoded entry
   and the look) on a GCD queue; a view starts once its decoration sees a size and loads a larger bucket when it
   grows or its window moves to a denser screen;
-  it downloads through `UrlSession` (the shared `NSURLSession`, a task delegate per download handing the
+  it downloads through `UrlSession` (the shared `NSURLSession` or an embedded app's, a task delegate per download handing the
   response and data to the loader thread, which cancels the task when its ticket is dropped, past `TIMEOUT` or past
   `MAX_BYTES`; every redirect checked by `loader::redirect`, at most `MAX_REDIRECTS`). GPUI (`nsh-platform-gpui` `image.rs`): the decoded `RenderImage` and, on the main thread, its picture
   (`PICTURES`, dropped when the entry is evicted, so its textures leave the atlases once no view shows them); the
@@ -235,12 +235,15 @@
   Without it, `rgba` lays out at its pixel width and height in points. The builder sets the source's existing
   size metadata, as `ImageAsset::size` does; the key, pixel data and reported pixel dimensions stay the same.
   Windows, macOS, Linux and GPUI take the pixels in their decoder closures (`from_rgba`: no decode or
-  downsampling). macOS scans the alpha bytes: fully opaque buffers become sRGB `NoneSkipLast` CGImages over a
-  data provider holding the original `ImageData`, with no pixel copy or premultiplication; the provider releases
-  its source when its last image reference goes away (reserving backing storage plus a display copy). Buffers with
-  transparency premultiply directly into an sRGB `'BGRA'` `IOSurface` (reserving a single page-rounded store, falling
-  back to bitmap storage if surface allocation fails).
-  iOS makes its images the same way (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
+  downsampling). macOS writes them into an sRGB `'BGRA'` `IOSurface` on the decoding thread (one page-rounded
+  store), premultiplying unless every alpha is 255. Opaque buffers take that copy too: a `CGImage` over the buffer
+  itself needs none, but Core Animation then converts and copies it on the main thread, in the commit that first
+  shows it (`tests/native/rgba_pages_bench.rs`). Only when no surface can be made does an opaque buffer become an
+  sRGB `NoneSkipLast` CGImage over a data provider holding the original `ImageData`, and one with transparency a
+  premultiplied bitmap.
+  A filter reads a `CGImage`, so pictures with a blur or a color matrix skip the surface: they decode to those two
+  images in a cache of their own (`filter_sources`, the same budget), and only the filtered copy is made.
+  iOS makes those two images always (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
   pixels into its bitmap, premultiplied, with no decode (`Native.pixels`), and keeps that bitmap cached like any
   image's until the buffer's last source goes, so a view shown again finds it. The browser's `<img>` shows files
   only: it gets a PNG made when the source is handed over and not kept. The other backends copy into their own

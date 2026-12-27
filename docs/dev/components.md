@@ -855,7 +855,7 @@ element: at the view's first mount, before the host's native view is sent, the c
 region goes in the host view. Besides the component's own props, JS sets a view's props on the host
 (`nsh_core::element::HOST_PROPS`, declared as `ComponentHostProps`): classes, styles, `testID`, its
 accessibility, `tooltip`, `focusable`,
-`onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragLeave`, `onFileDrop`), the mouse over it
+`onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragOver`, `onFileDragLeave`, `onFileDrop`), the mouse over it
 (`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseUp`), `onContextMenu`, the keyboard focus coming in and
 leaving (`onFocusIn`, `onFocusOut`) and the actions assistive
 technologies perform (`onAccessibilityAction`), so a component is a drop
@@ -926,7 +926,8 @@ bound props, the bound parts of its style, a list's bound layout) are taken off 
 applied as they are, and each bound part becomes a render effect of the graph whose runs queue a `Patch` with the new
 value (`Text`, `Attrs`, `Style`, `Layout`, `Nested`, a list's `Rows`). The core keeps what it applied last per node
 (`BoundNode`) and applies a patch against it with the field diffs of host props and styles, so a change sends only
-what changed.
+what changed. That record is the only one of a bound node's props: its `Expanded` keeps the refs alone, as no patch
+reaches it and it would hold the first values (an image's pixels) for as long as the node is shown.
 
 - **Patches are taken at the start of each commit round**, with the events views emitted, until none are left:
   writes in one event, task or JS turn coalesce into one run of each binding (the graph's batch), and their changes

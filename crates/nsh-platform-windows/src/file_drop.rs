@@ -9,8 +9,9 @@ use std::{
 };
 
 use nsh_core::{
-    EventKind, EventPayload, FileContents, NodeId, Point, Points, ROOT_ID,
+    EventKind, EventPayload, FileContents, MouseButton, MouseEvent, NodeId, Point, Points, ROOT_ID,
     image::ImageData,
+    keymap::Modifiers,
     picker::{FilePickRequest, MAX_PICKED_FILE_BYTES, PickedFile, finish_files},
 };
 use windows::{
@@ -29,14 +30,58 @@ use windows::{
                 CF_DIB, CF_DIBV5, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
                 IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
             },
-            SystemServices::MODIFIERKEYS_FLAGS,
+            SystemServices::{
+                MK_CONTROL, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
+            },
         },
-        UI::Shell::{CFSTR_INETURLA, CFSTR_INETURLW, DragQueryFileW, HDROP},
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN},
+            Shell::{CFSTR_INETURLA, CFSTR_INETURLW, DragQueryFileW, HDROP},
+        },
     },
     core::{PCWSTR, Ref, Result, implement},
 };
 
 use crate::{input, surface::Surface, view::NshView};
+
+/// `MK_ALT` (oleidl.h): OLE's drag callbacks give Alt the bit the mouse
+/// messages give the first X button.
+const MK_ALT: u32 = 0x20;
+
+/// The modifier keys of a drag callback's `keys`, OLE's state at that very
+/// move or release. It has no bit for the Windows key, which is asked for
+/// (of the system: the source's thread hears the keys, not this one).
+fn modifiers(keys: MODIFIERKEYS_FLAGS) -> Modifiers {
+    // SAFETY: a plain state query.
+    let down = |vk: u16| unsafe { GetAsyncKeyState(vk.into()) } < 0;
+    Modifiers {
+        ctrl: keys.0 & MK_CONTROL.0 != 0,
+        alt: keys.0 & MK_ALT != 0,
+        shift: keys.0 & MK_SHIFT.0 != 0,
+        cmd: down(VK_LWIN.0) || down(VK_RWIN.0),
+        alt_graph: false,
+    }
+}
+
+/// The button a drag callback's `keys` say the drag is held with.
+fn button(keys: MODIFIERKEYS_FLAGS) -> Option<MouseButton> {
+    [
+        (MK_LBUTTON, MouseButton::Left),
+        (MK_RBUTTON, MouseButton::Right),
+        (MK_MBUTTON, MouseButton::Middle),
+    ]
+    .into_iter()
+    .find(|(key, _)| keys.0 & key.0 != 0)
+    .map(|(_, button)| button)
+}
+
+/// Where a drag was let go, in the window's coordinates, and the modifier
+/// keys held then.
+#[derive(Clone, Copy, Debug)]
+struct DropAt {
+    position: Point<Points>,
+    modifiers: Modifiers,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Offered {
@@ -68,17 +113,19 @@ impl Offered {
         }
     }
 
-    fn drop_payload(self, page_position: Point<Points>) -> EventPayload {
+    fn drop_payload(self, at: DropAt) -> EventPayload {
         if self.links.is_empty() && self.mime_types.is_empty() {
             EventPayload::FileDropAt {
                 uris: self.uris,
-                page_position,
+                page_position: at.position,
+                modifiers: at.modifiers,
             }
         } else {
             EventPayload::FileContents(Box::new(
-                FileContents::new(Vec::new(), self.mime_types, Some(page_position))
+                FileContents::new(Vec::new(), self.mime_types, Some(at.position))
                     .with_uris(self.uris)
-                    .with_links(self.links),
+                    .with_links(self.links)
+                    .with_modifiers(at.modifiers),
             ))
         }
     }
@@ -87,6 +134,9 @@ impl Offered {
 #[derive(Default)]
 pub(crate) struct State {
     target: RefCell<Option<NshView>>,
+    /// Where `target` last heard the drag is (`onFileDragOver`): OLE
+    /// repeats `DragOver` while a drag rests.
+    over: Cell<Option<MouseEvent>>,
     destinations: RefCell<Destinations>,
     /// The windows a destination is registered on: the main window's and
     /// those of the app's own (`<Window>`), each taking drops for the
@@ -231,6 +281,7 @@ fn set_target(surface: &Surface, next: Option<NshView>) {
         }
         std::mem::replace(&mut *current, next.clone())
     };
+    surface.file_drop.over.set(None);
     if let Some(previous) = previous
         && previous.state().events.contains(EventKind::FileDragLeave)
     {
@@ -244,17 +295,41 @@ fn set_target(surface: &Surface, next: Option<NshView>) {
     }
 }
 
-fn update(surface: &Surface, place: Place, point: &POINTL, effect: *mut DROPEFFECT) {
+/// `onFileDragOver` of the drag's target, if it listens, with the drag at
+/// `(x, y)` (root coordinates): when it moved in the view or a modifier key
+/// changed since the last one.
+fn over(surface: &Surface, (x, y): (f32, f32), keys: MODIFIERKEYS_FLAGS) {
+    let target = surface.file_drop.target.borrow().clone();
+    let Some(view) = target.filter(|v| v.state().events.contains(EventKind::FileDragOver)) else {
+        return;
+    };
+    let event = input::mouse_at(&view, (x, y), modifiers(keys), button(keys));
+    if nsh_core::input::file_drag_moved(&surface.file_drop.over, event) {
+        surface.event(
+            view.id(),
+            EventKind::FileDragOver,
+            EventPayload::Mouse(event),
+        );
+    }
+}
+
+fn update(
+    surface: &Surface,
+    place: Place,
+    keys: MODIFIERKEYS_FLAGS,
+    point: &POINTL,
+    effect: *mut DROPEFFECT,
+) {
     if effect.is_null() {
         set_target(surface, None);
         return;
     }
     // SAFETY: OLE supplies an in/out effect pointer for this callback.
     let copy_allowed = unsafe { (*effect).0 & DROPEFFECT_COPY.0 != 0 };
-    let target = if copy_allowed
-        && surface.file_drop.offered.get()
-        && let Some((x, y)) = client_points(surface, place, point)
-    {
+    let at = (copy_allowed && surface.file_drop.offered.get())
+        .then(|| client_points(surface, place, point))
+        .flatten();
+    let target = if let Some((x, y)) = at {
         // A window of the app's own picks views in its own tree.
         let _root = (place.window != ROOT_ID)
             .then(|| crate::app_window::enter(surface, place.window))
@@ -272,6 +347,9 @@ fn update(surface: &Surface, place: Place, point: &POINTL, effect: *mut DROPEFFE
         }
     };
     set_target(surface, target);
+    if let Some(at) = at {
+        over(surface, at, keys);
+    }
 }
 
 /// OLE's drag point (`point`, screen pixels) in the window's client area,
@@ -948,7 +1026,7 @@ fn read_drop_limited(data: &IDataObject, max_bytes: usize) -> DropData {
 fn build_image_payload(
     image: TakenImage,
     fallback_link: Option<String>,
-    page_position: Point<Points>,
+    at: DropAt,
 ) -> Option<EventPayload> {
     let request = FilePickRequest::new(true, 0);
     let file = match image {
@@ -969,7 +1047,7 @@ fn build_image_payload(
                         mime_types: Vec::new(),
                         links: vec![link],
                     }
-                    .drop_payload(page_position)
+                    .drop_payload(at)
                 });
             };
             PickedFile::new(format!("{stem}.png"), "image/png", ImageData::from(png))
@@ -977,11 +1055,9 @@ fn build_image_payload(
     };
     let files = finish_files(&request, vec![file]);
     let mime_types = files.iter().map(|file| file.mime.clone()).collect();
-    Some(EventPayload::FileContents(Box::new(FileContents::new(
-        files,
-        mime_types,
-        Some(page_position),
-    ))))
+    Some(EventPayload::FileContents(Box::new(
+        FileContents::new(files, mime_types, Some(at.position)).with_modifiers(at.modifiers),
+    )))
 }
 
 #[cfg(any(feature = "dev", test))]
@@ -1010,11 +1086,14 @@ pub(crate) fn drop_uris(
     }
     *surface.file_drop.payload.borrow_mut() = offered.clone();
     set_target(surface, Some(destination.clone()));
-    let page_position = nsh_core::prelude::point(Points(x), Points(y));
+    let at = DropAt {
+        position: nsh_core::prelude::point(Points(x), Points(y)),
+        modifiers: Modifiers::default(),
+    };
     surface.event(
         destination.id(),
         EventKind::FileDrop,
-        offered.drop_payload(page_position),
+        offered.drop_payload(at),
     );
     surface.file_drop.payload.borrow_mut().clear();
     set_target(surface, None);
@@ -1050,7 +1129,7 @@ impl IDropTarget_Impl for Destination_Impl {
     fn DragEnter(
         &self,
         data: Ref<IDataObject>,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
@@ -1058,7 +1137,7 @@ impl IDropTarget_Impl for Destination_Impl {
             let (offered, payload) = data.as_ref().map(read_enter).unwrap_or_default();
             surface.file_drop.offered.set(offered);
             *surface.file_drop.payload.borrow_mut() = payload;
-            update(&surface, self.place(), point, effect);
+            update(&surface, self.place(), keys, point, effect);
         } else if !effect.is_null() {
             // SAFETY: OLE's callback output pointer.
             unsafe { *effect = DROPEFFECT_NONE };
@@ -1068,12 +1147,12 @@ impl IDropTarget_Impl for Destination_Impl {
 
     fn DragOver(
         &self,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         if let Some(surface) = self.surface.upgrade() {
-            update(&surface, self.place(), point, effect);
+            update(&surface, self.place(), keys, point, effect);
         } else if !effect.is_null() {
             // SAFETY: OLE's callback output pointer.
             unsafe { *effect = DROPEFFECT_NONE };
@@ -1093,32 +1172,32 @@ impl IDropTarget_Impl for Destination_Impl {
     fn Drop(
         &self,
         data: Ref<IDataObject>,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         if let Some(surface) = self.surface.upgrade() {
-            update(&surface, self.place(), point, effect);
+            // Before the data is read, which a slow source holds up.
+            let modifiers = modifiers(keys);
+            update(&surface, self.place(), keys, point, effect);
             let target = surface.file_drop.target.borrow().clone();
             let dropped = if target.is_some() {
                 data.as_ref().map(read_drop).unwrap_or(DropData::Empty)
             } else {
                 DropData::Empty
             };
-            let position = client_points(&surface, self.place(), point)
-                .map(|(x, y)| nsh_core::prelude::point(Points(x), Points(y)));
+            let at = client_points(&surface, self.place(), point).map(|(x, y)| DropAt {
+                position: nsh_core::prelude::point(Points(x), Points(y)),
+                modifiers,
+            });
             let mut accepted = false;
             if let Some(target) = target
-                && let Some(page_position) = position
+                && let Some(at) = at
             {
                 match dropped {
                     DropData::Urls(offered) if !offered.is_empty() => {
                         accepted = true;
-                        surface.event(
-                            target.id(),
-                            EventKind::FileDrop,
-                            offered.drop_payload(page_position),
-                        );
+                        surface.event(target.id(), EventKind::FileDrop, offered.drop_payload(at));
                     }
                     DropData::Image {
                         image: image @ TakenImage::NeedsPng { .. },
@@ -1133,7 +1212,7 @@ impl IDropTarget_Impl for Destination_Impl {
                                 .spawn(move || {
                                     let _cover = crate::headless::cover_thread();
                                     if let Some(payload) =
-                                        build_image_payload(image, fallback_link, page_position)
+                                        build_image_payload(image, fallback_link, at)
                                     {
                                         control.dispatch_event(
                                             target_id,
@@ -1150,8 +1229,7 @@ impl IDropTarget_Impl for Destination_Impl {
                                     )
                                 }
                             }
-                        } else if let Some(payload) =
-                            build_image_payload(image, fallback_link, page_position)
+                        } else if let Some(payload) = build_image_payload(image, fallback_link, at)
                         {
                             accepted = true;
                             surface.event(target.id(), EventKind::FileDrop, payload);
@@ -1161,9 +1239,7 @@ impl IDropTarget_Impl for Destination_Impl {
                         image,
                         fallback_link,
                     } => {
-                        if let Some(payload) =
-                            build_image_payload(image, fallback_link, page_position)
-                        {
+                        if let Some(payload) = build_image_payload(image, fallback_link, at) {
                             accepted = true;
                             surface.event(target.id(), EventKind::FileDrop, payload);
                         }
@@ -1192,6 +1268,61 @@ mod tests {
 
     use super::*;
 
+    fn drop_at(x: f32, y: f32) -> DropAt {
+        DropAt {
+            position: nsh_core::prelude::point(Points(x), Points(y)),
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_resting_drag_tells_only_its_key_changes_and_the_button_is_never_the_drops() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(2, ViewKind::View);
+        view.state_mut().events.set(EventKind::FileDragOver, true);
+        set_target(&surface, Some(view));
+        let keys = |bits: u32| MODIFIERKEYS_FLAGS(bits);
+        over(&surface, (4.0, 6.0), keys(MK_LBUTTON.0));
+        over(&surface, (4.0, 6.0), keys(MK_LBUTTON.0));
+        over(&surface, (4.0, 6.0), keys(MK_LBUTTON.0 | MK_CONTROL.0));
+        over(&surface, (4.0, 6.0), keys(MK_CONTROL.0));
+        over(
+            &surface,
+            (5.0, 6.0),
+            keys(MK_RBUTTON.0 | MK_ALT | MK_SHIFT.0),
+        );
+        let heard: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, payload)| {
+                let EventPayload::Mouse(e) = payload else {
+                    panic!("expected a mouse payload");
+                };
+                let m = e.modifiers;
+                (
+                    id,
+                    kind,
+                    e.page_position.x.0,
+                    (m.ctrl, m.alt, m.shift),
+                    e.pressed_button,
+                )
+            })
+            .collect();
+        let kind = EventKind::FileDragOver;
+        assert_eq!(
+            heard,
+            [
+                (2, kind, 4.0, (false, false, false), Some(MouseButton::Left)),
+                (2, kind, 4.0, (true, false, false), Some(MouseButton::Left)),
+                (2, kind, 5.0, (false, true, true), Some(MouseButton::Right)),
+            ]
+        );
+    }
+
     #[test]
     fn removing_subtree_clears_active_drop_target_without_dropping_offer() {
         let surface = Surface::new(Default::default());
@@ -1219,7 +1350,7 @@ mod tests {
 
     #[test]
     fn classify_prefers_files_over_links_and_filters_web_links() {
-        let at = nsh_core::prelude::point(Points(12.0), Points(34.0));
+        let at = drop_at(12.0, 34.0);
 
         let files = vec![
             "file:///C:/docs/report.pdf".to_owned(),
@@ -1236,7 +1367,8 @@ mod tests {
             with_files.drop_payload(at),
             EventPayload::FileDropAt {
                 uris: files.clone(),
-                page_position: at,
+                page_position: at.position,
+                modifiers: at.modifiers,
             }
         );
 
@@ -1257,8 +1389,9 @@ mod tests {
         assert_eq!(
             http_only.drop_payload(at),
             EventPayload::FileContents(Box::new(
-                FileContents::new(Vec::new(), Vec::new(), Some(at))
-                    .with_links(vec!["http://example.org/docs".to_owned()]),
+                FileContents::new(Vec::new(), Vec::new(), Some(at.position))
+                    .with_links(vec!["http://example.org/docs".to_owned()])
+                    .with_modifiers(at.modifiers),
             ))
         );
 
@@ -1760,13 +1893,14 @@ mod tests {
             EventPayload::FileDrop(vec!["file:///C:/tmp/a%20b.obj".to_owned()])
         );
 
-        let at = nsh_core::prelude::point(Points(10.0), Points(20.0));
+        let at = drop_at(10.0, 20.0);
         match read_drop(&data) {
             DropData::Urls(offered) => assert_eq!(
                 offered.drop_payload(at),
                 EventPayload::FileDropAt {
                     uris: vec!["file:///C:/tmp/a%20b.obj".to_owned()],
-                    page_position: at,
+                    page_position: at.position,
+                    modifiers: at.modifiers,
                 }
             ),
             _ => panic!("expected file URLs drop"),
@@ -1776,7 +1910,7 @@ mod tests {
     #[test]
     fn inline_png_hglobal_and_istream_skip_getdata_on_enter_and_deliver_file() {
         let cf_png = reg_cf(windows::core::w!("PNG"));
-        let at = nsh_core::prelude::point(Points(5.0), Points(6.0));
+        let at = drop_at(5.0, 6.0);
         for tymed in [TYMED_HGLOBAL, TYMED_ISTREAM] {
             let (data, calls) = MockDataObject::object(vec![MockEntry {
                 cf: cf_png,
@@ -1805,7 +1939,8 @@ mod tests {
             assert!(contents.uris.is_empty());
             assert!(contents.links.is_empty());
             assert_eq!(contents.mime_types, ["image/png"]);
-            assert_eq!(contents.page_position, Some(at));
+            assert_eq!(contents.page_position, Some(at.position));
+            assert_eq!(contents.modifiers, at.modifiers);
             assert_eq!(contents.files.len(), 1);
             let file = &contents.files[0];
             assert_eq!(file.name, "image-1.png");
@@ -1821,7 +1956,7 @@ mod tests {
         let cf_jpeg = reg_cf(windows::core::w!("JPEG"));
         let cf_png = reg_cf(windows::core::w!("PNG"));
         let cf_url_w = reg_cf(CFSTR_INETURLW);
-        let at = nsh_core::prelude::point(Points(1.0), Points(2.0));
+        let at = drop_at(1.0, 2.0);
 
         let (data, _) = MockDataObject::object(vec![
             MockEntry {
@@ -1880,7 +2015,7 @@ mod tests {
 
     #[test]
     fn dib_and_dibv5_convert_to_png_preserving_v5_alpha() {
-        let at = nsh_core::prelude::point(Points(3.0), Points(4.0));
+        let at = drop_at(3.0, 4.0);
         let cases = [
             (CF_DIB.0, dib_rgb_1x1(), [255, 0, 0, 255]),
             (CF_DIBV5.0, dibv5_1x1_alpha(), [0xC0, 0x40, 0x10, 0x80]),
@@ -1920,7 +2055,7 @@ mod tests {
     #[test]
     fn unreadable_hdrop_falls_back_to_image_with_stem_while_readable_keeps_uris() {
         let cf_png = reg_cf(windows::core::w!("PNG"));
-        let at = nsh_core::prelude::point(Points(2.0), Points(2.0));
+        let at = drop_at(2.0, 2.0);
 
         let (unreadable, _) = MockDataObject::object(vec![
             MockEntry {
@@ -2010,7 +2145,7 @@ mod tests {
     #[test]
     fn oversized_image_medium_reports_too_large() {
         let cf_png = reg_cf(windows::core::w!("PNG"));
-        let at = nsh_core::prelude::point(Points(0.0), Points(0.0));
+        let at = drop_at(0.0, 0.0);
         for tymed in [TYMED_HGLOBAL, TYMED_ISTREAM] {
             let (data, _) = MockDataObject::object(vec![MockEntry {
                 cf: cf_png,

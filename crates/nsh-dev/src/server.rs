@@ -1052,11 +1052,15 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     if shared.restart_ready.load(Ordering::Relaxed) {
         send_event(&mut socket, &shared, &mut host, &Event::RestartReady).await?;
     }
+    let mut pending_step = None;
     loop {
+        // A build and then a step can arrive between select! polling
+        // events and polling steps. Check for builds again after taking
+        // the step, keeping it ahead of any later steps.
+        if let Some(step) = pending_step.take_if(|_| events.is_empty()) {
+            send(&mut socket, &step).await?;
+        }
         tokio::select! {
-            // In this order: a step taken after a build was published goes
-            // out after the build, so it acts on the app that build runs
-            // (both may be waiting by the time the loop looks).
             biased;
             event = events.recv() => match event {
                 Ok(event) => send_event(&mut socket, &shared, &mut host, &event).await?,
@@ -1068,7 +1072,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
-            Some(step) = steps.recv() => send(&mut socket, &step).await?,
+            Some(step) = steps.recv(), if pending_step.is_none() => pending_step = Some(step),
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                     Ok(ClientMessage::Log { level, target, message }) => {
