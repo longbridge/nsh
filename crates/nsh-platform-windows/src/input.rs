@@ -4535,16 +4535,26 @@ fn mouse_payload(
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
 ) -> EventPayload {
-    let (location_x, location_y) = local(view, x, y);
     EventPayload::Mouse(with_pen(
-        nsh_core::MouseEvent::new(
-            point(Points(location_x), Points(location_y)),
-            point(Points(x), Points(y)),
-            modifiers.core(),
-            button,
-        ),
+        mouse_at(view, (x, y), modifiers.core(), button),
         pen,
     ))
+}
+
+/// The mouse at `(x, y)` (root coordinates) over `view`.
+pub(crate) fn mouse_at(
+    view: &NshView,
+    (x, y): (f32, f32),
+    modifiers: nsh_core::keymap::Modifiers,
+    button: Option<MouseButton>,
+) -> nsh_core::MouseEvent {
+    let (location_x, location_y) = local(view, x, y);
+    nsh_core::MouseEvent::new(
+        point(Points(location_x), Points(location_y)),
+        point(Points(x), Points(y)),
+        modifiers,
+        button,
+    )
 }
 
 /// The button of [`PointerEvent::buttons`] a drag reports: the first held

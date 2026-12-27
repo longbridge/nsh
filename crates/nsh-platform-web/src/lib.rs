@@ -2032,7 +2032,7 @@ pub unsafe extern "C" fn nsh_paste(
 }
 
 /// A file or web-link drag over view `id` (`kind` 0: `onFileDragEnter`, 1:
-/// `onFileDrop`): JSON `{ mimeTypes, x, y, files: [{ name, type, size,
+/// `onFileDrop`): JSON `{ mimeTypes, x, y, modifiers, files: [{ name, type, size,
 /// read, lastModified }], links?, entered? }`, and the read files' bytes, in
 /// order, each in memory of its own taken over ([`owned_files`]).
 /// The Web hands over contents and web links, never local paths: `uris` stays

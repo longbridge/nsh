@@ -895,7 +895,10 @@ ends when the last destination disappears or the surface stops.
 for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails
 to render at entry and reporting no URL while `CF_HDROP` is offered (unless
 `CF_HDROP` yields no readable path and an inline image format is also offered).
-Moves between destinations reuse the retained offer. When `CF_HDROP` is not
+Moves between destinations reuse the retained offer. `onFileDragOver` and the
+drop's `modifiers` come from the callbacks' `grfKeyState` (`MK_ALT` shares its
+bit with the mouse messages' `MK_XBUTTON1`), the Windows key from
+`GetAsyncKeyState`. When `CF_HDROP` is not
 offered at entry, or yields no readable local file at drop, `DragEnter` and
 `Drop` check `UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated
 UTF-16) with fallback to `UniformResourceLocator` (`CFSTR_INETURLA`,

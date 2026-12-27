@@ -47,6 +47,8 @@ mod embedded_scroll;
 #[cfg(target_os = "macos")]
 mod fading_scroll;
 #[cfg(target_os = "macos")]
+mod file_drag;
+#[cfg(target_os = "macos")]
 mod file_panels;
 #[cfg(target_os = "macos")]
 mod fitting_input;
@@ -343,6 +345,10 @@ fn main() {
                 screenshot_images::run();
                 #[cfg(not(feature = "dev"))]
                 panic!("screenshot_images needs --features dev");
+            } else if std::env::var_os("NSH_FILE_DRAG_CASE").is_some() {
+                file_drag::run_case();
+            } else if std::env::var_os("NSH_FILE_DRAG_CHECK_ONLY").is_some() {
+                file_drag::run();
             } else if std::env::var_os("NSH_USER_PRESSES_CASE").is_some() {
                 #[cfg(feature = "dev")]
                 user_presses::run_case();
@@ -640,6 +646,7 @@ fn main() {
                 screenshot_images::run();
                 #[cfg(feature = "dev")]
                 user_presses::run();
+                file_drag::run();
                 window_dialog::run();
                 modal_fade::run();
                 modal_focus::run();

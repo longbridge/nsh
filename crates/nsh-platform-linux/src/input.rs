@@ -2250,8 +2250,12 @@ fn hover_link(surface: &Surface, link: Option<(NshView, nsh_core::TextLink)>, x:
 
 /// A point in root coordinates in `view`'s.
 fn local(surface: &Surface, view: &NshView, x: f32, y: f32) -> (f32, f32) {
-    event_root(surface)
-        .compute_point(view, &graphene::Point::new(x, y))
+    local_in(&event_root(surface), view, x, y)
+}
+
+/// A point in `root`'s coordinates in `view`'s.
+fn local_in(root: &NshView, view: &NshView, x: f32, y: f32) -> (f32, f32) {
+    root.compute_point(view, &graphene::Point::new(x, y))
         .map_or((x, y), |p| (p.x(), p.y()))
 }
 
@@ -3866,14 +3870,26 @@ fn mouse_event(
     if !listens {
         return;
     }
-    let (location_x, location_y) = local(surface, view, x, y);
-    let event = nsh_core::MouseEvent::new(
+    let button = pressed_button(surface, state);
+    let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
+    surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
+}
+
+/// The mouse at `(x, y)` in `root` over `view`.
+pub(crate) fn mouse_at(
+    root: &NshView,
+    view: &NshView,
+    (x, y): (f32, f32),
+    modifiers: nsh_core::keymap::Modifiers,
+    button: Option<MouseButton>,
+) -> nsh_core::MouseEvent {
+    let (location_x, location_y) = local_in(root, view, x, y);
+    nsh_core::MouseEvent::new(
         point(Points(location_x), Points(location_y)),
         point(Points(x), Points(y)),
-        modifiers(state),
-        pressed_button(surface, state),
-    );
-    surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
+        modifiers,
+        button,
+    )
 }
 
 /// The mouse button held down: the one `state` holds (GDK's button masks),

@@ -3916,8 +3916,8 @@ fn wheel_zoom(surface: &Rc<Surface>, x: f32, y: f32, dy: f32) -> bool {
 
 /// What the mouse's events say besides where it is.
 #[derive(Clone, Copy)]
-struct Mouse {
-    modifiers: nsh_core::keymap::Modifiers,
+pub(crate) struct Mouse {
+    pub(crate) modifiers: nsh_core::keymap::Modifiers,
     pressed: Option<MouseButton>,
 }
 
@@ -3939,8 +3939,9 @@ impl Mouse {
         }
     }
 
-    /// As it is now, with no event to ask (content moved under it).
-    fn now() -> Self {
+    /// As it is now, with no event to ask (content moved under it, a drag
+    /// from another app).
+    pub(crate) fn now() -> Self {
         Self {
             modifiers: modifiers(NSEvent::modifierFlags_class()),
             pressed: held_button(),
@@ -4394,14 +4395,25 @@ fn mouse_event(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f3
     if !listens {
         return;
     }
+    let event = mouse_at(surface, view, x, y, mouse);
+    surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
+}
+
+/// The mouse at `(x, y)` (root coordinates) over `view`.
+pub(crate) fn mouse_at(
+    surface: &Surface,
+    view: &NshView,
+    x: f32,
+    y: f32,
+    mouse: Mouse,
+) -> MouseEvent {
     let (local_x, local_y) = local(surface, view, x, y);
-    let event = MouseEvent::new(
+    MouseEvent::new(
         point(Points(local_x), Points(local_y)),
         point(Points(x), Points(y)),
         mouse.modifiers,
         mouse.pressed,
-    );
-    surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
+    )
 }
 
 // --- Wheel and trackpad scrolling ---------------------------------------------------
