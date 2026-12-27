@@ -2853,8 +2853,6 @@ final class Mounter {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
             box.rowsLayer = pointerEvents == 1 && a.role == A11y.ROLE_ROW_GROUP;
-            box.saysSteps = a.saysSteps();
-            if (box.saysSteps) steppers = true;
             box.sheetScrollHandoff = sheetScrollHandoff;
             box.setKeepsEdgeSwipe(keepsEdgeSwipe);
         }
@@ -5222,7 +5220,7 @@ final class Mounter {
     }
 
     /** Whether a box that says its steps ({@link Box#saysSteps}) was ever mounted: most apps have none. */
-    private boolean steppers;
+    boolean steppers;
 
     /**
      * Whether a service hears what {@code v} shows from an element around it that steps ({@link A11y#saysSteps}), as a

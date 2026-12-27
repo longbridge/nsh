@@ -104,6 +104,11 @@ final class A11y extends View.AccessibilityDelegate {
         } else {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         }
+        if (view instanceof Box) {
+            boolean says = saysSteps();
+            ((Box) view).saysSteps = says;
+            if (says) mounter.steppers = true;
+        }
         if (Build.VERSION.SDK_INT >= 28) v.setScreenReaderFocusable(accessible == 1);
         v.setContentDescription(field != null ? null : label);
         v.setAccessibilityLiveRegion(liveRegion == 2 ? View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE

@@ -90,6 +90,9 @@ mount(() => (
       <View accessible role="adjustable" accessibilityLabel="Weight" accessibilityActions={steps} onAccessibilityAction={step}>
         <Text>{`${count()} without a value`}</Text>
       </View>
+      <View accessible role="adjustable" accessibilityLabel={count() > 5 ? "Named later" : undefined} accessibilityValue={{ text: "some" }} accessibilityActions={steps} onAccessibilityAction={step}>
+        <Text>So far</Text>
+      </View>
     </View>
   </View>
 ));

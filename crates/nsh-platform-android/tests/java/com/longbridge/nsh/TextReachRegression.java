@@ -252,6 +252,7 @@ public final class TextReachRegression extends Instrumentation {
                 + " views, not its live text, its named view and its button");
         find(automation, "In stock");
         require(find(automation, "Empty").getParent().isClickable(), "the button in the element lost its name");
+        find(automation, "So far");
         List<String> live = liveTexts(automation);
         require(quantity.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), "the element took no step");
         find(automation, "6 to pay");
@@ -261,6 +262,9 @@ public final class TextReachRegression extends Instrumentation {
         require(live.size() == 2, "the live region around an element that steps is not told of its text: " + live);
         // Without a value, its texts are all a service has to say.
         find(automation, "6 without a value");
+        // A name alone changes on its own path; without it, the text was all there was to say.
+        find(automation, "Named later");
+        require(node(automation, "So far") == null, "a text is read beside the element whose new name says it");
     }
 
     /** Whether a text {@code text} is mounted at or under {@code view}, whatever services see. */
