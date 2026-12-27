@@ -406,8 +406,9 @@ pub(crate) fn new_array(cx: Ctx, items: Vec<V>) -> R<V> {
 /// twice.
 const ITEMS: usize = 512;
 
-/// A buffer for [`Items::new`].
-pub(crate) const ITEM_BUFFER: [MaybeUninit<Raw>; ITEMS] = [const { MaybeUninit::uninit() }; ITEMS];
+/// A buffer for [`Items::new`]: 1 KiB, as a value without lists has it on the
+/// stack too. Longer arrays get one from the heap.
+pub(crate) const ITEM_BUFFER: [MaybeUninit<Raw>; 64] = [const { MaybeUninit::uninit() }; 64];
 
 /// The items of the arrays being made, owned until their array takes them. One
 /// buffer for nested arrays too, which would hold one per level.
