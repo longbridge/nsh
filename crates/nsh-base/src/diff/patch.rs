@@ -64,25 +64,39 @@ pub(crate) enum PatchLine {
 /// modes, new, deleted and binary files; text before the first file, as a commit message, is skipped) and those of
 /// `diff -u`. Errors name the patch's line (from 1).
 pub(crate) fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
+    #[derive(PartialEq, Eq)]
+    enum Header {
+        Unified,
+        Git,
+        GitNoPrefix,
+    }
+
     let mut lines: Vec<&str> = text.split('\n').collect();
     if text.ends_with('\n') {
         lines.pop();
     }
     let mut files: Vec<FilePatch> = Vec::new();
-    // Whether the current file has a `diff --git` header: its names have
-    // git's `a/` and `b/` prefixes.
-    let mut git = false;
+    let mut header = Header::Unified;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
         if let Some(names) = line.strip_prefix("diff --git ") {
-            git = true;
             let mut file = FilePatch::default();
-            if let Some((old, new)) = git_names(names) {
-                (file.old_path, file.new_path) = (Some(old), Some(new));
+            // With --no-prefix a path occurs twice verbatim, even if quoted.
+            if let Some((old, new)) = git_halves(names)
+                && old == new
+            {
+                header = Header::GitNoPrefix;
+                let path = unquote_name(old);
+                (file.old_path, file.new_path) = (Some(path.clone()), Some(path));
+            } else {
+                header = Header::Git;
+                if let Some((old, new)) = git_names(names) {
+                    (file.old_path, file.new_path) = (Some(old), Some(new));
+                }
             }
             files.push(file);
-        } else if git
+        } else if header != Header::Unified
             && let Some(file) = files.last_mut()
             && file.hunks.is_empty()
             && extended_header(file, line)
@@ -97,15 +111,20 @@ pub(crate) fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
             // its extended header.
             if files
                 .last()
-                .is_none_or(|file| !file.hunks.is_empty() || !git)
+                .is_none_or(|file| !file.hunks.is_empty() || header == Header::Unified)
             {
-                git = false;
+                header = Header::Unified;
                 files.push(FilePatch::default());
             }
             let next = lines[i + 1].strip_suffix('\r').unwrap_or(lines[i + 1]);
             let file = files.last_mut().expect("a file was just pushed");
-            file.old_path = patch_name(&line[4..], git.then_some("a/"));
-            file.new_path = patch_name(&next[4..], git.then_some("b/"));
+            // Rename and copy lines already gave both paths without any
+            // prefixes. Their a/ or b/ can be an actual directory.
+            if !file.renamed && !file.copied {
+                let prefixed = header == Header::Git;
+                file.old_path = patch_name(&line[4..], prefixed.then_some("a/"));
+                file.new_path = patch_name(&next[4..], prefixed.then_some("b/"));
+            }
             i += 1;
         } else if line.starts_with("@@ ") {
             if files.is_empty() {
@@ -441,6 +460,14 @@ fn extended_header(file: &mut FilePatch, line: &str) -> bool {
     true
 }
 
+/// For an unchanged path the separator is in the middle, even when the
+/// path has spaces. The caller checks whether the two halves match.
+fn git_halves(names: &str) -> Option<(&str, &str)> {
+    let half = names.len() / 2;
+    (names.len() % 2 == 1 && names.as_bytes()[half] == b' ')
+        .then(|| (&names[..half], &names[half + 1..]))
+}
+
 /// The names of `diff --git a/x b/x`, without their prefixes.
 fn git_names(names: &str) -> Option<(String, String)> {
     let strip = |name: String, prefix: &str| {
@@ -464,13 +491,7 @@ fn git_names(names: &str) -> Option<(String, String)> {
         let new = unquote(&names[at + 1..])?.0;
         return Some((strip(names[..at].to_string(), "a/"), strip(new, "b/")));
     }
-    // Unless renamed (which `rename` lines then say), the two names are
-    // equal but for their prefixes, which finds the space between them
-    // even when the names hold spaces.
-    let half = names.len() / 2;
-    if names.len() % 2 == 1
-        && names.as_bytes()[half] == b' '
-        && let (Some(old), Some(new)) = (names.get(..half), names.get(half + 1..))
+    if let Some((old, new)) = git_halves(names)
         && old.strip_prefix("a/").unwrap_or(old) == new.strip_prefix("b/").unwrap_or(new)
     {
         return Some((strip(old.to_string(), "a/"), strip(new.to_string(), "b/")));
@@ -849,6 +870,65 @@ index 1111111..2222222 100644
         assert_eq!(
             git_names("a/a b c b/a b c"),
             Some(("a b c".to_string(), "a b c".to_string()))
+        );
+    }
+
+    #[test]
+    fn git_no_prefix_keeps_directories_named_a_and_b() {
+        let patch = r#"diff --git a/old file a/old file
+deleted file mode 100644
+--- a/old file
++++ /dev/null
+@@ -1 +0,0 @@
+-old
+diff --git "b/\346\226\207.txt" "b/\346\226\207.txt"
+--- "b/\346\226\207.txt"
++++ "b/\346\226\207.txt"
+@@ -1 +1 @@
+-a
++b
+diff --git b/data.bin b/data.bin
+Binary files b/data.bin and b/data.bin differ
+diff --git a/a/file b/a/file
+--- a/a/file
++++ b/a/file
+@@ -1 +1 @@
+-a
++b
+diff --git a/old b/new
+similarity index 80%
+rename from a/old
+rename to b/new
+--- a/old
++++ b/new
+@@ -1 +1 @@
+-a
++b
+diff --git a/source b/copy
+similarity index 80%
+copy from a/source
+copy to b/copy
+--- a/source
++++ b/copy
+@@ -1 +1 @@
+-a
++b
+"#;
+        let files = parse_patch(patch).unwrap();
+        let paths: Vec<_> = files
+            .iter()
+            .map(|f| (f.old_path.as_deref(), f.new_path.as_deref()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                (Some("a/old file"), None),
+                (Some("b/文.txt"), Some("b/文.txt")),
+                (Some("b/data.bin"), Some("b/data.bin")),
+                (Some("a/file"), Some("a/file")),
+                (Some("a/old"), Some("b/new")),
+                (Some("a/source"), Some("b/copy")),
+            ]
         );
     }
 
