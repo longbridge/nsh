@@ -964,17 +964,26 @@ fn limit_zoom(b: &ScrollBehavior, scale: f32, rubber: bool) -> f32 {
     }
 }
 
-/// The offset reported to the engine and in events: UIKit's
-/// `contentOffset`, within the content.
+/// The offset reported to the engine and in events: the one that shows, but
+/// once the fingers lift where they left the content, which the frames then
+/// get to ([`Resampled`]).
 fn reported(state: &ViewState) -> (f32, f32) {
+    let lifted = |s: &ScrollState| !matches!(s.live.phase, Phase::Wheel { gesture: true, .. });
+    content_offset(state, |s| if lifted(s) { goal(s) } else { pos(s) })
+}
+
+/// UIKit's `contentOffset` with the view scrolled to `at`: within the
+/// content.
+fn content_offset(state: &ViewState, at: impl Fn(&ScrollState) -> Offset) -> (f32, f32) {
     let Some(s) = &state.scroll else {
         return (0.0, 0.0);
     };
+    let at = at(s);
     let (mx, my) = s.max((state.frame.size.width.0, state.frame.size.height.0));
     let inset = s.behavior.content_inset.map(|v| v.0);
     (
-        s.x.clamp(0.0, mx) - inset.left,
-        s.y.clamp(0.0, my) - inset.top,
+        at.x.clamp(0.0, mx) - inset.left,
+        at.y.clamp(0.0, my) - inset.top,
     )
 }
 
@@ -1568,7 +1577,7 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
             s.live.alpha = 0.0;
         }
         s.live.report = true;
-        let (x, y) = reported(&state);
+        let (x, y) = content_offset(&state, pos);
         (state.id, x, y, pulled)
     };
     crate::surface::quiet(|| {
@@ -3744,7 +3753,7 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
         !s.horizontal
             && !s.live.refreshing
             && state.events.contains(EventKind::Refresh)
-            && s.behavior.refreshes(Points(main(s)))
+            && s.behavior.refreshes(Points(goal(s).y))
     };
     if refresh {
         // Shown right away, as UIRefreshControl does; JS turns it off.
@@ -4237,6 +4246,11 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, ti
     };
     set_phase(view, Phase::Idle);
     if gesture {
+        // `onScroll` tells first of where the fingers left the content.
+        if let Some(s) = view.state_mut().scroll.as_mut() {
+            s.live.report |= goal(s) != pos(s);
+        }
+        report(surface, view);
         emit(surface, view, EventKind::ScrollDragEnd);
         pulled_to_refresh(surface, view);
     }
