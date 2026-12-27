@@ -1,4 +1,5 @@
-//! What an input method composes goes into the document as it changes.
+//! What an input method composes is the document's text as anyone reads it,
+//! and goes into the document once, when it ends or the app changes it.
 //! Observers of its start and end see settled state and can remove the view.
 
 use nsh_base::rich_editor::state::TextSelection;
@@ -20,6 +21,12 @@ fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
     let observed = signal(String::new());
     let close_on_end = props.close_on_end;
     view()
+        .child(
+            view()
+                .test_id("close")
+                .on_press(move || shown.set(false))
+                .child(text("Close")),
+        )
         .child(when(
             move || shown.get(),
             move || {
@@ -86,8 +93,8 @@ fn start_repeated_updates_and_cancel_report_only_transitions() {
     see(&mut app, "Transitions [true]");
     let composed = editor.state();
     assert!(doc_text(composed.doc()).contains("にほ"));
-    // One transaction for each text composed, none for the repeated one.
-    assert_eq!(composed.revision(), state.revision() + 2);
+    // One edit, whichever texts came before it.
+    assert_eq!(composed.revision(), state.revision() + 1);
     compose(&mut app, false, "");
     see(&mut app, "Transitions [true, false]");
     see(&mut app, "Observed Seed");
@@ -169,7 +176,6 @@ fn a_composition_over_the_word_before_the_caret_draws_it_once() {
     sink_text(&mut app, "Release notesx");
     see(&mut app, "Release notesx");
     assert!(!app.shows("Release notesnotesx"), "the word reads twice");
-    see(&mut app, &doc("Release notesx"));
     compose(&mut app, false, "");
     see(&mut app, &doc("Release notesx"));
     see(&mut app, "Sel 15-15");
@@ -596,7 +602,7 @@ fn commit_at_once(app: &mut Headless, text: &str, composed: &str) {
 #[test]
 fn a_commit_replaces_the_composed_text_at_once() {
     let (mut app, editor) = composing_on(Os::Linux, "ab");
-    let revision = editor.state().revision();
+    let changes = changes_of(&editor);
     compose(&mut app, true, "가");
     commit_at_once(&mut app, "가", "나");
     reads(&mut app, &editor, "ab가나");
@@ -604,7 +610,7 @@ fn a_commit_replaces_the_composed_text_at_once() {
     app.wait(Duration::from_millis(80)).unwrap();
     reads(&mut app, &editor, "ab가나");
     assert!(!editor.composing());
-    assert_eq!(editor.state().revision(), revision + 2);
+    assert_eq!(*changes.lock().unwrap(), ["ab가나"]);
 }
 
 /// What was committed before the caret moved is not taken for a text the
@@ -721,7 +727,7 @@ fn a_caret_the_app_moves_leaves_the_composed_text() {
 }
 
 /// An app that commits the editor's transactions later
-/// (`dispatchTransaction`) gets each change of the composition once.
+/// (`dispatchTransaction`) gets the composition once, when it ends.
 #[test]
 fn a_composition_goes_in_once_where_the_app_commits_later() {
     let (mut app, editor) = composing_on(Os::Linux, "ab");
@@ -732,18 +738,227 @@ fn a_composition_goes_in_once_where_the_app_commits_later() {
     })));
     for (composed, expected) in [("n", "abn"), ("ni", "abni"), ("你", "ab你")] {
         compose(&mut app, true, composed);
-        let trs = std::mem::take(&mut *held.lock().unwrap());
-        assert_eq!(trs.len(), 1, "{composed}");
-        for tr in trs {
-            editor.update_state(editor.state().apply(tr).unwrap());
-        }
+        assert!(held.lock().unwrap().is_empty(), "{composed}");
         reads(&mut app, &editor, expected);
         app.wait(Duration::from_millis(50)).unwrap();
         assert!(editor.composing(), "{composed}");
     }
     commit_at_once(&mut app, "你", "");
     app.wait(Duration::from_millis(80)).unwrap();
-    assert!(held.lock().unwrap().is_empty(), "the commit went in before");
+    let trs = std::mem::take(&mut *held.lock().unwrap());
+    assert_eq!(trs.len(), 1);
+    for tr in trs {
+        editor.update_state(editor.state().apply(tr).unwrap());
+    }
+    reads(&mut app, &editor, "ab你");
+}
+
+/// The document's text at each change the session tells its listeners of.
+fn changes_of(editor: &EditorSession) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use nsh_base::rich_editor::view::SessionEventKind;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (list, read) = (seen.clone(), editor.clone());
+    editor.on(
+        SessionEventKind::Update,
+        std::sync::Arc::new(move |_| list.lock().unwrap().push(doc_text(read.state().doc()))),
+    );
+    seen
+}
+
+/// A key of a composition is no edit: the app hears of the text once, when
+/// it is committed, and reads it at any time.
+#[test]
+fn a_composed_key_changes_nothing_until_it_is_read() {
+    for os in EVERY_OS {
+        let (mut app, editor) = composing_on(os, "ab");
+        let changes = changes_of(&editor);
+        for composed in ["n", "ni", "ni'h"] {
+            compose_after(&mut app, os, "ab", composed);
+        }
+        see(&mut app, "abni'h");
+        assert!(changes.lock().unwrap().is_empty(), "{os:?}");
+        let first = editor.state();
+        assert_eq!(doc_text(first.doc()), "abni'h", "{os:?}");
+        assert_eq!(first.selection().head(), 7, "{os:?}");
+        compose_after(&mut app, os, "ab", "ni'hao");
+        let second = editor.state();
+        assert_eq!(doc_text(second.doc()), "abni'hao", "{os:?}");
+        assert!(second.revision() > first.revision(), "{os:?}");
+        assert!(changes.lock().unwrap().is_empty(), "{os:?}");
+        let text = match os {
+            Os::Linux | Os::Windows | Os::Web => "你好",
+            _ => "ab你好",
+        };
+        commit_at_once(&mut app, text, "");
+        app.wait(Duration::from_millis(80)).unwrap();
+        assert_eq!(*changes.lock().unwrap(), ["ab你好"], "{os:?}");
+        assert!(editor.state().revision() > second.revision(), "{os:?}");
+    }
+}
+
+/// The app hears at once that the first composed text fills an empty
+/// editor, for a Send button, and that it is empty again.
+#[test]
+fn an_empty_editor_says_that_composing_fills_it() {
+    for os in EVERY_OS {
+        let (mut app, editor) = composing_on(os, "");
+        let changes = changes_of(&editor);
+        for composed in ["n", "ni", "nih"] {
+            compose_after(&mut app, os, "", composed);
+        }
+        assert_eq!(*changes.lock().unwrap(), ["n"], "{os:?}");
+        // The app's `onChange` too.
+        see(&mut app, &doc("n"));
+        reads(&mut app, &editor, "nih");
+        let read = editor.state().revision();
+        if !matches!(os, Os::Linux | Os::Windows) {
+            sink_text(&mut app, "");
+        }
+        compose(&mut app, false, "");
+        reads(&mut app, &editor, "");
+        assert_eq!(*changes.lock().unwrap(), ["n", ""], "{os:?}");
+        see(&mut app, &doc(""));
+        assert!(editor.state().revision() > read, "{os:?}");
+        assert!(!editor.composing());
+    }
+}
+
+/// Positions the app reads while an input method composes are the
+/// document's it reads: with the composed text.
+#[test]
+fn positions_count_the_composed_text() {
+    #[derive(Clone, PartialEq, Props)]
+    struct PositionsProps {
+        session: Option<EditorSession>,
+    }
+
+    /// Says where each position's caret is, in steps of a letter, and the
+    /// position found there.
+    #[component]
+    fn Positions(props: PositionsProps) -> impl IntoElement {
+        let editor = props.session.clone().expect("a session");
+        let said = signal(String::new());
+        let asked = editor.clone();
+        view()
+            .child(
+                view()
+                    .test_id("editor")
+                    .w(px(600.0))
+                    .h(px(200.0))
+                    .child(rich_editor().editor(editor).size_full()),
+            )
+            .child(
+                view()
+                    .test_id("ask")
+                    .on_press(move || {
+                        let at = |pos| asked.coords_at_pos(pos, 1).expect("a caret");
+                        let x = |pos| at(pos).origin.x.0;
+                        let step = x(2) - x(1);
+                        let end = asked.state().doc().content().size() - 1;
+                        let carets: Vec<_> = (1..=end)
+                            .map(|pos| ((x(pos) - x(1)) / step).round() as i32)
+                            .collect();
+                        let hits: Vec<_> = (1..=end)
+                            .map(|pos| {
+                                let b = at(pos);
+                                let mid = b.origin.y + b.size.height * 0.5;
+                                asked.pos_at_coords(Point::new(b.origin.x, mid)).unwrap()
+                            })
+                            .collect();
+                        let caret = asked.selection_rect().expect("the caret").origin.x.0;
+                        let caret = ((caret - x(1)) / step).round() as i32;
+                        said.set(format!("{carets:?} {hits:?} {caret}"));
+                    })
+                    .child(text("Ask")),
+            )
+            .child(text(move || format!("Said {}", said.get())))
+    }
+
+    let editor = session(paragraphs(&["abcd"]));
+    let shown = editor.clone();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<Positions>(move || {
+        PositionsProps {
+            session: Some(shown.clone()),
+        }
+    }));
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Said ").unwrap();
+    app.type_text("id:editor", "").unwrap();
+    keys(&mut app, &["home", "right", "right"]);
+    compose(&mut app, true, "ni");
+    see(&mut app, "abnicd");
+    assert_eq!(editor.state().selection().head(), 5);
+    app.press("id:ask").unwrap();
+    // Inside the composed text there is no place for a caret: its end.
+    see(
+        &mut app,
+        "Said [0, 1, 2, 3, 4, 5, 6] [1, 2, 5, 5, 5, 6, 7] 4",
+    );
+}
+
+/// A change of the app's elsewhere takes the composed text in, and the
+/// composition goes on over it.
+#[test]
+fn a_composition_goes_on_after_the_app_changes_another_block() {
+    let made = session(paragraphs(&["ab", "x"]));
+    let editor = made.clone();
+    let mut app = start_session(move || made.clone(), Os::Linux, false, Idiom::Desktop);
+    app.type_text("id:editor", "").unwrap();
+    editor
+        .dispatch({
+            let mut tr = editor.state().tr();
+            tr.set_selection(TextSelection::create(tr.doc(), 3, None));
+            tr
+        })
+        .unwrap();
+    see(&mut app, "Sel 3-3");
+    compose(&mut app, true, "n");
+    compose(&mut app, true, "ni");
+    let mut tr = editor.state().tr();
+    let end = tr.doc().content().size() - 1;
+    tr.insert_text("y", Some(end), None);
+    editor.dispatch(tr).unwrap();
+    see(&mut app, "xy");
+    assert!(editor.composing());
+    see(&mut app, "abni");
+    compose(&mut app, true, "nih");
+    see(&mut app, "abnih");
+    commit_at_once(&mut app, "你", "");
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_eq!(doc_text(editor.state().doc()), "ab你|xy");
+    keys(&mut app, &["mod+z", "mod+z"]);
+    app.settle();
+    let left = doc_text(editor.state().doc());
+    assert!(!left.contains('你') && !left.contains("ni"), "{left}");
+}
+
+/// The editor goes away while an input method composes: the document has
+/// the text, and the session's listeners hear of it.
+#[test]
+fn an_editor_that_goes_away_keeps_the_composed_text() {
+    let editor = session(paragraphs(&["Seed"]));
+    let shown = editor.clone();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<CompositionProbe>(
+        move || CompositionProps {
+            session: Some(shown.clone()),
+            close_on_end: false,
+        },
+    ));
+    config.environment.os = Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Transitions []").unwrap();
+    app.type_text("id:composition-editor", "").unwrap();
+    compose(&mut app, true, "ni");
+    see(&mut app, "Transitions [true]");
+    let changes = changes_of(&editor);
+    app.press("id:close").unwrap();
+    see(&mut app, "Closed");
+    app.settle();
+    assert_eq!(*changes.lock().unwrap(), ["niSeed"]);
+    let text = doc_text(editor.state().doc());
+    assert!(text.contains("ni") && text.len() == 6, "{text}");
 }
 
 /// Text the app inserts through the editor's ref while an input method

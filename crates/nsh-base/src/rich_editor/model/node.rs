@@ -283,6 +283,15 @@ impl Node {
         attrs_eq && Mark::same_set(&self.0.marks, marks.unwrap_or(&[]))
     }
 
+    /// Whether it is a document with nothing in it, or a single empty
+    /// textblock.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.content().size() == 0
+            || (self.child_count() == 1
+                && self.child(0).is_textblock()
+                && self.child(0).content().size() == 0)
+    }
+
     /// The same markup with other content.
     pub fn copy(&self, content: Fragment) -> Node {
         if content == self.0.content || self.is_text() {

@@ -206,6 +206,14 @@ impl EditorState {
         self.0.revision
     }
 
+    /// The same state under another revision.
+    pub(crate) fn with_revision(&self, revision: u64) -> Self {
+        Self(Arc::new(Inner {
+            revision,
+            ..(*self.0).clone()
+        }))
+    }
+
     /// Grows each time an applied transaction asked to scroll the
     /// selection into view.
     pub fn scroll_to_selection(&self) -> u64 {

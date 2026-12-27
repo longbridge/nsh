@@ -99,11 +99,18 @@ impl NodeViewCx {
     /// Where the node starts in the current document (ProseMirror's
     /// `getPos`); `None` once it is gone.
     pub fn pos(&self) -> Option<usize> {
-        (self.get_pos)()
+        (self.get_pos)().map(|pos| self.session.read_pos(pos))
     }
 
     /// The node getter, to keep in the element's handlers.
     pub fn get_pos(&self) -> Rc<dyn Fn() -> Option<usize>> {
+        let (get_pos, session) = (self.get_pos.clone(), self.session.clone());
+        Rc::new(move || get_pos().map(|pos| session.read_pos(pos)))
+    }
+
+    /// Where it is in the document without what an input method composes
+    /// ([`EditorSession::read_pos`] gives the other).
+    pub(crate) fn settled_pos(&self) -> Rc<dyn Fn() -> Option<usize>> {
         self.get_pos.clone()
     }
 
@@ -162,11 +169,18 @@ impl DecorationViewCx {
     /// Where it is in the current document (ProseMirror's `getPos`);
     /// `None` once it is gone.
     pub fn pos(&self) -> Option<usize> {
-        (self.get_pos)()
+        (self.get_pos)().map(|pos| self.session.read_pos(pos))
     }
 
     /// The position getter, to keep in the element's handlers.
     pub fn get_pos(&self) -> Rc<dyn Fn() -> Option<usize>> {
+        let (get_pos, session) = (self.get_pos.clone(), self.session.clone());
+        Rc::new(move || get_pos().map(|pos| session.read_pos(pos)))
+    }
+
+    /// Where it is in the document without what an input method composes
+    /// ([`EditorSession::read_pos`] gives the other).
+    pub(crate) fn settled_pos(&self) -> Rc<dyn Fn() -> Option<usize>> {
         self.get_pos.clone()
     }
 }

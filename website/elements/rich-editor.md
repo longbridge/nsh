@@ -60,10 +60,12 @@ when it ends, including cancellation. Updates to the text being composed keep th
 observes the session's updated `composing` value and any committed text, so an app can retain the editor view
 while composition is active and release it when it ends.
 
-The text being composed is part of the document as it changes, underlined until it is committed: `getText()`,
-`getJSON()` and `isEmpty` read what the user sees, and `onChange` and the revision follow each change of it. Undo
-takes back a composition and its commit in one step. Input rules read the text once the composition ends. An app
-that must not act on unfinished text, such as saving a draft, can check `editor.composing`.
+The text being composed is part of the document when you read it, underlined until it is committed: `getText()`,
+`getJSON()` and `isEmpty` give what the user sees. `onChange` does not fire for every key of a composition. It fires
+when the text is committed, and when the first composed text fills an empty editor or its removal empties it again,
+so a Send button can follow `isEmpty`. Undo takes back a composition and its commit in one step. Input rules read the
+text once the composition ends. An app that must not act on unfinished text, such as saving a draft, can check
+`editor.composing`.
 
 When the app changes the text an input method composes into while it composes in a view
 (`setContent("")` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends

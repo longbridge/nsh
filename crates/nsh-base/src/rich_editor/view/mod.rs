@@ -310,9 +310,10 @@ pub enum RichEditorEvent {
     /// The editor lost the focus.
     Blur,
     /// An input method started or ended composition in this view. Reports
-    /// only state transitions. The text it composes is the document's as it
-    /// changes, reported by `Change`: the start comes before the first of
-    /// it, the end after what was committed or taken out again.
+    /// only state transitions. What is read of the document meanwhile has the
+    /// text composed so far; `Change` reports it once, when it is committed,
+    /// and when it makes an empty document not empty or leaves it empty again.
+    /// The end comes after what was committed or taken out.
     #[args(composing)]
     CompositionChange(bool),
     /// Text was typed while the editor cannot be edited; the document is

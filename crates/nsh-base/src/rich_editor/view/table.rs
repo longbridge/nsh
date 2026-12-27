@@ -1165,6 +1165,7 @@ impl Rv {
     /// go before it dragged reports its press. On touch screens a press is a
     /// tap and reports at once.
     pub(crate) fn start_table_drag(&self, drag: TableDrag, at: Point<Points>, page: Point<Points>) {
+        self.settle_drawn();
         let state = self.session.state();
         let selection = match drag {
             TableDrag::MoveCol { table, from, .. } => {
@@ -1341,7 +1342,7 @@ impl Rv {
     /// Whether column `col` of the table at `table`, `drawn` wide, is
     /// stretched into a `fullWidth` table's room ([`stretched`]).
     fn stretched(&self, table: usize, col: usize, drawn: Points) -> bool {
-        let state = self.session.state();
+        let state = self.session.settled_state();
         let Some(node) = state.doc().node_at(table) else {
             return false;
         };

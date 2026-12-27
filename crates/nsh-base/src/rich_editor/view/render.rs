@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{BlockRoom, DOC, Geometry, InlineMap, Run, UpperSpacer, slot_id},
+    geometry::{BlockRoom, ComposedOver, DOC, Geometry, InlineMap, Run, UpperSpacer, slot_id},
     node_view::{DecorationViewCx, MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
@@ -36,9 +36,10 @@ use crate::{
     input,
     link_hint::{HintAt, link_hint},
     rich_editor::{
-        model::{DomOutputSpec, Mark, Node, utf16_len},
+        model::{DomOutputSpec, Fragment, Mark, Node, utf16_len},
         state::{Affinity, Decoration, DecorationKind, DecorationView},
         tables::{TableRole, table_role},
+        transform::StepMap,
     },
     syntax::Token,
     text_view::{highlight::Tokens, merge_styles, state_part_style},
@@ -1340,6 +1341,7 @@ fn task_checkbox(rv: Rv, item: ReadSignal<BlockItem>) -> impl IntoElement {
                 .checked(checked)
                 .disabled(move || !props.editable.get())
                 .on_change(move |next: &bool| {
+                    press_rv.settle_drawn();
                     if let Some(pos) = press_rv.block_pos(item.get_untracked().id) {
                         press_rv.set_checked(pos, *next);
                     }
@@ -2066,7 +2068,7 @@ fn inline_of(
         });
         text_at += 1;
     }
-    out.map.size = size;
+    out.map.units = size as u32;
     out.map.len = text_at;
     out
 }
@@ -2081,13 +2083,6 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
     let highlighted: Signal<Option<(String, Tokens)>> = signal(None);
     let pending: Rc<RefCell<Option<String>>> = Rc::default();
     let detected: Detected = Rc::default();
-    // Its own range: composing in one block draws no other again.
-    let composed_rv = rv.clone();
-    let composition = computed(move || {
-        composed_rv
-            .composition
-            .with(|at| at.and_then(|(block, from, to)| (block == id).then_some((from, to))))
-    });
     let content = computed(move || {
         inline_rv.deco_rev.get();
         let it = item.get();
@@ -2098,19 +2093,55 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
         } else {
             1
         };
-        let decorations = if has_decos {
+        let mut decorations = if has_decos {
             inline_rv.decorations_in(start, start + it.node.content().size())
         } else {
             Vec::new()
         };
-        let inline = inline_of(
-            &it.node,
+        let mut tokens = code_tokens(&inline_rv, &it.node, highlighted, &pending, &detected);
+        let composition = inline_rv.composition_in(id);
+        let over = composition
+            .as_ref()
+            .and_then(|c| c.over.as_ref())
+            .filter(|(at, _)| at.to <= it.node.content().size());
+        // What the document does not have yet, drawn as if it had it.
+        let node = match over {
+            None => it.node.clone(),
+            Some((at, text)) => {
+                let step = StepMap::new(vec![start + at.from, at.to - at.from, at.len], false);
+                decorations = decorations.iter().filter_map(|d| d.map(&step)).collect();
+                tokens = tokens_around(tokens, at);
+                let content = it.node.content();
+                // A text of its own, as it is drawn: not joined to its
+                // neighbors.
+                let mut nodes = Vec::with_capacity(content.child_count() + 2);
+                if at.from > 0 {
+                    nodes.extend_from_slice(content.cut(0, at.from).children());
+                }
+                nodes.extend(text.clone());
+                if at.to < content.size() {
+                    nodes.extend_from_slice(content.cut(at.to, content.size()).children());
+                }
+                it.node.copy(Fragment::from_joined(nodes))
+            }
+        };
+        let mut inline = inline_of(
+            &node,
             start,
             &decorations,
-            composition.get(),
-            &code_tokens(&inline_rv, &it.node, highlighted, &pending, &detected),
+            composition.as_ref().map(|c| (c.from, c.to)),
+            &tokens,
             |n| inline_rv.leaf_text(n),
         );
+        if let Some((at, _)) = over {
+            inline.map.composed = Some(Box::new(*at));
+            inline.map.units = it.node.content().size() as u32;
+            for piece in &mut inline.pieces {
+                if let Piece::Leaf { offset, .. } | Piece::View { offset, .. } = piece {
+                    *offset = at.settled(*offset);
+                }
+            }
+        }
         if let Some(geo) = inline_rv.geo.borrow_mut().texts.get_mut(&id) {
             geo.map = inline.map.clone();
         }
@@ -2145,14 +2176,11 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
             // edited spans rather than rebuilding every span in the block.
             let keys = RefCell::new(SpanKeys::default());
             let rows = computed(move || {
-                let inline = content.get();
-                let mut pieces: Vec<SpanPiece> = inline
-                    .pieces
-                    .iter()
-                    .cloned()
-                    .map(SpanPiece::Piece)
-                    .collect();
-                if inline.pieces == [Piece::Filler]
+                let mut pieces: Vec<SpanPiece> = content.with(|inline| {
+                    let pieces = inline.pieces.iter().cloned();
+                    pieces.map(SpanPiece::Piece).collect()
+                });
+                if pieces == [SpanPiece::Piece(Piece::Filler)]
                     && let Some(label) = placeholder.get()
                 {
                     pieces.push(SpanPiece::Placeholder(label));
@@ -2170,6 +2198,23 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
         .on_layout(move |b: &Bounds<Points>| frame_rv.set_text_frame(id, owner, *b))
         .child(selection_rects(sel_rv, id))
         .child(text)
+}
+
+/// The colors of a code block around what an input method composes in it.
+fn tokens_around(
+    tokens: Vec<(usize, usize, Token)>,
+    at: &ComposedOver,
+) -> Vec<(usize, usize, Token)> {
+    let mut out = Vec::with_capacity(tokens.len() + 1);
+    for (from, to, token) in tokens {
+        if from < at.from {
+            out.push((from, to.min(at.from), token));
+        }
+        if to > at.to {
+            out.push((at.drawn(from.max(at.to)), at.drawn(to), token));
+        }
+    }
+    out
 }
 
 /// A code block's code when it last named no language, and the language
@@ -2534,6 +2579,9 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
             }
             if composed {
                 span = span.underline();
+                if marks.is_empty() && classes.is_empty() && styles.is_empty() {
+                    return part(span, rv, Part::Composition).into_element();
+                }
             }
             if marks.is_empty() && !composed {
                 if let Some(class) = parts::join(classes) {
@@ -3002,13 +3050,13 @@ fn gap_cursor(rv: Rv) -> impl IntoElement {
     let (blink, focused) = (rv.blink, rv.focused);
     dynamic(move || {
         rv.sel_rev.get();
-        rv.layout_rev.get();
-        rv.doc_rev.get();
         let pos = {
             let state = rv.st.borrow();
             let sel = state.selection();
             sel.is_gap_cursor().then(|| sel.head())?
         };
+        rv.layout_rev.get();
+        rv.doc_rev.get();
         let line = rv.block_edge_rect(pos)?;
         Some(part(
             rect(Bounds::new(
@@ -3180,7 +3228,15 @@ fn sink(rv: Rv) -> impl IntoElement {
     let sink_origin = computed(move || at.get().1);
     let text_selection_rects = {
         let rv = rv.clone();
+        let last: RefCell<Option<Arc<[Bounds<Points>]>>> = RefCell::default();
         computed(move || {
+            // While an input method composes, the caret they know is at the
+            // start of its text, where the sink is and moves with it.
+            if rv.composing_text.get()
+                && let Some(last) = &*last.borrow()
+            {
+                return last.clone();
+            }
             rv.sel_rev.get();
             rv.layout_rev.get();
             let origin = sink_origin.get();
@@ -3192,7 +3248,9 @@ fn sink(rv: Rv) -> impl IntoElement {
                     b
                 })
                 .collect();
-            Arc::<[Bounds<Points>]>::from(rects)
+            let rects = Arc::<[Bounds<Points>]>::from(rects);
+            *last.borrow_mut() = Some(rects.clone());
+            rects
         })
     };
     let props = rv.props;
@@ -3252,7 +3310,7 @@ fn sink(rv: Rv) -> impl IntoElement {
             }
             rv.doc_rev.get();
             rv.sel_rev.get();
-            let state = rv.session.state();
+            let state = rv.session.settled_state();
             let sel = state.selection();
             let mut doc = doc_text.borrow_mut();
             let text = doc.of(state.doc());
@@ -3438,6 +3496,7 @@ impl Rv {
     /// `details` block that just closed: it goes to the end of the block's
     /// summary line, which is always drawn.
     pub(crate) fn caret_out_of_hidden(&self) {
+        self.settle_drawn();
         let mut tr = {
             // The session's state, not the one drawn last: a press may have
             // moved the caret already, and the view has not taken it yet.
@@ -4153,7 +4212,7 @@ mod tests {
                 matches!(inline.pieces.last(), Some(Piece::Filler)),
                 "{separator:?}"
             );
-            assert_eq!(inline.map.to_text(inline.map.size), inline.map.len);
+            assert_eq!(inline.map.to_text(inline.map.size()), inline.map.len);
         }
     }
 

@@ -456,13 +456,15 @@ fn backspace_at_a_paragraph_start_joins_into_the_previous() {
 // Composition.
 
 #[test]
-fn a_composition_goes_into_the_document_as_it_changes() {
+fn a_composition_is_drawn_as_it_changes() {
     let mut app = start(paragraphs(&["ab"]));
     focus(&mut app);
     keys(&mut app, &["end"]);
     compose(&mut app, true, "に");
     compose(&mut app, true, "にほ");
     see(&mut app, "abにほ");
+    sink_text(&mut app, "にほ");
+    compose(&mut app, false, "");
     see(&mut app, &tree(r#"doc(paragraph("abにほ"))"#));
     see(&mut app, "Sel 5-5");
 }
@@ -492,7 +494,6 @@ fn the_caret_shows_after_the_composition() {
     compose(&mut app, true, "にほ");
     see(&mut app, "abにほ");
     let composing = caret_x(&mut app, "the caret after にほ", |x| x > before);
-    see(&mut app, "Sel 5-5");
     app.type_text("id:editor", "にほ").unwrap();
     compose(&mut app, false, "");
     see(&mut app, &tree(r#"doc(paragraph("abにほ"))"#));
@@ -608,7 +609,7 @@ fn a_composition_over_a_selection_replaces_it() {
 }
 
 #[test]
-fn a_composition_the_input_holds_goes_into_the_document_as_it_changes() {
+fn a_composition_the_input_holds_goes_into_the_document_once() {
     let mut app = start_on(paragraphs(&["ab"]), Os::Web, false);
     focus(&mut app);
     keys(&mut app, &["end"]);
@@ -616,7 +617,7 @@ fn a_composition_the_input_holds_goes_into_the_document_as_it_changes() {
     sink_text(&mut app, "n");
     compose(&mut app, true, "ni");
     sink_text(&mut app, "ni");
-    see(&mut app, &tree(r#"doc(paragraph("abni"))"#));
+    see(&mut app, "abni");
     sink_text(&mut app, "你");
     compose(&mut app, false, "");
     see(&mut app, &tree(r#"doc(paragraph("ab你"))"#));
@@ -1826,7 +1827,8 @@ fn reactive_editable_updates_sink_input_config() {
     // keeps what was composed before, and the sink turns read-only.
     compose(&mut app, true, "ni");
     see(&mut app, "Comp true");
-    see(&mut app, &doc("xniab"));
+    see(&mut app, "xniab");
+    assert_eq!(doc_text(sess_for_test.state().doc()), "xniab");
     sess_for_test.set_editable(false);
     app.wait_until(
         "sink becomes readonly via session",

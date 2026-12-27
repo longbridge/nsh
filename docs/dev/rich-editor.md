@@ -317,10 +317,16 @@ for a correction that shortens the word it falls inside the old word, and the ch
 before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
 next key or a caret the editor follows (`follow_sink_caret`), so an edit whose text never comes does not keep a later
 move there from being followed.
-What an input method composes goes into the document as it changes, as in ProseMirror (`Rv::compose`, #8498), so a
-read has what the user sees and a clear takes it with the rest. Each change is a transaction tagged with the
-composition's id (`composition` meta, which the history groups with the commit). The composed text is underlined
-(`Rv::composition`, its range in its block), the caret is drawn after it, as a native text view draws it after its marked
+What an input method composes is the document's text as anyone reads it, as in ProseMirror (`Rv::compose`, #8498), so a
+read has what the user sees and a clear takes it with the rest. A key of a composition is not a transaction, though: an
+edit would cost more than drawing the text. The session holds it beside its state (`EditorSession::compose`), and the
+view draws it over the document (`Rv::compose_over`: `ComposedOver`, in its block's `InlineMap`, maps the positions).
+`EditorSession::state()` gives the state with it, made when something reads it; the view's own drawing reads
+`settled_state()`, without it. The state takes it for good, as one transaction, when the composition ends or something
+else dispatches (`settle`). The transaction has the composition's id (`composition` meta, which the history groups with
+the commit). No one hears of a key, except that an empty document is not empty any more, or is again
+(`tell_composed`), which a Send button needs. A place the view cannot draw over (a selected range, a gap cursor) is
+edited at once (`compose_now`). The composed text is underlined, the caret is drawn after it, as a native text view draws it after its marked
 text (on its line, also where the text after it wraps to the next), while the sink (where the candidates open) stays
 at its start. Platforms report it in three ways: in the input's text (UIKit, Android, a browser), with its place there
 but not always the text (AppKit's `start`), or apart from the text, which changes only with a commit (GTK, RichEdit,
