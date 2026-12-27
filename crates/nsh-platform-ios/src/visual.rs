@@ -1337,13 +1337,15 @@ fn shape_gradient_geometry(
                 .linear_angle(box_size)
                 .unwrap_or(nsh_core::geometry::deg(180.0));
             // CSS: the gradient line through the center at `angle` (0 up,
-            // clockwise), long enough that corners get the end colors.
+            // clockwise), long enough that corners get the end colors. Core
+            // Animation has a color at right angles to its line in the unit
+            // square, not in the box, so its ends are not that line's but
+            // those that give every point of the box the same color.
             let (s, c) = (angle.0 as f64).sin_cos();
-            let len = (w * s).abs() + (h * c).abs();
-            let (dx, dy) = (s * len / 2.0, -c * len / 2.0);
-            let (cx, cy) = (w / 2.0, h / 2.0);
-            g.setStartPoint(CGPoint::new((cx - dx) / w, (cy - dy) / h));
-            g.setEndPoint(CGPoint::new((cx + dx) / w, (cy + dy) / h));
+            let (x, y) = (w * s, -h * c);
+            let k = (x.abs() + y.abs()) / (2.0 * (x * x + y * y));
+            g.setStartPoint(CGPoint::new(0.5 - x * k, 0.5 - y * k));
+            g.setEndPoint(CGPoint::new(0.5 + x * k, 0.5 + y * k));
             1.0
         }
     }
