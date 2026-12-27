@@ -506,6 +506,51 @@ fn a_send_reads_the_word_still_being_composed() {
     }
 }
 
+/// The app sends while the editor keeps the focus, and the input method then
+/// commits what it composed, which can read otherwise: Microsoft Pinyin
+/// shows "ni'hao" and commits "nihao". It is not typed into the next message.
+/// What is typed after the composition's end is.
+#[test]
+fn a_commit_that_reads_otherwise_is_not_typed_after_a_send() {
+    for os in [Os::Linux, Os::Windows] {
+        for commits in [true, false] {
+            let (mut app, editor) = composing_on(os, "ab");
+            for composed in ["ni", "ni'h", "ni'hao"] {
+                compose(&mut app, true, composed);
+            }
+            reads(&mut app, &editor, "abni'hao");
+            let mut tr = editor.state().tr();
+            let end = tr.doc().content().size() - 1;
+            tr.delete(1, end).unwrap();
+            editor.dispatch(tr).unwrap();
+            app.wait_until("it ends", Duration::from_secs(5), |_| !editor.composing())
+                .unwrap();
+            if commits {
+                sink_text(&mut app, "nihao");
+            }
+            compose(&mut app, false, "");
+            app.wait(Duration::from_millis(80)).unwrap();
+            assert_eq!(doc_text(editor.state().doc()), "", "{os:?}");
+            sink_text(&mut app, "x");
+            reads(&mut app, &editor, "x");
+        }
+    }
+}
+
+/// On Windows the end always follows the commit, however late: the document
+/// never reads the commit beside the composed text it replaces.
+#[test]
+fn a_late_end_on_windows_does_not_show_the_commit_twice() {
+    let (mut app, editor) = composing_on(Os::Windows, "ab");
+    compose(&mut app, true, "ni'hao");
+    reads(&mut app, &editor, "abni'hao");
+    sink_text(&mut app, "nihao");
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_eq!(doc_text(editor.state().doc()), "abni'hao");
+    compose(&mut app, false, "");
+    reads(&mut app, &editor, "abnihao");
+}
+
 /// GTK drops what is composed when the focus leaves, as a press on a Send
 /// button does: the document keeps it, and the next word is typed after it.
 #[test]

@@ -284,11 +284,10 @@ struct Sink {
     /// it lasts, `text` is what the document took of the sink with the
     /// composed text in it, on every platform.
     composition: Option<Composition>,
-    /// The text of a composition the app's change ended
-    /// (`composition_moved`), until the sink's next text: a platform
-    /// that commits it as an edit (an input method that commits on reset)
-    /// reports it at that text's end, where it is not typed.
-    dropped: Option<(String, String)>,
+    /// A composition the app's change ended (`composition_moved`), until
+    /// the sink's next text: a platform that commits it as an edit (an input
+    /// method that commits on reset) reports it there, where it is not typed.
+    dropped: Option<Dropped>,
     /// The sink's edit is being applied on iOS: the keys it makes leave the
     /// sink as the platform holds it, checked once they ran.
     editing: bool,
@@ -336,6 +335,19 @@ struct Sink {
     /// the new text before that text is the replacement's own, not a move
     /// to follow (`sink_selection`). Kept as `deletion` is.
     replacement: Option<((usize, usize), String)>,
+}
+
+/// A composition the app's change ended, which the platform may commit after.
+#[derive(Debug)]
+struct Dropped {
+    /// The composed text, and the text of the sink that held it.
+    composed: String,
+    held: String,
+    /// The platform reports the composed text apart from the input's
+    /// ([`Composition::apart`]) and has yet to report the composition's end:
+    /// a text before that is the commit, whatever it reads (Microsoft Pinyin
+    /// shows "ni'hao" and commits "nihao").
+    open: bool,
 }
 
 /// An input method's composition in the sink. Its text goes into the
@@ -1707,8 +1719,10 @@ impl Rv {
             sink.pointer_ends.clear();
             // A composition the app's change ended, committed by the platform
             // after all: in the text it held, or in the value set since.
-            sink.dropped.take().is_some_and(|(composed, held)| {
-                text == held || text.strip_suffix(composed.as_str()) == Some(sink.text.as_str())
+            sink.dropped.take().is_some_and(|dropped| {
+                dropped.open
+                    || text == dropped.held
+                    || text.strip_suffix(dropped.composed.as_str()) == Some(sink.text.as_str())
             })
         };
         if ended {
@@ -1746,7 +1760,12 @@ impl Rv {
         // A commit where the composed text is reported apart: it takes the
         // composed text's place, or goes before what is composed next. The
         // composition's end or change says which and follows at once;
-        // without one, the same text is composed again after it.
+        // without one, the same text is composed again after it. On Windows
+        // one always comes, and a wait that ran out first, on a busy machine,
+        // would show the commit beside what it replaces.
+        if os() == Os::Windows {
+            return;
+        }
         let rv = self.clone();
         let wait = self.scroll_owner.run(|| {
             set_timeout(SINK_TEXT_WAIT, move || {
@@ -2532,8 +2551,11 @@ impl Rv {
                 sink.composing = false;
                 // The platform may still report the composition's end as a
                 // change of its text.
-                sink.dropped = (!composition.composed.is_empty())
-                    .then(|| (std::mem::take(&mut composition.composed), sink.text.clone()));
+                sink.dropped = (!composition.composed.is_empty()).then(|| Dropped {
+                    composed: std::mem::take(&mut composition.composed),
+                    held: sink.text.clone(),
+                    open: composition.apart,
+                });
                 // What the platform holds: the text it last reported, or that
                 // with the composed text in it. `empty_sink` replaces it and
                 // keeps it as one the platform may still report.
@@ -2633,6 +2655,8 @@ impl Rv {
             // Observers can unmount the editor, so publish the transition only
             // after its sink and composition state have reached their final values.
             self.cx.emit(RichEditorEvent::CompositionChange(false));
+        } else if let Some(dropped) = &mut self.sink.borrow_mut().dropped {
+            dropped.open = false;
         }
         if !composing && let Some(turn) = self.held_press.turn() {
             // Where the press lands is read in the text's layout: the one
@@ -6821,7 +6845,7 @@ fn caret_text_range(state: &EditorState, before: &str, after: &str) -> Option<(u
     let reads = back <= offset
         && utf16_slice(&line, offset - back, offset) == before
         && utf16_slice(&line, offset, offset + ahead) == after;
-    reads.then_some((head - back, head + ahead))
+    reads.then(|| (head - back, head + ahead))
 }
 
 /// Puts `text` over `from..to`, the text around the caret. The caret ends
