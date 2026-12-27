@@ -721,6 +721,12 @@ Things that were found the hard way. Read the section of the area you change bef
   they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
   Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
   must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
+- **Android, elements that step and TalkBack**: `increment` and `decrement` are a scroll view's actions there, so
+  TalkBack takes the element for a list and stops on each child of it that has a text in it, though the element is a
+  stop itself: a plot's axes were silent stops over the whole plot, as their labels lie outside its bounds (#8483).
+  What is in one that has a name, and a value or the role of an image, is not important for accessibility
+  (`Mounter.saidAround`), but for what can be acted on, has a name or a value, or is a live region. In any other its
+  texts are all there is to say, and stay stops. `tests/text-reach/run.py` checks it on a device or emulator.
 - **Android, an input and its field**: services go to the `EditText`, which has the focus and the text, not to the
   `InputBox` around it, so an input's `A11y` is on the field (`A11y.element`) and the box is not important for
   accessibility. TalkBack reads a field as its text and then its hint text, and passes over its content description:
