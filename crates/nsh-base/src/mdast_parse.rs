@@ -656,80 +656,127 @@ fn starts_html(line: &str, inside: bool) -> Start {
             None => return Start::Text,
         },
     };
-    // Most tags with text after them have another at the end.
-    let long = after.len() > 256;
-    let near = &after.as_bytes()[after.len() - after.len().min(256)..];
-    let last = near
-        .iter()
-        .rfind(|b| matches!(b, b'<' | b'>' | b'"' | b'\''));
-    if matches!(last, Some(b'<' | b'>')) {
+    let after = after.as_bytes();
+    // The tag has no attributes, and text after it.
+    if after.first() == Some(&b'>') {
         return Start::Text;
     }
-    if long {
-        return Start::Long;
+    // Most tags with text after them have another at the end.
+    if let Some(near) = after.last_chunk::<16>() {
+        // A bit for each byte that is one of two, the last byte's the highest.
+        let find = |a, b| {
+            (0..16).fold(0, |bits, i| {
+                bits | (((near[i] == a) | (near[i] == b)) as u16) << i
+            })
+        };
+        if find(b'<', b'>') > find(b'"', b'\'') {
+            return Start::Text;
+        }
     }
-    if is_tag_end(after.as_bytes(), tag.len() < rest.len()) {
+    // A long one is not read to its end.
+    if after.len() > 256 {
+        let mut near = after[after.len() - 256..].iter();
+        let last = near.rfind(|b| matches!(b, b'<' | b'>' | b'"' | b'\''));
+        return match last {
+            Some(b'<' | b'>') => Start::Text,
+            _ => Start::Long,
+        };
+    }
+    if is_tag_end(after, tag.len() < rest.len()) {
         Start::Tag
     } else {
         Start::Text
     }
 }
 
+/// What each byte of a tag's attributes leads to, for [`is_tag_end`]. A state
+/// is the place of 6 bits in an entry, and these are the state after it.
+const ATTRIBUTES: [u64; 256] = {
+    let mut table = [0; 256];
+    let mut b = 0;
+    while b < 256 {
+        let c = b as u8;
+        let space = matches!(c, b' ' | b'\t');
+        let first = c.is_ascii_alphanumeric() || matches!(c, b':' | b'_');
+        let value = !space && !matches!(c, b'"' | b'\'' | b'/' | b'<' | b'=' | b'>' | b'`');
+        // Any other pair is `END_FAILED`, which is 0 and stays it.
+        let next = [
+            (END_BETWEEN, space, END_BETWEEN),
+            (END_BETWEEN, first, END_NAME),
+            (END_NAME, first || matches!(c, b'-' | b'.'), END_NAME),
+            (END_NAME, space, END_SPACE),
+            (END_SPACE, space, END_SPACE),
+            (END_SPACE, first, END_NAME),
+            // A value without quotes may be followed by one more.
+            (END_NAME, c == b'=', END_EQUALS),
+            (END_SPACE, c == b'=', END_EQUALS),
+            (END_VALUE, c == b'=', END_EQUALS),
+            (END_EQUALS, space, END_EQUALS),
+            (END_EQUALS, value, END_VALUE),
+            (END_EQUALS, c == b'"', END_DOUBLE),
+            (END_EQUALS, c == b'\'', END_SINGLE),
+            (END_VALUE, value, END_VALUE),
+            (END_VALUE, space, END_SPACE),
+            (END_DOUBLE, c != b'"', END_DOUBLE),
+            (END_DOUBLE, c == b'"', END_QUOTED),
+            (END_SINGLE, c != b'\'', END_SINGLE),
+            (END_SINGLE, c == b'\'', END_QUOTED),
+            (END_QUOTED, space, END_BETWEEN),
+            // Only as the last byte.
+            (END_BETWEEN, c == b'/', END_SLASH),
+            (END_NAME, c == b'/', END_SLASH),
+            (END_SPACE, c == b'/', END_SLASH),
+            (END_EQUALS, c == b'/', END_SLASH),
+            (END_VALUE, c == b'/', END_SLASH),
+            (END_QUOTED, c == b'/', END_SLASH),
+        ];
+        let mut i = 0;
+        while i < next.len() {
+            let (from, on, to) = next[i];
+            if on {
+                table[b] |= to << from;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    table
+};
+const END_FAILED: u64 = 0;
+/// Before an attribute.
+const END_BETWEEN: u64 = 6;
+const END_NAME: u64 = 12;
+/// In the space after a name or a value without quotes.
+const END_SPACE: u64 = 18;
+const END_EQUALS: u64 = 24;
+const END_VALUE: u64 = 30;
+const END_DOUBLE: u64 = 36;
+const END_SINGLE: u64 = 42;
+/// After a value's closing quote.
+const END_QUOTED: u64 = 48;
+const END_SLASH: u64 = 54;
+
 /// Whether `text` is all that is between a tag's name and its `>`, as
 /// `markdown-rs` reads it: attributes, and none in a `closing` tag.
 fn is_tag_end(text: &[u8], closing: bool) -> bool {
-    #[inline(always)]
-    fn skip(text: &[u8], mut at: usize, is: impl Fn(u8) -> bool) -> usize {
-        while text.get(at).is_some_and(|&b| is(b)) {
-            at += 1;
-        }
-        at
-    }
-    let is_space = |b| matches!(b, b' ' | b'\t');
-    let mut at = skip(text, 0, is_space);
     if closing {
-        return at == text.len();
+        return text.iter().all(|b| matches!(b, b' ' | b'\t'));
     }
-    while text
-        .get(at)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_'))
-    {
-        at = skip(text, at + 1, |b| {
-            // Most names have only small letters.
-            b.is_ascii_lowercase()
-                || b.is_ascii_alphanumeric()
-                || matches!(b, b'-' | b'.' | b':' | b'_')
-        });
-        at = skip(text, at, is_space);
-        // A value without quotes may be followed by one more.
-        while text.get(at) == Some(&b'=') {
-            at = skip(text, at + 1, is_space);
-            match text.get(at) {
-                None | Some(b'<' | b'=' | b'>' | b'`') => return false,
-                Some(quote @ (b'"' | b'\'')) => {
-                    at = skip(text, at + 1, |b| b != *quote) + 1;
-                    if at > text.len() {
-                        return false;
-                    }
-                    if !matches!(text.get(at), None | Some(b' ' | b'\t' | b'/')) {
-                        return false;
-                    }
-                    at = skip(text, at, is_space);
-                    break;
-                }
-                Some(_) => {
-                    at = skip(text, at, |b| {
-                        !matches!(
-                            b,
-                            b' ' | b'\t' | b'"' | b'\'' | b'/' | b'<' | b'=' | b'>' | b'`'
-                        )
-                    });
-                    at = skip(text, at, is_space);
-                }
-            }
+    // No branch for what a byte is: that costs more than to read it.
+    let read = |state, part: &[u8]| {
+        part.iter()
+            .fold(state, |state, &b| (ATTRIBUTES[b as usize] >> state) & 63)
+    };
+    let (start, rest) = text.split_at(text.len().min(32));
+    let mut state = read(END_BETWEEN, start);
+    for part in rest.chunks(32) {
+        // The rest may be a long line of text.
+        if state == END_FAILED {
+            return false;
         }
+        state = read(state, part);
     }
-    at == text.len() || text[at..] == *b"/"
+    !matches!(state, END_FAILED | END_EQUALS | END_DOUBLE | END_SINGLE)
 }
 
 /// The tags with the first letter of `name` that start an HTML block whatever
@@ -1119,6 +1166,8 @@ mod tests {
                     "<b a=\"</b>\" c='<' />",
                     "<b a='\"' c>",
                     "<b a = b c=d=e :f _g.h-i=/>",
+                    "<b a='b' c\t=\td-e.f?g  h/>",
+                    "<b a=é_b b =/>",
                 ],
             ),
             ("long", &[&format!("<b {long}>"), &format!("<b {long}/>")]),
@@ -1150,6 +1199,12 @@ mod tests {
                     "<b a==b>",
                     "<b a=b\"c>",
                     "<b \"a\">",
+                    "<b a='b' =c>",
+                    "<b a='b' -c>",
+                    "<b a .c>",
+                    "<b a/ b>",
+                    "<b a=b//>",
+                    "<b a=\"b'>",
                     "<path/to/file>",
                     "<divs>a",
                     "<div:a>",
