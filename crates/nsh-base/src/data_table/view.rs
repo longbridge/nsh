@@ -23,7 +23,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    ops::Range,
     rc::Rc,
     time::Duration,
 };
@@ -1039,60 +1038,51 @@ fn edge(dt: Dt, props: DataTableProps, which: Region, in_row: bool) -> impl Into
 }
 
 /// Slots for one axis of the body: views made once and kept while the
-/// table scrolls, each showing an item of the window. A scroll that moves
-/// the window by `k` items gives the `k` slots whose items left it the ones
-/// that came (their texts and places change), so no slot is made or dropped
-/// while scrolling; this is what drawing only the items in view each frame
-/// (gpui-component's `uniform_list`) is to a retained tree.
+/// table scrolls, each showing the item of the window whose index leaves
+/// its slot number when divided by their count. A scroll that moves the
+/// window by `k` items gives `k` slots other items (their texts and
+/// places change), so no view is made or dropped while scrolling; this is
+/// what drawing only the items in view each frame (gpui-component's
+/// `uniform_list`) is to a retained tree.
 #[derive(Clone, Copy)]
 struct Slots {
-    /// The item each slot shows, `None` while the window has none for it:
-    /// as many as the most the window has held, so slots are added as the
-    /// viewport grows and never dropped.
-    items: Memo<Vec<Option<usize>>>,
+    /// How many there are: the most the window has held, so slots are
+    /// added as the viewport grows and never dropped.
+    count: Memo<usize>,
+    /// The window: a range of item indexes, at most `count` long.
+    window: Memo<(usize, usize)>,
 }
 
 impl Slots {
     fn new(window: impl Fn() -> (usize, usize) + 'static) -> Slots {
         let window = computed(window);
-        let last = RefCell::new((0..0, Vec::new()));
-        let items = computed(move || {
+        let most = Rc::new(Cell::new(0usize));
+        let count = computed(move || {
             let (start, end) = window.get();
-            let (shown, slots) = &mut *last.borrow_mut();
-            assign_slots(slots, shown.clone(), start..end);
-            *shown = start..end;
-            slots.clone()
+            let n = most.get().max(end - start);
+            most.set(n);
+            n
         });
-        Slots { items }
+        Slots { count, window }
     }
 
     /// The slots' numbers, for `each`.
     fn list(self) -> Memo<Vec<usize>> {
-        computed(move || (0..self.items.with(Vec::len)).collect())
+        computed(move || (0..self.count.get()).collect())
     }
 
     /// The item slot `slot` shows, `None` while the window has none for it.
     fn item(self, slot: usize) -> Memo<Option<usize>> {
-        computed(move || self.items.with(|items| items.get(slot).copied().flatten()))
+        computed(move || {
+            let n = self.count.get();
+            let (start, end) = self.window.get();
+            if n == 0 {
+                return None;
+            }
+            let item = start + (slot + n - start % n) % n;
+            (item < end).then_some(item)
+        })
     }
-}
-
-/// Moves `slots` from showing the items `old` to showing `new`: an item in
-/// both keeps its slot, one that came takes the slot of one that left, else
-/// one that shows nothing, else a new one.
-fn assign_slots(slots: &mut Vec<Option<usize>>, old: Range<usize>, new: Range<usize>) {
-    let mut came = new.clone().filter(|item| !old.contains(item));
-    for slot in slots.iter_mut() {
-        if slot.is_some_and(|item| !new.contains(&item)) {
-            *slot = came.next();
-        }
-    }
-    let Some(item) = came.next() else { return };
-    let mut came = std::iter::once(item).chain(came);
-    for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
-        *slot = came.next();
-    }
-    slots.extend(came.map(Some));
 }
 
 /// One region of the body: its box (clipped, holding the rows) and the

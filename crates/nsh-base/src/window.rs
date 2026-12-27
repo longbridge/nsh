@@ -74,10 +74,10 @@ impl RowWindow {
     /// out: one jump of a table's window took ~20 ms on Android, a stall of
     /// several frames while the scroll view moved on).
     ///
-    /// Its length stays as it moves. The rows in view are one more or less
-    /// as the viewport's edges cross rows at different offsets: a window
-    /// that followed that would let a row go some frames before the next
-    /// one comes, and drop what the row's views hold to make it again.
+    /// The rows in view are one more or less as the viewport's edges cross
+    /// rows at different offsets. The window does not get shorter by that
+    /// one: a row would leave some frames before the next one comes, and
+    /// what its views hold would be dropped and made again.
     pub(crate) fn following(margin: usize) -> Self {
         RowWindow {
             window: Rc::default(),
@@ -103,7 +103,9 @@ impl RowWindow {
             let len = end - start + usize::from(last.end - last.start == end - start + 1);
             let len = len.min(count);
             // Moved no further than it takes to cover them.
-            let start = last.start.clamp(end.saturating_sub(len), start.min(count - len));
+            let start = last
+                .start
+                .clamp(end.saturating_sub(len), start.min(count - len));
             let end = start + len;
             self.window.set(Window { start, end, ..last });
             return start..end;

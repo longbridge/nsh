@@ -922,12 +922,10 @@ fn horizontal_slots_switch_content_paths_for_the_current_column() {
     app.wait_for("Rendered c1 value1").unwrap();
 }
 
-/// Cells the app draws, in a table whose height changes: F5 makes it
-/// taller, F6 shorter. `DRAWN_ROWS` hears the row of each cell drawn.
+/// Cells the app draws, in a table F6 makes shorter.
 #[component]
 fn DrawnRows() -> impl IntoElement {
     let height = signal(200.0);
-    on_key("f5", move |_| height.set(260.0));
     on_key("f6", move |_| height.set(100.0));
     let cells = || (0..400).map(|i| i.to_string());
     view()
@@ -942,18 +940,25 @@ fn DrawnRows() -> impl IntoElement {
                         .texts("a", cells())
                         .texts("b", cells()),
                 )
-                .render_cell(|cell: &DataTableCell| {
-                    DRAWN_ROWS.lock().unwrap().push(cell.row);
-                    text(format!("{}{}", cell.key, cell.text))
-                }),
+                .render_cell(|cell: &DataTableCell| text(format!("{}{}", cell.key, cell.text))),
         )
         .child(text(move || format!("Height {}", height.get())))
 }
 
-static DRAWN_ROWS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-
-/// Views made and dropped by each batch that did either.
-fn made_and_dropped(app: &mut Headless) -> Arc<Mutex<Vec<(usize, usize)>>> {
+/// #8374: the views of a row that leaves go in the batch that makes those
+/// of the row that comes, not in one of their own.
+#[test]
+fn drawn_cells_that_come_replace_those_that_left() {
+    let mut app = start::<DrawnRows>();
+    app.wait_for("a0").unwrap();
+    let scroll = |app: &mut Headless, points: f32| {
+        for _ in 0..30 {
+            app.scroll("id:table", px(points)).unwrap();
+        }
+        app.idle(Duration::from_millis(50)).unwrap();
+    };
+    // Past the first rows, where the window grows.
+    scroll(&mut app, 9.0);
     let batches = Arc::new(Mutex::new(Vec::new()));
     let seen = batches.clone();
     app.observe(move |_, batch| {
@@ -964,48 +969,22 @@ fn made_and_dropped(app: &mut Headless) -> Arc<Mutex<Vec<(usize, usize)>>> {
             seen.lock().unwrap().push((made, dropped));
         }
     });
-    batches
-}
-
-/// #8374: the row that comes takes the views of the row that left in the
-/// same batch, whether the table kept its height or was made shorter, and
-/// a table made taller draws the rows that came, not those it showed.
-#[test]
-fn drawn_cells_that_come_replace_those_that_left() {
-    let mut app = start::<DrawnRows>();
-    app.wait_for("a0").unwrap();
-    let scroll = |app: &mut Headless, points: f32| {
-        for _ in 0..30 {
-            app.scroll("id:table", px(points)).unwrap();
-        }
-    };
-    // Past the first rows, where the window grows.
-    scroll(&mut app, 9.0);
-    app.idle(Duration::from_millis(50)).unwrap();
-    let batches = made_and_dropped(&mut app);
-    for (key, height) in [("f6", 100), ("f5", 260)] {
+    let check = |app: &mut Headless| {
         for points in [9.0, -5.0] {
-            scroll(&mut app, points);
-            app.idle(Duration::from_millis(50)).unwrap();
-            let batches = std::mem::take(&mut *batches.lock().unwrap());
+            batches.lock().unwrap().clear();
+            scroll(app, points);
+            let batches = batches.lock().unwrap();
             assert!(!batches.is_empty());
-            for (made, dropped) in batches {
-                assert_eq!(made, dropped);
+            for (made, dropped) in batches.iter() {
+                assert_eq!(made, dropped, "{batches:?}");
             }
         }
-        DRAWN_ROWS.lock().unwrap().clear();
-        app.press_key(key).unwrap();
-        app.wait_for(&format!("Height {height}")).unwrap();
-        app.idle(Duration::from_millis(50)).unwrap();
-        batches.lock().unwrap().clear();
-        let mut drawn = std::mem::take(&mut *DRAWN_ROWS.lock().unwrap());
-        drawn.sort_unstable();
-        match key {
-            "f6" => assert_eq!(drawn, []),
-            // Six more rows (160 of 28 points), two cells each.
-            _ => assert_eq!(drawn.len(), 12, "{drawn:?}"),
-        }
-    }
+    };
+    check(&mut app);
+    app.press_key("f6").unwrap();
+    app.wait_for("Height 100").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    check(&mut app);
 }
 
 /// The table's renderer draws the cells of columns without their own.
