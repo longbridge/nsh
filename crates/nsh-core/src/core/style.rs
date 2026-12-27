@@ -3,11 +3,12 @@
 use super::*;
 
 /// Whether the platform is told which views are laid out the other way than
-/// the view around them ([`Core::sync_told_direction`]). GTK alone orders Tab
-/// by it; elsewhere such a view stays as cheap as any (no `ViewProps`, and no
-/// native view on Android for one that draws nothing).
+/// the view around them ([`Core::sync_told_direction`]). GTK and AppKit alone
+/// order Tab by it; elsewhere such a view stays as cheap as any (no
+/// `ViewProps`, and no native view on Android for one that draws nothing).
 const TELLS_DIRECTION: bool = cfg!(any(
     test,
+    target_os = "macos",
     all(target_os = "linux", not(target_env = "ohos"))
 ));
 

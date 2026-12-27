@@ -67,6 +67,7 @@ use block2::RcBlock;
 use nsh_core::{
     Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, PayloadValue,
     Points, SubmitBehavior, TextAlign, ViewKind,
+    element::LayoutDirection,
     geometry::{Point, Size, px},
     platform::Os,
     tailwind::state,
@@ -90,8 +91,8 @@ use objc2_app_kit::{
     NSTextFieldCell, NSTextFieldDelegate, NSTextInputClient, NSTextLayoutFragment,
     NSTextLayoutManager, NSTextLayoutManagerDelegate, NSTextLocation, NSTextStorage,
     NSTextStorageDelegate, NSTextStorageEditActions, NSTextView, NSTextViewDelegate,
-    NSUnderlineColorAttributeName, NSUnderlineStyleAttributeName, NSValidatedUserInterfaceItem,
-    NSView, NSWritingDirection,
+    NSUnderlineColorAttributeName, NSUnderlineStyleAttributeName, NSUserInterfaceLayoutDirection,
+    NSValidatedUserInterfaceItem, NSView, NSWritingDirection,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGPath};
@@ -1309,6 +1310,72 @@ impl Ctx {
     }
 }
 
+/// What AppKit asks of the views of ours while it sorts a window's stops.
+#[derive(Clone, Copy)]
+struct Sorting {
+    /// The direction the app is laid out in.
+    app: NSUserInterfaceLayoutDirection,
+    /// The view it asked last and the answer: it asks for each pair of the
+    /// stops in a view.
+    last: (*const NSView, NSUserInterfaceLayoutDirection),
+}
+
+thread_local! {
+    /// Set while AppKit sorts ([`recalculate`]).
+    static SORTING: Cell<Option<Sorting>> = const { Cell::new(None) };
+}
+
+/// Has AppKit sort `window`'s key view loop: by position, and along a row in
+/// the `userInterfaceLayoutDirection` of the view the stops are in, for which
+/// ours then give [`sorting_direction`].
+fn recalculate(surface: &Surface, window: &objc2_app_kit::NSWindow) {
+    let app = if surface.mounter.try_borrow().is_ok_and(|m| m.rtl) {
+        NSUserInterfaceLayoutDirection::RightToLeft
+    } else {
+        NSUserInterfaceLayoutDirection::LeftToRight
+    };
+    let last = (std::ptr::null(), app);
+    SORTING.set(Some(Sorting { app, last }));
+    window.recalculateKeyViewLoop();
+    SORTING.set(None);
+}
+
+/// While AppKit sorts the stops, the direction the children of `view` (a view
+/// of ours or its container) are laid out in: that of the nearest view around
+/// them the core says is laid out another way (`ViewProps::direction`), else
+/// the app's. `None` at any other time: Auto Layout reads a view's direction
+/// too, for what a native component pins to it.
+pub(crate) fn sorting_direction(view: &NSView) -> Option<NSUserInterfaceLayoutDirection> {
+    let sorting = SORTING.get()?;
+    if std::ptr::eq(sorting.last.0, view) {
+        return Some(sorting.last.1);
+    }
+    let mut native = Retained::from(view);
+    let mut at = loop {
+        match NshView::from_ns(&native) {
+            Some(ours) => break Some(ours),
+            None => native = crate::view::superview(&native)?,
+        }
+    };
+    let mut direction = sorting.app;
+    while let Some(view) = at {
+        match view.try_state()?.direction {
+            LayoutDirection::Inherit => at = view.parent_view(),
+            LayoutDirection::Ltr => {
+                direction = NSUserInterfaceLayoutDirection::LeftToRight;
+                break;
+            }
+            LayoutDirection::Rtl => {
+                direction = NSUserInterfaceLayoutDirection::RightToLeft;
+                break;
+            }
+        }
+    }
+    let last = (std::ptr::from_ref(view), direction);
+    SORTING.set(Some(Sorting { last, ..sorting }));
+    Some(direction)
+}
+
 /// AppKit has a separate key view loop for each window. Join a popover's
 /// panel to its owner's loop for this Tab only, leaving AppKit's links
 /// alone. Each pair replaces one forward link and its reverse.
@@ -1321,7 +1388,7 @@ impl KeyLoop {
     fn new(surface: &Surface, window: &objc2_app_kit::NSWindow) -> Self {
         // A window that recalculates its loop does so only in its own
         // `selectNextKeyView:`: the views' links are empty until then.
-        window.recalculateKeyViewLoop();
+        recalculate(surface, window);
         let mut order = Self::default();
         if !crate::popup::any_open() {
             return order;
@@ -1334,7 +1401,7 @@ impl KeyLoop {
             if let Some(other) = view.ns().window()
                 && &*other != window
             {
-                other.recalculateKeyViewLoop();
+                recalculate(surface, &other);
             }
         }
         // Insert from the last back so panels with the same predecessor

@@ -46,6 +46,7 @@ use nsh_core::{
     ViewStyle,
     animation::AnimValues,
     desktop::MenuRole,
+    element::LayoutDirection,
     geometry::{Point, point},
 };
 use objc2::{
@@ -57,7 +58,8 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
     NSEvent, NSEventType, NSResponder, NSTextInputClient, NSTextInputContext, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
+    NSTrackingAreaOptions, NSUserInterfaceLayoutDirection, NSView, NSViewLayerContentsRedrawPolicy,
+    NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
@@ -178,8 +180,12 @@ pub(crate) struct ViewState {
     pub(crate) anim: Option<Box<AnimValues>>,
     /// Events JS listens to.
     pub(crate) events: EventMask,
-    /// Touch, accessibility and test properties (`None` while default).
+    /// Touch, accessibility and test properties (`None` while default),
+    /// without `direction`.
     pub(crate) props: Option<Box<ViewProps>>,
+    /// `ViewProps::direction`: the one it is laid out in, where that is not
+    /// its parent's. Tab goes by it (`text_input::sorting_direction`).
+    pub(crate) direction: LayoutDirection,
     /// States to report (`TrackStates`), and the current ones.
     pub(crate) tracked: u16,
     /// Current interaction states (pressed, hovered, focused).
@@ -244,6 +250,7 @@ impl ViewState {
             anim: None,
             events: EventMask::default(),
             props: None,
+            direction: LayoutDirection::Inherit,
             tracked: 0,
             states: 0,
             shift: (0.0, 0.0),
@@ -1156,6 +1163,14 @@ define_class!(
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(userInterfaceLayoutDirection))]
+        fn user_interface_layout_direction(&self) -> NSUserInterfaceLayoutDirection {
+            crate::text_input::sorting_direction(self).unwrap_or_else(|| {
+                // SAFETY: NSView's own getter, on the main thread.
+                unsafe { msg_send![super(self), userInterfaceLayoutDirection] }
+            })
         }
 
         #[unsafe(method(wantsUpdateLayer))]
@@ -2751,6 +2766,14 @@ define_class!(
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(userInterfaceLayoutDirection))]
+        fn user_interface_layout_direction(&self) -> NSUserInterfaceLayoutDirection {
+            crate::text_input::sorting_direction(self).unwrap_or_else(|| {
+                // SAFETY: NSView's own getter, on the main thread.
+                unsafe { msg_send![super(self), userInterfaceLayoutDirection] }
+            })
         }
 
         #[unsafe(method(wantsUpdateLayer))]

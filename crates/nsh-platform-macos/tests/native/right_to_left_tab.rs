@@ -1,13 +1,16 @@
-//! Tab goes through a row that scrolls sideways from its first item to its
-//! last whichever way it is laid out: a scroll view laid out left to right,
-//! one laid out right to left and a list laid out right to left, whose first
-//! items are furthest right. A row that turns around as it shows goes the
-//! other way from then on. The order is AppKit's, read from the window's
-//! first responder in a real `AppView`, Tab sent as AppKit sends the key.
+//! Tab goes through a row from its first item to its last whichever way it is
+//! laid out: a plain row and one that scrolls sideways, laid out left to
+//! right, right to left (its first items are furthest right) or the way the
+//! app is, and a list laid out right to left. A row that turns around as it
+//! shows goes the other way from then on. The order is AppKit's, read from
+//! the window's first responder in a real `AppView`, Tab sent as AppKit sends
+//! the key.
 //!
-//! `NSH_RIGHT_TO_LEFT_TAB_CHECK_ONLY=1` runs this check alone; with
-//! `-AppleTextDirection YES -NSForceRightToLeftWritingDirection YES` after
-//! `--ignored` it runs as on a Mac in a right-to-left language.
+//! `NSH_RIGHT_TO_LEFT_TAB_CHECK_ONLY=1` runs this check alone. After
+//! `--ignored`, `-AppleTextDirection YES -NSForceRightToLeftWritingDirection
+//! YES` makes AppKit's direction right to left, as on a Mac in such a
+//! language, and `-AppleLanguages "(ar)"` the app's: they differ where an app
+//! has no localization of its own.
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -24,7 +27,7 @@ use nsh_platform_macos::{
     objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString},
 };
 
-/// Whether the third row is laid out right to left.
+/// Whether the rows `T` and `U` are laid out right to left.
 static TURNED: AtomicBool = AtomicBool::new(false);
 
 fn stop(id: String) -> impl IntoElement {
@@ -46,19 +49,36 @@ fn Page() -> impl IntoElement {
             move |row, at| row.child(stop(format!("{name}{at}"))),
         )
     };
+    let plain = |name: &'static str| {
+        (1..=3).fold(
+            view().flex_row().w(px(300.0)).h(px(28.0)),
+            move |row, at| row.child(stop(format!("{name}{at}"))),
+        )
+    };
+    let turning = move || {
+        if turned.get() {
+            LayoutDirection::Rtl
+        } else {
+            LayoutDirection::Ltr
+        }
+    };
     view()
         .size_full()
         .p(px(12.0))
         .gap(px(6.0))
         .child(row("L").direction(LayoutDirection::Ltr))
         .child(row("R").direction(LayoutDirection::Rtl))
-        .child(row("T").direction(move || {
-            if turned.get() {
-                LayoutDirection::Rtl
-            } else {
-                LayoutDirection::Ltr
-            }
-        }))
+        .child(row("T").direction(turning))
+        // `P` takes its direction from the view around it, `N` from the app.
+        .child(
+            view()
+                .direction(LayoutDirection::Rtl)
+                .gap(px(6.0))
+                .child(plain("P"))
+                .child(plain("Q").direction(LayoutDirection::Ltr)),
+        )
+        .child(plain("U").direction(turning))
+        .child(plain("N"))
         .child(
             list(3, |at| stop(format!("M{}", at.index() + 1)))
                 .horizontal()
@@ -134,7 +154,7 @@ pub(super) fn run() {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(360.0, 240.0)),
+            NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(360.0, 320.0)),
             NSWindowStyleMask::Titled,
             NSBackingStoreType::Buffered,
             false,
@@ -145,7 +165,7 @@ pub(super) fn run() {
     let view = platform::AppView::new(
         mtm,
         platform::AppOptions {
-            size: (360, 240),
+            size: (360, 320),
             ..Default::default()
         },
     );
@@ -157,11 +177,11 @@ pub(super) fn run() {
     until("the page mounts", || find(&root, "M3").is_some());
     pump(100);
 
-    // From the first stop through the other eleven and around to it.
+    // From the first stop through the others and around to it.
     let walk = |backward: bool| -> String {
         let first = find(&root, "L1").unwrap();
         assert!(window.makeFirstResponder(Some(&first)));
-        let ids: Vec<_> = (0..12)
+        let ids: Vec<_> = (0..24)
             .map(|_| {
                 tab(&window, backward);
                 focused(&window).unwrap_or_else(|| "none".into())
@@ -176,16 +196,21 @@ pub(super) fn run() {
         let view = find(&root, id).unwrap();
         view.convertRect_toView(view.bounds(), None).origin.x
     };
-    until("the row turns around", || x("T1") > x("T3"));
+    until("the rows turn around", || {
+        x("T1") > x("T3") && x("U1") > x("U3")
+    });
     let turned = orders();
     window.close();
 
     // The same both times: the first item comes first either way.
     let expected = [
-        "L2 L3 R1 R2 R3 T1 T2 T3 M1 M2 M3 L1",
-        "M3 M2 M1 T3 T2 T1 R3 R2 R1 L3 L2 L1",
+        "L2 L3 R1 R2 R3 T1 T2 T3 P1 P2 P3 Q1 Q2 Q3 U1 U2 U3 N1 N2 N3 M1 M2 M3 L1",
+        "M3 M2 M1 N3 N2 N1 U3 U2 U1 Q3 Q2 Q1 P3 P2 P1 T3 T2 T1 R3 R2 R1 L3 L2 L1",
     ];
     assert_eq!(open, expected, "Tab and Shift+Tab");
-    assert_eq!(turned, expected, "Tab and Shift+Tab, the row turned around");
+    assert_eq!(
+        turned, expected,
+        "Tab and Shift+Tab, the rows turned around"
+    );
     println!("right to left tab: ok");
 }

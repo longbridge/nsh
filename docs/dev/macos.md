@@ -1064,10 +1064,16 @@ AppKit gives each popover panel its own key view loop. For each Tab,
 `text_input::KeyLoop` follows the panel's loop after the view named by
 `ViewProps::tab_after` and then resumes the owner's loop. Shift+Tab follows
 the same links in reverse. AppKit's own links stay unchanged.
-The order is AppKit's: by position, and along a row in the direction of the
-view the stops are in (`userInterfaceLayoutDirection`), which `scroll::direct`
-sets on a horizontal scroll view's container. A plain row laid out right to
-left has the app's direction, so Tab goes backwards through it.
+The order is AppKit's: by position, and along a row in the
+`userInterfaceLayoutDirection` of the view the stops are in. A view does not
+inherit that, and AppKit reads it as it sorts the loop, so views of ours give
+the direction they are laid out in then and only then
+(`text_input::sorting_direction`): the app's, or that of the nearest view the
+core says is laid out the other way (`ViewProps::direction`). Nothing is set as
+views mount. At other times they keep AppKit's answer, by which Auto Layout
+places what a native component pins to them. Where AppKit moves the focus by
+itself (from a host's own control into an `AppView`), it still sorts by its own
+answer.
 
 A modal remembers the input or Tab stop that had the focus when it was
 presented (`ModalNav::focus_before`, held weakly) and gives it back when it

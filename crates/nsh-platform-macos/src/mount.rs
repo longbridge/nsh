@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::{
     Command, EventKind, EventPayload, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind,
-    canvas::Damage,
+    ViewProps, canvas::Damage, element::LayoutDirection,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -477,10 +477,14 @@ impl Mounter {
                             props.accessibility = Default::default();
                             props.test_id = None;
                             props.selection_margins = Default::default();
+                            props.direction = Default::default();
                             props != Default::default()
-                        } else if props.selection_margins != Default::default() {
+                        } else if props.selection_margins != Default::default()
+                            || props.direction != Default::default()
+                        {
                             let mut props = (**props).clone();
                             props.selection_margins = Default::default();
+                            props.direction = Default::default();
                             props != Default::default()
                         } else {
                             **props != Default::default()
@@ -1077,8 +1081,25 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
-                let next =
-                    (**props != *crate::view::ViewState::default_props()).then(|| props.clone());
+                let inherit = LayoutDirection::Inherit;
+                let own;
+                let props = if props.direction == inherit && view.state().direction == inherit {
+                    &**props
+                } else {
+                    // Kept beside the props: most views with a direction have
+                    // no others, so they stay as cheap as any (and leaves).
+                    own = ViewProps {
+                        direction: inherit,
+                        ..(**props).clone()
+                    };
+                    let was = std::mem::replace(&mut view.state_mut().direction, props.direction);
+                    if was != props.direction && *view.state().props() == own {
+                        return;
+                    }
+                    &own
+                };
+                let next = (*props != *crate::view::ViewState::default_props())
+                    .then(|| Box::new(props.clone()));
                 let old = std::mem::replace(&mut view.state_mut().props, next);
                 let old = old
                     .as_deref()
@@ -1088,9 +1109,6 @@ impl Mounter {
                     || old.selection_margins != props.selection_margins
                 {
                     self.selection_dirty.set(true);
-                }
-                if old.right_to_left != props.right_to_left {
-                    crate::scroll::direct(view);
                 }
                 view.settle_leaf();
                 crate::input::props_changed(surface, view, old);
