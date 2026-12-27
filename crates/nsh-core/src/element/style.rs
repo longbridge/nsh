@@ -3393,8 +3393,8 @@ pub trait Styled: Sized {
         transition(self, TransitionProps::MASK)
     }
 
-    /// Changes of a lone `blur()` filter animate (CSS's `transition-property:
-    /// filter`), including to or from `none`; other filter lists apply at once.
+    /// Animates matching filter functions in order (CSS's `transition-property:
+    /// filter`), including changes to or from `none`.
     fn transition_filter(self) -> Self {
         transition(self, TransitionProps::FILTER)
     }

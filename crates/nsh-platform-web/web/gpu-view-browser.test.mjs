@@ -54,7 +54,7 @@ async function devToolsPort(proc, profile, timeout = 60000) {
 }
 
 /** A headless Chromium with WebGPU on `url`, driven over the DevTools protocol. */
-async function withPage(url, fn) {
+async function withPage(url, fn, { webgpu = true } = {}) {
   const profile = mkdtempSync(join(tmpdir(), 'nsh-gpu-view-'));
   const proc = spawn(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--enable-unsafe-webgpu',
     '--enable-features=Vulkan', '--window-size=800,600', '--remote-debugging-port=0',
@@ -80,6 +80,11 @@ async function withPage(url, fn) {
     });
     await send('Runtime.enable');
     await send('Page.enable');
+    if (!webgpu) {
+      await send('Page.addScriptToEvaluateOnNewDocument', {
+        source: "Object.defineProperty(navigator, 'gpu', { value: undefined })",
+      });
+    }
     await send('Page.navigate', { url });
     const evaluate = async (expression) => {
       const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
@@ -112,6 +117,27 @@ async function withPage(url, fn) {
     proc.kill();
   }
 }
+
+test('a GPU view reports a device failure once, even when a prop changes',
+  { skip: (!chromium || !site) && 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' }, async () => {
+    const server = await serve(site);
+    try {
+      await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, click, logs }) => {
+        const failures = "document.querySelector('[data-testid=failures]')?.textContent";
+        const message = 'No GPU device is available';
+        assert.equal(await until(failures, 'a GPU error with a message'), message);
+        assert.equal(logs.filter(line => line?.includes('navigator.gpu')).length, 1);
+        const [x, y] = await evaluate(`(() => { const r = document.querySelector('[data-testid=fill]').getBoundingClientRect();
+          return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+        await click(x, y);
+        await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+        assert.equal(await evaluate(failures), message);
+        assert.equal(await evaluate("document.querySelector('[data-testid=drawn]').textContent"), 'none');
+      }, { webgpu: false });
+    } finally {
+      server.close();
+    }
+  });
 
 const near = (pixel, rgb) => rgb.every((c, i) => Math.abs(pixel[i] - c) <= 8);
 

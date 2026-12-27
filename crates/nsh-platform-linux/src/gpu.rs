@@ -209,7 +209,7 @@ fn ready(surface: &Rc<Surface>) {
         Ok(mut gpu) => gpu
             .views
             .as_mut()
-            .map(GpuViews::take_events)
+            .map(GpuViews::take_view_events)
             .unwrap_or_default(),
         // Re-schedule instead of dropping a coalesced wake if `surface.gpu` is
         // transiently borrowed.
@@ -227,13 +227,9 @@ fn ready(surface: &Rc<Surface>) {
     start(surface);
 }
 
-fn send_events(surface: &Surface, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
-    for (id, name, data) in events {
-        surface.event(
-            id,
-            EventKind::NativeEvent,
-            EventPayload::Native { name, data },
-        );
+fn send_events(surface: &Surface, events: Vec<(NodeId, EventKind, EventPayload)>) {
+    for (id, kind, payload) in events {
+        surface.event(id, kind, payload);
     }
 }
 
@@ -279,7 +275,7 @@ fn start(surface: &Surface) {
             let events = gpu
                 .views
                 .as_mut()
-                .map(GpuViews::take_events)
+                .map(GpuViews::take_view_events)
                 .unwrap_or_default();
             let more = gpu.views.as_ref().is_some_and(GpuViews::wants_frame);
             if more {
@@ -329,7 +325,7 @@ fn frame(surface: &Rc<Surface>) -> bool {
                 view.redraw();
             }
         }
-        views.take_events()
+        views.take_view_events()
     };
     send_events(surface, events);
     surface

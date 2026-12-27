@@ -341,20 +341,26 @@ mod syntect_syntaxes {
 
     /// The syntax of a language: an extension or a name (case-insensitive),
     /// or one of the other names code fences use. A whole info string
-    /// (`ts title="a.ts"`, `rust,ignore`) that names none is read by its
-    /// first word, as CommonMark and highlight.js read a fence's. Loads the
-    /// syntaxes.
+    /// (`ts title="a.ts"`, `rust,ignore`, `ts{1,3}`, `{.python}`) that names
+    /// none is read by its first word, as CommonMark, Pandoc and Quarto read
+    /// a fence's. Loads the syntaxes.
     pub(crate) fn find_syntax(language: &str) -> Option<&'static SyntaxReference> {
         let language = language.trim();
         // The whole string first: some syntaxes' names hold spaces
         // (`Git Commit`).
         named(language).or_else(|| {
-            let first = language
-                .split(|c: char| c.is_whitespace() || c == ',')
+            let rest = match language.strip_prefix('{') {
+                Some(braced) => braced.strip_prefix('.').unwrap_or(braced),
+                None => language,
+            };
+            let first = rest
+                .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
                 .next()?;
-            (first.len() < language.len())
-                .then(|| named(first))
-                .flatten()
+            (!first.is_empty()
+                && first.len() < language.len()
+                && !first.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| named(first))
+            .flatten()
         })
     }
 
@@ -368,7 +374,7 @@ mod syntect_syntaxes {
             "shell" | "console" | "shellscript" | "shellsession" => "sh",
             "golang" => "go",
             // TSX reads JSX too (no JSX grammar of its own here).
-            "jsx" => "tsx",
+            "jsx" | "javascriptreact" => "tsx",
             "mjs" | "cjs" => "js",
             "c++" => "cpp",
             "c#" | "csharp" => "cs",
@@ -377,12 +383,12 @@ mod syntect_syntaxes {
             "jsonc" | "json5" => "json",
             "objective-c" | "objectivec" | "objc" | "obj-c" => "m",
             "obj-c++" => "mm",
-            "docker" => "Dockerfile",
+            "docker" | "containerfile" => "Dockerfile",
             "make" => "Makefile",
             "vue" | "svelte" => "html",
             "plist" | "xsl" | "atom" | "xjb" | "wsf" => "xml",
-            "mkd" | "mkdown" => "md",
-            "ipython" => "py",
+            "mkd" | "mkdown" | "gfm" | "mdx" => "md",
+            "ipython" | "python3" => "py",
             "php-template" => "php",
             "nginxconf" => "nginx",
             "apache" | "apacheconf" => "htaccess",

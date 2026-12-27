@@ -2320,6 +2320,44 @@ fn a_tooltip_element_that_is_a_hint_overlay_is_the_tooltip_itself() {
 }
 
 #[test]
+fn a_hint_tooltip_in_a_long_view_leaves_no_released_child() {
+    // Enough children for a released one to be let go of later: the hint
+    // the core made in the view gives way to the app's in the commit.
+    for tag in [Tag::Text, Tag::View] {
+        let mut c = core_on(crate::platform::Os::MacOs);
+        add(&mut c, 2, tag, ROOT_ID, &[]);
+        for i in 0..40 {
+            add(&mut c, 100 + i, Tag::View, 2, &[]);
+        }
+        give_hint_tooltip(&mut c, 2, 300, std::time::Duration::ZERO);
+        apply(
+            &mut c,
+            vec![
+                Op::CreateText {
+                    id: 302,
+                    text: "Saves it".into(),
+                },
+                Op::Insert {
+                    parent: 300,
+                    child: 302,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            named_in(&batch, 2),
+            Some(Some("Saves it".into())),
+            "{tag:?}"
+        );
+        let key = c.key(2).unwrap();
+        let children = &c.nodes[key as usize].children;
+        assert_eq!(children.len(), 41, "{tag:?}: its own and the tooltip");
+        assert!(children.iter().all(|&k| c.own_child(key, k)), "{tag:?}");
+    }
+}
+
+#[test]
 fn a_tooltip_names_no_element_with_text_or_says_more_than_text() {
     use StyleValue::Number;
     let mut c = core();

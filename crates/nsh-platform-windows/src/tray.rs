@@ -327,6 +327,7 @@ pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam:
         if let Some(bounds) = icon_bounds(hwnd) {
             payload.push(("bounds", PayloadValue::Bounds(bounds)));
         }
+        crate::notifications::user_called();
         surface.event(ROOT_ID, EventKind::Menu, EventPayload::Map(payload));
     } else if (primary || event == WM_CONTEXTMENU)
         && !menu.is_empty()

@@ -1188,6 +1188,25 @@ fn linked_placeholders_are_selected_and_edited_together() {
 }
 
 #[test]
+fn a_snippet_selects_the_whole_choice_with_escaped_separators() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet(
+            "type",
+            r"${1|Map<K\, V> \| null,string|} ${2:name}$0",
+        )]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .Map<K, V> | null name"));
+    see(&mut app, "Selected 0:3-0:19");
+    typed(&mut app, "int");
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .int name"));
+    see(&mut app, "Selected 0:7-0:11");
+}
+
+#[test]
 fn a_snippet_parses_its_placeholders_choices_variables_and_escapes() {
     let mut app = start(HarnessProps {
         items: Some(vec![snippet(

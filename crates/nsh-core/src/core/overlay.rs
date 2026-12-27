@@ -2395,6 +2395,11 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let _ = self.release(made.overlay);
+            // The commit has let go of released children already: what it
+            // reads next (names, texts) finds no released one in `id`.
+            if let Ok(key) = self.key(id) {
+                self.flush_detached_node(key);
+            }
             let mut made = made;
             made.overlay = content;
             self.overlay_state.tooltips.insert(id, made);

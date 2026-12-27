@@ -1362,15 +1362,10 @@ impl Element_Impl {
         let sc = s.scroll.as_ref().ok_or_else(not_supported)?;
         let viewport = (s.frame.size.width.0, s.frame.size.height.0);
         let max = sc.max(s.frame.size);
-        let inset = sc.behavior.content_inset;
         Ok(Scroll {
             offset: (sc.x.0, sc.y.0),
             max: (max.x.0, max.y.0),
             viewport,
-            extent: (
-                sc.content.width.0 + inset.left.0 + inset.right.0,
-                sc.content.height.0 + inset.top.0 + inset.bottom.0,
-            ),
         })
     }
 
@@ -1386,12 +1381,11 @@ impl Element_Impl {
     }
 }
 
-/// A scroll view's offset, largest offsets, viewport and content extent.
+/// A scroll view's offset, largest offsets and viewport.
 struct Scroll {
     offset: (f32, f32),
     max: (f32, f32),
     viewport: (f32, f32),
-    extent: (f32, f32),
 }
 
 /// What a scroll by `amount` moves in a viewport of `size`.
@@ -1796,11 +1790,22 @@ impl IValueProvider_Impl for Element_Impl {
     }
 }
 
+fn small_change(min: f64, max: f64) -> f64 {
+    (max - min) / 20.0
+}
+
 impl IRangeValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: f64) -> Result<()> {
-        let (t, (_, _, now)) = self.range()?;
+        let (t, (min, max, now)) = self.range()?;
         t.accepts_actions()?;
-        // Apps change their value in steps: one step toward the target.
+        if !(min..=max).contains(&value) {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        // Screen readers request a step with SetValue. Allow for rounding
+        // at SmallChange, but don't answer a larger jump with a single step.
+        if (value - now).abs() > small_change(min, max) * (1.0 + 1e-6) {
+            return Err(Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32)));
+        }
         let name = if value > now {
             "increment"
         } else if value < now {
@@ -1846,7 +1851,7 @@ impl IRangeValueProvider_Impl for Element_Impl {
 
     fn SmallChange(&self) -> Result<f64> {
         let (min, max, _) = self.range()?.1;
-        Ok((max - min) / 20.0)
+        Ok(small_change(min, max))
     }
 }
 
@@ -1982,12 +1987,12 @@ impl IScrollProvider_Impl for Element_Impl {
 
     fn HorizontalViewSize(&self) -> Result<f64> {
         let m = self.scroll_metrics()?;
-        Ok(view_size(m.viewport.0, m.extent.0))
+        Ok(view_size(m.viewport.0, m.max.0))
     }
 
     fn VerticalViewSize(&self) -> Result<f64> {
         let m = self.scroll_metrics()?;
-        Ok(view_size(m.viewport.1, m.extent.1))
+        Ok(view_size(m.viewport.1, m.max.1))
     }
 
     fn HorizontallyScrollable(&self) -> Result<BOOL> {
@@ -2100,12 +2105,13 @@ impl ITableItemProvider_Impl for Element_Impl {
     }
 }
 
-/// The part of the content the viewport shows, in percent.
-fn view_size(viewport: f32, extent: f32) -> f64 {
-    if extent <= 0.0 {
+/// The part of the content the viewport shows, in percent. The largest
+/// offset already accounts for the zoomed content and unscaled insets.
+fn view_size(viewport: f32, max: f32) -> f64 {
+    if max <= 0.0 {
         100.0
     } else {
-        (viewport / extent * 100.0).min(100.0) as f64
+        (viewport / (viewport + max) * 100.0) as f64
     }
 }
 
@@ -3341,6 +3347,101 @@ mod tests {
     }
 
     #[test]
+    fn range_value_only_dispatches_steps_within_small_change() {
+        use nsh_core::{
+            AccessibilityActionDef, AccessibilityRole, AccessibilityValue, EventPayload, MountItem,
+            PayloadValue,
+        };
+
+        let surface = Surface::new(Default::default());
+        for item in [
+            MountItem::Create {
+                id: 2,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ] {
+            surface.mounter.borrow_mut().apply(&surface, &item);
+        }
+        let thumb = surface.view(2).unwrap();
+        {
+            let mut s = thumb.state_mut();
+            let a = &mut s.props.accessibility;
+            a.accessible = Some(true);
+            a.role = AccessibilityRole::Adjustable;
+            a.value = Some(AccessibilityValue {
+                min: Some(1000.0),
+                max: Some(2000.0),
+                now: Some(1010.0),
+                ..Default::default()
+            });
+            let action = |name: &str| AccessibilityActionDef {
+                name: name.into(),
+                label: None,
+            };
+            a.actions = vec![action("increment"), action("decrement")];
+            s.events.set(EventKind::AccessibilityAction, true);
+        }
+        let provider = simple(surface.key(), Some(&thumb));
+        surface.record_events();
+        // SAFETY: All calls are on the test's own live providers.
+        unsafe {
+            let range: IRangeValueProvider = provider
+                .GetPatternProvider(UIA_RangeValuePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert!(!range.IsReadOnly().unwrap().as_bool());
+            assert_eq!(range.Value().unwrap(), 1010.0);
+            assert_eq!(range.Minimum().unwrap(), 1000.0);
+            assert_eq!(range.Maximum().unwrap(), 2000.0);
+            assert_eq!(range.SmallChange().unwrap(), 50.0);
+            assert_eq!(range.LargeChange().unwrap(), 200.0);
+            for value in [1665.0, 1060.0001] {
+                assert_eq!(
+                    range.SetValue(value).unwrap_err().code(),
+                    HRESULT(UIA_E_INVALIDOPERATION as i32)
+                );
+            }
+            for value in [999.0, 2001.0, f64::NAN] {
+                assert_eq!(range.SetValue(value).unwrap_err().code(), E_INVALIDARG);
+            }
+            range.SetValue(1010.0).unwrap();
+            assert!(surface.take_events().is_empty());
+
+            for (value, name) in [
+                (1060.0, "increment"),
+                (1060.00001, "increment"),
+                (1015.0, "increment"),
+                (1005.0, "decrement"),
+            ] {
+                range.SetValue(value).unwrap();
+                let event = EventPayload::Map(vec![("actionName", PayloadValue::Str(name.into()))]);
+                assert_eq!(
+                    surface.take_events(),
+                    [(2, EventKind::AccessibilityAction, event)]
+                );
+            }
+
+            let not_enabled = HRESULT(UIA_E_ELEMENTNOTENABLED as i32);
+            thumb.state_mut().props.accessibility.actions.pop(); // Only increment remains.
+            assert!(!range.IsReadOnly().unwrap().as_bool());
+            assert_eq!(range.SetValue(1005.0).unwrap_err().code(), not_enabled);
+            thumb.state_mut().props.accessibility.state.disabled = true;
+            assert_eq!(range.SetValue(1015.0).unwrap_err().code(), not_enabled);
+            thumb.state_mut().props.accessibility.state.disabled = false;
+            thumb.state_mut().props.accessibility.actions.clear();
+            assert!(range.IsReadOnly().unwrap().as_bool());
+            assert_eq!(range.SetValue(1015.0).unwrap_err().code(), not_enabled);
+        }
+        assert!(surface.take_events().is_empty());
+    }
+
+    #[test]
     fn controller_for_returns_the_direct_row_providers() {
         use nsh_core::{AccessibilityRole as Role, MountItem, ViewProps};
         use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetUBound};
@@ -4072,8 +4173,71 @@ mod tests {
         assert_eq!(scroll_step(ScrollAmount_NoAmount, 400.0), 0.0);
         assert_eq!(percent(50.0, 200.0), 25.0);
         assert_eq!(percent(0.0, 0.0), UIA_ScrollPatternNoScroll);
-        assert_eq!(view_size(100.0, 400.0), 25.0);
+        assert_eq!(view_size(100.0, 300.0), 25.0);
         assert_eq!(view_size(100.0, 0.0), 100.0);
+    }
+
+    #[test]
+    fn scroll_view_size_follows_zoom_but_does_not_scale_insets() {
+        use nsh_core::{MountItem, geometry::size};
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        for item in [
+            MountItem::Create {
+                id: 2,
+                kind: ViewKind::Scroll,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ] {
+            surface.mounter.borrow_mut().apply(surface, &item);
+        }
+        let view = surface.view(2).unwrap();
+        {
+            let mut s = view.state_mut();
+            s.frame.size = size(Points(100.0), Points(100.0));
+            let sc = s.scroll.as_mut().unwrap();
+            sc.content = size(Points(200.0), Points(80.0));
+            sc.behavior.content_inset.bottom = Points(40.0);
+            sc.behavior.min_zoom = 0.5;
+            sc.behavior.max_zoom = 2.0;
+        }
+        let zoom = |scale| {
+            crate::scroll::command(
+                surface,
+                &view,
+                &Command::ZoomTo {
+                    scale,
+                    center: None,
+                    animated: false,
+                },
+            );
+        };
+
+        let provider = simple(surface.key(), Some(&view));
+        // SAFETY: the test owns the live window and its provider.
+        unsafe {
+            let scroll: IScrollProvider = provider
+                .GetPatternProvider(UIA_ScrollPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            // At 2x the extent is 400 by (160 + 40).
+            zoom(2.0);
+            assert_eq!(scroll.HorizontalViewSize().unwrap(), 25.0);
+            assert_eq!(scroll.VerticalViewSize().unwrap(), 50.0);
+            assert!(scroll.VerticallyScrollable().unwrap().as_bool());
+
+            zoom(0.5);
+            assert!(!scroll.HorizontallyScrollable().unwrap().as_bool());
+            assert!(!scroll.VerticallyScrollable().unwrap().as_bool());
+            assert_eq!(scroll.HorizontalViewSize().unwrap(), 100.0);
+            assert_eq!(scroll.VerticalViewSize().unwrap(), 100.0);
+        }
     }
 
     /// Checkable menu items expose both Invoke and Toggle when activatable,
