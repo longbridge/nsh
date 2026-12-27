@@ -1598,6 +1598,8 @@ pub(super) struct Components {
     /// The parents nodes left, or came to from outside the tree, since: for
     /// the watches that follow their elements' placement.
     pub(super) relinked: Vec<NodeId>,
+    /// Subtrees detached or put back this round, including orphaned children.
+    pub(super) placement_roots: Vec<NodeId>,
     /// The lists components place (the glue's, of `Items` props) -> the
     /// row function the component's view gave last, and the number of rows
     /// its wrappers last saw.
@@ -1868,6 +1870,7 @@ impl Default for Components {
             flipping: false,
             moved: Vec::new(),
             relinked: Vec::new(),
+            placement_roots: Vec::new(),
             lists: FxHashMap::default(),
             environment: Environment::default(),
             executor: Rc::new(Executor::default()),

@@ -83,11 +83,9 @@ pub(crate) struct Order {
     pub(crate) away: Rc<Cell<bool>>,
     /// Whether the core looks at the end of the round.
     pub(crate) dirty: Rc<Cell<bool>>,
-    /// The nearest common ancestor of the elements in the tree when the
-    /// core last looked: only a move inside it can reorder them. `None`
-    /// before the first look, while none of them is in the tree and while
-    /// one whose placement it follows is away (any move makes the core look
-    /// again).
+    /// The nearest common ancestor when the core last looked. A placement
+    /// watch keeps it while the whole group is away together. With no
+    /// common container, any move makes the core look again.
     pub(crate) container: Rc<Cell<Option<NodeId>>>,
 }
 
@@ -141,6 +139,8 @@ pub(crate) struct Watches {
     pub(crate) placements: usize,
     /// Whether an element one of them follows is out of the tree.
     pub(crate) away: bool,
+    /// An item without a shared container may return even on a first insertion.
+    pub(crate) uncontained: bool,
     pub(crate) focus: Vec<FocusWatch>,
     pub(crate) measures: Vec<MeasureWatch>,
     pub(crate) directions: Vec<DirectionWatch>,
@@ -202,9 +202,18 @@ impl Watches {
         let order = self.orders.remove(i);
         self.placements -= usize::from(order.placement);
         if order.away.get() {
-            self.away = self.orders.iter().any(|o| o.away.get());
+            self.refresh_away();
         }
         Some(order)
+    }
+
+    pub(crate) fn refresh_away(&mut self) {
+        self.away = self.orders.iter().any(|o| o.away.get());
+        self.uncontained = self.away
+            && self
+                .orders
+                .iter()
+                .any(|o| o.away.get() && o.container.get().is_none());
     }
 
     /// Whether an order watch waits to be looked at.

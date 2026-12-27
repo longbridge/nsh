@@ -278,14 +278,29 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn note_departure(&mut self, key: Key) {
         let parent = self.nodes[key as usize].parent;
         if parent != NO_KEY && self.components.executor.watches.borrow().placements > 0 {
+            self.nodes[key as usize].was_detached = true;
+            self.components
+                .placement_roots
+                .push(self.nodes[key as usize].id);
             self.note_relinked(parent);
         }
     }
 
     /// Notes that a node of no parent came into `parent`: what an order
     /// watch knows to be out of the tree may be back.
-    pub(super) fn note_arrival(&mut self, parent: Key) {
-        if self.components.executor.watches.borrow().away {
+    pub(super) fn note_arrival(&mut self, parent: Key, child: Key) {
+        let watches = self.components.executor.watches.borrow();
+        if !watches.away {
+            return;
+        }
+        let node = &self.nodes[child as usize];
+        // A group can return in a new wrapper, but not in a new leaf.
+        let returning = node.was_detached || !node.children.is_empty();
+        if returning {
+            self.components.placement_roots.push(node.id);
+        }
+        if returning || watches.uncontained {
+            drop(watches);
             self.note_relinked(parent);
         }
     }
@@ -311,9 +326,10 @@ impl<M: TextEngine> Core<M> {
             moved.clear();
             self.components.moved = moved;
         }
-        if !self.components.relinked.is_empty() {
+        if !self.components.relinked.is_empty() || !self.components.placement_roots.is_empty() {
             let mut relinked = std::mem::take(&mut self.components.relinked);
             self.dirty_relinked_orders(&watches.borrow().orders, &relinked);
+            self.components.placement_roots.clear();
             relinked.clear();
             self.components.relinked = relinked;
         }
@@ -356,11 +372,19 @@ impl<M: TextEngine> Core<M> {
                 .zip(&paths)
                 .map(|(node, path)| node.is_some() && path.is_none())
                 .collect();
-            // One away may come back anywhere, beside a lone element left too.
+            // A group that left together still has a common container.
+            // If it split, an item may come back anywhere.
             let followed_away = placement && out.contains(&true);
             away.set(followed_away);
             container.set(if followed_away {
-                None
+                container.get().filter(|&id| {
+                    self.key(id).is_ok_and(|group| {
+                        !self.in_tree(group)
+                            && nodes.iter().flatten().all(|&id| {
+                                self.key(id).is_ok_and(|key| self.is_ancestor(group, key))
+                            })
+                    })
+                })
             } else {
                 self.common_ancestor(&paths)
             });
@@ -382,8 +406,7 @@ impl<M: TextEngine> Core<M> {
             self.apply_actions();
             ran = true;
         }
-        let mut watches = watches.borrow_mut();
-        watches.away = watches.orders.iter().any(|o| o.away.get());
+        watches.borrow_mut().refresh_away();
         ran
     }
 
@@ -407,12 +430,21 @@ impl<M: TextEngine> Core<M> {
     fn dirty_relinked_orders(&self, orders: &[Order], relinked: &[NodeId]) {
         let placed = || orders.iter().filter(|o| o.placement);
         self.dirty_orders_above(placed(), relinked, false);
+        // Dropping rows cannot move a surviving container unless a subtree
+        // lives on, possibly as an orphan of a released wrapper.
+        if !self
+            .components
+            .placement_roots
+            .iter()
+            .any(|&id| self.key(id).is_ok())
+        {
+            return;
+        }
         for order in placed().filter(|o| !o.dirty.get()) {
-            if order
-                .container
-                .get()
-                .is_some_and(|id| !self.key(id).is_ok_and(|key| self.in_tree(key)))
-            {
+            if order.container.get().is_some_and(|id| {
+                self.key(id)
+                    .is_ok_and(|key| self.in_tree(key) == order.away.get())
+            }) {
                 order.dirty.set(true);
             }
         }

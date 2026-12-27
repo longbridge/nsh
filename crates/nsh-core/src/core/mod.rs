@@ -1038,6 +1038,8 @@ struct Node {
     /// Detached children wait in [`Self::children`] until compacted in one
     /// pass ([`Core::flush_detached_node`]).
     detached_children: bool,
+    /// Left a parent before. A first insertion cannot bring a group back.
+    was_detached: bool,
     /// Upper bound on `index + 1` of any created rank-0 child in
     /// [`Self::children`]: every index `>= created_end` has no created rank-0
     /// child, so tail appends and culling avoid scanning uncreated siblings.
@@ -1576,6 +1578,7 @@ impl Node {
             frame: Bounds::UNSET,
             overlay_watched: 0,
             detached_children: false,
+            was_detached: false,
             created_end: 0,
             subtree_overlays: 0,
             reclaim_self: false,

@@ -1319,6 +1319,33 @@ fn a_placement_watch_follows_a_group_out_of_the_tree_and_back() {
         }
         c.commit().unwrap();
         AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
+        if !shown {
+            // Inserting and detaching a sibling leaves the group alone.
+            let calls = AWAY.with(|a| a.borrow().len());
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: 901,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: 901,
+                        before: None,
+                    },
+                ],
+            );
+            c.commit().unwrap();
+            AWAY.with(|a| assert_eq!(a.borrow().len(), calls));
+            c.apply(Op::Remove {
+                parent: ROOT_ID,
+                child: 901,
+            })
+            .unwrap();
+            c.commit();
+            AWAY.with(|a| assert_eq!(a.borrow().len(), calls));
+        }
     }
 }
 

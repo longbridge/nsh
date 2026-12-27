@@ -452,7 +452,7 @@ impl<M: TextEngine> Core<M> {
             self.input_bar_moves(child);
             self.note_move(from, parent);
         } else {
-            self.note_arrival(parent);
+            self.note_arrival(parent, child);
         }
         let mut before = before.map(|b| self.key(b)).transpose()?;
         // Appended below the built-in bar, which stays on top.
@@ -1274,11 +1274,17 @@ impl<M: TextEngine> Core<M> {
         self.orientation_pages.retain(|&(k, _)| k != key);
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
+        let watched =
+            !node.children.is_empty() && self.components.executor.watches.borrow().placements > 0;
         for &c in &node.children {
             if let Some(child) = self.nodes.get_mut(c as usize)
                 && child.parent == key
             {
                 child.parent = NO_KEY;
+                if watched {
+                    child.was_detached = true;
+                    self.components.placement_roots.push(child.id);
+                }
             }
         }
         if node.states & crate::tailwind::state::FOCUS_WITHIN != 0 {
