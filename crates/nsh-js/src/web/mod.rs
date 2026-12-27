@@ -249,6 +249,8 @@ pub(crate) struct Web {
     iterator_proto: V,
     /// The intrinsic getters `js::view` reads a DataView with.
     data_view: Vec<V>,
+    /// The original ArrayBuffer.prototype.resizable getter.
+    pub(crate) resizable: V,
     /// The intrinsic `WeakRef` constructor.
     weak_ref: V,
     /// The intrinsic `WeakRef.prototype.deref`.
@@ -280,6 +282,7 @@ impl Web {
         self.then = V::undefined();
         self.iterator_proto = V::undefined();
         self.data_view.clear();
+        self.resizable = V::undefined();
         self.weak_ref = V::undefined();
         self.weak_ref_deref = V::undefined();
         self.blob_urls = Default::default();
@@ -933,12 +936,14 @@ fn capture_intrinsics(cx: Ctx) -> R<(V, V)> {
 /// (an app that uses none pays nothing).
 pub(crate) fn install(cx: Ctx) -> rquickjs::Result<()> {
     format::install(cx).map_err(|Throw| rquickjs::Error::Exception)?;
+    let resizable = js::resizable_getter(cx).map_err(|Throw| rquickjs::Error::Exception)?;
     let data_view = js::data_view_getters(cx).map_err(|Throw| rquickjs::Error::Exception)?;
     let (then, iterator_proto) =
         capture_intrinsics(cx).map_err(|Throw| rquickjs::Error::Exception)?;
     {
         let w = web(cx);
         w.data_view = data_view;
+        w.resizable = resizable;
         w.then = then;
         w.iterator_proto = iterator_proto;
     }

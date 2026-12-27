@@ -127,6 +127,8 @@ mod system {
 // allowed) and counts what it hands out.
 unsafe impl Allocator for HeapAllocator {
     fn alloc(&mut self, size: usize) -> *mut u8 {
+        #[cfg(test)]
+        crate::classes::bounded_test::vm(size);
         if !self.fits(size) {
             return std::ptr::null_mut();
         }
@@ -142,6 +144,8 @@ unsafe impl Allocator for HeapAllocator {
         let Some(total) = count.checked_mul(size) else {
             return std::ptr::null_mut();
         };
+        #[cfg(test)]
+        crate::classes::bounded_test::vm(total);
         if !self.fits(total) {
             return std::ptr::null_mut();
         }
@@ -165,6 +169,8 @@ unsafe impl Allocator for HeapAllocator {
     }
 
     unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
+        #[cfg(test)]
+        crate::classes::bounded_test::vm(new_size);
         // SAFETY: the caller hands over an allocation of this allocator.
         let old = unsafe { Self::usable_size(ptr) };
         if new_size > old && !self.fits(new_size - old) {

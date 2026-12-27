@@ -598,6 +598,8 @@ pub(crate) struct CallHost<'a> {
     args: js::Args<'a>,
     /// A JS exception is pending (from an operation that threw).
     pending: Cell<bool>,
+    /// This call lost a bounded argument conversion to a VM interruption.
+    bounded_interrupted: Cell<bool>,
     /// The array items and fields read so far: a call reads at most
     /// [`crate::protocol::JSON_ENTRIES`], as JSON conversion does.
     entries: Cell<usize>,
@@ -611,6 +613,7 @@ impl<'a> CallHost<'a> {
             new_target,
             args,
             pending: Cell::new(false),
+            bounded_interrupted: Cell::new(false),
             entries: Cell::new(0),
         }
     }
@@ -675,6 +678,12 @@ impl<'a> CallHost<'a> {
         // The app's conversions: a panic in one fails the call.
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(self)))
             .unwrap_or_else(|payload| Err(Thrown::Error(panic_message(payload))));
+        // A decoder may handle invalid input as an absent frame. It must
+        // never turn an interrupted conversion into a queued operation.
+        if self.bounded_interrupted.get() {
+            drop(made);
+            return self.finish(Err(Thrown::Error("interrupted".into())));
+        }
         let run = match made {
             Ok(run) => {
                 if self.pending.get() {
@@ -854,7 +863,95 @@ impl JsHost for CallHost<'_> {
         js::to_string(self.cx, v).ok()
     }
 
+    fn copy_uint8_into(&self, v: JsRaw, dst: &mut [u8]) -> Result<usize, &'static str> {
+        let cx = self.cx;
+        // An earlier exception belongs to its caller, even when it did not
+        // originate in CallHost::checked. Do not overwrite it or copy bytes.
+        if crate::state::state(cx).is_null()
+            || self.pending.get()
+            || classes(cx).uncatchable.borrow().is_some()
+            // SAFETY: observing the live context without taking its exception.
+            || unsafe { qjs::JS_HasException(cx) }
+        {
+            return Err("unsupported");
+        }
+        let value = from_raw(v);
+        let getter = web::web(cx).resizable.clone_ref();
+        if getter.is_undefined() {
+            return Err("unsupported");
+        }
+        // SAFETY: live borrowed argument. Only intrinsic brand queries here.
+        if !js::is_object(value)
+            || unsafe { qjs::JS_GetTypedArrayType(value) }
+                != qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int
+        {
+            return Err("invalid");
+        }
+        let invalid = || {
+            let error = js::take_exception(cx);
+            // SAFETY: tag check on the owned exception. Preserve interrupts for
+            // CallHost::finish, as for interrupted callbacks. No JS formatting.
+            if unsafe { qjs::JS_IsUncatchableError(error.raw()) } {
+                self.bounded_interrupted.set(true);
+                classes(cx).uncatchable.borrow_mut().get_or_insert(error);
+            }
+            "invalid"
+        };
+        let (mut offset, mut len, mut width) = (0, 0, 0);
+        // SAFETY: the intrinsic checks attachment and range. The returned
+        // reference keeps the backing live until after the synchronous copy.
+        let backing =
+            unsafe { qjs::JS_GetTypedArrayBuffer(cx, value, &mut offset, &mut len, &mut width) };
+        // SAFETY: check the tag before adopting this owned result.
+        if unsafe { qjs::JS_IsException(backing) } {
+            return Err(invalid());
+        }
+        // Adopt the owned non-exception result above.
+        let backing = V::own(cx, backing);
+        // SAFETY: QuickJS's exact ordinary ArrayBuffer class excludes shared backing.
+        if width != 1 || !unsafe { qjs::JS_IsArrayBuffer(backing.raw()) } {
+            return Err("invalid");
+        }
+        // The pristine native accessor takes no arguments, reads only internal
+        // slots and cannot dispatch to an override. No pointer has been taken.
+        let flag = js::call(cx, getter.raw(), backing.raw(), &[]).map_err(|_| invalid())?;
+        if self.bool(to_raw(flag.raw())) != Some(false) {
+            return Err("invalid");
+        }
+        let len = usize::try_from(len).map_err(|_| "limit")?;
+        let offset = usize::try_from(offset).map_err(|_| "invalid")?;
+        let end = offset.checked_add(len).ok_or("invalid")?;
+        let out = dst.get_mut(..len).ok_or("limit")?;
+        let mut size = 0;
+        // SAFETY: the ordinary fixed backing is live. No JS calls between
+        // obtaining the address and copying the validated range.
+        let ptr = unsafe { qjs::JS_GetArrayBuffer(cx, &mut size, backing.raw()) };
+        if ptr.is_null() {
+            // SAFETY: observing the current context's exception flag.
+            if unsafe { qjs::JS_HasException(cx) } {
+                return Err(invalid());
+            }
+            return if end == 0 && size == 0 {
+                Ok(0)
+            } else {
+                Err("invalid")
+            };
+        }
+        let size = usize::try_from(size).map_err(|_| "invalid")?;
+        if end > size || end > isize::MAX as usize {
+            return Err("invalid");
+        }
+        // SAFETY: checked within the live allocation. Copy with overlap
+        // support in case an embedder supplied externally backed storage.
+        unsafe { std::ptr::copy(ptr.add(offset), out.as_mut_ptr(), len) };
+        #[cfg(test)]
+        bounded_test::copied(len);
+        Ok(len)
+    }
+
     fn bytes(&self, v: JsRaw) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        bounded_test::legacy_call();
         let v = from_raw(v);
         let view = js::view(self.cx, v)?;
         if view.kind != Some(qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int) {
@@ -1856,6 +1953,9 @@ pub(crate) fn has_posted(cx: Ctx) -> bool {
 pub(crate) fn close(cx: Ctx) {
     classes(cx).posts.close();
 }
+
+#[cfg(test)]
+pub(crate) mod bounded_test;
 
 #[cfg(test)]
 pub(crate) mod tests {

@@ -15,6 +15,7 @@ const encoded = Maps.encodeGroups({
 });
 const bytesText = `${encoded.hello instanceof Uint8Array}:${Array.from(encoded.hello).join(",")}:${encoded.empty.length}`;
 
+const selected = Maps.shortGroup(encoded.hello.subarray(1));
 const errorText = signal("");
 
 function triggerError() {
@@ -31,6 +32,7 @@ mount(() => (
   <View class="flex-1 items-center justify-center gap-4">
     <Text>Counts {countsText}</Text>
     <Text>Bytes {bytesText}</Text>
+    <Text>Selected {Array.from(selected).join(",")}</Text>
     <View testID="check-error" class="px-4 py-2" onPress={triggerError}>
       <Text>Check error</Text>
     </View>

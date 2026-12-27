@@ -152,6 +152,10 @@ pub trait JsHost {
     fn string(&self, v: JsRaw) -> Option<String>;
     /// The bytes of `Uint8Array` `v`, copied (`None`: not one).
     fn bytes(&self, v: JsRaw) -> Option<Vec<u8>>;
+    /// An exact byte view or a fixed error. Never delegate to the allocating reader.
+    fn copy_uint8_into(&self, _v: JsRaw, _dst: &mut [u8]) -> Result<usize, &'static str> {
+        Err("unsupported")
+    }
     /// The length of array `v` (`None`: not an array; an error when it is
     /// more than the host reads in one call).
     fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError>;
@@ -479,6 +483,22 @@ impl<'a> JsIn<'a> {
         self.host.kind(self.raw)
     }
 
+    /// Copies the bytes of a `Uint8Array` view into the start of `dst` and
+    /// returns the number written, checking the size before copying.
+    ///
+    /// On QuickJS the view must have an attached, fixed-length, unshared
+    /// backing buffer. An empty view succeeds with zero bytes. Unlike
+    /// [`Self::as_bytes`], this allocates no intermediate byte vector.
+    ///
+    /// # Errors
+    ///
+    /// Leaves `dst` unchanged on failure. Returns `"limit"` if the view is too
+    /// large, `"invalid"` for a rejected view, or `"unsupported"` if the host
+    /// cannot perform the read (including the browser and JSON hosts).
+    pub fn copy_uint8_into(&self, dst: &mut [u8]) -> Result<usize, &'static str> {
+        self.host.copy_uint8_into(self.raw, dst)
+    }
+
     /// The bytes of a `Uint8Array`, copied.
     pub fn as_bytes(&self) -> Option<Vec<u8>> {
         self.host.bytes(self.raw)
@@ -645,6 +665,16 @@ mod tests {
 
     use super::*;
     use crate::element::json_host::JsonHost;
+
+    #[test]
+    fn unsupported_host() {
+        let host = JsonHost::default();
+        let input = JsIn::new(&host, host.value(json!([1, 2])));
+        let mut out = [9; 2];
+        assert_eq!(input.copy_uint8_into(&mut out), Err("unsupported"));
+        assert_eq!(out, [9; 2]);
+        assert_eq!(input.as_bytes(), Some(vec![1, 2]));
+    }
 
     #[test]
     fn hosts_without_their_own_compare_primitives_and_read_arrays() {

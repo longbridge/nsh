@@ -446,6 +446,13 @@ pub fn Quote(props: QuoteProps) -> impl IntoElement {
 
 `nsh/base` 中的 `TextView` 就是这样构建的：它的 `renderCodeBlock`、`renderMath` 等是渲染函数，它的 `classes` 是应用按部件给出的类（[TextView](../elements/text-view.md)）。
 
+### 限制字节参数的大小
+
+在自定义的 `Arg::from_js` 中，传给 `JsIn::copy_uint8_into` 的切片长度就是字节上限。QuickJS 只复制
+`Uint8Array` 视图选中的字节，并返回写入的字节数。底层缓冲区必须长度固定、未分离且不共享。
+如果视图大于切片，方法返回 `"limit"`，切片保持不变。浏览器和 JSON 宿主返回 `"unsupported"`。
+如果需要拥有整个视图的副本，可以用 `Vec<u8>`。
+
 ## 测试
 
 Rust 应用的测试以无界面方式运行它，可以在 `cargo test` 中，也可以在 `nsh test` 中，使用同一个驱动：运行在真实的引擎上，没有窗口，以

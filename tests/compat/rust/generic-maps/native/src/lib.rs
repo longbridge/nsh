@@ -4,7 +4,27 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use nsh_core::prelude::*;
+use nsh_core::{
+    element::{Arg, JsIn, PropError, TsTypes},
+    prelude::*,
+};
+
+/// A short view of an encoded group.
+pub struct ShortGroup([u8; 3], usize);
+
+impl Arg for ShortGroup {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "Uint8Array".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        let mut bytes = [0; 3];
+        let len = value
+            .copy_uint8_into(&mut bytes)
+            .map_err(|e| PropError(e.into()))?;
+        Ok(Self(bytes, len))
+    }
+}
 
 #[native_module("app/native")]
 fn native(registry: &mut Registry) {
@@ -17,6 +37,11 @@ pub struct Maps;
 
 #[module]
 impl Maps {
+    /// Echoes the selected bytes of a short group.
+    pub fn short_group(group: ShortGroup) -> Vec<u8> {
+        group.0[..group.1].to_vec()
+    }
+
     /// Counts items per group and returns sorted counts.
     pub fn count_items(groups: HashMap<String, Vec<String>>) -> BTreeMap<String, u32> {
         groups

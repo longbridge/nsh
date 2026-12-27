@@ -1022,25 +1022,41 @@ pub(crate) fn data_view_getters(cx: Ctx) -> R<Vec<V>> {
     ["buffer", "byteOffset", "byteLength"]
         .into_iter()
         .map(|name| {
-            let atom = new_atom(cx, name)?;
-            // SAFETY: reads an own property's descriptor, whose values are
-            // owned when it is found.
-            unsafe {
-                let mut desc = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
-                let found = qjs::JS_GetOwnProperty(cx, &mut desc, proto.raw(), atom);
-                qjs::JS_FreeAtom(cx, atom);
-                if found < 0 {
-                    return Err(Throw);
-                }
-                if found == 0 {
-                    return Err(type_error(cx, "DataView.prototype lacks a getter"));
-                }
-                qjs::JS_FreeValue(cx, desc.value);
-                qjs::JS_FreeValue(cx, desc.setter);
-                Ok(V::own(cx, desc.getter))
+            let getter = own_getter(cx, proto.raw(), name)?;
+            if getter.is_undefined() {
+                return Err(type_error(cx, "DataView.prototype lacks a getter"));
             }
+            Ok(getter)
         })
         .collect()
+}
+
+/// Capture the intrinsic getter before an app can replace it. Engines
+/// lacking it cannot establish that a view has a fixed backing.
+pub(crate) fn resizable_getter(cx: Ctx) -> R<V> {
+    let buffer = get(cx, global(cx).raw(), "ArrayBuffer")?;
+    let proto = get(cx, buffer.raw(), "prototype")?;
+    own_getter(cx, proto.raw(), "resizable")
+}
+
+fn own_getter(cx: Ctx, proto: Raw, name: &str) -> R<V> {
+    let atom = new_atom(cx, name)?;
+    // SAFETY: reads an own property's descriptor, whose values are
+    // owned when it is found.
+    unsafe {
+        let mut desc = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
+        let found = qjs::JS_GetOwnProperty(cx, &mut desc, proto, atom);
+        qjs::JS_FreeAtom(cx, atom);
+        if found < 0 {
+            return Err(Throw);
+        }
+        if found == 0 {
+            return Ok(V::undefined());
+        }
+        qjs::JS_FreeValue(cx, desc.value);
+        qjs::JS_FreeValue(cx, desc.setter);
+        Ok(V::own(cx, desc.getter))
+    }
 }
 
 /// A new ArrayBuffer holding `bytes`.
