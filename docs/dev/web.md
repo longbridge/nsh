@@ -217,7 +217,7 @@ build to the same file) and takes `nsh.js` from the crate.
   (`appId`: the `nsh.json` id, the page's `app.id`; a Rust app's root carries its own), without `limits`: a published
   app runs on its own, with none (`sandbox.md`); an app whose capabilities restrict `network`
   gets a CSP `connect-src` meta with `'self'` and explicit HTTP / WebSocket scheme, host and port sources
-  (`web::connect_src`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
+  (`web::connect_src`, joined in one meta with the `frame-src` of the web views' hosts, `web::page_policy`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
   `host:*`), as the browser follows redirects before NSH could check them. Relative URLs resolve against the page
   (`document.baseURI`, `nsh_set_base_url`) as it starts: the page's script resolves its `app` URLs (and the head's
   requests are keyed the same way), the `Player` its `assets`, `data` and `assetBase` and the app's relative
@@ -1437,8 +1437,13 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   message. The injected scripts are `<script>`s at the start and end (after a doctype). A URL loads as it is, keeping
   its origin unless it is the player's own (which must not reach it either); the browser hides what such a page
   does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
-  the frame again. Navigations inside a frame are not checked against the `webview` capability (the core checks the
-  source it is given).
+  the frame again. The core checks the source it is given against the `webview` capability; the
+  published page's CSP `frame-src` (`web::frame_src`) holds navigations inside the frame to the same hosts. HTML
+  inherits that policy as every `srcdoc` does, so the frames nested in it are held to them too. No `frame-src` without
+  a declaration, with `"*"` or with `runtimeOrigin` (a static page cannot list an origin known at run time, and a later
+  policy can only narrow), nor on the development page or in a page that calls `createPlayer`. `allowNavigation` does
+  nothing here: a policy is the page's, not one frame's.
+  `web-view-hosts-browser.test.mjs` checks the packaged app `tests/web/web-view-hosts` in Chrome.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source
