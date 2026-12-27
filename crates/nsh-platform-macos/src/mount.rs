@@ -132,11 +132,44 @@ struct Released {
     spare: RefCell<Vec<NshView>>,
 }
 
+impl Released {
+    /// How many views wait to be freed.
+    fn waiting(&self) -> usize {
+        self.views.borrow().len() + self.held.borrow().len()
+    }
+}
+
 /// The most texts kept to use again: a dense page's, about 1 KB each.
 const SPARE_TEXTS: usize = 1024;
 
-/// The time a frame spends releasing deleted views ([`release_later`]).
+/// The time a frame spends releasing deleted views ([`release_later`]),
+/// more only once they are [`overdue`].
 const RELEASE_TIME: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// How long freeing at [`RELEASE_TIME`] a frame may take to catch up with
+/// what was deleted, in seconds, before a frame frees what is [`overdue`]:
+/// far longer than even a large page takes.
+const RELEASE_WITHIN: f64 = 4.0;
+
+/// The most of the waiting views a display frame frees because they are
+/// [`overdue`], however late it comes: fewer than [`RELEASE_TIME`] frees
+/// anyway, for all but a pile no page leaves.
+const OVERDUE_DRAWN: f64 = 1.0 / 60.0;
+
+/// How many of the `waiting` views a frame frees whatever time that takes,
+/// `last` seconds after the frame before it, when some have been waiting
+/// for `waited` seconds without a break: none until [`RELEASE_WITHIN`],
+/// then the share of them that `last` is of it. What waits then stays at
+/// about what is deleted in that time, however rarely frames come and
+/// however long freeing one view takes. `drawn`: a display frame
+/// ([`OVERDUE_DRAWN`]).
+fn overdue(waiting: usize, waited: f64, last: f64, drawn: bool) -> usize {
+    if waited <= RELEASE_WITHIN {
+        return 0;
+    }
+    let most = if drawn { OVERDUE_DRAWN } else { 1.0 };
+    (waiting as f64 * (last / RELEASE_WITHIN).clamp(0.0, most)).ceil() as usize
+}
 
 impl Mounter {
     pub(crate) fn new(root: NshView) -> Self {
@@ -598,6 +631,12 @@ impl Mounter {
             .lent_views
             .take()
             .expect("the views lent to the surface");
+    }
+
+    /// How many deleted views wait to be freed.
+    #[cfg(test)]
+    pub(crate) fn waiting_to_be_freed(&self) -> usize {
+        self.released.waiting()
     }
 
     fn get(&self, id: NodeId) -> Option<&NshView> {
@@ -1392,7 +1431,7 @@ impl crate::sight::Tree for MounterPlanned<'_> {
     }
 }
 
-/// Frees the views the batch deleted over the frames after it, at most
+/// Frees the views the batch deleted over the frames after it,
 /// [`RELEASE_TIME`] a frame. A page replaced by another deletes thousands
 /// of views: they left their window with their subtree's root in one
 /// `removeFromSuperview`, but freeing each (its layer tree, its state, the
@@ -1407,11 +1446,15 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<Released>) {
     }
     let released = released.clone();
     let after = surface.now();
-    surface.add_release_callback(move |_, now| {
+    let mut last = after;
+    surface.add_release_callback(move |surface, now| {
         // Not in the frame that applied the batch.
         if now <= after {
             return crate::surface::Next::At(after + 0.004);
         }
+        let drawn = surface.display_frame();
+        let mut overdue = overdue(released.waiting(), now - after, now - last, drawn);
+        last = now;
         let start = std::time::Instant::now();
         loop {
             // Never borrowed while a view is freed: freeing may run code
@@ -1434,7 +1477,8 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<Released>) {
             let mut spare = released.spare.take();
             view.recycle(&mut spare, SPARE_TEXTS);
             released.spare.replace(spare);
-            if start.elapsed() >= RELEASE_TIME {
+            overdue = overdue.saturating_sub(1);
+            if overdue == 0 && start.elapsed() >= RELEASE_TIME {
                 return crate::surface::Next::At(now + 0.004);
             }
         }
@@ -1448,4 +1492,23 @@ fn text_background_changed(old: &nsh_core::ViewStyle, new: &nsh_core::ViewStyle)
         Some((s.background_color, &e.background_images[..]))
     }
     clipped(old) != clipped(new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_frees_its_share_of_a_backlog_only_once_it_lasts() {
+        // A page still being freed at 1 ms a frame, however large.
+        assert_eq!(overdue(30_000, 3.9, 0.054, false), 0);
+        // Then a frame's share: 0.4 s of 4 s, all of it after 4 s or more.
+        assert_eq!(overdue(1_000, 5.0, 0.4, false), 100);
+        assert_eq!(overdue(1_000, 20.0, 15.0, false), 1_000);
+        // A display frame that comes late still frees little.
+        assert_eq!(overdue(6_000, 20.0, 15.0, true), 100);
+        // A clock a test holds, or a timestamp before the last frame's.
+        assert_eq!(overdue(1_000, 5.0, 0.0, false), 0);
+        assert_eq!(overdue(1_000, 5.0, -0.1, false), 0);
+    }
 }
