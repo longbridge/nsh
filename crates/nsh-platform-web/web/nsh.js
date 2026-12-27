@@ -79,6 +79,8 @@ const MODALITY_KEYS_SKIPPED = new Set(["Shift", "Control", "Alt", "AltGraph", "M
  * browsers decide `:focus-visible`, it leaves the input modality as it is. */
 const modalityShortcut = (e) =>
   (e.metaKey || e.ctrlKey || e.altKey) && !e.getModifierState?.("AltGraph");
+/** The `Modifiers` of a mouse, wheel or drag event `e`. */
+const modifierKeys = (e) => ({ control: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey, platform: !!e.metaKey });
 const PRESS_EVENTS = ["onPress", "onLongPress", "onPressIn", "onPressOut"];
 /** A view listening to one of these receives files dragged in from the system. */
 const FILE_DROP_EVENTS = ["onFileDrop", "onFileDragEnter", "onFileDragLeave"];
@@ -4827,11 +4829,7 @@ class Player {
       el._slots = [];
     } else if (kind === "web") {
       el = document.createElement("div");
-      const frame = document.createElement("iframe");
-      frame.className = "nsh-fill";
-      el.append(frame);
-      el._frameEl = frame;
-      frame.addEventListener("load", () => this.webLoaded(el));
+      el.append(this.webFrame(el));
     } else if (kind === "video") {
       el = document.createElement("div");
       const video = document.createElement("video");
@@ -5047,9 +5045,11 @@ class Player {
   detach(el, parent) {
     if (el._dying || el._removedFrom) return;
     if (el._kind === "screen" && parent?._kind === "stack") {
+      this.wheelGone(el);
       el._removedFrom = parent;
       this.changedStacks.add(parent);
     } else if (this.layoutAnimation?.delete && parent && !this.navigated(el, parent)) {
+      this.wheelGone(el);
       const entry = [el, this.layoutAnimation.delete];
       el._dying = entry;
       el.style.pointerEvents = "none";
@@ -5975,7 +5975,7 @@ class Player {
     return {
       position: { x: position[0], y: position[1] },
       pagePosition: { x: pageX, y: pageY },
-      modifiers: { control: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey, platform: !!e.metaKey },
+      modifiers: modifierKeys(e),
       pressedButton: held ? held[1] : null,
       pointerType: e.pointerType === "pen" ? "pen" : "mouse",
       pressure: e.pressure ?? (held ? 0.5 : 0),
@@ -6317,14 +6317,23 @@ class Player {
   /** `focus()` on a view that is a stop of Tab: it takes the keyboard
    * focus as Tab gives it, with the ring (`focusVisible`, where browsers
    * take it) and `focus:` whatever the browser's heuristics decide after a
-   * click; one a click focused becomes keyboard focused. */
+   * click; one a click focused becomes keyboard focused. On a web view
+   * that is none, its page takes the keyboard, as from a click into it: no
+   * page can take it from the app around it on its own. */
   focusPressable(el) {
-    if (el.tabIndex !== 0) return;
+    const page = el.tabIndex !== 0 && el._props?.focusable !== false && !this.keysOff(el) ? el._frameEl : null;
+    if (el.tabIndex !== 0 && !page) return;
     if (el.isConnected === false || el._leftWith) {
       // A reused popup item may still be detached or leaving with its old
       // popup when its focus command runs. Focus it after the batch puts it
       // back and finishes removals; the browser ignores or undoes it now.
       (this.focusing ??= new Set()).add(el);
+      return;
+    }
+    if (page) {
+      page.focus({ preventScroll: true });
+      if (!el._webShown) el._focusPage = true;
+      this.pressFocus = page;
       return;
     }
     if (document.activeElement === el || (el._imeProxy && document.activeElement === el._imeProxy)) {
@@ -11046,6 +11055,7 @@ class Player {
       restoreTransform(below);
     }
     stack._top = below ?? null;
+    this.wheelGone(screen);
     screen._popping = true;
     // The screen goes, then the app is told (and removes it); an address
     // the browser's back moved waits for the app's answer (`settlePop`).
@@ -12367,6 +12377,7 @@ class Player {
     if (el._leaving) return;
     this.endNavShader(this.root);
     this.endPresentation(el);
+    this.wheelGone(el);
     el._leaving = true;
     const motion = this.modalMotion(el);
     // Through its `transitionShader`: pictured as it shows, then gone under it at once.
@@ -12693,11 +12704,31 @@ class Player {
    */
   op_web([, id, url, html, base, before, after, scroll, js]) {
     const el = this.view(id);
-    const frame = el?._frameEl;
+    let frame = el?._frameEl;
     if (!frame) return;
     const key = JSON.stringify([url, html, base, before, after, scroll, js]);
     if (el._web === key) return;
     el._web = key;
+    this.webLoading(el);
+    // Chrome drops a source given just as the frame's first page is put in
+    // it: that page stays, and no `load` comes for the new one. Until one
+    // has loaded, a new source gets a frame of its own over the last one,
+    // which goes as the new page replaces its frame's empty document.
+    if (el._webOpening && el.isConnected) {
+      const focused = document.activeElement === frame;
+      this.dropOldFrame(el);
+      el._oldFrame = frame;
+      const next = this.webFrame(el);
+      frame.after(next);
+      next.contentWindow?.addEventListener("pagehide", () => {
+        if (next === el._frameEl) this.dropOldFrame(el);
+      });
+      if (focused) next.focus({ preventScroll: true });
+      if (this.pressFocus === frame) this.pressFocus = next;
+      frame = next;
+    }
+    if (html != null || url) el._webOpening ??= true;
+    else this.dropOldFrame(el);
     el._port?.close();
     el._port = null;
     el._token = html != null && js ? crypto.getRandomValues(new Uint32Array(4)).join("-") : null;
@@ -12752,6 +12783,35 @@ class Player {
     if (html != null || url) queueMicrotask(() => this.webNavigation(el, "onLoadStart", true));
   }
 
+  /** A new, empty frame for web view `el`, its `_frameEl` from now on. */
+  webFrame(el) {
+    const frame = document.createElement("iframe");
+    frame.className = "nsh-fill";
+    // A browser keeps both from a frame unless the page around it gives
+    // them. Either still needs the user's press in the page, and reading
+    // the clipboard stays refused. `*`: a site that redirects to another
+    // origin, or links to one, keeps the right.
+    frame.allowFullscreen = true;
+    frame.allow = "clipboard-write *";
+    frame.addEventListener("load", () => {
+      if (frame === el._frameEl) this.webLoaded(el);
+    });
+    return (el._frameEl = frame);
+  }
+
+  /** Takes the frame a new one replaced (`op_web`) out of web view `el`. */
+  dropOldFrame(el) {
+    el._oldFrame?.remove();
+    el._oldFrame = null;
+  }
+
+  /** Web view `el` starts to load a page, which takes over the keyboard
+   * from the one there (`webLoaded`). */
+  webLoading(el) {
+    el._webShown = false;
+    if (globalThis.document?.activeElement === el._frameEl) el._focusPage = true;
+  }
+
   webNavigation(el, name, loading) {
     const state = { url: el._webUrl ?? "", title: el._webTitle ?? "", loading, canGoBack: false, canGoForward: false };
     if (el._events.has(name)) this.event(el._id, name, state);
@@ -12761,6 +12821,18 @@ class Player {
   webLoaded(el) {
     const frame = el._frameEl;
     if (!frame.getAttribute("src") && !frame.hasAttribute("srcdoc")) return;
+    el._webOpening = false;
+    this.dropOldFrame(el);
+    // The frame took the focus before this page was in it, which never
+    // heard of it: typing would reach neither the page nor the app.
+    if (el._focusPage) {
+      el._focusPage = false;
+      if (document.activeElement === frame) {
+        frame.blur();
+        frame.focus({ preventScroll: true });
+      }
+    }
+    el._webShown = true;
     if (el._token) {
       // The frame may show another site's page by now (a link of the HTML),
       // which gets a port as well. Only the HTML's bridge knows the token:
@@ -13034,6 +13106,7 @@ class Player {
       case "reload": {
         const frame = el?._frameEl;
         if (!frame) break;
+        this.webLoading(el);
         // The frame is another origin: it is loaded again rather than told to.
         if (frame.hasAttribute("srcdoc")) frame.srcdoc = frame.srcdoc;
         else if (frame.getAttribute("src")) frame.src = frame.getAttribute("src");
@@ -14944,7 +15017,7 @@ class Player {
     const releaseChain = this.ancestors(releaseView);
     const startIdx = releaseChain.findIndex((el) => this.isLiveAuxView(el) && entry.chain.includes(el));
     if (startIdx < 0) return;
-    const modifiers = { control: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey, platform: !!e.metaKey };
+    const modifiers = modifierKeys(e);
     const [pageX, pageY] = this.point(e);
     for (let i = startIdx; i < releaseChain.length; i++) {
       const el = releaseChain[i];
@@ -16344,30 +16417,29 @@ class Player {
    * `onWheel` of the nearest view around `e`'s target that listens; true
    * when it takes the wheel: no scroll view is nearer, nor is it one
    * (`input::wheel_listener`). One scroll stays where it went
-   * (`input::WheelLatch`): a view that took it keeps it while it keeps
-   * coming (events 200 ms apart, whichever way it turns, as `wheelLock`
-   * keeps a scroll view's), and a scroll going on in a scroll view
-   * (`wheelLock`) is only observed. Deltas are lines for
+   * (`input::WheelLatch`): the view that heard it first hears it while it
+   * keeps coming (events 200 ms apart, whichever way it turns, as
+   * `wheelLock` keeps a scroll view's), one that observes it while a scroll
+   * view scrolls by it (`wheelLock`), which is never taken. Deltas are lines for
    * `DOM_DELTA_LINE`, points otherwise (a page is the viewport's height).
    */
   wheelEvent(e) {
     if (!this.wheelTracked?.size) return false;
     const now = performance.now();
-    const held = this.wheelTaker;
-    let el = null;
-    let takes = false;
-    if (held && now - held.t < 200
-      && held.el.isConnected && held.el._events?.has("onWheel")) {
-      el = held.el;
-      takes = true;
-    } else {
-      [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
+    const lock = this.wheelLock;
+    const scrolling = !!lock && now - lock.t <= 200 && lock.el.isConnected;
+    let heard = this.wheelHeard;
+    if (heard && (now - heard.t >= 200 || !heard.el.isConnected || !heard.el._events?.has("onWheel")
+      || (!heard.takes && !scrolling))) heard = null;
+    if (!heard) {
+      let [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
       if (takes && !e.ctrlKey) takes = this.wheelAlong(el, e);
-      const lock = this.wheelLock;
-      if (takes && lock && now - lock.t <= 200 && lock.el.isConnected) takes = false;
+      if (el) heard = { el, takes: takes && !scrolling };
     }
-    this.wheelTaker = takes ? { el, t: now } : null;
-    if (!el) return false;
+    this.wheelHeard = heard;
+    if (!heard) return false;
+    heard.t = now;
+    const { el, takes } = heard;
     const r = el.getBoundingClientRect();
     const z = this.cssZoom(el);
     const [pageX, pageY] = this.point(e);
@@ -16380,6 +16452,12 @@ class Player {
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
     });
     return takes;
+  }
+
+  /** `el` starts to animate out: a listener in it hears no more of the
+   * scroll it has (`wheelEvent`). */
+  wheelGone(el) {
+    if (this.wheelHeard && el.contains(this.wheelHeard.el)) this.wheelHeard = null;
   }
 
   /** Whether listener `el` takes wheel `e` along its axis
@@ -16721,8 +16799,8 @@ class Player {
   }
 
   /**
-   * Files and web links dragged in (`onFileDragEnter`, `onFileDragLeave`,
-   * `onFileDrop`): the nearest view up from the one under the pointer that
+   * Files and web links dragged in (`onFileDragEnter`, `onFileDragOver`,
+   * `onFileDragLeave`, `onFileDrop`): the nearest view up from the one under the pointer that
    * listens takes the drag. Only there is the browser's default (opening
    * the file or link) cancelled; elsewhere the page behaves as without NSH.
    * Only `Files` and `text/uri-list` drags count; plain text drags are left
@@ -16740,11 +16818,15 @@ class Player {
     };
     let current = null;
     let leaveTimer = 0;
+    // What `current` last heard of where the drag is: browsers repeat
+    // `dragover` while it rests.
+    let over = "";
     const leave = () => {
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       const old = current;
       current = null;
+      over = "";
       if (old?._events.has("onFileDragLeave")) this.event(old._id, "onFileDragLeave");
     };
     const track = (e) => {
@@ -16764,6 +16846,14 @@ class Player {
       if (el?._events.has("onFileDrop")) {
         e.preventDefault();
         e.dataTransfer.dropEffect = "copy";
+        if (el._events.has("onFileDragOver")) {
+          const payload = this.mouseEvent(el, e, true);
+          const now = JSON.stringify(payload);
+          if (now !== over) {
+            over = now;
+            this.event(el._id, "onFileDragOver", payload);
+          }
+        }
       }
     };
     root.addEventListener("dragenter", track);
@@ -16782,9 +16872,11 @@ class Player {
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       current = null;
+      over = "";
       if (target && (target !== el || !el?._events.has("onFileDrop")) && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
       if (!el?._events.has("onFileDrop")) return;
       e.preventDefault();
+      const modifiers = modifierKeys(e);
       if (!hasFiles(e)) {
         // Hover acceptance of `text/uri-list` is provisional because browsers
         // hide drag data until drop; if no acceptable link survives Rust's
@@ -16799,7 +16891,7 @@ class Player {
           return;
         }
         const [x, y] = this.point(e);
-        this.fileDrop(el, 1, entered ? { mimeTypes: [], x, y, files: [], links, entered: true } : { mimeTypes: [], x, y, files: [], links }, []);
+        this.fileDrop(el, 1, entered ? { mimeTypes: [], x, y, modifiers, files: [], links, entered: true } : { mimeTypes: [], x, y, modifiers, files: [], links }, []);
         return;
       }
       // The items are only readable in this handler: keep the `File`s now.
@@ -16836,7 +16928,7 @@ class Player {
           if (b) parts.push(b);
         });
         buffers.length = 0;
-        this.fileDrop(el, 1, { mimeTypes, x, y, files: meta }, parts);
+        this.fileDrop(el, 1, { mimeTypes, x, y, modifiers, files: meta }, parts);
       });
     });
   }

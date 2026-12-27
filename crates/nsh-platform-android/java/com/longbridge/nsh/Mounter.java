@@ -5029,9 +5029,9 @@ final class Mounter {
 
     // --- Mouse wheels --------------------------------------------------------
 
-    /** The view that took the last wheel as {@code onWheel}, and its id then (views are reused). */
-    private View wheelTaker;
-    private int wheelTakerId;
+    /** The view that heard the last wheel as {@code onWheel}, and its id then (views are reused). */
+    private View wheelListener;
+    private int wheelListenerId;
     /** When a native view last scrolled by the wheel (ms), and along which axis. */
     private long wheelScrolled = -1;
     private boolean wheelScrolledHorizontal;
@@ -5068,9 +5068,11 @@ final class Mounter {
             }
             i++;
         }
-        boolean alive = wheelTaker != null && wheelTaker.isShown() && wheelTaker.getRootView() == root.getRootView()
-                && ((Node) wheelTaker).nodeId() == wheelTakerId && wants(wheelTakerId, Native.WHEEL);
-        if (!alive) wheelTaker = null;
+        boolean alive = wheelListener != null && wheelListener.isShown()
+                && wheelListener.getRootView() == root.getRootView()
+                && ((Node) wheelListener).nodeId() == wheelListenerId && wants(wheelListenerId, Native.WHEEL)
+                && leavingWith(wheelListener) == null;
+        if (!alive) wheelListener = null;
         // Nobody listens: the scroll views' alone.
         if (!listener && !alive) return false;
         boolean horizontal = wheelHorizontal(e);
@@ -5080,11 +5082,11 @@ final class Mounter {
         if (to < 0) return false;
         int id = (int) to;
         boolean takes = (to & Native.WHEEL_TAKEN) != 0;
-        View v = alive && wheelTakerId == id ? wheelTaker : null;
+        View v = alive && wheelListenerId == id ? wheelListener : null;
         for (int j = 0; j < count && v == null; j++) if (ids[j] == id) v = views[j];
         if (v == null) return false;
-        wheelTaker = takes ? v : null;
-        wheelTakerId = id;
+        wheelListener = v;
+        wheelListenerId = id;
         // As a hover's: in the view, and in the surface or the window of the modal the view is in.
         View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
         int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];
@@ -5217,6 +5219,38 @@ final class Mounter {
     boolean wants(int id, int kind) {
         if (kind >= 64) return (eventsHigh.get(id) & (1L << (kind - 64))) != 0;
         return (events.get(id) & (1L << kind)) != 0;
+    }
+
+    /** Whether a box that says its steps ({@link Box#saysSteps}) was ever mounted: most apps have none. */
+    boolean steppers;
+
+    /**
+     * Whether a service hears what {@code v} shows from an element around it that steps ({@link A11y#saysSteps}), as a
+     * plot says its axes' labels. That element has a scroll view's actions, so TalkBack takes its children for a
+     * list's items and stops on each one with a text in it (#8483): these are not important for accessibility. What
+     * can be acted on in it, announces its changes or has a name or a value of its own stays, with what is in it, and
+     * so does what a scroll view, an input or a native component in it holds.
+     */
+    boolean saidAround(View v) {
+        if (!steppers) return false;
+        View around = v;
+        do {
+            ViewParent parent = around.getParent();
+            if (!(parent instanceof Box || parent instanceof TextBox)) return false;
+            around = (View) parent;
+        } while (!(around instanceof Box && ((Box) around).saysSteps));
+        int by = ((Node) around).nodeId();
+        for (View cur = v; cur != around; cur = (View) cur.getParent()) {
+            if (cur instanceof ComponentBox || cur instanceof WidgetBox) return false;
+            int id = ((Node) cur).nodeId();
+            // The box in it that holds its children is itself.
+            if (id == by) return true;
+            if (cur.isFocusable() || cur.isClickable() || wants(id, Native.LONG_PRESS)) return false;
+            A11y a = a11y.get(id);
+            if (a != null && (a.accessible == 1 || a.label != null || a.hasValue || a.liveRegion != 0
+                    || a.actionNames.length > 0)) return false;
+        }
+        return true;
     }
 
     /** Whether {@code id} takes a drop of text ({@code TextDrop}): it listens and is enabled. */

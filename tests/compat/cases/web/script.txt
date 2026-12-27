@@ -435,6 +435,7 @@ tap id:case-web-intl
 expect intl.number=1,234.5
 expect intl.numberInstance=true
 expect intl.date=1/1/1970
+expect intl.utcOffset=true
 expect intl.timeZone=true
 expect intl.collator=ab
 expect intl.list=threw TypeError

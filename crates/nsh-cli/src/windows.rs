@@ -65,6 +65,23 @@ const DXC_FILES: [&str; 4] = [
     "dxcompiler.LICENSE-MS.txt",
 ];
 
+/// WebView2's loader and its licence, which the runtime has next to its
+/// executables (`xtask dist`).
+const WEBVIEW2_LOADER_FILES: [&str; 2] = ["WebView2Loader.dll", "WebView2Loader.LICENSE.txt"];
+
+/// The entry point a runner looks up in `WebView2Loader.dll`
+/// (`nsh-platform-windows`' `native/web.rs`). Only a runner built without
+/// MSVC names it, such as the prebuilt x86_64 one. With MSVC the loader is
+/// linked in.
+const WEBVIEW2_LOADER_ENTRY: &[u8] = b"CreateCoreWebView2EnvironmentWithOptions\0";
+
+/// Whether `runner` starts web views through a `WebView2Loader.dll`.
+fn loads_webview2_loader(runner: &[u8]) -> bool {
+    runner
+        .windows(WEBVIEW2_LOADER_ENTRY.len())
+        .any(|w| w == WEBVIEW2_LOADER_ENTRY)
+}
+
 /// Whether the app's release runner has the `shader` feature. A Rust app
 /// has no bundle to read: its runner has what Cargo built it with.
 pub(crate) fn keeps_shader(
@@ -98,8 +115,19 @@ fn shader_compiler(
         ui::debug("leave out `dxcompiler.dll`: the runner has no `shader`");
         return None;
     }
-    let runtime_dir = |root: std::path::PathBuf| root.join(Platform::Windows.dir());
-    let found = [
+    let found = runtime_file(runner, DXC_FILES[0]);
+    if found.is_none() {
+        ui::debug("the runtime has no dxcompiler.dll: shader views compile with FXC");
+    }
+    found
+}
+
+/// The runtime's file `name`: next to `runner`, or in the runtime of
+/// `NSH_RUNTIME` or of this command (a Rust app's runner is in its own
+/// target directory).
+fn runtime_file(runner: &Path, name: &str) -> Option<PathBuf> {
+    let runtime_dir = |root: PathBuf| root.join(Platform::Windows.dir());
+    [
         runner.parent().map(Path::to_path_buf),
         std::env::var_os("NSH_RUNTIME").map(|root| runtime_dir(root.into())),
         runtime::cli_exe()
@@ -108,12 +136,48 @@ fn shader_compiler(
     ]
     .into_iter()
     .flatten()
-    .map(|dir| dir.join(DXC_FILES[0]))
-    .find(|dll| dll.is_file());
-    if found.is_none() {
-        ui::debug("the runtime has no dxcompiler.dll: shader views compile with FXC");
+    .map(|dir| dir.join(name))
+    .find(|file| file.is_file())
+}
+
+/// Copies `files` that are next to `first`, the first of them, into `dir`.
+fn copy_beside(first: &Path, files: &[&str], dir: &Path) -> anyhow::Result<()> {
+    for name in files {
+        let from = first.with_file_name(name);
+        if from.exists() {
+            fs::copy(&from, dir.join(name)).with_context(|| format!("copy {}", from.display()))?;
+        }
     }
-    found
+    Ok(())
+}
+
+/// Copies `loader`, the runtime's `WebView2Loader.dll`, and its licence next
+/// to the packaged executable `exe` when that needs it for its web views: it
+/// loads the DLL, and the app may show one (`web_view`). Without the DLL its
+/// web views are placeholders, so a runtime that lacks it is warned about.
+fn add_webview2_loader(exe: &Path, web_view: bool, loader: Option<&Path>) -> anyhow::Result<()> {
+    if !web_view {
+        ui::debug("leave out `WebView2Loader.dll`: the app shows no web view");
+        return Ok(());
+    }
+    let runner = fs::read(exe).with_context(|| format!("read {}", exe.display()))?;
+    if !loads_webview2_loader(&runner) {
+        return Ok(());
+    }
+    match loader {
+        Some(dll) => copy_beside(
+            dll,
+            &WEBVIEW2_LOADER_FILES,
+            exe.parent().unwrap_or(Path::new("")),
+        ),
+        None => {
+            ui::warn(format!(
+                "the runtime has no {name}: web views show a placeholder until {name} is next to the app's executable",
+                name = WEBVIEW2_LOADER_FILES[0]
+            ));
+            Ok(())
+        }
+    }
 }
 
 /// The output paths of a package under `out`, all named by its
@@ -158,6 +222,7 @@ pub(crate) fn package(
 ) -> anyhow::Result<()> {
     let mut runner = runtime::file(Platform::Windows, true)?;
     let shader_compiler = shader_compiler(config, built, &runner);
+    let webview2_loader = runtime_file(&runner, WEBVIEW2_LOADER_FILES[0]);
     // A prebuilt runner with a link kit is linked again with only the
     // parts the app imports; a failure leaves the prebuilt one, with all.
     if crate::rust_app::current().is_none()
@@ -215,14 +280,13 @@ pub(crate) fn package(
         let _ = fs::remove_file(&runner);
     }
     if let Some(dll) = &shader_compiler {
-        for name in DXC_FILES {
-            let from = dll.with_file_name(name);
-            if from.exists() {
-                fs::copy(&from, dir.join(name))
-                    .with_context(|| format!("copy {}", from.display()))?;
-            }
-        }
+        copy_beside(dll, &DXC_FILES, dir)?;
     }
+    // An app with Rust code has a runner of its own, built with web views
+    // only when it may show one.
+    let web_view =
+        crate::rust_app::current().is_some() || crate::package::web_view_may_come(built, config);
+    add_webview2_loader(exe, web_view, webview2_loader.as_deref())?;
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
@@ -524,10 +588,11 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     // The bundle and assets of the previous version go: a file it had and
     // this one has not must not stay.
     s.push_str("Type: filesandordirs; Name: \"{app}\\nsh\"\n");
-    // The optional DirectX Shader Compiler lives next to the executable,
-    // outside `{app}\nsh`; remove any copies from a previous version so an
-    // upgrade that drops the `shader` feature does not leave them behind.
-    for file in DXC_FILES {
+    // The optional DirectX Shader Compiler and WebView2 loader live next to
+    // the executable, outside `{app}\nsh`; remove any copies from a previous
+    // version so an upgrade that drops shader or web views does not leave
+    // them behind.
+    for file in DXC_FILES.iter().chain(&WEBVIEW2_LOADER_FILES) {
         s.push_str(&format!("Type: files; Name: \"{{app}}\\{file}\"\n"));
     }
     s.push_str("\n[Files]\n");
@@ -1324,7 +1389,41 @@ mod tests {
     }
 
     #[test]
-    fn installer_scripts_delete_stale_dxcompiler_files_before_installing() {
+    fn a_package_has_the_webview2_loader_its_runner_loads() {
+        let root = std::env::temp_dir().join(format!("nsh-webview2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let runtime = root.join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        for name in WEBVIEW2_LOADER_FILES {
+            fs::write(runtime.join(name), name).unwrap();
+        }
+        let gnullvm = runtime.join("nsh-windows-app.exe");
+        fs::write(&gnullvm, [b"MZ".as_slice(), WEBVIEW2_LOADER_ENTRY].concat()).unwrap();
+        // With MSVC the loader is linked in.
+        let msvc = runtime.join("msvc.exe");
+        fs::write(&msvc, b"MZ CreateWebViewEnvironmentWithOptionsInternal\0").unwrap();
+
+        let loader = runtime_file(&gnullvm, WEBVIEW2_LOADER_FILES[0]).unwrap();
+        assert_eq!(loader, runtime.join("WebView2Loader.dll"));
+        let packaged = |name: &str, runner: &Path, web_view, loader: Option<&Path>| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("App.exe");
+            fs::copy(runner, &exe).unwrap();
+            add_webview2_loader(&exe, web_view, loader).unwrap();
+            WEBVIEW2_LOADER_FILES.map(|name| dir.join(name).is_file())
+        };
+        let loader = Some(loader.as_path());
+        assert_eq!(packaged("web", &gnullvm, true, loader), [true, true]);
+        assert_eq!(packaged("no-web", &gnullvm, false, loader), [false; 2]);
+        assert_eq!(packaged("msvc", &msvc, true, loader), [false; 2]);
+        // An older runtime: a package without it, and a warning.
+        assert_eq!(packaged("old", &gnullvm, true, None), [false; 2]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn installer_scripts_delete_stale_optional_files_before_installing() {
         let script = inno_script(&InnoApp {
             name: "Hopper",
             id: "com.example.hopper",
@@ -1346,7 +1445,7 @@ mod tests {
         );
         let rest = &script[install_delete_start + "\n[InstallDelete]\n".len()..];
         let install_delete = &rest[..rest.find("\n[").unwrap_or(rest.len())];
-        for file in DXC_FILES {
+        for file in DXC_FILES.iter().chain(&WEBVIEW2_LOADER_FILES) {
             let expected = format!("Type: files; Name: \"{{app}}\\{file}\"");
             assert!(
                 install_delete.lines().any(|line| line == expected),

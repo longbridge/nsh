@@ -85,6 +85,7 @@ and spaces dropped, a device name such as `NUL` prefixed with `_`; display metad
   nsh\bundle.nshc         a TSX app, compiled
   nsh\assets\…           the assets it imports (a Rust crate's `assets!()` too)
   nsh\app.json           the window title, the app id, the version, the appearance and nsh.json's window options
+  WebView2Loader.dll     starts WebView2, when nsh's x86_64 release runner may show a web view; its licence is next to it
 .nsh\out\<Name>.zip
 .nsh\out\<Name>.iss        the Inno Setup script for the installer
 .nsh\out\<Name>-setup.exe  the installer, when Inno Setup 6 is installed
@@ -308,6 +309,9 @@ closes only that window, and closing the last one quits only when the app's quit
 | Arrows; Page Up / Down, Space, Shift+Space; Home / End, Ctrl+Home / End | Scroll the scroll view around the focused view or under the mouse by a line, a page, to the start / end (not while a field has the focus) |
 | F11, Alt+F4 | Full screen for the window with the keyboard focus, if it can be resized and maximized; close the window (`nsh package` and `nsh run` apps) |
 | Ctrl+R, F5 | Reload the latest build (`nsh run`) |
+
+In selectable text and `RichEditor`, double-click a Chinese or Japanese word to select it. Windows uses its
+system dictionary: double-clicking 择 in 选择这一句话 selects 选择.
 
 Shortcuts work with any keyboard layout (on a Cyrillic or Greek one, Ctrl+C is the key that types C on a US layout).
 A return that commits an input method's composition (Chinese, Japanese, ...) never submits. `onKeyPress` reports

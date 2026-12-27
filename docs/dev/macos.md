@@ -27,7 +27,8 @@ the other platform crates off their targets). They are built for the machine its
 
 ```sh
 cargo clippy -p nsh-platform-macos -p nsh-macos-host -p nsh-macos-app --all-targets --features nsh-platform-macos/dev
-cargo test -p nsh-platform-macos --features dev   # needs no window server: tests do not start AppKit
+cargo test -p nsh-platform-macos --features dev   # includes AppKit tests that need a desktop session
+cargo test -p nsh-platform-macos --test accessibility
 cargo build -p nsh-macos-host                     # ./target/debug/nsh-macos-host
 cargo test -p nsh-platform-macos --test native -- --ignored # desktop session required
 # A hosted native component keeps its size when glass activates Auto Layout:
@@ -77,6 +78,11 @@ NSH_WINDOW_SCREEN_EFFECT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test na
 # Mounting rows that are not virtualized, measured alone (tests/native/mount.rs):
 NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 ```
+
+The `initial_disabled` case reads `AXEnabled` as an accessibility client. Only that read tells an unset
+attribute from `false`. With the screen locked, a hit test and every entry of `AXWindows` can all return
+the application itself. The test then reports the unavailable client read and checks the button's label
+and disabled-to-enabled transition through AppKit.
 
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS) and `dev` (the dev
 server client, log forwarding, the error overlay: `dev.rs`). The runtime needs macOS 14 (`NSView`'s display links).
@@ -654,8 +660,10 @@ between the surface's own windows keeps the tracked modifiers (AppKit still repo
 responder). A `flagsChanged` in a window the surface does not own (another `AppView`, a host window, a panel) reports
 nothing but still drops the codes its flags no longer hold and re-reads Caps Lock's state, since the keyboard is global; losing the app's focus
 (`NSApplicationDidResignActive`) drops them all. No release is made up for either. A release AppKit delivers is
-reported on whichever focused view has it by then. Keys pressed before the app launched, or released while another
-app was in front, have no transition to report.
+reported on whichever focused view has it by then. If focus moves into an input after the surface reported a modifier
+press, the matching release bubbles from that input so a shared ancestor can clear its held state. A modifier pressed
+and released while editing stays with the field. Keys pressed before the app launched, or released while another app
+was in front, have no transition to report.
 
 A press on a view the app made `focusable={true}` moves the keyboard focus there (innermost such view under the point,
 as the other desktops' widgets do on a press); a field that edits gives it up, as any click outside it makes it do. `focus()`
@@ -1246,6 +1254,10 @@ URLs and MIME types from entry through target changes and sends them with
 `onFileDragEnter`. Finder file references are resolved with `filePathURL` so apps can
 preview filenames. Drop uses the same classifier and converts `draggingLocation` to
 the event root for `pagePosition`, as mouse events convert `locationInWindow`.
+`onFileDragOver` follows `draggingUpdated:`, which AppKit repeats while a drag rests,
+with the keys of `NSEvent.modifierFlags`. AppKit narrows the operations a source offers
+by those keys: Control leaves only a link, which a drop never makes, so a Finder drag
+held with Control leaves its destination.
 
 A drag carrying links uses `FileContents` for both entry and drop, with local file
 URLs in `uris` and normalized web URLs in `links`. Each pasteboard item contributes

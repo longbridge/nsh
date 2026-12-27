@@ -562,10 +562,12 @@ impl State {
         self.split = options.layout == Layout::Split;
         self.documents = Default::default();
         self.rows = if self.files.any() {
-            let headers =
-                self.files.count() > 1 || props.render_file_header.get_untracked().is_some();
-            self.files
-                .rows(&self.old.text, &self.new.text, options.layout, headers)
+            self.files.rows(
+                &self.old.text,
+                &self.new.text,
+                options.layout,
+                props.render_file_header.get_untracked().is_some(),
+            )
         } else {
             layout::rows(
                 &self.model,
@@ -604,7 +606,7 @@ impl State {
                         Some(_) => count(&self.new, *new) as u32,
                         None => count(&self.old, *old) as u32,
                     },
-                    Row::Separator { .. } | Row::File { .. } => 1,
+                    Row::Separator { .. } | Row::File { .. } | Row::Summary { .. } => 1,
                 })
                 .collect()
         };

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
@@ -158,3 +160,81 @@ for (const byUrl of [false, true]) {
     assert.equal(await inChromium('web-view-browser-', html), 'passed');
   });
 }
+
+// Chrome drops a source given to a frame as the frame's first page is put in it, in a process of its own: real time and
+// site isolation, which `inChromium` goes without.
+test('a web view shows the source given while its first page still loads', { skip: !chromium, timeout: 60000 }, async () => {
+  const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+  const says = (text) => `<!doctype html><body><script>window.nsh?.postMessage('${text}'); parent.postMessage('${text}', '*');</script></body>`;
+  const html = `<!doctype html><body><script type="module">
+    import { Player } from './player.js';
+    const says = ${says.toString().replaceAll('</script', '<\\/script')};
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const failed = [];
+    let told = [];
+    addEventListener('message', (e) => told.push(e.data));
+    const p = new Player(document.body.appendChild(document.createElement('div')), { history: false });
+    let id = 5;
+    const give = (kind, text) => p.op_web(['web', id, kind === 'url' ? '/' + text : null, kind === 'url' ? null : says(text),
+      null, null, null, true, true]);
+    for (const [first, second] of [['html', 'html'], ['url', 'html'], ['html', 'url']]) {
+      for (const gap of [0, 5, 10, 30]) for (let run = 0; run < 5 && !failed.length; run++) {
+        const got = [];
+        told = [];
+        p.event = (_, name, payload) => { if (name === 'onMessage') got.push(payload.data); };
+        p.op_c(['c', ++id, 'web']);
+        const el = p.view(id);
+        el._events = new Set(['onMessage']);
+        document.body.append(el);
+        give(first, 'old');
+        await wait(gap);
+        give(second, 'new');
+        // A URL's page has no bridge.
+        const heard = () => (second === 'html' ? got : told).at(-1) === 'new';
+        const until = performance.now() + 5000;
+        while (!(heard() && el.children.length === 1) && performance.now() < until) await wait(10);
+        if (!heard()) failed.push([first, second, gap + ' ms'].join(' '));
+        else if (el.children.length !== 1) failed.push('the old frame stayed');
+        el.remove();
+      }
+    }
+    // The last page is gone once the new one shows, not only when its images are there too: it would show through.
+    p.op_c(['c', ++id, 'web']);
+    const el = p.view(id);
+    document.body.append(el);
+    give('html', 'old');
+    told = [];
+    p.op_web(['web', id, null, '<img src="/slow">' + says('new'), null, null, null, true, true]);
+    const until = performance.now() + 5000;
+    while (told.at(-1) !== 'new' && performance.now() < until) await wait(1);
+    await wait(50);
+    if (el.children.length !== 1) failed.push('the old page shows through');
+    await fetch('/result', { method: 'POST', body: failed.join(', ') || 'passed' });
+    </script></body>`;
+  let done;
+  const result = new Promise((resolve) => { done = resolve; });
+  const server = createServer(async (request, response) => {
+    if (request.url === '/result') {
+      let body = '';
+      for await (const chunk of request) body += chunk;
+      done(body);
+    }
+    if (request.url === '/slow') return;
+    const module = request.url === '/player.js';
+    response.setHeader('content-type', module ? 'text/javascript' : 'text/html');
+    response.end(module ? source + '\nexport { Player };' : request.url === '/' ? html : says(request.url.slice(1)));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const profile = await mkdtemp(join(tmpdir(), 'nsh-web-view-browser-'));
+  const browser = spawn(chromium, ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--no-first-run',
+    '--site-per-process', '--remote-debugging-port=0', '--user-data-dir=' + profile, `http://127.0.0.1:${server.address().port}/`], { stdio: 'ignore' });
+  try {
+    browser.once('exit', () => done('the browser exited'));
+    assert.equal(await result, 'passed');
+  } finally {
+    browser.kill();
+    server.closeAllConnections();
+    server.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
