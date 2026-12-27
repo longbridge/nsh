@@ -2364,7 +2364,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         return mounter.handlesPress(id);
     }
 
-    private boolean pannable() {
+    /** Whether it has a pan of its own (`pan` values, `onPanStart`, `onPanEnd`). */
+    boolean pannable() {
         return wants(Native.PAN_START) || wants(Native.PAN_END) || mounter.hasPan(id);
     }
 

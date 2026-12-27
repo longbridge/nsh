@@ -42,3 +42,12 @@ test("a drag the strip has no room for pans the view around it", async () => {
   await app.waitFor("text:view: panned");
   expect(app.texts()).toContain("strip: at start");
 });
+
+// Along 100 : 150, one move takes the finger from 5 to 6.7 points sideways and from
+// 7.5 to 10 down: past the pan's offset (6) and the list's touch slop (8) together.
+test("a steep quick drag that activates the view's own pan starts it over a list", async () => {
+  const app = await open("./PanAroundList.tsx");
+  await app.drag("id:row-5", { x: -100, y: -150 });
+  await app.waitFor("text:view: panned");
+  expect(app.texts()).toContain("list: at top");
+});
