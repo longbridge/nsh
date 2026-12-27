@@ -96,18 +96,21 @@ pub struct Config {
     /// `owner/repo`: updates from its GitHub Releases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,
-    /// The manifest's URL on a host of the app's own.
+    /// The manifest's URL on a host of the app's own: HTTPS, or plain HTTP
+    /// to loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Lets the app name a manifest at each update check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<UpdateSource>,
-    /// Runtime feeds may use plain HTTP on their own origin.
+    /// Runtime feeds may use plain HTTP; plain-HTTP files the manifest names
+    /// stay on its origin.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_http: bool,
     /// Other manifests the app may check instead, by name (`"beta"`): the
     /// app's code picks one by its name ([`Config::channel`]), never by its
-    /// URL. Each needs HTTPS and `public_key`, as `url` does.
+    /// URL. Each needs HTTPS or loopback plain HTTP and `public_key`, as
+    /// `url` does.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub channels: BTreeMap<String, String>,
     /// The Ed25519 key manifests are signed with (`nsh keygen`'s `.pub`).
@@ -164,11 +167,11 @@ pub struct Packages {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<PackageSource>,
     /// With [`PackageSource::Runtime`]: a feed may be plain `http://`
-    /// ([`Config::package_feed`]). Its manifest, signature, notes and
-    /// package then stay on the feed's origin. The signatures still decide
-    /// what runs, and a package not newer than the running build is still
-    /// refused, so an attacker on the network can only withhold updates or
-    /// see them.
+    /// ([`Config::package_feed`]). Plain-HTTP files the manifest names stay
+    /// on the feed's origin; HTTPS files may point anywhere. The signatures
+    /// still decide what runs, and a package not newer than the running build
+    /// is still refused, so an attacker on the network can only withhold
+    /// updates or see them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_http: bool,
 }
@@ -214,8 +217,8 @@ impl Config {
     }
 
     /// Exactly one source, a well-formed repository or URL, channels with
-    /// names and HTTPS URLs, the key a custom host needs, a version that
-    /// compares.
+    /// names and HTTPS or loopback URLs, the key a custom host needs, a
+    /// version that compares.
     pub fn validate(&self) -> Result<(), Error> {
         semver::Version::parse(&self.version)
             .map_err(|e| Error::Config(format!("version {:?}: {e}", self.version)))?;
@@ -251,7 +254,7 @@ impl Config {
                 }
             }
             (None, Some(url)) => {
-                check_url(url).map_err(Error::Config)?;
+                check_source_url(url).map_err(Error::Config)?;
                 if self.public_key.is_none() {
                     return Err(Error::Config(
                         "url: a custom host needs publicKey (`nsh keygen`'s .pub): whoever \
@@ -274,7 +277,7 @@ impl Config {
                     "channels: {name:?} is not a name (letters, digits, \"-\", \"_\", \".\")"
                 )));
             }
-            check_url(url).map_err(|e| Error::Config(format!("channels.{name}: {e}")))?;
+            check_source_url(url).map_err(|e| Error::Config(format!("channels.{name}: {e}")))?;
         }
         if !self.channels.is_empty() && self.public_key.is_none() {
             return Err(Error::Config(
@@ -380,9 +383,9 @@ impl Config {
     /// [`Config::check_package`]: what an app with [`UpdateSource::Runtime`]
     /// or [`PackageSource::Runtime`] checks when its code names a feed. Fails
     /// when the app does not take runtime feeds, and for a URL that is not
-    /// HTTPS (or plain HTTP with [`Config::allow_http`] or
-    /// [`Packages::allow_http`]) or carries a user
-    /// name or password: update requests carry no credentials.
+    /// HTTPS or loopback plain HTTP (or plain HTTP with [`Config::allow_http`]
+    /// or [`Packages::allow_http`]) or carries a user name or password:
+    /// update requests carry no credentials.
     pub fn package_feed(&self, url: &str) -> Result<Config, Error> {
         if self.source != Some(UpdateSource::Runtime) && !self.runtime_packages() {
             return Err(Error::Config(
@@ -410,7 +413,7 @@ impl Config {
         }
         let plain = http_origin(url).is_some();
         if !(plain && runtime_http.is_some()) {
-            check_url(url).map_err(|e| {
+            check_source_url(url).map_err(|e| {
                 let hint = if plain {
                     format!(": set {http_option} to true to allow plain HTTP")
                 } else {
@@ -477,8 +480,9 @@ impl Config {
     /// What the manifest offers this machine (`platform`: [`platform`]), if
     /// it is newer than the running version. Fails on a bad signature, a
     /// manifest of another app (unless it [replaces](Manifest::replaces) this
-    /// one) or of another [channel](Manifest::channel), or a URL that is not
-    /// HTTPS.
+    /// one) or of another [channel](Manifest::channel), a malformed manifest,
+    /// or a disallowed URL such as a plain-HTTP URL outside the manifest's
+    /// origin.
     ///
     /// On Android, passing `"android"` (what [`platform`] returns) checks
     /// `android-<arch>` first and falls back to `"android"`; passing an
@@ -605,7 +609,7 @@ impl Config {
     /// This configuration with `url` as the feed of an extension's newer
     /// builds (`checkForExtension`), when the app lets its code name it
     /// (`"extensions": { "source": "runtime" }`). Plain HTTP as
-    /// [`Config::app_feed`] allows it (`updater.allowHttp`).
+    /// [`Config::app_feed`] allows it ([`Config::allow_http`] or loopback).
     pub fn extension_feed(&self, url: &str) -> Result<Config, Error> {
         if !self.runtime_extensions() {
             return Err(Error::Config(
@@ -736,21 +740,26 @@ impl Config {
         ))
     }
 
-    /// HTTPS, or plain HTTP on a plain-HTTP manifest's own origin
-    /// when allowed, so one opt-in covers one server.
+    /// HTTPS, or plain HTTP on the manifest's own plain-HTTP origin when the
+    /// check allows it or that origin is loopback, so a feed's files stay on
+    /// its server.
     fn check_feed_url(&self, url: &str, allow_http: bool) -> Result<(), String> {
-        match http_origin(url) {
-            Some(origin) if allow_http => {
-                if http_origin(&self.manifest_url()).as_deref() == Some(origin.as_str()) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "{url:?} is plain HTTP off the manifest's origin: only the feed's own \
-                         server may serve it without HTTPS"
-                    ))
-                }
-            }
-            _ => check_url(url),
+        let Some(origin) = http_origin(url) else {
+            return check_https_url(url);
+        };
+        let off_origin = || {
+            format!("{url:?} is plain HTTP: only the manifest's own plain-HTTP origin may serve it")
+        };
+        let Some((manifest_origin, loopback)) = http_origin_parts(&self.manifest_url()) else {
+            return Err(off_origin());
+        };
+        if manifest_origin != origin {
+            return Err(off_origin());
+        }
+        if allow_http || loopback {
+            Ok(())
+        } else {
+            check_https_url(url)
         }
     }
 
@@ -1092,8 +1101,34 @@ fn decode32(text: &str, what: &str) -> Result<[u8; 32], Error> {
         .ok_or_else(|| Error::Config(format!("{what}: expected 32 bytes of base64")))
 }
 
-/// HTTPS only, or plain HTTP to this machine (a local test).
-fn check_url(url: &str) -> Result<(), String> {
+/// HTTPS, or plain HTTP to loopback, for a configured source (`url`,
+/// `channels` and a runtime feed).
+fn check_source_url(url: &str) -> Result<(), String> {
+    let (scheme, host) = scheme_and_host(url)?;
+    let loopback = scheme == "http" && is_loopback_host(&host);
+    if scheme == "https" || loopback {
+        Ok(())
+    } else {
+        Err(format!("{url:?} is not an https:// URL"))
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn check_https_url(url: &str) -> Result<(), String> {
+    let (scheme, _) = scheme_and_host(url)?;
+    if scheme == "https" {
+        Ok(())
+    } else {
+        Err(format!("{url:?} is not an https:// URL"))
+    }
+}
+
+/// `url`'s lower-case scheme and host: an authority with a host and no user
+/// info (update requests carry no credentials).
+fn scheme_and_host(url: &str) -> Result<(String, String), String> {
     let Some((scheme, authority)) = authority(url) else {
         return Err(format!("{url:?} is not an https:// URL"));
     };
@@ -1105,12 +1140,7 @@ fn check_url(url: &str) -> Result<(), String> {
     let Some((host, _)) = host_port(&authority) else {
         return Err(format!("{url:?} is not an https:// URL"));
     };
-    let loopback = scheme == "http" && matches!(host, "127.0.0.1" | "localhost" | "[::1]");
-    if scheme == "https" || loopback {
-        Ok(())
-    } else {
-        Err(format!("{url:?} is not an https:// URL"))
-    }
+    Ok((scheme, host.to_owned()))
 }
 
 /// `url`'s scheme and authority (`host:port`, with any user info), each
@@ -1165,17 +1195,22 @@ fn host_port(authority: &str) -> Option<(&str, Option<u16>)> {
 
 /// The origin (`http://host` or `http://host:port`) of a plain-HTTP `url`
 /// without user info, with the default HTTP port (`:80`) and empty ports
-/// omitted; `None` for any other URL.
-fn http_origin(url: &str) -> Option<String> {
+/// omitted, and whether that origin is loopback; `None` for any other URL.
+fn http_origin_parts(url: &str) -> Option<(String, bool)> {
     let (scheme, authority) = authority(url)?;
     if scheme != "http" || authority.contains('@') {
         return None;
     }
     let (host, port) = host_port(&authority)?;
-    match port {
-        None | Some(80) => Some(format!("http://{host}")),
-        Some(port) => Some(format!("http://{host}:{port}")),
-    }
+    let origin = match port {
+        None | Some(80) => format!("http://{host}"),
+        Some(port) => format!("http://{host}:{port}"),
+    };
+    Some((origin, is_loopback_host(host)))
+}
+
+fn http_origin(url: &str) -> Option<String> {
+    http_origin_parts(url).map(|(origin, _)| origin)
 }
 
 /// `url` as an absolute URL, relative ones next to `base` (an absolute path
@@ -1455,7 +1490,7 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_host_needs_a_key_and_https() {
+    fn a_custom_host_needs_a_key_and_https_or_loopback() {
         let custom = |url: &str, key| Config {
             github: None,
             url: Some(url.into()),
@@ -1482,10 +1517,23 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+        for url in [
+            "http://127.0.0.1:8000/latest.json",
+            "http://localhost:8000/latest.json",
+            "http://[::1]:8000/latest.json",
+        ] {
+            assert!(custom(url, Some(public())).validate().is_ok(), "{url}");
+        }
     }
 
     #[test]
     fn plain_http_is_for_this_machine_not_its_user_info() {
+        let source = |url: &str| Config {
+            github: None,
+            url: Some(url.into()),
+            public_key: Some(public()),
+            ..config()
+        };
         // The host of these is evil.dev: "localhost:80" is a user name and
         // password.
         for url in [
@@ -1501,7 +1549,7 @@ mod tests {
             "http://localhost:bad/a",
             "http://localhost:+80/a",
         ] {
-            assert!(check_url(url).is_err(), "{url}");
+            assert!(source(url).validate().is_err(), "{url}");
         }
         for url in [
             "http://localhost",
@@ -1523,7 +1571,7 @@ mod tests {
             "http://localhost:8080?feed=1",
             "http://localhost:/a",
         ] {
-            assert!(check_url(url).is_ok(), "{url}");
+            assert!(source(url).validate().is_ok(), "{url}");
         }
     }
 
@@ -1539,9 +1587,14 @@ mod tests {
     }
 
     #[test]
-    fn channels_need_names_https_and_a_key() {
+    fn channels_need_names_https_or_loopback_and_a_key() {
         assert!(
             with_channels(&[("beta", "https://x.dev/beta/latest.json")])
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            with_channels(&[("beta", "http://127.0.0.1:8000/beta/latest.json")])
                 .validate()
                 .is_ok()
         );
@@ -2611,6 +2664,191 @@ mod tests {
         serde_json::to_vec(&manifest).unwrap()
     }
 
+    const APP_URL_PATHS: [&str; 3] = [
+        "/platforms/linux-x86_64/url",
+        "/platforms/linux-x86_64/deltas/0/url",
+        "/localizedNotes/ja/url",
+    ];
+
+    const PACKAGE_URL_PATHS: [&str; 3] = [
+        "/package/url",
+        "/package/deltas/0/url",
+        "/localizedNotes/ja/url",
+    ];
+
+    fn manifest_with_each_url(
+        archive: &str,
+        delta: &str,
+        notes: &str,
+        package: &str,
+        package_delta: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "linux-x86_64": {
+                    "url": archive,
+                    "sha256": "ab",
+                    "size": 2,
+                    "deltas": [{
+                        "from": "1.2.0", "base": "aa", "url": delta,
+                        "sha256": "bb", "size": 3, "result": "cc"
+                    }]
+                }
+            },
+            "localizedNotes": { "ja": { "url": notes, "sha256": "ab" } },
+            "package": {
+                "version": "2.0.1", "build": 5, "url": package,
+                "sha256": "ab", "size": 2, "minRuntime": "0.1.0",
+                "deltas": [{
+                    "from": "2.0.0", "base": "aa", "url": package_delta,
+                    "sha256": "bb", "size": 3, "result": "cc"
+                }]
+            }
+        })
+    }
+
+    fn check_manifest(
+        config: &Config,
+        manifest: &serde_json::Value,
+    ) -> (
+        Result<Option<Available>, Error>,
+        Result<Option<AvailablePackage>, Error>,
+    ) {
+        let bytes = serde_json::to_vec(manifest).unwrap();
+        let signature = signed(&bytes);
+        (
+            config.check(&bytes, Some(signature.as_bytes()), "linux-x86_64"),
+            config.check_package(&bytes, Some(signature.as_bytes()), 3, &runtime_only()),
+        )
+    }
+
+    fn with_url(manifest: &serde_json::Value, path: &str, url: &str) -> serde_json::Value {
+        let mut changed = manifest.clone();
+        *changed.pointer_mut(path).unwrap() = url.into();
+        changed
+    }
+
+    fn assert_urls_refused(feed: &Config, base: &serde_json::Value, url: &str) {
+        for path in APP_URL_PATHS {
+            let manifest = with_url(base, path, url);
+            let (app, _) = check_manifest(feed, &manifest);
+            assert!(app.is_err(), "{path} at {url}");
+        }
+        for path in PACKAGE_URL_PATHS {
+            let manifest = with_url(base, path, url);
+            let (_, package) = check_manifest(feed, &manifest);
+            assert!(package.is_err(), "{path} at {url}");
+        }
+    }
+
+    fn loopback_feed() -> Config {
+        Config {
+            github: None,
+            url: Some("http://127.0.0.1:8000/latest.json".into()),
+            public_key: Some(public()),
+            ..takes_packages()
+        }
+    }
+
+    #[test]
+    fn an_https_manifest_refuses_loopback_plain_http_files() {
+        let feed = Config {
+            public_key: Some(public()),
+            ..takes_packages()
+        };
+        let base = manifest_with_each_url(
+            "a.tar.gz",
+            "a.patch",
+            "notes.ja.md",
+            "app.nshpkg",
+            "app.nshpatch",
+        );
+        let (app, package) = check_manifest(&feed, &base);
+        assert!(app.unwrap().is_some());
+        assert!(package.unwrap().is_some());
+        for host in ["127.0.0.1:8000", "localhost:8000", "[::1]:8000"] {
+            assert_urls_refused(&feed, &base, &format!("http://{host}/file"));
+        }
+        // A runtime HTTPS feed with allowHttp still refuses loopback files.
+        let runtime = runtime_feeds(true)
+            .package_feed("https://updates.example/latest.json")
+            .unwrap();
+        let manifest = with_url(&base, "/package/url", "http://127.0.0.1:8000/app.nshpkg");
+        let (app, package) = check_manifest(&runtime, &manifest);
+        assert!(app.is_ok());
+        assert!(package.is_err());
+    }
+
+    #[test]
+    fn a_plain_http_manifest_serves_files_on_its_origin_or_https() {
+        let feed = loopback_feed();
+        assert!(feed.validate().is_ok());
+        let base = manifest_with_each_url(
+            "http://127.0.0.1:8000/a.tar.gz",
+            "http://127.0.0.1:8000/a.patch",
+            "http://127.0.0.1:8000/notes.ja.md",
+            "http://127.0.0.1:8000/app.nshpkg",
+            "http://127.0.0.1:8000/app.nshpatch",
+        );
+        let (app, package) = check_manifest(&feed, &base);
+        let app = app.unwrap().unwrap();
+        assert_eq!(app.url, "http://127.0.0.1:8000/a.tar.gz");
+        assert_eq!(app.delta.unwrap().url, "http://127.0.0.1:8000/a.patch");
+        assert_eq!(
+            app.localized_notes["ja"].url,
+            "http://127.0.0.1:8000/notes.ja.md"
+        );
+        let package = package.unwrap().unwrap();
+        assert_eq!(package.url, "http://127.0.0.1:8000/app.nshpkg");
+        assert_eq!(package.deltas[0].url, "http://127.0.0.1:8000/app.nshpatch");
+        assert_eq!(
+            package.localized_notes["ja"].url,
+            "http://127.0.0.1:8000/notes.ja.md"
+        );
+        // Relative files resolve to the manifest's origin.
+        let relative = manifest_with_each_url(
+            "a.tar.gz",
+            "a.patch",
+            "notes.ja.md",
+            "app.nshpkg",
+            "app.nshpatch",
+        );
+        let (app, package) = check_manifest(&feed, &relative);
+        assert_eq!(app.unwrap().unwrap().url, "http://127.0.0.1:8000/a.tar.gz");
+        assert_eq!(
+            package.unwrap().unwrap().url,
+            "http://127.0.0.1:8000/app.nshpkg"
+        );
+        // A runtime loopback feed follows the same rule.
+        let runtime = runtime_feeds(false)
+            .package_feed("http://127.0.0.1:8000/latest.json")
+            .unwrap();
+        let (app, package) = check_manifest(&runtime, &base);
+        assert!(app.is_ok());
+        assert!(package.is_ok());
+        // HTTPS files may point anywhere.
+        let secure = manifest_with_each_url(
+            "https://cdn.example/a.tar.gz",
+            "https://cdn.example/a.patch",
+            "https://cdn.example/notes.ja.md",
+            "https://cdn.example/app.nshpkg",
+            "https://cdn.example/app.nshpatch",
+        );
+        let (app, package) = check_manifest(&feed, &secure);
+        assert!(app.is_ok());
+        assert!(package.is_ok());
+        // Plain HTTP off the manifest's origin is refused in every slot.
+        for other in [
+            "http://127.0.0.1:8001/file",
+            "http://localhost:8000/file",
+            "http://10.0.0.3:8000/file",
+        ] {
+            assert_urls_refused(&feed, &base, other);
+        }
+    }
+
     #[test]
     fn a_plain_http_feed_stays_on_its_origin() {
         let feed = runtime_feeds(true)
@@ -2820,17 +3058,14 @@ mod tests {
             "https://cdn.example.com/a.tar?from=https://mirror.example.com/a"
         );
         // Protocol-relative URLs with user info or empty host are still rejected.
-        assert!(check_url(&resolve(base, "//user@host/a.tar.gz")).is_err());
-        assert!(check_url(&resolve(base, "///evil.dev/a.tar.gz")).is_err());
-        assert!(
-            config()
-                .check(
-                    &manifest("2.0.0", "//user@host/a.tar.gz"),
-                    None,
-                    "linux-x86_64"
-                )
-                .is_err()
-        );
+        for url in ["//user@host/a.tar.gz", "///evil.dev/a.tar.gz"] {
+            assert!(
+                config()
+                    .check(&manifest("2.0.0", url), None, "linux-x86_64")
+                    .is_err(),
+                "{url}"
+            );
+        }
     }
 
     #[test]

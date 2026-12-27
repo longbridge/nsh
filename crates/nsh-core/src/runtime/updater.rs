@@ -220,8 +220,8 @@ pub(crate) struct UpdateProgress {
 #[non_exhaustive]
 pub(crate) struct UpdateCheckOptions {
     /// The manifest to check, for an app built with
-    /// `"updater": { "source": "runtime" }`. HTTPS, or plain HTTP with
-    /// `"allowHttp": true`. Cannot be used with `channel`.
+    /// `"updater": { "source": "runtime" }`. HTTPS, loopback plain HTTP, or
+    /// plain HTTP with `"allowHttp": true`. Cannot be used with `channel`.
     pub(crate) url: Option<String>,
     /// The name of a channel in `nsh.json`'s `"updater": { "channels" }`
     /// to check instead of the default source. Only names the package
@@ -255,12 +255,12 @@ pub(crate) struct PackageCheckOptions {
     pub(crate) locale: Option<String>,
     /// The manifest to check, for an app whose `nsh.json` lets its code
     /// name it (`"updater": { "packages": { "source": "runtime" } }`): one
-    /// build of the app for several servers. HTTPS, or plain HTTP with
-    /// `"allowHttp": true`, which keeps the feed's files and redirects on
-    /// its origin. The manifest's signature and the package's are checked
-    /// against the keys in `nsh.json` as for any source, and a package not
-    /// newer than the running build is never offered. `downloadPackage`
-    /// downloads what this check found.
+    /// build of the app for several servers. HTTPS, loopback plain HTTP, or
+    /// plain HTTP with `"allowHttp": true`. Plain-HTTP files named by the
+    /// manifest stay on its origin. The manifest's signature and the
+    /// package's are checked against the keys in `nsh.json` as for any
+    /// source, and a package not newer than the running build is never
+    /// offered. `downloadPackage` downloads what this check found.
     pub(crate) url: Option<String>,
 }
 
@@ -314,10 +314,10 @@ pub(crate) struct ExtensionCheckOptions {
     pub(crate) locale: Option<String>,
     /// The extension's manifest (its `"package"` is the newer build), for an
     /// app whose `nsh.json` lets its code name it (`"extensions": {
-    /// "source": "runtime" }`). HTTPS, or plain HTTP with `"allowHttp":
-    /// true`, which keeps the feed's files and redirects on its origin. The
-    /// manifest's signature is checked against the app's `publicKey`, and the
-    /// package's against `extensions.roots`.
+    /// "source": "runtime" }`). HTTPS, loopback plain HTTP, or plain HTTP
+    /// with `"allowHttp": true`. Plain-HTTP files named by the manifest stay
+    /// on its origin. The manifest's signature is checked against the app's
+    /// `publicKey`, and the package's against `extensions.roots`.
     pub(crate) url: Option<String>,
 }
 
