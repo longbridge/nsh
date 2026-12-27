@@ -219,9 +219,10 @@ For that, two choices of the first version change:
   gives sorted keys, except that JS always lists integer-like keys (`"2"`, `"10"`) first in numeric order.
   `Vec<u8>` is bytes: a `Uint8Array` (a `Buffer` too), copied in the call (`u8` is no `JsValue`, so it never
   overlaps the arrays). When the argument has a byte limit, an `Arg::from_js` implementation can instead
-  call `JsIn::copy_uint8_into` with a slice of that size. QuickJS checks the view before copying, uses the
-  exact byte offset, and requires a fixed, attached, unshared backing buffer. On error the destination
-  stays unchanged. Browser and JSON hosts return `"unsupported"`. Keep that failure when enforcing a limit.
+  call `JsIn::copy_uint8_into` with a slice of that size. QuickJS and the browser check the view before copying, use the
+  exact byte offset, and require a fixed, attached, unshared backing buffer. On error the destination
+  stays unchanged. QuickJS supports direct class and module arguments. Other QuickJS contexts,
+  JSON and hosts unable to verify fixed backing return `"unsupported"`. Keep that failure when enforcing a limit.
   `SystemTime` is a `Date`. `#[prop(exact)]` on a `JsObject` struct refuses other own keys
   (options, where a typo must not pass), `#[prop(tag = "…")]` on a `JsObject` enum derives an internally tagged
   union (and adding `content = "…"` derives an adjacently tagged union supporting unit, newtype, tuple and nested

@@ -448,9 +448,11 @@ pub fn Quote(props: QuoteProps) -> impl IntoElement {
 
 ### 限制字节参数的大小
 
-在自定义的 `Arg::from_js` 中，传给 `JsIn::copy_uint8_into` 的切片长度就是字节上限。QuickJS 只复制
+在自定义的 `Arg::from_js` 中，传给 `JsIn::copy_uint8_into` 的切片长度就是字节上限。QuickJS 和浏览器只复制
 `Uint8Array` 视图选中的字节，并返回写入的字节数。底层缓冲区必须长度固定、未分离且不共享。
-如果视图大于切片，方法返回 `"limit"`，切片保持不变。浏览器和 JSON 宿主返回 `"unsupported"`。
+如果视图大于切片，方法返回 `"limit"`，其他不符合要求的视图返回 `"invalid"`。
+JSON 宿主、QuickJS 中除直接传入类和模块的参数以外的转换，以及无法验证缓冲区长度固定的宿主
+返回 `"unsupported"`。失败时切片始终保持不变。
 如果需要拥有整个视图的副本，可以用 `Vec<u8>`。
 
 ## 测试

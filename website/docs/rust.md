@@ -507,10 +507,11 @@ pub fn Quote(props: QuoteProps) -> impl IntoElement {
 
 ### Reading a byte argument with a limit
 
-In a custom `Arg::from_js`, pass a slice to `JsIn::copy_uint8_into` to set the byte limit. QuickJS copies
-only the selected `Uint8Array` view and returns the number of bytes written. The buffer must be attached,
-fixed in length and unshared. A view larger than the slice returns `"limit"` and leaves the slice unchanged.
-The browser and JSON hosts return `"unsupported"`. Use `Vec<u8>` when you want an owned copy of the whole view.
+In a custom `Arg::from_js`, pass a slice to `JsIn::copy_uint8_into` to set the byte limit. QuickJS and the browser copy
+only the selected `Uint8Array` view and return the number of bytes written. The buffer must be attached,
+fixed in length and unshared. A view larger than the slice returns `"limit"`. Other rejected views
+return `"invalid"`. JSON, QuickJS conversions outside direct class and module arguments, and hosts unable
+to verify fixed backing return `"unsupported"`. All failures leave the slice unchanged. Use `Vec<u8>` when you want an owned copy of the whole view.
 
 ## Testing
 

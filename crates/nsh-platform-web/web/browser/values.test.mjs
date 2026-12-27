@@ -112,6 +112,38 @@ test("bytes and dates cross app realms without relying on instanceof", () => {
   });
 });
 
+test("bounded byte reads use only the selected fixed view and preserve the destination on failure", () => {
+  const values = new Values();
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const { value } = values.imports(() => memory);
+  const dst = new Uint8Array(memory.buffer, 0, 6);
+  const read = (view, cap, expected, bytes = []) => {
+    dst.fill(99);
+    values.with([view], ([id]) => assert.equal(value(59, id, 1, cap, 0), expected));
+    assert.deepEqual([...dst], [99, ...bytes, ...Array(5 - bytes.length).fill(99)]);
+    assert.equal(values.hasError, false);
+  };
+  const view = runInNewContext("new Uint8Array([9, 1, 2, 3, 8]).subarray(1, 4)");
+  let hits = 0;
+  const trap = () => { hits++; throw new Error("property read"); };
+  for (const key of ["buffer", "byteOffset", "byteLength", "length", Symbol.toStringTag])
+    Object.defineProperty(view, key, { get: trap });
+  read(view, 3, 3, [1, 2, 3]);
+  read(view, 2, -2);
+  read(new Uint8Array(0), 0, 0);
+  read(new Uint8Array(1048576), 3, -2);
+  const detached = new Uint8Array(1);
+  structuredClone(detached.buffer, { transfer: [detached.buffer] });
+  for (const bad of [detached, new Uint16Array(1), new Uint8ClampedArray(1), new Proxy(view, { get: trap }),
+    new Uint8Array(new SharedArrayBuffer(1)), new Uint8Array(new ArrayBuffer(1, { maxByteLength: 2 }))])
+    read(bad, 3, -1);
+  assert.equal(hits, 0);
+  values.hasError = true;
+  values.with([view], ([id]) => assert.equal(value(59, id, 1, 3, 0), -3));
+  assert.equal(values.hasError, true);
+  assert.ok(dst.every(b => b === 99));
+});
+
 test("every value operation has a code of its own", async () => {
   // Two cases of one code: only the first runs (op 48 made a function
   // where Rust asked for an object's keys).

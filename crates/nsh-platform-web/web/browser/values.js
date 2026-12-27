@@ -27,6 +27,36 @@ const NUMBER_KEY_GENERATIONS = 2 ** 21;
 const { setTimeout: collectLater, clearTimeout: cancelCollect } = globalThis;
 const pageNow = globalThis.performance.now.bind(globalThis.performance);
 
+// Use internal slots across realms, even for views with shadowed properties.
+// The ArrayBuffer getter also rejects SharedArrayBuffer receivers.
+const ByteView = Uint8Array;
+const typedArray = Object.getPrototypeOf(ByteView.prototype);
+const getter = (prototype, key) => Object.getOwnPropertyDescriptor(prototype, key)?.get;
+const brand = getter(typedArray, Symbol.toStringTag);
+const backing = getter(typedArray, "buffer");
+const byteLength = getter(typedArray, "byteLength");
+const resizable = getter(ArrayBuffer.prototype, "resizable");
+const memoryBuffer = getter(WebAssembly.Memory.prototype, "buffer");
+const setBytes = typedArray.set;
+const apply = Reflect.apply;
+
+function copyUint8(memory, source, ptr, capacity) {
+  if (!resizable) return -3;
+  try {
+    if (apply(brand, source, []) !== "Uint8Array") return -1;
+    if (apply(resizable, apply(backing, source, []), [])) return -1;
+    const n = apply(byteLength, source, []);
+    if (n > capacity) return -2;
+    // TypedArray.set checks attachment (even for an empty view) and
+    // copies exactly the source range without consulting its properties.
+    const dst = new ByteView(apply(memoryBuffer, memory(), []), ptr, n);
+    apply(setBytes, dst, [source]);
+    return n;
+  } catch {
+    return -1;
+  }
+}
+
 export class Values {
   constructor() {
     this.slots = [undefined, null, false, true].map(value => ({ value, refs: Infinity, generation: 0 }));
@@ -468,6 +498,7 @@ export class Values {
           }
           case 5: return ArrayBuffer.isView(this.get(a)) && Object.prototype.toString.call(this.get(a)) === "[object Uint8Array]" ? this.get(a).byteLength : NaN;
           case 6: bytes(b, c).set(this.get(a)); return 0;
+          case 59: return this.hasError ? -3 : copyUint8(memory, this.get(a), b, c);
           case 7: return Array.isArray(this.get(a)) ? this.get(a).length : NaN;
           case 8: return this.put(this.get(a)[b]);
           case 9: return this.put(this.get(a)?.[text(b, c)]);

@@ -18,10 +18,11 @@ impl Arg for ShortGroup {
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
-        let mut bytes = [0; 3];
-        let len = value
-            .copy_uint8_into(&mut bytes)
-            .map_err(|e| PropError(e.into()))?;
+        let mut bytes = [0xcc; 3];
+        let len = value.copy_uint8_into(&mut bytes).map_err(|e| {
+            assert_eq!(bytes, [0xcc; 3]);
+            PropError(e.into())
+        })?;
         Ok(Self(bytes, len))
     }
 }
@@ -38,8 +39,9 @@ pub struct Maps;
 #[module]
 impl Maps {
     /// Echoes the selected bytes of a short group.
-    pub fn short_group(group: ShortGroup) -> Vec<u8> {
-        group.0[..group.1].to_vec()
+    pub fn short_group(group: ShortGroup, entered: Callback<()>) -> Result<Vec<u8>, String> {
+        entered.call(())?;
+        Ok(group.0[..group.1].to_vec())
     }
 
     /// Counts items per group and returns sorted counts.

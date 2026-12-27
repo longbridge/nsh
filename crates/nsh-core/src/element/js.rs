@@ -486,7 +486,7 @@ impl<'a> JsIn<'a> {
     /// Copies the bytes of a `Uint8Array` view into the start of `dst` and
     /// returns the number written, checking the size before copying.
     ///
-    /// On QuickJS the view must have an attached, fixed-length, unshared
+    /// The view must have an attached, fixed-length, unshared
     /// backing buffer. An empty view succeeds with zero bytes. Unlike
     /// [`Self::as_bytes`], this allocates no intermediate byte vector.
     ///
@@ -494,7 +494,8 @@ impl<'a> JsIn<'a> {
     ///
     /// Leaves `dst` unchanged on failure. Returns `"limit"` if the view is too
     /// large, `"invalid"` for a rejected view, or `"unsupported"` if the host
-    /// cannot perform the read (including the browser and JSON hosts).
+    /// cannot perform the read. QuickJS supports direct method, constructor
+    /// and module arguments only. JSON has no typed views.
     pub fn copy_uint8_into(&self, dst: &mut [u8]) -> Result<usize, &'static str> {
         self.host.copy_uint8_into(self.raw, dst)
     }

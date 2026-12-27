@@ -386,6 +386,9 @@ impl JsHost for Bindings {
     fn bytes(&self, value: JsRaw) -> Option<Vec<u8>> {
         Value::borrowed(id(value)).read_bytes()
     }
+    fn copy_uint8_into(&self, value: JsRaw, dst: &mut [u8]) -> Result<usize, &'static str> {
+        Value::borrowed(id(value)).copy_uint8_into(dst)
+    }
     fn len(&self, value: JsRaw) -> Result<Option<usize>, PropError> {
         Value::borrowed(id(value)).length()
     }

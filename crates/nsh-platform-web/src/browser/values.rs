@@ -218,6 +218,15 @@ impl Value {
     pub(super) fn call2(&self, a: &Self, b: &Self) -> Result<Self, PropError> {
         Self::checked(invoke(56, self.0, a.0, b.0, 2.0))
     }
+    pub(super) fn copy_uint8_into(&self, dst: &mut [u8]) -> Result<usize, &'static str> {
+        let n = invoke(59, self.0, dst.as_mut_ptr() as u32, dst.len() as u32, 0.0);
+        match n {
+            -1.0 => Err("invalid"),
+            -2.0 => Err("limit"),
+            n if n >= 0.0 && n <= dst.len() as f64 => Ok(n as usize),
+            _ => Err("unsupported"),
+        }
+    }
     pub(super) fn read_bytes(&self) -> Option<Vec<u8>> {
         let n = invoke(5, self.0, 0, 0, 0.0);
         if n.is_nan() || n == EXCEPTION as f64 {

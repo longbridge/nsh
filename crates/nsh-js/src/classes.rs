@@ -398,7 +398,7 @@ unsafe extern "C" fn construct(
         );
         return qjs::JS_EXCEPTION;
     };
-    let host = CallHost::new(cx, UNDEFINED, new_target, args(argc, argv));
+    let host = CallHost::for_call(cx, UNDEFINED, new_target, args(argc, argv));
     host.run(member)
 }
 
@@ -414,7 +414,7 @@ unsafe extern "C" fn call(
     // definition, the magic the member's index.
     let def = unsafe { &*(opaque as *const ClassDef) };
     let member = &def.members[magic as usize];
-    let host = CallHost::new(cx, this, UNDEFINED, args(argc, argv));
+    let host = CallHost::for_call(cx, this, UNDEFINED, args(argc, argv));
     host.run(member)
 }
 
@@ -447,7 +447,7 @@ unsafe extern "C" fn call_sync(
 ) -> Raw {
     // SAFETY: `sync_function` made the opaque from a `SyncCall`.
     let f = unsafe { std::mem::transmute::<*const (), SyncCall>(opaque as *const ()) };
-    CallHost::new(cx, this, UNDEFINED, args(argc, argv)).run_sync(f)
+    CallHost::for_call(cx, this, UNDEFINED, args(argc, argv)).run_sync(f)
 }
 
 /// Sends a call into Rust that runs as an op, with the call's `this` and
@@ -463,7 +463,7 @@ pub(crate) fn send(
     promise: bool,
     make: impl FnOnce(&dyn JsHost) -> Result<RustCall, Thrown>,
 ) -> Raw {
-    CallHost::new(cx, this, UNDEFINED, args).send(promise, make)
+    CallHost::for_call(cx, this, UNDEFINED, args).send(promise, make)
 }
 
 /// The pending exception as a rejected promise (an uncatchable one, an
@@ -598,8 +598,10 @@ pub(crate) struct CallHost<'a> {
     args: js::Args<'a>,
     /// A JS exception is pending (from an operation that threw).
     pending: Cell<bool>,
-    /// This call lost a bounded argument conversion to a VM interruption.
-    bounded_interrupted: Cell<bool>,
+    /// Only direct calls finish conversion before returning or queueing.
+    direct: bool,
+    /// Keep an interrupt local so a nested call cannot take it.
+    interrupted: RefCell<Option<V>>,
     /// The array items and fields read so far: a call reads at most
     /// [`crate::protocol::JSON_ENTRIES`], as JSON conversion does.
     entries: Cell<usize>,
@@ -613,8 +615,16 @@ impl<'a> CallHost<'a> {
             new_target,
             args,
             pending: Cell::new(false),
-            bounded_interrupted: Cell::new(false),
+            direct: false,
+            interrupted: RefCell::default(),
             entries: Cell::new(0),
+        }
+    }
+
+    fn for_call(cx: Ctx, this: Raw, new_target: Raw, args: js::Args<'a>) -> Self {
+        Self {
+            direct: true,
+            ..Self::new(cx, this, new_target, args)
         }
     }
 
@@ -680,7 +690,7 @@ impl<'a> CallHost<'a> {
             .unwrap_or_else(|payload| Err(Thrown::Error(panic_message(payload))));
         // A decoder may handle invalid input as an absent frame. It must
         // never turn an interrupted conversion into a queued operation.
-        if self.bounded_interrupted.get() {
+        if self.interrupted.borrow().is_some() || classes(cx).uncatchable.borrow().is_some() {
             drop(made);
             return self.finish(Err(Thrown::Error("interrupted".into())));
         }
@@ -739,7 +749,11 @@ impl<'a> CallHost<'a> {
         let cx = self.cx;
         // A callback was interrupted: JS must not go on, whatever Rust
         // made of its `Err`.
-        let interrupted = classes(cx).uncatchable.borrow_mut().take();
+        let interrupted = classes(cx)
+            .uncatchable
+            .borrow_mut()
+            .take()
+            .or_else(|| self.interrupted.borrow_mut().take());
         if let Some(e) = interrupted {
             if let Ok(v) = result {
                 self.free(v);
@@ -867,7 +881,9 @@ impl JsHost for CallHost<'_> {
         let cx = self.cx;
         // An earlier exception belongs to its caller, even when it did not
         // originate in CallHost::checked. Do not overwrite it or copy bytes.
-        if crate::state::state(cx).is_null()
+        if !self.direct
+            || crate::state::state(cx).is_null()
+            || self.interrupted.borrow().is_some()
             || self.pending.get()
             || classes(cx).uncatchable.borrow().is_some()
             // SAFETY: observing the live context without taking its exception.
@@ -892,8 +908,7 @@ impl JsHost for CallHost<'_> {
             // SAFETY: tag check on the owned exception. Preserve interrupts for
             // CallHost::finish, as for interrupted callbacks. No JS formatting.
             if unsafe { qjs::JS_IsUncatchableError(error.raw()) } {
-                self.bounded_interrupted.set(true);
-                classes(cx).uncatchable.borrow_mut().get_or_insert(error);
+                self.interrupted.borrow_mut().get_or_insert(error);
             }
             "invalid"
         };
