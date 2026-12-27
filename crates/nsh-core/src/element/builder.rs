@@ -397,6 +397,14 @@ impl Attrs {
         self.rare.as_mut().and_then(|r| r.component_ref.take())
     }
 
+    /// Its refs alone, without the props.
+    pub(crate) fn into_refs(mut self) -> Self {
+        let mut refs = Self::default();
+        refs.set_element_ref(self.take_element_ref());
+        refs.set_component_ref(self.take_component_ref());
+        refs
+    }
+
     #[inline]
     pub(crate) fn insets(&self) -> (Option<EdgeInsets>, Option<EdgeInsets>) {
         match &self.rare {
