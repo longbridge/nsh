@@ -18,9 +18,6 @@ pub(crate) mod websocket;
 #[cfg(feature = "zlib")]
 mod zlib;
 
-#[cfg(target_arch = "wasm32")]
-mod random;
-
 pub(crate) const NAMES: &[&str] = nsh_core::js::STANDARD_MODULES;
 
 /// Only canonical reference specifiers are accepted; aliases stay denied.
