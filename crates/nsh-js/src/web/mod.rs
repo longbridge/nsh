@@ -809,18 +809,24 @@ fn materialize(cx: Ctx) -> R<()> {
         return Ok(());
     }
     build(cx)?;
-    let mut made = Vec::with_capacity(functions().count() + 1);
-    for f in functions() {
-        made.push(js::function(cx, f.name, f.native, f.length)?);
-    }
-    made.push(format::namespace(cx)?);
-    web(cx).functions = made;
     let g = js::global(cx);
-    let classes = declared_specs().map(|s| web(cx).ctors[s.class as usize].clone_ref());
-    let functions = (0..web(cx).functions.len()).map(|i| web(cx).functions[i].clone_ref());
-    for (index, (name, value)) in global_names().zip(classes.chain(functions)).enumerate() {
+    let mut names = global_names().enumerate();
+    // Each value takes its accessor's place before the next is made.
+    for spec in declared_specs() {
+        let (index, name) = names.next().expect("a name for each class");
+        let ctor = web(cx).ctors[spec.class as usize].clone_ref();
+        replace_lazy(cx, g.raw(), index, name, ctor)?;
+    }
+    let mut made = Vec::with_capacity(functions().count() + 1);
+    for (index, name) in names {
+        let value = match functions().nth(made.len()) {
+            Some(f) => js::function(cx, f.name, f.native, f.length)?,
+            None => format::namespace(cx)?,
+        };
+        made.push(value.clone_ref());
         replace_lazy(cx, g.raw(), index, name, value)?;
     }
+    web(cx).functions = made;
     Ok(())
 }
 

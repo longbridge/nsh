@@ -404,9 +404,11 @@ pub(crate) fn new_array(cx: Ctx, items: Vec<V>) -> R<V> {
 /// An array of `make` for each of `items`, every one a property of its own
 /// whatever the prototypes have. `make` runs no app code.
 pub(crate) fn array_of<T>(cx: Ctx, items: &[T], make: impl Fn(&T) -> R<V>) -> R<V> {
-    /// As many go through a buffer of their own (64 KiB). More would hold a
+    /// As many go through a buffer of their own (4 KiB). More would hold a
     /// long array twice.
-    const BUFFERED: usize = 4096;
+    const BUFFERED: usize = 256;
+    /// As many go through the stack.
+    const SMALL: usize = 8;
     /// Values owned until the array takes them.
     struct Buffer(Ctx, Vec<Raw>);
     impl Drop for Buffer {
@@ -431,6 +433,26 @@ pub(crate) fn array_of<T>(cx: Ctx, items: &[T], make: impl Fn(&T) -> R<V>) -> R<
             }
             return Ok(array);
         }
+    }
+    if items.len() <= SMALL {
+        // Without the heap: a deep list holds a buffer per level.
+        let mut values = [qjs::JS_UNDEFINED; SMALL];
+        for (i, item) in items.iter().enumerate() {
+            match make(item) {
+                Ok(value) => values[i] = value.take(),
+                Err(Throw) => {
+                    for &value in &values[..i] {
+                        // SAFETY: owned values of a live context.
+                        unsafe { qjs::JS_FreeValue(cx, value) };
+                    }
+                    return Err(Throw);
+                }
+            }
+        }
+        // SAFETY: the array takes the values, also when it cannot be made.
+        return V::checked(cx, unsafe {
+            qjs::JS_NewArrayFrom(cx, items.len() as c_int, values.as_mut_ptr())
+        });
     }
     let mut buffer = Buffer(cx, Vec::with_capacity(items.len()));
     for item in items {

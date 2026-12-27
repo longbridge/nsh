@@ -79,6 +79,9 @@ const LAZY: &[(&[&str], Init)] = &[
 #[cfg(not(feature = "crypto"))]
 const LAZY: &[(&[&str], Init)] = &[(&["process"], init_process)];
 
+/// The index of `process` in [`lazy_names`].
+const PROCESS: usize = 0;
+
 /// How many names [`LAZY`] has.
 pub(crate) const LAZY_COUNT: usize = {
     let (mut count, mut group) = (0, 0);
@@ -131,13 +134,11 @@ pub(crate) fn lazy(raw: js::Ctx, index: usize, assigned: Option<js::V>) -> js::R
 }
 
 /// Installs group `group` of [`LAZY`] with `install`, unless it was already. The
-/// accessors are removed first, so the installation's own assignments define
-/// plain properties. Where they could not (the app froze, sealed or
-/// otherwise closed `globalThis`), the accessors stay to be assigned, and the
-/// values replace those that can go. What the app made of a name (its own
-/// property, or none) makes room for the installation, then is put back. One
-/// that is not configurable cannot: the installation's assignment throws, at
-/// every use.
+/// accessors stay meanwhile, for the installation to assign, then the values
+/// replace those that can go (the app may have frozen or sealed
+/// `globalThis`). What the app made of a name (its own property, or none)
+/// makes room for the installation, then is put back. One that is not
+/// configurable cannot: the installation's assignment throws, at every use.
 fn install_lazy(
     cx: &Ctx<'_>,
     group: usize,
@@ -153,8 +154,6 @@ fn install_lazy(
     let names = LAZY[group].0;
     let first: usize = LAZY[..group].iter().map(|(names, _)| names.len()).sum();
     let global = js::global(raw);
-    // SAFETY: a live object, no proxy.
-    let extensible = unsafe { qjs::JS_IsExtensible(raw, global.raw()) } > 0;
     let mut were = [const { None }; LAZY_COUNT];
     let make = || {
         for ((&name, was), index) in names.iter().zip(&mut were).zip(first..) {
@@ -162,45 +161,67 @@ fn install_lazy(
             let now = property.descriptor.as_ref();
             let lazy = now.is_some_and(|now| web::is_lazy(raw, now, web::STANDARD + index));
             let (property, _) = was.insert((property, lazy));
-            // SAFETY: a live object and atom.
-            if extensible
-                && unsafe { qjs::JS_DeleteProperty(raw, global.raw(), property.atom, 0) } < 0
-            {
-                return Err(Error::Exception);
+            if lazy {
+                continue;
             }
-            if !extensible && !lazy {
-                // It could not be put back once deleted.
-                js::define(raw, global.raw(), name, js::V::undefined(), true)
-                    .map_err(|js::Throw| Error::Exception)?;
+            // SAFETY: a live object, no proxy, and a live atom.
+            let r = unsafe {
+                if qjs::JS_IsExtensible(raw, global.raw()) > 0 {
+                    qjs::JS_DeleteProperty(raw, global.raw(), property.atom, 0)
+                } else {
+                    // It could not be put back once deleted.
+                    define_plain(raw, global.raw(), property.atom, js::V::undefined())
+                }
+            };
+            if r < 0 {
+                return Err(Error::Exception);
             }
         }
         install(cx)?;
-        for ((&name, (property, _)), index) in names.iter().zip(were.iter().flatten()).zip(first..)
-        {
-            let installed = web(raw).standard_globals[index].clone_ref();
-            if installed.is_undefined() {
-                js::get_atom(raw, global.raw(), property.atom)
-                    .map(|value| web(raw).standard_globals[index] = value)
-            } else {
-                js::define(raw, global.raw(), name, installed, true)
+        for ((property, lazy), index) in were.iter().flatten().zip(first..) {
+            let installed = &mut web(raw).standard_globals[index];
+            if *lazy {
+                let value = installed.clone_ref();
+                // SAFETY: a live object and atom.
+                if unsafe { define_plain(raw, global.raw(), property.atom, value) } < 0 {
+                    return Err(Error::Exception);
+                }
+            } else if installed.is_undefined() {
+                let value = js::get_atom(raw, global.raw(), property.atom)
+                    .map_err(|js::Throw| Error::Exception)?;
+                web(raw).standard_globals[index] = value;
             }
-            .map_err(|js::Throw| Error::Exception)?;
         }
         Ok(())
     };
     let made = make();
-    let failed = made.is_err();
-    if failed {
-        // Every use reports the error, not only the first.
+    if made.is_err() {
+        // The next use tries again, and reports the error too.
         groups.set(groups.get() & !bit);
         web(raw).standard_globals[first..first + names.len()].fill_with(js::V::undefined);
     }
-    // What the app made of them; after an error, the accessors too.
+    // What the app made of them, also after an error.
     were.into_iter()
         .flatten()
-        .filter(|(_, lazy)| failed || !lazy)
+        .filter(|(_, lazy)| !lazy)
         .map(|(property, _)| property.restore())
         .fold(made, Result::and)
+}
+
+/// Defines `atom` of `object` as an installed global: a data property the app
+/// can change. Negative when it throws; one that is closed refuses silently.
+///
+/// # Safety
+/// A live object and atom.
+unsafe fn define_plain(
+    cx: js::Ctx,
+    object: qjs::JSValue,
+    atom: qjs::JSAtom,
+    value: js::V,
+) -> std::ffi::c_int {
+    let flags = qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE | qjs::JS_PROP_ENUMERABLE;
+    // SAFETY: the caller's; the property takes the value.
+    unsafe { qjs::JS_DefinePropertyValue(cx, object, atom, value.take(), flags as _) }
 }
 
 /// The `crypto` module. LLRT's exports the global `crypto`, which may be the
@@ -473,18 +494,33 @@ mod tests {
         }
     }
 
+    /// The app's getter over NSH's, with no setter, in a frozen `globalThis`.
+    #[test]
+    fn a_frozen_getter_over_process_gives_it() {
+        for harden in [false, true] {
+            let host = Host::with_options(HostOptions {
+                harden,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            host.eval_source(
+                r#"
+                const { get } = Object.getOwnPropertyDescriptor(globalThis, 'process');
+                Object.defineProperty(globalThis, 'process', { get: () => get.call(globalThis), set: undefined });
+                Object.freeze(globalThis);
+                if (typeof process.nextTick !== 'function' || process !== process) throw Error('process');
+                "#,
+            )
+            .unwrap();
+        }
+    }
+
     /// What the app closed for good refuses the installation: every use says
     /// so, where a later one gave undefined.
     #[test]
     fn a_refused_installation_throws_at_every_use() {
         for harden in [false, true] {
             for (setup, uses) in [
-                (
-                    "const { get } = Object.getOwnPropertyDescriptor(globalThis, 'process');
-                     Object.defineProperty(globalThis, 'process', { get: () => get.call(globalThis), set: undefined });
-                     Object.freeze(globalThis);",
-                    ["process", "process.nextTick"],
-                ),
                 (
                     "Object.defineProperty(globalThis, 'Crypto', { value: 'mine' });
                      Object.freeze(globalThis);",
@@ -514,8 +550,10 @@ mod tests {
                     .unwrap_or_else(|e| panic!("harden: {harden}, {setup} {expression}: {e:?}"));
                 }
                 // The rest of the VM is as before.
-                host.eval_source("if (new URL('https://nsh.dev').host !== 'nsh.dev') throw Error();")
-                    .unwrap();
+                host.eval_source(
+                    "if (new URL('https://nsh.dev').host !== 'nsh.dev') throw Error();",
+                )
+                .unwrap();
             }
         }
     }
