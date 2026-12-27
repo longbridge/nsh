@@ -27,7 +27,8 @@ the other platform crates off their targets). They are built for the machine its
 
 ```sh
 cargo clippy -p nsh-platform-macos -p nsh-macos-host -p nsh-macos-app --all-targets --features nsh-platform-macos/dev
-cargo test -p nsh-platform-macos --features dev   # needs no window server: tests do not start AppKit
+cargo test -p nsh-platform-macos --features dev   # includes AppKit tests that need a desktop session
+cargo test -p nsh-platform-macos --test accessibility
 cargo build -p nsh-macos-host                     # ./target/debug/nsh-macos-host
 cargo test -p nsh-platform-macos --test native -- --ignored # desktop session required
 # A hosted native component keeps its size when glass activates Auto Layout:
@@ -77,6 +78,11 @@ NSH_WINDOW_SCREEN_EFFECT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test na
 # Mounting rows that are not virtualized, measured alone (tests/native/mount.rs):
 NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 ```
+
+The `initial_disabled` case reads `AXEnabled` as an accessibility client. Only that read tells an unset
+attribute from `false`. With the screen locked, a hit test and every entry of `AXWindows` can all return
+the application itself. The test then reports the unavailable client read and checks the button's label
+and disabled-to-enabled transition through AppKit.
 
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS) and `dev` (the dev
 server client, log forwarding, the error overlay: `dev.rs`). The runtime needs macOS 14 (`NSView`'s display links).
