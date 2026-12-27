@@ -8,12 +8,13 @@ use std::{
 
 use nsh_core::{FamilyName, ResolvedTextStyle, TextAlign};
 use objc2_core_foundation::{
-    CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFRange, CFRetained,
-    CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+    CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFNumber, CFRange,
+    CFRetained, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGPath};
 use objc2_core_text::{
-    CTFont, CTFontSymbolicTraits, CTFrame, CTFramesetter, CTLine, CTRun, kCTFontAttributeName,
+    CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontUIFontType, CTFrame, CTFramesetter,
+    CTLine, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
     kCTRunDelegateAttributeName,
 };
 
@@ -116,6 +117,48 @@ pub fn oblique(font: &CTFont) -> CFRetained<CTFont> {
     };
     // SAFETY: a valid font; size 0 keeps its size; a live matrix.
     unsafe { font.copy_with_attributes(0.0, &skew, None) }
+}
+
+/// CoreText's own `kind` of system font at `weight` (an `NSFontWeight` /
+/// `UIFontWeight`), for when AppKit or UIKit answers no font (#8422):
+/// rarely, as an app starts, for a reason not known. `None` when CoreText
+/// has none either.
+#[cold]
+pub fn fallback_ui_font(
+    kind: CTFontUIFontType,
+    size: CGFloat,
+    weight: CGFloat,
+) -> Option<CFRetained<CTFont>> {
+    log::warn!("the system gave no font (size {size}, weight {weight}); asking CoreText for one");
+    // SAFETY: a plain constructor; no language is the system's.
+    let font = unsafe { CTFont::new_ui_font_for_language(kind, size, None) }?;
+    let weight = CFNumber::new_cgfloat(weight);
+    // SAFETY: immutable CoreText constants.
+    let (traits, weight_trait) = unsafe { (kCTFontTraitsAttribute, kCTFontWeightTrait) };
+    let weight = CFDictionary::<CFString, CFType>::from_slices(&[weight_trait], &[weight.as_ref()]);
+    let attributes = CFDictionary::<CFString, CFType>::from_slices(&[traits], &[weight.as_ref()]);
+    // SAFETY: the attribute's value has the type CoreText documents; size 0
+    // and a null matrix keep the font's.
+    Some(unsafe {
+        let descriptor = CTFontDescriptor::with_attributes(attributes.as_opaque());
+        font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor))
+    })
+}
+
+/// [`fallback_ui_font`] of the system font. Text needs some font: Helvetica when
+/// CoreText has no system font, since it answers a name with a font always.
+#[cold]
+pub fn fallback_system_font(size: CGFloat, weight: CGFloat) -> CFRetained<CTFont> {
+    fallback_ui_font(CTFontUIFontType::System, size, weight).unwrap_or_else(|| {
+        // SAFETY: a plain constructor; a null matrix is the identity.
+        unsafe {
+            CTFont::with_name(
+                &CFString::from_static_str("Helvetica"),
+                size,
+                std::ptr::null(),
+            )
+        }
+    })
 }
 
 /// Apply the style to a face selected from `family`. System UI faces already
@@ -1178,7 +1221,8 @@ pub fn truncated_rest(
 ///   has no width: the line's own paragraph without its trailing whitespace.
 ///   `Tail` cuts it to `width`, or puts one `…` after it if it fits, as text
 ///   is left out either way: an empty line is a bare `…`, as with the
-///   browser's `-webkit-line-clamp`. `Clip` leaves it as it is.
+///   browser's `-webkit-line-clamp`. `Clip` leaves it as it is (`None` for an
+///   empty line, which stays as set).
 pub fn clamped_last_line(
     source: &CFAttributedString,
     typesetter: &objc2_core_text::CTTypesetter,
@@ -1234,29 +1278,27 @@ pub fn clamped_last_line(
     {
         trim_end -= 1;
     }
-    if ellipsize == nsh_core::EllipsizeMode::Clip {
+    // An empty line has no `base`: CoreText takes an empty range for all of
+    // the rest, which is the next paragraph.
+    let base = (trim_end > start_c).then(|| {
         // SAFETY: `start_c..trim_end` lies within `source`.
-        return Some(with_width(unsafe {
+        unsafe {
             typesetter.line(CFRange {
                 location: start_c,
                 length: trim_end - start_c,
             })
-        }));
+        }
+    });
+    if ellipsize == nsh_core::EllipsizeMode::Clip {
+        return base.map(with_width);
     }
     // `Tail`: cut `base` (`start_c..trim_end`) to `width` with CoreText first;
     // when `base` is wider than the box it adds the token itself.
     let idx = attr_index.clamp(0, (len - 1).max(0));
-    // SAFETY: `start_c..trim_end` lies within `source` and `idx` below `len`.
-    let (base, token) = unsafe {
-        (
-            typesetter.line(CFRange {
-                location: start_c,
-                length: trim_end - start_c,
-            }),
-            ellipsis_token(source, idx),
-        )
-    };
-    if let Some(cut) = truncated_line(&base, width, CTLineTruncationType::End, &token)
+    // SAFETY: `idx` lies below `len`.
+    let token = unsafe { ellipsis_token(source, idx) };
+    if let Some(cut) =
+        base.and_then(|base| truncated_line(&base, width, CTLineTruncationType::End, &token))
         && line_has_ellipsis_token(&cut.0)
     {
         return Some(cut);
@@ -4757,6 +4799,17 @@ mod hard_break_clamp_tests {
                 assert!(a >= 0 && b <= 5, "space before break drawn: {a}..{b}");
             }
         }
+    }
+
+    #[test]
+    fn an_empty_cut_line_takes_nothing_of_the_next_paragraph() {
+        let s = attributed("First\n\nThird, a paragraph wider than its box");
+        // SAFETY: valid source.
+        let ts = unsafe { CTFramesetter::with_attributed_string(&s).typesetter() };
+        let cut = |ellipsize| clamped_last_line(&s, &ts, 6, 0, ellipsize, 6, 60.0).map(|cut| cut.0);
+        let info = runs_info(&cut(nsh_core::EllipsizeMode::Tail).unwrap());
+        assert!(info.len() == 1 && info[0].2, "only the ellipsis: {info:?}");
+        assert!(cut(nsh_core::EllipsizeMode::Clip).is_none());
     }
 
     #[test]

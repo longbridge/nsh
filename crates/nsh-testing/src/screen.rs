@@ -20,6 +20,7 @@ use nsh_core::{
     element::{ClipboardItem, PropEnum},
     input::{HitArea, hit_area},
     keymap::Keystroke,
+    platform::Os,
 };
 
 use crate::selector::{Matcher, Selector, TextMatch};
@@ -198,6 +199,9 @@ pub struct Screen {
     /// content's new end), whose offset the engine is told
     /// ([`Screen::take_scrolled`]), as a platform reports it.
     scrolled: Vec<NodeId>,
+    /// Scroll views whose content, viewport or `contentInset` the batch
+    /// being applied changed ([`Screen::pull_back`]).
+    resized: Vec<NodeId>,
     /// Screens a back popped natively, until the app removes them.
     popped: HashSet<NodeId>,
     /// Modals a back closed natively, until the app removes them.
@@ -298,6 +302,9 @@ pub struct Screen {
     /// `header_view`; `Some(false)` on desktop/web/TUI: mounts `header_view`
     /// and ignores `left`/`right`/`title`; `None`: platform unspecified).
     native_header: Option<bool>,
+    /// The platform whose scroll views it models, which differ in where the
+    /// room `contentInset` keeps is; `None`: unspecified.
+    os: Option<Os>,
     /// The header items of each screen, from its options.
     headers: HashMap<NodeId, ScreenHeader>,
     /// Under a system bar: the text the bar shows as each screen's title
@@ -802,20 +809,14 @@ pub(crate) struct Scroll {
     pub(crate) sticky: Vec<StickyCell>,
 }
 
-impl Scroll {
-    /// The shift of sticky `cell` at the current offset, as the platforms pin it.
-    fn sticky_shift(&self, cell: NodeId) -> Option<Point<Points>> {
-        let c = self.sticky.iter().find(|c| c.cell == cell)?;
-        let origin = nsh_core::geometry::point(self.x, self.y);
-        Some(c.shift(origin, self.horizontal, Points::ZERO))
-    }
-}
-
 impl Screen {
     /// Applies `batch`.
     pub fn apply(&mut self, batch: &MountBatch) {
         for item in &batch.items {
             self.apply_item(item);
+        }
+        for id in std::mem::take(&mut self.resized) {
+            self.pull_back(id);
         }
         self.place_headers();
         self.auto_focus();
@@ -956,8 +957,11 @@ impl Screen {
                 view.sheet = SheetState::configured(view.sheet.take(), config);
             }
             MountItem::Frame { id, frame } => {
-                self.nodes.entry(*id).or_default().frame = *frame;
-                self.pull_back(*id);
+                let view = self.nodes.entry(*id).or_default();
+                view.frame = *frame;
+                if view.scroll.is_some() {
+                    self.resized.push(*id);
+                }
             }
             MountItem::ViewStyle { id, style } => {
                 let view = self.nodes.entry(*id).or_default();
@@ -976,10 +980,13 @@ impl Screen {
                 view.effects = style.effects.clone();
             }
             MountItem::ScrollBehavior { id, behavior } => {
+                let (start, _) = self.scroll_range(*id);
                 if let Some(scroll) = self.scroll_mut(*id) {
                     scroll.locked = !behavior.enabled;
                     scroll.behavior = (**behavior).clone();
                 }
+                self.start_moved(*id, start);
+                self.resized.push(*id);
             }
             MountItem::Events { id, events } => self.nodes.entry(*id).or_default().events = *events,
             MountItem::ViewProps { id, props } => {
@@ -1094,7 +1101,7 @@ impl Screen {
                 if let Some(scroll) = self.scroll_mut(*id) {
                     scroll.content = Some(*size);
                 }
-                self.pull_back(*id);
+                self.resized.push(*id);
             }
             MountItem::StickyCells { id, cells } => {
                 if let Some(scroll) = self.scroll_mut(*id) {
@@ -1293,19 +1300,19 @@ impl Screen {
             }
             Command::Blur if id == ROOT || self.focused == Some(id) => self.focused = None,
             Command::ScrollTo { x, y, .. } => {
-                let end = self.scroll_end(id);
+                let (start, end) = self.scroll_range(id);
                 if let Some(scroll) = self.scroll_mut(id) {
                     if scroll.horizontal {
-                        scroll.x = x.clamp(Points::ZERO, end);
+                        scroll.x = x.clamp(start, end);
                     } else {
-                        scroll.y = y.clamp(Points::ZERO, end);
+                        scroll.y = y.clamp(start, end);
                     }
                     scroll.applied = scroll.applied.wrapping_add(1);
                     self.moved(id);
                 }
             }
             Command::ScrollToEnd { .. } => {
-                let end = self.scroll_end(id);
+                let (_, end) = self.scroll_range(id);
                 if let Some(scroll) = self.scroll_mut(id) {
                     if scroll.horizontal {
                         scroll.x = end;
@@ -1850,7 +1857,7 @@ impl Screen {
             );
             let mut content = bounds.origin;
             if let Some(scroll) = &view.scroll {
-                content -= Point::new(scroll.x, scroll.y);
+                content -= self.content_offset(scroll);
             }
             let listed = view.kind.filter(|_| id != ROOT && self.on_screen(own));
             if let Some(kind) = listed {
@@ -2000,7 +2007,7 @@ impl Screen {
             };
             let mut content = frame.origin;
             if let Some(scroll) = &view.scroll {
-                content -= Point::new(scroll.x, scroll.y);
+                content -= self.content_offset(scroll);
                 inner = if scroll.locked {
                     inner.within(bounds)
                 } else if inner.shows(&bounds) {
@@ -2107,13 +2114,14 @@ impl Screen {
     }
 
     /// A screen for the app that replaces this one's (a reload), in the
-    /// same window: its viewport and system bar, none of its views.
+    /// same window: its platform, viewport and system bar, none of its views.
     #[cfg(feature = "agent")]
     pub(crate) fn restarted(&self) -> Screen {
         Screen {
             viewport: self.viewport,
             system_bar: self.system_bar,
             native_header: self.native_header,
+            os: self.os,
             ..Screen::default()
         }
     }
@@ -2127,6 +2135,11 @@ impl Screen {
     /// (`true`: iOS/Android; `false`: desktop/web/TUI).
     pub(crate) fn set_native_header(&mut self, native_header: bool) {
         self.native_header = Some(native_header);
+    }
+
+    /// Its scroll views are `os`'s.
+    pub(crate) fn set_os(&mut self, os: Os) {
+        self.os = Some(os);
     }
 
     /// The platform draws `bar` over its stacks' screens and places their
@@ -3929,9 +3942,16 @@ impl Screen {
                 break;
             };
             if let Some(scroll) = &p.scroll
-                && let Some(s) = scroll.sticky_shift(id)
+                && let Some(cell) = scroll.sticky.iter().find(|c| c.cell == id)
             {
-                shift += s;
+                // A sticky cell goes by the offset as its platform counts it,
+                // one pinned to the viewport by what the view shows.
+                let at = if cell.pinned {
+                    self.content_offset(scroll)
+                } else {
+                    Point::new(scroll.x, scroll.y)
+                };
+                shift += cell.shift(at, scroll.horizontal, Points::ZERO);
             }
             if p.kind == Some(ViewKind::Modal) {
                 break;
@@ -3962,7 +3982,7 @@ impl Screen {
             };
             origin += p.frame.origin + self.sticky_shift_of(parent);
             if let Some(scroll) = &p.scroll {
-                origin -= nsh_core::Point::new(scroll.x, scroll.y);
+                origin -= self.content_offset(scroll);
             }
             if p.kind == Some(ViewKind::Modal) {
                 break;
@@ -4009,7 +4029,7 @@ impl Screen {
                 .and_then(|parent| self.nodes.get(&parent))
                 .and_then(|parent| parent.scroll.as_ref())
         {
-            local += Point::new(scroll.x, scroll.y);
+            local += self.content_offset(scroll);
         }
         match Self::transform(view) {
             Some(m) => unproject(&m, local),
@@ -4057,7 +4077,7 @@ impl Screen {
             return Some(at);
         };
         if let Some(scroll) = &outer.scroll {
-            at -= Point::new(scroll.x, scroll.y);
+            at -= self.content_offset(scroll);
         }
         self.point_in_root(parent, at)
     }
@@ -4785,16 +4805,13 @@ impl Screen {
         } else {
             dy
         };
-        let end = self.scroll_end(id).0;
-        if d == 0.0 || end <= 0.0 {
-            return false;
-        }
+        let (start, end) = self.scroll_range(id);
         let at = if scroll.horizontal {
-            scroll.x.0
+            scroll.x
         } else {
-            scroll.y.0
+            scroll.y
         };
-        (d > 0.0 && at < end - 0.5) || (d < 0.0 && at > 0.5)
+        (d > 0.0 && at < end - Points(0.5)) || (d < 0.0 && at > start + Points(0.5))
     }
 
     pub(crate) fn scroll(&self, id: NodeId) -> Option<&Scroll> {
@@ -4821,31 +4838,81 @@ impl Screen {
         out
     }
 
-    /// How far scroll view `id` goes along its axis: its content past its
-    /// frame (unbounded while the content's size is not known).
-    pub(crate) fn scroll_end(&self, id: NodeId) -> Points {
+    /// The first and last offsets scroll view `id` rests at along its axis,
+    /// as its platform counts them: from the room `contentInset` keeps before
+    /// its content to where the content's end and the room after it are in
+    /// the frame (unbounded while the content's size is not known).
+    pub(crate) fn scroll_range(&self, id: NodeId) -> (Points, Points) {
         let Some(view) = self.nodes.get(&id) else {
-            return Points::ZERO;
+            return Default::default();
         };
         let Some(scroll) = &view.scroll else {
-            return Points::ZERO;
+            return Default::default();
         };
-        match scroll.content {
-            Some(content) if scroll.horizontal => {
-                (content.width - view.frame.size.width).max(Points::ZERO)
-            }
-            Some(content) => (content.height - view.frame.size.height).max(Points::ZERO),
-            None => Points(f32::INFINITY),
+        let (inset, frame) = (scroll.behavior.content_inset, view.frame.size);
+        let (before, after, viewport, content) = if scroll.horizontal {
+            let content = scroll.content.map(|c| c.width);
+            (inset.left, inset.right, frame.width, content)
+        } else {
+            let content = scroll.content.map(|c| c.height);
+            (inset.top, inset.bottom, frame.height, content)
+        };
+        let (start, room) = match self.os {
+            // The room is padding in its scroll views, which count from there.
+            Some(Os::Android) => (Points::ZERO, before + after),
+            // The browser host keeps none.
+            Some(Os::Web) => (Points::ZERO, Points::ZERO),
+            // Not `-before`: that is `-0` without a `contentInset`.
+            _ => (Points::ZERO - before, after),
+        };
+        let end = content.map_or(Points(f32::INFINITY), |c| c + room - viewport);
+        (start, end.max(start))
+    }
+
+    /// The point of its content that `scroll` shows at its top left corner:
+    /// its offset, less the room Android counts in that.
+    fn content_offset(&self, scroll: &Scroll) -> Point<Points> {
+        let offset = Point::new(scroll.x, scroll.y);
+        if self.os != Some(Os::Android) {
+            return offset;
+        }
+        let room = scroll.behavior.content_inset;
+        offset - Point::new(room.left, room.top)
+    }
+
+    /// Scroll view `id`'s `contentInset` changed, its first offset having
+    /// been `was`. One at its start stays there; any other, a pulled one
+    /// included, stays as far from it as it was, its content moving with the
+    /// room before it, or keeps its offset, as UIKit's do. UIKit reports an
+    /// offset it moves; the others tell the new one with the next scroll.
+    fn start_moved(&mut self, id: NodeId, was: Points) {
+        let (start, _) = self.scroll_range(id);
+        let ios = self.os == Some(Os::Ios);
+        let Some(scroll) = self.scroll_mut(id).filter(|_| start != was) else {
+            return;
+        };
+        let at = if scroll.horizontal {
+            &mut scroll.x
+        } else {
+            &mut scroll.y
+        };
+        if !ios {
+            *at += start - was;
+        } else if *at == was {
+            *at = start;
+            self.moved(id);
         }
     }
 
-    /// Scroll view `id`'s content or viewport changed: an offset past the
-    /// new end comes back to it and is reported, as the platforms' scroll
-    /// views do (UIKit adjusts the offset as the content size changes, the
-    /// desktops clamp what they report), so the rows that remain show. A
-    /// pull past the start is the finger's and stays.
+    /// Scroll view `id`'s content, viewport or `contentInset` changed: an
+    /// offset past the new end comes back to it and is reported, as the
+    /// platforms' scroll views do (UIKit adjusts the offset as the content
+    /// size changes, the desktops clamp what they report), so the rows that
+    /// remain show. Once the whole batch is applied: what takes room from the
+    /// end may come with content that adds as much. A pull past the start is
+    /// the finger's and stays.
     fn pull_back(&mut self, id: NodeId) {
-        let end = self.scroll_end(id);
+        let (_, end) = self.scroll_range(id);
         let Some(scroll) = self.scroll_mut(id) else {
             return;
         };
@@ -5583,75 +5650,81 @@ mod tests {
 
     #[test]
     fn pinned_sticky_cells_stay_visible_over_a_scrolled_inset_viewport() {
-        let mut screen = Screen::default();
-        let behavior = nsh_core::ScrollBehavior {
-            content_inset: nsh_core::EdgeInsets {
-                left: Points(10.0),
-                top: Points(20.0),
+        // Where the sticky cell shows: Android's scroll views count the room
+        // before the content, so it sticks below that there.
+        for (os, sticks) in [(Os::MacOs, (-100.0, 0.0)), (Os::Android, (-90.0, 20.0))] {
+            let mut screen = Screen::default();
+            screen.set_os(os);
+            let behavior = nsh_core::ScrollBehavior {
+                content_inset: nsh_core::EdgeInsets {
+                    left: Points(10.0),
+                    top: Points(20.0),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pinned = StickyCell::default();
-        pinned.cell = 4;
-        pinned.pinned = true;
-        let mut sticky = StickyCell::default();
-        sticky.cell = 6;
-        sticky.start = Points(100.0);
-        sticky.end = Points(300.0);
-        let cells = vec![pinned, sticky];
-        screen.apply(&batch(vec![
-            create(2, ViewKind::Scroll),
-            create(4, ViewKind::View),
-            create(5, ViewKind::View),
-            create(6, ViewKind::View),
-            frame(2, 0.0, 0.0, 200.0, 200.0),
-            frame(4, 0.0, 0.0, 10.0, 200.0),
-            frame(5, 2.0, 4.0, 6.0, 40.0),
-            frame(6, 0.0, 100.0, 200.0, 40.0),
-            insert(1, 2),
-            insert(2, 4),
-            insert(4, 5),
-            insert(2, 6),
-            MountItem::ScrollConfig {
-                id: 2,
-                horizontal: false,
-                scrollbar_visible: false,
-                replaced: true,
-                scroll_value: None,
-                pull_value: None,
-                keyboard_dismiss: Default::default(),
-                mirrored: false,
-            },
-            MountItem::ScrollBehavior {
-                id: 2,
-                behavior: Box::new(behavior),
-            },
-            MountItem::StickyCells { id: 2, cells },
-        ]));
-        let scroll = screen.scroll_mut(2).unwrap();
-        scroll.x = Points(100.0);
-        scroll.y = Points(300.0);
-        // The bar stays over the viewport; an ordinary sticky cell still
-        // lives in the content's leading inset across the scroll axis.
-        assert_eq!(
-            screen.bounds_in_root(4),
-            Some(Bounds::new(
-                nsh_core::geometry::point(Points::ZERO, Points::ZERO),
-                nsh_core::geometry::size(Points(10.0), Points(200.0)),
-            ))
-        );
-        assert_eq!(
-            screen.visible_bounds_in_root(5),
-            Some(Bounds::new(
-                nsh_core::geometry::point(Points(2.0), Points(4.0)),
-                nsh_core::geometry::size(Points(6.0), Points(40.0)),
-            ))
-        );
-        assert_eq!(
-            screen.bounds_in_root(6).unwrap().origin,
-            nsh_core::geometry::point(Points(-100.0), Points::ZERO)
-        );
+            };
+            let mut pinned = StickyCell::default();
+            pinned.cell = 4;
+            pinned.pinned = true;
+            let mut sticky = StickyCell::default();
+            sticky.cell = 6;
+            sticky.start = Points(100.0);
+            sticky.end = Points(300.0);
+            let cells = vec![pinned, sticky];
+            screen.apply(&batch(vec![
+                create(2, ViewKind::Scroll),
+                create(4, ViewKind::View),
+                create(5, ViewKind::View),
+                create(6, ViewKind::View),
+                frame(2, 0.0, 0.0, 200.0, 200.0),
+                frame(4, 0.0, 0.0, 10.0, 200.0),
+                frame(5, 2.0, 4.0, 6.0, 40.0),
+                frame(6, 0.0, 100.0, 200.0, 40.0),
+                insert(1, 2),
+                insert(2, 4),
+                insert(4, 5),
+                insert(2, 6),
+                MountItem::ScrollConfig {
+                    id: 2,
+                    horizontal: false,
+                    scrollbar_visible: false,
+                    replaced: true,
+                    scroll_value: None,
+                    pull_value: None,
+                    keyboard_dismiss: Default::default(),
+                    mirrored: false,
+                },
+                MountItem::ScrollBehavior {
+                    id: 2,
+                    behavior: Box::new(behavior),
+                },
+                MountItem::StickyCells { id: 2, cells },
+            ]));
+            let scroll = screen.scroll_mut(2).unwrap();
+            scroll.x = Points(100.0);
+            scroll.y = Points(300.0);
+            // The bar stays over the viewport; an ordinary sticky cell still
+            // lives in the content's leading inset across the scroll axis.
+            assert_eq!(
+                screen.bounds_in_root(4),
+                Some(Bounds::new(
+                    nsh_core::geometry::point(Points::ZERO, Points::ZERO),
+                    nsh_core::geometry::size(Points(10.0), Points(200.0)),
+                ))
+            );
+            assert_eq!(
+                screen.visible_bounds_in_root(5),
+                Some(Bounds::new(
+                    nsh_core::geometry::point(Points(2.0), Points(4.0)),
+                    nsh_core::geometry::size(Points(6.0), Points(40.0)),
+                ))
+            );
+            assert_eq!(
+                screen.bounds_in_root(6).unwrap().origin,
+                nsh_core::geometry::point(Points(sticks.0), Points(sticks.1)),
+                "{os:?}"
+            );
+        }
     }
 
     fn batch(items: Vec<MountItem>) -> MountBatch {
@@ -5965,6 +6038,96 @@ mod tests {
         screen.apply(&batch(vec![content(2000.0)]));
         assert_eq!(screen.scroll(2).unwrap().y, Points(-40.0));
         assert!(screen.take_scrolled().is_empty());
+    }
+
+    #[test]
+    fn room_taken_from_the_end_may_come_with_content() {
+        let below = |bottom: f32| MountItem::ScrollBehavior {
+            id: 2,
+            behavior: Box::new(nsh_core::ScrollBehavior {
+                content_inset: nsh_core::EdgeInsets {
+                    bottom: Points(bottom),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        };
+        let content = |height: f32| MountItem::ScrollContent {
+            id: 2,
+            size: Size::new(Points(390.0), Points(height)),
+        };
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Scroll),
+            frame(2, 0.0, 0.0, 390.0, 800.0),
+            below(40.0),
+            content(1000.0),
+        ]));
+        screen.scroll_mut(2).unwrap().y = Points(240.0);
+        // A row takes the place of the room, in one batch: still the end.
+        screen.apply(&batch(vec![below(0.0), content(1040.0)]));
+        assert_eq!(screen.scroll(2).unwrap().y, Points(240.0));
+        assert!(screen.take_scrolled().is_empty());
+        // The room goes alone.
+        screen.apply(&batch(vec![below(40.0), content(1000.0)]));
+        screen.apply(&batch(vec![below(0.0)]));
+        assert_eq!(screen.scroll(2).unwrap().y, Points(200.0));
+        assert_eq!(screen.take_scrolled(), [2]);
+    }
+
+    #[test]
+    fn a_pulled_scroll_view_moves_with_its_content_inset_but_on_ios() {
+        let above = |top: f32| MountItem::ScrollBehavior {
+            id: 2,
+            behavior: Box::new(nsh_core::ScrollBehavior {
+                content_inset: nsh_core::EdgeInsets {
+                    top: Points(top),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        };
+        for (os, then) in [(Os::MacOs, -110.0), (Os::Ios, -60.0)] {
+            let mut screen = Screen::default();
+            screen.set_os(os);
+            screen.apply(&batch(vec![
+                create(2, ViewKind::Scroll),
+                frame(2, 0.0, 0.0, 390.0, 800.0),
+                above(40.0),
+            ]));
+            // A finger holds it 20 points past its start.
+            screen.scroll_mut(2).unwrap().y = Points(-60.0);
+            screen.apply(&batch(vec![above(90.0)]));
+            assert_eq!(screen.scroll(2).unwrap().y, Points(then));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "agent")]
+    fn a_reloaded_app_is_still_in_the_browser() {
+        let mut screen = Screen::default();
+        screen.set_os(Os::Web);
+        let mut screen = screen.restarted();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Scroll),
+            create(4, ViewKind::View),
+            frame(2, 0.0, 0.0, 390.0, 800.0),
+            frame(4, 0.0, 0.0, 390.0, 20.0),
+            insert(1, 2),
+            insert(2, 4),
+            MountItem::ScrollBehavior {
+                id: 2,
+                behavior: Box::new(nsh_core::ScrollBehavior {
+                    content_inset: nsh_core::EdgeInsets {
+                        top: Points(40.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            },
+        ]));
+        // Its scroll views keep no room before their content.
+        assert_eq!(screen.bounds_in_root(4).unwrap().origin.y, Points::ZERO);
     }
 
     #[test]

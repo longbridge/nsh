@@ -664,16 +664,17 @@ fn make_class(cx: Ctx, spec: &Spec, protos: &[Option<V>], ctors: &[Option<V>]) -
         unsafe { qjs::JS_SetPrototype(cx, proto.raw(), p.raw()) };
     }
     let (f, length) = spec.constructor.unwrap_or((illegal_constructor, 0));
-    // SAFETY: a constructor-only C function (`this` is `new.target`).
+    // ECMA-402 lets these three be called without `new`.
+    let kind = match spec.class {
+        Class::NumberFormat | Class::DateTimeFormat | Class::Collator => {
+            qjs::JSCFunctionEnum_JS_CFUNC_constructor_or_func
+        }
+        _ => qjs::JSCFunctionEnum_JS_CFUNC_constructor,
+    };
+    // SAFETY: a constructor C function: `this` is `new.target`, `undefined`
+    // when called without `new`.
     let ctor = V::checked(cx, unsafe {
-        qjs::JS_NewCFunction2(
-            cx,
-            Some(f),
-            spec.name.as_ptr(),
-            length,
-            qjs::JSCFunctionEnum_JS_CFUNC_constructor,
-            0,
-        )
+        qjs::JS_NewCFunction2(cx, Some(f), spec.name.as_ptr(), length, kind, 0)
     })?;
     // SAFETY: links `prototype` / `constructor` both ways.
     unsafe { qjs::JS_SetConstructor(cx, ctor.raw(), proto.raw()) };

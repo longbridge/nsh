@@ -5166,6 +5166,12 @@ expect Edits: 2:3-2:4=- 0:3-0:4=-
 # One edit for every match replaced.
 tap id:replace-all
 expect Edits: 2:0-2:3=quux 0:0-0:3=quux
+# Replacing $ twice adds a suffix to two successive lines.
+tap id:ends
+tap id:suffix
+expect Edits: 0:4-0:4=!
+tap id:suffix
+expect Edits: 1:3-1:3=!
 covers [nsh/base] Editor
 
 # base-diff
@@ -5509,6 +5515,31 @@ tap id:case-base-data-table-fit-grow
 expect Name
 tap id:widths
 expect Widths: fill 390 fitted true
+
+# base-data-table-late-selection
+tap id:case-base-data-table-late-selection
+tap id:read
+expect Late selection: 1: cleared
+# The rows alone do not show it; the columns do.
+tap id:rows
+tap id:read
+expect Late selection: 2: cleared
+tap id:columns
+tap id:read
+expect Late selection: 3: 1,1
+# Without the rows, then without the columns, and back.
+tap id:rows
+tap id:read
+expect Late selection: 4: cleared
+tap id:rows
+tap id:read
+expect Late selection: 5: 1,1
+tap id:columns
+tap id:read
+expect Late selection: 6: cleared
+tap id:columns
+tap id:read
+expect Late selection: 7: 1,1
 
 # base-rich-editor-session
 tap id:case-base-rich-editor-session

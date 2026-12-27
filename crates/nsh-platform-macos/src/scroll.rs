@@ -56,14 +56,15 @@
 //!
 //! Mirrored (right to left) horizontal lists keep their offsets left to
 //! right: [`NshView::place`] puts each child at the mirror image of its
-//! frame, so the shown origin is the offset negated, and wheels and the
-//! indicator are mirrored here.
+//! frame, so the shown origin is the offset negated, and wheels, keys and
+//! the indicator are mirrored here.
 
-use std::{f32::consts::PI, rc::Rc};
+use std::{f32::consts::PI, iter::successors, rc::Rc};
 
 use nsh_core::{
     Command, EventKind, EventPayload, NodeId, Points, ScrollBehavior, Size, StickyCell, ViewKind,
     geometry::{Bounds, point},
+    input::scroll_target,
     scroll::{
         EdgeFade, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
         indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
@@ -1188,7 +1189,8 @@ fn bounce_index(
     (kind(outermost) == Some(Bounce::VerticalFit)).then_some(outermost)
 }
 
-/// Sends `kind` with the offset if JS listens to it.
+/// Sends `kind` with the offset if JS listens to it, once `onScroll` has
+/// told of that offset.
 fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
     if kind == EventKind::ScrollEnd {
         // Snapping animated values that follow it settle.
@@ -1199,11 +1201,12 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
         // A pan brought other images into sight.
         sharpen_images(view);
     }
+    if !view.state().events.contains(kind) {
+        return;
+    }
+    report(surface, view);
     let (id, x, y) = {
         let state = view.state();
-        if !state.events.contains(kind) {
-            return;
-        }
         let (x, y) = reported(&state);
         (state.id, x, y)
     };
@@ -3452,11 +3455,9 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         return zoom_to(surface, view, scale, center, animated);
     }
     let (target, animated) = {
-        let mut state = view.state_mut();
+        let state = view.state();
         let lims = limits(&state);
-        let Some(s) = state.scroll.as_mut() else {
-            return;
-        };
+        let Some(s) = &state.scroll else { return };
         let inset = s.behavior.content_inset.map(|v| v.0);
         let p = pos(s);
         let (target, animated) = match *command {
@@ -3479,11 +3480,15 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
             }
             _ => return,
         };
-        s.applied = s.applied.wrapping_add(1);
-        s.live.report = true;
         (clamp(target, lims), animated)
     };
+    // Before the scroll counts as applied: the end of a glide tells where
+    // that one was.
     interrupt(surface, view);
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.applied = s.applied.wrapping_add(1);
+        s.live.report = true;
+    }
     if animated {
         animate_to(surface, view, target, ANIMATION, false, true);
         report(surface, view);
@@ -4459,10 +4464,10 @@ pub(crate) fn key_scroll(
         KeyMove::End => 1.0,
     };
     let (dx, dy) = if horizontal { (sign, 0.0) } else { (0.0, sign) };
-    let Some(view) = key_scroll_view(from, horizontal, dx, dy) else {
+    let Some(view) = key_scroll_view(from, dx, dy) else {
         return false;
     };
-    let (base, viewport, min, max, axis) = {
+    let (base, viewport, min, max, axis, flip) = {
         let state = view.state();
         let Some(s) = &state.scroll else {
             return false;
@@ -4474,18 +4479,22 @@ pub(crate) fn key_scroll(
             Phase::Coast { x, y, .. } => Offset::new(x.target(), y.target()),
             _ => pos(s),
         };
-        // Zoomed content moves along the key's axis.
-        let axis = if s.behavior.zooms() {
-            horizontal
+        // Zoomed content moves along the key's axis; Left and Right follow
+        // what they show in a right-to-left list.
+        let (axis, flip) = if s.behavior.zooms() {
+            (horizontal, false)
         } else {
-            s.horizontal
+            (s.horizontal, horizontal && s.mirrored)
         };
-        (base, viewport(&state, axis), min, max, axis)
+        (base, viewport(&state, axis), min, max, axis, flip)
     };
     let to = base.with(
         axis,
         key_target(
-            m,
+            match m {
+                KeyMove::Points(d) if flip => KeyMove::Points(-d),
+                m => m,
+            },
             base.along(axis),
             viewport,
             min.along(axis),
@@ -4518,26 +4527,24 @@ pub(crate) fn key_scroll(
     true
 }
 
-/// The innermost scroll view from `view` outwards that a key moving by
-/// `(dx, dy)` can move; for vertical keys one along that axis first, then
-/// a horizontal one (as vertical wheels move those).
-fn key_scroll_view(view: &NshView, horizontal: bool, dx: f32, dy: f32) -> Option<NshView> {
-    let mut chain = Vec::new();
-    let mut current = Some(view.clone());
-    while let Some(v) = current {
-        current = v.parent_view();
-        if v.kind() == ViewKind::Scroll && can_scroll(&v, dx, dy) {
-            chain.push(v);
+/// The scroll view a key moving by `(dx, dy)` moves, from `view` outwards:
+/// the one a wheel there would ([`scroll_target`]).
+fn key_scroll_view(view: &NshView, dx: f32, dy: f32) -> Option<NshView> {
+    // Zoomed content scrolls along both axes.
+    let axis = |s: &ScrollState| {
+        if s.behavior.zooms() {
+            dx != 0.0
+        } else {
+            s.horizontal
         }
-    }
-    let along = |v: &NshView| {
-        v.state()
-            .scroll
-            .as_ref()
-            .is_some_and(|s| s.horizontal == horizontal || s.behavior.zooms())
     };
-    let first = chain.iter().position(along).unwrap_or(0);
-    chain.into_iter().nth(first)
+    scroll_target(
+        successors(Some(view.clone()), NshView::parent_view).collect(),
+        Points(dx),
+        Points(dy),
+        |v| v.state().scroll.as_deref().map(axis),
+        |v| v.kind() == ViewKind::Scroll && can_scroll(v, dx, dy),
+    )
 }
 
 /// Scrolls the scroll views around `target` (animated) so that it shows,

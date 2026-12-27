@@ -337,9 +337,10 @@ web_view_html(html, None).url_scheme("app-image", serve).flex_1()
 The handler runs on the platform's main thread, so it returns at once; the request is answered once, then or later
 and from any thread, with `respond` (bytes and a MIME type) or `fail` (the image's `error` event, a rejected `fetch`).
 A request dropped unanswered fails. When the page no longer needs it (it navigated, the web view went),
-`is_cancelled()` turns true and an answer is dropped. Answers carry `Access-Control-Allow-Origin: *`, so a page's
-scripts can `fetch` them whatever the page's origin, and a Content-Security-Policy names the scheme as any source
-(`img-src app-image:`).
+`is_cancelled()` turns true and an answer is dropped. Answers carry the page's own origin as `Access-Control-Allow-Origin`, so
+the page's scripts can `fetch` them and those of a frame of another origin cannot. A page without an origin (HTML without
+a `baseUrl`, a file) is not told from other documents without one, such as sandboxed frames, so HTML that shows other
+sites sets a `baseUrl`. A Content-Security-Policy names the scheme as any source (`img-src app-image:`).
 
 A scheme is a letter followed by letters, digits, `+`, `-` or `.`, and none of the web's or the system's (`http`,
 `https`, `file`, `data`, `blob`, `about`, ...). Several schemes are several calls. Like `incognito`, the schemes are

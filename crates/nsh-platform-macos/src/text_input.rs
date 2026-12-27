@@ -1736,6 +1736,9 @@ macro_rules! define_field {
                     if let Some(input) = &input {
                         input.focusing.set(true);
                     }
+                    if let Some(window) = self.window() {
+                        crate::popup::focus_enters(&window);
+                    }
                     // SAFETY: NSResponder's method, on the field.
                     let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
                     if let Some(input) = &input {
@@ -2284,6 +2287,9 @@ define_text_view!(
 
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
+            if let Some(window) = self.window() {
+                crate::popup::focus_enters(&window);
+            }
             // SAFETY: NSTextView's own method.
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok && let Some(cx) = self.ivars().get() {
@@ -4781,7 +4787,7 @@ fn warm_text() {
     let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), ns_rect(0.0, 0.0, 100.0, 40.0));
     text.setRichText(false);
     text.setAllowsUndo(true);
-    text.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(13.0)));
+    text.setFont(crate::text::ns_system_font(13.0, 400).as_deref());
     text.setString(&NSString::from_str("Aa"));
     scroller.setDocumentView(Some(&text));
     // SAFETY: NSTextView's TextKit 2 objects and their methods, when it has
