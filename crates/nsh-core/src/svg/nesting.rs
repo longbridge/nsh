@@ -145,7 +145,8 @@ fn is_context(text: &str) -> bool {
 }
 
 /// The properties usvg does not inherit, but where an element asks for its
-/// parent's. `check_text`, which recurses too, ignores their case.
+/// parent's. Their case is ignored, which usvg does not: it may only add
+/// levels.
 const OWN: [&str; 3] = ["clip-path", "mask", "filter"];
 
 fn is_own(name: &str) -> bool {

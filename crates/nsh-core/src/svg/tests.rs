@@ -1463,7 +1463,8 @@ fn svg_safety_references_in_a_document_are_limited() {
     }
 }
 
-/// `check_text` ignores the case of a property, where usvg does not.
+/// The bound ignores the case of a property, where usvg does not: it may only
+/// count too much.
 #[test]
 fn svg_safety_inherit_in_capitals_is_followed() {
     let doc = |name: &str| {

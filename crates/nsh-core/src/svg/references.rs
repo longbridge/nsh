@@ -811,6 +811,42 @@ mod tests {
     }
 
     #[test]
+    fn svg_references_keep_what_a_repeated_element_refers_to() {
+        // The first reading is only noted, the second is kept, and the others
+        // return it: each time it is what the element refers to.
+        read(
+            r##"<mask id="a"/><mask id="b"/><use href="#a"/><path mask="url(#b)"/><g/><path mask="url(#a)"/>"##,
+            |references| {
+                let doc = references.doc;
+                let mut reads = Vec::new();
+                for round in 0..4 {
+                    for (index, tag) in ["use", "path", "g", "path"].into_iter().enumerate() {
+                        let node = doc.root_element().children().nth(2 + index).unwrap();
+                        assert_eq!(node.tag_name().name(), tag);
+                        let element = references.element(node, tag, true);
+                        let target = match element.target {
+                            Target::Id(id) => references.target(id),
+                            _ => None,
+                        };
+                        let values = &references.value_links[element.values.range()];
+                        let links = values
+                            .iter()
+                            .flat_map(|links| &references.links[links.range()]);
+                        let links: Vec<u32> = links.map(|link| link.resource).collect();
+                        let expected: &[u32] = [&[][..], &[1], &[], &[0]][index];
+                        assert_eq!(links, expected, "{round} {index}");
+                        let id = target.and_then(|target| target.attribute("id"));
+                        assert_eq!(id, (index == 0).then_some("a"), "{round}");
+                    }
+                    reads.push(references.links.len());
+                }
+                // Read when the document was opened, and twice here.
+                assert_eq!(reads, [4, 6, 6, 6]);
+            },
+        );
+    }
+
+    #[test]
     fn svg_references_share_an_inherited_list() {
         let list = "url(#f) ".repeat(1000);
         let paths = r#"<path filter="inherit"/>"#.repeat(1000);

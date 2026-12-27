@@ -478,8 +478,8 @@ fn parse_tree(
 /// [`layers::MAX_VISITS`], the bound usvg itself lays a document out under.
 ///
 /// What an element refers to is read from its attributes a few times at most
-/// ([`References`]), not at each visit, and every step of the walk counts against [`MAX_STEPS`],
-/// so its time is bounded whatever the document says.
+/// ([`References`]), not at each visit, and every step of the walk counts
+/// against [`MAX_STEPS`], so its time is bounded whatever the document says.
 fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
     let mut scan = TextScan {
         references: References::of(doc),
@@ -575,8 +575,9 @@ impl Expansion {
 
 struct TextScan<'a, 'input> {
     references: References<'a, 'input>,
-    /// The referenced elements being expanded, to end a cycle.
-    visiting: Vec<roxmltree::NodeId>,
+    /// The referenced elements being expanded, by the number of their
+    /// `NodeId`, to end a cycle.
+    visiting: Vec<u32>,
     /// The first of `visiting` a cycle ended at since the innermost one began.
     cut: usize,
     visits: u32,
@@ -601,8 +602,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
         target: roxmltree::NodeId,
         expand: impl FnOnce(&mut Self) -> Result<Expansion, Error>,
     ) -> Result<Option<(Expansion, bool)>, Error> {
-        if let Some(index) = self.visiting.iter().position(|&of| of == target) {
-            self.cut = self.cut.min(index);
+        let target = target.get_usize() as u32;
+        // Several numbers at a time, unlike `position`: a chain of references
+        // can be hundreds long.
+        if self.visiting.contains(&target) {
+            let index = self.visiting.iter().position(|&of| of == target);
+            self.cut = self.cut.min(index.unwrap_or_default());
             return Ok(None);
         }
         let index = self.visiting.len();
