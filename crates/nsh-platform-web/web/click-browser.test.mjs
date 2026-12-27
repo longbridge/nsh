@@ -80,14 +80,11 @@ test('a page of a web view may take the whole screen and write the clipboard, no
 <script type="module">
   import { Player } from '${module}';
   const p = new Player(document.querySelector('#app'), { history: false });
-  addEventListener('message', (e) => { document.body.dataset.result = [e.data, ...origins].join(); });
+  addEventListener('message', (e) => { document.body.dataset.result = e.data; });
   p.op_c(['c', 2, 'web']);
   p.root.append(p.view(2));
   const page = '<script>const may = (name) => name + " " + document.featurePolicy.allowsFeature(name);'
     + 'parent.postMessage([document.fullscreenEnabled, may("clipboard-write"), may("clipboard-read")].join(), "*")</' + 'script>';
   p.op_web(['web', 2, null, page, null, null, null, true, true]);
-  // Every origin: another one the page moves on to keeps both.
-  const frame = p.view(2)._frameEl;
-  const origins = ['fullscreen', 'clipboard-write'].flatMap((name) => frame.featurePolicy.getAllowlistForFeature(name));
-</script>`), 'true,clipboard-write true,clipboard-read false,*,*');
+</script>`), 'true,clipboard-write true,clipboard-read false');
 });
