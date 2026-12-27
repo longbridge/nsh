@@ -10,6 +10,13 @@ import android.graphics.Region;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.text.Layout;
+import android.text.PrecomputedText;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.StaticLayout;
+import android.text.TextPaint;
+import android.text.style.AbsoluteSizeSpan;
 import android.view.PixelCopy;
 import android.view.View;
 import android.view.ViewGroup;
@@ -60,6 +67,7 @@ public final class ClipCornersRegression extends Instrumentation {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             host = (HostActivity) startActivitySync(intent);
             waitForIdleSync();
+            onMain(this::textInk);
             onMain(() -> styles(0, false));
             Thread.sleep(500);
             StringBuilder failures = new StringBuilder();
@@ -74,6 +82,37 @@ public final class ClipCornersRegression extends Instrumentation {
             if (host != null) onMain(host::finish);
         }
         finish(status, result);
+    }
+
+    /** A cheap ink check can let a parent clip its children. It must not remeasure a styled line for every run. */
+    @SuppressWarnings("deprecation") // Only the constructor lets a StaticLayout count horizontal queries.
+    private void textInk() {
+        if (android.os.Build.VERSION.SDK_INT < 29) return;
+        Mounter mounter = host.owner.mounter();
+        TextBox text = new TextBox(host, mounter, 9001);
+        text.layout(0, 0, 2048, 100);
+        TextPaint paint = new TextPaint();
+        paint.setTextSize(16);
+        SpannableStringBuilder runs = new SpannableStringBuilder();
+        for (int i = 0; i < 128; i++) {
+            runs.append("w", new AbsoluteSizeSpan(12 + i % 2), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        PrecomputedText prepared = PrecomputedText.create(runs, new PrecomputedText.Params.Builder(paint).build());
+        int[] queries = {0};
+        Layout line = new StaticLayout(prepared, paint, 2048, Layout.Alignment.ALIGN_NORMAL, 1, 0, false) {
+            @Override public float getPrimaryHorizontal(int offset) {
+                queries[0]++;
+                return super.getPrimaryHorizontal(offset);
+            }
+        };
+        Layout plain = StaticLayout.Builder.obtain("Text", 0, 4, paint, 2048).build();
+        text.setLayout(plain, 0, 0, 2048, 100);
+        require(text.drawsInside(), "a short label should still allow clipping");
+        text.setLayout(line, 0, 0, 2048, 100);
+        require(queries[0] <= 1, "a single line asked for " + queries[0] + " horizontal positions");
+        require(!text.drawsInside(), "unmeasured ink must not keep the previous label's clipping");
+        text.setLayout(plain, -50, 0, 2048, 100);
+        require(!text.drawsInside(), "a shifted label must not clip its overhang");
     }
 
     /** From square to round corners or back: checked in the delay, twice on the way, and at the end. */

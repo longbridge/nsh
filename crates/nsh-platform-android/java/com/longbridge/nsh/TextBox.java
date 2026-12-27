@@ -690,16 +690,16 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /**
      * Where its glyphs reach, in this view's pixels (left, top, right, bottom), measured as the layout is set; null
      * when it is not measured (before API 29, a right-to-left run, a tab, an ellipsis, justified text, a text shadow,
-     * decorations or span backgrounds), and then it is not known to draw inside ({@link #drawsInside}).
+     * decorations, span backgrounds or a line with more than one metric run). Then it is not known to draw inside
+     * ({@link #drawsInside}).
      */
     private float[] ink;
     private static final android.graphics.Rect INK = new android.graphics.Rect();
     private static final android.text.TextPaint RUN = new android.text.TextPaint();
 
     /**
-     * The glyphs' reach over the first {@code shown} lines: each run of one paint (its metric spans applied) measured
-     * by {@code Paint.getTextBounds}, which shapes as the layout did (Minikin's cache keeps what it shaped), at its
-     * position on its line.
+     * The glyphs' reach over the first {@code shown} lines, each measured with one paint (its metric spans applied)
+     * by {@code Paint.getTextBounds} at the line's origin.
      */
     private float[] measureInk(int shown) {
         if (android.os.Build.VERSION.SDK_INT < 29) return null;
@@ -723,29 +723,28 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 return null;
             }
             int start = layout.getLineStart(line), end = layout.getLineVisibleEnd(line);
+            if (start == end) continue;
             if (rightToLeft(text, start, end)) return null;
-            int baseline = layout.getLineBaseline(line);
-            for (int at = start; at < end; ) {
-                int next = spanned == null ? end
-                        : spanned.nextSpanTransition(at, end, android.text.style.MetricAffectingSpan.class);
-                tp.set(base);
-                if (spanned != null) {
-                    for (android.text.style.MetricAffectingSpan span
-                            : spanned.getSpans(at, next, android.text.style.MetricAffectingSpan.class)) {
-                        span.updateMeasureState(tp);
-                    }
+            tp.set(base);
+            if (spanned != null) {
+                // Each getPrimaryHorizontal inside a line makes Android's TextLine walk its spans again. For
+                // clipping alone, leave the bounds unknown rather than do that for every run on the UI thread.
+                if (spanned.nextSpanTransition(start, end, android.text.style.MetricAffectingSpan.class) < end) {
+                    return null;
                 }
-                tp.getTextBounds(text, at, next, INK);
-                if (!INK.isEmpty()) {
-                    float x = drawn().getPrimaryHorizontal(at);
-                    float y = baseline + tp.baselineShift;
-                    left = Math.min(left, x + INK.left);
-                    right = Math.max(right, x + INK.right);
-                    top = Math.min(top, y + INK.top);
-                    bottom = Math.max(bottom, y + INK.bottom);
+                for (android.text.style.MetricAffectingSpan span
+                        : spanned.getSpans(start, end, android.text.style.MetricAffectingSpan.class)) {
+                    span.updateMeasureState(tp);
                 }
-                at = next;
             }
+            tp.getTextBounds(text, start, end, INK);
+            if (INK.isEmpty()) continue;
+            float x = drawn().getPrimaryHorizontal(start);
+            float y = layout.getLineBaseline(line) + tp.baselineShift;
+            left = Math.min(left, x + INK.left);
+            right = Math.max(right, x + INK.right);
+            top = Math.min(top, y + INK.top);
+            bottom = Math.max(bottom, y + INK.bottom);
         }
         if (left > right) return new float[] {0, 0, 0, 0};
         return new float[] {contentX + left, contentY + top, contentX + right, contentY + bottom};
