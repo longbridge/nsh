@@ -1497,16 +1497,17 @@ pub(crate) fn app_entry_for_paths(paths: &[PathBuf]) -> anyhow::Result<PathBuf> 
     Ok(first_entry)
 }
 
-/// The entry of the app `path` is part of: a directory's, a test file's
-/// (the nearest directory up with an app), or `path` itself.
+/// The entry of the app `path` is part of: for a directory or a test file,
+/// the nearest app from there up (a directory's own, when it is one); any
+/// other file is the entry itself.
 pub(crate) fn app_entry(path: &Path) -> anyhow::Result<PathBuf> {
-    if path.is_dir() {
-        return crate::entry::resolve(path);
-    }
-    if !is_test_file(path) {
+    let mut dir = if path.is_dir() {
+        Some(path)
+    } else if is_test_file(path) {
+        path.parent()
+    } else {
         return Ok(path.to_owned());
-    }
-    let mut dir = path.parent();
+    };
     while let Some(d) = dir {
         if d.join("nsh.json").exists() || crate::entry::resolve(d).is_ok() {
             return crate::entry::resolve(d);
@@ -1984,14 +1985,15 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
             found,
             [dir.join("App.test.tsx"), dir.join("src/cart/Cart.test.ts")]
         );
-        // A test file's app is the nearest one up; a directory's is its own;
-        // any other file is an entry.
+        // The app of a test file or of a directory is the nearest one up; any
+        // other file is an entry.
         let entry = dir.join("App.tsx");
         assert_eq!(
             app_entry(&dir.join("src/cart/Cart.test.ts")).unwrap(),
             entry
         );
         assert_eq!(app_entry(&dir).unwrap(), entry);
+        assert_eq!(app_entry(&dir.join("src/cart")).unwrap(), entry);
         assert_eq!(
             app_entry(&dir.join("src/cart/Cart.tsx")).unwrap(),
             dir.join("src/cart/Cart.tsx")

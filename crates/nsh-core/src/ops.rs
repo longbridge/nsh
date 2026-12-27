@@ -193,7 +193,7 @@ events! {
     LoadMore = "onLoadMore": "A list was scrolled close to its end.",
     ScrollEnd = "onScrollEnd": "Scrolling came to rest (payload: [`EventPayload::Scroll`]).",
     Load = "onLoad": "An image loaded (payload: [`EventPayload::Image`]).",
-    Error = "onError": "A source failed to load or a shader fill's pipeline was refused.",
+    Error = "onError": "A source failed to load, a shader fill's pipeline was refused or a GPU view could not draw.",
     ChangeText = "onChangeText" as "onChange": "The user edited an input (payload: [`EventPayload::Text`]).",
     SubmitEditing = "onSubmitEditing" as "onSubmit": "The return key was pressed in an input (payload: [`EventPayload::Text`]).",
     Focus = "onFocus": "An input, or a view that takes presses, took the keyboard focus.",
@@ -4247,9 +4247,23 @@ pub enum Prop {
     /// `autoCapitalize`: automatic capitalization (default `"sentences"`).
     #[prop(js = "autoCapitalize", on = INPUT)]
     AutoCapitalize(AutoCapitalize),
-    /// `autoCorrect`: the system's corrections (default true).
+    /// `autoCorrect`: the system's autocorrection and, on iOS and macOS, smart
+    /// quotes, dashes and text replacement (default true), separate from
+    /// `spellCheck`.
     #[prop(js = "autoCorrect", default = true, on = INPUT)]
     AutoCorrect(bool),
+    /// `spellCheck`: whether misspelled words are underlined, with the
+    /// system's suggestions. Unset follows `autoCorrect` on Android, Windows,
+    /// the web and macOS multiline fields, leaves the choice to the system on
+    /// iOS (which underlines nothing while `autoCorrect` is off), and keeps
+    /// AppKit's own state on macOS single-line fields. Linux ignores it
+    /// and draws no underline. Passwords and read-only Windows fields never
+    /// check. On Android, spelling off asks the keyboard for no suggestions and
+    /// `autoCorrect` off does not ask it for autocorrection; the keyboard
+    /// decides, and Gboard may correct words in either case. On Windows,
+    /// spelling off also stops autocorrection.
+    #[prop(js = "spellCheck", on = INPUT)]
+    SpellCheck(Option<bool>),
     /// `multiline`: several lines; return inserts a line break.
     #[prop(js = "multiline", on = INPUT)]
     Multiline(bool),
@@ -4729,10 +4743,11 @@ pub enum NativeProp {
     /// navigate to, narrower than `webview.hosts`: the same host patterns
     /// (`*`, `*.example.com`, a host name), and an empty list refuses every
     /// web page ([`crate::access::WebHosts`]). The platform refuses any
-    /// other `http` or `https` page before its request is made and reports
-    /// `onError` with `ERR_ACCESS_DENIED` and the `url`. It never widens
-    /// the app's grant. A list with a pattern that does not read is refused
-    /// with a message and the web view is not narrowed.
+    /// other `http` or `https` page before its request is made (on Windows
+    /// its `GET` may still be sent) and reports `onError` with
+    /// `ERR_ACCESS_DENIED` and the `url`. It never widens the app's grant. A
+    /// list with a pattern that does not read is refused with a message and
+    /// the web view is not narrowed.
     #[prop(js = "allowNavigation", on = WEBVIEW)]
     AllowNavigation(Option<Vec<Arc<str>>>),
     /// `injectedJavaScript` (web views): runs after each page loads.
@@ -4761,10 +4776,12 @@ pub enum NativeProp {
     BackForwardGestures(bool),
     /// `incognito` (web views): the page's website data (cookies, storage,
     /// the cache) lives only as long as the web view, apart from the app's
-    /// other web views; on Android, where every web view shares the app's
-    /// cookies and storage, it loads without the HTTP cache and saves no
-    /// form data. Read when the web view is made; a later change is ignored
-    /// (with a warning): render a new element to change it.
+    /// other web views; on Windows the incognito web views open at the same
+    /// time share theirs, until the last of them closes; on Android, where
+    /// every web view shares the app's cookies and storage, it loads without
+    /// the HTTP cache and saves no form data. Read when the web view is
+    /// made; a later change is ignored (with a warning): render a new
+    /// element to change it.
     #[prop(js = "incognito", on = WEBVIEW)]
     Incognito(bool),
     /// `zoomable` (web views): the person can pinch to zoom the page, also

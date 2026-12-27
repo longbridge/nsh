@@ -82,6 +82,7 @@ pub use crate::element::{
     FpsMode,
     GestureEvent,
     GpuView,
+    GpuViewErrorEvent,
     Haptic,
     HapticImpact,
     HapticNotification,

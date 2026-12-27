@@ -13,6 +13,7 @@ use nsh_core::{
     desktop::{Backdrop, MainWindowOptions, WindowMode, WindowPlacement, WindowPosition},
     geometry::{Size, px},
     platform::{Appearance, Locale},
+    single_instance::SecondInstance,
 };
 use nsh_engine::{App, Bundle, ColorScheme, EngineConfig, Environment, Idiom, Limits, Os, Root};
 use windows::{
@@ -480,12 +481,7 @@ impl AppView {
 
     /// Runs `app`, replacing what ran.
     pub fn load(&self, app: App) {
-        let access = match &app {
-            App::Js(bundle) => bundle.policy.access(),
-            // Native code reaches what the platform allows.
-            App::Rust(_) => nsh_engine::Policy::default().access(),
-        };
-        self.surface.native.set_access(Arc::new(access));
+        self.surface.native.set_access(Arc::new(app.access()));
         let options = self.options.borrow();
         let config = EngineConfig {
             app,
@@ -702,6 +698,9 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     // counts are never changed from two threads at once.
     unsafe impl Send for Job {}
     let job = Job(source, options);
+    // The app's own arguments, which a development host leaves on this
+    // thread (`nsh_engine::dev_launch`).
+    let launch = nsh_core::element::engine_context::<SecondInstance>();
     let (done, ended) = std::sync::mpsc::channel();
     let ui = std::thread::Builder::new()
         .name("nsh-ui".into())
@@ -709,6 +708,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
         .stack_size(8 << 20)
         .spawn(move || {
             let job = job;
+            let _launch = launch.map(|launch| nsh_engine::dev_launch(launch.args.iter().cloned()));
             let code = run_on_this_thread(job.0, job.1);
             let _ = done.send(code);
             // The process ends while this thread waits (below).

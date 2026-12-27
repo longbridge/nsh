@@ -502,8 +502,8 @@ impl ViewState {
         if oz != 0.0 {
             m = m.translate_3d(&graphene::Point3D::new(0.0, 0.0, oz));
         }
-        for (i, op) in t.ops().iter().enumerate() {
-            let v = self.anim.transform[i].unwrap_or(op.value);
+        for op in t.animated_ops(&self.anim.transform) {
+            let v = op.value;
             m = match op.kind {
                 TransformKind::TranslateX => m.translate(&graphene::Point::new(v, 0.0)),
                 TransformKind::TranslateY => m.translate(&graphene::Point::new(0.0, v)),
@@ -1157,6 +1157,9 @@ mod imp {
             let started = (root && crate::fps::measuring()).then(nsh_core::time::Instant::now);
             let _inherit = ScaleScope::enter(inherited_scale(&self.obj(), root));
             self.draw(snapshot);
+            if root {
+                crate::popup::mark_frame(&self.obj(), snapshot);
+            }
             if let Some(started) = started {
                 crate::fps::snapshotted(started.elapsed());
             }

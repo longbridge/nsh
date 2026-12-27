@@ -1184,8 +1184,14 @@ unsafe extern "C" fn open_window(
         return type_error(cx, "Window.open: options with an id");
     }
     let id = get(cx, o, c"id");
+    if is_exception(id) {
+        return id;
+    }
     let key = dom::string_arg(cx, id);
     free(cx, id);
+    if key.is_none() {
+        return qjs::JS_EXCEPTION;
+    }
     if let Some(open) = key.as_deref().and_then(|k| node_of_key(cx, k))
         && let Some(handle) = handle_of(cx, open)
     {
@@ -1318,8 +1324,10 @@ unsafe extern "C" fn mobile_window_run(
 ) -> JsValue {
     // SAFETY: two data values (props, the `open` memo).
     let (props, open) = unsafe { (*data, *data.add(1)) };
-    if !read_open(cx, open) {
-        return qjs::JS_NULL;
+    match read_open(cx, open) {
+        Ok(true) => {}
+        Ok(false) => return qjs::JS_NULL,
+        Err(e) => return e,
     }
     let view = native(cx, mobile_window_view, 0, 0, &mut [props]);
     if is_exception(view) {
@@ -1357,26 +1365,32 @@ unsafe extern "C" fn window_open_run(
 ) -> JsValue {
     // SAFETY: one data value (props).
     let props = unsafe { *data };
-    if window_is_open(cx, props) {
-        qjs::JS_TRUE
-    } else {
-        qjs::JS_FALSE
-    }
+    window_is_open(cx, props).map_or_else(|e| e, boolean)
 }
 
-/// Reads the `open` memo (tracked).
-fn read_open(cx: *mut JsContext, open: JsValue) -> bool {
+/// Reads the `open` memo (tracked), or what it threw.
+fn read_open(cx: *mut JsContext, open: JsValue) -> Result<bool, JsValue> {
     let v = read(cx, open);
+    if is_exception(v) {
+        return Err(v);
+    }
     let on = truthy(cx, v);
     free(cx, v);
-    on
+    Ok(on)
 }
 
-/// Whether a `<Window>`'s `open` (or `defaultOpen`) lets it open.
-fn window_is_open(cx: *mut JsContext, props: JsValue) -> bool {
+/// Whether a `<Window>`'s `open` (or `defaultOpen`) lets it open, or what
+/// reading it threw.
+fn window_is_open(cx: *mut JsContext, props: JsValue) -> Result<bool, JsValue> {
     let open = get(cx, props, c"open");
-    if nullish(open) {
+    if is_exception(open) {
+        return Err(open);
+    }
+    Ok(if nullish(open) {
         let default = get(cx, props, c"defaultOpen");
+        if is_exception(default) {
+            return Err(default);
+        }
         // SAFETY: an inline check of a live value.
         let closed = unsafe { qjs::JS_IsBool(default) } && !truthy(cx, default);
         free(cx, default);
@@ -1385,7 +1399,7 @@ fn window_is_open(cx: *mut JsContext, props: JsValue) -> bool {
         let on = truthy(cx, open);
         free(cx, open);
         on
-    }
+    })
 }
 
 fn flag(cx: *mut JsContext, state: JsValue, key: &CStr) -> bool {
@@ -1408,7 +1422,11 @@ unsafe extern "C" fn window_run(
     // SAFETY: four data values (props, state, tick, the `open` memo).
     let (props, state, tick, open) = unsafe { (*data, *data.add(1), *data.add(2), *data.add(3)) };
     free(cx, read(cx, tick));
-    if !read_open(cx, open) {
+    let is_open = match read_open(cx, open) {
+        Ok(open) => open,
+        Err(e) => return e,
+    };
+    if !is_open {
         // The app followed (or closed it itself): the next `open` opens it.
         set(cx, state, c"closed", qjs::JS_FALSE);
         return qjs::JS_NULL;
@@ -1533,6 +1551,9 @@ unsafe extern "C" fn call_prop(
         return UNDEFINED;
     };
     let f = get(cx, props, &name);
+    if is_exception(f) {
+        return f;
+    }
     // SAFETY: an inline check.
     let r = if unsafe { qjs::JS_IsFunction(cx, f) } {
         let mut args = [arg(argc, argv, 0)];
@@ -1589,6 +1610,9 @@ unsafe extern "C" fn element_close(
     let n = reactive::peek_number(cx, tick).unwrap_or(0.0);
     reactive::set_signal(cx, tick, number(n + 1.0));
     let f = get(cx, props, c"onOpenChange");
+    if is_exception(f) {
+        return f;
+    }
     // SAFETY: an inline check.
     let r = if unsafe { qjs::JS_IsFunction(cx, f) } {
         let event = new_object(cx);
@@ -1873,6 +1897,74 @@ mod tests {
     };
 
     use crate::Host;
+
+    /// What reading a window's options or props throws reaches the app.
+    #[test]
+    fn throwing_window_options_reach_the_app() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { Window } from "nsh/desktop";
+
+            const boom = (key) => ({ get [key]() { throw new Error("boom"); } });
+            const throws = (name, run) => {
+                let caught = "nothing";
+                try { run(); } catch (e) { caught = e; }
+                if (caught?.message !== "boom") throw new Error(`${name}: ${String(caught)}`);
+            };
+            throws("open id", () => Window.open(() => null, boom("id")));
+            for (const key of ["open", "defaultOpen"]) {
+                const props = Object.defineProperty(boom(key), "id", { value: key });
+                throws(`<Window ${key}>`, () => mount(() => Window(props)));
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
+    /// What reading a `<Window>`'s handler throws is reported, as what the
+    /// handler throws is.
+    #[test]
+    fn a_throwing_window_handler_getter_is_reported() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut host = desktop_host();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        host.set_error_handler(Box::new(move |e| seen.borrow_mut().push(e.message.clone())));
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { Window } from "nsh/desktop";
+            mount(() => Window({
+                id: "popup",
+                get onBoundsChange() { throw new Error("bounds"); },
+                get onOpenChange() { throw new Error("open change"); },
+            }));
+            "#,
+        )
+        .unwrap();
+        let id = opened_window_id(&host, "popup");
+        for event in [
+            WindowEvent::State(Box::new(sample_state(800.0))),
+            WindowEvent::State(Box::new(sample_state(900.0))),
+            WindowEvent::Closed {
+                cause: WindowCloseCause::Escape,
+            },
+        ] {
+            host.dispatch_event(
+                id,
+                EventKind::Window,
+                &EventPayload::Window(Box::new(event)),
+            );
+            assert!(!host.has_exception());
+        }
+        let errors = errors.borrow();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("bounds"), "{errors:?}");
+        assert!(errors[1].contains("open change"), "{errors:?}");
+    }
 
     fn desktop_host() -> Host {
         let host = Host::new().unwrap();
