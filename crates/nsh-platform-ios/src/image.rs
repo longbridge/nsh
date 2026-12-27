@@ -22,6 +22,7 @@ use nsh_core::{
     image::{CacheHeaders, DiskCache, Fetched, Lookup, loader},
 };
 use nsh_platform_apple::{
+    http_store,
     image_source::{self, source_size},
     notifications::{ICON_PIXELS, IconLoaded},
 };
@@ -34,9 +35,9 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
-    NSCache, NSData, NSDataReadingOptions, NSError, NSHTTPURLResponse, NSMutableURLRequest,
-    NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest, NSURLResponse, NSURLSession,
-    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSCache, NSCachedURLResponse, NSData, NSDataReadingOptions, NSError, NSHTTPURLResponse,
+    NSMutableURLRequest, NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest, NSURLResponse,
+    NSURLSession, NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use objc2_image_io::{
@@ -297,6 +298,9 @@ pub(crate) enum Request {
     Pending,
 }
 
+/// The session remote images download in: the process's, or an embedded app's.
+pub(crate) type ImageSession = Box<dyn Fn() -> Retained<NSURLSession>>;
+
 pub(crate) struct ImageLoader {
     cache: Retained<NSCache<NSString, CachedImage>>,
     /// Encoded images fetched by `Image.prefetch` / `Image.getSize`, until
@@ -312,9 +316,15 @@ pub(crate) struct ImageLoader {
     files: std::sync::Arc<nsh_core::access::MediaFiles>,
     /// The disk cache remote images go through.
     disk: Option<DiskCache>,
+    session: ImageSession,
 }
 
 impl ImageLoader {
+    /// Downloads in `session` from now on, with its cookies.
+    pub(crate) fn download_with(&mut self, session: ImageSession) {
+        self.session = session;
+    }
+
     /// Where `asset:/` URIs resolve.
     pub(crate) fn asset_base(&self) -> Option<&AssetBase> {
         self.asset_base.as_ref()
@@ -347,6 +357,7 @@ impl ImageLoader {
             access,
             files,
             disk,
+            session: Box::new(NSURLSession::sharedSession),
         }
     }
 
@@ -522,6 +533,7 @@ impl ImageLoader {
                 None
             }
             Some(Source::Url(url)) => Some(crate::image::download(
+                &(self.session)(),
                 id,
                 &url,
                 uri.to_owned(),
@@ -602,6 +614,7 @@ impl ImageLoader {
             return;
         };
         let task = crate::image::download(
+            &(self.session)(),
             id,
             &url,
             uri.to_owned(),
@@ -1077,6 +1090,17 @@ define_class!(
     }
 
     unsafe impl NSURLSessionDataDelegate for ImageDownload {
+        #[unsafe(method(URLSession:dataTask:willCacheResponse:completionHandler:))]
+        fn will_cache_response(
+            &self,
+            session: &NSURLSession,
+            task: &NSURLSessionDataTask,
+            proposed: &NSCachedURLResponse,
+            completion: &block2::DynBlock<dyn Fn(*mut NSCachedURLResponse)>,
+        ) {
+            http_store::store_image(session, task, proposed, completion);
+        }
+
         #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
         fn did_receive_response(
             &self,
@@ -1157,10 +1181,12 @@ fn cache_headers(response: &NSHTTPURLResponse) -> CacheHeaders {
     CacheHeaders::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
-/// Downloads `url` with `headers` (a revalidation's conditions), through
+/// Downloads `url` in `session` with `headers` (a revalidation's conditions), through
 /// `cache` when there is one, reporting progress and then
 /// [`LoadEvent::Bytes`].
+#[allow(clippy::too_many_arguments)]
 fn download(
+    session: &NSURLSession,
     id: u64,
     url: &NSURL,
     uri: String,
@@ -1194,7 +1220,7 @@ fn download(
             &NSString::from_str(name),
         );
     }
-    let task = NSURLSession::sharedSession().dataTaskWithRequest(&request);
+    let task = session.dataTaskWithRequest(&request);
     // The task keeps its delegate until it completes.
     task.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     task.resume();

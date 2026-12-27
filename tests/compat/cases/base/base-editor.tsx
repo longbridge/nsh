@@ -270,7 +270,7 @@ export default function BaseEditor() {
           }}
           onInlineCompletionRequest={e => {
             inlined.set(`${e.id}`);
-            completer.presentInlineCompletion(e.id, "value");
+            completer.presentInlineCompletion(e.id, "value.name");
           }}
           style={{ flex: 1 }}
         />

@@ -189,7 +189,8 @@ fn gmt_name(offset: i32, long: bool) -> String {
 
 /// The name `style` writes a zone by: the abbreviation (`EST`) or long name
 /// (`Eastern Standard Time`) the locale writes where it has one, else the
-/// offset (`GMT+5:30`, `GMT+05:30`).
+/// offset (`GMT+5:30`, `GMT+05:30`). UTC is `UTC` but where its offset is
+/// asked for.
 fn zone_name(
     zone: Zone,
     offset: i32,
@@ -197,18 +198,16 @@ fn zone_name(
     long: Option<&str>,
     style: ZoneName,
 ) -> String {
-    if zone == Zone::Utc {
-        return "UTC".to_owned();
-    }
     match style {
+        ZoneName::ShortOffset => gmt_name(offset, false),
+        ZoneName::LongOffset => gmt_name(offset, true),
+        _ if zone == Zone::Utc => "UTC".to_owned(),
         ZoneName::Short | ZoneName::ShortGeneric | ZoneName::LongGeneric => abbr
             .filter(|a| !a.is_empty())
             .map_or_else(|| gmt_name(offset, false), str::to_owned),
         ZoneName::Long => long
             .filter(|name| !name.is_empty())
             .map_or_else(|| gmt_name(offset, true), str::to_owned),
-        ZoneName::ShortOffset => gmt_name(offset, false),
-        ZoneName::LongOffset => gmt_name(offset, true),
     }
 }
 

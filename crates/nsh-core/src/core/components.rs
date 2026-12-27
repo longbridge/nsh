@@ -943,6 +943,10 @@ pub(super) struct Expanded {
     pub(super) key: Option<SharedString>,
     /// A text's content and its raw text node.
     text: Option<(SharedString, NodeId)>,
+    /// The refs alone for a node with bindings: its
+    /// [`BoundNode`](super::views::BoundNode) has the props as they are now,
+    /// and a copy here would keep the first ones (an image's pixels) for as
+    /// long as the element is shown.
     attrs: Attrs,
     style: StyleRefinement,
     classes: Classes,
@@ -4715,7 +4719,16 @@ impl<M: TextEngine> Core<M> {
         inst.handlers.clear();
         self.clear_event_handlers(inst);
         inst.responders.clear();
-        let old = inst.root.take();
+        let mut old = inst.root.take();
+        // As its bindings left it.
+        if let Some(applied) = inst.bound.remove(&host)
+            && let Some(old) = &mut old
+        {
+            old.attrs = applied.attrs;
+            old.style = applied.style;
+            old.classes = applied.classes;
+            old.text = applied.text;
+        }
         let first = old.is_none();
         let old_place = std::mem::replace(&mut inst.children_at, Placement::None);
         // The root is the host itself.
@@ -4789,7 +4802,7 @@ impl<M: TextEngine> Core<M> {
             Self::keep_bound(
                 inst,
                 host,
-                &el.attrs,
+                &mut el.attrs,
                 &el.style,
                 classes.clone(),
                 text.clone(),
@@ -6970,7 +6983,7 @@ impl<M: TextEngine> Core<M> {
         );
         if let Some(value) = bound {
             let classes = classes.clone();
-            Self::keep_bound(inst, node, &el.attrs, &el.style, classes, None, value);
+            Self::keep_bound(inst, node, &mut el.attrs, &el.style, classes, None, value);
         }
         // Its events are the component's first (`component_event` finds it
         // by its host); the node stays JS's or the placing view's.
@@ -7277,7 +7290,7 @@ impl<M: TextEngine> Core<M> {
             Self::keep_bound(
                 inst,
                 id,
-                &el.attrs,
+                &mut el.attrs,
                 &el.style,
                 classes.clone(),
                 text.clone(),
@@ -10648,9 +10661,18 @@ impl<M: TextEngine> Core<M> {
                 if binding < crate::element::keys::FIRST_ID {
                     return false;
                 }
+                // Escape during a drag and drop cancels it; nothing hears
+                // it once the drag is over.
+                if binding == super::overlay::DRAG_ESCAPE_BINDING {
+                    if let Some(window) = self.drag.escape_window() {
+                        self.cancel_drag_in(window);
+                    }
+                    return true;
+                }
                 // Escape in a window showing an overlay listening to
-                // `onCancel`: that window's top one hears it.
-                // A drag and drop going on there is cancelled first.
+                // `onCancel`: that window's top one hears it. A drag that
+                // started there since the key was matched is cancelled
+                // first.
                 if let Some(window) = self.escape_window(binding) {
                     if !self.cancel_drag_in(window) {
                         self.overlay_cancel(window, false);
@@ -11192,7 +11214,7 @@ impl<M: TextEngine> Core<M> {
         let overlay = self.overlay_key_bindings();
         if keys.suspended > 0 {
             // A shortcut recorder has the focus: every key is its own,
-            // apart from a popup's Escape.
+            // apart from a popup's Escape and a drag's.
             return Arc::new(crate::keymap::Keymap::new(overlay));
         }
         if keys.list.is_empty() && overlay.is_empty() {
@@ -11206,9 +11228,9 @@ impl<M: TextEngine> Core<M> {
             keys.bindings(desktop, |owner| self.host_and_window_of_owner(owner))
         };
         drop(keys);
-        // The overlays' Escape ids, counting down from `u32::MAX` by window
-        // ([`super::overlay::escape_binding`]), stay above the views', which
-        // count up from 2^31.
+        // The Escape ids of a drag (`u32::MAX`) and of the overlays, counting
+        // down below it by window ([`super::overlay::escape_binding`]), stay
+        // above the views', which count up from 2^31.
         debug_assert!({
             let highest_view = views.iter().chain(&typed).map(|v| v.id).max();
             overlay.iter().all(|o| highest_view < Some(o.id))
@@ -11216,7 +11238,7 @@ impl<M: TextEngine> Core<M> {
         // JS's first, then the views', where the newest that may fire wins:
         // a focused component's keys win over the app's. Bindings
         // `OverFocused::Always` come after both, so they win over the components';
-        // the overlays' Escape (a popup closing) stays last.
+        // the overlays' Escape (a popup closing) and a drag's stay last.
         let js = self.components.js_keymap.bindings();
         let bindings = js
             .iter()

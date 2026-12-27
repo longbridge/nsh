@@ -458,6 +458,10 @@ impl<M: TextEngine> Core<M> {
             }
             return inserted || pretty_changed;
         }
+        if !cx.text.same_copy(&text) {
+            self.selected_texts_changed(key);
+        }
+        let cx = self.text_cx(layout);
         if !cx.text.metadata_eq(&text)
             && !inserted
             && cx.alignments == alignments

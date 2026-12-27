@@ -312,6 +312,11 @@ impl Host {
         }
     }
 
+    /// Whether the stop flag ([`Host::set_stop_flag`]) cut a script off.
+    pub fn cut_off(&self) -> bool {
+        self.budget.cut_off()
+    }
+
     /// Why the VM was stopped, if it was: it ran out of memory, or the app
     /// went over a quota. No JS runs after that; the views stay as they are.
     pub fn fatal(&self) -> Option<String> {
@@ -1978,9 +1983,18 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             // Contents come only where there are no paths (the Web, macOS file promises).
             obj.set("files", rquickjs::Array::new(cx.clone())?)?;
             obj.set("links", rquickjs::Array::new(cx.clone())?)?;
-            if let EventPayload::FileDropAt { page_position, .. } = payload {
-                obj.set("pagePosition", point_object(cx, *page_position)?)?;
-            }
+            let modifiers = match payload {
+                EventPayload::FileDropAt {
+                    page_position,
+                    modifiers,
+                    ..
+                } => {
+                    obj.set("pagePosition", point_object(cx, *page_position)?)?;
+                    *modifiers
+                }
+                _ => Default::default(),
+            };
+            obj.set("modifiers", modifiers_object(cx, &modifiers)?)?;
         }
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
@@ -2033,6 +2047,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             if let Some(at) = drop.page_position {
                 obj.set("pagePosition", point_object(cx, at)?)?;
             }
+            obj.set("modifiers", modifiers_object(cx, &drop.modifiers)?)?;
         }
         EventPayload::TextDrop(drop) => {
             obj.set("text", drop.text.as_str())?;
@@ -3680,6 +3695,44 @@ const report = (v) => text(String(v));
     }
 
     #[test]
+    fn file_drops_say_the_modifier_keys_held_as_they_were_let_go() {
+        let host = Host::new().unwrap();
+        let alt = nsh_core::keymap::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let uris = vec!["file:///tmp/a.txt".to_owned()];
+        let page_position = nsh_core::geometry::point(nsh_core::Points(3.0), nsh_core::Points(4.0));
+        let contents = nsh_core::FileContents::new(Vec::new(), Vec::new(), Some(page_position))
+            .with_uris(uris.clone());
+        let payloads = [
+            (EventPayload::FileDrop(uris.clone()), false),
+            (
+                EventPayload::FileDropAt {
+                    uris,
+                    page_position,
+                    modifiers: alt,
+                },
+                true,
+            ),
+            (
+                EventPayload::FileContents(Box::new(contents.clone().with_modifiers(alt))),
+                true,
+            ),
+            (EventPayload::FileContents(Box::new(contents)), false),
+        ];
+        host.cx.with(|cx| {
+            for (payload, expected) in payloads {
+                let value = payload_object(&cx, &payload).unwrap();
+                let held: rquickjs::Object<'_> =
+                    value.as_object().unwrap().get("modifiers").unwrap();
+                assert_eq!(held.get::<_, bool>("alt").unwrap(), expected, "{payload:?}");
+                assert!(!held.get::<_, bool>("control").unwrap());
+            }
+        });
+    }
+
+    #[test]
     fn file_contents_payload_delivers_local_uris_and_web_links() {
         let host = Host::new().unwrap();
         let uris = vec!["file:///tmp/notes.txt".to_owned()];
@@ -4616,6 +4669,29 @@ const report = (v) => text(String(v));
         assert_eq!(
             reported(&host),
             ["05:30 GMT+05:30", "05:30 GMT+05:30", "05:30 GMT+5:30",]
+        );
+    }
+
+    /// UTC's offset is written as another zone's at that offset is, and its
+    /// other names stay `UTC`.
+    #[test]
+    fn utcs_offset_is_written_as_an_offset() {
+        let host = host_with_zones(&["America/New_York"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const zone of ["UTC", "Etc/GMT", "+00:00"])
+                report(["shortOffset", "longOffset", "short", "long"]
+                    .map(style => time(zone, style).format(0)).join());
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "00:00 GMT,00:00 GMT,00:00 UTC,00:00 UTC",
+                "00:00 GMT,00:00 GMT,00:00 UTC,00:00 UTC",
+                "00:00 GMT,00:00 GMT,00:00 GMT,00:00 GMT",
+            ]
         );
     }
 

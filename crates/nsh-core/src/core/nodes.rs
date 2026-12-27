@@ -515,6 +515,7 @@ impl<M: TextEngine> Core<M> {
         }
         node.kind = kind;
         node.scroll = fresh.scroll;
+        node.prop_bits &= !prop_bit::OWN_SMOOTH_WHEEL;
         node.list = fresh.list;
         node.input = fresh.input;
         node.root = fresh.root;
