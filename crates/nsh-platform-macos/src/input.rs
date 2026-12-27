@@ -4577,6 +4577,14 @@ fn wheel_event(
         WheelStep::Continue
     };
     let moved = dx != 0.0 || dy != 0.0;
+    if moved
+        && input
+            .wheel_listener
+            .borrow_mut()
+            .retarget(step, point(Points(x), Points(y)))
+    {
+        input.latch.borrow_mut().take();
+    }
     // A momentum view counts while its glide can still be going on: one
     // left behind by fingers that stopped before lifting must not keep
     // later mouse notches from reaching a listener.
@@ -5688,6 +5696,63 @@ mod tests {
         DETACHED_VIEWS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Two lists side by side, the wheel turning without a pause: over the
+    /// right one, a shake of the hand, then over the left one.
+    #[test]
+    fn a_notch_goes_where_the_pointer_moved() {
+        use nsh_core::{Bounds, MountItem, Points, Size, ViewKind};
+        use nsh_engine::Environment;
+        use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
+
+        let _guard = detached_views_lock();
+        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let rect = |x, w| {
+            Bounds::new(
+                point(Points(x), Points(0.0)),
+                Size::new(Points(w), Points(200.0)),
+            )
+        };
+        surface.root.state_mut().frame = rect(0.0, 600.0);
+        surface.root.place();
+        for (id, x) in [(10, 0.0), (20, 300.0)] {
+            for item in [
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: rect(x, 300.0),
+                },
+                MountItem::ScrollContent {
+                    id,
+                    size: Size::new(Points(300.0), Points(2000.0)),
+                },
+            ] {
+                surface.mounter.borrow_mut().apply(&surface, &item);
+            }
+        }
+        let cg = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 1, -1, 0, 0)
+            .expect("wheel CGEvent");
+        let notch = NSEvent::eventWithCGEvent(&cg).expect("wheel NSEvent");
+        let turned = |x: f32, time: f64| {
+            scroll_event(&surface, &notch, x, 100.0, time);
+            let latch = surface.input.latch.borrow();
+            latch.as_ref().map(|(view, ..)| view.id())
+        };
+        assert_eq!(turned(450.0, 1000.0), Some(20));
+        assert_eq!(turned(445.0, 1050.0), Some(20));
+        assert_eq!(turned(150.0, 1100.0), Some(10));
+        assert_eq!(turned(150.0, 1150.0), Some(10));
     }
 
     fn momentum_revisit_fixture() -> (Rc<Surface>, NshView, NshView) {

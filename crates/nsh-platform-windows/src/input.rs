@@ -2067,6 +2067,15 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
         precise: event.precise,
         time,
     };
+    if input
+        .wheel_listener
+        .borrow_mut()
+        .retarget(step, point(Points(x), Points(y)))
+    {
+        input.latch.borrow_mut().take();
+        // A high-resolution wheel otherwise keeps going until it pauses.
+        wheel_input(surface, x, y, 0.0, 0.0, time, WheelInput::Stop);
+    }
     let root = surface.input_root();
     let scrolling = wheel_latched_in(input, &root, horizontal, time);
     let routed = input.wheel_listener.borrow_mut().route(
