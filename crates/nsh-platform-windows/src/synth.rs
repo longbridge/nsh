@@ -112,18 +112,18 @@ pub(crate) fn pointer_clicks(
 
 /// The window of another module that has the keyboard focus (a web view's
 /// page), if any. In a background app a page keeps it when the focus goes
-/// to a view of another app window ([`crate::window::run_in_background`]):
+/// to a view of another window ([`crate::window::run_in_background`]):
 /// the keys are for the window of the input root, not for that page.
 pub(crate) fn focused_child(surface: &Surface) -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::UI::{Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::IsChild};
     // SAFETY: a plain query.
     let focus = unsafe { GetFocus() };
-    if crate::window::in_background()
-        && let Some(window) = crate::app_window::hwnd_of(surface, surface.input_root().id())
+    if crate::window::in_background() {
+        let window = crate::app_window::hwnd_showing(surface, &surface.input_root());
         // SAFETY: a plain query.
-        && !unsafe { IsChild(window, focus) }.as_bool()
-    {
-        return None;
+        if !unsafe { IsChild(window, focus) }.as_bool() {
+            return None;
+        }
     }
     // The app's own windows (the host's and those it opens) take keys
     // through their input root ([`crate::agent`]'s focused window).

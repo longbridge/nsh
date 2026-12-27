@@ -4909,6 +4909,9 @@ pub(crate) mod tests {
                 let _eight = enter(surface, 8);
                 assert_eq!(crate::synth::focused_child(surface), None);
             }
+            // The main window's control too.
+            assert_eq!(surface.input_root().id(), nsh_core::ROOT_ID);
+            assert_eq!(crate::synth::focused_child(surface), None);
             close_all(surface);
             // SAFETY: destroying the test app host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
