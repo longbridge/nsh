@@ -729,7 +729,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
             if (rightToLeft(text, start, end)) return null;
             int baseline = layout.getLineBaseline(line);
             float x = drawing.getPrimaryHorizontal(start);
-            float edge = 0;
+            float prefixX = x;
             for (int at = start; at < end; ) {
                 int next = spanned == null ? end
                         : spanned.nextSpanTransition(at, end, android.text.style.MetricAffectingSpan.class);
@@ -740,16 +740,30 @@ final class TextBox extends android.view.ViewGroup implements Node {
                         span.updateMeasureState(tp);
                     }
                 }
-                // On Android 15+ SameLines draws without the outer half-spacings. getTextBounds measures
-                // a run in isolation. Allow for either sign of that shift, including at the next run's origin.
-                if (android.os.Build.VERSION.SDK_INT >= 35 && !(chars instanceof PrecomputedText)) {
-                    edge = Math.max(edge, (float) Math.ceil(Math.abs(tp.getLetterSpacing() * tp.getTextSize()) / 2));
-                }
                 tp.getTextBounds(text, at, next, INK);
                 if (!INK.isEmpty()) {
                     float y = baseline + tp.baselineShift;
-                    left = Math.min(left, x + INK.left - edge);
-                    right = Math.max(right, x + INK.right + edge);
+                    float l = Math.min(x, prefixX) + INK.left;
+                    float r = Math.max(x, prefixX) + INK.right;
+                    if (at == start && android.os.Build.VERSION.SDK_INT >= 35 && !(chars instanceof PrecomputedText)) {
+                        // SameLines drops the leading half-space. Only the first run's glyphs shift relative
+                        // to their own origin; trimming the other end changes the advance, not the ink.
+                        float half = tp.getLetterSpacing() * tp.getTextSize() / 2;
+                        if (half > 0) {
+                            float shifted = l - half;
+                            // getTextBounds rounds out *before* the shift. Resolve a doubtful left edge in
+                            // float, only for a single line (the layout bounds combine all lines).
+                            if (shifted + contentX < 0 && l + contentX >= 0 && drawing.getLineCount() == 1) {
+                                android.graphics.RectF bounds = drawing.computeDrawingBoundingBox();
+                                if (!bounds.isEmpty()) shifted = x + bounds.left;
+                            }
+                            l = Math.min(l, shifted);
+                        } else {
+                            r -= half;
+                        }
+                    }
+                    left = Math.min(left, l);
+                    right = Math.max(right, r);
                     top = Math.min(top, y + INK.top);
                     bottom = Math.max(bottom, y + INK.bottom);
                 }
@@ -758,11 +772,20 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (next < end) {
                     if (chars instanceof PrecomputedText) {
                         x += ((PrecomputedText) chars).getWidth(at, next);
+                        prefixX = x;
                     } else {
                         if (android.os.Build.VERSION.SDK_INT >= 35 && at == start) {
                             tp.setFlags(tp.getFlags() | android.graphics.Paint.TEXT_RUN_FLAG_LEFT_EDGE);
                         }
-                        x += tp.getRunAdvance(chars, at, next, at, next, false, next);
+                        float advance = tp.getRunAdvance(chars, at, next, at, next, false, next);
+                        // A horizontal query at the next boundary treats this run as the end of a prefix.
+                        // Keep that bound too, without asking TextLine to walk the whole prefix again.
+                        prefixX = x + advance;
+                        if (android.os.Build.VERSION.SDK_INT >= 35 && tp.getLetterSpacing() != 0) {
+                            tp.setFlags(tp.getFlags() | android.graphics.Paint.TEXT_RUN_FLAG_RIGHT_EDGE);
+                            prefixX = x + tp.getRunAdvance(chars, at, next, at, next, false, next);
+                        }
+                        x += advance;
                     }
                 }
                 at = next;

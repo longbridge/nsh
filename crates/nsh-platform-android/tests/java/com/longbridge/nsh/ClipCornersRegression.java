@@ -96,13 +96,14 @@ public final class ClipCornersRegression extends Instrumentation {
         window.layout(0, 0, 480, 800);
         list.layout(0, 0, 400, 600);
         row.layout(0, 0, 360, 80);
-        price.layout(0, 0, 280, 80);
         tick.layout(300, 20, 320, 40);
         row.addView(price);
         row.addView(tick);
         list.addView(row);
         window.addView(list);
-        for (Layout label : new Layout[] {price(0), price(4), price(-4)}) {
+        for (Layout label : new Layout[] {price(0), price(4), price(-4), price(4.2f),
+                label("AV", 42, 4.2f, 2), label("abc abc ", 42, -4, 4, 8)}) {
+            price.layout(0, 0, 280, 80);
             price.setLayout(label, 8, 8, 260, 64);
             tick.setTranslationX(tick.getTranslationX() + 1);
             require(price.drawsInside() && row.getClipChildren() && list.getClipChildren() && window.getClipChildren(),
@@ -121,9 +122,22 @@ public final class ClipCornersRegression extends Instrumentation {
                     last = Math.max(last, x);
                 }
             }
-            require(first < last, "no price drawn");
+            require(first > 0 && first < last && last < image.getWidth() - 1, "expected ink with a clear margin");
+            if (android.os.Build.VERSION.SDK_INT >= 35) {
+                // Keep the bitmap's margin out of the test box. Negative tracking can put real ink past
+                // the advance; in that case clipping would be wrong even though the label is one line.
+                int width = (int) Math.ceil(label.getLineWidth(0));
+                boolean fits = first >= 8 && last < 8 + width;
+                price.layout(0, 0, width, 80);
+                price.setLayout(label, 0, 8, width, 64);
+                tick.setTranslationX(tick.getTranslationX() + 1);
+                require(price.drawsInside() == fits && row.getClipChildren() == fits
+                                && list.getClipChildren() == fits && window.getClipChildren() == fits,
+                        label.getText() + ": ink " + (first - 8) + ".." + (last - 8) + " in " + width
+                                + "px, clipping=" + row.getClipChildren());
+            }
             for (int shift : new int[] {-first - 1, price.getWidth() - last}) {
-                price.setLayout(label, 8 + shift, 8, 260, 64);
+                price.setLayout(label, 8 + shift, 8, price.getWidth(), 64);
                 require(!price.drawsInside() && !row.getClipChildren() && !list.getClipChildren() && !window.getClipChildren(),
                         "the price would clip at offset " + shift);
             }
@@ -132,18 +146,22 @@ public final class ClipCornersRegression extends Instrumentation {
 
     private static Layout price(float spacing) {
         String text = "189.84 +1.25%";
-        int[] ends = spacing == 0 ? new int[] {7, text.length()} : new int[] {3, 7, text.length()};
+        return spacing == 0 ? label(text, 18, 0, 7, text.length()) : label(text, 18, spacing, 3, 7, text.length());
+    }
+
+    private static Layout label(String text, int size, float spacing, int... ends) {
+        boolean mixed = ends.length == 3;
         int[] runs = new int[12 * ends.length];
         float[] metrics = new float[9 * ends.length];
         for (int i = 0; i < ends.length; i++) {
             int[] run = {i == 0 ? 0 : ends[i - 1], ends[i], 400, 0, i == 0 ? 0xff222222 : 0xff008844,
                     0, -1, -1, 0, 0, 0, -1};
             System.arraycopy(run, 0, runs, i * 12, 12);
-            metrics[i * 9] = spacing != 0 && i == 1 ? 24 : 18;
+            metrics[i * 9] = mixed && i == 1 ? 24 : size;
+            metrics[i * 9 + 2] = mixed && i > 0 ? 0 : spacing;
         }
-        metrics[2] = spacing;
         Object prepared = TextLayouts.prepare(text, runs, metrics, new String[0], TextLayouts.ALIGN_LEFT,
-                0, 0, 1, 0, 0, 0, 0, 0, new float[0], null, 400, false, 18, 0);
+                0, 0, 1, 0, 0, 0, 0, 0, new float[0], null, 400, false, size, 0);
         return (Layout) TextLayouts.layout(prepared, 260, 64);
     }
 
