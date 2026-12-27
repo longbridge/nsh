@@ -1,7 +1,7 @@
 use std::{cell::RefCell, sync::Arc};
 
 use nsh_core::{
-    AttributedText, Bounds, Points, TextLayout, TextLink,
+    AttributedText, Bounds, LinkMenu, Points, TextLayout, TextLink,
     transition::{Recolor, TextColor},
 };
 use nsh_platform_apple::core_text::{
@@ -938,7 +938,7 @@ impl TextView {
             .text
             .borrow()
             .as_ref()
-            .is_some_and(|t| t.link_hrefs.iter().any(|h| h.menu.is_some()))
+            .is_some_and(|t| t.link_menu.is_some())
     }
 
     /// The innermost link span with a non-blank `href` and touch link menu
@@ -947,11 +947,9 @@ impl TextView {
     pub(crate) fn link_with_menu_at(
         &self,
         point: CGPoint,
-    ) -> Option<(TextLink, Arc<str>, nsh_core::LinkMenu, Arc<AttributedText>)> {
+    ) -> Option<(TextLink, Arc<str>, LinkMenu, Arc<AttributedText>)> {
         let text = self.ivars().text.borrow().clone()?;
-        if text.links.is_empty() || text.link_hrefs.is_empty() {
-            return None;
-        }
+        let menu = text.link_menu.as_deref()?;
         let layout = self.ivars().layout.borrow();
         let (layout, content) = layout.as_ref()?;
         let layout = layout.downcast::<CoreTextLayout>()?;
@@ -964,7 +962,7 @@ impl TextView {
             text.link_hrefs
                 .iter()
                 .find(|h| h.link as usize == link_index)
-                .filter(|h| !h.href.trim().is_empty() && h.menu.is_some())
+                .filter(|h| !menu.without.contains(&h.link) && !h.href.trim().is_empty())
         };
         let (i, link) = text
             .links
@@ -972,9 +970,8 @@ impl TextView {
             .enumerate()
             .filter(|(i, l)| index >= l.start && index < l.end && entry_for(*i).is_some())
             .min_by_key(|(_, l)| l.end - l.start)?;
-        let entry = entry_for(i)?;
-        let menu = entry.menu.as_deref()?.clone();
-        Some((*link, entry.href.clone(), menu, text))
+        let href = entry_for(i)?.href.clone();
+        Some((*link, href, menu.clone(), text))
     }
 
     fn has_text(&self) -> bool {

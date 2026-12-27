@@ -5126,11 +5126,21 @@ impl MobileApp {
                 .enumerate()
                 .find(|(_, l)| l.start <= pos && pos < l.end)
             {
-                return text
-                    .link_hrefs
-                    .iter()
-                    .find(|h| h.link as usize == i)
-                    .and_then(|h| h.menu.as_deref().cloned());
+                let href = text.link_hrefs.iter().find(|h| h.link as usize == i)?;
+                let mut menu = nsh_core::LinkMenu::clone(text.link_menu.as_deref()?);
+                if menu.without.contains(&href.link) {
+                    return None;
+                }
+                // The items this link shows, as the platform filters them.
+                menu.without.clear();
+                menu.items = menu.items.map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| nsh_base::text_view::link_menu_shows(item, &href.href))
+                        .cloned()
+                        .collect()
+                });
+                return Some(menu);
             }
         }
         None
@@ -5433,24 +5443,22 @@ fn mobile_link_menu_custom_items_schemes_empty_and_selection_boundaries() {
     }
 
     // iOS: filtered items attach directly to matching link spans only; copy & non-matching schemes
-    // are excluded; clearing contextMenu=[] resets LinkHref.menu to None.
+    // are excluded; clearing contextMenu=[] resets the link menu to None.
     let mut ios = start_mobile_text_view::<MobileFilteredMenu>(Os::Ios);
     ios.app.wait_for("web link").unwrap();
     assert_eq!(ios.live_menu_count(), 0);
     let web_menu = ios
         .text_link_menu("web link")
         .expect("matching https link carries filtered menu");
+    let shown: Vec<_> = web_menu
+        .items
+        .iter()
+        .flat_map(|items| items.iter())
+        .map(|item| (&*item.id, &*item.label))
+        .collect();
     assert_eq!(
-        web_menu.items.as_deref(),
-        Some(
-            &[
-                (
-                    Arc::<str>::from("copyLink"),
-                    Arc::<str>::from("Copy Web URL")
-                ),
-                (Arc::<str>::from("openWeb"), Arc::<str>::from("Open Web")),
-            ][..]
-        )
+        shown,
+        [("copyLink", "Copy Web URL"), ("openWeb", "Open Web")]
     );
     assert_eq!(
         ios.text_link_menu("mail link"),
@@ -5468,7 +5476,14 @@ fn mobile_link_menu_custom_items_schemes_empty_and_selection_boundaries() {
     assert_eq!(
         ios.text_link_menu("web link"),
         None,
-        "clearing contextMenu=[] on iOS must clear LinkHref.menu"
+        "clearing contextMenu=[] on iOS must clear the link menu"
+    );
+    assert!(
+        ios.seen.lock().unwrap().texts.values().any(|t| t
+            .link_hrefs
+            .iter()
+            .any(|h| &*h.href == "https://example.com/a")),
+        "a link that lost its menu must keep where it goes"
     );
 }
 
@@ -5950,7 +5965,7 @@ fn mobile_link_menu_mounts_zero_components_and_survives_open_recycle() {
     android.dismiss_popup();
     assert!(android.popup_labels().is_empty());
 
-    // iOS: zero context-menu components throughout; LinkHref.menu tracks scheme/menu changes;
+    // iOS: zero context-menu components throughout; the link menu tracks scheme/menu changes;
     // owning TextView root still receives select events after a link-free document recycle.
     let mut ios = start_mobile_text_view::<DynamicMobileLinkMenu>(Os::Ios);
     ios.app
@@ -5967,7 +5982,7 @@ fn mobile_link_menu_mounts_zero_components_and_survives_open_recycle() {
     assert_eq!(
         ios.text_link_menu("Ada"),
         None,
-        "mailto link with https-only linkSchemes must clear LinkHref.menu"
+        "mailto link with https-only linkSchemes must clear the link menu"
     );
 
     ios.app.press("add https link").unwrap();
@@ -6094,7 +6109,7 @@ fn mobile_link_menu_ios_annotated_code_block_and_standalone_link_isolation() {
     assert_eq!(
         ios.text_link_menu("docs"),
         None,
-        "clearing contextMenu=[] on annotated CodeBlock must clear LinkHref.menu"
+        "clearing contextMenu=[] on annotated CodeBlock must clear the link menu"
     );
 
     let mut ios_fallback = start_mobile_text_view::<AnnotatedCodeLinkAndStandaloneLink>(Os::Ios);
@@ -6105,6 +6120,6 @@ fn mobile_link_menu_ios_annotated_code_block_and_standalone_link_isolation() {
     assert_eq!(
         ios_fallback.text_link_menu("docs"),
         None,
-        "mismatched CodeBlock annotation falling back to plain code must clear LinkHref.menu"
+        "mismatched CodeBlock annotation falling back to plain code must clear the link menu"
     );
 }

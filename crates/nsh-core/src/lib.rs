@@ -175,6 +175,8 @@ pub use drag::{CanDrop, DragEvent, DragValue};
 #[doc(hidden)]
 pub use image::header as image_header;
 pub use ops::{Template, TemplateProp};
+#[doc(hidden)]
+pub use props::{LinkMenu, LinkMenuItem};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;
@@ -253,5 +255,3 @@ pub use crate::{
         Decomposed, MAX_TRANSFORMS, Matrix, Transform, TransformKind, TransformOp, translation,
     },
 };
-#[doc(hidden)]
-pub use props::{LinkMenu, LinkMenuItem};

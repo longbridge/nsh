@@ -1812,11 +1812,35 @@ pub fn __touch_popup_menu_at(items: Vec<MenuItem>, at: Point<Points>) -> Answer<
     popup(items, Some(at), true)
 }
 
-/// Internal: registers an iOS `TextView` link menu selection handler scoped to
-/// `owner`, returning the menu id that `EventKind::Menu` on `ROOT_ID` dispatches
-/// to (`{ id, item, url }`).
+/// Internal: the registration of an iOS `TextView`'s link menu handler
+/// ([`__register_link_menu`]), which ends when this goes.
 #[doc(hidden)]
-pub fn __register_link_menu(owner: Owner, on_select: impl Fn(&str, &str) + 'static) -> u32 {
+pub struct LinkMenuRegistration {
+    id: u32,
+    menus: std::rc::Weak<std::cell::RefCell<super::menus::ViewMenus>>,
+}
+
+impl LinkMenuRegistration {
+    /// The menu id that `EventKind::Menu` on `ROOT_ID` dispatches to
+    /// (`{ id, item, url }`).
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+}
+
+impl Drop for LinkMenuRegistration {
+    fn drop(&mut self) {
+        if let Some(menus) = self.menus.upgrade() {
+            let handler = menus.borrow_mut().link_menus.remove(&self.id);
+            drop(handler);
+        }
+    }
+}
+
+/// Internal: registers an iOS `TextView`'s link menu selection handler for as
+/// long as the registration is kept.
+#[doc(hidden)]
+pub fn __register_link_menu(on_select: impl Fn(&str, &str) + 'static) -> LinkMenuRegistration {
     let menus = super::view_menus();
     let id = {
         let mut m = menus.borrow_mut();
@@ -1824,15 +1848,10 @@ pub fn __register_link_menu(owner: Owner, on_select: impl Fn(&str, &str) + 'stat
         m.link_menus.insert(id, Rc::new(on_select));
         id
     };
-    let weak = Rc::downgrade(&menus);
-    owner.run(|| {
-        cleanup(move || {
-            if let Some(menus) = weak.upgrade() {
-                menus.borrow_mut().link_menus.remove(&id);
-            }
-        });
-    });
-    id
+    LinkMenuRegistration {
+        id,
+        menus: Rc::downgrade(&menus),
+    }
 }
 
 fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>, allow_android: bool) -> Answer<()> {

@@ -424,6 +424,13 @@ pub struct AttributedText {
     /// not yet a stable part of the core's API.
     #[doc(hidden)]
     pub link_hrefs: Vec<LinkHref>,
+    /// The touch menu of the text's links, which are all of one `TextView`
+    /// (those without it: `LinkMenu::without`). Only on iOS, `None` when no
+    /// link has it. One shared pointer, as a text is made and copied many
+    /// times before it shows.
+    /// Hidden: internal to `nsh-base`'s `TextView` and the iOS platform.
+    #[doc(hidden)]
+    pub link_menu: Option<Arc<crate::props::LinkMenu>>,
     /// Nested `<Text>` spans with a `testID` (they may nest). Platforms
     /// draw nothing from them. Tests name a span by its id.
     pub test_ids: Vec<SpanTestId>,
@@ -804,9 +811,6 @@ pub struct LinkHref {
     pub link: u32,
     /// Its span's `href`: a URL or a path of the app's, as a `Link`'s.
     pub href: Arc<str>,
-    /// Internal: touch link context menu metadata for iOS's root link menu.
-    #[doc(hidden)]
-    pub menu: Option<Arc<crate::props::LinkMenu>>,
 }
 
 impl LinkHref {
@@ -815,14 +819,7 @@ impl LinkHref {
         Self {
             link,
             href: href.into(),
-            menu: None,
         }
-    }
-
-    /// Attaches touch link context menu metadata to this link entry.
-    pub(crate) fn with_menu(mut self, menu: Option<Arc<crate::props::LinkMenu>>) -> Self {
-        self.menu = menu;
-        self
     }
 }
 
@@ -1423,6 +1420,7 @@ impl AttributedText {
             test_ids: _,
             copy_texts: _,
             link_hrefs: _,
+            link_menu: _,
         } = self;
         text == &other.text
             && self.paragraph_strut_layout_eq(other)
@@ -1485,6 +1483,7 @@ impl AttributedText {
         self.test_ids == other.test_ids
             && self.copy_texts == other.copy_texts
             && self.link_hrefs == other.link_hrefs
+            && self.link_menu == other.link_menu
     }
 
     /// Takes `other`'s metadata ([`Self::metadata_eq`]), keeping what is
@@ -1493,6 +1492,7 @@ impl AttributedText {
         self.test_ids = other.test_ids.clone();
         self.copy_texts = other.copy_texts.clone();
         self.link_hrefs = other.link_hrefs.clone();
+        self.link_menu = other.link_menu.clone();
     }
 
     /// Equality of the content the platform draws, excluding metadata (test
@@ -1519,6 +1519,7 @@ impl AttributedText {
             test_ids: _,
             copy_texts: _,
             link_hrefs: _,
+            link_menu: _,
         } = self;
         text == &other.text
             && spans == &other.spans

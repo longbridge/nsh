@@ -3287,9 +3287,12 @@ mod tests {
 
     #[test]
     fn encodes_desktop_popup_menu_and_close() {
-        use nsh_core::desktop::{DesktopCommand, MenuAction, MenuItem};
-        use nsh_core::{EventKind, Point, Points};
         use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, Point, Points,
+            desktop::{DesktopCommand, MenuAction, MenuItem},
+        };
 
         assert_eq!(kind_from(50), Some(EventKind::Menu));
 

@@ -652,9 +652,17 @@ pub struct ScrollEdgeElement {
     pub edge: ScrollEdge,
 }
 
-/// Internal `(id, label)` entry inside [`LinkMenu`].
+/// Internal: an item of a [`LinkMenu`].
 #[doc(hidden)]
-pub type LinkMenuItem = (Arc<str>, Arc<str>);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkMenuItem {
+    /// Which it is, as `TextView`'s `contextMenu` names it.
+    pub id: Arc<str>,
+    /// What it shows.
+    pub label: Arc<str>,
+    /// Restricts it to links with one of these schemes (`linkSchemes`).
+    pub schemes: Option<Arc<[Arc<str>]>>,
+}
 
 /// Internal: touch link context menu metadata carried on a `TextView` link
 /// (inline span or linked image) for iOS's root `UIContextMenuInteraction`.
@@ -665,9 +673,14 @@ pub struct LinkMenu {
     /// `ROOT_ID` with `{ id, item, url }`), surviving document edits/recycles
     /// while the menu is open.
     pub owner: u32,
-    /// Filtered `(id, label)` entries for this link, or `None` for the default
-    /// Open Link / Copy Link entries.
+    /// The `TextView`'s items, the same for all its links (which of them a
+    /// link shows, its URL decides when the menu opens), or `None` for the
+    /// default Open Link / Copy Link entries.
     pub items: Option<Arc<[LinkMenuItem]>>,
+    /// In [`AttributedText::link_menu`](crate::text::AttributedText::link_menu):
+    /// the text's links (their index in `links`) that go somewhere but do not
+    /// have the menu.
+    pub without: Vec<u32>,
 }
 
 impl ViewProps {

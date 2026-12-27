@@ -41,6 +41,7 @@ fn existing_attachment_literals_and_engines_remain_compatible() {
         shadow: None,
         links: Vec::new(),
         link_hrefs: Vec::new(),
+        link_menu: None,
         test_ids: Vec::new(),
         copy_texts: Vec::new(),
         writing_direction: None,

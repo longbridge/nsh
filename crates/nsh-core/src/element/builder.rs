@@ -2728,11 +2728,12 @@ pub trait Interactive: Element {
         self
     }
 
-    /// Internal: attaches touch link context menu metadata ([`Prop::LinkMenu`])
-    /// to a `TextView` link for iOS's root `UIContextMenuInteraction`.
+    /// Internal: [`Self::__link_href`] of a `TextView` link with a touch
+    /// context menu, for iOS's root `UIContextMenuInteraction`
+    /// ([`Prop::LinkMenu`]).
     #[doc(hidden)]
-    fn __link_menu(mut self, menu: Option<std::sync::Arc<crate::props::LinkMenu>>) -> Self {
-        super::host::set(self.node(), Prop::LinkMenu(menu));
+    fn __link_menu(mut self, href: SharedString, menu: Arc<crate::props::LinkMenu>) -> Self {
+        super::host::set(self.node(), Prop::LinkMenu(Some((href.to_arc(), menu))));
         self
     }
 

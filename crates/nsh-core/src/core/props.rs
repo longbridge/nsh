@@ -2010,8 +2010,9 @@ impl<M: TextEngine> Core<M> {
             Prop::Href(value) => {
                 let value = value.filter(|href| !href.is_empty());
                 let props = node.props.get_or_insert_default();
-                if props.href != value {
+                if props.href != value || props.link_menu.is_some() {
                     props.href = value;
+                    props.link_menu = None;
                     flags |= dirty::VIEW_PROPS;
                     // A span's is recorded in its block's text (`link_hrefs`).
                     if node.kind == Kind::Text && node.inline {
@@ -2020,16 +2021,14 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::LinkMenu(value) => {
+                let (href, menu) = value.unzip();
+                let href = href.filter(|href| !href.is_empty());
                 let props = node.props.get_or_insert_default();
-                let same = match (&props.link_menu, &value) {
-                    (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a == b,
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !same {
-                    props.link_menu = value;
+                if props.href != href || props.link_menu != menu {
+                    props.href = href;
+                    props.link_menu = menu;
                     // Inline spans carry link menus inside their block's
-                    // `AttributedText::link_hrefs` rather than as mounted views.
+                    // `AttributedText::link_menu` rather than as mounted views.
                     if node.kind == Kind::Text && node.inline {
                         rebuild_span = true;
                     } else {

@@ -1180,7 +1180,7 @@ fn find_link_at(
         if let Some(tv) = view.downcast_ref::<TextView>() {
             let pt = scope.convertPoint_toView(location, Some(tv));
             if let Some((link, href, menu, text)) = tv.link_with_menu_at(pt) {
-                let entries = link_entries(&menu);
+                let entries = link_entries(&menu, &href);
                 if entries.is_empty() {
                     return None;
                 }
@@ -1202,7 +1202,7 @@ fn find_link_at(
         } else if let Some(nv) = view.downcast_ref::<NshView>()
             && let Some((href, menu)) = nv.link_menu()
         {
-            let entries = link_entries(&menu);
+            let entries = link_entries(&menu, &href);
             if entries.is_empty() {
                 return None;
             }
@@ -1260,7 +1260,8 @@ fn link_target_at(scope: &UIView, location: CGPoint, include_scope: bool) -> Lin
     LinkTarget::Miss
 }
 
-fn link_entries(menu: &LinkMenu) -> Vec<Entry> {
+/// What `menu` shows for a link to `url`.
+fn link_entries(menu: &LinkMenu, url: &str) -> Vec<Entry> {
     match &menu.items {
         None => vec![
             Entry::action("openLink".to_owned(), "Open Link".to_owned()),
@@ -1268,7 +1269,8 @@ fn link_entries(menu: &LinkMenu) -> Vec<Entry> {
         ],
         Some(items) => items
             .iter()
-            .map(|(id, label)| Entry::action(id.to_string(), label.to_string()))
+            .filter(|item| nsh_base::text_view::link_menu_shows(item, url))
+            .map(|item| Entry::action(item.id.to_string(), item.label.to_string()))
             .collect(),
     }
 }
@@ -1299,7 +1301,7 @@ fn link_rects_path(rects: &[CGRect]) -> Option<Retained<UIBezierPath>> {
 mod tests {
     use std::sync::Arc;
 
-    use nsh_core::LinkMenu;
+    use nsh_core::{LinkMenu, LinkMenuItem};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
     use super::{Ending, contains, link_entries};
@@ -1337,9 +1339,10 @@ mod tests {
         let default_menu = LinkMenu {
             owner: 42,
             items: None,
+            without: Vec::new(),
         };
         assert_eq!(
-            link_entries(&default_menu),
+            link_entries(&default_menu, "https://example.com"),
             vec![
                 Entry::action("openLink".to_owned(), "Open Link".to_owned()),
                 Entry::action("copyLink".to_owned(), "Copy Link".to_owned()),
@@ -1348,11 +1351,30 @@ mod tests {
 
         let custom_menu = LinkMenu {
             owner: 42,
-            items: Some(Arc::from([(Arc::from("bookmark"), Arc::from("Bookmark"))])),
+            items: Some(Arc::from([
+                LinkMenuItem {
+                    id: Arc::from("bookmark"),
+                    label: Arc::from("Bookmark"),
+                    schemes: None,
+                },
+                LinkMenuItem {
+                    id: Arc::from("write"),
+                    label: Arc::from("Write"),
+                    schemes: Some(Arc::from([Arc::from("mailto")])),
+                },
+            ])),
+            without: Vec::new(),
         };
         assert_eq!(
-            link_entries(&custom_menu),
+            link_entries(&custom_menu, "https://example.com"),
             vec![Entry::action("bookmark".to_owned(), "Bookmark".to_owned())]
+        );
+        assert_eq!(
+            link_entries(&custom_menu, "mailto:ada@example.com"),
+            vec![
+                Entry::action("bookmark".to_owned(), "Bookmark".to_owned()),
+                Entry::action("write".to_owned(), "Write".to_owned()),
+            ]
         );
     }
 }

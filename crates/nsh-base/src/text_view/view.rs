@@ -3,12 +3,15 @@
 use std::{cell::OnceCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
-    LinkMenu, PointerEvents, ResizeMode, TouchEvent,
+    LinkMenu, LinkMenuItem, PointerEvents, ResizeMode, TouchEvent,
     color::Hsla,
     desktop::MenuRole,
     element::{
         InContext, Reactive, Renderer, StyleRefinement,
-        desktop::{__register_link_menu, __touch_popup_menu_at, MenuItem, popup_menu_at},
+        desktop::{
+            __register_link_menu, __touch_popup_menu_at, LinkMenuRegistration, MenuItem,
+            popup_menu_at,
+        },
     },
     geometry::{DefiniteLength, Edges, Length},
     keymap::Modifiers,
@@ -372,11 +375,11 @@ impl TextViewApi {
 }
 
 /// Per-`TextView` shared interior state (search match targets and the lazily
-/// registered iOS link-menu handler id) without adding an extra allocation.
+/// registered iOS link-menu handler, which goes with the view).
 #[derive(Default)]
 struct FoundState {
     matches: std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>,
-    ios_menu_id: std::cell::Cell<Option<u32>>,
+    ios_menu: OnceCell<LinkMenuRegistration>,
 }
 
 type Found = Rc<FoundState>;
@@ -663,7 +666,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     });
     let platform_os = os();
     let touch_link_menu = matches!(platform_os, Os::Ios | Os::Android);
-    let touch_owner = touch_link_menu.then(Owner::current);
+    let touch_owner = (platform_os == Os::Android).then(Owner::current);
     let in_context_menu = touch_link_menu && use_context::<crate::menu::InContextMenu>().is_some();
     // The text outside links listens only when the items have some for it:
     // without a listener the platform's own menu shows there. On iOS and
@@ -984,11 +987,10 @@ struct Cx {
     /// Precomputed link menu strategy for this render (avoids per-link `os()`
     /// and `context_menu` scans).
     link_menu_mode: LinkMenuMode,
-    /// Cached `LinkMenu` shared across links in this render when no
-    /// `contextMenu` item filters by `linkSchemes`.
+    /// The `LinkMenu` the links of this render share, made for the first.
     ios_shared_menu: OnceCell<Arc<LinkMenu>>,
-    /// `TextView` component owner on iOS/Android so menu handlers and popups
-    /// survive document recycles and clean up when the `TextView` unmounts.
+    /// `TextView` component owner on Android so popups survive document
+    /// recycles and clean up when the `TextView` unmounts.
     touch_owner: Option<Owner>,
     /// Whether this `TextView` sits inside a `ContextMenu` trigger on a touch
     /// platform, where links must claim touch holds.
@@ -1108,78 +1110,50 @@ impl Cx {
     /// Lazily registers the `TextView`'s iOS link-menu handler on first eligible
     /// link so link-free `TextView`s allocate and attach nothing.
     fn ios_menu_owner(&self) -> u32 {
-        if let Some(id) = self.found.ios_menu_id.get() {
-            return id;
-        }
-        let tv_owner = self.touch_owner.expect("iOS TextView owner");
-        let (scope, links) = (self.scope, self.links_prop);
-        let id = __register_link_menu(tv_owner, move |item, url| {
-            select_context_menu_item(
-                scope,
-                links.get_untracked(),
-                SharedString::from(item.to_owned()),
-                Some(SharedString::from(url.to_owned())),
-            );
-        });
-        self.found.ios_menu_id.set(Some(id));
-        id
+        self.found
+            .ios_menu
+            .get_or_init(|| {
+                let (scope, links) = (self.scope, self.links_prop);
+                __register_link_menu(move |item, url| {
+                    select_context_menu_item(
+                        scope,
+                        links.get_untracked(),
+                        SharedString::from(item.to_owned()),
+                        Some(SharedString::from(url.to_owned())),
+                    );
+                })
+            })
+            .id()
     }
 
     /// Link menu metadata carried on eligible links for iOS's root-level
     /// `UIContextMenuInteraction`.
     fn ios_link_menu(&self, kind: TouchMenuKind, url: &str) -> Option<Arc<LinkMenu>> {
-        if matches!(kind, TouchMenuKind::None) || !has_link_url(url) {
+        if !self.touch_link_eligible(kind, url) {
             return None;
         }
-        if matches!(kind, TouchMenuKind::Default | TouchMenuKind::Static) {
-            if let Some(menu) = self.ios_shared_menu.get() {
-                return Some(menu.clone());
-            }
-            let items = if matches!(kind, TouchMenuKind::Default) {
-                None
-            } else {
-                let items = touch_link_items(&self.context_menu, url);
-                if items.is_empty() {
-                    return None;
-                }
-                Some(
-                    items
-                        .into_iter()
-                        .map(|(id, label)| {
-                            (
-                                Arc::<str>::from(id.as_ref()),
-                                Arc::<str>::from(label.as_ref()),
-                            )
-                        })
-                        .collect(),
-                )
-            };
-            let owner = self.ios_menu_owner();
-            return Some(
-                self.ios_shared_menu
-                    .get_or_init(|| Arc::new(LinkMenu { owner, items }))
-                    .clone(),
-            );
-        }
-        let items = touch_link_items(&self.context_menu, url);
-        if items.is_empty() {
-            return None;
-        }
-        let owner = self.ios_menu_owner();
-        Some(Arc::new(LinkMenu {
-            owner,
-            items: Some(
-                items
-                    .into_iter()
-                    .map(|(id, label)| {
-                        (
-                            Arc::<str>::from(id.as_ref()),
-                            Arc::<str>::from(label.as_ref()),
-                        )
+        let menu = self.ios_shared_menu.get_or_init(|| {
+            let items = (!matches!(kind, TouchMenuKind::Default)).then(|| {
+                self.context_menu
+                    .iter()
+                    .filter(|item| item.id != TextViewMenuItem::COPY)
+                    .map(|item| LinkMenuItem {
+                        id: Arc::from(item.id.as_ref()),
+                        label: Arc::from(menu_item_label(item).as_ref()),
+                        schemes: item
+                            .link_schemes
+                            .as_ref()
+                            .map(|s| s.iter().map(|s| Arc::from(s.as_ref())).collect()),
                     })
-                    .collect(),
-            ),
-        }))
+                    .collect()
+            });
+            Arc::new(LinkMenu {
+                owner: self.ios_menu_owner(),
+                items,
+                without: Vec::new(),
+            })
+        });
+        Some(menu.clone())
     }
 
     fn touch_link_eligible(&self, kind: TouchMenuKind, url: &str) -> bool {
@@ -1223,12 +1197,7 @@ impl Cx {
                 let Some(menu) = self.ios_link_menu(kind, url) else {
                     return el;
                 };
-                let el = if for_image {
-                    el.__link_href(Reactive::Static(Some(url.clone())))
-                } else {
-                    el
-                };
-                self.attach_touch_claim(el.__link_menu(Some(menu)))
+                self.attach_touch_claim(el.__link_menu(url.clone(), menu))
             }
             LinkMenuMode::Android(kind) => {
                 let Some(owner) = self.touch_owner else {
@@ -3087,8 +3056,8 @@ impl Cx {
                     .when_some(title.clone(), |t, title| t.hint(title))
                     .when_some(hint, |t, hint| t.child(hint))
                     // Where it goes, as data for the platform (the web draws
-                    // its characters as an `<a href>`, iOS lifts eligible link
-                    // menus via `__link_menu`).
+                    // its characters as an `<a href>`). An eligible link's
+                    // menu on iOS takes its place, with the URL.
                     .__link_href(Reactive::Static(Some(url.clone())));
                 let el = self
                     .attach_link_menu(el, &url, false)
@@ -3579,6 +3548,13 @@ fn touch_link_items(items: &[TextViewMenuItem], url: &str) -> Vec<(SharedString,
         .filter(|item| item.id != TextViewMenuItem::COPY && item.visible_for(Some(url)))
         .map(|item| (item.id.clone(), menu_item_label(item)))
         .collect()
+}
+
+/// Whether a link to `url` shows `item` of its `TextView`'s touch menu
+/// (`linkSchemes`).
+#[doc(hidden)]
+pub fn link_menu_shows(item: &LinkMenuItem, url: &str) -> bool {
+    link_url_matches_schemes(url, item.schemes.as_deref())
 }
 
 /// Origin-only destination header for a mobile link context menu:
