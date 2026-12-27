@@ -166,6 +166,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             videoHeight = h;
             fit();
             keepAwake();
+            // A stream may be prepared before it is known to have a picture: only now is it one that waits.
+            if (mp == player) stoppedChanged();
         });
         p.setOnCompletionListener(mp -> {
             if (mp != player || silenced) return;
