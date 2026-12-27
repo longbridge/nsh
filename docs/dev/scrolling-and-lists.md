@@ -30,7 +30,9 @@
   `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `fadingEdgeLength`, `contentOffset`, `keyboardShouldPersistTaps`
   (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; coalesced per turn, with
   pending movement flushed before the same view's subscribed drag, momentum and scroll-end events), `onScrollDragStart` /
-  `onScrollDragEnd`, `onMomentumStart` / `End` (a glide caught by a new drag ends with `onMomentumEnd`). `scrollsToTop`
+  `onScrollDragEnd`, `onMomentumStart` / `End` (a glide caught by a new drag ends with `onMomentumEnd`). On the
+  desktops a drag that something other than letting go ends (scrolling turned off, a `scrollTo`, a key) sends
+  `onScrollDragEnd` all the same (`interrupt` in `scroll.rs`), which a list that follows its end waits for. `scrollsToTop`
   (default true) is UIKit's: a tap at the top of the window scrolls the scroll view under it to its top; `false` turns
   that off for it (a chat thread that keeps the reader's place). iOS and Mac Catalyst only. `scrollbarInset` keeps
   the indicator clear of bars floating over the view (`ScrollBehavior::scrollbar_inset`): iOS sets its indicator
@@ -69,10 +71,13 @@
   without a horizontal wheel moves a horizontal view with Shift + wheel, with the vertical wheel where nothing
   around it scrolls vertically (`scroll_target`), and with the keys, which pick their view as a wheel does
   (`key_scroll_view`) and move zoomed content along their own axis. A notched wheel moves as the platform's (at once
-  on macOS and Linux, a short glide on Windows) unless the view sets `smoothWheel`: then each notch glides on
+  on macOS, a short glide on Windows, a glide on Linux for whole notches) unless the view sets `smoothWheel`: then each notch glides on
   Chromium's curve (`nsh_core::scroll::wheel_glide`; `wheel_smooth` for the shared backends, macOS's `scroll.rs` for
   its own), a run of notches one motion, except where notches step through snap points or pages, zoom, or the system
-  reduces motion. `wheelMomentum` glides them with momentum in its place, under the same conditions (`Glide::notch`):
+  reduces motion. A view that does not set it follows its window's (`WindowAttributes::smooth_wheel`), which is how the
+  scroll views components make themselves get it: the core resolves it into the view's `ScrollBehavior`
+  (`Core::follow_smooth_wheel`), again when the window's changes or the view moves to another window, so the backends
+  know only the view's. `wheelMomentum` glides them with momentum in its place, under the same conditions (`Glide::notch`):
   a notch moves part of its way at once and decays over the rest, a run's speed lengthens its notches (`FEELS`), and
   a fast run coasts on for a time at its speed (`COAST_*`), critically damped, so the speed only falls after the last
   notch; a turn drops what is left, and a pause (`RUN_GAP`) starts a new run. Speeds and a run's length are in notches,
@@ -87,11 +92,14 @@
   (columns in rows, a code block in a page) goes to two. The first view (`scroll_target`) keeps its axis to the end of
   the gesture; `nsh_core::input::CrossScroll` gives the other axis to the innermost view that was under the pointer
   when the gesture began, scrolls that way and can move, once the fingers move there by half as much. A scroll that
-  drifts by less moves nothing else, and views that snap, page or zoom never share a gesture (`pans_freely`). Each
+  drifts by less moves nothing else, and views that snap, page or zoom never share a gesture (`scroll_share`). Each
   view begins, glides and ends by itself, and fingers resting on the touchpad stop both glides. So components leave the
-  wheel to their scroll views instead of listening to `onWheel`, which would take it from the page around them. Linux,
-  Windows, macOS and GPUI; mouse notches go to one view, and iOS, Android and the web scroll as the system and the
-  browser do.
+  wheel to their scroll views instead of listening to `onWheel`, which would take it from the page around them. Where
+  one of the two shares no gesture (a row that swipes in a list, a list in a pager), it is one of theirs, and its first
+  event does not say whose: that of a vertical one may be a point sideways. Once the fingers moved `CROSS_SLOP` points,
+  the other view has it if they went that view's way (`CrossStep::turned`), with all they moved and at their speed. A
+  view that snaps or pages rests until then, and never moves by the other view's axis. Linux, Windows, macOS and GPUI;
+  mouse notches go to one view, and iOS, Android and the web scroll as the system and the browser do.
 - **Scroll bars of the app's own** (`nsh/base`'s `Scrollbar`, `docs/dev/components.md` "Scroll bars"): a view the
   app places that names a scroll view or a list (`scroll={ref}`), with its look (`class`, `thumbClass`) and `mode`;
   the target's own indicator off with `scrollbar={false}`. It follows the target through the core

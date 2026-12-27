@@ -469,11 +469,12 @@ fn prev_char(s: &str, at: usize) -> usize {
     s[..at].char_indices().next_back().map_or(0, |(i, _)| i)
 }
 
-/// How a character that is not [`plain`] joins its neighbors into a cluster
-/// (Unicode's extended grapheme cluster), for the text where this short look is
-/// enough.
+/// How a character joins its neighbors into a cluster (Unicode's extended
+/// grapheme cluster), for the text where this short look is enough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Join {
+    /// See [`plain`].
+    Plain,
     /// Joins what is before it: an accent, a vowel sign, a variation
     /// selector, an emoji modifier or tag.
     Extend,
@@ -889,7 +890,7 @@ fn cluster_end(s: &str, at: usize, mut base: char, mut c: char, mut rest: Chars)
                 Join::Virama => return virama_end(s, at, base, rest),
                 Join::Extend | Join::Joiner => base = UNSURE,
                 Join::Ask => return segment_end(s, at),
-                Join::Region | Join::Control => return end - c.len_utf8(),
+                Join::Plain | Join::Region | Join::Control => return end - c.len_utf8(),
             }
         }
         let end = s.len() - rest.as_str().len();
@@ -938,19 +939,117 @@ fn segment_end(s: &str, at: usize) -> usize {
 
 /// The start of the cluster ending at `at`.
 pub fn prev_cluster(s: &str, at: usize) -> usize {
-    // Clusters are found forward from the line's start: flags pair up from
-    // there.
-    let start = s[..at].rfind('\n').map_or(0, |i| i + 1);
-    let mut pos = start;
-    if at == start {
-        return prev_char(s, at);
+    let mut chars = s[..at].chars();
+    let Some(last) = chars.next_back() else {
+        return 0;
+    };
+    if plain(last) && chars.clone().next_back().is_none_or(plain) {
+        return chars.as_str().len();
     }
+    cluster_start(s, at, last, chars)
+}
+
+/// How `c` joins its neighbors.
+#[inline(always)]
+fn join_any(c: char) -> Join {
+    if plain(c) { Join::Plain } else { join(c) }
+}
+
+/// [`prev_cluster`] where a mark, a joiner, an emoji or a flag is near: back
+/// from `c`, the last character, with `chars` before it, only to where a
+/// cluster surely starts, not to the line's start.
+#[inline(never)]
+fn cluster_start<'a>(s: &'a str, at: usize, mut c: char, mut chars: Chars<'a>) -> usize {
+    let mut start = chars.as_str().len();
+    if start == 0 || c.is_control() {
+        return start;
+    }
+    let mut kind = if mark(c) { Join::Extend } else { join_any(c) };
     loop {
-        let next = next_cluster(s, pos);
-        if next >= at {
-            return pos;
+        if kind == Join::Region {
+            // Flags pair up from the first of a run of halves.
+            let halves = s.as_bytes()[..start]
+                .rchunks(4)
+                .take_while(|half| matches!(half, [0xF0, 0x9F, 0x87, 0xA6..=0xBF]))
+                .count();
+            start -= 4 * (halves % 2);
+            chars = s[..start].chars();
         }
-        pos = next;
+        let Some(left) = chars.next_back() else {
+            return start;
+        };
+        if left == JOINER && kind == Join::Plain && maybe_emoji(c) {
+            match joined_emoji(chars.clone(), c) {
+                Joined::To(base, before) => {
+                    // Plain too, so `kind` stays.
+                    (c, start, chars) = (base, before.as_str().len(), before);
+                    continue;
+                }
+                Joined::No => return start,
+                Joined::Ask => break,
+            }
+        }
+        let before = if left.is_control() {
+            Join::Control
+        } else {
+            join_any(left)
+        };
+        match (before, kind) {
+            (Join::Control, _) | (_, Join::Control) => return start,
+            (Join::Ask, _) | (_, Join::Ask) => break,
+            (Join::Extend | Join::Joiner | Join::Virama, Join::Plain) if maybe_consonant(c) => {
+                if before == Join::Virama && consonant(c) {
+                    let mut back = chars.clone();
+                    if let Some(base) = back.next_back()
+                        && consonant(base)
+                    {
+                        (c, start, chars) = (base, back.as_str().len(), back);
+                        continue;
+                    }
+                }
+                // A virama may be behind other marks.
+                let other = |kind: &Join| !matches!(kind, Join::Extend | Join::Joiner);
+                if before == Join::Virama
+                    || chars.rev().map(join_any).find(other) == Some(Join::Virama)
+                {
+                    break;
+                }
+                return start;
+            }
+            (_, Join::Plain | Join::Region) => return start,
+            (_, Join::Extend | Join::Virama | Join::Joiner) => {}
+        }
+        (c, kind) = (left, before);
+        start = chars.as_str().len();
+    }
+    at - s[..at].graphemes(true).next_back().map_or(0, str::len)
+}
+
+/// What U+200D does between two characters.
+enum Joined<'a> {
+    /// Joins this emoji, after this text, to the one after it.
+    To(char, Chars<'a>),
+    No,
+    Ask,
+}
+
+/// Whether U+200D joins `next` to the emoji `before` it, which may have a
+/// variation selector or a skin tone.
+#[inline(always)]
+fn joined_emoji(mut before: Chars<'_>, next: char) -> Joined<'_> {
+    let base = loop {
+        match before.next_back() {
+            Some('\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}') => {}
+            Some(c) => break c,
+            None => return Joined::No,
+        }
+    };
+    if emoji(base) && emoji(next) {
+        Joined::To(base, before)
+    } else if plain(base) && !maybe_emoji(base) {
+        Joined::No
+    } else {
+        Joined::Ask
     }
 }
 
@@ -1330,6 +1429,32 @@ mod tests {
         m.insert("pasted", None);
         m.undo();
         assert_eq!(m.text(), "ac");
+    }
+
+    #[test]
+    fn backward_steps_agree_with_forward_steps_in_mixed_text() {
+        for s in [
+            "Hello，世界！ひらがな",
+            "a\r\nb\ne\u{301}x",
+            "a\u{200d}\r\u{301}",
+            "中\u{302a}か\u{3099}ｶ\u{ff9e}!",
+            "🇨🇳🇯🇵🇨xy",
+            "👨\u{200d}👩\u{200d}👧!❤️x",
+            "a\u{200d}bक्\u{200d}ष가\u{11a8}",
+            "\u{600}0x ｶ\u{ff9e} あ\u{3099}",
+            "🇨🇳🇯🇵\u{301}🇨",
+            "\u{600}🇨🇳🇯🇵",
+            "a\u{200d}👩\u{200d}👧\u{fe0f}\u{200d}❤️",
+            "น้ำ हिन्दी है",
+        ] {
+            let mut at = 0;
+            assert_eq!(prev_cluster(s, at), 0);
+            while at < s.len() {
+                let next = next_cluster(s, at);
+                assert_eq!(prev_cluster(s, next), at, "{s:?} at {next}");
+                at = next;
+            }
+        }
     }
 
     #[test]

@@ -42,7 +42,10 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         },
         // `{ position, pagePosition, modifiers, pressedButton }`, as handlers
         // get it.
-        EventKind::MouseEnter | EventKind::MouseLeave | EventKind::MouseMove => {
+        EventKind::MouseEnter
+        | EventKind::MouseLeave
+        | EventKind::MouseMove
+        | EventKind::FileDragOver => {
             let (position, page_position, modifiers) = pointer_at(&value);
             let pressed_button = value
                 .get("pressedButton")
@@ -423,8 +426,8 @@ fn with_pointer(event: nsh_core::MouseEvent, value: &serde_json::Value) -> nsh_c
 }
 
 /// The event of a file or web-link drag (`enter`: `onFileDragEnter`) or drop
-/// (`onFileDrop`) from `nsh_file_drop`'s JSON `{ mimeTypes, x, y, files,
-/// links?, entered? }` and the read files' bytes in order.
+/// (`onFileDrop`) from `nsh_file_drop`'s JSON `{ mimeTypes, x, y,
+/// modifiers, files, links?, entered? }` and the read files' bytes in order.
 ///
 /// Candidate `links` are classified only with [`nsh_core::platform::web_link`].
 /// Browsers hide dragged data until the drop, so drag entry carries no links.
@@ -507,7 +510,10 @@ pub(crate) fn file_drop(
         Points(num(value, "x") as f32),
         Points(num(value, "y") as f32),
     );
-    let contents = nsh_core::FileContents::new(files, mime_types, Some(at)).with_links(links);
+    let (_, _, modifiers) = pointer_at(value);
+    let contents = nsh_core::FileContents::new(files, mime_types, Some(at))
+        .with_links(links)
+        .with_modifiers(modifiers);
     Some((
         EventKind::FileDrop,
         EventPayload::FileContents(Box::new(contents)),

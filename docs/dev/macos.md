@@ -27,7 +27,8 @@ the other platform crates off their targets). They are built for the machine its
 
 ```sh
 cargo clippy -p nsh-platform-macos -p nsh-macos-host -p nsh-macos-app --all-targets --features nsh-platform-macos/dev
-cargo test -p nsh-platform-macos --features dev   # needs no window server: tests do not start AppKit
+cargo test -p nsh-platform-macos --features dev   # includes AppKit tests that need a desktop session
+cargo test -p nsh-platform-macos --test accessibility
 cargo build -p nsh-macos-host                     # ./target/debug/nsh-macos-host
 cargo test -p nsh-platform-macos --test native -- --ignored # desktop session required
 # A hosted native component keeps its size when glass activates Auto Layout:
@@ -77,6 +78,11 @@ NSH_WINDOW_SCREEN_EFFECT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test na
 # Mounting rows that are not virtualized, measured alone (tests/native/mount.rs):
 NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 ```
+
+The `initial_disabled` case reads `AXEnabled` as an accessibility client. Only that read tells an unset
+attribute from `false`. With the screen locked, a hit test and every entry of `AXWindows` can all return
+the application itself. The test then reports the unavailable client read and checks the button's label
+and disabled-to-enabled transition through AppKit.
 
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS) and `dev` (the dev
 server client, log forwarding, the error overlay: `dev.rs`). The runtime needs macOS 14 (`NSView`'s display links).
@@ -293,7 +299,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   cover (`NshView::redraw_rect`: `setNeedsDisplayInRect:` on the content layer; `docs/dev/canvas.md`, "Partial
   redraws").
 - **Trackpad scrolls are shown in step with the display** (`scroll.rs`, `Resampled`): gesture events are resampled to
-  the display's frames (a glide sets each frame's offset itself). Mouse wheels (no phases) still move at once, as
+  the display's frames (a glide sets each frame's offset itself), which show them a frame or two later. Once the fingers
+  lift, the offset reported is the one they left the content at (`reported`), as UIKit's `contentOffset` is, and a pull
+  refreshes by it; the frames get there after. Mouse wheels (no phases) still move at once, as
   AppKit's; on a `smoothWheel` view they glide on the curve every desktop shares (`nsh_core::scroll::wheel_glide`,
   Chromium's) and on a `wheelMomentum` one with that module's momentum, unless the system reduces motion, and a
   view's `wheelLineHeight` replaces AppKit's 10-point line.
@@ -304,7 +312,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   with an `NSScrollView` logging its events: 300 points of the fingers' deltas past the top showed 15, 719 showed 37;
   WebKit's rubber band adds up the same deltas, which `scrollingDeltaY` and the public
   `kCGScrollWheelEventPointDeltaAxis1` carry). A move back towards the content takes the stretch back one to one, and
-  fingers that touch stretched content go on from where it shows (`unstretched`). A view that pulls to refresh is less
+  fingers that touch stretched content go on from where it shows (`unstretched`). A view that does not bounce stays at
+  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A view that pulls to refresh is less
   stiff past its top short of its threshold, as AppKit's refresh controller: the fingers' moves divided by
   `0.1 + 0.9 p^4` of the share `p` of the threshold shown, which takes 5.6 times the threshold to reach it
   (`stretch_for`).
@@ -641,8 +650,10 @@ between the surface's own windows keeps the tracked modifiers (AppKit still repo
 responder). A `flagsChanged` in a window the surface does not own (another `AppView`, a host window, a panel) reports
 nothing but still drops the codes its flags no longer hold and re-reads Caps Lock's state, since the keyboard is global; losing the app's focus
 (`NSApplicationDidResignActive`) drops them all. No release is made up for either. A release AppKit delivers is
-reported on whichever focused view has it by then. Keys pressed before the app launched, or released while another
-app was in front, have no transition to report.
+reported on whichever focused view has it by then. If focus moves into an input after the surface reported a modifier
+press, the matching release bubbles from that input so a shared ancestor can clear its held state. A modifier pressed
+and released while editing stays with the field. Keys pressed before the app launched, or released while another app
+was in front, have no transition to report.
 
 A press on a view the app made `focusable={true}` moves the keyboard focus there (innermost such view under the point,
 as the other desktops' widgets do on a press); a field that edits gives it up, as any click outside it makes it do. `focus()`
@@ -1233,6 +1244,10 @@ URLs and MIME types from entry through target changes and sends them with
 `onFileDragEnter`. Finder file references are resolved with `filePathURL` so apps can
 preview filenames. Drop uses the same classifier and converts `draggingLocation` to
 the event root for `pagePosition`, as mouse events convert `locationInWindow`.
+`onFileDragOver` follows `draggingUpdated:`, which AppKit repeats while a drag rests,
+with the keys of `NSEvent.modifierFlags`. AppKit narrows the operations a source offers
+by those keys: Control leaves only a link, which a drop never makes, so a Finder drag
+held with Control leaves its destination.
 
 A drag carrying links uses `FileContents` for both entry and drop, with local file
 URLs in `uris` and normalized web URLs in `links`. Each pasteboard item contributes

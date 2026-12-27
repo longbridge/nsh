@@ -1,0 +1,5 @@
+{
+  "name": "Web View Hosts",
+  "id": "com.example.nsh.web-view-hosts",
+  "capabilities": { "webview": { "hosts": ["listed.test"] } }
+}

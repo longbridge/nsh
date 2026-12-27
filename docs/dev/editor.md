@@ -69,8 +69,8 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
   `string_quotes`, paired on the line), the string, a bracket pair's contents, the pair, the line's text, the whole
   lines, the text; `shrinkSelection` retraces those steps while nothing else moved the selections.
 - **The text is controlled or the editor's own.** `value` replaces the text as one undoable edit that changes only
-  what differs (the common prefix and suffix stay, so carets and folds away from the change stay put); the value
-  `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled
+  what differs (the common prefix and suffix stay, so carets and folds away from the change stay with their text); the
+  value `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled
   editor. After setting `value`, restore the view with the ref’s `setFolds` and `revealLineAtTop` in the same turn.
   Every ref call first takes a pending `value`, so the folds and the line apply to the new text before the editor
   sends the frame; the change events of that new text can fire inside the ref call.
@@ -281,10 +281,11 @@ at the tap). Accepting replaces the item's `range` (default from the query's sta
 `insertText ?? label` as one undo step, at the primary caret and at every other caret preceded by the same text (as VS
 Code does; the others stay), without asking again, then reports `onCompletionAccept`. An item of kind `snippet` is
 inserted at the primary caret as its LSP snippet (`snippet.rs`): `$n`, `${n}`, `${n:default}`, `${n|one,two|}`,
-variables, `$0` and the escapes `\$`, `\}`, `\\`; a nested placeholder, a choice and a variable insert their default
-text (a variable without one nothing). The first stop is selected, Tab and Shift+Tab walk the stops by number (all
-the placeholders of a number selected and edited together), `$0` or else the text's end is last, and Tab past it,
-Escape, the focus going or an edit outside the placeholders ends the walk (`SnippetSession`).
+variables, `$0` and the escapes `\$`, `\}`, `\\`. In a choice, `\,` and `\|` also stand for literal characters.
+A choice inserts its first option. A nested placeholder or variable inserts its default text, empty if omitted.
+The editor selects the first stop. Tab and Shift+Tab walk the stops by number. Placeholders with the same
+number are selected and edited together. The last stop is `$0` or the end of the text. Tab past it, Escape,
+losing focus or an edit outside the placeholders ends the walk (`SnippetSession`).
 
 `additionalTextEdits` uses the same `EditorEdit` values as the ref's `edit`. Typing filters these items
 locally too. The session keeps a shared snapshot of the request text and the changes since it. A provisional
@@ -302,8 +303,11 @@ editor's monospaced font; the selected item's `documentation` shows beside it. I
 typed text, once typing pauses `inlineCompletionDelay` (one task waits, whatever the number of keystrokes) with no list
 showing, `onInlineCompletionRequest` asks; `presentInlineCompletion(id, text)` shows it at the caret in the
 `inlineCompletion` part (over the text after the caret, on the editor's background, mid-line; its further lines on the
-rows below), Tab inserts it as one undo step, Escape, any edit, any move and the list opening clear it. Without
-`completion` nothing of this runs on a keystroke.
+rows below). Only while the suggestion shows, Mod+Right takes the next word instead of moving the caret by
+word or to the line's end. It uses `movement::next_word_end` with the language's word characters. The rest stays
+at the caret under the original request's version, so late answers cannot replace it. Tab takes the whole remaining
+suggestion. Each insertion is one undo step. Escape, other edits, moving the caret and opening the list clear the
+suggestion. Without `completion` nothing of this runs on a keystroke.
 
 The mouse resting 150 ms (`HOVER_DELAY`) over a character reports
 `onHover`: the character's position and UTF-16 offset, its word's range, the pointer and the word's box in the root
@@ -416,7 +420,8 @@ engine, in `regex-cursor`'s port of it that reads the rope's chunks where they l
 search stops at its 10 000th match): Unicode case folding, linear time whatever the query, `^` / `$` at every line's
 start and end, whole words by word boundaries. `findNext` / `findPrevious` (commands) select the next / previous
 match from the primary selection, wrapping. `replace(text)` replaces the current match and selects the next.
-After replacing an empty match, it steps past any empty match at the new caret, as `findNext` does.
+It starts at the end of the replacement and skips an empty match there, just as `search::scan` skips
+an empty match at the end of the previous match. A non-empty match starting there is next.
 `replaceAll(text)` replaces every match as one edit and returns the number replaced in `{ count }` (`EditorReplaceAll`).
 Replacements expand `$1` and `${name}` for regular expressions. `inSelection` keeps the matches inside a scope:
 what was selected when the search turned to the selection (the carets' lines when nothing was), kept while it

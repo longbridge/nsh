@@ -7334,8 +7334,18 @@ fn word_class(c: char) -> u8 {
 
 /// The word or paragraph (`unit`) holding the character at `index`
 /// (UTF-16): a run of letters and digits (apostrophes inside them too),
-/// of CJK characters or of spaces, or one other character.
+/// of CJK characters (a dictionary word where available) or of spaces,
+/// or one other character.
 fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
+    unit_with(text, index, unit, nsh_core::words::spaceless_word_at)
+}
+
+fn unit_with(
+    text: &str,
+    index: u32,
+    unit: Unit,
+    segment: nsh_core::words::Segmenter,
+) -> (u32, u32) {
     let chars: Vec<(u32, char)> = text
         .chars()
         .scan(0u32, |at, c| {
@@ -7364,6 +7374,14 @@ fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
             (end_of(start), end_of(end))
         }
         Unit::Word => {
+            if nsh_core::words::is_spaceless(chars[k].1)
+                && let Some((at, _)) = text.char_indices().nth(k)
+                && let Some(word) = segment(text, at)
+            {
+                use nsh_core::text_edit::utf16_len;
+                let start = chars[k].0 - utf16_len(&text[word.start..at]) as u32;
+                return (start, start + utf16_len(&text[word]) as u32);
+            }
             let class = |j: usize| {
                 let c = chars[j].1;
                 let word = |j: Option<usize>| {
@@ -10846,7 +10864,7 @@ mod tests {
 
     #[test]
     fn word_and_paragraph_units() {
-        let s = "Hello, don't stop\n中文字 next  end";
+        let s = "Hello, don't stop\n한글날 next  end";
         assert_eq!(unit_at(s, 1, Unit::Word), (0, 5));
         assert_eq!(unit_at(s, 5, Unit::Word), (5, 6));
         // Apostrophes inside a word belong to it.
@@ -10860,6 +10878,22 @@ mod tests {
         assert_eq!(unit_at("", 0, Unit::Word), (0, 0));
         // Surrogate pairs count two units.
         assert_eq!(unit_at("a😀b c", 3, Unit::Word), (3, 4));
+        // A missing or still loading dictionary leaves the run intact.
+        assert_eq!(unit_with("中文字", 1, Unit::Word, |_, _| None), (0, 3));
+    }
+
+    #[test]
+    fn double_click_and_drag_select_dictionary_words() {
+        nsh_core::words::install(crate::words::word_at);
+        let s = "𠀀选择这一句话";
+        let mut text = AttributedText::default();
+        text.push(s, plain(15.0));
+        crate::words::prepare(&text);
+        crate::words::wait_for_dictionary();
+        assert_eq!(unit_at(s, 3, Unit::Word), (2, 4));
+        assert_eq!(extend(s, (2, 4), 6, Unit::Word), (2, 7));
+        assert_eq!(unit_at("我喜欢北京天安门", 6, Unit::Word), (5, 8));
+        assert_eq!(unit_at("今日は良い天気ですね", 3, Unit::Word), (3, 5));
     }
 
     #[test]
