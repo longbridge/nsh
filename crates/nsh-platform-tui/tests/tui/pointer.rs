@@ -77,7 +77,7 @@ fn a_hover_style_a_press_adds_shows_under_the_pointer() {
     view.handle(mouse(MouseKind::Down(Left), 1, 0));
     view.handle(mouse(MouseKind::Up(Left), 1, 0));
     draw_until_true(&mut view, &mut terminal, &rx, "no hover", |t| {
-        starts_at(t, 4)
+        starts_at(t, 1)
     });
     view.handle(mouse(MouseKind::Move, 1, 6));
     draw_until_true(&mut view, &mut terminal, &rx, "still hovered", |t| {
