@@ -5069,7 +5069,8 @@ final class Mounter {
         }
         boolean alive = wheelListener != null && wheelListener.isShown()
                 && wheelListener.getRootView() == root.getRootView()
-                && ((Node) wheelListener).nodeId() == wheelListenerId && wants(wheelListenerId, Native.WHEEL);
+                && ((Node) wheelListener).nodeId() == wheelListenerId && wants(wheelListenerId, Native.WHEEL)
+                && leavingWith(wheelListener) == null;
         if (!alive) wheelListener = null;
         // Nobody listens: the scroll views' alone.
         if (!listener && !alive) return false;

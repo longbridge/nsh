@@ -1128,9 +1128,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().listener().is_some_and(inside) {
-        input.wheel_listener.borrow_mut().clear();
-    }
+    input.wheel_listener.borrow_mut().removed(inside);
     if input.hover_item.borrow().as_ref().is_some_and(item_inside) {
         let at =
             last_in(surface, crate::app_window::window_of(surface, view)).unwrap_or((0.0, 0.0));

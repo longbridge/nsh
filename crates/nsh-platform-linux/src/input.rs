@@ -3633,12 +3633,8 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().listener().is_some_and(inside) {
-        input.wheel_listener.borrow_mut().clear();
-    }
-    if input.pinch_listener.borrow().listener().is_some_and(inside) {
-        input.pinch_listener.borrow_mut().clear();
-    }
+    input.wheel_listener.borrow_mut().removed(inside);
+    input.pinch_listener.borrow_mut().removed(inside);
     let keys: Vec<Key> = input
         .pointers
         .borrow()

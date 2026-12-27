@@ -597,6 +597,8 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         false
     };
     input.aux_clicks.borrow_mut().cancel_removed(&inside);
+    input.wheel_listener.borrow_mut().removed(inside);
+    input.pinch_listener.borrow_mut().removed(inside);
     if input
         .link_hovered
         .borrow()

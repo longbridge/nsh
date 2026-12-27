@@ -1604,11 +1604,6 @@ impl<V: Clone> WheelLatch<V> {
         matches!(self.state, Some(Latched::Undecided | Latched::Gesture(_)))
     }
 
-    /// The view that hears the scroll going on, if a listener does.
-    pub fn listener(&self) -> Option<&V> {
-        self.heard().map(|(view, _)| view)
-    }
-
     /// The view that took the scroll going on, if a listener did.
     pub fn taker(&self) -> Option<&V> {
         self.heard().and_then(|(view, takes)| takes.then_some(view))
@@ -1619,6 +1614,16 @@ impl<V: Clone> WheelLatch<V> {
             Some(Latched::Gesture(heard)) => heard.as_ref(),
             Some(Latched::Steps { heard, .. }) => Some(heard),
             Some(Latched::Undecided) | None => None,
+        }
+    }
+
+    /// A view leaves the tree, and `inside` tells what is in it: a listener
+    /// there hears no more of the scroll, though a removal animation may
+    /// still show it. The next one found observes the rest of a gesture, as
+    /// where the listener is no longer `alive` ([`Self::route`]).
+    pub fn removed(&mut self, inside: impl FnOnce(&V) -> bool) {
+        if self.heard().is_some_and(|(view, _)| inside(view)) {
+            self.state = self.in_gesture().then_some(Latched::Gesture(None));
         }
     }
 
@@ -2716,7 +2721,6 @@ mod tests {
         let observer = latch.route(WheelStep::Begin, true, false, alive, || Some((1, false)));
         assert_eq!(observer, Some((1, false)));
         assert_eq!(latch.taker(), None);
-        assert_eq!(latch.listener(), Some(&1));
         for step in [WheelStep::Continue, WheelStep::End] {
             let rest = latch.route(step, true, false, alive, decided);
             assert_eq!(rest, Some((1, false)));
@@ -2737,6 +2741,15 @@ mod tests {
         assert_eq!(next, Some((8, false)));
         let kept = latch.route(WheelStep::Continue, true, false, gone, decided);
         assert_eq!(kept, Some((8, false)));
+        // Nor does one that was removed and only fades out.
+        latch.removed(|v| *v == 7);
+        let kept = latch.route(WheelStep::Continue, true, false, alive, decided);
+        assert_eq!(kept, Some((8, false)));
+        latch.removed(|v| *v == 8);
+        let next = latch.route(WheelStep::Continue, true, false, alive, || Some((9, true)));
+        assert_eq!(next, Some((9, false)));
+        let kept = latch.route(WheelStep::Continue, true, false, alive, decided);
+        assert_eq!(kept, Some((9, false)));
     }
 
     #[test]

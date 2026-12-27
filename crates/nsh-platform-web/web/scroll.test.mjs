@@ -1062,8 +1062,9 @@ test('one scroll stays on the listener that observes its start', (t) => {
   wheelOver(first);
   wheelOver(second);
   assert.deepEqual(heard, [4, 4]);
-  // The first one is gone: the row under the pointer hears the rest.
-  first.isConnected = false;
+  // The first one is removed and only fades out: the row under the pointer
+  // hears the rest.
+  first._dying = true;
   wheelOver(second);
   wheelOver(el);
   assert.deepEqual(heard, [4, 4, 5, 5]);

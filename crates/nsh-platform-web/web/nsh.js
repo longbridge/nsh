@@ -16337,8 +16337,8 @@ class Player {
     const lock = this.wheelLock;
     const scrolling = !!lock && now - lock.t <= 200 && lock.el.isConnected;
     let heard = this.wheelHeard;
-    if (heard && (now - heard.t >= 200
-      || !heard.el.isConnected || !heard.el._events?.has("onWheel"))) heard = null;
+    if (heard && (now - heard.t >= 200 || !heard.el.isConnected || this.leavingTree(heard.el)
+      || !heard.el._events?.has("onWheel"))) heard = null;
     // One that nothing scrolls by may still find a taker.
     if (!heard || (!heard.takes && !scrolling)) {
       let [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
