@@ -5191,6 +5191,28 @@ tap id:suffix
 expect Edits: 1:3-1:3=!
 covers [nsh/base] Editor
 
+# base-editor-value-selection
+tap id:case-base-editor-value-selection
+tap id:select
+tap id:read
+expect Value selection: 1:0-1:3
+# A line above: the selection goes down with its text.
+tap id:add-line
+tap id:read
+expect Value selection: 2:0-2:3
+# Two letters selected, the second replaced by a wider character: the end
+# goes to the character's start.
+tap id:narrow
+tap id:read
+expect Value selection: 0:0-0:2
+tap id:wide
+tap id:read
+expect Value selection: 0:0-0:1
+# A command that reads the selected text finds its next occurrence.
+tap id:next
+tap id:read
+expect Value selection: 0:0-0:1 0:2-0:3
+
 # base-diff
 tap id:case-base-diff
 # Two changes, one line each, with a line of context around them: the

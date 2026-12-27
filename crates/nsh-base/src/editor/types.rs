@@ -181,6 +181,11 @@ impl Selections {
             return;
         }
         self.primary = self.primary.min(self.all.len() - 1);
+        // Already in order and apart (nearly always): nothing to do.
+        let apart = |w: &[Selection]| w[1].start() >= w[0].end() && w[0].range() != w[1].range();
+        if self.all.windows(2).all(apart) {
+            return;
+        }
         let mut indexed: Vec<(usize, Selection)> = self.all.drain(..).enumerate().collect();
         crate::sort::sort_by_key(&mut indexed, |(_, s)| (s.start(), s.end()));
         let mut merged: Vec<Selection> = Vec::with_capacity(indexed.len());

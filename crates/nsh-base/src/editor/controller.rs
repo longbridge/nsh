@@ -581,8 +581,8 @@ impl Ed {
                 }
             }
             st.unechoed.clear();
-            let before = st.selections.clone();
-            let changes = st.buffer.set_text(value, &before, &before);
+            let state = &mut *st;
+            let changes = state.buffer.set_text(value, &mut state.selections);
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
@@ -1562,8 +1562,8 @@ impl Ed {
     pub(crate) fn set_text(&self, text: &str) {
         let changes = {
             let mut st = self.st.borrow_mut();
-            let before = st.selections.clone();
-            let changes = st.buffer.set_text(text, &before, &before);
+            let state = &mut *st;
+            let changes = state.buffer.set_text(text, &mut state.selections);
             st.unechoed.clear();
             st.reported_pending = false;
             st.changed(&changes);
