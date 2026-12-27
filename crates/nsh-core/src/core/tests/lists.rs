@@ -3248,10 +3248,7 @@ fn a_right_to_left_scroll_view_is_read_from_the_right() {
             },
         ];
         if !direction.is_empty() {
-            ops.push(style_op(
-                id,
-                &[("direction", StyleValue::Str(direction))],
-            ));
+            ops.push(style_op(id, &[("direction", StyleValue::Str(direction))]));
         }
         ops
     };
