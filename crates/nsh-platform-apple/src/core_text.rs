@@ -8,12 +8,13 @@ use std::{
 
 use nsh_core::{FamilyName, ResolvedTextStyle, TextAlign};
 use objc2_core_foundation::{
-    CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFRange, CFRetained,
-    CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+    CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFNumber, CFRange,
+    CFRetained, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGPath};
 use objc2_core_text::{
-    CTFont, CTFontSymbolicTraits, CTFrame, CTFramesetter, CTLine, CTRun, kCTFontAttributeName,
+    CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontUIFontType, CTFrame, CTFramesetter,
+    CTLine, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
     kCTRunDelegateAttributeName,
 };
 
@@ -116,6 +117,48 @@ pub fn oblique(font: &CTFont) -> CFRetained<CTFont> {
     };
     // SAFETY: a valid font; size 0 keeps its size; a live matrix.
     unsafe { font.copy_with_attributes(0.0, &skew, None) }
+}
+
+/// CoreText's own `kind` of system font at `weight` (an `NSFontWeight` /
+/// `UIFontWeight`), for when AppKit or UIKit answers no font (#8422):
+/// rarely, as an app starts, for a reason not known. `None` when CoreText
+/// has none either.
+#[cold]
+pub fn fallback_ui_font(
+    kind: CTFontUIFontType,
+    size: CGFloat,
+    weight: CGFloat,
+) -> Option<CFRetained<CTFont>> {
+    log::warn!("the system gave no font (size {size}, weight {weight}); asking CoreText for one");
+    // SAFETY: a plain constructor; no language is the system's.
+    let font = unsafe { CTFont::new_ui_font_for_language(kind, size, None) }?;
+    let weight = CFNumber::new_cgfloat(weight);
+    // SAFETY: immutable CoreText constants.
+    let (traits, weight_trait) = unsafe { (kCTFontTraitsAttribute, kCTFontWeightTrait) };
+    let weight = CFDictionary::<CFString, CFType>::from_slices(&[weight_trait], &[weight.as_ref()]);
+    let attributes = CFDictionary::<CFString, CFType>::from_slices(&[traits], &[weight.as_ref()]);
+    // SAFETY: the attribute's value has the type CoreText documents; size 0
+    // and a null matrix keep the font's.
+    Some(unsafe {
+        let descriptor = CTFontDescriptor::with_attributes(attributes.as_opaque());
+        font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor))
+    })
+}
+
+/// [`fallback_ui_font`] of the system font. Text needs some font: Helvetica when
+/// CoreText has no system font, since it answers a name with a font always.
+#[cold]
+pub fn fallback_system_font(size: CGFloat, weight: CGFloat) -> CFRetained<CTFont> {
+    fallback_ui_font(CTFontUIFontType::System, size, weight).unwrap_or_else(|| {
+        // SAFETY: a plain constructor; a null matrix is the identity.
+        unsafe {
+            CTFont::with_name(
+                &CFString::from_static_str("Helvetica"),
+                size,
+                std::ptr::null(),
+            )
+        }
+    })
 }
 
 /// Apply the style to a face selected from `family`. System UI faces already

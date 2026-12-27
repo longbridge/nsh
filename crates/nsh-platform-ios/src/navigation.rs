@@ -41,7 +41,7 @@ use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, NSObjectUIAccessibility, UIAction,
     UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
     UIBarButtonItemStyle, UIBarButtonSystemItem, UIBehavioralStyle, UIButton,
-    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIFont, UIGestureRecognizer,
+    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIImage, UIImageRenderingMode, UIImageSymbolConfiguration,
     UIInterfaceOrientationMask, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
     UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
@@ -2539,7 +2539,7 @@ fn dot_badge(mtm: MainThreadMarker) -> Retained<UIBarButtonItemBadge> {
     let badge = UIBarButtonItemBadge::badgeWithString(&NSString::from_str(DOT_GLYPH), mtm);
     badge.setBackgroundColor(Some(&UIColor::clearColor()));
     badge.setForegroundColor(Some(&UIColor::systemRedColor()));
-    badge.setFont(Some(&UIFont::systemFontOfSize(DOT_FONT_SIZE)));
+    badge.setFont(crate::text::ui_system_font(DOT_FONT_SIZE, 400).as_deref());
     badge
 }
 

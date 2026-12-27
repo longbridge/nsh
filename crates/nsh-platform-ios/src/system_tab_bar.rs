@@ -28,8 +28,8 @@ use objc2_foundation::{
 };
 use objc2_ui_kit::{
     NSFontAttributeName, NSForegroundColorAttributeName, NSObjectUIAccessibility, UIColor,
-    UIControlState, UIEdgeInsets, UIFont, UIImage, UIImageOrientation, UIImageRenderingMode,
-    UIResponder, UIScreen, UITabBar, UITabBarDelegate, UITabBarItem, UITraitEnvironment,
+    UIControlState, UIEdgeInsets, UIImage, UIImageOrientation, UIImageRenderingMode, UIResponder,
+    UIScreen, UITabBar, UITabBarDelegate, UITabBarItem, UITraitEnvironment,
     UIUserInterfaceSizeClass, UIView,
 };
 
@@ -494,7 +494,10 @@ fn set_dot_badge(item: &UITabBarItem) {
     item.setBadgeColor(Some(&UIColor::clearColor()));
     // SAFETY: immutable UIKit constants.
     let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
-    let font = UIFont::systemFontOfSize(DOT_FONT_SIZE);
+    // Without a font (#8422) the badge keeps UIKit's own look.
+    let Some(font) = crate::text::ui_system_font(DOT_FONT_SIZE, 400) else {
+        return;
+    };
     let color = UIColor::systemRedColor();
     let attributes = NSDictionary::from_retained_objects(
         &keys,
