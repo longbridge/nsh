@@ -97,6 +97,7 @@ pub mod unified_log;
 #[doc(hidden)]
 pub mod web_download;
 pub mod web_evaluation;
+pub mod web_frame;
 pub mod web_scheme;
 // The segmenter behind `nsh_core::words`, installed by the backends, no API
 // of apps'.

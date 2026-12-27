@@ -130,7 +130,8 @@ use windows::{
                 GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
             },
             Registry::{
-                HKEY, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW,
+                HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_ANY, RRF_RT_REG_BINARY,
+                RRF_RT_REG_DWORD, RegGetValueW,
             },
             SystemInformation::OSVERSIONINFOW,
             Threading::GetCurrentProcessId,
@@ -844,8 +845,15 @@ fn accent(dark: bool) -> Color {
 /// Opens `url` with the app registered for its scheme (`ShellExecuteW`'s
 /// `open`): whether one took it. The URL passed `nsh_core::open_url`'s
 /// check, so it names no file or program to run: `ShellExecuteW` would
-/// run one given its path, which is why the check takes no `C:/…`.
+/// run one given its path, which is why the check takes no `C:/…`. It also
+/// tries what is no URL of a registered scheme as a name of the shell's, so
+/// only a scheme an app registered ([`is_url_scheme`]) reaches it.
 pub(crate) fn open_url(url: &str) -> bool {
+    let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+    if !is_url_scheme(scheme) {
+        log::debug!("windows: no app opens `{scheme}:` URLs");
+        return false;
+    }
     // SAFETY: plain call with valid NUL-terminated strings.
     let instance = unsafe {
         ShellExecuteW(
@@ -859,6 +867,26 @@ pub(crate) fn open_url(url: &str) -> bool {
     };
     // Above 32 is success; the rest are error codes.
     instance.0 as isize > 32
+}
+
+/// Whether an app, installed or packaged, registered `scheme` for its URLs:
+/// Windows marks the scheme's class with a value named `URL Protocol`.
+fn is_url_scheme(scheme: &str) -> bool {
+    // SAFETY: plain call with valid NUL-terminated strings; it only asks
+    // whether the value is there.
+    !scheme.is_empty()
+        && unsafe {
+            RegGetValueW(
+                HKEY_CLASSES_ROOT,
+                &HSTRING::from(scheme),
+                w!("URL Protocol"),
+                RRF_RT_ANY,
+                None,
+                None,
+                None,
+            )
+        }
+        .is_ok()
 }
 
 /// `Linking.openURL`: opens `url` on a thread of its own (a
@@ -5245,6 +5273,19 @@ pub(crate) fn clipboard_has_paste_payload(listens: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_registered_schemes_open() {
+        for scheme in ["http", "HTTPS", "mailto", "ms-settings"] {
+            assert!(is_url_scheme(scheme), "{scheme}");
+        }
+        for scheme in ["", "shell", "calc.exe", "txtfile", "nsh-unregistered"] {
+            assert!(!is_url_scheme(scheme), "{scheme}");
+        }
+        // Windows shows its own "Get an app" dialog for this one, and says
+        // it opened.
+        assert!(!open_url("nsh-unregistered:x"));
+    }
 
     #[test]
     fn an_ending_session_puts_the_app_in_the_background() {

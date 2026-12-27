@@ -10,6 +10,7 @@ const show = ({ range: { start, end }, text }: EditorEdit) =>
 
 export default function BaseEditorEdits() {
   const edits = signal("none");
+  const suffix = signal(false);
   let editor!: EditorRef;
   const caret = (line: number, column: number) => ({ anchor: { line, column }, head: { line, column } });
   return (
@@ -18,7 +19,7 @@ export default function BaseEditorEdits() {
         <Editor
           ref={r => (editor = r)}
           defaultValue={"foo\nbar\nfoo"}
-          search={{ query: "foo" }}
+          search={suffix() ? { query: "$", regex: true } : { query: "foo" }}
           onChange={e => edits.set(e.edits.map(show).join(" "))}
           style={{ flex: 1 }}
         />
@@ -34,6 +35,15 @@ export default function BaseEditorEdits() {
       />
       <View testID="undo" style={{ height: 20 }} onPress={() => editor.run("undo")} />
       <View testID="replace-all" style={{ height: 20 }} onPress={() => editor.replaceAll("quux")} />
+      <View
+        testID="ends"
+        style={{ height: 20 }}
+        onPress={() => {
+          editor.setSelections([caret(0, 4)]);
+          suffix.set(true);
+        }}
+      />
+      <View testID="suffix" style={{ height: 20 }} onPress={() => editor.replace("!")} />
     </View>
   );
 }

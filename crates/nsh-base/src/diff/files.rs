@@ -911,6 +911,30 @@ Binary files a/logo.png and b/logo.png differ
     }
 
     #[test]
+    fn paths_that_differ_by_a_trailing_space_collapse_separately() {
+        // Git puts a tab after a path containing spaces in the --- and +++ lines.
+        let patch = "\
+diff --git a/notes b/notes
+--- a/notes
++++ b/notes
+@@ -1 +1 @@
+-old
++new
+diff --git a/notes  b/notes\x20
+--- a/notes \t
++++ b/notes \t
+@@ -1 +1 @@
+-before
++after
+";
+        let mut files = Files::default();
+        files.set(join(patch, None, false).sections);
+        files.set_collapsed("notes", Some(true)).unwrap();
+        assert!(!files.file(1).unwrap().collapsed);
+        assert_eq!(files.index("notes "), Some(1));
+    }
+
+    #[test]
     fn collapsed_files_stay_collapsed_while_the_patch_has_them() {
         let mut files = Files::default();
         files.set(join(PATCH, None, false).sections);

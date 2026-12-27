@@ -137,8 +137,9 @@ const update = await checkForUpdate(wantsBeta() ? { channel: "beta" } : undefine
 
 Every channel is checked as the default source is: the same `publicKey`, and only a newer version is
 offered. Leaving a channel therefore never goes back: an app on `1.3.0-beta.2` that checks the default source again is
-offered `1.3.0`, not `1.2.0`. Publish each channel's manifest with `nsh update-manifest` as usual; a channel's
-archives' relative URLs resolve next to its own manifest.
+offered `1.3.0`, not `1.2.0`. Publish a channel's manifest with `nsh update-manifest --channel <name>`: apps then take
+it only from that channel. One written without `--channel` is taken from any source, so a release for everyone can be
+the same file in each. A channel's archives' relative URLs resolve next to its own manifest.
 
 ## downloadUpdate
 
@@ -471,6 +472,7 @@ file; with it, unsigned manifests are refused. `channels` names other manifests 
 | `allowHttp` | boolean | Allows plain HTTP for runtime feeds named by `source: "runtime"` |
 | `channels` | object | Channel name (letters, digits, `-`, `_`, `.`) to the HTTPS URL of its manifest, for `checkForUpdate({ channel })`. Requires `publicKey` |
 | `publicKey` | string | The Ed25519 key that signs the manifests (`latest.json.sig`). Required with `url` and `channels` |
+| `replaces` | string[] | Ids the app had before: apps installed under them take this app's manifests. Any other app refuses them |
 | `packages.roots` | string[] | Root public keys (`nsh keygen`'s `root.pub`) whose certified release keys sign the app's [OTA packages](#ota-updates). Without it the app runs no packages |
 | `packages.source` | `"runtime"` | The app's code names the package manifest at each check: `checkForPackage({ url })`. Requires `publicKey`; `github` and `url` become optional |
 | `packages.allowHttp` | boolean | With `source: "runtime"`: the feed may be plain HTTP. Its signature, notes and package stay on its origin when served over plain HTTP |
