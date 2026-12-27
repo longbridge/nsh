@@ -6313,14 +6313,23 @@ class Player {
   /** `focus()` on a view that is a stop of Tab: it takes the keyboard
    * focus as Tab gives it, with the ring (`focusVisible`, where browsers
    * take it) and `focus:` whatever the browser's heuristics decide after a
-   * click; one a click focused becomes keyboard focused. */
+   * click; one a click focused becomes keyboard focused. On a web view
+   * that is none, its page takes the keyboard, as from a click into it: no
+   * page can take it from the app around it on its own. */
   focusPressable(el) {
-    if (el.tabIndex !== 0) return;
+    const page = el.tabIndex !== 0 && el._props?.focusable !== false && !this.keysOff(el) ? el._frameEl : null;
+    if (el.tabIndex !== 0 && !page) return;
     if (el.isConnected === false || el._leftWith) {
       // A reused popup item may still be detached or leaving with its old
       // popup when its focus command runs. Focus it after the batch puts it
       // back and finishes removals; the browser ignores or undoes it now.
       (this.focusing ??= new Set()).add(el);
+      return;
+    }
+    if (page) {
+      page.focus({ preventScroll: true });
+      if (!el._webShown) el._focusPage = true;
+      this.pressFocus = page;
       return;
     }
     if (document.activeElement === el || (el._imeProxy && document.activeElement === el._imeProxy)) {
@@ -12694,6 +12703,7 @@ class Player {
     const key = JSON.stringify([url, html, base, before, after, scroll, js]);
     if (el._web === key) return;
     el._web = key;
+    this.webLoading(el);
     // Chrome drops a source given just as the frame's first page is put in
     // it: that page stays, and no `load` comes for the new one. Until one
     // has loaded, a new source gets a frame of its own over the last one,
@@ -12708,6 +12718,7 @@ class Player {
         if (next === el._frameEl) this.dropOldFrame(el);
       });
       if (focused) next.focus({ preventScroll: true });
+      if (this.pressFocus === frame) this.pressFocus = next;
       frame = next;
     }
     if (html != null || url) el._webOpening ??= true;
@@ -12782,6 +12793,13 @@ class Player {
     el._oldFrame = null;
   }
 
+  /** Web view `el` starts to load a page, which takes over the keyboard
+   * from the one there (`webLoaded`). */
+  webLoading(el) {
+    el._webShown = false;
+    if (globalThis.document?.activeElement === el._frameEl) el._focusPage = true;
+  }
+
   webNavigation(el, name, loading) {
     const state = { url: el._webUrl ?? "", title: el._webTitle ?? "", loading, canGoBack: false, canGoForward: false };
     if (el._events.has(name)) this.event(el._id, name, state);
@@ -12793,6 +12811,16 @@ class Player {
     if (!frame.getAttribute("src") && !frame.hasAttribute("srcdoc")) return;
     el._webOpening = false;
     this.dropOldFrame(el);
+    // The frame took the focus before this page was in it, which never
+    // heard of it: typing would reach neither the page nor the app.
+    if (el._focusPage) {
+      el._focusPage = false;
+      if (document.activeElement === frame) {
+        frame.blur();
+        frame.focus({ preventScroll: true });
+      }
+    }
+    el._webShown = true;
     if (el._token) {
       // The frame may show another site's page by now (a link of the HTML),
       // which gets a port as well. Only the HTML's bridge knows the token:
@@ -13066,6 +13094,7 @@ class Player {
       case "reload": {
         const frame = el?._frameEl;
         if (!frame) break;
+        this.webLoading(el);
         // The frame is another origin: it is loaded again rather than told to.
         if (frame.hasAttribute("srcdoc")) frame.srcdoc = frame.srcdoc;
         else if (frame.getAttribute("src")) frame.src = frame.getAttribute("src");
