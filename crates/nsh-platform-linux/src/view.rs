@@ -1055,6 +1055,7 @@ mod imp {
                 crate::native::Traversal::Done(moved) => return moved,
             }
             crate::key_focus::offer(&view);
+            crate::key_focus::direct(&view);
             let moved = self.parent_focus(direction);
             crate::key_focus::offered(&view);
             moved

@@ -510,6 +510,11 @@ pub struct ViewProps {
     /// (a list's from its start). Set by the core.
     #[doc(hidden)]
     pub right_to_left: bool,
+    /// The direction the view is laid out in, where that is not the one of
+    /// the view around it (`Inherit`). Set by the core, on Linux only: GTK
+    /// orders Tab by a widget's direction.
+    #[doc(hidden)]
+    pub direction: crate::element::LayoutDirection,
     /// The `disabled` prop. `accessibility.state.disabled` says it too, but
     /// also what the app only tells assistive technologies
     /// (`accessibilityState`). Set by the core.

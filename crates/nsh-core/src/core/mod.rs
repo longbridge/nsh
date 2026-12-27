@@ -240,6 +240,9 @@ mod prop_bit {
     /// setting any prop writes: in [`super::ScrollState`] it would be one
     /// more cache line.
     pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
+    /// The platform hears which direction it is laid out in
+    /// (`ViewProps::direction`, [`super::Core::sync_told_direction`]).
+    pub(super) const TOLD_DIRECTION: u8 = 4;
 }
 
 /// A layout root other than the surface's: screens, modals and header
@@ -1540,6 +1543,12 @@ impl Node {
             });
         }
         props.right_to_left = self.content_from_right();
+        if self.prop_bits & prop_bit::TOLD_DIRECTION != 0 {
+            props.direction = match self.rtl {
+                true => crate::element::LayoutDirection::Rtl,
+                false => crate::element::LayoutDirection::Ltr,
+            };
+        }
         props
     }
 

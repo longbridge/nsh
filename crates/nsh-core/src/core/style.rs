@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Whether the platform is told which views are laid out the other way than
+/// the view around them ([`Core::sync_told_direction`]). GTK alone orders Tab
+/// by it; elsewhere such a view stays as cheap as any (no `ViewProps`, and no
+/// native view on Android for one that draws nothing).
+const TELLS_DIRECTION: bool = cfg!(any(
+    test,
+    all(target_os = "linux", not(target_env = "ohos"))
+));
+
 impl<M: TextEngine> Core<M> {
     /// Pushes the effective taffy style of `key`: the JS style, adjusted
     /// for scroll containers and list cells.
@@ -137,8 +146,10 @@ impl<M: TextEngine> Core<M> {
             // hide it.
             view.clear_background_images();
         }
+        let mut directed = false;
         if key != self.root {
-            self.nodes[key as usize].direction = direction;
+            let was = std::mem::replace(&mut self.nodes[key as usize].direction, direction);
+            directed = was != direction;
         }
         let rtl = self.resolved_rtl(key);
         let mut pending = pending;
@@ -168,6 +179,9 @@ impl<M: TextEngine> Core<M> {
                 rtl,
             },
         );
+        if directed {
+            self.sync_told_direction(key);
+        }
         Ok(())
     }
 
@@ -739,11 +753,62 @@ impl<M: TextEngine> Core<M> {
     /// and of the nodes inheriting it.
     pub(super) fn update_direction(&mut self, key: Key) {
         let rtl = self.resolved_rtl(key);
-        if self.nodes[key as usize].rtl == rtl {
+        let node = &self.nodes[key as usize];
+        // Laid out as before, the view around it may not be.
+        let directed = node.direction.is_some() || node.shows_apart();
+        if node.rtl == rtl {
+            if directed {
+                self.sync_told_direction(key);
+            }
             return;
         }
         self.flip_direction(key, rtl);
+        if directed {
+            self.sync_told_direction(key);
+        }
         self.direction_changed(key);
+    }
+
+    /// Works out whether the platform hears of `key`'s direction
+    /// (`ViewProps::direction`): it does where a `direction` lays it out the
+    /// other way than its parent. What shows in a root view or a window of
+    /// its own is in another view there: it says its direction wherever the
+    /// app wrote one around it.
+    #[inline(never)]
+    fn sync_told_direction(&mut self, key: Key) {
+        if !TELLS_DIRECTION || key == self.root {
+            return;
+        }
+        let node = &self.nodes[key as usize];
+        let told = match node.kind {
+            // Nothing in them for Tab to order (a text's inline views aside).
+            Kind::Text | Kind::RawText | Kind::Input | Kind::Image => false,
+            _ if node.shows_apart() => {
+                let parent = |&k: &Key| match self.nodes[k as usize].parent {
+                    NO_KEY => None,
+                    parent => Some(parent),
+                };
+                std::iter::successors(Some(key), parent)
+                    .take_while(|&k| k != self.root)
+                    .any(|k| self.nodes[k as usize].direction.is_some())
+            }
+            _ => {
+                let around = match node.parent {
+                    NO_KEY => self.root,
+                    parent => parent,
+                };
+                node.direction.is_some() && node.rtl != self.nodes[around as usize].rtl
+            }
+        };
+        let was = node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
+        if told || was {
+            let node = &mut self.nodes[key as usize];
+            node.prop_bits &= !prop_bit::TOLD_DIRECTION;
+            if told {
+                node.prop_bits |= prop_bit::TOLD_DIRECTION;
+            }
+            self.mark(key, dirty::VIEW_PROPS);
+        }
     }
 
     pub(super) fn direction_changed(&mut self, key: Key) {

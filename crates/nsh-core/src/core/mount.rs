@@ -425,6 +425,7 @@ impl<M: TextEngine> Core<M> {
             || node.list.as_ref().is_some_and(|l| l.parent)
             || node.has_overlay_props()
             || node.content_from_right()
+            || node.prop_bits & prop_bit::TOLD_DIRECTION != 0
             || node.rare().selection_margins != (Points::ZERO, Points::ZERO)
         {
             flags |= dirty::VIEW_PROPS;

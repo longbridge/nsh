@@ -35,7 +35,8 @@ use std::{
 
 use gtk4::{self as gtk, gdk, glib, graphene, prelude::*};
 use nsh_core::{
-    EventKind, EventPayload, ViewKind,
+    EventKind, EventPayload, ROOT_ID, ViewKind,
+    element::LayoutDirection,
     geometry::{Points, point},
     input as core_input,
     keymap::Key,
@@ -164,19 +165,51 @@ pub(crate) fn tab_through_overlays(root: &NshView, direction: gtk::DirectionType
 }
 
 /// GTK's Tab goes through the children in a row in the direction of the
-/// widget they are in, the desktop language's unless it has its own: a
-/// horizontal scroll view gets the one it is laid out in.
+/// widget they are in, the desktop language's unless it has its own: a view
+/// Tab goes into gets the one it is laid out in. Done as Tab arrives, not as
+/// the view mounts: few views ever hear of a Tab.
 pub(crate) fn direct(view: &NshView) {
-    let direction = {
-        let s = view.state();
-        match &s.scroll {
-            None => return,
-            Some(scroll) if !scroll.horizontal => gtk::TextDirection::None,
-            Some(scroll) if scroll.mirrored || s.props.right_to_left => gtk::TextDirection::Rtl,
-            Some(_) => gtk::TextDirection::Ltr,
-        }
+    let in_a_row = || {
+        view.first_child()
+            .is_some_and(|c| c.next_sibling().is_some())
     };
-    view.set_direction(direction);
+    if TABBING.get() && in_a_row() {
+        let direction = laid_out(view);
+        if view.direction() != direction {
+            view.set_direction(direction);
+        }
+    }
+}
+
+/// The direction `view` is laid out in: its own, or that of the nearest view
+/// around it that the core says is laid out another way
+/// (`ViewProps::direction`), else the surface's, which its root view has
+/// (`MountItem::LayoutDirection`).
+fn laid_out(view: &NshView) -> gtk::TextDirection {
+    let mut at = view.clone();
+    loop {
+        match at.state().props.direction {
+            LayoutDirection::Ltr => return gtk::TextDirection::Ltr,
+            LayoutDirection::Rtl => return gtk::TextDirection::Rtl,
+            LayoutDirection::Inherit => {}
+        }
+        match at.parent_view() {
+            Some(around) if at.id() != ROOT_ID => at = around,
+            _ => break,
+        }
+    }
+    if at.id() == ROOT_ID {
+        return at.direction();
+    }
+    // The root view of a window of the app's own.
+    Surface::all()
+        .into_iter()
+        .find(|surface| {
+            crate::window::roots(surface)
+                .iter()
+                .any(|(_, root)| *root == at)
+        })
+        .map_or_else(|| at.direction(), |surface| surface.root.direction())
 }
 
 /// Whether a view right under `view` is an overlay with a place of its own
@@ -224,7 +257,7 @@ fn children_on_screen(view: &NshView) -> Vec<NshView> {
             (middle.y(), middle.x(), child)
         })
         .collect();
-    let rtl = view.direction() == gtk::TextDirection::Rtl;
+    let rtl = laid_out(view) == gtk::TextDirection::Rtl;
     children.sort_by(|a, b| {
         let along = a.1.total_cmp(&b.1);
         a.0.total_cmp(&b.0)
@@ -3209,26 +3242,28 @@ mod tests {
         Some(view.id())
     }
 
-    /// Tab goes through a horizontal scroll view the way it is laid out,
-    /// from its right when that is right to left, whatever the desktop's
-    /// language: a scroll view's children by their frames
-    /// (`ViewProps::right_to_left`), a list's mirrored. Also where the views
-    /// are walked here, for an overlay.
+    /// Tab goes through a row the way it is laid out, from its right when
+    /// that is right to left, whatever the desktop's language: the app's
+    /// direction, or one of its own around the row
+    /// (`ViewProps::direction`). Also where the views are walked here, for
+    /// an overlay.
     #[test]
-    fn tab_goes_through_a_horizontal_scroll_view_as_it_is_laid_out() {
+    fn tab_goes_through_a_row_as_it_is_laid_out() {
         run(|| {
             use gtk::DirectionType::{TabBackward, TabForward};
             #[derive(Clone, Copy, Debug, PartialEq)]
             enum Row {
-                LeftToRight,
-                RightToLeft,
-                RightToLeftList,
+                View,
+                Scroll,
+                List,
             }
-            let walk = |row: Row, overlay: bool| {
+            let walk = |row: Row, app_rtl: bool, rtl: bool, overlay: bool| {
                 let surface = surface();
-                // The first of the three is the leftmost, or the rightmost.
+                apply(&surface, &[MountItem::LayoutDirection { rtl: app_rtl }]);
+                // The first of the three is the leftmost, or the rightmost:
+                // a list's cells count from its start either way.
                 let x = |at: f32| {
-                    if row == Row::RightToLeft {
+                    if rtl && row != Row::List {
                         200.0 - at
                     } else {
                         at
@@ -3237,7 +3272,8 @@ mod tests {
                 let mut items = Vec::new();
                 for (id, parent, rect) in [
                     (2, ROOT_ID, frame(0.0, 0.0, 100.0, 30.0)),
-                    (3, ROOT_ID, frame(0.0, 40.0, 300.0, 30.0)),
+                    (8, ROOT_ID, frame(0.0, 40.0, 300.0, 30.0)),
+                    (3, 8, frame(0.0, 0.0, 300.0, 30.0)),
                     (4, 3, frame(x(0.0), 0.0, 100.0, 30.0)),
                     (5, 3, frame(x(100.0), 0.0, 100.0, 30.0)),
                     (6, 3, frame(x(200.0), 0.0, 100.0, 30.0)),
@@ -3246,7 +3282,7 @@ mod tests {
                     items.extend([
                         MountItem::Create {
                             id,
-                            kind: if id == 3 {
+                            kind: if id == 3 && row != Row::View {
                                 ViewKind::Scroll
                             } else {
                                 ViewKind::View
@@ -3259,24 +3295,35 @@ mod tests {
                         },
                         MountItem::Frame { id, frame: rect },
                     ]);
-                    if id != 3 {
+                    if !matches!(id, 3 | 8) {
                         let mut events = EventMask::default();
                         events.set(EventKind::Press, true);
                         items.push(MountItem::Events { id, events });
                     }
                 }
-                items.push(MountItem::ScrollConfig {
-                    id: 3,
-                    horizontal: true,
-                    scrollbar_visible: false,
-                    replaced: false,
-                    scroll_value: None,
-                    pull_value: None,
-                    keyboard_dismiss: Default::default(),
-                    mirrored: row == Row::RightToLeftList,
-                });
+                if row != Row::View {
+                    items.push(MountItem::ScrollConfig {
+                        id: 3,
+                        horizontal: true,
+                        scrollbar_visible: false,
+                        replaced: false,
+                        scroll_value: None,
+                        pull_value: None,
+                        keyboard_dismiss: Default::default(),
+                        mirrored: rtl && row == Row::List,
+                    });
+                }
                 apply(&surface, &items);
-                if row == Row::RightToLeft {
+                if rtl != app_rtl {
+                    props(&surface, 8, |props| {
+                        props.direction = if rtl {
+                            LayoutDirection::Rtl
+                        } else {
+                            LayoutDirection::Ltr
+                        };
+                    });
+                }
+                if row == Row::Scroll && rtl {
                     props(&surface, 3, |props| props.right_to_left = true);
                 }
                 if overlay {
@@ -3293,22 +3340,30 @@ mod tests {
                 window.destroy();
                 order
             };
+            let expected = [
+                [[2, 4, 5, 6, 7], [6, 5, 4, 2, 7]],
+                [[2, 7, 4, 5, 6], [5, 4, 7, 2, 6]],
+            ];
             let default = gtk::Widget::default_direction();
+            let mut wrong = Vec::new();
             for desktop in [gtk::TextDirection::Ltr, gtk::TextDirection::Rtl] {
                 gtk::Widget::set_default_direction(desktop);
-                for row in [Row::LeftToRight, Row::RightToLeft, Row::RightToLeftList] {
-                    let orders = [false, true].map(|overlay| walk(row, overlay));
-                    let expected = [
-                        [[2, 4, 5, 6, 7], [6, 5, 4, 2, 7]],
-                        [[2, 7, 4, 5, 6], [5, 4, 7, 2, 6]],
-                    ];
-                    if orders != expected {
-                        gtk::Widget::set_default_direction(default);
+                for row in [Row::View, Row::Scroll, Row::List] {
+                    for (app_rtl, rtl) in
+                        [(false, false), (false, true), (true, false), (true, true)]
+                    {
+                        let orders = [false, true].map(|overlay| walk(row, app_rtl, rtl, overlay));
+                        if orders != expected {
+                            wrong.push(format!(
+                                "{row:?}, right to left {rtl} in an app {app_rtl}, \
+                                 a {desktop:?} desktop: {orders:?}"
+                            ));
+                        }
                     }
-                    assert_eq!(orders, expected, "{row:?} on a {desktop:?} desktop");
                 }
             }
             gtk::Widget::set_default_direction(default);
+            assert!(wrong.is_empty(), "{wrong:#?}");
         });
     }
 

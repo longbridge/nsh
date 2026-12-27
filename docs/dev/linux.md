@@ -239,8 +239,9 @@ bubble back up. What NSH adds:
   GDK does not mark auto-repeats: a binding without `repeat` fires once until the window's capture-phase key
   controller sees a release.
 - **Focus**: Tab / Shift+Tab is GTK's, in screen order (GTK sorts a container's children by position; along a
-  row in the direction of the widget they are in, which `key_focus::direct` sets on a horizontal scroll view). While an overlay
-  with a place in the Tab order shows (`ViewProps::tab_after`: a popover's content follows its trigger; a tooltip has one too),
+  row in the direction of the widget they are in, which `key_focus::direct` sets to the one the view is laid out in, as Tab
+  comes to it: the app's, or that of the nearest view the core says is laid out the other way, `ViewProps::direction`).
+  While an overlay with a place in the Tab order shows (`ViewProps::tab_after`: a popover's content follows its trigger; a tooltip has one too),
   `key_focus::tab_through_overlays` walks the views itself, in the same screen order but for the overlay. Hidden screens
   are not child visible, and the views under the newest dialog cannot take the focus. Closing or releasing a dialog
   restores the prior keyboard focus inside its window when no other control has taken it and no newer modal remains

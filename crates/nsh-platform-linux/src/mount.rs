@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use gtk4::prelude::*;
+use gtk4::{self as gtk, prelude::*};
 use nsh_core::{Command, LayoutAnimation, MountItem, NodeId, PointerEvents, ROOT_ID, ViewKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -384,7 +384,6 @@ impl Mounter {
                         *replaced,
                         *mirrored,
                     );
-                    crate::key_focus::direct(view);
                 }
             }
             MountItem::ScrollContent { id, size } => {
@@ -397,7 +396,15 @@ impl Mounter {
                     crate::scroll::scroll_by(surface, view, dx.0, dy.0);
                 }
             }
-            MountItem::LayoutDirection { rtl } => self.rtl = *rtl,
+            MountItem::LayoutDirection { rtl } => {
+                self.rtl = *rtl;
+                // What Tab goes by in it (`key_focus::direct`).
+                self.root.set_direction(if *rtl {
+                    gtk::TextDirection::Rtl
+                } else {
+                    gtk::TextDirection::Ltr
+                });
+            }
             MountItem::Overflow { id, extent } => {
                 if let Some(view) = self.get(*id) {
                     let old = std::mem::replace(&mut view.state_mut().overflow, *extent);
@@ -472,13 +479,20 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
+                if view.state().props.direction != props.direction {
+                    let mut state = view.state_mut();
+                    state.props.direction = props.direction;
+                    if state.props == *props {
+                        // All that a row with a `direction` has to say.
+                        return;
+                    }
+                }
                 let was_draw_extra = view.uses_draw_extra();
                 let new_document = view.state().props.selection_document
                     != props.selection_document
                     || view.state().props.selection_margins != props.selection_margins;
                 view.set_can_target(!matches!(props.pointer_events, PointerEvents::None));
                 view.state_mut().props = props.clone();
-                crate::key_focus::direct(view);
                 crate::input::props_changed(surface, view);
                 crate::selectable_view::props_changed(surface, view);
                 if new_document {

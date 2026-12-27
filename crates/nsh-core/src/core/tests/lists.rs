@@ -3250,7 +3250,7 @@ fn a_right_to_left_scroll_view_is_read_from_the_right() {
         if !direction.is_empty() {
             ops.push(style_op(
                 id,
-                &[("direction", StyleValue::Str(direction.into()))],
+                &[("direction", StyleValue::Str(direction))],
             ));
         }
         ops
@@ -3266,7 +3266,7 @@ fn a_right_to_left_scroll_view_is_read_from_the_right() {
     apply(&mut c, create(5, Tag::View, ROOT_ID, "rtl"));
     apply(&mut c, create(6, Tag::Scroll, 5, ""));
     assert_eq!(read(&mut c, 6), Some(true));
-    let direct = |to: &'static str| vec![style_op(2, &[("direction", StyleValue::Str(to.into()))])];
+    let direct = |to: &'static str| vec![style_op(2, &[("direction", StyleValue::Str(to))])];
     apply(&mut c, direct("ltr"));
     assert_eq!(read(&mut c, 2), Some(false));
     apply(&mut c, direct("rtl"));
@@ -3281,6 +3281,112 @@ fn a_right_to_left_scroll_view_is_read_from_the_right() {
     assert_eq!(read(&mut c, 2), Some(false));
     apply(&mut c, horizontal(true));
     assert_eq!(read(&mut c, 2), Some(true));
+}
+
+/// The platform hears of a view laid out another way than the view around it,
+/// and of no other: not of what takes its direction, nor of a `direction`
+/// that changes nothing, however either comes to be.
+#[test]
+fn a_view_laid_out_the_other_way_says_its_direction() {
+    use crate::element::LayoutDirection::{self, Inherit, Ltr, Rtl};
+    fn told(c: &mut Core<FakeEngine>) -> Vec<(NodeId, LayoutDirection)> {
+        let items = c.commit().map(|batch| batch.items).unwrap_or_default();
+        let mut told: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ViewProps { id, props } => Some((*id, props.direction)),
+                _ => None,
+            })
+            .collect();
+        told.sort_by_key(|(id, _)| *id);
+        told
+    }
+    let view = |id, parent| {
+        [
+            Op::Create { id, tag: Tag::View },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let direct = |id, to: &'static str| {
+        let value = (!to.is_empty()).then_some(("direction", StyleValue::Str(to)));
+        style_op(id, value.as_slice())
+    };
+    let app = |rtl| Op::SetProp {
+        id: ROOT_ID,
+        prop: Prop::LayoutDirection(rtl),
+    };
+    let mut c = core();
+    // 2 (rtl) holds 3, which holds 4 (ltr); 5 (ltr) is beside it.
+    let mut ops: Vec<Op> = [view(2, ROOT_ID), view(3, 2), view(4, 3), view(5, ROOT_ID)]
+        .into_iter()
+        .flatten()
+        .collect();
+    ops.extend([direct(2, "rtl"), direct(4, "ltr"), direct(5, "ltr")]);
+    apply(&mut c, ops);
+    assert_eq!(told(&mut c), [(2, Rtl), (4, Ltr)]);
+    apply(&mut c, vec![app(true)]);
+    assert_eq!(told(&mut c), [(2, Inherit), (5, Ltr)]);
+    // Its own, the same as what it is in, goes; then what it is in turns.
+    apply(&mut c, vec![direct(2, "")]);
+    assert_eq!(told(&mut c), []);
+    apply(&mut c, vec![app(false)]);
+    assert_eq!(told(&mut c), [(4, Inherit), (5, Inherit)]);
+    apply(&mut c, vec![direct(3, "rtl")]);
+    assert_eq!(told(&mut c), [(3, Rtl), (4, Ltr)]);
+    // Moved out of it.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 5,
+            child: 4,
+            before: None,
+        }],
+    );
+    assert_eq!(told(&mut c), [(4, Inherit)]);
+    // A dialog shows in the root view: it says the direction written around
+    // it, also one that is the app's, and in a view inserted after it (9).
+    let dialog = |id, parent| {
+        [
+            Op::Create {
+                id,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let [create, insert] = view(9, 5);
+    let mut ops = vec![create, direct(9, "rtl")];
+    ops.extend(
+        [
+            dialog(6, 5),
+            dialog(7, 3),
+            dialog(8, ROOT_ID),
+            dialog(10, 9),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    ops.push(insert);
+    apply(&mut c, ops);
+    let props = told(&mut c);
+    assert!(
+        [(6, Ltr), (7, Rtl), (9, Rtl), (10, Rtl)]
+            .iter()
+            .all(|p| props.contains(p)),
+        "{props:?}"
+    );
+    assert!(
+        !props.iter().any(|p| p.0 == 8 && p.1 != Inherit),
+        "{props:?}"
+    );
 }
 
 /// A list in its parent's viewport is a plain view: its props tell the
