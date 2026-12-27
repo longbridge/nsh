@@ -11,7 +11,12 @@
 //! at the start of a commit, so a view starts with all the props set in
 //! the JS turn before.
 
-use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -203,6 +208,13 @@ impl Handlers {
     /// Adds `listener` of `kind` to node `node`'s, after the ones it has.
     pub(super) fn push(&mut self, node: NodeId, kind: EventKind, listener: Listener<EventPayload>) {
         self.by_node.entry(node).or_default().push((kind, listener));
+    }
+
+    /// Drops `listener` from node `node`'s.
+    fn remove_listener(&mut self, node: NodeId, listener: &Listener<EventPayload>) {
+        if let Some(handlers) = self.by_node.get_mut(&node) {
+            handlers.retain(|(_, l)| !l.ptr_eq(listener));
+        }
     }
 
     /// Drops node `node`'s handlers.
@@ -9506,11 +9518,67 @@ impl<M: TextEngine> Core<M> {
         false
     }
 
+    /// Adds a ref's `listener` of `kind` to node `id`, or takes it off
+    /// ([`crate::element::ElementRef::listen_mouse_move`]). `enabled` remembers that
+    /// the node listens to `kind` only for it.
+    fn listen_by_ref(
+        &mut self,
+        id: NodeId,
+        kind: EventKind,
+        listener: Listener<EventPayload>,
+        on: bool,
+        enabled: &Cell<bool>,
+    ) {
+        let id = self.base_of(id);
+        // The node may be gone by the time its listener is.
+        let (Ok(key), Some(host)) = (self.key(id), self.host_of(id)) else {
+            return;
+        };
+        let Some(inst) = self.components.instances.get_mut(&host) else {
+            return;
+        };
+        if on {
+            inst.handlers.push(id, kind, listener);
+        } else {
+            inst.handlers.remove_listener(id, &listener);
+            // Another ref's is still there, or the node's own.
+            if !enabled.get() || inst.handlers.of(id).iter().any(|(k, _)| *k == kind) {
+                return;
+            }
+        }
+        if on && self.nodes[key as usize].events.contains(kind) {
+            return;
+        }
+        enabled.set(on);
+        let op = if id == host {
+            // A listener the app gives the component, or takes back,
+            // meanwhile leaves the root's own.
+            if let Some(root) = inst.root.as_mut() {
+                root.events.set(kind, on);
+            }
+            self.host_listen(id, kind)
+        } else {
+            Op::Listen {
+                id,
+                event: kind,
+                enabled: on,
+            }
+        };
+        let _ = self.apply_op(op);
+    }
+
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
                 let _ = self.apply_op(Op::Command { id, command });
             }
+            Action::Listen {
+                id,
+                kind,
+                listener,
+                on,
+                enabled,
+            } => self.listen_by_ref(id, kind, listener, on, &enabled),
             // Answered as the command leaves for the platform
             // (`Core::take_commands`) or when the platform reports it.
             Action::WriteClipboard(command, answer) => {

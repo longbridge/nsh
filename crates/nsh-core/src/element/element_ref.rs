@@ -22,14 +22,14 @@ use std::{
 };
 
 use super::{
-    Answer, Component, ReadSignal, cleanup,
+    Answer, Component, Listener, ReadSignal, cleanup, events,
     reactive::Kept,
     signal,
     task::{Action, Executor},
 };
 use crate::{
-    Command, EditAction, JsonValue, LayoutAnimation, LayoutTransition, ListScrollPosition,
-    Measurement, NodeId,
+    Command, EditAction, EventKind, EventPayload, JsonValue, LayoutAnimation, LayoutTransition,
+    ListScrollPosition, Measurement, MouseEvent, NodeId,
     geometry::{Bounds, Percentage, Point, Points},
 };
 
@@ -421,6 +421,58 @@ impl ElementRef {
             });
         }
         rtl.read_only()
+    }
+
+    /// The mouse's moves over the element carrying the ref, as
+    /// [`super::Interactive::on_mouse_move`], until the current owner is
+    /// disposed: for a component that needs them only in a passing state,
+    /// as the platform reports none the rest of the time. Does nothing
+    /// while no rendered element carries the ref.
+    #[doc(hidden)]
+    pub fn listen_mouse_move(&self, listener: impl Fn(&MouseEvent) + 'static) {
+        self.listen(
+            EventKind::MouseMove,
+            events::typed(listener.into(), events::mouse),
+        );
+    }
+
+    /// The scrolling of the scroll view or list carrying the ref, as
+    /// [`super::Scrollable::on_scroll`], for as long as
+    /// [`Self::listen_mouse_move`] listens.
+    #[doc(hidden)]
+    pub fn listen_scroll(&self, listener: impl Fn(&events::ScrollEvent) + 'static) {
+        self.listen(
+            EventKind::Scroll,
+            events::typed(listener.into(), events::scroll),
+        );
+    }
+
+    /// `listener` hears `kind` on the element until the current owner is
+    /// disposed, after the element's own listeners.
+    fn listen(&self, kind: EventKind, listener: Listener<EventPayload>) {
+        let enabled = Rc::new(Cell::new(false));
+        let action = move |id: NodeId, on: bool| Action::Listen {
+            id,
+            kind,
+            listener: listener.clone(),
+            on,
+            enabled: enabled.clone(),
+        };
+        let Some(target) = self.target() else {
+            return;
+        };
+        let Some(id) = self.reach(|node, executor| {
+            executor.act(action(node, true));
+            node
+        }) else {
+            return;
+        };
+        let executor = target.0.executor.clone();
+        cleanup(move || {
+            if let Some(executor) = executor.upgrade() {
+                executor.act(action(id, false));
+            }
+        });
     }
 
     /// What an element carrying the ref holds; `None` once its owner is
