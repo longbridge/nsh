@@ -29,6 +29,10 @@
 //! redrawn now and then (a chart updated every few seconds) gains nothing
 //! from.
 //!
+//! A canvas drawn there again as a whole ([`CanvasState::may_flatten`]) may
+//! be kept as coverage and one color, and Core Graphics then draws one shape
+//! wrong: a lone arc with butt caps ([`Replay::paint`]).
+//!
 //! Images are loaded through [`crate::image::load`] when a drawing names
 //! them, kept per canvas and drawn once loaded, at their natural size in
 //! pixels as points (as a canvas bitmap's CSS pixels).
@@ -330,7 +334,7 @@ fn slot_number(args: &[Option<AnimationValue>], s: u16) -> f32 {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum LayerPart {
     Whole { asynchronous: bool },
-    Prefix,
+    Prefix { asynchronous: bool },
     Suffix,
 }
 
@@ -703,6 +707,8 @@ impl CanvasState {
         };
         let suffix = part == LayerPart::Suffix;
         self.cadence.paint(Instant::now());
+        // The suffix's layer never draws on Core Animation's threads.
+        let flattens = self.may_flatten(part == LayerPart::Prefix { asynchronous: true });
         if !suffix && covers(dirty, frame, scale) {
             self.painted.set(Some(Painted {
                 frame,
@@ -728,6 +734,7 @@ impl CanvasState {
             unsafe { CGContext::begin_transparency_layer(Some(cx), None) };
         }
         let mut replay = Replay::new(cx, self, base);
+        replay.flattens = flattens;
         for (i, op) in ops.iter().enumerate() {
             if suffix
                 && i < split
@@ -754,6 +761,14 @@ impl CanvasState {
     /// (`drawsAsynchronously`): when it paints often and keeps no layer.
     pub(crate) fn draws_asynchronously(&self) -> bool {
         self.cadence.frequent.get() && !self.keeps_prefix()
+    }
+
+    /// Whether Core Animation may keep what is painted now as coverage and
+    /// one color (A8) rather than as colors, drawing it on the GPU: it does
+    /// for a drawing in one color, or in grays, but not when it draws again
+    /// only part of a picture it holds, as animated slots do.
+    fn may_flatten(&self, asynchronous: bool) -> bool {
+        asynchronous && self.painted.get().is_none()
     }
 
     /// Replays `self` into an unshifted bitmap of `size` points (`offscreen`).
@@ -789,6 +804,7 @@ impl CanvasState {
     ) {
         let size = frame.size;
         self.cadence.paint(Instant::now());
+        let flattens = self.may_flatten(asynchronous);
         let canvas = self;
         let Some(drawing) = canvas.drawing.as_ref() else {
             return;
@@ -809,6 +825,7 @@ impl CanvasState {
             .then(|| canvas.prefix(cx, drawing, split, size, scale, asynchronous))
             .flatten();
         let mut replay = Replay::new(cx, canvas, base);
+        replay.flattens = flattens;
         // Clearing and composite operations combine with what the canvas drew,
         // as on a canvas bitmap: never with what is behind it (AppKit may draw
         // views into one context, as when caching a display for a snapshot).
@@ -1044,6 +1061,10 @@ struct Replay<'a> {
     stack: Vec<(State, bool)>,
     /// The current path, in the view's space.
     path: CFRetained<CGMutablePath>,
+    /// Whether the current path is one arc and nothing else.
+    lone_arc: bool,
+    /// [`CanvasState::may_flatten`].
+    flattens: bool,
     /// The view's space in the context's base space ([`draw`]).
     base: CGAffineTransform,
 }
@@ -1052,7 +1073,15 @@ struct Replay<'a> {
 #[derive(Clone, Copy)]
 enum Mode {
     Fill(FillRule),
-    Stroke,
+    Stroke {
+        /// The shape is one arc and nothing else.
+        lone_arc: bool,
+    },
+}
+
+/// Whether `op` adds an arc of a circle or an ellipse.
+fn is_arc(op: &PathOp) -> bool {
+    matches!(op, PathOp::Arc { .. } | PathOp::Ellipse { .. })
 }
 
 /// What a paint fills or strokes.
@@ -1104,6 +1133,8 @@ impl<'a> Replay<'a> {
             state: State::default(),
             stack: Vec::new(),
             path: CGMutablePath::new(),
+            lone_arc: false,
+            flattens: false,
             base,
         }
     }
@@ -1158,9 +1189,13 @@ impl<'a> Replay<'a> {
             CanvasOp::SetTransform(m) => {
                 self.state.ctm = Affine(m.map(|v| self.n(v)));
             }
-            CanvasOp::BeginPath => self.path = CGMutablePath::new(),
+            CanvasOp::BeginPath => {
+                self.path = CGMutablePath::new();
+                self.lone_arc = false;
+            }
             CanvasOp::Path(p) => {
                 let path = self.path.clone();
+                self.lone_arc = is_arc(p) && CGPath::is_empty(Some(&path));
                 self.add_path_op(&path, p, self.state.ctm);
             }
             CanvasOp::Fill(path, rule) => {
@@ -1168,8 +1203,12 @@ impl<'a> Replay<'a> {
                 self.paint(Shape::Path(&path), Mode::Fill(*rule));
             }
             CanvasOp::Stroke(path) => {
+                let lone_arc = match path.as_deref() {
+                    None => self.lone_arc,
+                    Some(ops) => matches!(ops, [op] if is_arc(op)),
+                };
                 let path = self.resolve(path.as_deref());
-                self.paint(Shape::Path(&path), Mode::Stroke);
+                self.paint(Shape::Path(&path), Mode::Stroke { lone_arc });
             }
             CanvasOp::Clip(path, rule) => {
                 // The clip ends at the innermost `save`'s `restore`: the
@@ -1191,7 +1230,10 @@ impl<'a> Replay<'a> {
             CanvasOp::FillRect(r) => {
                 self.paint(Shape::Rect(self.rect(r)), Mode::Fill(FillRule::NonZero));
             }
-            CanvasOp::StrokeRect(r) => self.paint(Shape::Rect(self.rect(r)), Mode::Stroke),
+            CanvasOp::StrokeRect(r) => {
+                let mode = Mode::Stroke { lone_arc: false };
+                self.paint(Shape::Rect(self.rect(r)), mode);
+            }
             CanvasOp::ClearRect(r) => {
                 let path = self.rect_path(self.rect(r));
                 CGContext::save_g_state(c);
@@ -1492,7 +1534,7 @@ impl<'a> Replay<'a> {
         }
         let paint = match mode {
             Mode::Fill(_) => &s.fill,
-            Mode::Stroke => &s.stroke,
+            Mode::Stroke { .. } => &s.stroke,
         };
         // A gradient is drawn through a clip, which would clip its shadow
         // too: drawn in a transparency layer, the shadow falls from what
@@ -1532,7 +1574,7 @@ impl<'a> Replay<'a> {
                     }
                 }
             }
-            Mode::Stroke => {
+            Mode::Stroke { lone_arc } => {
                 // Stroke in user space: widths and dashes follow the
                 // transform.
                 let Some(inverse) = s.ctm.inverse() else {
@@ -1578,6 +1620,16 @@ impl<'a> Replay<'a> {
                 match self.color(paint) {
                     Some(color) => {
                         CGContext::set_stroke_color_with_color(c, Some(&self.cg_color(color)));
+                        // Core Graphics has a shader of its own for one arc
+                        // with butt caps, which writes the color's red where
+                        // a picture kept as coverage holds the coverage: a
+                        // dark arc nearly vanished (#8597). A move after the
+                        // arc, which draws nothing, has it drawn as other
+                        // paths are.
+                        if lone_arc && self.flattens && s.cap == LineCap::Butt {
+                            let end = CGContext::path_current_point(c);
+                            CGContext::move_to_point(c, end.x, end.y);
+                        }
                         CGContext::stroke_path(c);
                     }
                     None => {
@@ -1964,7 +2016,9 @@ mod tests {
                     CGRect::new(CGPoint::ZERO, size),
                     CGRect::new(CGPoint::ZERO, size),
                     scale,
-                    LayerPart::Prefix,
+                    LayerPart::Prefix {
+                        asynchronous: false,
+                    },
                     base,
                 );
                 CGContext::begin_transparency_layer(Some(&cx), None);

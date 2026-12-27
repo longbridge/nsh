@@ -910,7 +910,7 @@ define_class!(
             let canvas_layers = view.ivars().canvas_layers.borrow();
             let part = match canvas_layers.as_deref().and_then(|c| c.overlay.as_ref()) {
                 Some((top, _)) if std::ptr::eq(&**top, layer) => crate::canvas::LayerPart::Suffix,
-                Some(_) => crate::canvas::LayerPart::Prefix,
+                Some(_) => crate::canvas::LayerPart::Prefix { asynchronous },
                 None => crate::canvas::LayerPart::Whole { asynchronous },
             };
             let frame = layer.frame();
