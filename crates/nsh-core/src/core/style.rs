@@ -754,8 +754,11 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn update_direction(&mut self, key: Key) {
         let rtl = self.resolved_rtl(key);
         let node = &self.nodes[key as usize];
-        // Laid out as before, the view around it may not be.
-        let directed = node.direction.is_some() || node.shows_apart();
+        // Laid out as before, the view around it may not be. One told of
+        // before may have nothing more to say: it was `position: fixed`.
+        let directed = node.direction.is_some()
+            || node.shows_apart()
+            || node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
         if node.rtl == rtl {
             if directed {
                 self.sync_told_direction(key);

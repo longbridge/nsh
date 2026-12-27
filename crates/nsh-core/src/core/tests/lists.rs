@@ -3384,6 +3384,19 @@ fn a_view_laid_out_the_other_way_says_its_direction() {
         !props.iter().any(|p| p.0 == 8 && p.1 != Inherit),
         "{props:?}"
     );
+    // So does a view while it is `position: fixed`, and no longer.
+    let fix = |to: &'static str| style_op(12, &[("position", StyleValue::Str(to))]);
+    let mut ops: Vec<Op> = [view(11, ROOT_ID), view(12, 11)]
+        .into_iter()
+        .flatten()
+        .collect();
+    ops.extend([direct(11, "rtl"), fix("fixed")]);
+    apply(&mut c, ops);
+    let props = told(&mut c);
+    assert!(props.contains(&(12, Rtl)), "{props:?}");
+    apply(&mut c, vec![fix("relative")]);
+    let props = told(&mut c);
+    assert!(props.contains(&(12, Inherit)), "{props:?}");
 }
 
 /// A list in its parent's viewport is a plain view: its props tell the
