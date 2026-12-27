@@ -9,8 +9,8 @@ export default function BaseRichEditorConceal() {
     plugins: [starterKit(), new RichEditorPlugin("syntax")],
   });
   editor.setDecorations("syntax", [
-    { kind: "conceal", from: 5, to: 7 },
-    { kind: "conceal", from: 9, to: 11 },
+    { kind: "inline", from: 5, to: 7, attrs: { style: "display: none" } },
+    { kind: "inline", from: 9, to: 11, attrs: { style: "display: none" } },
   ]);
   return (
     <View style={{ gap: 4 }}>

@@ -1838,6 +1838,11 @@ fn replacement_decorations_conceal_and_substitute_rendered_text() {
     assert_eq!(doc_text(session.state().doc()), "- **hi**!");
 }
 
+fn display_none(from: usize, to: usize) -> Decoration {
+    let attrs = [("style".to_owned(), json!("color: #f00; Display: none"))];
+    Decoration::inline(from, to, attrs.into())
+}
+
 fn concealed_editor(os: Os, lines: &[&str], hidden: Vec<Decoration>) -> (Headless, EditorSession) {
     use nsh_base::rich_editor::state::{DecorationSet, PluginSpec, PluginState, Transaction};
 
@@ -1881,14 +1886,21 @@ fn concealed_editor(os: Os, lines: &[&str], hidden: Vec<Decoration>) -> (Headles
     (app, session)
 }
 
+fn every_hide() -> impl Iterator<Item = (Os, fn(usize, usize) -> Decoration)> {
+    [Os::Linux, Os::MacOs, Os::Windows]
+        .into_iter()
+        .flat_map(|os| {
+            [
+                (os, Decoration::conceal as fn(usize, usize) -> Decoration),
+                (os, display_none),
+            ]
+        })
+}
+
 #[test]
 fn keys_skip_concealed_delimiters_and_edit_the_visible_text() {
-    for os in [Os::Linux, Os::MacOs, Os::Windows] {
-        let (mut app, session) = concealed_editor(
-            os,
-            &["**Plan**"],
-            vec![Decoration::conceal(1, 3), Decoration::conceal(7, 9)],
-        );
+    for (os, hide) in every_hide() {
+        let (mut app, session) = concealed_editor(os, &["**Plan**"], vec![hide(1, 3), hide(7, 9)]);
         keys(&mut app, &["ctrl+home", "right"]);
         assert_eq!(session.state().selection().head(), 4, "{os:?}");
         app.type_text("id:editor", "x").unwrap();
@@ -1913,20 +1925,14 @@ fn keys_skip_concealed_delimiters_and_edit_the_visible_text() {
 
 #[test]
 fn backspace_and_delete_join_paragraphs_across_concealed_markers() {
-    for os in [Os::Linux, Os::MacOs, Os::Windows] {
-        let (mut app, session) = concealed_editor(
-            os,
-            &["ab", "**cd** e"],
-            vec![Decoration::conceal(5, 7), Decoration::conceal(9, 11)],
-        );
+    for (os, hide) in every_hide() {
+        let (mut app, session) =
+            concealed_editor(os, &["ab", "**cd** e"], vec![hide(5, 7), hide(9, 11)]);
         keys(&mut app, &["ctrl+end", "home", "backspace"]);
         assert_eq!(doc_text(session.state().doc()), "ab**cd** e", "{os:?}");
 
-        let (mut app, session) = concealed_editor(
-            os,
-            &["**ab**", "cd"],
-            vec![Decoration::conceal(1, 3), Decoration::conceal(5, 7)],
-        );
+        let (mut app, session) =
+            concealed_editor(os, &["**ab**", "cd"], vec![hide(1, 3), hide(5, 7)]);
         keys(&mut app, &["ctrl+home", "right", "right", "delete"]);
         assert_eq!(doc_text(session.state().doc()), "**ab**cd", "{os:?}");
     }

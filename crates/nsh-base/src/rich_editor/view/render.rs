@@ -1637,6 +1637,34 @@ fn attr_of(attrs: &std::collections::BTreeMap<String, Value>, name: &str) -> Opt
     attrs.get(name).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Whether a decoration's last `display` declaration says `none`.
+/// Every styled decoration of a drawn block asks, so a
+/// style without the letters `lay` is not taken apart.
+fn hides(style: &str) -> bool {
+    let css = style.as_bytes();
+    let maybe = css.windows(3).fold(false, |found, w| {
+        found | ((w[0] | 0x20 == b'l') & (w[1] | 0x20 == b'a') & (w[2] | 0x20 == b'y'))
+    });
+    if !maybe {
+        return false;
+    }
+    let mut end = css.len();
+    while let Some(colon) = css[..end].iter().rposition(|b| *b == b':') {
+        let name = css[..colon].trim_ascii_end();
+        if let Some((before, name)) = name.split_last_chunk::<7>()
+            && name.eq_ignore_ascii_case(b"display")
+            && matches!(before.trim_ascii_end().last(), None | Some(b';'))
+        {
+            let value = style[colon + 1..].split(';').next().unwrap_or_default();
+            let value = value.trim();
+            let value = value.strip_suffix("!important").unwrap_or(value);
+            return value.trim_end().eq_ignore_ascii_case("none");
+        }
+        end = colon;
+    }
+    false
+}
+
 /// A piece of a textblock's text.
 #[derive(Debug, Clone, PartialEq)]
 enum Piece {
@@ -1697,12 +1725,12 @@ impl Piece {
 
 /// What an inline decoration gives the text in `from..to` of a textblock's
 /// content: its `class` and `style`, and its place among the decorations.
-struct InlineLook {
+struct InlineLook<'a> {
     from: usize,
     to: usize,
     orig: usize,
-    class: Option<String>,
-    style: Option<String>,
+    class: Option<&'a str>,
+    style: Option<&'a str>,
 }
 
 /// A textblock's content as pieces, and the map of its positions.
@@ -1731,7 +1759,7 @@ fn inline_of(
     for (a, b, _) in tokens {
         cuts.extend([*a, *b]);
     }
-    let mut inline: Vec<InlineLook> = Vec::new();
+    let mut inline: Vec<InlineLook<'_>> = Vec::new();
     let mut raw_conceals: Vec<(usize, usize)> = Vec::new();
     let mut raw_glyphs: Vec<(usize, char)> = Vec::new();
     // The view decorations and what an input method composes.
@@ -1742,8 +1770,13 @@ fn inline_of(
                 if d.from < end && d.to > start && d.from < d.to =>
             {
                 let (a, b) = (d.from.max(start) - start, d.to.min(end) - start);
+                let attr = |name: &str| attrs.get(name).and_then(Value::as_str);
+                let (class, style) = (attr("class"), attr("style"));
+                if style.is_some_and(hides) {
+                    raw_conceals.push((a, b));
+                    continue;
+                }
                 cuts.extend([a, b]);
-                let (class, style) = (attr_of(attrs, "class"), attr_of(attrs, "style"));
                 if class.is_some() || style.is_some() {
                     let orig = inline.len();
                     inline.push(InlineLook {
@@ -1987,8 +2020,11 @@ fn inline_of(
                         }
                         let looks = active_inline.iter().map(|&(_, _, idx)| &inline[idx]);
                         (
-                            looks.clone().filter_map(|l| l.class.clone()).collect(),
-                            looks.filter_map(|l| l.style.clone()).collect(),
+                            looks
+                                .clone()
+                                .filter_map(|l| l.class.map(str::to_owned))
+                                .collect(),
+                            looks.filter_map(|l| l.style.map(str::to_owned)).collect(),
                         )
                     };
                     let token = if tokens.is_empty() {
@@ -4002,6 +4038,42 @@ mod tests {
         };
         assert_eq!(text_of(&inline_of(b1, 1, &d1, None, &[], |_| None)), "😀");
         assert_eq!(text_of(&inline_of(b2, 5, &d2, None, &[], |_| None)), "");
+    }
+
+    #[test]
+    fn a_style_hides_text_by_its_last_display() {
+        for (style, hidden) in [
+            ("display:none", true),
+            (" DISPLAY : None !important ; color: #f00", true),
+            ("display: flex; display: none", true),
+            ("display: none; display: flex", false),
+            ("x-display: none", false),
+            ("color: display: none", false),
+            ("display:", false),
+            ("", false),
+        ] {
+            assert_eq!(hides(style), hidden, "{style}");
+        }
+    }
+
+    #[test]
+    fn display_none_skips_leaves_and_a_class_alone_keeps_text_visible() {
+        let block = mention_schema()
+            .node_from_json(&json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "a*"},
+                {"type": "mention", "attrs": {"id": "a", "label": "Alice"}},
+                {"type": "text", "text": "*"}
+            ]}))
+            .unwrap();
+        let decorations = [
+            Decoration::inline(1, 2, [("class".into(), json!("hidden"))].into()),
+            Decoration::inline(2, 5, [("style".into(), json!("display: none"))].into()),
+        ];
+        let inline = inline_of(&block, 1, &decorations, None, &[], |_| None);
+        assert!(matches!(
+            inline.pieces.as_slice(),
+            [Piece::Text { text, .. }, Piece::Leaf { offset: 2, .. }] if text == "a"
+        ));
     }
 
     #[test]

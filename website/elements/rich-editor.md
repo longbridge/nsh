@@ -649,8 +649,8 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 
 #### Hide text without deleting it
 
-Use `kind: "conceal"` to hide Markdown delimiters in a plain text document. The editor shows `Plan` without
-leaving gaps for the asterisks. `editor.getText()` still returns `**Plan**`.
+Use an inline decoration to hide Markdown delimiters in plain text. The editor shows `Plan` without leaving
+gaps for the asterisks. `editor.getText()` still returns `**Plan**`.
 
 ```tsx
 import { RichEditorPlugin, createRichEditor, starterKit } from "nsh/base";
@@ -660,17 +660,20 @@ const editor = createRichEditor({
   plugins: [starterKit(), new RichEditorPlugin("syntax")],
 });
 editor.setDecorations("syntax", [
-  { kind: "conceal", from: 1, to: 3 },
-  { kind: "conceal", from: 7, to: 9 },
+  { kind: "inline", from: 1, to: 3, attrs: { style: "display: none" } },
+  { kind: "inline", from: 7, to: 9, attrs: { style: "display: none" } },
 ]);
 ```
+
+Set `display: none` in `attrs.style`. `attrs.class` alone can't hide text. Inline leaf nodes such as
+images and mentions stay visible.
 
 The first paragraph's text starts at position 1. Each range starts at `from` and stops just before `to`.
 Count UTF-16 code units and keep both ends on character boundaries.
 Call `editor.setDecorations("syntax", [])` to show the delimiters again.
 
 Left and Right skip the hidden characters. In this example, pressing Right at the start moves past `P`.
-Typing at either edge of a hidden range keeps the new text visible. With no selection, Backspace and Delete
+By default, text you type at either edge stays visible. With no selection, Backspace and Delete
 skip the delimiters and remove the visible character in that direction. At the start, Delete removes `P`,
 leaving `**lan**` in the document. Backspace just before `P` leaves both asterisks in place.
 

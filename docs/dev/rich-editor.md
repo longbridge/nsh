@@ -132,9 +132,10 @@ created. Its hooks:
   `true` consumes the event; the view's default handling runs only when none does. Keymaps and input rules are plugins
   of this kind, so their order in the plugin list is their priority.
 - `decorations`: inline, replacement, view and node decorations change how the view draws the document.
-  `editor.setDecorations` takes `{ kind: "conceal", from, to }` for Rust's `Decoration::conceal(from, to)`.
-  Both the native transaction and its JSON form carry the range and its `spec`. The view maps the hidden text's
-  positions to one drawn offset in each textblock. The keyboard uses the inline map's zero-width text runs:
+  An inline decoration with `display: none` in `attrs.style` hides text like Rust's `Decoration::conceal(from, to)`.
+  The editor checks the style directly, not `attrs.class`. Inline leaves such as images and mentions stay visible.
+  Both the native transaction and its JSON form carry the range and its `spec`. The view maps each run of
+  hidden text to a single drawn offset. The keyboard uses the inline map's zero-width text runs:
   arrow keys step from the far edge in the direction of travel. When only hidden text separates a caret
   from the block edge, the Backspace and Delete keymaps see the caret at that edge so they can join
   blocks or lift list items without a separate selection transaction. Word deletion includes any hidden

@@ -443,7 +443,7 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 
 #### 隐藏文字，保留原文
 
-用 `kind: "conceal"` 可以隐藏纯文本里的 Markdown 标记。下面的编辑器只显示 `Plan`，星号不占空间。`editor.getText()` 仍然返回 `**Plan**`。
+用行内装饰可以隐藏纯文本里的 Markdown 标记。下面的编辑器只显示 `Plan`，星号不占空间。`editor.getText()` 仍然返回 `**Plan**`。
 
 ```tsx
 import { RichEditorPlugin, createRichEditor, starterKit } from "nsh/base";
@@ -453,15 +453,17 @@ const editor = createRichEditor({
   plugins: [starterKit(), new RichEditorPlugin("syntax")],
 });
 editor.setDecorations("syntax", [
-  { kind: "conceal", from: 1, to: 3 },
-  { kind: "conceal", from: 7, to: 9 },
+  { kind: "inline", from: 1, to: 3, attrs: { style: "display: none" } },
+  { kind: "inline", from: 7, to: 9, attrs: { style: "display: none" } },
 ]);
 ```
+
+把 `display: none` 写在 `attrs.style` 里。只设置 `attrs.class` 无法隐藏文字。图片、提及等行内叶子节点仍然可见。
 
 第一段文字从位置 1 开始，隐藏范围包含 `from`，不包含 `to`。位置按 UTF-16 码元计数，范围的两端都要落在字符边界上。
 调用 `editor.setDecorations("syntax", [])` 即可重新显示星号。
 
-左右方向键会跳过隐藏的字符。在上例的开头按一次右方向键，光标就移到 `P` 后面。在隐藏范围的任一端输入文字，新输入的文字都会显示出来。
+左右方向键会跳过隐藏的字符。在上例的开头按一次右方向键，光标就移到 `P` 后面。默认情况下，在隐藏范围两端输入的文字仍然可见。
 没有选区时，Backspace 和 Delete 会跳过标记，删除对应方向的可见字符。在开头按 Delete 会删掉 `P`，文档变成 `**lan**`；在 `P` 前按 Backspace 会保留前面的两个星号。
 
 即使段首或段尾有隐藏标记，按 Backspace 或 Delete 也能合并相邻段落，标记会保留。

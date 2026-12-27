@@ -733,8 +733,6 @@ pub(crate) enum RichDecorationKind {
     View,
     /// Attributes on the node spanning the range.
     Node,
-    /// Hide the range's text without removing it from the document.
-    Conceal,
 }
 
 impl RichDecoration {
@@ -763,12 +761,6 @@ impl RichDecoration {
                 })
             }
             RichDecorationKind::Node => Decoration::node(self.from, to, attrs),
-            RichDecorationKind::Conceal => {
-                if to <= self.from {
-                    log::warn!("a `conceal` decoration needs a `to` greater than `from`");
-                }
-                Decoration::conceal(self.from, to)
-            }
         };
         Ok(match attrs_of(&self.spec)? {
             Some(spec) => decoration.with_spec(spec),
@@ -917,7 +909,6 @@ fn decoration_from_json(item: &Value) -> Option<Decoration> {
             return None;
         }
         "node" => Decoration::node(from, to, attrs("attrs")),
-        "conceal" => Decoration::conceal(from, to),
         _ => Decoration::inline(from, to, attrs("attrs")).inclusive(
             item.get("inclusiveStart")
                 .and_then(Value::as_bool)
@@ -953,7 +944,14 @@ pub(crate) fn set_decorations_meta(
             let mut item = Map::new();
             item.insert("from".into(), json!(d.from));
             item.insert("to".into(), json!(d.to.unwrap_or(d.from)));
-            item.insert("kind".into(), json!(d.kind.js_name()));
+            item.insert(
+                "kind".into(),
+                json!(match d.kind {
+                    RichDecorationKind::Inline => "inline",
+                    RichDecorationKind::View => "view",
+                    RichDecorationKind::Node => "node",
+                }),
+            );
             for (key, value) in [("attrs", &d.attrs), ("spec", &d.spec)] {
                 if let Some(value) = value {
                     item.insert(key.into(), value.0.clone());
