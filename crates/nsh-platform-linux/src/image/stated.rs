@@ -8,6 +8,7 @@
 //! decoded.
 
 use gtk4::{gdk, glib};
+use image::metadata::Orientation;
 use nsh_core::image::Natural;
 
 /// The most a still image takes decoded: at 4 bytes a pixel, over a photo
@@ -22,36 +23,95 @@ pub(crate) fn texture(bytes: &[u8]) -> Result<gdk::Texture, String> {
 
 /// Fails for an image that takes over [`MAX_BYTES`] decoded, or states no
 /// size.
-pub(super) fn check(bytes: &[u8]) -> Result<(), String> {
-    let Stated(w, h, pixel) = stated(bytes)
-        .filter(|&Stated(w, h, _)| w > 0 && h > 0)
+pub(super) fn check(bytes: &[u8]) -> Result<Orientation, String> {
+    let (Stated(w, h, pixel), orientation) = header(bytes)
+        .filter(|&(Stated(w, h, _), _)| w > 0 && h > 0)
         .ok_or("not an image whose size can be told")?;
     // Sides of 32 bits: their product fits.
     if (u64::from(w) * u64::from(h)).saturating_mul(pixel) > MAX_BYTES {
         return Err(format!("an image of {w} × {h} pixels is too large"));
     }
-    Ok(())
+    Ok(orientation)
 }
 
 /// Width, height and the bytes a pixel takes in GDK's memory.
 #[derive(Debug, PartialEq)]
 struct Stated(u32, u32, u64);
 
-fn stated(bytes: &[u8]) -> Option<Stated> {
-    match bytes {
-        [0x89, b'P', b'N', b'G', ..] => png(bytes),
-        [0xff, 0xd8, ..] => jpeg(bytes),
+/// Use the same header for the first decode bucket and Image.getSize.
+pub(super) fn info_size(bytes: &[u8]) -> Option<Natural> {
+    if bytes.starts_with(b"\xff\xd8") || bytes.starts_with(b"\x89PNG") {
+        let (Stated(w, h, _), orientation) = header(bytes)?;
+        return (w > 0 && h > 0).then(|| super::upright(w, h, orientation));
+    }
+    Some(match Natural::of(bytes)? {
+        Natural::Pixels(w, h) => super::upright(w, h, webp_orientation(bytes)),
+        vector => vector,
+    })
+}
+
+fn header(bytes: &[u8]) -> Option<(Stated, Orientation)> {
+    let mut orientation = Orientation::NoTransforms;
+    let size = match bytes {
+        [0x89, b'P', b'N', b'G', ..] => {
+            orientation = png_orientation(bytes).unwrap_or(Orientation::NoTransforms);
+            png(bytes)
+        }
+        [0xff, 0xd8, ..] => jpeg(bytes, &mut orientation),
         [b'I', b'I', 42 | 43, 0, ..] | [b'M', b'M', 0, 42 | 43, ..] => tiff(bytes),
         [b'P', b'1'..=b'7', ..] => pnm(bytes),
         _ => match Natural::of(bytes)? {
-            Natural::Pixels(w, h) => Some(Stated(w, h, 4)),
+            Natural::Pixels(w, h) => {
+                orientation = webp_orientation(bytes);
+                Some(Stated(w, h, 4))
+            }
             Natural::Vector(size) => Some(Stated(
                 size.width.0.ceil() as u32,
                 size.height.0.ceil() as u32,
                 4,
             )),
         },
+    }?;
+    Some((size, orientation))
+}
+
+/// Skip chunk payloads by length, including any image data before eXIf.
+fn png_orientation(bytes: &[u8]) -> Option<Orientation> {
+    let mut chunks = bytes.get(33..)?; // signature and IHDR
+    loop {
+        let len = u32::from_be_bytes(*chunks.first_chunk()?) as usize;
+        let data = chunks.get(8..)?;
+        match &chunks[4..8] {
+            b"eXIf" => return Orientation::from_exif_chunk(data.get(..len)?),
+            b"IEND" => return None,
+            _ => chunks = data.get(len..)?.get(4..)?, // CRC
+        }
     }
+}
+
+/// Only extended WebP can carry EXIF. RIFF pads odd-sized chunks.
+pub(super) fn webp_orientation(bytes: &[u8]) -> Orientation {
+    fn exif(bytes: &[u8]) -> Option<&[u8]> {
+        if !bytes.starts_with(b"RIFF")
+            || bytes.get(8..16)? != b"WEBPVP8X"
+            || bytes.get(20)? & 8 == 0
+        {
+            return None;
+        }
+        let mut chunks = &bytes[12..];
+        loop {
+            let len = u32::from_le_bytes(chunks.get(4..8)?.try_into().ok()?) as usize;
+            let data = &chunks[8..];
+            if &chunks[..4] == b"EXIF" {
+                let exif = data.get(..len)?;
+                return Some(exif.strip_prefix(b"Exif\0\0").unwrap_or(exif));
+            }
+            chunks = data.get(len..)?.get(len % 2..)?;
+        }
+    }
+    exif(bytes)
+        .and_then(Orientation::from_exif_chunk)
+        .unwrap_or(Orientation::NoTransforms)
 }
 
 /// The big-endian number of `len` bytes at `at`.
@@ -70,7 +130,7 @@ fn png(bytes: &[u8]) -> Option<Stated> {
 /// Finds the frame header as libjpeg does: bytes before a marker are
 /// skipped, a marker may start with any number of `FF`, and some have no
 /// length.
-fn jpeg(bytes: &[u8]) -> Option<Stated> {
+fn jpeg(bytes: &[u8], orientation: &mut Orientation) -> Option<Stated> {
     let mut at = 2;
     loop {
         at += bytes.get(at..)?.iter().position(|&b| b == 0xff)?;
@@ -89,7 +149,16 @@ fn jpeg(bytes: &[u8]) -> Option<Stated> {
                     4,
                 ));
             }
-            _ => at += number(bytes, at, 2)?.max(2) as usize,
+            _ => {
+                let len = number(bytes, at, 2)?.max(2) as usize;
+                if marker == 0xe1
+                    && let Some(exif) = bytes.get(at + 2..at + len)?.strip_prefix(b"Exif\0\0")
+                    && let Some(turn) = Orientation::from_exif_chunk(exif)
+                {
+                    *orientation = turn;
+                }
+                at += len;
+            }
         }
     }
 }
@@ -177,6 +246,10 @@ mod tests {
 
     use super::*;
 
+    fn stated(bytes: &[u8]) -> Option<Stated> {
+        header(bytes).map(|(size, _)| size)
+    }
+
     /// A JPEG's header of `w` × `h` pixels, `before` its frame header.
     fn jpeg_of(w: u16, h: u16, before: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0xff, 0xd8];
@@ -254,13 +327,13 @@ mod tests {
         let float = [(256, 16_384), (257, 16_384), (258, 32), (277, 4)];
         assert_eq!(stated(&tiff_of(&float)), Some(Stated(16_384, 16_384, 16)));
         assert!(check(&tiff_of(&float)).is_err());
-        assert_eq!(check(&tiff_of(&float[..2])), Ok(()));
+        assert!(check(&tiff_of(&float[..2])).is_ok());
         let png = |depth: u8| {
             let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x40\0\0\0\x40\0".to_vec();
             png.extend([depth, 6, 0, 0, 0]);
             check(&png)
         };
-        assert_eq!(png(8), Ok(()));
+        assert!(png(8).is_ok());
         assert!(png(16).is_err());
     }
 
@@ -325,7 +398,7 @@ mod tests {
             let side = format!("width=\"{side}\" height=\"{side}\"");
             format!("<svg xmlns=\"http://www.w3.org/2000/svg\" {side}/>")
         };
-        assert_eq!(check(svg(16).as_bytes()), Ok(()));
+        assert!(check(svg(16).as_bytes()).is_ok());
         assert!(check(svg(17_000).as_bytes()).is_err());
         assert!(texture(b"not an image").is_err());
     }

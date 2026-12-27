@@ -65,6 +65,7 @@ use crate::{
 };
 
 pub(crate) mod stated;
+use stated::info_size;
 
 /// Reads `asset:/…` files for the engine (fonts), on the engine thread.
 pub(crate) struct AssetReader(pub(crate) Option<AssetBase>);
@@ -216,7 +217,7 @@ fn animation(
     longest: u32,
 ) -> Result<Option<Picture>, String> {
     use image::metadata::Orientation::*;
-    let orientation = exif_orientation(bytes);
+    let orientation = stated::webp_orientation(bytes);
     // The streaming decoder keeps a function pointer for future frames.
     let convert: fn(image::RgbaImage) -> gdk::Texture = match orientation {
         NoTransforms => texture,
@@ -268,33 +269,12 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
     }
 }
 
-/// Read the header only. GIF has no EXIF orientation.
-fn exif_orientation(bytes: &[u8]) -> image::metadata::Orientation {
-    use image::{ImageDecoder, metadata::Orientation};
-    if bytes.starts_with(b"GIF8") {
-        return Orientation::NoTransforms;
-    }
-    image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_decoder().ok())
-        .and_then(|mut decoder| decoder.orientation().ok())
-        .unwrap_or(Orientation::NoTransforms)
-}
-
 fn upright(w: u32, h: u32, orientation: image::metadata::Orientation) -> Natural {
     if matches!(orientation.to_exif(), 5..=8) {
         Natural::Pixels(h, w)
     } else {
         Natural::Pixels(w, h)
     }
-}
-
-fn info_size(bytes: &[u8]) -> Option<Natural> {
-    Some(match Natural::of(bytes)? {
-        Natural::Pixels(w, h) => upright(w, h, exif_orientation(bytes)),
-        vector => vector,
-    })
 }
 
 fn oriented_texture(
@@ -325,19 +305,16 @@ fn still(
     }
 }
 
-/// GDK gives us a texture in encoded order even when the other decoder
-/// could read the orientation but failed to decode the pixels.
+/// Keep GDK's texture unless it needs turning.
 fn from_gdk(
     source: gdk::Texture,
     longest: u32,
     orientation: image::metadata::Orientation,
 ) -> Picture {
-    let (w, h) = (source.width() as u32, source.height() as u32);
-    if orientation == image::metadata::Orientation::NoTransforms
-        && (longest == 0 || longest >= w.max(h))
-    {
+    if orientation == image::metadata::Orientation::NoTransforms {
         return Picture::still(source);
     }
+    let (w, h) = (source.width() as u32, source.height() as u32);
     let mut downloader = gdk::TextureDownloader::new(&source);
     downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
     let (data, stride) = downloader.download_bytes();
@@ -378,8 +355,7 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         }
     }
     // Of these bytes: `target` may remember what the URL gave before.
-    stated::check(bytes)?;
-    let orientation = exif_orientation(bytes);
+    let orientation = stated::check(bytes)?;
     let shrinks =
         matches!(target.natural, Some(Natural::Pixels(w, h)) if longest > 0 && longest < w.max(h));
     if (shrinks || orientation != image::metadata::Orientation::NoTransforms)
@@ -447,6 +423,7 @@ fn images() -> &'static Images<Picture> {
                 Ok((picture.clone(), picture.natural, cost))
             },
         )
+        .with_header(info_size)
     });
     &IMAGES
 }
@@ -2383,10 +2360,75 @@ mod tests {
     }
 
     #[test]
+    fn a_png_uses_its_exif_chunk_for_size_and_pixels() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        let mut png = Vec::new();
+        let mut encoder = PngEncoder::new(&mut png);
+        encoder.set_exif_metadata(exif_tag(6, true)).unwrap();
+        encoder
+            .write_image(&[0; 6], 3, 2, ExtendedColorType::L8)
+            .unwrap();
+        assert_eq!(info_size(&png), Some(Natural::Pixels(2, 3)));
+        let picture = decoded(&png, 0).unwrap();
+        assert_eq!(picture.natural, Natural::Pixels(2, 3));
+        assert_eq!((picture.texture.width(), picture.texture.height()), (2, 3));
+    }
+
+    #[test]
+    fn an_untagged_gdk_texture_is_used_as_is_even_when_shown_smaller() {
+        let source = texture(image::RgbaImage::new(48, 32));
+        let picture = from_gdk(
+            source.clone(),
+            24,
+            image::metadata::Orientation::NoTransforms,
+        );
+        assert_eq!(picture.texture, source);
+        assert_eq!(picture.natural, Natural::Pixels(48, 32));
+    }
+
+    #[test]
+    fn a_portrait_photo_decodes_once_at_the_upright_size() {
+        // The same 4:3 aspect ratio as a 4000 x 3000 phone photo.
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(800, 600)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = jpeg.into_inner();
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend(b"\xff\xe1\0\x22Exif\0\0");
+        bytes.extend(exif_tag(6, false));
+        bytes.extend(&jpeg[2..]);
+        let want = Want {
+            size: size(Points(450.0), Points(600.0)),
+            mode: ResizeMode::Contain,
+            scale: 1.0,
+        };
+        let request = Request {
+            location: Location::Memory("portrait.jpg".into(), ImageData::new(bytes)),
+            context: Context::default(),
+            declared: None,
+            want,
+            frames: Frames::All,
+            priority: Priority::Visible,
+            progress: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ticket = images().load_keyed(request.clone(), Box::new(move |r| tx.send(r).unwrap()));
+        let (decoded, key, _lease) = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let picture = decoded.value;
+        assert_eq!(picture.natural, Natural::Pixels(600, 800));
+        let longest = want.longest(picture.natural, 1.0, None);
+        assert_eq!(longest, 724);
+        assert_eq!(key.longest, longest);
+        assert!(!needs_reload(longest, picture.texture.height() as u32));
+        assert!(images().cached(&request).is_some());
+    }
+
+    #[test]
     fn gdk_fallback_turns_the_thumbnail_and_preserves_natural_size() {
         let jpeg = oriented_quadrant_jpeg(6, false);
         let source = gdk::Texture::from_bytes(&glib::Bytes::from(jpeg.as_slice())).unwrap();
-        let picture = from_gdk(source, 24, exif_orientation(&jpeg));
+        let picture = from_gdk(source, 24, stated::check(&jpeg).unwrap());
         assert_eq!(picture.natural, Natural::Pixels(32, 48));
         assert_eq!(
             (picture.texture.width(), picture.texture.height()),
