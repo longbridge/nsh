@@ -248,9 +248,9 @@ pub(crate) struct Web {
     /// The globals that are not classes, in [`global_names`]' order, once a
     /// global was read.
     functions: Vec<V>,
-    /// The lazy standard globals' values (`crate::standard`), by name, once
-    /// their group is installed.
-    pub(crate) standard_globals: Vec<(&'static str, V)>,
+    /// The lazy standard globals' values (`crate::standard`), once their
+    /// group is installed.
+    pub(crate) standard_globals: [V; crate::standard::LAZY_COUNT],
     /// The intrinsic `Promise.prototype.then`.
     then: V,
     /// The intrinsic `%IteratorPrototype%`.
@@ -286,7 +286,7 @@ impl Web {
         self.protos.clear();
         self.ctors.clear();
         self.functions.clear();
-        self.standard_globals.clear();
+        self.standard_globals = Default::default();
         self.then = V::undefined();
         self.iterator_proto = V::undefined();
         self.data_view.clear();

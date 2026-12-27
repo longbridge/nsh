@@ -4,7 +4,7 @@
 //! Browser I/O uses host Web APIs; pure standard modules stay upstream-owned.
 #[cfg(feature = "crypto")]
 use rquickjs::module::{Declarations, Exports, ModuleDef};
-use rquickjs::{Ctx, Error, Module, Result, Value, qjs};
+use rquickjs::{Ctx, Error, Module, Result, qjs};
 
 use crate::web::{self, js, web};
 
@@ -79,6 +79,16 @@ const LAZY: &[(&[&str], Init)] = &[
 #[cfg(not(feature = "crypto"))]
 const LAZY: &[(&[&str], Init)] = &[(&["process"], init_process)];
 
+/// How many names [`LAZY`] has.
+pub(crate) const LAZY_COUNT: usize = {
+    let (mut count, mut group) = (0, 0);
+    while group < LAZY.len() {
+        count += LAZY[group].0.len();
+        group += 1;
+    }
+    count
+};
+
 /// Installs `Buffer` and the lazy standard globals. `Buffer`
 /// is made now (about 30 µs): LLRT defines its methods by assignment, and
 /// over `%TypedArray%.prototype` members assignments throw once hardening
@@ -110,23 +120,17 @@ pub(crate) fn lazy(raw: js::Ctx, index: usize, assigned: Option<js::V>) -> js::R
         Error::Exception => js::Throw,
         e => js::type_error(raw, &e.to_string()),
     })?;
-    match (assigned, installed(raw, name)) {
-        (None, value) => return Ok(value.unwrap_or_default()),
-        (Some(value), Some(_)) => js::assign_global(raw, name, value, true)?,
+    let installed = &mut web(raw).standard_globals[index];
+    match assigned {
+        None => return Ok(installed.clone_ref()),
         // The installation's own assignment.
-        (Some(value), None) => web(raw).standard_globals.push((name, value)),
+        Some(value) if installed.is_undefined() => *installed = value,
+        Some(value) => js::assign_global(raw, name, value, true)?,
     }
     Ok(js::V::undefined())
 }
 
-/// The value lazy global `name` was installed with, if it was.
-fn installed(raw: js::Ctx, name: &str) -> Option<js::V> {
-    let globals = &web(raw).standard_globals;
-    let (_, value) = globals.iter().find(|(n, _)| *n == name)?;
-    Some(value.clone_ref())
-}
-
-/// Installs the group of `name` with `install`, unless it was already. The
+/// Installs group `group` of [`LAZY`] with `install`, unless it was already. The
 /// accessors are removed first, so the installation's own assignments define
 /// plain properties. Where they could not (the app froze, sealed or
 /// otherwise closed `globalThis`), the accessors stay to be assigned, and the
@@ -135,36 +139,32 @@ fn installed(raw: js::Ctx, name: &str) -> Option<js::V> {
 /// that is not configurable cannot: the installation's assignment throws.
 fn install_lazy(
     cx: &Ctx<'_>,
-    name: &str,
+    group: usize,
     install: impl FnOnce(&Ctx<'_>) -> Result<()>,
 ) -> Result<()> {
-    let index = LAZY
-        .iter()
-        .position(|(names, _)| names.contains(&name))
-        .expect("a lazy global");
     let raw = cx.as_raw().as_ptr();
     let groups = &crate::dom::shared(raw).lazy_globals;
-    let bit = 1 << index;
+    let bit = 1 << group;
     if groups.get() & bit != 0 {
         return Ok(());
     }
     groups.set(groups.get() | bit);
-    let names = LAZY[index].0;
+    let names = LAZY[group].0;
+    let first: usize = LAZY[..group].iter().map(|(names, _)| names.len()).sum();
     let global = js::global(raw);
     // SAFETY: a live object, no proxy.
     let extensible = unsafe { qjs::JS_IsExtensible(raw, global.raw()) } > 0;
-    let mut were = Vec::with_capacity(names.len());
-    let mut make = || {
-        for &name in names {
+    let mut were = [const { None }; LAZY_COUNT];
+    let make = || {
+        for ((&name, was), index) in names.iter().zip(&mut were).zip(first..) {
             let property = own_property(cx, name)?;
-            let index = lazy_names().position(|(n, _)| n == name);
-            let index = web::STANDARD + index.expect("a lazy global");
             let now = property.descriptor.as_ref();
-            let lazy = now.is_some_and(|now| web::is_lazy(raw, now, index));
-            let atom = property.atom;
-            were.push((property, lazy));
+            let lazy = now.is_some_and(|now| web::is_lazy(raw, now, web::STANDARD + index));
+            let (property, _) = was.insert((property, lazy));
             // SAFETY: a live object and atom.
-            if extensible && unsafe { qjs::JS_DeleteProperty(raw, global.raw(), atom, 0) } < 0 {
+            if extensible
+                && unsafe { qjs::JS_DeleteProperty(raw, global.raw(), property.atom, 0) } < 0
+            {
                 return Err(Error::Exception);
             }
             if !extensible && !lazy {
@@ -174,12 +174,14 @@ fn install_lazy(
             }
         }
         install(cx)?;
-        for (&name, (property, _)) in names.iter().zip(&were) {
-            if let Some(value) = installed(raw, name) {
-                js::define(raw, global.raw(), name, value, true)
-            } else {
+        for ((&name, (property, _)), index) in names.iter().zip(were.iter().flatten()).zip(first..)
+        {
+            let installed = web(raw).standard_globals[index].clone_ref();
+            if installed.is_undefined() {
                 js::get_atom(raw, global.raw(), property.atom)
-                    .map(|value| web(raw).standard_globals.push((name, value)))
+                    .map(|value| web(raw).standard_globals[index] = value)
+            } else {
+                js::define(raw, global.raw(), name, installed, true)
             }
             .map_err(|js::Throw| Error::Exception)?;
         }
@@ -188,13 +190,15 @@ fn install_lazy(
     let made = make();
     // What the app made of them, also after an error.
     were.into_iter()
+        .flatten()
         .filter(|(_, lazy)| !lazy)
         .map(|(property, _)| property.restore())
         .fold(made, Result::and)
 }
 
 /// The `crypto` module. LLRT's exports the global `crypto`, which may be the
-/// app's: it is NSH's while the module evaluates.
+/// app's: it is NSH's while the module evaluates. (The app's stays where
+/// `globalThis` is frozen or sealed.)
 #[cfg(feature = "crypto")]
 struct CryptoModule;
 
@@ -205,24 +209,18 @@ impl ModuleDef for CryptoModule {
     }
 
     fn evaluate<'js>(cx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        with_installed(cx, "crypto", || bounds::CryptoModule::evaluate(cx, exports))
+        let raw = cx.as_raw().as_ptr();
+        let apps = own_property(cx, "crypto")?;
+        let index = lazy_names().position(|(name, _)| name == "crypto");
+        let value = web(raw).standard_globals[index.expect("a lazy global")].clone_ref();
+        if !value.is_undefined() {
+            js::define(raw, js::global(raw).raw(), "crypto", value, true)
+                .map_err(|js::Throw| Error::Exception)?;
+        }
+        let evaluated = bounds::CryptoModule::evaluate(cx, exports);
+        apps.restore()?;
+        evaluated
     }
-}
-
-/// Runs `f` while lazy global `name` is what it was installed with, then puts
-/// back what the app made of it. (The app's stays where `globalThis` is
-/// frozen or sealed.)
-#[cfg(feature = "crypto")]
-fn with_installed<T>(cx: &Ctx<'_>, name: &'static str, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let raw = cx.as_raw().as_ptr();
-    let property = own_property(cx, name)?;
-    if let Some(value) = installed(raw, name) {
-        js::define(raw, js::global(raw).raw(), name, value, true)
-            .map_err(|js::Throw| Error::Exception)?;
-    }
-    let result = f();
-    property.restore()?;
-    result
 }
 
 /// `Buffer` and the LLRT state every standard module returning buffers
@@ -341,13 +339,13 @@ impl OwnProperty<'_, '_> {
 
 /// The global `process` (`standard/process.rs`).
 fn init_process(cx: &Ctx<'_>) -> Result<()> {
-    install_lazy(cx, "process", process::install)
+    install_lazy(cx, 0, process::install)
 }
 
 /// `crypto` and its classes.
 #[cfg(feature = "crypto")]
 fn init_crypto(cx: &Ctx<'_>) -> Result<()> {
-    install_lazy(cx, "crypto", |cx| {
+    install_lazy(cx, 1, |cx| {
         quickjs_jit_stdlib::crypto::init(cx)?;
         bounds::guard_crypto(cx)
     })
