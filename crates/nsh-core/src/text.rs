@@ -2479,6 +2479,32 @@ struct ApproxFlow {
     views: Vec<Option<Point<Points>>>,
     /// How far those on the first line reach past its top and its bottom.
     past_first: (Points, Points),
+    /// How much taller they make their lines.
+    taller: Points,
+}
+
+/// The inline views on one of its lines.
+#[derive(Default)]
+struct ApproxLineViews {
+    line: f32,
+    /// The first of them in [`ApproxFlow::views`].
+    first: usize,
+    /// How far they reach past the top and the bottom of the line.
+    past: (Points, Points),
+}
+
+impl ApproxFlow {
+    /// Makes room for the views of a line once all of them are known: they
+    /// go down with its baseline.
+    fn end_line(&mut self, on: ApproxLineViews) {
+        for view in self.views[on.first..].iter_mut().flatten() {
+            view.y += on.past.0;
+        }
+        self.taller += on.past.0 + on.past.1;
+        if on.line == 0. {
+            self.past_first = on.past;
+        }
+    }
 }
 
 impl ApproxPrepared {
@@ -2519,11 +2545,7 @@ impl ApproxPrepared {
             flow.views.reserve(self.attachments.len());
         }
         let baseline = self.baseline();
-        // The line of the last view, the first of `flow.views` on it, how far
-        // those on it reach past it, and how much taller the lines before are.
-        let (mut line, mut first) = (0., 0);
-        let mut past = (Points::ZERO, Points::ZERO);
-        let mut taller = Points::ZERO;
+        let mut on = ApproxLineViews::default();
         let mut widest = Points::ZERO;
         let mut row = 0.;
         let mut start = 0;
@@ -2548,26 +2570,19 @@ impl ApproxPrepared {
                 }
                 let shown = self.max_lines == 0 || row < self.max_lines as f32;
                 if shown {
-                    if row != line {
-                        taller += past.0 + past.1;
-                        past = (Points::ZERO, Points::ZERO);
-                        (line, first) = (row, flow.views.len());
+                    if row != on.line {
+                        flow.end_line(on);
+                        on = ApproxLineViews {
+                            line: row,
+                            first: flow.views.len(),
+                            ..ApproxLineViews::default()
+                        };
                     }
-                    let above = a.ascent - baseline;
-                    if above > past.0 {
-                        // Those before it go down with the baseline.
-                        for view in flow.views[first..].iter_mut().flatten() {
-                            view.y += above - past.0;
-                        }
-                        past.0 = above;
-                    }
-                    past.1 = past.1.max(a.descent - (self.line - baseline));
-                    if row == 0. {
-                        flow.past_first = past;
-                    }
+                    on.past.0 = on.past.0.max(a.ascent - baseline);
+                    on.past.1 = on.past.1.max(a.descent - (self.line - baseline));
                 }
                 if place {
-                    let y = self.line * row + (taller + past.0 + (baseline - a.ascent));
+                    let y = self.line * row + (flow.taller + (baseline - a.ascent));
                     flow.views.push(shown.then(|| point(x, y)));
                 }
                 x += a.width.min(limit);
@@ -2580,7 +2595,8 @@ impl ApproxPrepared {
         if self.max_lines > 0 {
             row = row.min(self.max_lines as f32);
         }
-        flow.size = size(widest, self.line * row + (taller + past.0 + past.1));
+        flow.end_line(on);
+        flow.size = size(widest, self.line * row + flow.taller);
         flow
     }
 }
