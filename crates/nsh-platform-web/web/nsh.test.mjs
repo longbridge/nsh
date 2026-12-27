@@ -762,6 +762,43 @@ test("a view that only highlights files dragged over it hears the drag leave whe
   assert.deepEqual(heard, [[97, "onFileDragEnter"], [97, "onFileDrop"]]);
 });
 
+test("a file drag tells its moves and key changes, once each while it rests", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, f) => listeners.set(type, f) };
+  const target = { _id: 98, _events: new Set(["onFileDragEnter", "onFileDragOver", "onFileDrop"]), parentNode: root };
+  const quiet = { _id: 99, _events: new Set(["onFileDrop"]), parentNode: root };
+  player.mousePoint = (el, e) => [e.clientX - 10, e.clientY - 20];
+  player.point = (e) => [e.clientX, e.clientY];
+  const heard = [];
+  player.fileDrop = (el, kind, info) => heard.push([el._id, kind ? "drop" : "enter", info.modifiers]);
+  player.event = (id, name, e) => heard.push([id, name, e.position, e.pagePosition, e.modifiers.control, e.pressedButton]);
+  player.installFileDrop(root);
+  const fire = (type, on, clientX, ctrlKey) => listeners.get(type)({
+    target: on, clientX, clientY: 34, ctrlKey, buttons: type === "drop" ? 0 : 1,
+    dataTransfer: { types: ["Files"], items: [] }, preventDefault() {},
+  });
+  const over = (x, control) => [98, "onFileDragOver", { x: x - 10, y: 14 }, { x, y: 34 }, control, "left"];
+  fire("dragenter", target, 12, false);
+  fire("dragover", target, 12, false);
+  fire("dragover", target, 12, true);
+  fire("dragover", target, 12, true);
+  fire("dragover", target, 15, true);
+  fire("dragover", quiet, 15, true);
+  fire("dragover", target, 15, true);
+  fire("drop", target, 15, true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(heard, [
+    [98, "enter", undefined],
+    over(12, false),
+    over(12, true),
+    over(15, true),
+    [98, "enter", undefined],
+    over(15, true),
+    [98, "drop", { control: true, alt: false, shift: false, platform: false }],
+  ]);
+});
+
 test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
   const { player } = fakePlayer();
   const listeners = new Map();
@@ -786,7 +823,7 @@ test("a directory-only file drop keeps the async microtask and current-app guard
   listeners.get("drop")(dirDrop());
   assert.equal(calls.length, 0);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, files: [] }, parts: [] }]);
+  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, modifiers: { control: false, alt: false, shift: false, platform: false }, files: [] }, parts: [] }]);
 
   calls.length = 0;
   listeners.get("drop")(dirDrop());
@@ -12159,6 +12196,60 @@ test("focus() on a link of text focuses its stop", () => {
   }
   assert.deepEqual(focused, [[10, { focusVisible: true, preventScroll: true }, true]]);
   assert.equal(player.linkFocusCall, false);
+});
+
+test("focus() on a web view focuses its page, unless it is kept out or disabled", () => {
+  const { player } = fakePlayer();
+  const focused = [];
+  const web = (id, props = null, parentElement = null) => ({
+    _id: id,
+    _props: props,
+    tabIndex: -1,
+    parentElement,
+    _frameEl: { focus(options) { focused.push([id, options]); } },
+  });
+  const later = Object.assign(web(5), { isConnected: false });
+  const all = [web(2), web(3, { focusable: false }), web(4, null, { _props: { disabled: true } }), later];
+  player.root = {};
+  player.views = new Map(all.map((el) => [el._id, el]));
+  for (const { _id } of all) player.op_cmd(["cmd", _id, "focus"]);
+  assert.deepEqual(focused, [[2, { preventScroll: true }]]);
+  assert.equal(player.pressFocus, all[0]._frameEl);
+  // One not in the page yet takes it once the batch has put it there.
+  assert.deepEqual([...player.focusing], [later]);
+});
+
+test("a web view's page takes the focus its frame got before it loaded, once, and only while the frame has it", () => {
+  const { player } = fakePlayer();
+  const savedDocument = globalThis.document;
+  const calls = [];
+  const frame = {
+    getAttribute: () => "https://b.test/",
+    hasAttribute: () => false,
+    focus() { calls.push("focus"); globalThis.document.activeElement = frame; },
+    blur() { calls.push("blur"); globalThis.document.activeElement = null; },
+  };
+  globalThis.document = { activeElement: null };
+  try {
+    const el = { _id: 2, _events: new Set(), tabIndex: -1, _frameEl: frame };
+    player.focusPressable(el);
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), ["focus", "blur", "focus"]);
+    // A navigation of the page's own keeps what the page focused.
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), []);
+    // Another page replaces the one with the keyboard.
+    player.webLoading(el);
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), ["blur", "focus"]);
+    // The app took the focus back while the page loaded.
+    player.webLoading(el);
+    globalThis.document.activeElement = null;
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), []);
+  } finally {
+    globalThis.document = savedDocument;
+  }
 });
 
 test("a link of text is an a for web pages, paths of the site, mail and phone", () => {

@@ -943,6 +943,10 @@ pub(super) struct Expanded {
     pub(super) key: Option<SharedString>,
     /// A text's content and its raw text node.
     text: Option<(SharedString, NodeId)>,
+    /// The refs alone for a node with bindings: its
+    /// [`BoundNode`](super::views::BoundNode) has the props as they are now,
+    /// and a copy here would keep the first ones (an image's pixels) for as
+    /// long as the element is shown.
     attrs: Attrs,
     style: StyleRefinement,
     classes: Classes,
@@ -4715,7 +4719,16 @@ impl<M: TextEngine> Core<M> {
         inst.handlers.clear();
         self.clear_event_handlers(inst);
         inst.responders.clear();
-        let old = inst.root.take();
+        let mut old = inst.root.take();
+        // As its bindings left it.
+        if let Some(applied) = inst.bound.remove(&host)
+            && let Some(old) = &mut old
+        {
+            old.attrs = applied.attrs;
+            old.style = applied.style;
+            old.classes = applied.classes;
+            old.text = applied.text;
+        }
         let first = old.is_none();
         let old_place = std::mem::replace(&mut inst.children_at, Placement::None);
         // The root is the host itself.
@@ -4789,7 +4802,7 @@ impl<M: TextEngine> Core<M> {
             Self::keep_bound(
                 inst,
                 host,
-                &el.attrs,
+                &mut el.attrs,
                 &el.style,
                 classes.clone(),
                 text.clone(),
@@ -6970,7 +6983,7 @@ impl<M: TextEngine> Core<M> {
         );
         if let Some(value) = bound {
             let classes = classes.clone();
-            Self::keep_bound(inst, node, &el.attrs, &el.style, classes, None, value);
+            Self::keep_bound(inst, node, &mut el.attrs, &el.style, classes, None, value);
         }
         // Its events are the component's first (`component_event` finds it
         // by its host); the node stays JS's or the placing view's.
@@ -7277,7 +7290,7 @@ impl<M: TextEngine> Core<M> {
             Self::keep_bound(
                 inst,
                 id,
-                &el.attrs,
+                &mut el.attrs,
                 &el.style,
                 classes.clone(),
                 text.clone(),

@@ -3188,11 +3188,19 @@ mod tests {
         });
     }
 
+    /// A new widget must still get the same input method after registration.
+    fn register_test_im(name: &str, ty: glib::Type) {
+        let default = gtk::IMMulticontext::new().context_id();
+        gtk::gio::IOExtensionPoint::implement("gtk-im-module", ty, name, -1)
+            .expect("GTK's extension point");
+        assert_eq!(gtk::IMMulticontext::new().context_id(), default);
+    }
+
     /// An input method that composes what the test tells it to.
     mod composer {
         use std::cell::RefCell;
 
-        use gtk4::{gio, glib, prelude::*, subclass::prelude::*};
+        use gtk4::{glib, prelude::*, subclass::prelude::*};
 
         thread_local! {
             static PREEDIT: RefCell<String> = const { RefCell::new(String::new()) };
@@ -3223,17 +3231,12 @@ mod tests {
 
         /// Makes it the input method of `view`.
         pub(super) fn attach(view: &gtk4::TextView) -> gtk4::IMContext {
-            gio::IOExtensionPoint::implement(
-                "gtk-im-module",
-                Im::static_type(),
-                "nsh-test-composer",
-                0,
-            )
-            .expect("GTK's extension point");
+            const NAME: &str = "nsh-test-composer";
+            super::register_test_im(NAME, Im::static_type());
             let im = super::im_context(view.upcast_ref()).expect("an input method");
             im.downcast_ref::<gtk4::IMMulticontext>()
                 .expect("GTK's own context")
-                .set_context_id(Some("nsh-test-composer"));
+                .set_context_id(Some(NAME));
             im
         }
 
@@ -3591,7 +3594,7 @@ mod tests {
     mod holding_im {
         use std::cell::RefCell;
 
-        use gtk4::{self as gtk, gio, glib, prelude::*, subclass::prelude::*};
+        use gtk4::{self as gtk, glib, prelude::*, subclass::prelude::*};
 
         pub(super) const NAME: &str = "nsh-test-holding";
 
@@ -3633,10 +3636,6 @@ mod tests {
         glib::wrapper! {
             pub(super) struct Im(ObjectSubclass<Imp>) @extends gtk::IMContext;
         }
-
-        pub(super) fn register() {
-            gio::IOExtensionPoint::implement("gtk-im-module", Im::static_type(), NAME, -1);
-        }
     }
 
     /// #7797: an input method that holds its client keeps no editor alive
@@ -3648,7 +3647,7 @@ mod tests {
         use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
 
         run(|| {
-            holding_im::register();
+            register_test_im(holding_im::NAME, holding_im::Im::static_type());
             for multiline in [false, true] {
                 let input = |multiline| MountItem::Input {
                     id: 2,
@@ -3684,6 +3683,10 @@ mod tests {
                     editor.set_property("im-module", holding_im::NAME);
                     let im = im_context(&editor).expect("an input method");
                     im.reset();
+                    let multi = im
+                        .downcast_ref::<gtk::IMMulticontext>()
+                        .expect("GTK's own context");
+                    assert_eq!(multi.context_id(), holding_im::NAME);
                     editor.downgrade()
                 };
                 let window = show(&surface);

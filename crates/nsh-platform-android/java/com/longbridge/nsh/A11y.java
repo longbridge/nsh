@@ -43,6 +43,7 @@ final class A11y extends View.AccessibilityDelegate {
         "navigation", "tree", "tree item", "menu item", "menu item", "dialog", "alert dialog", null,
         "tab panel", "status",
     };
+    private static final int ROLE_IMAGE = 4;
     private static final int ROLE_ADJUSTABLE = 8;
     private static final int ROLE_HEADER = 9;
     private static final int ROLE_SWITCH = 22;
@@ -102,6 +103,11 @@ final class A11y extends View.AccessibilityDelegate {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         } else {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        }
+        if (view instanceof Box) {
+            boolean says = saysSteps();
+            ((Box) view).saysSteps = says;
+            if (says) mounter.steppers = true;
         }
         if (Build.VERSION.SDK_INT >= 28) v.setScreenReaderFocusable(accessible == 1);
         v.setContentDescription(field != null ? null : label);
@@ -304,6 +310,7 @@ final class A11y extends View.AccessibilityDelegate {
             if (Build.VERSION.SDK_INT >= 30) info.setStateDescription(stateText);
             else info.getExtras().putCharSequence(A11yChanges.STATE_DESCRIPTION_KEY, stateText);
         }
+        // TalkBack takes a view with these for a scroll view, and what is in it for its items (`Mounter.saidAround`).
         if (role == ROLE_ADJUSTABLE || has("increment")) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
         if (role == ROLE_ADJUSTABLE || has("decrement")) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
         if (has("activate") || pressListener(host, Native.PRESS)) {
@@ -474,6 +481,15 @@ final class A11y extends View.AccessibilityDelegate {
         if (parent != null) {
             parent.notifySubtreeAccessibilityStateChanged(v, v, AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED);
         }
+    }
+
+    /**
+     * Whether the view is one element that steps and says what is in it: by its name and value, or as an image, whose
+     * content is its picture (ARIA's {@code img}), by its name alone.
+     */
+    boolean saysSteps() {
+        return accessible == 1 && label != null && (hasValue || role == ROLE_IMAGE)
+                && (role == ROLE_ADJUSTABLE || has("increment") || has("decrement"));
     }
 
     boolean has(String name) {

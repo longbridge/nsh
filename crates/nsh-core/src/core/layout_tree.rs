@@ -1271,6 +1271,21 @@ impl<C> LayoutTree<C> {
         &self.nodes[key(node)].unrounded
     }
 
+    /// Whether `node` starts at the very top of its layout root: neither it
+    /// nor anything around it is placed further down or up.
+    pub(crate) fn starts_at_top(&self, mut node: NodeId) -> bool {
+        loop {
+            let n = &self.nodes[key(node)];
+            if n.unrounded.location.y != 0.0 {
+                return false;
+            }
+            match n.parent.get() {
+                Some(parent) => node = parent,
+                None => return true,
+            }
+        }
+    }
+
     /// The boundaries [`Self::relayout_boundaries`] is going to lay out.
     pub(crate) fn dirty_boundaries(&self) -> &[NodeId] {
         &self.dirty_boundaries

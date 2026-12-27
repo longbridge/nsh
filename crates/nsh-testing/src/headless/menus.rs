@@ -390,6 +390,7 @@ impl Headless {
             Some(b) => EventPayload::FileDropAt {
                 uris,
                 page_position: b.center(),
+                modifiers: Default::default(),
             },
             None => EventPayload::FileDrop(uris),
         };
