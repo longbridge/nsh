@@ -1362,6 +1362,83 @@ function zoomIn(cs) {
 }
 
 /**
+ * Scales pixel lengths in CSS `filter` (`blur`, `drop-shadow`) by `sx`, `sy`:
+ * Canvas 2D `cx.filter` interprets `px` lengths in backing-store pixels,
+ * ignoring `devicePixelRatio` and `cx`'s transform.
+ */
+function scaleFilter(filter, sx, sy = sx) {
+  if (!filter || !Number.isFinite(sx) || !Number.isFinite(sy)) return filter;
+  if (Math.abs(sx - 1) < 1e-6 && Math.abs(sy - 1) < 1e-6) return filter;
+  if (!/(?:blur|drop-shadow)\(/i.test(filter)) return filter;
+  const sb = Math.abs(sx - sy) < 1e-6 ? sx : Math.sqrt(Math.abs(sx * sy));
+  const px = (raw, k) => `${Math.round(parseFloat(raw) * k * 1e4) / 1e4 || 0}px`;
+  let out = "";
+  let i = 0;
+  while (i < filter.length) {
+    const rest = filter.slice(i);
+    const m = /(?:^|[\s)])(blur|drop-shadow)\(/i.exec(rest);
+    if (!m) {
+      out += rest;
+      break;
+    }
+    const fn = m[1].toLowerCase();
+    const start = i + m.index + m[0].length;
+    let depth = 1;
+    let end = start;
+    while (end < filter.length && depth > 0) {
+      const ch = filter[end++];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+    }
+    if (depth !== 0) {
+      out += filter.slice(i);
+      break;
+    }
+    const args = filter.slice(start, end - 1);
+    out += filter.slice(i, start);
+    if (fn === "blur") {
+      out += args.replace(/([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px(?=$|[\s)])/i, (_, n) => px(n, sb));
+    } else {
+      // Scale only top-level lengths in `drop-shadow(...)`: offset-x, offset-y, optional blur.
+      const scales = [sx, sy, sb];
+      let li = 0;
+      let d = 0;
+      let j = 0;
+      let scaled = "";
+      while (j < args.length) {
+        const ch = args[j];
+        if (ch === "(") {
+          d += 1;
+          scaled += ch;
+          j += 1;
+          continue;
+        }
+        if (ch === ")") {
+          d -= 1;
+          scaled += ch;
+          j += 1;
+          continue;
+        }
+        if (d === 0 && li < 3 && (j === 0 || /[\s)]/.test(args[j - 1]))) {
+          const lm = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?(?=$|[\s)])/i.exec(args.slice(j));
+          if (lm && (lm[2] || parseFloat(lm[1]) === 0)) {
+            scaled += lm[2] ? px(lm[1], scales[li++]) : (li++, lm[0]);
+            j += lm[0].length;
+            continue;
+          }
+        }
+        scaled += ch;
+        j += 1;
+      }
+      out += scaled;
+    }
+    out += ")";
+    i = end;
+  }
+  return out;
+}
+
+/**
  * `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where
  * its parent's content starts (`contentOrigin`). All in `el`'s own points: a
  * CSS `zoom` of its own scales the place in its parent as it scales the box.
@@ -7428,6 +7505,22 @@ class Player {
     return false;
   }
 
+  /** Whether an ancestor of `el` inside the root carries a CSS `filter`: its backdrop stops inside that group (`shareBackdrops`). */
+  filteredAbove(el) {
+    const path = [];
+    let n = el.parentElement;
+    for (; n && n !== this.root; n = n.parentElement) path.push(n);
+    if (!path.length || n !== this.root) return false;
+    let touched = 0;
+    for (let a = this.root; a; a = a.parentElement) touched = this.stampOf(a, touched);
+    for (let i = path.length - 1; i >= 0; i--) {
+      const node = path[i];
+      touched = this.stampOf(node, touched);
+      if (this.paintStyle(node, touched).filter) return true;
+    }
+    return false;
+  }
+
   /** The matrix from `el`'s own points (from its top-left) to `host`'s, which holds it: layout and transforms between them. */
   placeIn(el, host) {
     const path = [];
@@ -7561,6 +7654,7 @@ class Player {
       objectPosition: cs.objectPosition,
       transform: paintTransform(cs, el),
       zoom: zoomIn(cs),
+      filter: cs.filter && cs.filter !== "none" ? cs.filter : null,
     };
     if (!passing) el._paintStyle = style;
     return style;
@@ -7811,8 +7905,8 @@ class Player {
       d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
-    // One under a transform paints its own, in its own coordinates.
-    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el));
+    // One under a transform or a filter paints its own, in its own coordinates or filter group.
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el) && !this.filteredAbove(d.el));
     if (apart.length < 2) return;
     for (const set of this.backdropSets(apart)) {
       const { x, y, w, h, at, ratio } = set;
@@ -7923,10 +8017,51 @@ class Player {
   }
 
   /**
+   * A scratch canvas sized to `cx`'s active viewport for painting a CSS
+   * `filter` group at the current nesting depth (`_filterDepth`): pooled per
+   * depth so nested filtered views never clobber an outer group, and kept in
+   * main memory (`letterCanvas`) for steady pictures (`settleLetters`).
+   */
+  filterCanvas(cx) {
+    const cw = cx.canvas?._part?.width ?? cx.canvas?.width ?? 0;
+    const ch = cx.canvas?._part?.height ?? cx.canvas?.height ?? 0;
+    if (!(cw > 0 && ch > 0)) return null;
+    const steady = Boolean(cx.canvas?._steady);
+    const depth = this._filterDepth || 0;
+    const pool = (this[steady ? "_steadyFilterCanvases" : "_filterCanvases"] ??= []);
+    let c = pool[depth];
+    let fcx = c?.getContext?.("2d");
+    if (!fcx) {
+      const next = steady ? letterCanvas() : globalThis.document?.createElement?.("canvas");
+      fcx = next?.getContext?.("2d");
+      if (!fcx) return null;
+      pool[depth] = c = next;
+    }
+    const limit = 4 * cw * ch;
+    if (c.width >= cw && c.height >= ch && c.width * c.height <= limit) {
+      fcx.setTransform(1, 0, 0, 1, 0, 0);
+      fcx.clearRect(0, 0, c.width, c.height);
+    } else {
+      const gw = Math.max(c.width || 0, cw);
+      const gh = Math.max(c.height || 0, ch);
+      c.width = gw * gh <= limit ? gw : cw;
+      c.height = gw * gh <= limit ? gh : ch;
+    }
+    if (steady) {
+      fcx.direction = "ltr";
+      fcx.lang = "";
+    }
+    c._steady = steady;
+    c._letters = cx.canvas._letters;
+    c._part = { width: cw, height: ch };
+    return { canvas: c, cx: fcx, w: cw, h: ch };
+  }
+
+  /**
    * Paints `node`'s children into `cx`, in points from `base`'s top-left:
    * backgrounds, rounded corners, borders, outlines, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
-   * their opacities and transforms (perspective as it is at the
+   * their opacities, filters and transforms (perspective as it is at the
    * transform's origin). Stops at `stop` (returns true); skips `owner`'s own
    * shader canvas. Gradients and shadows are left out. Boxes are the
    * window's rectangles where nothing is transformed; from a rotated,
@@ -7994,100 +8129,139 @@ class Player {
         h = r.height;
       }
       const radii = cs.radii.map((v) => Math.min(v, w / 2, h / 2));
+      const filter = cs.filter;
+      const scratch = filter ? this.filterCanvas(cx) : null;
+      const dst = scratch ? scratch.cx : cx;
       const shape = () => {
-        cx.beginPath();
-        cx.roundRect(x, y, w, h, radii);
+        dst.beginPath();
+        dst.roundRect(x, y, w, h, radii);
       };
-      cx.save();
-      if (zoom !== 1) {
-        cx.translate(at[0], at[1]);
-        cx.scale(zoom, zoom);
-      }
-      if (at && t) {
-        cx.translate(x + t.x, y + t.y);
-        cx.transform(...t.matrix);
-        cx.translate(-x - t.x, -y - t.y);
-      }
-      cx.globalAlpha = alpha;
-      // `applyTint` puts `background-color` on the view to feed its CSS mask.
-      const tinted = child._kind === "image" && Boolean(child._tint && child._src);
-      if (cs.background && !tinted) {
-        cx.fillStyle = cs.background;
-        shape();
-        cx.fill();
-      }
-      if (cs.border) {
-        const [bw, color] = cs.border;
-        cx.strokeStyle = color;
-        cx.lineWidth = bw;
-        cx.beginPath();
-        cx.roundRect(x + bw / 2, y + bw / 2, Math.max(0, w - bw), Math.max(0, h - bw), radii.map((v) => Math.max(0, v - bw / 2)));
-        cx.stroke();
-      } else if (cs.borders) {
-        const [top, right, bottom, left] = cs.borders;
-        const strokeSide = (entry, x1, y1, x2, y2) => {
-          cx.strokeStyle = entry[1];
-          cx.lineWidth = entry[0];
-          cx.beginPath();
-          cx.moveTo(x1, y1);
-          cx.lineTo(x2, y2);
-          cx.stroke();
-        };
-        if (top) strokeSide(top, x, y + top[0] / 2, x + w, y + top[0] / 2);
-        if (right) strokeSide(right, x + w - right[0] / 2, y, x + w - right[0] / 2, y + h);
-        if (bottom) strokeSide(bottom, x, y + h - bottom[0] / 2, x + w, y + h - bottom[0] / 2);
-        if (left) strokeSide(left, x + left[0] / 2, y, x + left[0] / 2, y + h);
-      }
-      if (cs.outline) {
-        const [ow, color, offset] = cs.outline;
-        const delta = offset + ow / 2;
-        cx.strokeStyle = color;
-        cx.lineWidth = ow;
-        cx.beginPath();
-        cx.roundRect(
-          x - delta,
-          y - delta,
-          Math.max(0, w + 2 * delta),
-          Math.max(0, h + 2 * delta),
-          radii.map((v) => (v > 0 ? Math.max(0, v + delta) : 0)),
-        );
-        cx.stroke();
-      }
-      if (child.tagName === "IMG") {
-        if (child.complete && child.naturalWidth && this.paintable(child)) this.paintImage(cx, child, cs, x, y, w, h, radii);
-      } else if (tinted) {
-        this.paintTintedImage(cx, child, x, y, w, h, radii);
-      } else if (child.tagName === "CANVAS") {
-        const letters = node._canvas === child && node._letters && cx.canvas._letters !== undefined && reaches(cx, x, y, w, h);
-        if (letters) cx.canvas._letters = true;
-        // Its drawing once more, for this picture alone: the page's own
-        // canvas stays on the GPU, where it is redrawn fast.
-        const drawn = letters && cx.canvas._steady ? this.steadyDrawing(node) : child;
-        // One a cross-origin image tainted (`draw`) would taint the
-        // picture, which WebGL then refuses to upload.
-        if (drawn.width && drawn.height && !drawn._tainted) {
-          // A fill's canvas inherits its view's rounded corners.
-          cx.save();
+      dst.save();
+      if (scratch) this._filterDepth = (this._filterDepth || 0) + 1;
+      let done = false;
+      let sx = 1, sy = 1;
+      try {
+        let m = null;
+        if (scratch) {
+          m = cx.getTransform?.() ?? null;
+          if (m && Number.isFinite(m.a) && Number.isFinite(m.d)) {
+            dst.setTransform(m.a, m.b || 0, m.c || 0, m.d, m.e || 0, m.f || 0);
+          } else {
+            m = null;
+            dst.setTransform(1, 0, 0, 1, 0, 0);
+          }
+        }
+        if (zoom !== 1) {
+          dst.translate(at[0], at[1]);
+          dst.scale(zoom, zoom);
+        }
+        if (at && t) {
+          dst.translate(x + t.x, y + t.y);
+          dst.transform(...t.matrix);
+          dst.translate(-x - t.x, -y - t.y);
+        }
+        if (scratch) {
+          const fm = m ? dst.getTransform?.() : null;
+          if (fm && Number.isFinite(fm.a) && Number.isFinite(fm.d)) {
+            sx = Math.hypot(fm.a, fm.b || 0);
+            sy = Math.hypot(fm.c || 0, fm.d);
+          } else {
+            sx = sy = globalThis.devicePixelRatio || 1;
+          }
+        }
+        const groupAlpha = scratch ? 1 : alpha;
+        dst.globalAlpha = groupAlpha;
+        // `applyTint` puts `background-color` on the view to feed its CSS mask.
+        const tinted = child._kind === "image" && Boolean(child._tint && child._src);
+        if (cs.background && !tinted) {
+          dst.fillStyle = cs.background;
           shape();
-          cx.clip();
-          cx.drawImage(drawn, x, y, w, h);
-          cx.restore();
+          dst.fill();
         }
-        if (drawn !== child) freeCanvas(drawn);
-      } else if (child.classList.contains("nsh-run")) {
-        // A run that only carries an attachment's copy text has no letters to paint.
-        if (child.textContent) {
-          if (cx.canvas._letters === false) cx.canvas._letters = reaches(cx, x, y, w, h);
-          this.paintRun(cx, child, cs, x, y, w);
+        if (cs.border) {
+          const [bw, color] = cs.border;
+          dst.strokeStyle = color;
+          dst.lineWidth = bw;
+          dst.beginPath();
+          dst.roundRect(x + bw / 2, y + bw / 2, Math.max(0, w - bw), Math.max(0, h - bw), radii.map((v) => Math.max(0, v - bw / 2)));
+          dst.stroke();
+        } else if (cs.borders) {
+          const [top, right, bottom, left] = cs.borders;
+          const strokeSide = (entry, x1, y1, x2, y2) => {
+            dst.strokeStyle = entry[1];
+            dst.lineWidth = entry[0];
+            dst.beginPath();
+            dst.moveTo(x1, y1);
+            dst.lineTo(x2, y2);
+            dst.stroke();
+          };
+          if (top) strokeSide(top, x, y + top[0] / 2, x + w, y + top[0] / 2);
+          if (right) strokeSide(right, x + w - right[0] / 2, y, x + w - right[0] / 2, y + h);
+          if (bottom) strokeSide(bottom, x, y + h - bottom[0] / 2, x + w, y + h - bottom[0] / 2);
+          if (left) strokeSide(left, x + left[0] / 2, y, x + left[0] / 2, y + h);
         }
+        if (cs.outline) {
+          const [ow, color, offset] = cs.outline;
+          const delta = offset + ow / 2;
+          dst.strokeStyle = color;
+          dst.lineWidth = ow;
+          dst.beginPath();
+          dst.roundRect(
+            x - delta,
+            y - delta,
+            Math.max(0, w + 2 * delta),
+            Math.max(0, h + 2 * delta),
+            radii.map((v) => (v > 0 ? Math.max(0, v + delta) : 0)),
+          );
+          dst.stroke();
+        }
+        if (child.tagName === "IMG") {
+          if (child.complete && child.naturalWidth && this.paintable(child)) this.paintImage(dst, child, cs, x, y, w, h, radii);
+        } else if (tinted) {
+          this.paintTintedImage(dst, child, x, y, w, h, radii);
+        } else if (child.tagName === "CANVAS") {
+          const letters = node._canvas === child && node._letters && dst.canvas?._letters !== undefined && reaches(dst, x, y, w, h);
+          if (letters) dst.canvas._letters = true;
+          // Its drawing once more, for this picture alone: the page's own
+          // canvas stays on the GPU, where it is redrawn fast.
+          const drawn = letters && dst.canvas._steady ? this.steadyDrawing(node) : child;
+          // One a cross-origin image tainted (`draw`) would taint the
+          // picture, which WebGL then refuses to upload.
+          if (drawn.width && drawn.height && !drawn._tainted) {
+            // A fill's canvas inherits its view's rounded corners.
+            dst.save();
+            shape();
+            dst.clip();
+            dst.drawImage(drawn, x, y, w, h);
+            dst.restore();
+          }
+          if (drawn !== child) freeCanvas(drawn);
+        } else if (child.classList.contains("nsh-run")) {
+          // A run that only carries an attachment's copy text has no letters to paint.
+          if (child.textContent) {
+            if (dst.canvas?._letters === false) dst.canvas._letters = reaches(dst, x, y, w, h);
+            this.paintRun(dst, child, cs, x, y, w);
+          }
+        }
+        // A view that clips its content (a scroll view among them) clips it here too.
+        if (cs.clips) {
+          shape();
+          dst.clip();
+        }
+        done = this.paintTree(dst, child, base, groupAlpha, stop, owner, stamp, at && contentOrigin(child, x, y));
+      } finally {
+        if (scratch) this._filterDepth -= 1;
+        dst.restore();
       }
-      // A view that clips its content (a scroll view among them) clips it here too.
-      if (cs.clips) {
-        shape();
-        cx.clip();
+      if (scratch) {
+        if (scratch.canvas._letters && cx.canvas) cx.canvas._letters = true;
+        cx.save();
+        cx.setTransform(1, 0, 0, 1, 0, 0);
+        cx.globalAlpha = alpha;
+        cx.filter = scaleFilter(filter, sx, sy);
+        cx.drawImage(scratch.canvas, 0, 0, scratch.w, scratch.h, 0, 0, scratch.w, scratch.h);
+        cx.restore();
       }
-      const done = this.paintTree(cx, child, base, alpha, stop, owner, stamp, at && contentOrigin(child, x, y));
-      cx.restore();
       if (done) return true;
     }
     return false;

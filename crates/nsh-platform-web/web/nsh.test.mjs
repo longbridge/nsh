@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES };`)}`
+const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, CLASSES };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -7096,6 +7096,327 @@ test("a backdrop that meets another shader drawing this frame paints its own", (
   assert.deepEqual(own, [true, true, false, false, true]);
   assert.equal(paints, 1);
   assert.deepEqual([shared.width, shared.height], [88, 40]);
+});
+
+test("scaleFilter scales blur and drop-shadow pixel lengths without altering other filters", () => {
+  assert.equal(scaleFilter("blur(4px)", 2), "blur(8px)");
+  assert.equal(scaleFilter("blur(2.5px)", 2), "blur(5px)");
+  assert.equal(scaleFilter("blur(4px)", 1), "blur(4px)");
+  assert.equal(scaleFilter("blur(4px)", 2, 4.5), "blur(12px)");
+  assert.equal(
+    scaleFilter("drop-shadow(rgba(0, 0, 0, 0.5) 4px 6px 8px)", 2),
+    "drop-shadow(rgba(0, 0, 0, 0.5) 8px 12px 16px)",
+  );
+  assert.equal(
+    scaleFilter("drop-shadow(-4px 6px 8px rgba(0, 0, 0, 0.5))", 2, 8),
+    "drop-shadow(-8px 48px 32px rgba(0, 0, 0, 0.5))",
+  );
+  assert.equal(
+    scaleFilter("drop-shadow(0 4px 6px rgb(255, 0, 0))", 2, 8),
+    "drop-shadow(0 32px 24px rgb(255, 0, 0))",
+  );
+  assert.equal(
+    scaleFilter("drop-shadow(rgb(255, 0, 0) 2px 3px)", 2, 4),
+    "drop-shadow(rgb(255, 0, 0) 4px 12px)",
+  );
+  assert.equal(
+    scaleFilter("brightness(0.7) saturate(1.5) blur(3px) drop-shadow(rgba(0, 0, 0, 0.25) 1px 2px 4px)", 1.5),
+    "brightness(0.7) saturate(1.5) blur(4.5px) drop-shadow(rgba(0, 0, 0, 0.25) 1.5px 3px 6px)",
+  );
+  const unchanged = "brightness(0.5) contrast(1.2) saturate(200%) grayscale(0.5) sepia(0.3) invert(1) opacity(0.8) hue-rotate(90deg)";
+  assert.equal(scaleFilter(unchanged, 2), unchanged);
+  assert.equal(scaleFilter("blur(2px)blur(1.5px)", 2), "blur(4px)blur(3px)");
+});
+
+test("paintStyle caches filter and invalidates it on mutation or animation", () => {
+  const { player } = fakePlayer();
+  const el = { classList: { contains: () => false } };
+  let filter = "none";
+  let reads = 0;
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => {
+    reads += 1;
+    return {
+      display: "block",
+      opacity: "1",
+      visibility: "visible",
+      backgroundColor: "transparent",
+      borderTopWidth: "0px",
+      filter,
+    };
+  };
+  player.paintGen = 0;
+  player.paintReset = 0;
+  try {
+    assert.equal(player.paintStyle(el, 0).filter, null);
+    assert.equal(reads, 1);
+
+    filter = "brightness(0.5) blur(4px)";
+    assert.equal(player.paintStyle(el, 0).filter, null, "cached until touched");
+    assert.equal(reads, 1);
+
+    player.touchAll([{ type: "attributes", target: el }]);
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.5) blur(4px)");
+    assert.equal(reads, 2);
+
+    // Cached again after the mutation is absorbed.
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.5) blur(4px)");
+    assert.equal(reads, 2);
+
+    // An animating element never reads or writes the cache.
+    player.moving = new Map([[el, false]]);
+    filter = "brightness(0.75)";
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.75)");
+    filter = "brightness(0.9)";
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.9)");
+    assert.equal(reads, 4);
+  } finally {
+    globalThis.getComputedStyle = saved;
+  }
+});
+
+test("paintTree pools filter scratch canvases by depth and steady mode and propagates _letters", () => {
+  const { player } = fakePlayer();
+  const created = [];
+  const makeMockCanvas = (label, initialTransform = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }) => {
+    const draws = [];
+    const stack = [];
+    let transform = { ...initialTransform };
+    const canvas = {
+      name: label,
+      width: 0,
+      height: 0,
+      draws,
+      getContext(kind, options) {
+        if (kind === "2d" && options) this.options = options;
+        return kind === "2d" ? cx : null;
+      },
+    };
+    const cxProto = {
+      save() {
+        stack.push({ transform: { ...transform }, globalAlpha: this.globalAlpha, filter: this.filter });
+      },
+      restore() {
+        const s = stack.pop();
+        if (!s) return;
+        transform = s.transform;
+        this.globalAlpha = s.globalAlpha;
+        this.filter = s.filter;
+      },
+    };
+    const cx = Object.assign(Object.create(cxProto), {
+      canvas,
+      globalAlpha: 1,
+      filter: "none",
+      fillStyle: "",
+      direction: "inherit",
+      lang: "inherit",
+      getTransform() {
+        return { ...transform };
+      },
+      setTransform(a, b, c, d, e, f) {
+        transform = { a, b, c, d, e, f };
+      },
+      clearRect() {},
+      beginPath() {},
+      roundRect() {},
+      fill() {},
+      clip() {},
+      measureText: () => ({ fontBoundingBoxAscent: 10 }),
+      fillText() {},
+      drawImage(target, ...args) {
+        draws.push({ target, filter: this.filter, globalAlpha: this.globalAlpha, args });
+      },
+    });
+    return { canvas, cx };
+  };
+
+  const run = {
+    name: "run",
+    textContent: "Hi",
+    style: { wordSpacing: "" },
+    children: [],
+    classList: { contains: (c) => c === "nsh-run" },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 4, top: 4, width: 20, height: 12 }),
+  };
+  const after = {
+    name: "after",
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 40, top: 4, width: 20, height: 12 }),
+  };
+  const inner = {
+    name: "inner",
+    children: [run],
+    classList: { contains: () => false },
+    contains: (el) => el === run,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 40, height: 20 }),
+  };
+  const outer = {
+    name: "outer",
+    children: [inner, after],
+    classList: { contains: () => false },
+    contains: (el) => el === inner || el === run || el === after,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 80, height: 40 }),
+  };
+  const host = { children: [outer] };
+
+  const saved = [
+    globalThis.getComputedStyle,
+    globalThis.document,
+    globalThis.OffscreenCanvas,
+    globalThis.devicePixelRatio,
+  ];
+  globalThis.OffscreenCanvas = undefined;
+  globalThis.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement: (tag) => {
+      assert.equal(tag, "canvas");
+      const mock = makeMockCanvas(`scratch${created.length}`);
+      created.push(mock.canvas);
+      return mock.canvas;
+    },
+  };
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: el === outer ? "0.5" : "1",
+    visibility: "visible",
+    backgroundColor: el === outer ? "rgb(255, 0, 0)" : el === inner ? "rgb(0, 255, 0)" : "transparent",
+    borderTopWidth: "0px",
+    font: "12px Arial",
+    color: "rgb(0, 0, 0)",
+    filter: el === outer ? "blur(4px)" : el === inner ? "invert(1)" : "none",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const gpuDest = makeMockCanvas("gpuDest", { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+    gpuDest.canvas.width = 200;
+    gpuDest.canvas.height = 100;
+    gpuDest.canvas._steady = false;
+    gpuDest.canvas._letters = false;
+
+    player.paintTree(gpuDest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created.length, 2, "nested filters allocate one scratch canvas per depth");
+    assert.equal(player._filterCanvases.length, 2);
+    assert.notEqual(player._filterCanvases[0], player._filterCanvases[1]);
+    assert.deepEqual(player._filterCanvases[0]._part, { width: 200, height: 100 });
+    assert.deepEqual(player._filterCanvases[1]._part, { width: 200, height: 100 });
+    assert.equal(player._filterCanvases[0].options, undefined);
+    assert.equal(player._filterCanvases[0].draws.length, 1);
+    assert.equal(player._filterCanvases[0].draws[0].target, player._filterCanvases[1]);
+    assert.equal(player._filterCanvases[0].draws[0].filter, "invert(1)");
+    assert.equal(player._filterCanvases[0].draws[0].globalAlpha, 1);
+    assert.equal(gpuDest.canvas.draws.length, 1);
+    assert.equal(gpuDest.canvas.draws[0].target, player._filterCanvases[0]);
+    assert.equal(gpuDest.canvas.draws[0].filter, "blur(8px)", "blur scales by the 2x CTM");
+    assert.equal(gpuDest.canvas.draws[0].globalAlpha, 0.5);
+    assert.equal(gpuDest.canvas._letters, true, "propagates _letters from nested filtered text");
+    assert.equal(player._filterDepth, 0);
+
+    // Reuses the pooled canvases on a second paint without reallocating.
+    gpuDest.canvas.draws.length = 0;
+    player.paintTree(gpuDest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created.length, 2);
+
+    // A `stop` hit inside a filtered subtree still composites the scratch canvas once.
+    gpuDest.canvas.draws.length = 0;
+    assert.equal(player.paintTree(gpuDest.cx, host, { left: 0, top: 0 }, 1, after, null, 0), true);
+    assert.equal(gpuDest.canvas.draws.length, 1);
+    assert.equal(gpuDest.canvas.draws[0].filter, "blur(8px)");
+
+    // Steady pictures use a separate main-memory scratch pool (`letterCanvas`).
+    const steadyDest = makeMockCanvas("steadyDest", { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+    steadyDest.canvas.width = 200;
+    steadyDest.canvas.height = 100;
+    steadyDest.canvas._steady = true;
+    steadyDest.canvas._letters = false;
+    player.paintTree(steadyDest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created.length, 4);
+    assert.equal(player._steadyFilterCanvases.length, 2);
+    assert.notEqual(player._steadyFilterCanvases[0], player._filterCanvases[0]);
+    assert.equal(player._steadyFilterCanvases[0]._steady, true);
+    assert.equal(player._steadyFilterCanvases[1]._steady, true);
+    assert.deepEqual(player._steadyFilterCanvases[0].options, { willReadFrequently: true });
+    assert.deepEqual(player._steadyFilterCanvases[1].options, { willReadFrequently: true });
+    assert.equal(player._steadyFilterCanvases[0].getContext("2d").direction, "ltr");
+    assert.equal(player._steadyFilterCanvases[0].getContext("2d").lang, "");
+    assert.equal(steadyDest.canvas.draws[0].target, player._steadyFilterCanvases[0]);
+    assert.equal(steadyDest.canvas._letters, true);
+
+    // Falls back without throwing when `cx` has no backing canvas.
+    const bareCx = new Proxy({}, {
+      get: (_, prop) => (prop === "canvas" ? undefined : prop === "measureText" ? () => ({ fontBoundingBoxAscent: 10 }) : () => {}),
+    });
+    assert.equal(player.paintTree(bareCx, host, { left: 0, top: 0 }, 1, null, null, 0), false);
+  } finally {
+    [
+      globalThis.getComputedStyle,
+      globalThis.document,
+      globalThis.OffscreenCanvas,
+      globalThis.devicePixelRatio,
+    ] = saved;
+  }
+});
+
+test("shareBackdrops excludes backdrop readers inside a filtered ancestor", () => {
+  const { player } = fakePlayer();
+  player.root = { parentElement: null, classList: { contains: () => false } };
+  const plainParent = { parentElement: player.root, classList: { contains: () => false } };
+  const filteredParent = { parentElement: player.root, classList: { contains: () => false } };
+  const reader = (parentElement, left, top, width, height) => ({
+    parentElement,
+    isConnected: true,
+    _shaderVisible: true,
+    _frame: [left, top, width, height],
+    _shader: { layer: { role: 0, overflow: 0 }, stale: 2, dirty: false, pictures: [] },
+    classList: { contains: () => false },
+    getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height }),
+  });
+  const plain1 = reader(plainParent, 0, 0, 40, 40);
+  const plain2 = reader(plainParent, 50, 0, 40, 40);
+  const inFilter1 = reader(filteredParent, 0, 100, 40, 40);
+  const inFilter2 = reader(filteredParent, 50, 100, 40, 40);
+  player.shaderViews = new Set([plain1, plain2, inFilter1, inFilter2]);
+  player.shaderDraws = () => true;
+  player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
+  player._sharedBackdrop = { width: 0, height: 0, getContext: () => ({ setTransform() {}, clearRect() {} }) };
+  let paints = 0;
+  player.paintHost = () => {
+    paints += 1;
+  };
+  player.watchPaint = () => {};
+  player.turned = () => false;
+  player.paintGen = player.paintReset = 0;
+  let plainFilter = "none";
+  const saved = [globalThis.getComputedStyle, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: "visible",
+    backgroundColor: "transparent",
+    borderTopWidth: "0px",
+    filter: el === filteredParent ? "brightness(0.5)" : el === plainParent ? plainFilter : "none",
+  });
+  try {
+    assert.equal(player.filteredAbove(plain1), false);
+    assert.equal(player.filteredAbove(inFilter1), true);
+    player.shareBackdrops();
+    assert.deepEqual(
+      [plain1, plain2, inFilter1, inFilter2].map((el) => Boolean(el._shader.stale & 2)),
+      [false, false, true, true],
+    );
+    assert.equal(paints, 1);
+
+    // Invalidates cached ancestor styles when mutated.
+    plainFilter = "blur(2px)";
+    player.touchAll([{ type: "attributes", target: plainParent }]);
+    assert.equal(player.filteredAbove(plain1), true);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.devicePixelRatio] = saved;
+  }
 });
 
 test("an image whose download failed is requested again when the canvas gets a new drawing", () => {

@@ -1224,3 +1224,231 @@ test('a tinted image under a shader effect keeps its shape and clear corners', {
   `);
   assert.deepEqual(got, { corner: NONE, center: '51,85,255,255' });
 });
+
+test('a shader effect preserves CSS filters including blur and drop-shadow at scaled resolution', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const differPremul = (a, b) => {
+      const p = data(a), q = data(b);
+      if (p.length !== q.length) return 'sizes';
+      let most = 0;
+      for (let i = 0; i < p.length; i += 4) {
+        const pa = p[i + 3], qa = q[i + 3];
+        most = Math.max(most, Math.abs(pa - qa));
+        for (let c = 0; c < 3; c++) {
+          most = Math.max(most, Math.abs(Math.round(p[i + c] * pa / 255) - Math.round(q[i + c] * qa / 255)));
+        }
+      }
+      return most;
+    };
+    const reference = (w, h, k, draw, filter) => {
+      const src = document.createElement('canvas');
+      src.width = Math.round(w * k);
+      src.height = Math.round(h * k);
+      const scx = src.getContext('2d');
+      scx.setTransform(k, 0, 0, k, 0, 0);
+      draw(scx);
+      const dst = document.createElement('canvas');
+      dst.width = src.width;
+      dst.height = src.height;
+      const dcx = dst.getContext('2d');
+      dcx.filter = filter;
+      dcx.drawImage(src, 0, 0);
+      return dst;
+    };
+    const cases = {};
+    for (const [name, filter, refFilter] of [
+      ['brightness', 'brightness(0.5)', () => 'brightness(0.5)'],
+      ['desaturate', 'saturate(0)', () => 'saturate(0)'],
+      ['oversaturate', 'saturate(2)', () => 'saturate(2)'],
+      ['blur', 'blur(4px)', (k) => 'blur(' + 4 * k + 'px)'],
+      ['combined', 'brightness(0.7) saturate(1.5) blur(3px)', (k) => 'brightness(0.7) saturate(1.5) blur(' + 3 * k + 'px)'],
+    ]) {
+      const host = add(root, [0, 0, 80, 80]);
+      add(host, [20, 20, 40, 40], 'background:rgb(200,100,50);filter:' + filter);
+      mount(host, 1, 0);
+      await frames(4);
+      const out = host._shaderCanvas;
+      const k = out.width / 80;
+      const ref = reference(80, 80, k, (g) => { g.fillStyle = 'rgb(200,100,50)'; g.fillRect(20, 20, 40, 40); }, refFilter(k));
+      cases[name] = {
+        diff: differPremul(out, ref),
+        center: pixel(out, 40, 40).split(',').map(Number),
+        edge: pixel(out, 18, 40).split(',').map(Number),
+      };
+      player.dropShader(host);
+      host.remove();
+    }
+
+    // Scaled via renderScale: 2 (2x backing store) — blur radius must scale in backing pixels.
+    const hiHost = add(root, [0, 0, 100, 100]);
+    add(hiHost, [25, 25, 50, 50], 'background:rgb(255,0,0);filter:blur(4px)');
+    const head = '#version 300 es\\nprecision highp float;';
+    player.view = () => hiHost;
+    player.op_sh(['sh', 1, {
+      key: 'copy0-hi', role: 1, overflow: 0, renderScale: 2, words: [], slots: [], animated: false, progress: 0,
+      pictures: [['t', 0]],
+      vs: head + 'out vec2 uv; void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);'
+        + 'uv = vec2(p.x, 1.0 - p.y); gl_Position = vec4(p * 2.0 - 1.0, 0, 1); }',
+      fs: head + 'in vec2 uv; out vec4 o; uniform sampler2D t; void main() { o = texture(t, uv); }',
+    }]);
+    await frames(4);
+    const hiOut = hiHost._shaderCanvas;
+    const hiK = hiOut.width / 100;
+    const hiRef = reference(100, 100, hiK, (g) => { g.fillStyle = 'rgb(255,0,0)'; g.fillRect(25, 25, 50, 50); }, 'blur(' + 4 * hiK + 'px)');
+    const hiUnscaled = reference(100, 100, hiK, (g) => { g.fillStyle = 'rgb(255,0,0)'; g.fillRect(25, 25, 50, 50); }, 'blur(4px)');
+    const renderScaled = { diff: differPremul(hiOut, hiRef), vsUnscaled: differPremul(hiOut, hiUnscaled), k: hiK };
+    player.dropShader(hiHost);
+    hiHost.remove();
+
+    // Scaled via CSS transform: scale(2) — both blur and drop-shadow scale by 2x in local space.
+    const tHost = add(root, [0, 0, 120, 120]);
+    const scaled = add(tHost, [0, 0, 60, 60], 'transform-origin:0 0;transform:scale(2)');
+    add(scaled, [15, 15, 20, 20], 'background:rgb(255,0,0);filter:blur(4px) drop-shadow(rgba(0,0,0,0.5) 6px 4px 2px)');
+    mount(tHost, 1, 0);
+    await frames(4);
+    const tOut = tHost._shaderCanvas;
+    const tK = tOut.width / 120;
+    const tRef = reference(120, 120, tK, (g) => { g.fillStyle = 'rgb(255,0,0)'; g.fillRect(30, 30, 40, 40); },
+      'blur(' + 8 * tK + 'px) drop-shadow(rgba(0,0,0,0.5) ' + 12 * tK + 'px ' + 8 * tK + 'px ' + 4 * tK + 'px)');
+    const tUnscaled = reference(120, 120, tK, (g) => { g.fillStyle = 'rgb(255,0,0)'; g.fillRect(30, 30, 40, 40); },
+      'blur(' + 4 * tK + 'px) drop-shadow(rgba(0,0,0,0.5) ' + 6 * tK + 'px ' + 4 * tK + 'px ' + 2 * tK + 'px)');
+    const transformScaled = { diff: differPremul(tOut, tRef), vsUnscaled: differPremul(tOut, tUnscaled) };
+    player.dropShader(tHost);
+    tHost.remove();
+
+    return { cases, renderScaled, transformScaled };
+  `);
+  for (const [name, c] of Object.entries(got.cases)) assert.ok(c.diff <= 4, `${name} diff=${c.diff}`);
+  assert.ok(Math.abs(got.cases.brightness.center[0] - 100) <= 2 && Math.abs(got.cases.brightness.center[1] - 50) <= 2);
+  assert.equal(got.cases.desaturate.center[0], got.cases.desaturate.center[1]);
+  assert.equal(got.cases.desaturate.center[1], got.cases.desaturate.center[2]);
+  assert.ok(got.cases.oversaturate.center[0] - got.cases.oversaturate.center[2] > 180);
+  assert.ok(got.cases.blur.edge[3] > 20 && got.cases.blur.edge[3] < 240, `blur halo alpha=${got.cases.blur.edge[3]}`);
+  assert.ok(got.renderScaled.k >= 2);
+  assert.ok(got.renderScaled.diff <= 4, `renderScale diff=${got.renderScaled.diff}`);
+  assert.ok(got.renderScaled.vsUnscaled >= 20, `renderScale vsUnscaled=${got.renderScaled.vsUnscaled}`);
+  assert.ok(got.transformScaled.diff <= 4, `transformScale diff=${got.transformScaled.diff}`);
+  assert.ok(got.transformScaled.vsUnscaled >= 20, `transformScale vsUnscaled=${got.transformScaled.vsUnscaled}`);
+});
+
+test('a parent filter applies to its composited subtree as a whole and composes with nested filters', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const host = add(root, [0, 0, 240, 140]);
+    // 1. Overlapping opaque children under opacity(0.5): red must not bleed through green.
+    const fade = add(host, [0, 0, 100, 60], 'filter:opacity(0.5)');
+    add(fade, [10, 10, 80, 40], 'background:rgb(255,0,0)');
+    add(fade, [30, 15, 40, 30], 'background:rgb(0,255,0)');
+
+    // 2. Overlapping children under drop-shadow: shadow appears only outside the composited union.
+    const shadow = add(host, [110, 0, 120, 60], 'filter:drop-shadow(12px 0px 0px rgb(0,0,255))');
+    add(shadow, [10, 10, 80, 40], 'background:rgb(0,255,0)');
+    add(shadow, [10, 10, 40, 40], 'background:rgb(255,0,0)');
+
+    // 3. Nested filter composition: inner invert(1) composes inside outer brightness(0.5),
+    // and siblings before and after keep the outer filter intact.
+    const outer = add(host, [0, 70, 240, 60], 'filter:brightness(0.5)');
+    add(outer, [10, 10, 40, 40], 'background:rgb(200,100,0)');
+    add(outer, [70, 10, 40, 40], 'background:rgb(200,100,0);filter:invert(1)');
+    add(outer, [130, 10, 40, 40], 'background:rgb(200,100,0)');
+
+    // 4. Blurred overlapping boxes match a single grouped blur pass.
+    const blurHost = add(root, [0, 200, 100, 100]);
+    const blurGroup = add(blurHost, [0, 0, 100, 100], 'filter:blur(4px)');
+    add(blurGroup, [15, 15, 70, 70], 'background:rgb(255,0,0)');
+    add(blurGroup, [35, 35, 30, 30], 'background:rgb(0,255,0)');
+
+    mount(host, 1, 0);
+    mount(blurHost, 1, 0);
+    await frames(4);
+    const out = host._shaderCanvas;
+    const rgba = (x, y) => pixel(out, x, y).split(',').map(Number);
+
+    const bOut = blurHost._shaderCanvas;
+    const k = bOut.width / 100;
+    const src = document.createElement('canvas');
+    src.width = bOut.width;
+    src.height = bOut.height;
+    const scx = src.getContext('2d');
+    scx.setTransform(k, 0, 0, k, 0, 0);
+    scx.fillStyle = 'rgb(255,0,0)';
+    scx.fillRect(15, 15, 70, 70);
+    scx.fillStyle = 'rgb(0,255,0)';
+    scx.fillRect(35, 35, 30, 30);
+    const ref = document.createElement('canvas');
+    ref.width = bOut.width;
+    ref.height = bOut.height;
+    const rcx = ref.getContext('2d');
+    rcx.filter = 'blur(' + 4 * k + 'px)';
+    rcx.drawImage(src, 0, 0);
+    const p = data(bOut), q = data(ref);
+    let blurGroupDiff = 0;
+    for (let i = 0; i < p.length; i += 4) {
+      const pa = p[i + 3], qa = q[i + 3];
+      blurGroupDiff = Math.max(blurGroupDiff, Math.abs(pa - qa));
+      for (let c = 0; c < 3; c++) {
+        blurGroupDiff = Math.max(blurGroupDiff, Math.abs(Math.round(p[i + c] * pa / 255) - Math.round(q[i + c] * qa / 255)));
+      }
+    }
+
+    return {
+      fadeCenter: rgba(50, 30),
+      shadowInsideGreen: rgba(165, 30),
+      shadowOutside: rgba(205, 30),
+      beforeNested: rgba(30, 100),
+      nested: rgba(90, 100),
+      afterNested: rgba(150, 100),
+      blurGroupDiff,
+    };
+  `);
+  const close = (actual, expected, tol = 4, label = '') => {
+    for (let i = 0; i < 4; i++) assert.ok(Math.abs(actual[i] - expected[i]) <= tol, `${label}[${i}]: ${actual} vs ${expected}`);
+  };
+  close(got.fadeCenter, [0, 255, 0, 128], 4, 'fadeCenter');
+  close(got.shadowInsideGreen, [0, 255, 0, 255], 2, 'shadowInsideGreen');
+  close(got.shadowOutside, [0, 0, 255, 255], 2, 'shadowOutside');
+  close(got.beforeNested, [100, 50, 0, 255], 2, 'beforeNested');
+  close(got.nested, [28, 78, 128, 255], 3, 'nested');
+  close(got.afterNested, [100, 50, 0, 255], 2, 'afterNested');
+  assert.ok(got.blurGroupDiff <= 4, `blurGroupDiff=${got.blurGroupDiff}`);
+});
+
+test('backdrops preserve filters behind and inside a filtered container', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    // Behind: two backdrop readers after a filtered container share one painting.
+    const behind = add(root, [0, 0, 160, 60], 'filter:brightness(0.5)');
+    add(behind, [0, 0, 160, 60], 'background:rgb(200,0,0)');
+    const r1 = shader(add(root, [10, 10, 40, 40]), 1);
+    const r2 = shader(add(root, [90, 10, 40, 40]), 1);
+
+    // Inside: two backdrop readers inside a filtered container paint their own (not shared),
+    // see the filtered sibling before them and the unfiltered surface behind the container,
+    // and stop before siblings after them.
+    add(root, [0, 100, 200, 80], 'background:rgb(0,0,200)');
+    const group = add(root, [0, 100, 200, 80], 'filter:brightness(0.5)');
+    add(group, [0, 0, 100, 80], 'background:rgb(200,0,0)');
+    const inRed = shader(add(group, [10, 10, 40, 40]), 1);
+    const inBlue = shader(add(group, [120, 10, 40, 40]), 1);
+    add(group, [0, 0, 200, 80], 'background:rgb(0,255,0)');
+
+    player.shaderDraws = () => true;
+    player.moving = undefined;
+    player.shareBackdrops();
+    const shared = [r1, r2, inRed, inBlue].map((el) => !(el._shader.stale & 2));
+    for (const el of [r1, r2, inRed, inBlue]) if (el._shader.stale) player.paintInputs(el);
+    return {
+      shared,
+      r1: pixel(r1._shader.pictures[1], 20, 20).split(',').map(Number),
+      r2: pixel(r2._shader.pictures[1], 20, 20).split(',').map(Number),
+      inRed: pixel(inRed._shader.pictures[1], 20, 20).split(',').map(Number),
+      inBlue: pixel(inBlue._shader.pictures[1], 20, 20).split(',').map(Number),
+    };
+  `);
+  const close = (actual, expected, tol = 2, label = '') => {
+    for (let i = 0; i < 4; i++) assert.ok(Math.abs(actual[i] - expected[i]) <= tol, `${label}[${i}]: ${actual} vs ${expected}`);
+  };
+  assert.deepEqual(got.shared, [true, true, false, false]);
+  close(got.r1, [100, 0, 0, 255], 2, 'r1');
+  close(got.r2, [100, 0, 0, 255], 2, 'r2');
+  close(got.inRed, [100, 0, 0, 255], 2, 'inRed');
+  close(got.inBlue, [0, 0, 200, 255], 2, 'inBlue');
+});
