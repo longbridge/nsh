@@ -340,13 +340,17 @@ struct Sink {
 /// A composition the app's change ended, which the platform may commit after.
 #[derive(Debug)]
 struct Dropped {
-    /// The composed text, and the text of the sink that held it.
+    /// The composed text the document has.
     composed: String,
+    /// What AppKit last composed, which it commits as it is told to end the
+    /// composition. Elsewhere `composed`.
+    last: String,
+    /// The text of the sink with `last` in it.
     held: String,
     /// The platform reports the composed text apart from the input's
-    /// ([`Composition::apart`]) and has yet to report the composition's end:
-    /// a text before that is the commit, whatever it reads (Microsoft Pinyin
-    /// shows "ni'hao" and commits "nihao").
+    /// ([`Composition::apart`], and AppKit) and has yet to report the
+    /// composition's end: a text before that is the commit, whatever it reads
+    /// (Microsoft Pinyin shows "ni'hao" and commits "nihao").
     open: bool,
     /// The sink's text around the composed text, as the platform last
     /// reported it.
@@ -360,9 +364,10 @@ struct Dropped {
 
 impl Dropped {
     /// What the platform's commit, in its whole `text`, has of keys typed
-    /// after the document took the composed text. `emptied`: texts it may
-    /// have composed in instead ([`Sink::emptied`]).
-    fn since<'a>(&self, text: &'a str, emptied: &[String]) -> &'a str {
+    /// after the document took the composed text. `emptied` and `value`: the
+    /// texts it may have composed in instead ([`Sink::emptied`]), and the
+    /// value set since, which AppKit applies before it commits.
+    fn since<'a>(&self, text: &'a str, emptied: &[String], value: &str) -> &'a str {
         if !self.went_on {
             return "";
         }
@@ -370,6 +375,7 @@ impl Dropped {
         let after = |before: &str| typed_after(&self.composed, text.strip_prefix(before)?);
         after(&self.before)
             .or_else(|| emptied.iter().rev().find_map(|old| after(old)))
+            .or_else(|| after(value))
             .unwrap_or_else(|| text.strip_prefix(&*self.before).unwrap_or(text))
     }
 }
@@ -1767,10 +1773,10 @@ impl Rv {
                 .filter(|dropped| {
                     dropped.open
                         || text == dropped.held
-                        || text.strip_suffix(dropped.composed.as_str()) == Some(sink.text.as_str())
+                        || text.strip_suffix(dropped.last.as_str()) == Some(sink.text.as_str())
                 })
                 .map(|dropped| {
-                    let since = dropped.since(text, &sink.emptied);
+                    let since = dropped.since(text, &sink.emptied, &sink.text);
                     // Between brackets the input method typed, the sink's
                     // caret stands before what follows it.
                     let caret = text
@@ -2614,9 +2620,10 @@ impl Rv {
                 // The platform may still report the composition's end as a
                 // change of its text.
                 sink.dropped = (!composition.composed.is_empty()).then(|| Dropped {
+                    last: composition.composed.clone(),
                     composed: std::mem::take(&mut composition.composed),
                     held: sink.text.clone(),
-                    open: composition.apart,
+                    open: composition.apart || composition.start.is_some(),
                     before: composition
                         .platform
                         .strip_suffix(&*composition.after)
@@ -2701,6 +2708,10 @@ impl Rv {
                 && let Some(since) = typed_after(&dropped.composed, text)
             {
                 dropped.went_on |= !since.is_empty();
+                if start.is_some() {
+                    text.clone_into(&mut dropped.last);
+                    dropped.held = [&dropped.before, text, &dropped.after].concat();
+                }
                 return;
             }
         }
