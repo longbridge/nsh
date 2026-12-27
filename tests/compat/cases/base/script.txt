@@ -5525,6 +5525,15 @@ expect Body 0,3999840 3500000x4000000 in 300x160
 tap id:read
 expect Read 0,3999840
 covers [events] onScroll
+# The driver does not report native scrollTo offsets back to the app.
+# A scaled axis tracks its own offset. Hold A until only E is in view.
+expect Columns: 0-4
+touch start text:A 20 10
+touch move 376 10
+expect Columns: 4-5
+touch end 376 10
+expect Moved B,C,D,E,A
+covers [events] DataTable.onColumnMove
 
 # base-data-table-fit-grow
 tap id:case-base-data-table-fit-grow
