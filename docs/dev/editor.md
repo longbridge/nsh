@@ -303,8 +303,10 @@ editor's monospaced font; the selected item's `documentation` shows beside it. I
 typed text, once typing pauses `inlineCompletionDelay` (one task waits, whatever the number of keystrokes) with no list
 showing, `onInlineCompletionRequest` asks; `presentInlineCompletion(id, text)` shows it at the caret in the
 `inlineCompletion` part (over the text after the caret, on the editor's background, mid-line; its further lines on the
-rows below), Tab inserts it as one undo step, Escape, any edit, any move and the list opening clear it. Without
-`completion` nothing of this runs on a keystroke.
+rows below). Tab inserts the remaining suggestion. The ref's `acceptInlineCompletionWord()` inserts through the
+next word boundary (`movement::next_word_end` with the language's word characters). Each insertion is one undo
+step. The rest stays at the caret under the original request's version, so late answers cannot replace it. Escape,
+other edits, moving the caret and opening the list clear it. Without `completion` nothing of this runs on a keystroke.
 
 The mouse resting 150 ms (`HOVER_DELAY`) over a character reports
 `onHover`: the character's position and UTF-16 offset, its word's range, the pointer and the word's box in the root

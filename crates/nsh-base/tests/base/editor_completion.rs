@@ -311,6 +311,16 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         a.present_inline_completion(last_inline_id.get_untracked(), "ln!()".into())
                     }),
                 ))
+                .child(button(
+                    "answer-empty-inline",
+                    Box::new(move |a| {
+                        a.present_inline_completion(last_inline_id.get_untracked(), String::new())
+                    }),
+                ))
+                .child(button(
+                    "accept-word",
+                    Box::new(EditorApi::accept_inline_completion_word),
+                ))
                 .child(
                     view()
                         .test_id("ro-answer")
@@ -1055,6 +1065,75 @@ fn a_pause_in_typing_asks_for_an_inline_completion_which_tab_inserts() {
     app.press_key("tab").unwrap();
     see(&mut app, &value("println!()"));
     gone(&mut app, "ln!()");
+}
+
+#[test]
+fn inline_words_stay_at_the_caret_until_tab_and_undo_separately() {
+    let mut app = start_paused(HarnessProps {
+        answer: false,
+        inline: Some(" 你好.cafe\u{301}.name".into()),
+        controlled: true,
+        ..props("")
+    });
+    typed(&mut app, "x");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    app.press("id:accept-word").unwrap();
+    see(&mut app, &value("x 你好"));
+    see(&mut app, "Selected 0:4");
+    see(&mut app, ".cafe\u{301}.name");
+    // Late answers for the old caret neither replace nor clear the rest.
+    app.press("id:answer-inline").unwrap();
+    app.press("id:answer-empty-inline").unwrap();
+    app.press("id:accept-word").unwrap();
+    see(&mut app, &value("x 你好.cafe\u{301}"));
+    see(&mut app, "Selected 0:10");
+    see(&mut app, ".name");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Inline 1 at 1"));
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x 你好.cafe\u{301}.name"));
+    for before in ["x 你好.cafe\u{301}", "x 你好", "x"] {
+        app.press_key("ctrl+z").unwrap();
+        see(&mut app, &value(before));
+    }
+}
+
+#[test]
+fn inline_words_follow_word_movement_over_a_line_break_and_an_emoji() {
+    let mut app = start(HarnessProps {
+        answer: false,
+        inline: Some("\r\n  👍🏽 tail".into()),
+        ..props("")
+    });
+    typed(&mut app, "x");
+    see(&mut app, "👍🏽 tail");
+    app.press("id:accept-word").unwrap();
+    see(&mut app, &value("x\n  👍🏽"));
+    see(&mut app, "Selected 1:6");
+    app.press("id:accept-word").unwrap();
+    see(&mut app, &value("x\n  👍🏽 tail"));
+    gone(&mut app, "tail");
+}
+
+#[test]
+fn accepting_a_word_acts_only_on_a_visible_inline_completion() {
+    let mut app = start(HarnessProps {
+        answer: false,
+        ..props("")
+    });
+    typed(&mut app, "p");
+    see(&mut app, "Inline 1 at 1");
+    app.press("id:accept-word").unwrap();
+    app.press("id:answer-inline").unwrap();
+    see(&mut app, "ln!()");
+    app.press("id:accept-word").unwrap();
+    see(&mut app, "!()");
+    app.press_key("escape").unwrap();
+    gone(&mut app, "!()");
+    app.press("id:accept-word").unwrap();
+    typed(&mut app, "x");
+    // The old list request must not swallow the next word's request.
+    see(&mut app, "Request 2 [plnx] typing at 4 from 0");
 }
 
 #[test]

@@ -556,7 +556,9 @@ const breakpoints = signal<number[]>([]);
 - 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是空占位符，`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。在选项中，用 `\,` 表示逗号，用 `\|` 表示竖线。例如，在 TypeScript 中设置 `insertText: "${1|a\\,b,c|}"` 会插入 `a,b`。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
 - 光标离开单词、输入空格或其他标点、编辑器失去焦点，以及光标滚出视野时，列表关闭。
 
-在没有列表显示时停止输入一段时间（`inlineCompletionDelay`，默认 300 毫秒），会请求行内补全：`onInlineCompletionRequest({ id, offset, position })`。`presentInlineCompletion(id, text)` 以淡色在光标处显示 `text`，Tab 插入它，Escape、编辑或移动清除它。
+如果补全列表没有打开，停顿一段时间（`inlineCompletionDelay`，默认 300 毫秒）后，编辑器会请求行内补全：`onInlineCompletionRequest({ id, offset, position })`。`presentInlineCompletion(id, text)` 在光标处用淡色显示 `text`。按 Tab 插入整条建议。按 Escape、编辑文本或移动光标都会清除建议。
+
+要逐词接受建议，可以给 `editor.acceptInlineCompletionWord()` [绑定快捷键](../modules/nsh.md#keymap)。编辑器按 `moveWordRight` 的规则分词，连同词前的空格一起插入。例如，建议是 `request.user.name` 时，前两次调用依次插入 `request` 和 `.user`，光标后仍显示 `.name`。按 Tab 插入剩下的部分，或按 Escape 忽略。每次插入都能单独撤销。
 
 ```tsx
 let editor!: EditorRef;
@@ -734,6 +736,7 @@ const scrolled = signal(false);
 | `presentCompletions(id, items, incomplete?)` | 回应补全请求 `id`：列表显示 `items`，按此后输入的内容过滤；设置 `incomplete` 时继续输入会再次请求。没有项时列表关闭。 |
 | `hideCompletions()` | 关闭补全列表。 |
 | `presentInlineCompletion(id, text)`、`hideInlineCompletion()` | 以 `text` 回应行内补全请求 `id`，显示在光标处；清除它。 |
+| `acceptInlineCompletionWord()` | 插入行内补全的下一个词，继续显示剩余部分。没有行内建议时不执行任何操作。 |
 | `presentDefinitionLink(id, range)`、`hideDefinitionLink()` | 回应定义请求 `id`（触发方式 `"hover"`）：给 `range` 加上链接的下划线（[跳转到定义](#跳转到定义与代码操作)）；隐藏它。 |
 
 ```tsx

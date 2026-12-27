@@ -30,8 +30,9 @@
 // (`onCompletionAccept`); a trigger character asks with an empty query
 // (`completionTriggerCharacters`); and a pause in typing asks for an
 // inline completion (`onInlineCompletionRequest`,
-// `inlineCompletionDelay`), shown at the caret
-// (`presentInlineCompletion`). A fifth editor marks a language server's
+// `inlineCompletionDelay`), shown at the caret (`presentInlineCompletion`)
+// and accepted one word at a time (`acceptInlineCompletionWord`).
+// A fifth editor marks a language server's
 // diagnostics (`diagnostics`): unnecessary code in its part's style
 // (`styles`), deprecated code struck through, and a hover carries a
 // diagnostic's tags, its code's page and its related information. A sixth
@@ -270,7 +271,7 @@ export default function BaseEditor() {
           }}
           onInlineCompletionRequest={e => {
             inlined.set(`${e.id}`);
-            completer.presentInlineCompletion(e.id, "value");
+            completer.presentInlineCompletion(e.id, "value.name");
           }}
           style={{ flex: 1 }}
         />
@@ -279,6 +280,12 @@ export default function BaseEditor() {
       <Text>{() => `Completed: ${completed()}`}</Text>
       <Text>{() => `Accepted: ${accepted()}`}</Text>
       <Text>{() => `Inlined: ${inlined()}`}</Text>
+      <View
+        testID="accept-word"
+        focusable={false}
+        style={{ height: 20 }}
+        onPress={() => completer.acceptInlineCompletionWord()}
+      />
       <View style={{ width: 390, height: 60 }}>
         <Editor
           defaultValue="unused = legacy();"

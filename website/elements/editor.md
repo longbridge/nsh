@@ -711,7 +711,12 @@ it near the bottom of the window):
 
 A pause in typing (`inlineCompletionDelay`, 300 ms by default) with no list showing asks for an inline completion:
 `onInlineCompletionRequest({ id, offset, position })`. `presentInlineCompletion(id, text)` shows `text` at the caret in
-a muted color, Tab inserts it, and Escape, an edit or a move clears it.
+a muted color. Tab inserts the suggestion. Escape, editing the text or moving the caret clears it.
+
+To accept one word at a time, [bind a shortcut](../modules/nsh.md#keymap) to `editor.acceptInlineCompletionWord()`. It uses the
+same word boundaries as `moveWordRight`, including any leading spaces. For `request.user.name`, two calls insert
+`request` and then `.user`. The editor still shows `.name` at the caret. Press Tab to insert it or Escape to
+dismiss it. Each insertion is one undo step.
 
 ```tsx
 let editor!: EditorRef;
@@ -922,6 +927,7 @@ last one called wins, and `setScrollOffset` drops a waiting one.
 | `presentCompletions(id, items, incomplete?)` | Answers completion request `id`: the list shows `items`, filtered by what has been typed since; with `incomplete`, typing on asks again. No items close the list. |
 | `hideCompletions()` | Closes the completion list. |
 | `presentInlineCompletion(id, text)`, `hideInlineCompletion()` | Answers inline completion request `id` with `text`, shown at the caret; clears it. |
+| `acceptInlineCompletionWord()` | Inserts the next word of the inline completion and keeps the rest visible. Does nothing if no suggestion is showing. |
 | `presentDefinitionLink(id, range)`, `hideDefinitionLink()` | Answers definition request `id` (trigger `"hover"`): `range` is underlined as a link ([Go to definition](#go-to-definition-and-code-actions)); hides it. |
 
 ```tsx

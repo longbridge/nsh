@@ -30,6 +30,10 @@
 //! and the first is selected, Tab and Shift+Tab walk them (`snippet.rs`),
 //! and Escape or an edit outside them ends the walk. Other items go in as
 //! their text is.
+//!
+//! Tab takes the whole inline completion. `acceptInlineCompletionWord`
+//! takes one word by the editor's word movement rules, leaving the rest
+//! at the new caret without another request.
 
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
@@ -47,7 +51,7 @@ use super::{
     commands::Outcome,
     controller::Ed,
     hooks::{rows_in_view, utf16_offset},
-    snippet,
+    movement, snippet,
     state::State,
     types::{Selection, Selections},
     view::parts,
@@ -678,11 +682,11 @@ impl SnippetSession {
 struct Inline {
     /// The request (0 while it waits for the pause to end).
     id: u32,
-    /// The caret it is for.
+    /// The caret at the time of the request.
     at: usize,
-    /// The buffer's version it is for.
+    /// The buffer's version at the time of the request.
     version: u64,
-    /// The app's text, once shown.
+    /// The part of the app's answer still shown at the caret.
     text: Option<String>,
 }
 
@@ -810,7 +814,7 @@ impl Ed {
                 return;
             }
             let e = ed.clone();
-            on_key_with("tab", always(), move |_| e.accept_inline_completion());
+            on_key_with("tab", always(), move |_| e.accept_inline_completion(false));
             let e = ed.clone();
             on_key_with("escape", always(), move |_| e.hide_inline_completion());
         });
@@ -1632,10 +1636,11 @@ impl Ed {
     /// caret, unless stale.
     pub(crate) fn present_inline_completion(&self, id: u32, text: String) {
         // Ignore in-flight inline answers once the editor is read-only.
-        if self.read_only() || text.is_empty() {
+        if self.read_only() {
             self.hide_inline_completion();
             return;
         }
+        let empty = text.is_empty();
         {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
@@ -1653,7 +1658,11 @@ impl Ed {
                 _ => return,
             }
         }
-        self.completion.ghost.set(true);
+        if empty {
+            self.hide_inline_completion();
+        } else {
+            self.completion.ghost.set(true);
+        }
     }
 
     /// Clears the inline completion, shown or asked for.
@@ -1667,22 +1676,43 @@ impl Ed {
         }
     }
 
-    /// Tab: inserts the inline completion at the caret.
-    fn accept_inline_completion(&self) {
+    /// Inserts one word or, on Tab, the whole remaining suggestion.
+    pub(crate) fn accept_inline_completion(&self, word: bool) {
         if self.read_only() {
             self.hide_inline_completion();
             self.end_snippet();
             return;
         }
-        let found = {
-            let inner = self.completion.inner.borrow();
-            inner
-                .inline
-                .as_ref()
-                .and_then(|i| Some((i.at, i.text.clone()?)))
+        let (at, text, done) = {
+            let st = self.st.borrow();
+            let mut inner = self.completion.inner.borrow_mut();
+            let Some(inline) = &mut inner.inline else {
+                return;
+            };
+            let Some(mut text) = inline.text.take() else {
+                return;
+            };
+            if word {
+                let suggestion = Buffer::new(&text);
+                let end = movement::next_word_end(&suggestion, 0, st.language.word_chars);
+                if end < suggestion.len() {
+                    // Split the normalized text: a CRLF counts as one byte.
+                    inline.text = Some(suggestion.slice(end..suggestion.len()));
+                    text = suggestion.slice(0..end);
+                }
+            }
+            // Keep the request's caret and version: late answers for it
+            // must not replace the remainder after the insertion.
+            (st.primary_head(), text, inline.text.is_none())
         };
-        self.hide_inline_completion();
-        let Some((at, text)) = found else { return };
+        if done {
+            self.hide_inline_completion();
+        }
+        if word {
+            // A list still pending for the original word cannot be refined
+            // by typing after the accepted prefix.
+            self.hide_completions();
+        }
         self.end_snippet();
         self.insert_completion(vec![(at..at, text)]);
     }

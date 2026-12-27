@@ -4961,11 +4961,16 @@ expect Accepted: private with use io;
 # A pause in typing asks for an inline completion, shown at the caret.
 type label:Complete (
 expect Inlined: 1
-expect value
+expect value.name
+# Only the first word enters the document. The rest stays at the caret.
+tap id:accept-word
+expect Completed: use io; println.private(value)
+expect .name
 # The escaped comma and pipe are part of the first snippet choice.
-type label:Complete ma
+type label:Complete ,ma
+absent .name
 tap text:mapType
-expect Completed: use io; println.private(Map<K, V> | null)
+expect Completed: use io; println.private(value,Map<K, V> | null)
 expect Accepted: mapType
 # The fifth editor's diagnostics: the unnecessary code in its part's
 # style, the deprecated code (also a warning) struck through and underlined.
