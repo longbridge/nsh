@@ -445,15 +445,19 @@ impl<M: TextEngine> Core<M> {
             let Some((key, bounds)) = self.drop_hit(id, root, at) else {
                 continue;
             };
-            best = match best {
+            let wins = match best {
                 // The innermost wins: one inside the best so far, else the
                 // best so far when this one is around it.
-                Some(b) if self.is_ancestor(b.0, key) => Some((key, id, bounds)),
-                Some(b) if self.is_ancestor(key, b.0) => Some(b),
-                Some(b) if (area(&bounds), id) < (area(&b.2), b.1) => Some((key, id, bounds)),
-                Some(b) => Some(b),
-                None => Some((key, id, bounds)),
+                Some(b) if self.is_ancestor(b.0, key) => true,
+                Some(b) if self.is_ancestor(key, b.0) => false,
+                Some(b) => (area(&bounds), id) < (area(&b.2), b.1),
+                None => true,
             };
+            // Asked last, as it walks up the tree: the best so far always
+            // shows, so one that loses to it need not be asked.
+            if wins && self.shows_at(key, at) {
+                best = Some((key, id, bounds));
+            }
         }
         let now = best.map(|(_, id, bounds)| {
             (
@@ -494,9 +498,10 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Destination `id`'s frame in root view `root`, whole however much of
-    /// it is clipped, when it shows at `at` and still is a destination: it
-    /// listens to `onDrop`, is enabled and laid out in that root view.
+    /// Destination `id`'s frame in root view `root`, when `at` is in it and
+    /// it still is a destination: it listens to `onDrop`, is enabled and
+    /// laid out in that root view. Whether it shows there is not looked at
+    /// ([`Self::shows_at`]).
     fn drop_hit(&self, id: NodeId, root: Key, at: Point<Points>) -> Option<(Key, Bounds<Points>)> {
         let key = self.enabled_view(id)?;
         if !self.nodes[key as usize].events.contains(EventKind::Drop) {
@@ -507,8 +512,7 @@ impl<M: TextEngine> Core<M> {
             origin: m.page,
             size: m.frame.size,
         };
-        (bounds.contains(&at) && self.root_view_of(key) == root && self.shows_at(key, at))
-            .then_some((key, bounds))
+        (bounds.contains(&at) && self.root_view_of(key) == root).then_some((key, bounds))
     }
 
     /// [`Self::drop_hit`]'s frame, wherever the pointer is.
@@ -689,9 +693,8 @@ impl<M: TextEngine> Core<M> {
                 let size = n.frame.size;
                 (inside(at.x, m.page.x, size.width)
                     && inside(at.y, m.page.y, size.height)
-                    && self.root_view_of(key) == root
-                    && self.shows_at(key, at))
-                .then(|| (key, id, m.page, self.tree_depth(key)))
+                    && self.root_view_of(key) == root)
+                    .then(|| (key, id, m.page, self.tree_depth(key)))
             })
             .collect();
         under.sort_unstable_by_key(|&(_, id, _, depth)| (std::cmp::Reverse(depth), id));
@@ -726,7 +729,7 @@ impl<M: TextEngine> Core<M> {
             };
             let step = edge_speed(along, length, AUTOSCROLL_INNER_ZONE).0;
             let to = (now + step).clamp(0.0, most.max(0.0));
-            if step == 0.0 || (to - now).abs() < 0.5 {
+            if step == 0.0 || (to - now).abs() < 0.5 || !self.shows_at(key, at) {
                 continue;
             }
             let (x, y) = if scroll.horizontal {
