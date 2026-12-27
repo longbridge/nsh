@@ -2674,37 +2674,36 @@ cargo test -p nsh-core --release bench_ticking_labels -- --ignored --nocapture
 
 ## Plain lines of text (Android)
 
-A short text in one style with no place to break that fits its box, or one that is cut off with an ellipsis at the end
-of its only line, is a `TextLayouts.PlainLine`: measured once and drawn with one `Canvas.drawText`, without spans,
-`PrecomputedText` or `StaticLayout`. Only Java changes: the ops and mount items of a commit are the same.
+A text in one style that is limited to one line with an ellipsis at its end is a `TextLayouts.PlainLine`: measured once
+and drawn with one `Canvas.drawText`, without spans, `PrecomputedText` or `StaticLayout`, whether it fits or is cut.
+Only Java changes: the ops and mount items of a commit are the same.
 
-Against `e6082ad2b`, 2026-12-26, release runtime, in an app that is not debuggable (a debuggable one takes about 1.9
-times as long on the Redmi, in one run) and is compiled ahead of time (`cmd package compile -m speed`), in turn with
-two packages of `main`: ms from an update to Android's frame commit callback, with 95% intervals, 20 runs of four
-openings without the first, each page opened from a native one in a new `NshView`. The last four pages are stress tests
-of 240 texts:
+Against `e6082ad2b`, 2026-12-26 and 27, release runtime, in an app that is not debuggable (a debuggable one takes about 1.9
+times as long on the Redmi, in one run) and is compiled ahead of time (`cmd package compile`, `speed`, and `everything`
+on the Huawei), in turn with two packages of `main`: ms from an update to Android's frame commit callback, with 95%
+intervals, 20 runs of four openings without the first, each page opened from a native one in a new `NshView`. The first
+four pages have plain lines. The others have none and run the code of `main`:
 
-| Page | Honor BKQ-AN00, Android 17: before | Change | 95% | Redmi 26020RN1AC, Android 16: before | Change | 95% |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 holdings rows, 176 texts | 48.5 | −7.8 (−16%) | −9.2 to −6.4 | 148.6 | −47.8 (−32%) | −49.5 to −46.2 |
-| 16 watchlist rows, 64 texts | 21.8 | −1.5 (−7%) | −2.6 to −0.3 | 34.9 | −7.3 (−21%) | −8.3 to −6.4 |
-| 40 cards, 80 texts | 25.9 | +0.8 (+3%) | −0.6 to 2.2 | 47.4 | −5.6 (−12%) | −6.9 to −4.4 |
-| Names of 14 characters, cut off | 34.2 | −6.9 (−20%) | −8.4 to −5.4 | 98.1 | −44.2 (−45%) | −45.8 to −42.7 |
-| Names of 20 characters, cut off | 34.7 | −7.9 (−23%) | −9.2 to −6.6 | 101.2 | −46.6 (−46%) | −48.9 to −44.2 |
-| Names of 14 characters, on two lines | 35.0 | +0.4 (+1%) | −0.7 to 1.5 | 135.4 | −0.8 (−0.6%) | −3.7 to 2.2 |
-| Texts of about 45 characters, on two lines | 49.0 | 0.0 (0%) | −1.3 to 1.3 | 166.8 | −0.8 (−0.5%) | −4.2 to 2.5 |
+| Page | Honor BKQ-AN00, Android 17: before | Change | 95% | Redmi 26020RN1AC, Android 16: before | Change | 95% | Huawei WLZ-AL10, Android 12: before | Change | 95% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 holdings rows | 47.2 | −4.1 (−9%) | −5.5 to −2.8 | 146.9 | −19.0 (−13%) | −20.7 to −17.3 | 176.7 | −10.9 (−6%) | −14.9 to −7.0 |
+| 16 rows of a watchlist | 21.7 | −0.6 (−3%) | −1.9 to 0.7 | 34.9 | −2.7 (−8%) | −4.1 to −1.4 | 64.0 | −2.2 (−3%) | −4.2 to −0.2 |
+| 240 names of 14 characters, cut off | 34.2 | −6.9 (−20%) | −8.4 to −5.4 | 98.1 | −44.2 (−45%) | −45.8 to −42.7 | 136.8 | −34.3 (−25%) | −37.6 to −31.1 |
+| 240 names of 20 characters, cut off | 34.7 | −7.9 (−23%) | −9.2 to −6.6 | 101.2 | −46.6 (−46%) | −48.9 to −44.2 | 138.5 | −36.0 (−26%) | −38.7 to −33.3 |
+| 40 cards | 26.1 | −0.5 (−2%) | −2.0 to 1.0 | 46.6 | +1.0 (+2%) | −0.5 to 2.5 | 76.2 | 0.0 (0%) | −2.5 to 2.5 |
+| 240 prices in a box narrower than they are | 42.0 | −0.5 (−1%) | −1.4 to 0.3 | 146.8 | +0.2 (+0.1%) | −2.8 to 3.2 | 167.0 | −0.4 (−0.3%) | −4.8 to 4.0 |
+| 240 names of 14 characters, on two lines | 35.0 | +0.4 (+1%) | −0.7 to 1.5 | 135.4 | −0.8 (−0.6%) | −3.7 to 2.2 | 142.9 | +0.2 (+0.2%) | −4.9 to 5.4 |
+| 240 texts of about 45 characters, on two lines | 49.0 | 0.0 (0%) | −1.3 to 1.3 | 166.8 | −0.8 (−0.5%) | −4.2 to 2.5 | 172.8 | +0.3 (+0.2%) | −4.3 to 4.9 |
 
-The cards on the Honor, measured alone in 80 more runs: 0.0 ms (−0.7 to 0.7).
-
-A text that a plain line cannot cut keeps the path it had when it is longer than `PLAIN_EMS` or has a place to break
-(`TextLayouts.wraps`): both pages on two lines run the code of `main`. As plain lines they would be prepared again on
-the engine thread alone once their box is known, and not on the four threads that prepare a batch. The names of 14
-characters on two lines took 2.9 ms (8%) longer that way on the Honor, and 5.2 ms (4%) on the Redmi.
+A short text without a limit of one line is no plain line, though it often fits on one: its box is not known when texts
+are prepared, on up to four threads. As a plain line that does not fit it would be prepared again on the engine thread
+alone. Tried that way, the prices in a narrow box took 6.1 ms (4%) longer on the Redmi (2.5 to 9.7), and the names of 14
+characters on two lines 5.2 ms (4%) there and 2.9 ms (8%) on the Honor.
 
 Measure a page opened on its own as well as pages in turn in one view. In turn, after pages of plain lines, the page of
-texts of 45 characters took 8.4 ms (5%) longer on a Huawei WLZ-AL10 with Android 12, though it runs the same code (an
-earlier revision, which did not cut lines itself). A trace of another page that was slower in the same way there shows
-as many CPU cycles: the text workers had had less to do on the page before, and ran at 17 to 19% lower frequencies.
+texts of 45 characters took 8.4 ms (5%) longer on the Huawei, though it runs the same code (an earlier revision). A
+trace of another page that was slower in the same way there shows as many CPU cycles: the text workers had had less to
+do on the page before, and ran at 17 to 19% lower frequencies.
 
 ## The engine's turn under a stream of messages
 
