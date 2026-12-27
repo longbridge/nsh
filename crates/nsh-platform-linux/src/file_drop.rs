@@ -328,10 +328,24 @@ fn keyboard(root: &NshView) -> Option<gdk::Device> {
 }
 
 /// The modifier keys held now, as far as GDK knows: on Wayland a client
-/// without the keyboard focus hears none.
+/// without the keyboard focus hears none, and GDK keeps the ones it last
+/// heard (Super held to move the focus to the file manager, say), so without
+/// the focus there are none.
 fn held(root: &NshView) -> Modifiers {
+    let display = root.display();
+    if display.type_().name() == "GdkWaylandDisplay" && !has_keyboard_focus() {
+        return Modifiers::default();
+    }
     keyboard(root).map_or_else(Modifiers::default, |keyboard| {
         input::modifiers(keyboard.modifier_state())
+    })
+}
+
+/// Whether a window of this process has the keyboard focus.
+fn has_keyboard_focus() -> bool {
+    gtk::Window::list_toplevels().iter().any(|w| {
+        w.downcast_ref::<gtk::Window>()
+            .is_some_and(|w| w.is_active())
     })
 }
 
@@ -355,7 +369,7 @@ fn watch_keys(surface: &Rc<Surface>, root: &NshView) {
         return;
     };
     let weak = Rc::downgrade(surface);
-    let handler = keyboard.connect_modifier_state_notify(move |keyboard| {
+    let handler = keyboard.connect_modifier_state_notify(move |_| {
         let Some(surface) = weak.upgrade() else {
             return;
         };
@@ -363,8 +377,7 @@ fn watch_keys(surface: &Rc<Surface>, root: &NshView) {
         if let Some((root, x, y)) = at
             && let Some(root) = root.upgrade()
         {
-            let modifiers = input::modifiers(keyboard.modifier_state());
-            over(&surface, &root, x as f32, y as f32, modifiers);
+            over(&surface, &root, x as f32, y as f32, held(&root));
         }
     });
     *keys = Some((keyboard, handler));
@@ -654,6 +667,36 @@ mod tests {
             );
             reset(&surface);
         });
+    }
+
+    /// Keys held as the focus left stay in GDK's state on Wayland, where
+    /// their release goes to another client.
+    #[test]
+    #[ignore = "requires sway and wtype"]
+    fn keys_of_a_lost_focus_are_not_held_on_wayland() {
+        const NAME: &str = "file_drop::tests::keys_of_a_lost_focus_are_not_held_on_wayland";
+        if let Some(log) = gtk_test::in_sway(NAME) {
+            assert!(log.contains("[checked]"), "{log}");
+            return;
+        }
+        gtk::init().expect("a Wayland display");
+        let surface = gtk_test::surface();
+        let window = gtk_test::show(&surface);
+        // The seat has a keyboard, and so a focus, while wtype runs.
+        let mut keys = std::process::Command::new("wtype")
+            .args(["-M", "ctrl", "-s", "3000", "-m", "ctrl"])
+            .spawn()
+            .expect("wtype runs");
+        assert!(gtk_test::wait_until(|| held(&surface.root).ctrl));
+        assert!(window.is_active());
+        let left = std::process::Command::new("swaymsg")
+            .args(["workspace", "elsewhere"])
+            .status();
+        assert!(left.is_ok_and(|s| s.success()));
+        assert!(gtk_test::wait_until(|| !window.is_active()));
+        assert_eq!(held(&surface.root), Modifiers::default());
+        let _ = keys.wait();
+        eprintln!("[checked]");
     }
 
     #[test]

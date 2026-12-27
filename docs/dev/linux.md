@@ -179,7 +179,8 @@ file URLs in `uris`, preserving filename escaping, with the drop point in the wi
 coordinates (`pagePosition`, `EventPayload::FileDropAt`). GDK's drag events carry no modifier keys,
 so `onFileDragOver` and the drop read the seat keyboard's `modifier-state`, whose notification also tells a
 key change under a resting drag; the watch lasts while the drag is over a view that listens. A Wayland client
-without the keyboard focus is told no keys: the compositor turns those of another app's drag into its action. Browser anchor drags that offer
+without the keyboard focus is told no keys: the compositor turns those of another app's drag into its action. GDK keeps
+the keys it heard before the focus left, so without the focus the drag reports none. Browser anchor drags that offer
 only `text/x-moz-url` (UTF-16 `url\ntitle`, as Chromium sends on X11 and Wayland) are
 decoded by the registered deserializer and classified through `web_link` into `links`;
 other schemes are dropped. Drags with links send `EventPayload::FileContents` on entry
