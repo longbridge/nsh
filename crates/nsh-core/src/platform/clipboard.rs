@@ -144,12 +144,16 @@ pub fn decode_data_uri(uri: &str) -> Option<(&str, Vec<u8>)> {
 
 /// The image of `uri` (`Clipboard.writeImage`'s argument), for a clipboard
 /// that keeps it as it is, a test's. `None`, with a warning, when it is not
-/// the base64 `data:` URI of an image ([`Image::sniff`]), which platforms put
-/// on no clipboard either.
+/// the base64 `data:` URI of an image, which platforms put on no clipboard
+/// either, or one of a format whose size [`image_size`] does not read (TIFF).
 pub fn kept_image(uri: &str) -> Option<ClipboardImage> {
-    let bytes = decode_data_uri(uri).map(|(_, bytes)| bytes);
+    let bytes = decode_data_uri(uri)
+        .filter(|(mime, _)| mime.starts_with("image/"))
+        .map(|(_, bytes)| bytes);
     let Some(image) = bytes.as_deref().and_then(Image::sniff) else {
-        log::warn!("Clipboard.writeImage: not a base64 data: URI of an image");
+        log::warn!(
+            "Clipboard.writeImage: not a base64 data: URI of a PNG, JPEG, GIF, BMP or WebP image"
+        );
         return None;
     };
     Some(ClipboardImage {
@@ -502,7 +506,11 @@ mod tests {
             kept_image_answer(4, None, false),
             image_answer(4, false, None)
         );
-        for uri in ["https://example.com/a.png", "data:image/png;base64,aGk="] {
+        for uri in [
+            "https://example.com/a.png",
+            "data:image/png;base64,aGk=",
+            &data_uri("text/plain", PNG),
+        ] {
             assert_eq!(kept_image(uri), None);
         }
     }
