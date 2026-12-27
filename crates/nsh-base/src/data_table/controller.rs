@@ -2429,8 +2429,6 @@ impl Dt {
                 cleanup(move || tick.cancel());
             }
         });
-        let drag = self.column_drag;
-        cleanup(move || drag.set(None));
     }
 
     fn move_step(&self) -> Option<(Geo, f64)> {

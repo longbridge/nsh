@@ -2029,7 +2029,9 @@ fn header_row(
         .child(when(titles, move || {
             let titles_dt = titles_dt.clone();
             if which == Region::Scroll {
-                titles_dt.watch_move();
+                // Changing the group levels can remove the titles mid-drag.
+                let drag = titles_dt.column_drag;
+                cleanup(move || drag.set(None));
             }
             let window = titles_dt.clone();
             each(
@@ -2519,6 +2521,7 @@ fn move_line(dt: Dt) -> impl IntoElement {
     };
     when(shown, move || {
         let dt = dt.clone();
+        dt.watch_move();
         part(
             view()
                 .absolute()
