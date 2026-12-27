@@ -3324,6 +3324,27 @@ fn aspect_ratio_items_and_what_is_in_and_around_them() {
         around(view(&[wide, most, flex, ratio(1.5)], vec![of(3.0, 3.0)])),
         &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
     );
+    // Nor is what the ratio has no say in taken from them.
+    let margin = ("margin", N(5.0));
+    let far = [wide, ("maxWidth", N(640.0)), ("maxHeight", N(90.0))];
+    check(
+        "a maximum height, with margins",
+        around(view(
+            &[&far[..], &[flex, margin, ratio(2.0)]].concat(),
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (640.0, 90.0), (3.0, 3.0)],
+    );
+    let least = [("width", N(40.0)), ("minWidth", N(150.0))];
+    let basis = [("flexGrow", N(1.0)), ("flexBasis", N(60.0))];
+    check(
+        "a basis, with margins",
+        around(view(
+            &[&least[..], &basis, &[margin, ratio(2.0)]].concat(),
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 70.0), (150.0, 60.0), (3.0, 3.0)],
+    );
     let style = [
         ("flexDirection", S("row")),
         ("height", N(100.0)),
