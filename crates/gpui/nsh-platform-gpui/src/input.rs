@@ -4006,14 +4006,20 @@ fn pinch_scale(scale: f32, absolute: f32, delta: f32) -> f32 {
 
 /// Fingers rest on the touchpad at `(x, y)`: hold the field or scroll view
 /// under them, stopping the glides there (both of a diagonal scroll) until
-/// they scroll or lift.
+/// they scroll or lift. They hold no view whose scrolling is off: it takes
+/// no gesture, and one switched on before they move would miss the
+/// beginning of it.
 fn touchpad_hold(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
         return;
     };
     let mut views = chain(&hit.view).into_iter();
     let Some(view) = views.find(|v| {
-        v.kind() == ViewKind::Scroll
+        let scrolls = |v: &NshView| {
+            let state = v.state();
+            state.scroll.as_ref().is_some_and(|s| s.behavior.enabled)
+        };
+        scrolls(v)
             || (v.kind() == ViewKind::Input
                 && (crate::text_input::can_scroll(v, -1.0)
                     || crate::text_input::can_scroll(v, 1.0)))
@@ -5024,6 +5030,21 @@ mod tests {
             let glides = [&rows, &columns].map(|v| crate::scroll::catch(&surface, v));
             assert_eq!(glides, [!rests; 2]);
         }
+    }
+
+    #[test]
+    fn resting_fingers_hold_no_view_whose_scrolling_is_off() {
+        let (surface, rows, columns) = two_axes();
+        columns
+            .state_mut()
+            .scroll
+            .as_mut()
+            .unwrap()
+            .behavior
+            .enabled = false;
+        touchpad_hold(&surface, 100.0, 100.0, 1000.0);
+        let wheel = surface.input.wheel.borrow();
+        assert!(wheel.as_ref().is_some_and(|w| w.held && w.view == rows));
     }
 
     #[test]

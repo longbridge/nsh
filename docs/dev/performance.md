@@ -4,6 +4,20 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+RichEditor tables with a vertical merge (`nsh-base` `rich_editor/tables/map.rs`, 2026-12-26, Linux x86-64,
+Intel Xeon Platinum 8573C, release, against `9253387c7`). In `bench_table_map_rowspans` one cell spans the first
+two rows. The width pass now visits each cell once. Times are per `TableMap::compute`, ten maps per run, medians
+of seven alternating pairs on one core.
+
+| Rows × columns | Before | After |
+|---|---:|---:|
+| 256 × 8 | 7.16 ms | 294 µs |
+| 512 × 8 | 59.2 ms | 931 µs |
+| 1,024 × 8 | 363 ms | 1.86 ms |
+
+In a 256 × 4 table, inserting a character in the merged cell took 1,324 → 1,171 ms per commit
+(`nsh test --trace`, debug, medians of seven pairs). Both commits sent 2,070 mount items.
+
 Typeset a text shrunk to fit at fewer scales (`nsh-core` `core/text_measure.rs` `fitted`, 2026-12-26, against
 `84839165c`): `adjustsFontSizeToFit` found a scale by bisection, typesetting the text twice at each. It starts at the
 scale the text's size suggests now, on the same 128 steps, and tries the smallest as soon as an estimate does not fit,
