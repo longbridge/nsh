@@ -281,10 +281,11 @@ at the tap). Accepting replaces the item's `range` (default from the query's sta
 `insertText ?? label` as one undo step, at the primary caret and at every other caret preceded by the same text (as VS
 Code does; the others stay), without asking again, then reports `onCompletionAccept`. An item of kind `snippet` is
 inserted at the primary caret as its LSP snippet (`snippet.rs`): `$n`, `${n}`, `${n:default}`, `${n|one,two|}`,
-variables, `$0` and the escapes `\$`, `\}`, `\\`; a nested placeholder, a choice and a variable insert their default
-text (a variable without one nothing). The first stop is selected, Tab and Shift+Tab walk the stops by number (all
-the placeholders of a number selected and edited together), `$0` or else the text's end is last, and Tab past it,
-Escape, the focus going or an edit outside the placeholders ends the walk (`SnippetSession`).
+variables, `$0` and the escapes `\$`, `\}`, `\\`. In a choice, `\,` and `\|` also stand for literal characters.
+A choice inserts its first option. A nested placeholder or variable inserts its default text, empty if omitted.
+The editor selects the first stop. Tab and Shift+Tab walk the stops by number. Placeholders with the same
+number are selected and edited together. The last stop is `$0` or the end of the text. Tab past it, Escape,
+losing focus or an edit outside the placeholders ends the walk (`SnippetSession`).
 
 `additionalTextEdits` uses the same `EditorEdit` values as the ref's `edit`. Typing filters these items
 locally too. The session keeps a shared snapshot of the request text and the changes since it. A provisional
