@@ -1301,6 +1301,12 @@ impl Node {
         self.kind == Kind::Overlay || self.fixed_view
     }
 
+    /// It shows in a root view or a window of its own, so what moves its
+    /// parent does not move it.
+    fn shows_apart(&self) -> bool {
+        self.is_overlay() || self.kind == Kind::Modal
+    }
+
     fn is_layout_root(&self) -> bool {
         self.kind.is_root() || self.fixed_view || self.decoration
     }
