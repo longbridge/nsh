@@ -776,7 +776,10 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// ref can keep a removed view, and its gone component's handlers, alive
 /// until a collection. Returns the view that had the focus, which hears the
 /// blur only if the batch puts it back (`Mounter::report_moved_blurs`).
-pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) -> Option<NshView> {
+pub(crate) fn removed(
+    surface: &Rc<Surface>,
+    view: &NshView,
+) -> Option<crate::keyboard::FocusedStop> {
     let input = &surface.input;
     if matches!(
         view.state().style.cursor,
@@ -794,7 +797,9 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) -> Option<NshView> 
     } else {
         crate::keyboard::forget(surface, view)
     };
-    let focused = crate::text_input::removed(surface, view).or(focused);
+    let focused = crate::text_input::removed(surface, view)
+        .map(crate::keyboard::FocusedStop::view)
+        .or(focused);
     clear_removed_captures(surface, view);
     let mut left = Vec::new();
     input.hovered.borrow_mut().retain(|v| {
@@ -1162,6 +1167,35 @@ pub(crate) fn set_state(surface: &Surface, view: &NshView, bit: u16, on: bool) {
         (s.id, next)
     };
     surface.control(|c| c.set_states(id, next));
+}
+
+/// Reports `FOCUSED` (`on`) for inline link `node`, preserving `HOVERED` and
+/// `PRESSED` from current pointer state so `Core::set_states` does not drop
+/// active hover or press styles on a hovered or pressed link when keyboard
+/// focus moves onto or off it.
+pub(crate) fn set_link_focused(surface: &Surface, node: NodeId, on: bool) {
+    let mut states = if on {
+        nsh_core::tailwind::state::FOCUSED
+    } else {
+        0
+    };
+    if surface
+        .input
+        .link_hovered
+        .borrow()
+        .as_ref()
+        .is_some_and(|(_, link)| link.node == node && link.events.contains(EventKind::MouseEnter))
+    {
+        states |= HOVERED;
+    }
+    if surface.input.pointers.borrow().iter().any(|p| {
+        p.press.as_ref().is_some_and(|press| {
+            press.node == node && press.pressed && press.events.contains(EventKind::PressDown)
+        })
+    }) {
+        states |= PRESSED;
+    }
+    surface.control(|c| c.set_states(node, states));
 }
 
 /// `Gestures`.
@@ -2252,6 +2286,14 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     tab_from(surface, None, m.shift)
 }
 
+/// One stop in the Tab order: a focusable view (field or custom view), or an
+/// inline link node inside a text view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TabStop {
+    View(NshView),
+    Link(NshView, NodeId),
+}
+
 /// Moves the keyboard focus to the stop after (before, with `back`) `from`,
 /// or the focused stop when `None`, as Tab does: a native component hands
 /// the focus back with it ([`crate::ComponentContext::focus_next`]). True
@@ -2259,37 +2301,56 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 pub(crate) fn tab_from(surface: &Rc<Surface>, from: Option<&NshView>, back: bool) -> bool {
     let mut stops = Vec::new();
     collect_stops(&crate::navigation::focus_scope(surface), from, &mut stops);
+    let window = surface.input_root().id();
     let current = match from {
-        Some(from) => stops.iter().position(|v| v == from),
-        None => crate::keyboard::focused_in(surface, surface.input_root().id())
-            .and_then(|f| stops.iter().position(|v| *v == f))
+        Some(from) => stops
+            .iter()
+            .position(|stop| matches!(stop, TabStop::View(v) if v == from)),
+        None => crate::keyboard::focused_stop_in(surface, window)
+            .and_then(|focused| {
+                let target = match focused.link {
+                    Some(link) => TabStop::Link(focused.view, link),
+                    None => TabStop::View(focused.view),
+                };
+                stops.iter().position(|stop| *stop == target)
+            })
             .or_else(|| {
-                crate::text_input::focused(surface).and_then(|f| stops.iter().position(|v| *v == f))
+                crate::text_input::focused(surface).and_then(|f| {
+                    stops
+                        .iter()
+                        .position(|stop| matches!(stop, TabStop::View(v) if *v == f))
+                })
             }),
     };
     let Some(next) = input::tab_stop(current, stops.len(), back, true) else {
         return false;
     };
-    let target = &stops[next];
-    if target.kind() == ViewKind::Input {
-        crate::text_input::tab_to(target);
-    } else {
-        let direction = if back {
-            nsh_core::FocusDirection::Backward
-        } else {
-            nsh_core::FocusDirection::Forward
-        };
-        crate::keyboard::focus_control_toward(surface, target, direction);
+    match &stops[next] {
+        TabStop::View(target) if target.kind() == ViewKind::Input => {
+            crate::text_input::tab_to(target);
+        }
+        TabStop::View(target) => {
+            let direction = if back {
+                nsh_core::FocusDirection::Backward
+            } else {
+                nsh_core::FocusDirection::Forward
+            };
+            crate::keyboard::focus_control_toward(surface, target, direction);
+        }
+        TabStop::Link(target, link_node) => {
+            crate::keyboard::focus_link(surface, target, *link_node);
+        }
     }
     true
 }
 
 /// The enabled focus stops shown under `view`, in tree order (a scroll
 /// view's content as it is on screen; a shown overlay's content after the
-/// view it follows, [`input::tab_order`]).
+/// view it follows, [`input::tab_order`]), with eligible inline text links
+/// immediately after their owning text view in document order.
 /// `from`, when it is shown, is among them where it is in the order (a
 /// component that is no stop hands the focus on from its place).
-fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<NshView>) {
+fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<TabStop>) {
     let skipped = |view: &NshView| {
         let s = view.state();
         // A disabled view takes everything in it out of the order, as a
@@ -2312,18 +2373,29 @@ fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<NshView>)
         NshView::id,
         |view| view.state().props.tab_after,
     );
-    out.extend(order.into_iter().filter(|view| {
-        if skipped(view) {
-            return false;
+    for view in order {
+        if skipped(&view) {
+            continue;
         }
-        if from == Some(view) {
-            return true;
-        }
-        let field = view.state().kind == ViewKind::Input;
+        let kind = view.state().kind;
+        let field = kind == ViewKind::Input;
         // A field in a `display: none` view has no area, as a custom stop
         // there has none (`keyboard::has_area`).
-        (field && crate::keyboard::has_area(view)) || crate::keyboard::is_stop(view)
-    }));
+        if from == Some(&view)
+            || (field && crate::keyboard::has_area(&view))
+            || crate::keyboard::is_stop(&view)
+        {
+            out.push(TabStop::View(view.clone()));
+        }
+        if kind == ViewKind::Text && crate::keyboard::has_area(&view) {
+            let links = crate::text::visible_link_stops(&view.state());
+            if !links.is_empty() && crate::keyboard::can_focus_links(&view) {
+                for node in links {
+                    out.push(TabStop::Link(view.clone(), node));
+                }
+            }
+        }
+    }
 }
 
 // --- Hit testing --------------------------------------------------------------------
@@ -2804,18 +2876,23 @@ fn down(
         _ => {
             if let Some(target) = crate::keyboard::focus_target(surface, &hit.view) {
                 crate::keyboard::focus_pointer(surface, &target);
-            } else if !matches!(item, Some(Item::Text(_) | Item::Area(..)))
-                && let Some(field) = crate::text_input::focused(surface)
-                && crate::app_window::window_of(surface, &field)
-                    == crate::app_window::window_of(surface, &hit.view)
-            {
-                // A press on no stop (blank space) leaves the field of its
-                // window, as one on a stop does: the field is drawn here,
-                // not a system control that would lose the focus to the
-                // click itself. A press that starts a text selection keeps
-                // the field focused, so Ctrl+C copies the selection around
-                // a chat's composer (copy-selection-windows.test.tsx).
-                crate::text_input::blur(&field);
+            } else {
+                let window = crate::app_window::window_of(surface, &hit.view);
+                if crate::keyboard::focused_link_in(surface, window).is_some() {
+                    crate::keyboard::blur_window(surface, window);
+                }
+                if !matches!(item, Some(Item::Text(_) | Item::Area(..)))
+                    && let Some(field) = crate::text_input::focused(surface)
+                    && crate::app_window::window_of(surface, &field) == window
+                {
+                    // A press on no stop (blank space) leaves the field of its
+                    // window, as one on a stop does: the field is drawn here,
+                    // not a system control that would lose the focus to the
+                    // click itself. A press that starts a text selection keeps
+                    // the field focused, so Ctrl+C copies the selection around
+                    // a chat's composer (copy-selection-windows.test.tsx).
+                    crate::text_input::blur(&field);
+                }
             }
         }
     }
@@ -5273,7 +5350,14 @@ mod tests {
         let after = stop(5, 130.0);
         let mut stops = Vec::new();
         collect_stops(&surface.root, None, &mut stops);
-        assert_eq!(stops, vec![before, sink, after]);
+        assert_eq!(
+            stops,
+            vec![
+                TabStop::View(before),
+                TabStop::View(sink),
+                TabStop::View(after),
+            ]
+        );
     }
 
     #[test]

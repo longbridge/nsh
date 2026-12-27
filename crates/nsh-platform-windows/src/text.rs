@@ -39,8 +39,8 @@ use std::{
 
 use nsh_core::{
     Affinity, AttributedText, Bounds, Color, DecorationStyle, EllipsizeMode, EventKind, FontFamily,
-    Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextLine, TextPosition,
-    TextSpan, geometry::px,
+    NodeId, Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextLine, TextLink,
+    TextPosition, TextSpan, geometry::px,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use windows::{
@@ -5201,6 +5201,18 @@ impl TextEngine for DWriteTextEngine {
 
 // --- Drawing --------------------------------------------------------------------------------
 
+/// Horizontal padding around each line rectangle of a focused inline link (points).
+const LINK_RING_PAD_X: f32 = 2.5;
+/// Vertical padding around each line rectangle of a focused inline link (points).
+const LINK_RING_PAD_Y: f32 = 1.5;
+/// Stroke width of the focused inline link ring (points).
+const LINK_RING_STROKE: f32 = 2.0;
+/// Corner radius of the focused inline link ring (points).
+const LINK_RING_RADIUS: f32 = 3.0;
+
+/// Cached `(width_bits, height_bits, has_focus_ring)` key paired with its overflow.
+type OverflowCache = ((u32, u32, bool), TextOverflow);
+
 /// The text a view draws.
 pub(crate) struct DrawnText {
     /// What it says (spans, colors).
@@ -5214,11 +5226,16 @@ pub(crate) struct DrawnText {
     /// The part of a selectable view's selection in this text (UTF-16,
     /// `start < end`), which [`crate::selectable_view`] sets.
     pub(crate) area_range: Cell<Option<(u32, u32)>>,
+    /// The inline link node inside this text that currently holds keyboard
+    /// focus, if any: updated when keyboard focus enters or leaves a link so
+    /// drawing needs no per-view table lookup.
+    focused_link: Cell<Option<NodeId>>,
     /// The text shadow's effect, cached for the recording's settings.
     shadow: RefCell<Option<CachedShadow>>,
-    /// Cached `paint_overflow` keyed by `(frame.width.to_bits(), frame.height.to_bits())`
+    /// Cached `paint_overflow` keyed by
+    /// `(frame.width.to_bits(), frame.height.to_bits(), has_focus_ring)`
     /// so repeated draw and damage queries stay O(1).
-    overflow: Cell<Option<((u32, u32), TextOverflow)>>,
+    overflow: Cell<Option<OverflowCache>>,
     /// Cached vertical reach `(above, below)` of underline / strikethrough
     /// decorations relative to a line's baseline, for vertical line culling.
     decoration_reach: Cell<Option<(f32, f32)>>,
@@ -5242,6 +5259,7 @@ pub(crate) fn set(
     let was = old.as_ref().is_some_and(|o| o.text.is_selectable());
     // The area clamps it to the new content at the batch's end.
     let area_range = old.as_ref().and_then(|o| o.area_range.get());
+    let focused_link = old.as_ref().and_then(|o| o.focused_link.get());
     let selection = match old.and_then(|o| o.selection.map(|s| (s, o.text))) {
         Some((s, old)) if text.is_selectable() => {
             // Offsets into other text mean nothing: the selection goes,
@@ -5266,6 +5284,7 @@ pub(crate) fn set(
         content,
         selection,
         area_range: Cell::new(area_range),
+        focused_link: Cell::new(focused_link),
         shadow: RefCell::new(None),
         overflow: Cell::new(None),
         decoration_reach: Cell::new(None),
@@ -5275,6 +5294,117 @@ pub(crate) fn set(
         crate::input::style_changed(view);
     }
     view.changed();
+}
+
+/// Marks `link` (or none) as the inline link holding keyboard focus inside
+/// `view`, invalidating its cached paint overflow.
+pub(crate) fn set_focused_link(view: &NshView, link: Option<NodeId>) {
+    if let Some(state) = view.try_state()
+        && let Some(drawn) = &state.text
+    {
+        drawn.focused_link.set(link);
+        drawn.overflow.set(None);
+    }
+}
+
+/// The inline link node currently marked focused inside `state`'s text.
+#[cfg(test)]
+pub(crate) fn focused_link(state: &ViewState) -> Option<NodeId> {
+    state.text.as_ref()?.focused_link.get()
+}
+
+/// Whether `link` has at least one visible laid-out stop in `layout`.
+fn link_visible(text: &AttributedText, layout: &WinLayout, link: &TextLink) -> bool {
+    if !text.has_hidden() {
+        return layout.has_visible_stop(link.start, link.end);
+    }
+    text.visible_ranges(link.start..link.end)
+        .into_iter()
+        .any(|range| layout.has_visible_stop(range.start, range.end))
+}
+
+/// Eligible inline link Tab stops in `state`'s text in document order
+/// `(start, Reverse(end))` (nested inner links after outer links, deduplicated
+/// by node id), excluding links completely hidden or truncated away by
+/// `numberOfLines`. Pure-Rust O(lines) with no DirectWrite calls.
+pub(crate) fn visible_link_stops(state: &ViewState) -> Vec<NodeId> {
+    let Some(drawn) = &state.text else {
+        return Vec::new();
+    };
+    let links = &drawn.text.links;
+    if links.is_empty() || !links.iter().any(|l| l.focus_stop && l.start < l.end) {
+        return Vec::new();
+    }
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return Vec::new();
+    };
+    if layout.lines.is_empty() {
+        return Vec::new();
+    }
+    if links.len() == 1 {
+        let link = &links[0];
+        return if link.focus_stop
+            && link.start < link.end
+            && link_visible(&drawn.text, layout, link)
+        {
+            vec![link.node]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut eligible: Vec<(
+        u32,
+        std::cmp::Reverse<u32>,
+        std::cmp::Reverse<usize>,
+        NodeId,
+    )> = Vec::new();
+    for (idx, link) in links.iter().enumerate() {
+        if link.focus_stop && link.start < link.end && link_visible(&drawn.text, layout, link) {
+            eligible.push((
+                link.start,
+                std::cmp::Reverse(link.end),
+                std::cmp::Reverse(idx),
+                link.node,
+            ));
+        }
+    }
+    eligible.sort_unstable_by_key(|&(start, rev_end, rev_idx, _)| (start, rev_end, rev_idx));
+    let mut out = Vec::with_capacity(eligible.len());
+    if eligible.len() <= 16 {
+        for (.., node) in eligible {
+            if !out.contains(&node) {
+                out.push(node);
+            }
+        }
+    } else {
+        let mut seen = FxHashSet::default();
+        for (.., node) in eligible {
+            if seen.insert(node) {
+                out.push(node);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `node` is currently an eligible visible inline link Tab stop in
+/// `state`'s text (zero allocations when no spans are hidden).
+pub(crate) fn is_visible_link_stop(state: &ViewState, node: NodeId) -> bool {
+    let Some(drawn) = &state.text else {
+        return false;
+    };
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return false;
+    };
+    if layout.lines.is_empty() {
+        return false;
+    }
+    drawn.text.links.iter().any(|link| {
+        link.node == node
+            && link.focus_stop
+            && link.start < link.end
+            && link_visible(&drawn.text, layout, link)
+    })
 }
 
 /// Minimum display gamma for DirectWrite text rendering. Windows' uncalibrated
@@ -6281,9 +6411,12 @@ pub(crate) fn paint_overflow(state: &ViewState) -> TextOverflow {
     let Some(drawn) = &state.text else {
         return TextOverflow::default();
     };
+    let has_ring =
+        drawn.focused_link.get().is_some() && !state.clips() && drawn.text.max_lines == 0;
     let key = (
         state.frame.size.width.0.to_bits(),
         state.frame.size.height.0.to_bits(),
+        has_ring,
     );
     if let Some((cached_key, cached)) = drawn.overflow.get()
         && cached_key == key
@@ -6296,6 +6429,14 @@ pub(crate) fn paint_overflow(state: &ViewState) -> TextOverflow {
     let (above, below) = vertical_overflow(state);
     out.top = out.top.max(above.ceil());
     out.bottom = out.bottom.max(below.ceil());
+    if has_ring {
+        let pad_x = (LINK_RING_PAD_X + LINK_RING_STROKE * 0.5).ceil();
+        let pad_y = (LINK_RING_PAD_Y + LINK_RING_STROKE * 0.5).ceil();
+        out.left = out.left.max(pad_x);
+        out.right = out.right.max(pad_x);
+        out.top = out.top.max(pad_y);
+        out.bottom = out.bottom.max(pad_y);
+    }
     drawn.overflow.set(Some((key, out)));
     out
 }
@@ -6590,46 +6731,165 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
             });
         }
     }
-    if layout.runs.is_empty() {
-        return;
-    }
-    let Some(res) = resources(cx.gfx) else { return };
-    let brush = cx.solid(Color::BLACK).clone();
-    let scale = cx.scale.max(0.01);
-    let painter = Painter {
-        fill: None,
-        dc: cx.dc,
-        brush: &brush,
-        res: &res,
-        transform: cx.transform.to_3x2(),
-        scale,
-        px: 1.0 / scale,
-    };
-    let deco = decoration_reach(drawn, layout);
-    if let Some(shadow) = drawn.text.shadow
-        && !shadow.color.is_transparent()
+    if !layout.runs.is_empty()
+        && let Some(res) = resources(cx.gfx)
     {
-        if shadow.radius <= Points::ZERO {
-            painter.paint_clipped(
+        let brush = cx.solid(Color::BLACK).clone();
+        let scale = cx.scale.max(0.01);
+        let painter = Painter {
+            fill: None,
+            dc: cx.dc,
+            brush: &brush,
+            res: &res,
+            transform: cx.transform.to_3x2(),
+            scale,
+            px: 1.0 / scale,
+        };
+        let deco = decoration_reach(drawn, layout);
+        if let Some(shadow) = drawn.text.shadow
+            && !shadow.color.is_transparent()
+        {
+            if shadow.radius <= Points::ZERO {
+                painter.paint_clipped(
+                    &drawn.text,
+                    layout,
+                    ox + shadow.offset_x.0,
+                    oy + shadow.offset_y.0,
+                    Some(shadow.color),
+                    y_clip,
+                    deco,
+                );
+            } else {
+                draw_shadow(cx, &res, drawn, layout, shadow);
+            }
+        }
+        // An animated color, or a transition of the text's color, over the
+        // runs' own.
+        let color = state
+            .anim
+            .color
+            .or_else(|| state.live.as_ref()?.text_color());
+        painter.paint_clipped(&drawn.text, layout, ox, oy, color, y_clip, deco);
+    }
+    if let Some(link_node) = drawn.focused_link.get() {
+        draw_link_focus_ring(cx, state, link_node, y_clip);
+    }
+}
+
+/// Calls `f` with each padded (and, when clipped, inset-clamped) rounded focus
+/// ring rectangle in view coordinates for inline link `node`.
+fn link_ring_rects(
+    state: &ViewState,
+    node: NodeId,
+    y_clip: Option<&YClip>,
+    mut f: impl FnMut(Bounds<Points>),
+) {
+    let Some(drawn) = &state.text else { return };
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return;
+    };
+    let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    let clamp = state.clips() || drawn.text.max_lines > 0;
+    let (fw, fh) = (state.frame.size.width.0, state.frame.size.height.0);
+    let mut emit = |x: f32, y: f32, w: f32, h: f32| {
+        let mut left = ox + x - LINK_RING_PAD_X;
+        let mut top = oy + y - LINK_RING_PAD_Y;
+        let mut right = ox + x + w + LINK_RING_PAD_X;
+        let mut bottom = oy + y + h + LINK_RING_PAD_Y;
+        if clamp {
+            let half = LINK_RING_STROKE * 0.5;
+            if fw >= LINK_RING_STROKE {
+                left = left.clamp(half, fw - half);
+                right = right.clamp(left, fw - half);
+            } else {
+                left = left.clamp(0.0, fw);
+                right = right.clamp(left, fw);
+            }
+            if fh >= LINK_RING_STROKE {
+                top = top.clamp(half, fh - half);
+                bottom = bottom.clamp(top, fh - half);
+            } else {
+                top = top.clamp(0.0, fh);
+                bottom = bottom.clamp(top, fh);
+            }
+        }
+        if right > left && bottom > top {
+            f(crate::geom::rect(left, top, right - left, bottom - top));
+        }
+    };
+    for link in &drawn.text.links {
+        if link.node != node || !link.focus_stop || link.start >= link.end {
+            continue;
+        }
+        if !drawn.text.has_hidden() {
+            layout.trimmed_range_rects_clipped(
                 &drawn.text,
-                layout,
-                ox + shadow.offset_x.0,
-                oy + shadow.offset_y.0,
-                Some(shadow.color),
+                (link.start, link.end),
+                oy,
                 y_clip,
-                deco,
+                &mut emit,
             );
         } else {
-            draw_shadow(cx, &res, drawn, layout, shadow);
+            for shown in drawn.text.visible_ranges(link.start..link.end) {
+                layout.trimmed_range_rects_clipped(
+                    &drawn.text,
+                    (shown.start, shown.end),
+                    oy,
+                    y_clip,
+                    &mut emit,
+                );
+            }
         }
     }
-    // An animated color, or a transition of the text's color, over the
-    // runs' own.
-    let color = state
-        .anim
-        .color
-        .or_else(|| state.live.as_ref()?.text_color());
-    painter.paint_clipped(&drawn.text, layout, ox, oy, color, y_clip, deco);
+}
+
+/// Draws the theme-aware rounded focus ring around focused inline link
+/// `link_node`.
+fn draw_link_focus_ring(
+    cx: &DrawCx<'_>,
+    state: &ViewState,
+    link_node: NodeId,
+    y_clip: Option<&YClip>,
+) {
+    let brush = cx.solid(crate::system::accent(cx.dark));
+    link_ring_rects(state, link_node, y_clip, |r| {
+        let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: rect_f(r.origin.x.0, r.origin.y.0, r.size.width.0, r.size.height.0),
+            radiusX: LINK_RING_RADIUS,
+            radiusY: LINK_RING_RADIUS,
+        };
+        // SAFETY: a COM call between BeginDraw and EndDraw with the pass's
+        // live device context and solid brush.
+        unsafe {
+            cx.dc
+                .DrawRoundedRectangle(&rr, brush, LINK_RING_STROKE, None);
+        }
+    });
+}
+
+/// The bounding box (view coordinates) around focused inline link `node`
+/// including its focus ring stroke, for scrolling it into view.
+pub(crate) fn link_reveal_rect(state: &ViewState, node: NodeId) -> Option<Bounds<Points>> {
+    let half = LINK_RING_STROKE * 0.5;
+    let mut out: Option<Bounds<Points>> = None;
+    link_ring_rects(state, node, None, |r| {
+        let grown = crate::geom::rect(
+            r.origin.x.0 - half,
+            r.origin.y.0 - half,
+            r.size.width.0 + LINK_RING_STROKE,
+            r.size.height.0 + LINK_RING_STROKE,
+        );
+        out = Some(out.map_or(grown, |b| b.union(&grown)));
+    });
+    out
+}
+
+/// Focus ring rectangles (view coordinates) for inline link `node`.
+#[cfg(test)]
+pub(crate) fn link_focus_ring_rects(state: &ViewState, node: NodeId) -> Vec<Bounds<Points>> {
+    let mut out = Vec::new();
+    link_ring_rects(state, node, None, |r| out.push(r));
+    out
 }
 
 /// `backgroundClip: "text"`: paints the view's background inside its
@@ -7619,6 +7879,108 @@ impl WinLayout {
         }
     }
 
+    /// Whether any non-sign laid-out glyph or inline attachment with positive
+    /// width falls within UTF-16 range `a..b`. Pure-Rust O(lines) with no
+    /// DirectWrite calls.
+    fn has_visible_stop(&self, a: u32, b: u32) -> bool {
+        if a >= b {
+            return false;
+        }
+        for line in &self.lines {
+            if line.stop_range.end <= a || line.stop_range.start >= b {
+                continue;
+            }
+            if self
+                .runs
+                .get(line.runs.clone())
+                .unwrap_or_default()
+                .iter()
+                .any(|run| {
+                    !run.sign
+                        && run
+                            .indices
+                            .iter()
+                            .zip(run.advances.iter())
+                            .any(|(&idx, &w)| idx >= a && idx < b && w > 0.0)
+                })
+            {
+                return true;
+            }
+            let (start, end) = (line.info.start, line.info.end);
+            if self.inline.iter().any(|o| {
+                o.width > 0.0 && o.index >= start && o.index < end && o.index >= a && o.index < b
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// As [`Self::range_rects_clipped`], trimming trailing line-wrap whitespace
+    /// on lines broken before the end of the paragraph so a multi-line link's
+    /// focus ring does not extend over trailing spaces at wrapped line ends.
+    fn trimmed_range_rects_clipped(
+        &self,
+        text: &AttributedText,
+        (a, b): (u32, u32),
+        oy: f32,
+        y_clip: Option<&YClip>,
+        mut f: impl FnMut(f32, f32, f32, f32),
+    ) {
+        if a >= b {
+            return;
+        }
+        let text_len = text.len_utf16();
+        let mut spans: Vec<(f32, f32)> = Vec::new();
+        for (line_idx, line) in self.lines.iter().enumerate() {
+            if line.stop_range.end <= a || line.stop_range.start >= b {
+                continue;
+            }
+            let (y, h) = (line.info.y.0, line.info.height.0);
+            if let Some(clip) = y_clip
+                && !clip.intersects(
+                    oy + y - (LINK_RING_PAD_Y + LINK_RING_STROKE),
+                    oy + y + h + (LINK_RING_PAD_Y + LINK_RING_STROKE),
+                )
+            {
+                continue;
+            }
+            let line_end = if line_idx + 1 < self.lines.len() || line.info.end < text_len {
+                b.min(trimmed_utf16_end(
+                    &text.text,
+                    line.info.start,
+                    line.info.end,
+                ))
+            } else {
+                b
+            };
+            if a >= line_end {
+                continue;
+            }
+            spans.clear();
+            for s in self.line_stops(line) {
+                if !s.sign && s.width > 0.0 && s.index >= a && s.index < line_end {
+                    spans.push((s.x, s.x + s.width));
+                }
+            }
+            spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+            let mut current: Option<(f32, f32)> = None;
+            for &(x0, x1) in &spans {
+                current = match current {
+                    Some((c0, c1)) if x0 <= c1 + 0.5 => Some((c0, c1.max(x1))),
+                    Some((c0, c1)) => {
+                        f(c0, y, c1 - c0, h);
+                        Some((x0, x1))
+                    }
+                    None => Some((x0, x1)),
+                };
+            }
+            if let Some((c0, c1)) = current {
+                f(c0, y, c1 - c0, h);
+            }
+        }
+    }
+
     /// Calls `f(x, y, width, height)` with the rectangles (content
     /// coordinates) that highlight the characters of `range`: per line,
     /// the spans of selected glyphs and attachments, line high. The
@@ -7675,6 +8037,37 @@ impl WinLayout {
             }
         }
     }
+}
+
+/// The UTF-16 offset after the last non-whitespace character in `text` within
+/// UTF-16 range `start..end` (returns `start` when the slice is all
+/// whitespace).
+fn trimmed_utf16_end(text: &str, start: u32, end: u32) -> u32 {
+    if start >= end {
+        return start;
+    }
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let s = (start as usize).min(bytes.len());
+        let mut e = (end as usize).min(bytes.len());
+        while e > s && bytes[e - 1].is_ascii_whitespace() {
+            e -= 1;
+        }
+        return e as u32;
+    }
+    let mut at = 0u32;
+    let mut trimmed = start;
+    for ch in text.chars() {
+        let next = at + ch.len_utf16() as u32;
+        if next > end {
+            break;
+        }
+        if at >= start && !ch.is_whitespace() {
+            trimmed = next;
+        }
+        at = next;
+    }
+    trimmed
 }
 
 /// `data`'s first font, if it has the tables every font does.
@@ -12957,5 +13350,268 @@ mod tests {
             height: Points(18.0),
         });
         check("attachments", &attached, Some(110.0), None);
+    }
+
+    #[test]
+    fn visible_link_stops_orders_nested_dedupes_and_excludes_truncated_or_hidden() {
+        let eng = engine();
+        let style = plain(14.0);
+        let hidden = ResolvedTextStyle {
+            hidden: true,
+            ..style
+        };
+        let mut press_events = nsh_core::EventMask::default();
+        press_events.set(EventKind::Press, true);
+
+        let mount = |t: AttributedText, width: f32| -> NshView {
+            let (size, layout) = layout_of(&eng, &t, Some(width));
+            let view = NshView::new(2, nsh_core::ViewKind::Text);
+            view.state_mut().frame = crate::geom::rect(0.0, 0.0, width, size.height.0.max(20.0));
+            set(
+                &view,
+                &Arc::new(t),
+                &layout,
+                crate::geom::rect(0.0, 0.0, width, size.height.0.max(20.0)),
+            );
+            view
+        };
+
+        // Nested links (inner pushed before outer as core does), split/duplicate
+        // node id, non-focusable link, and completely hidden-span link.
+        let mut t = text(&[
+            ("Read ", style),
+            ("outer ", style),
+            ("inner", style),
+            (" tail ", style),
+            ("skip ", style),
+            ("ghost", hidden),
+            (" end", style),
+        ]);
+        // Inner (11..16) pushed before outer (5..21), plus duplicate of outer
+        // and same-start nested link (5..10) after outer.
+        t.links = vec![
+            TextLink {
+                start: 11,
+                end: 16,
+                node: 20,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 5,
+                end: 10,
+                node: 15,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 5,
+                end: 21,
+                node: 10,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 16,
+                end: 21,
+                node: 10,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 22,
+                end: 26,
+                node: 30,
+                events: press_events,
+                focus_stop: false,
+            },
+            TextLink {
+                start: 27,
+                end: 32,
+                node: 40,
+                events: press_events,
+                focus_stop: true,
+            },
+        ];
+        let view = mount(t, 400.0);
+        // Outer (5..21) first, then same-start narrower inner (5..10), then
+        // later inner (11..16); node 10 deduplicated; node 30 (`focus_stop:
+        // false`) and node 40 (hidden span) excluded.
+        assert_eq!(visible_link_stops(&view.state()), vec![10, 15, 20]);
+        assert!(is_visible_link_stop(&view.state(), 10));
+        assert!(is_visible_link_stop(&view.state(), 15));
+        assert!(is_visible_link_stop(&view.state(), 20));
+        assert!(!is_visible_link_stop(&view.state(), 30));
+        assert!(!is_visible_link_stop(&view.state(), 40));
+
+        // Tail truncation (`numberOfLines = 1`) keeps the first link and drops
+        // the link cut away onto line 2+.
+        let mut trunc = text(&[(
+            "First link here followed by a lot of filler words before second link at the very end",
+            style,
+        )]);
+        trunc.max_lines = 1;
+        trunc.ellipsize = EllipsizeMode::Tail;
+        trunc.links = vec![
+            TextLink {
+                start: 0,
+                end: 10,
+                node: 101,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 57,
+                end: 68,
+                node: 102,
+                events: press_events,
+                focus_stop: true,
+            },
+        ];
+        let trunc_view = mount(trunc, 140.0);
+        assert_eq!(visible_link_stops(&trunc_view.state()), vec![101]);
+        assert!(is_visible_link_stop(&trunc_view.state(), 101));
+        assert!(!is_visible_link_stop(&trunc_view.state(), 102));
+
+        // Middle ellipsis excludes a link replaced by the ellipsis sign even
+        // though the single line's `stop_range` spans around it.
+        let mut middle = text(&[(
+            "Start word then middlelinkword in the center then trailing end words",
+            style,
+        )]);
+        middle.max_lines = 1;
+        middle.ellipsize = EllipsizeMode::Middle;
+        middle.links = vec![
+            TextLink {
+                start: 0,
+                end: 5,
+                node: 201,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 16,
+                end: 30,
+                node: 202,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 63,
+                end: 68,
+                node: 203,
+                events: press_events,
+                focus_stop: true,
+            },
+        ];
+        let middle_view = mount(middle, 130.0);
+        assert_eq!(visible_link_stops(&middle_view.state()), vec![201, 203]);
+        assert!(!is_visible_link_stop(&middle_view.state(), 202));
+    }
+
+    #[test]
+    fn link_focus_ring_trims_trailing_wrap_whitespace_and_clamps_when_clipped() {
+        let eng = engine();
+        let style = plain(15.0);
+        let mut press_events = nsh_core::EventMask::default();
+        press_events.set(EventKind::Press, true);
+
+        // Wrap mid-link so line 0 ends with a trailing space ("very long ") and
+        // line 1 starts with "documentation".
+        let mut t = text(&[("Visit our very long documentation link today", style)]);
+        let link_start = 10;
+        let link_end = 38; // "very long documentation link"
+        t.links = vec![TextLink {
+            start: link_start,
+            end: link_end,
+            node: 77,
+            events: press_events,
+            focus_stop: true,
+        }];
+        let width = 155.0;
+        let (size, layout) = layout_of(&eng, &t, Some(width));
+        let wl = layout.downcast::<WinLayout>().unwrap();
+        assert!(
+            wl.lines.len() >= 2,
+            "expected wrapped multi-line link, got {} line(s)",
+            wl.lines.len()
+        );
+        // Verify line 0 actually ends with whitespace inside the link range so
+        // this test exercises trailing-space trimming.
+        let line0_end = wl.lines[0].info.end;
+        assert!(
+            line0_end > link_start && line0_end < link_end,
+            "expected line 0 to wrap inside link {link_start}..{link_end}, got end={line0_end}"
+        );
+        let trimmed_end = trimmed_utf16_end(&t.text, wl.lines[0].info.start, line0_end);
+        assert!(
+            trimmed_end < line0_end,
+            "expected trailing space on wrapped line 0 ({trimmed_end} < {line0_end})"
+        );
+
+        let view = NshView::new(2, nsh_core::ViewKind::Text);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, width, size.height.0);
+        set(
+            &view,
+            &Arc::new(t),
+            &layout,
+            crate::geom::rect(0.0, 0.0, width, size.height.0),
+        );
+
+        // Compare line 0's raw range rect (which includes the trailing space)
+        // with the focus ring rect (which trims the trailing space and adds
+        // LINK_RING_PAD_X on both sides).
+        let mut raw_rects = Vec::new();
+        wl.range_rects((link_start, link_end), |x, y, w, h| {
+            raw_rects.push((x, y, w, h));
+        });
+        let mut trimmed_rects = Vec::new();
+        wl.range_rects((link_start, trimmed_end), |x, y, w, h| {
+            trimmed_rects.push((x, y, w, h));
+        });
+        assert!(
+            trimmed_rects[0].2 < raw_rects[0].2,
+            "trailing wrap space should have positive width ({:?} vs {:?})",
+            trimmed_rects[0],
+            raw_rects[0]
+        );
+
+        let ring_rects = link_focus_ring_rects(&view.state(), 77);
+        assert!(ring_rects.len() >= 2);
+        let expected_w = trimmed_rects[0].2 + 2.0 * LINK_RING_PAD_X;
+        assert!(
+            (ring_rects[0].size.width.0 - expected_w).abs() < 0.05,
+            "line 0 ring width {} should match trimmed width {expected_w} (untrimmed would be {})",
+            ring_rects[0].size.width.0,
+            raw_rects[0].2 + 2.0 * LINK_RING_PAD_X
+        );
+
+        // Unclipped text widens `paint_overflow` while a link is focused so the
+        // ring is neither clipped nor left behind by partial damage.
+        let before_overflow = paint_overflow(&view.state());
+        set_focused_link(&view, Some(77));
+        let focused_overflow = paint_overflow(&view.state());
+        assert!(focused_overflow.left >= 4.0 && focused_overflow.right >= 4.0);
+        assert!(focused_overflow.top >= 3.0 && focused_overflow.bottom >= 3.0);
+        set_focused_link(&view, None);
+        assert_eq!(paint_overflow(&view.state()), before_overflow);
+
+        // When the view clips (`overflow_hidden`), focus ring rects clamp
+        // inside `[stroke/2, frame - stroke/2]` so the stroke is never cut off.
+        view.state_mut().style.overflow_hidden = true;
+        let clamped = link_focus_ring_rects(&view.state(), 77);
+        let half = LINK_RING_STROKE * 0.5;
+        for r in &clamped {
+            assert!(r.origin.x.0 >= half - 1e-4, "{r:?}");
+            assert!(r.origin.y.0 >= half - 1e-4, "{r:?}");
+            assert!(
+                r.origin.x.0 + r.size.width.0 <= width - half + 1e-4,
+                "{r:?}"
+            );
+            assert!(
+                r.origin.y.0 + r.size.height.0 <= size.height.0 - half + 1e-4,
+                "{r:?}"
+            );
+        }
     }
 }
