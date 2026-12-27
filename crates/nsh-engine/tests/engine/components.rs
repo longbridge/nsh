@@ -4,12 +4,14 @@
 //! status bar of pages and dialogs and the environment (`env()` paddings
 //! and margins of the safe area and the keyboard).
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use crossbeam_channel::Receiver;
 use nsh_core::{
     ApproxTextEngine, Command, EventKind, EventPayload, KeyboardAppearance, KeyboardType,
-    MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size, StatusBarStyle, geometry::px,
+    MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size, StatusBarStyle,
+    geometry::px,
+    keymap::{KeyMatch, Keymap, Keystroke},
 };
 use nsh_engine::{Bundle, Edges, Engine, EngineConfig, Environment};
 
@@ -8144,6 +8146,252 @@ fn a_calendars_js_matcher_is_asked_once_per_date() {
         Vec::<String>::new(),
         "a turn back asks nothing"
     );
+}
+
+/// A calendar whose function takes 1 ms a day, with the focus on December
+/// 31, 2026 and the keys of its days bound: the engine, its batches, the
+/// views of the day and of the next month's button, and the keymap.
+fn slow_matcher_calendar() -> (
+    Engine,
+    Receiver<MountBatch>,
+    nsh_core::NodeId,
+    nsh_core::NodeId,
+    Arc<Keymap>,
+) {
+    let (engine, rx) = start_in(
+        r##"import { mount, signal, Text, View } from "nsh";
+import { Calendar } from "nsh/base";
+
+const picked = signal("none");
+const slow = () => {
+  for (const end = performance.now() + 1; performance.now() < end; );
+  return false;
+};
+mount(() => (
+  <View>
+    <Text>{`picked ${picked()}`}</Text>
+    <Calendar
+      defaultValue="2026-12-31"
+      disabledMatcher={slow}
+      nextAccessibilityLabel="Next month"
+      onChange={(e) => picked.set(String(e.value))}
+    />
+  </View>
+));
+"##,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            idiom: nsh_engine::Idiom::Desktop,
+            ..Environment::default()
+        },
+    );
+    let mut all = until(&rx, |b| shows(b, "picked none"));
+    all.extend(settle(&rx));
+    let button = |label: &str| {
+        let labelled = |props: &nsh_core::ViewProps| {
+            props.accessibility.role == nsh_core::AccessibilityRole::Button
+                && props.accessibility.label.as_deref() == Some(label)
+        };
+        all.iter()
+            .flat_map(|b| b.items.iter())
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if labelled(props) => Some(*id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (day, next) = (button("2026-12-31"), button("Next month"));
+    engine
+        .control()
+        .dispatch_event(day, EventKind::Focus, EventPayload::None);
+    let keymap = until(&rx, |b| last_keymap(b).is_some())
+        .last()
+        .and_then(last_keymap)
+        .unwrap();
+    (engine, rx, day, next, keymap)
+}
+
+fn last_keymap(b: &MountBatch) -> Option<Arc<Keymap>> {
+    b.items.iter().rev().find_map(|i| match i {
+        MountItem::Keymap(k) => Some(k.clone()),
+        _ => None,
+    })
+}
+
+fn press_bound(engine: &Engine, keymap: &Keymap, key: &str) {
+    let stroke = Keystroke::parse(key, nsh_engine::Os::MacOs).unwrap();
+    let KeyMatch::Fire(id) = find_in_any(keymap, stroke) else {
+        panic!("{key} is not bound")
+    };
+    engine.control().dispatch_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        EventPayload::Value(PayloadValue::Number(f64::from(id))),
+    );
+}
+
+/// The views a batch gives the focus, in order.
+fn focuses(b: &MountBatch) -> Vec<nsh_core::NodeId> {
+    b.items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Command {
+                id,
+                command: Command::Focus,
+            } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The keys pressed ahead of the function's answers all count, in order,
+/// while the platform reports the focus of each move late: the blur of the
+/// day before, then the focus.
+#[test]
+fn keys_ahead_of_a_calendars_js_matcher_keep_their_order() {
+    // The platform takes 5 ms to report a focus, so the focus of a move
+    // comes between the keys after it.
+    for _ in 0..3 {
+        let (engine, rx, day, _, keymap) = slow_matcher_calendar();
+        for key in ["pagedown", "pagedown", "pagedown", "pagedown", "enter"] {
+            press_bound(&engine, &keymap, key);
+        }
+        let mut focused = day;
+        let ended = until(&rx, |b| {
+            for id in focuses(b) {
+                std::thread::sleep(Duration::from_millis(5));
+                let control = engine.control();
+                control.dispatch_event(focused, EventKind::Blur, EventPayload::None);
+                control.dispatch_event(id, EventKind::Focus, EventPayload::None);
+                focused = id;
+            }
+            !shows(b, "picked none")
+                && b.items.iter().any(
+                    |i| matches!(i, MountItem::Text { text, .. } if text.text.starts_with("picked ")),
+                )
+        });
+        assert!(shows(ended.last().unwrap(), "picked 2027-04-28"));
+    }
+}
+
+/// Keys that wait for the function's answers about January and then move in
+/// one update, there and back: a platform reports one focus for them, and
+/// the days' keys are unbound once it leaves.
+#[test]
+fn a_calendars_keys_unbind_after_moves_made_in_one_update() {
+    let (engine, rx, day, _, keymap) = slow_matcher_calendar();
+    for key in ["pagedown", "left", "left", "right"] {
+        press_bound(&engine, &keymap, key);
+    }
+    let mut focused = day;
+    let mut left = keymap;
+    // A view the focus only passed takes none, and one that has it reports
+    // none.
+    let mut hear = |engine: &Engine, focused: &mut nsh_core::NodeId, batches: Vec<MountBatch>| {
+        for b in &batches {
+            if let Some(k) = last_keymap(b) {
+                left = k;
+            }
+            if let Some(id) = focuses(b).pop().filter(|id| id != focused) {
+                let control = engine.control();
+                control.dispatch_event(*focused, EventKind::Blur, EventPayload::None);
+                control.dispatch_event(id, EventKind::Focus, EventPayload::None);
+                *focused = id;
+            }
+        }
+    };
+    let moved = until(&rx, |b| !focuses(b).is_empty());
+    hear(&engine, &mut focused, moved);
+    hear(&engine, &mut focused, settle(&rx));
+    assert_ne!(focused, day);
+    engine
+        .control()
+        .dispatch_event(focused, EventKind::Blur, EventPayload::None);
+    hear(&engine, &mut focused, settle(&rx));
+    let right = Keystroke::parse("right", nsh_engine::Os::MacOs).unwrap();
+    assert!(
+        !matches!(find_in_any(&left, right), KeyMatch::Fire(_)),
+        "the arrows are bound outside the days"
+    );
+}
+
+/// The app turns the months while a key waits for the function: the key was
+/// pressed on days no longer shown, and is dropped.
+#[test]
+fn a_calendars_waiting_keys_are_dropped_once_its_months_turn() {
+    let (engine, rx, _, next, keymap) = slow_matcher_calendar();
+    press_bound(&engine, &keymap, "pagedown");
+    press_bound(&engine, &keymap, "enter");
+    engine
+        .control()
+        .dispatch_event(next, EventKind::Press, EventPayload::None);
+    let after = settle(&rx);
+    assert!(after.iter().any(|b| shows(b, "2027")));
+    assert!(
+        !after.iter().flat_map(|b| &b.items).any(
+            |i| matches!(i, MountItem::Text { text, .. } if text.text.starts_with("picked 2"))
+        ),
+        "a day was picked"
+    );
+}
+
+/// A date picker's popup on a desktop, opened on a day the app's function
+/// disables, gives the keyboard to the day after it that takes the focus,
+/// once the function answered.
+#[test]
+fn a_date_picker_opens_on_a_day_its_js_matcher_leaves_enabled() {
+    use nsh_core::AccessibilityRole;
+    let (engine, rx) = start_in(
+        r##"import { mount, Text, View } from "nsh";
+import { DatePicker } from "nsh/base";
+
+mount(() => (
+  <DatePicker
+    defaultValue="2026-10-14"
+    disabledMatcher={(date) => date.endsWith("-14")}
+    accessibilityLabel="Due"
+    trigger={<View><Text>Pick</Text></View>}
+  />
+));
+"##,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            idiom: nsh_engine::Idiom::Desktop,
+            ..Environment::default()
+        },
+    );
+    let labeled = |batches: &[MountBatch], role: AccessibilityRole, id: Option<u32>| {
+        batches
+            .iter()
+            .flat_map(|b| b.items.iter())
+            .find_map(|i| match i {
+                MountItem::ViewProps { id: at, props }
+                    if props.accessibility.role == role && id.is_none_or(|id| id == *at) =>
+                {
+                    Some((*at, props.accessibility.label.as_deref()?.to_owned()))
+                }
+                _ => None,
+            })
+    };
+    let first = until(&rx, |b| shows(b, "Pick"));
+    let (due, _) = labeled(&first, AccessibilityRole::Combobox, None).unwrap();
+    engine
+        .control()
+        .dispatch_event(due, EventKind::Press, EventPayload::None);
+    let opened = settle(&rx);
+    let focused: Vec<_> = opened
+        .iter()
+        .flat_map(|b| b.items.iter())
+        .filter_map(|i| match i {
+            MountItem::Command {
+                id,
+                command: Command::Focus,
+            } => labeled(&opened, AccessibilityRole::Button, Some(*id)),
+            _ => None,
+        })
+        .map(|(_, label)| label)
+        .collect();
+    assert_eq!(focused, ["2026-10-15"]);
 }
 
 const BASE_EDITOR_LINE_NUMBERS: &str = r##"import { computed, mount, signal, Text, View } from "nsh";
