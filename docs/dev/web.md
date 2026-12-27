@@ -217,7 +217,7 @@ build to the same file) and takes `nsh.js` from the crate.
   (`appId`: the `nsh.json` id, the page's `app.id`; a Rust app's root carries its own), without `limits`: a published
   app runs on its own, with none (`sandbox.md`); an app whose capabilities restrict `network`
   gets a CSP `connect-src` meta with `'self'` and explicit HTTP / WebSocket scheme, host and port sources
-  (`web::connect_src`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
+  (`web::connect_src`, joined in one meta with the `frame-src` of the web views' hosts, `web::page_policy`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
   `host:*`), as the browser follows redirects before NSH could check them. Relative URLs resolve against the page
   (`document.baseURI`, `nsh_set_base_url`) as it starts: the page's script resolves its `app` URLs (and the head's
   requests are keyed the same way), the `Player` its `assets`, `data` and `assetBase` and the app's relative
@@ -283,7 +283,19 @@ Rust toolchain or a linker; how is in the module docs of `crates/nsh-cli/src/web
 through wasm-bindgen (`crates/nsh-cli/src/bindgen.rs`) is split the same way, before wasm-bindgen runs
 (`web::link`): wasm-bindgen rewrites the module it reads, and its output could not be split, so it runs on the main
 module alone. What wasm-bindgen reads or rewrites stays in the main module, and the CLI checks that its output still
-has what the side modules import from it. A Rust app's runtime, with wasm-bindgen or without, splits off the gates
+has what the side modules import from it. A side module can call a JS import or generic shim through a forwarding
+function in the main module: wasm-bindgen can change the import's signature without changing the one the
+side calls. Descriptors, generic import shims and references to their table slots stay in the main module.
+
+A GPU view's first canvas (`op_gpu`) loads `nsh_feature_gpu` on browsers with WebGPU. The app registers
+its renderers as usual; props, size and visibility can change while the WebGPU device and drawing code
+load. When the device is ready it attaches only the views still mounted, with their current state.
+A failed download reports `onError` once to each waiting renderer. A new renderer can retry the download.
+If WebGPU is absent or the device request fails, the runtime also reports the failure to later renderers
+without trying again. Unlike the native shader feature, the browser's GLSL translator is not needed by
+`gpuView` alone.
+
+A Rust app's runtime, with wasm-bindgen or without, splits off the gates
 of the `nsh/base` parts and of shaders (`web::rust_on_demand`), and those of the parts of its own UI sets
 (`web::rust_on_demand_parts`, below), which the page loads the first time the app makes a component of the part by
 name or shows a shader, not before it starts. A part of its own sets whose component the app also makes by type
@@ -1278,7 +1290,8 @@ browsers' touches into what phones report:
 - **File and link drops** (`installFileDrop`, `nsh_file_drop`, `event::file_drop`): drags whose `DataTransfer.types`
   include `Files` or `text/uri-list` (never plain text alone) are accepted with `dropEffect = "copy"` over the nearest
   `onFileDrop` destination. Because browsers hide drag data until the drop, hover acceptance of `text/uri-list` is
-  provisional and `onFileDragEnter` reports only file item MIME types and no links. A drop carrying `Files` takes the
+  provisional and `onFileDragEnter` reports only file item MIME types and no links. `onFileDragOver` sends `dragover`'s
+  `mouseEvent` when it differs from the last one sent. A drop carrying `Files` takes the
   file path and delivers files only (no links), because `DataTransfer` ties no URL to a file (an image dragged out of a
   page can offer both its `File` and URL); a drop without `Files` forwards non-comment lines of `text/uri-list` to
   Rust, where `event::file_drop` classifies them with `nsh_core::platform::web_link`. When a `text/uri-list` drop
@@ -1425,8 +1438,20 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   message. The injected scripts are `<script>`s at the start and end (after a doctype). A URL loads as it is, keeping
   its origin unless it is the player's own (which must not reach it either); the browser hides what such a page
   does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
-  the frame again. Navigations inside a frame are not checked against the `webview` capability (the core checks the
-  source it is given).
+  the frame again. The core checks the source it is given against the `webview` capability; the
+  published page's CSP `frame-src` (`web::frame_src`) holds navigations inside the frame to the same hosts. HTML
+  inherits that policy as every `srcdoc` does, so the frames nested in it are held to them too. No `frame-src` without
+  a declaration, with `"*"` or with `runtimeOrigin` (a static page cannot list an origin known at run time, and a later
+  policy can only narrow), nor on the development page or in a page that calls `createPlayer`. `allowNavigation` does
+  nothing here: a policy is the page's, not one frame's.
+  `web-view-hosts-browser.test.mjs` checks the packaged app `tests/web/web-view-hosts` in Chrome.
+  `focus()` on a web view that is no stop of Tab focuses the `<iframe>` (`focusPressable`): a page of another origin cannot take the keyboard from the app on its own, and Chrome drops the page's focused element as
+  the focus leaves the frame, so the page puts its caret back in its window's `focus` event
+  (`crates/nsh-platform-web/tests/web-focus`, `--target web` only). A page still loading hears no focus the frame
+  has already, so the frame gives it up and takes it again as the page loads (`webLoaded`): after a `focus()` that
+  came first, and when a new source or `reload` replaces the page that had the keyboard. The frame has
+  `allowfullscreen` and `allow="clipboard-write *"`, without which the browser refuses a page's full-screen control and
+  "Copy" button (`click-browser.test.mjs`). Both need the user's press in the page; reading the clipboard is not given.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source

@@ -668,6 +668,7 @@ final class Mounter {
                     events.put(id, mask);
                     View v = views.get(id);
                     if (v != null) updateHover(id, v);
+                    if (v instanceof WebBox) ((WebBox) v).listen();
                     if (v instanceof Box) {
                         ((Box) v).events = mask;
                         v.setClickable((mask & (1L << Native.PRESS)) != 0);
@@ -4046,7 +4047,7 @@ final class Mounter {
         int placeholderColor = b.getInt();
         boolean secure = b.getInt() != 0;
         int keyboard = b.getInt(), returnKey = b.getInt(), capitalize = b.getInt();
-        boolean autoCorrect = b.getInt() != 0, multiline = b.getInt() != 0;
+        boolean autoCorrect = b.getInt() != 0, spellCheck = b.getInt() != 0, multiline = b.getInt() != 0;
         int maxLength = b.getInt();
         boolean editable = b.getInt() != 0, autoFocus = b.getInt() != 0, selectOnFocus = b.getInt() != 0;
         boolean hasSelection = b.getInt() != 0;
@@ -4071,7 +4072,7 @@ final class Mounter {
         ((InputBox) v).edit.setLayoutDirection(inputRtl ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR);
         String family = familyIndex >= 0 ? (String) objects[familyIndex] : null;
         ((InputBox) v).configure(size, weight, italic, color, family, spacing, align, placeholder,
-                hasPlaceholderColor, placeholderColor, secure, keyboard, returnKey, capitalize, autoCorrect,
+                hasPlaceholderColor, placeholderColor, secure, keyboard, returnKey, capitalize, autoCorrect, spellCheck,
                 multiline, maxLength, editable, autoFocus, selectOnFocus, hasSelection, selection, hasCaret, caret, submit,
                 inputRtl, fontFeatures, fontAxes);
         // An editor's sink (no caret, no visible text: the editor draws
@@ -5157,13 +5158,8 @@ final class Mounter {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
                 if (wants(id, Native.CONTEXT_MENU) && keyEnabled(id)) {
-                    View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
-                    float x = rtl ? v.getWidth() : 0, y = v.getHeight(), d = density;
-                    int[] at = new int[2], pageAt = new int[2];
-                    v.getLocationOnScreen(at);
-                    page.getLocationOnScreen(pageAt);
-                    Native.mouse(handle, id, Native.CONTEXT_MENU, x / d, y / d, (x + at[0] - pageAt[0]) / d,
-                            (y + at[1] - pageAt[1]) / d, modifiers(meta), -1);
+                    float[] at = menuAnchor(v);
+                    Native.mouse(handle, id, Native.CONTEXT_MENU, at[0], at[1], at[2], at[3], modifiers(meta), -1);
                     return true;
                 }
             }
@@ -5171,6 +5167,31 @@ final class Mounter {
             v = p instanceof View ? (View) p : null;
         }
         return false;
+    }
+
+    /**
+     * Where a menu asked for with no pointer opens at {@code v}: its bottom-start corner
+     * ({@code nsh_core::input::context_menu_anchor}), in the view and in the surface or the window of the modal it is
+     * in (x, y, page x, page y; dp).
+     */
+    private float[] menuAnchor(View v) {
+        View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
+        float x = rtl ? v.getWidth() : 0, y = v.getHeight(), d = density;
+        int[] at = new int[2], pageAt = new int[2];
+        v.getLocationOnScreen(at);
+        page.getLocationOnScreen(pageAt);
+        return new float[] {x / d, y / d, (x + at[0] - pageAt[0]) / d, (y + at[1] - pageAt[1]) / d};
+    }
+
+    /**
+     * An accessibility service's long press of {@code id} ({@code v}). It has no finger, and a long press opens menus
+     * on touchscreens, so it is where {@link #contextKey} asks for one.
+     */
+    void accessibilityLongPress(int id, View v) {
+        long handle = handle();
+        if (handle == 0) return;
+        float[] at = menuAnchor(v);
+        Native.press(handle, id, Native.LONG_PRESS, at[0], at[1], at[2], at[3], 0, 0);
     }
 
     /**
@@ -5198,6 +5219,38 @@ final class Mounter {
     boolean wants(int id, int kind) {
         if (kind >= 64) return (eventsHigh.get(id) & (1L << (kind - 64))) != 0;
         return (events.get(id) & (1L << kind)) != 0;
+    }
+
+    /** Whether a box that says its steps ({@link Box#saysSteps}) was ever mounted: most apps have none. */
+    boolean steppers;
+
+    /**
+     * Whether a service hears what {@code v} shows from an element around it that steps ({@link A11y#saysSteps}), as a
+     * plot says its axes' labels. That element has a scroll view's actions, so TalkBack takes its children for a
+     * list's items and stops on each one with a text in it (#8483): these are not important for accessibility. What
+     * can be acted on in it, announces its changes or has a name or a value of its own stays, with what is in it, and
+     * so does what a scroll view, an input or a native component in it holds.
+     */
+    boolean saidAround(View v) {
+        if (!steppers) return false;
+        View around = v;
+        do {
+            ViewParent parent = around.getParent();
+            if (!(parent instanceof Box || parent instanceof TextBox)) return false;
+            around = (View) parent;
+        } while (!(around instanceof Box && ((Box) around).saysSteps));
+        int by = ((Node) around).nodeId();
+        for (View cur = v; cur != around; cur = (View) cur.getParent()) {
+            if (cur instanceof ComponentBox || cur instanceof WidgetBox) return false;
+            int id = ((Node) cur).nodeId();
+            // The box in it that holds its children is itself.
+            if (id == by) return true;
+            if (cur.isFocusable() || cur.isClickable() || wants(id, Native.LONG_PRESS)) return false;
+            A11y a = a11y.get(id);
+            if (a != null && (a.accessible == 1 || a.label != null || a.hasValue || a.liveRegion != 0
+                    || a.actionNames.length > 0)) return false;
+        }
+        return true;
     }
 
     /** Whether {@code id} takes a drop of text ({@code TextDrop}): it listens and is enabled. */

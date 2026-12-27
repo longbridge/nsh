@@ -13,7 +13,11 @@ use nsh_core::{
 };
 
 use super::Headless;
-use crate::{menu, screen::RightClick, selector::Selector};
+use crate::{
+    menu,
+    screen::{PressKind, RightClick},
+    selector::Selector,
+};
 
 impl Headless {
     /// The step `rightClick(<selector>)`: the mouse's secondary button over
@@ -157,8 +161,7 @@ impl Headless {
                 button.name()
             ));
         }
-        let pick = self.screen.view(&parsed);
-        let target = self.picked(pick, selector, "view")?;
+        let target = self.picked_press(&parsed, PressKind::Mouse)?;
         let bounds = self
             .screen
             .bounds_in_root(target)
@@ -387,6 +390,7 @@ impl Headless {
             Some(b) => EventPayload::FileDropAt {
                 uris,
                 page_position: b.center(),
+                modifiers: Default::default(),
             },
             None => EventPayload::FileDrop(uris),
         };

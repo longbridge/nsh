@@ -5,9 +5,10 @@
 //! The subset is the one language servers send in practice: `$n`, `${n}`,
 //! `${n:default}`, choices (`${n|one,two|}`), variables (`$VAR`, `${VAR}`
 //! and `${VAR:default}`), `$0` and the escapes `\$`, `\}` and `\\`. A choice
-//! inserts its first text, a variable its default or nothing, and a nested
-//! placeholder its default: the editor asks neither the app nor the
-//! environment for values. A malformed construct stays as it is.
+//! also recognizes `\,` and `\|` and inserts its first text. A variable
+//! inserts its default or nothing. A nested placeholder inserts its
+//! default. The editor asks neither the app nor the environment for values.
+//! A malformed construct stays as it is.
 
 use std::{borrow::Cow, ops::Range};
 
@@ -108,7 +109,7 @@ impl Parser<'_> {
         while let Some(c) = self.source[self.at..].chars().next() {
             match c {
                 '}' if stop_at_brace => return,
-                '\\' => self.escape(),
+                '\\' => self.escape(false),
                 '$' => self.dollar(),
                 c => {
                     self.text.push(c);
@@ -118,10 +119,10 @@ impl Parser<'_> {
         }
     }
 
-    fn escape(&mut self) {
+    fn escape(&mut self, in_choice: bool) {
         self.at += 1;
         match self.source[self.at..].chars().next() {
-            Some(c @ ('$' | '}' | '\\')) => {
+            Some(c) if matches!(c, '$' | '}' | '\\') || in_choice && matches!(c, ',' | '|') => {
                 self.text.push(c);
                 self.at += c.len_utf8();
             }
@@ -234,7 +235,7 @@ impl Parser<'_> {
                     self.skip_choices();
                     return;
                 }
-                '\\' => self.escape(),
+                '\\' => self.escape(true),
                 c => {
                     self.text.push(c);
                     self.at += c.len_utf8();
@@ -352,6 +353,13 @@ mod tests {
             text(r"${1|one,two|} ${VAR:seen} $VAR ${2:outer ${3:inner}}"),
             "one seen  outer inner"
         );
+    }
+
+    #[test]
+    fn commas_and_pipes_are_escapable_only_in_choices() {
+        assert_eq!(text(r"${1|甲\|乙\,丙,丁|}"), "甲|乙,丙");
+        assert_eq!(text(r"${1|a\\,b\|c|} end"), "a\\ end");
+        assert_eq!(text(r"\,\| ${1:\,\|}"), r"\,\| \,\|");
     }
 
     #[test]

@@ -187,7 +187,9 @@ the taps to the pressable view around it; inside scroll views a press-in waits a
 
 `PressEvent` is `{ position, pagePosition, modifiers, clickCount }`: where the pointer was in the view and in its root
 view (`Point`s), the modifier keys held when the press began and the consecutive clicks (2 for a double click). Where
-the platform reports no pointer, it is the view's origin with no keys and one click.
+the platform reports no pointer, it is the view's origin with no keys and a `clickCount` of 0. A long press a screen
+reader makes on Android is at the view's bottom-start corner, as `onContextMenu`'s without a pointer, so a menu placed
+there opens below the view.
 
 The style key `pointerEvents` (`.pointer_events(PointerEvents::BoxNone)` in Rust, the classes `pointer-events-*`)
 decides which touches the view and the views in it receive: `"none"` neither (a view inside that sets `"auto"` takes
@@ -374,9 +376,11 @@ pinches natively, so a canvas inside a page can zoom on Control + wheel and pan 
 axis, and Control + wheel: the others reach the scroll views around it, as a horizontal scroll view lets vertical
 wheels scroll the page. A timeline in a vertical page hears horizontal wheels while vertical ones scroll the page. A scroll view that listens,
 or a view around one, only observes: the scroll view still scrolls. One scroll stays where it went, as a scroll
-view's does: the view that hears its start, whether it takes it or observes it, hears the rest of it (a touchpad
-gesture and its momentum, notches while they keep coming), even when the pointer leaves it or a list scrolls other rows
-under the pointer. A scroll a scroll view has started is never taken over halfway by a listener that comes under the
+view's does: the view that hears its start, whether it takes it or observes it, hears the rest of it, even when a list
+scrolls other rows under the pointer. A touchpad gesture and its momentum stay with that view wherever the pointer
+goes, as do consecutive notches on the web. On macOS, Windows and Linux, and within a GPUI surface, a mouse wheel
+notch at least 10 points from the first notch starts a new scroll under the pointer. Smaller movements keep the
+original target. A scroll a scroll view has started is never taken over halfway by a listener that comes under the
 pointer: it observes the rest when no other view heard the start. JS never cancels a native scroll after the fact
 (the main thread does not wait for it), so whether a view takes the wheel is decided by what is mounted, as with
 `onContextMenu`.

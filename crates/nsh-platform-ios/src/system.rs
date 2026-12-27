@@ -768,17 +768,32 @@ pub(crate) fn show_dialog(
 /// Takes back the alert [`show_dialog`] showed as `id` (`Command::CloseDialog`):
 /// the core answered it already, so it reports nothing.
 pub(crate) fn close_dialog(dialogs: &Dialogs, id: u32) {
-    let Some(shown) = dialogs.borrow_mut().remove(&id) else {
-        return;
-    };
-    shown.answer.answered.set(true);
-    shown.answer.stop_following();
-    shown.answer.closed.set(true);
-    if shown.answer.presented.get()
-        && let Some(alert) = shown.alert.load()
-        && !alert.isBeingDismissed()
-    {
-        alert.dismissViewControllerAnimated_completion(true, None);
+    let shown = dialogs.borrow_mut().remove(&id);
+    if let Some(shown) = shown {
+        shown.close(true);
+    }
+}
+
+/// Takes every alert of a surface off the screen at once: its app stopped.
+pub(crate) fn close_dialogs(dialogs: &Dialogs) {
+    let shown = std::mem::take(&mut *dialogs.borrow_mut());
+    for shown in shown.into_values() {
+        shown.close(false);
+    }
+}
+
+impl ShownDialog {
+    /// Dismisses it, now or once it can be, and reports nothing.
+    fn close(self, animated: bool) {
+        self.answer.answered.set(true);
+        self.answer.stop_following();
+        self.answer.closed.set(true);
+        if self.answer.presented.get()
+            && let Some(alert) = self.alert.load()
+            && !alert.isBeingDismissed()
+        {
+            alert.dismissViewControllerAnimated_completion(animated, None);
+        }
     }
 }
 

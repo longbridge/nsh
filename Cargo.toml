@@ -129,7 +129,7 @@ serde_path_to_error = "0.1.20"
 # Calendar dates and times of day (`nsh-base`'s `Calendar`, `TimeField`, `DatePicker`).
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 plist = "1.7"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.1", default-features = false, features = ["deflate"] }
 # The manifests of Android libraries (AARs) `nsh package` merges (`nsh-cli`).
 quick-xml = { version = "0.42", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -343,6 +343,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSError",
   "NSFormatter",
   "NSGeometry",
+  "NSHTTPCookie",
+  "NSHTTPCookieStorage",
   "NSKeyValueObserving",
   "NSLocale",
   "NSNotification",
@@ -561,6 +563,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
   "CGImage",
   "CGLayer",
   "CGPath",
+  "CGRemoteOperation",
   "CGWindowLevel",
 ] }
 objc2-core-text = { version = "0.3.2", default-features = false, features = [

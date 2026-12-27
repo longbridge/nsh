@@ -478,30 +478,39 @@ fn scrolling(view: &objc2_ui_kit::UIView) -> bool {
 }
 
 fn layers_animating(window: &UIWindow) -> bool {
-    fn walk(layer: &objc2_quartz_core::CALayer) -> bool {
-        if let Some(keys) = layer.animationKeys() {
-            for key in keys.iter() {
-                // SAFETY: a key the layer just listed.
-                if let Some(a) = unsafe { layer.animationForKey(&key) }
-                    && !forever(&a)
-                {
-                    return true;
-                }
-            }
-        }
-        // SAFETY: the layer's own sublayers, read on the main thread.
-        let subs = unsafe { layer.sublayers() };
-        subs.is_some_and(|subs| subs.iter().any(|l| walk(&l)))
-    }
-    walk(&window.layer())
+    layer_animating(&window.layer())
 }
 
-/// Whether `animation` repeats forever: an infinite count, duration or
-/// repeat duration, or a count of `FLT_MAX`, Core Animation's own way to
-/// say forever, which UIKit's loops use (a focused input's blinking
-/// caret: an input with the focus would hold every step for its 2 s).
-fn forever(animation: &objc2_quartz_core::CAAnimation) -> bool {
-    animation.repeatCount() >= f32::MAX
+fn layer_animating(layer: &objc2_quartz_core::CALayer) -> bool {
+    let speed = layer.speed();
+    if speed == 0.0 || !speed.is_finite() {
+        return false;
+    }
+    if let Some(keys) = layer.animationKeys() {
+        for key in keys.iter() {
+            // SAFETY: a key the layer just listed.
+            if let Some(a) = unsafe { layer.animationForKey(&key) }
+                && !still(&a)
+            {
+                return true;
+            }
+        }
+    }
+    // SAFETY: the layer's own sublayers, read on the main thread.
+    let subs = unsafe { layer.sublayers() };
+    subs.is_some_and(|subs| subs.iter().any(|l| layer_animating(&l)))
+}
+
+/// Whether `animation` is not finite motion: paused (`speed == 0` or
+/// non-finite), or repeating forever (an infinite count, duration or repeat
+/// duration, or a count of `FLT_MAX`, Core Animation's own way to say
+/// forever, which UIKit's loops use: a focused input's blinking caret would
+/// hold every step for its 2 s).
+fn still(animation: &objc2_quartz_core::CAAnimation) -> bool {
+    let speed = animation.speed();
+    speed == 0.0
+        || !speed.is_finite()
+        || animation.repeatCount() >= f32::MAX
         || !animation.duration().is_finite()
         || !animation.repeatDuration().is_finite()
 }
@@ -526,5 +535,71 @@ pub(crate) fn screenshot(window: &UIWindow) -> Result<Vec<u8>, String> {
             msg_send![&*renderer, PNGDataWithActions: &*draw];
         data.map(|d| d.to_vec())
             .ok_or_else(|| "the window drew no picture".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_foundation::ns_string;
+    use objc2_quartz_core::{CABasicAnimation, CALayer, CAMediaTiming};
+
+    use super::layer_animating;
+
+    fn opacity_animation(duration: f64, speed: f32) -> objc2::rc::Retained<CABasicAnimation> {
+        let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+        animation.setDuration(duration);
+        animation.setSpeed(speed);
+        animation
+    }
+
+    #[test]
+    fn paused_animations_and_paused_layer_subtrees_are_not_animating() {
+        let root = CALayer::layer();
+        assert!(!layer_animating(&root));
+
+        // A normal finite animation counts as moving.
+        let running = opacity_animation(0.3, 1.0);
+        root.addAnimation_forKey(&running, Some(ns_string!("running")));
+        assert!(layer_animating(&root));
+
+        // A reverse-playing finite animation also counts as moving.
+        let reversed = opacity_animation(0.3, -1.0);
+        root.removeAllAnimations();
+        root.addAnimation_forKey(&reversed, Some(ns_string!("reversed")));
+        assert!(layer_animating(&root));
+
+        // A paused animation (speed == 0) does not count as moving.
+        let paused = opacity_animation(0.3, 0.0);
+        root.removeAllAnimations();
+        root.addAnimation_forKey(&paused, Some(ns_string!("paused")));
+        assert!(!layer_animating(&root));
+
+        // A running animation alongside a paused one on the same layer still counts.
+        root.addAnimation_forKey(&running, Some(ns_string!("running")));
+        assert!(layer_animating(&root));
+
+        // An endless animation (repeatCount == FLT_MAX) stays ignored.
+        root.removeAllAnimations();
+        let endless = opacity_animation(0.3, 1.0);
+        endless.setRepeatCount(f32::MAX);
+        root.addAnimation_forKey(&endless, Some(ns_string!("endless")));
+        assert!(!layer_animating(&root));
+
+        // A paused layer hides its own running animation and its descendants' animations.
+        root.removeAllAnimations();
+        let paused_parent = CALayer::layer();
+        paused_parent.setSpeed(0.0);
+        paused_parent.addAnimation_forKey(&running, Some(ns_string!("on_paused_parent")));
+        let child = CALayer::layer();
+        child.addAnimation_forKey(&running, Some(ns_string!("on_child")));
+        paused_parent.addSublayer(&child);
+        root.addSublayer(&paused_parent);
+        assert!(!layer_animating(&root));
+
+        // A running sibling is still seen even when an earlier sibling is paused.
+        let running_sibling = CALayer::layer();
+        running_sibling.addAnimation_forKey(&running, Some(ns_string!("on_sibling")));
+        root.addSublayer(&running_sibling);
+        assert!(layer_animating(&root));
     }
 }

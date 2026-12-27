@@ -721,6 +721,12 @@ Things that were found the hard way. Read the section of the area you change bef
   they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
   Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
   must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
+- **Android, elements that step and TalkBack**: `increment` and `decrement` are a scroll view's actions there, so
+  TalkBack takes the element for a list and stops on each child of it that has a text in it, though the element is a
+  stop itself: a plot's axes were silent stops over the whole plot, as their labels lie outside its bounds (#8483).
+  What is in one that has a name, and a value or the role of an image, is not important for accessibility
+  (`Mounter.saidAround`), but for what can be acted on, has a name or a value, or is a live region. In any other its
+  texts are all there is to say, and stay stops. `tests/text-reach/run.py` checks it on a device or emulator.
 - **Android, an input and its field**: services go to the `EditText`, which has the focus and the text, not to the
   `InputBox` around it, so an input's `A11y` is on the field (`A11y.element`) and the box is not important for
   accessibility. TalkBack reads a field as its text and then its hint text, and passes over its content description:
@@ -1098,6 +1104,8 @@ Things that were found the hard way. Read the section of the area you change bef
   `startScroll` and duration), and any command stops the glide in flight.
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
+  A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is
+  measured at the nearest place inside it (`WindowGaps`), where a page comes to rest, not where it is.
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK allows cleartext
   only to `127.0.0.1` via `android:networkSecurityConfig` (`res/xml/nsh_dev_network_security.xml`) unless `nsh.json` sets
   `android.usesCleartextTraffic` to `true`, which emits `android:usesCleartextTraffic="true"` instead; `nsh-dev.aar` sets
@@ -1147,6 +1155,17 @@ Things that were found the hard way. Read the section of the area you change bef
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+- **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
+  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
+  its canvas itself.
+- **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
+  `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
+  (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script use a secret no page can read (`bridge`: the
+  handler's name on Linux, a token on Android). Such a script must run once in a window: `document.open()` runs it
+  again, in WebKit and in Android's WebView, with whatever the page replaced by then.
+  WebKit's `requestMediaCapturePermissionForOrigin:` names the page's origin, not that of the frame asking.
+  So does WebView2's `PermissionRequested`: listen to every frame's own (`web_frame.rs` in `nsh-platform-windows`), and
+  answer with `SavesInProfile` off, or the first grant is kept and no later request raises the event.
 - **Android, letter spacing at line edges**: Minikin puts half the letter spacing on each side of a glyph, so a line starts half a
   spacing in and is as wide as its advances with all their spacing. From API 35 on, a `StaticLayout` over plain spans and `TextView`
   start at the first glyph and leave out the spacing at the line's edges; one over a `PrecomputedText` still does not. NSH draws text
@@ -1746,6 +1765,6 @@ Things that were found the hard way. Read the section of the area you change bef
   emulators) intercepts taps on inputs — turn it off with `adb shell settings put secure stylus_handwriting_enabled 0`.
 
 - **Windows RichEdit**: never set `TXTBIT_ADVANCEDINPUT` on a windowless RichEdit host; msftedit aborts (0x40000015) on focus. Enable TSF with `EM_SETEDITSTYLE SES_USECTF` instead.
-- **Windows RichEdit checks no spelling without key downs**: `IMF_SPELLCHECKING` alone does nothing for text that comes as `WM_CHAR` only: no underline, no correction, until any `WM_KEYDOWN` (a Backspace) reaches it, after which the next words are checked. Test spelling in a fresh field, with real keys and no edit key pressed. A correction ignores the length limit (`TxGetMaxLength`), so `char_input` undoes one that goes past `maxLength`.
+- **Windows RichEdit checks no spelling without key downs**: `IMF_SPELLCHECKING` alone does nothing for text that comes as `WM_CHAR` only: no underline, no correction, until any `WM_KEYDOWN` (a Backspace) reaches it, after which the next words are checked. Test spelling in a fresh field, with real keys and no edit key pressed. A correction ignores the length limit (`TxGetMaxLength`), so a typed edit undoes one that goes past `maxLength`. `IMF_SPELLCHECKING` also enables RichEdit's automatic correction, and `EM_SETAUTOCORRECTPROC` does not stop it: the spelling service replaces the word whatever the callback returns. While `spellCheck` is on and `autoCorrect` is off, a typed edit records the selection start and the text up to it (a TOM range, or the whole text when `maxLength` is set; a failed TOM read falls back to `TxGetText` and is truncated to the prefix) before RichEdit handles the character, then undoes once with `EM_UNDO` when the text before the selection changed, or when the word got letters at its end (`recommen` to `recommend`) and so moved the typed character on: ordinary typing does neither. What replaces the selection instead of coming as a character message (Return's line break, `—`, `€`) can be an edit after the correction: one undo then loses it and keeps the correction, so both are undone, the selection is put back and the edit is made again. RichEdit also corrects from a timer of its own (id 438, about 200 ms after the last key), when its spelling service had no answer yet at the key: often after an IME committed the word, and on a busy machine for any word. No check around an edit sees that one, so in such a field (`Editor::set_keeps_typed`; others skip it, every timer tick would pay for it) `timer_proc` notes a text change made inside one of RichEdit's timers with the selection from before it, and `process` undoes it when the text then is what the field last reported. RichEdit's redo stack still holds that correction: while automatic corrections are disabled (`checks_spelling(Os::Windows) && auto_correct` false, including a password), redo skips replaying it; once those conditions are true again (for example, `autoCorrect` on while spelling still checks), redo replays the pending correction. Empty undo and undo/redo keep that guard and a new edit clears it, while redo of ordinary edits and `maxLength` still run; a correction applied while `autoCorrect` was on remains a historical edit that undo/redo can replay. With spelling off, `IMF_SPELLCHECKING` is cleared, so automatic correction is off too. RichEdit never replaces a word in unit tests, so the typed-edit and redo decisions are tested as pure functions; verify the replacement behavior in a real window.
 - **Windows RichEdit draws by GDI's DPI**: `TxDrawD2D` turns its client pixels into the target's units with the window DC's DPI (`richedit::dpi`, the system's DPI in a per-monitor aware process), not with the target's own DPI. On a monitor of another scale than the system's the two differ, and the text was drawn scaled from the target's origin, out of the field (typed text invisible, caret and placeholder in place). `InputState::record` scales the recording by `richedit::target_scale`.
 - **Windows RichEdit invalidates while it draws**: `TxDrawD2D` and the client-rectangle updates around it call `TxInvalidateRect` inside the window's `WM_PAINT`; a paint asked for there never comes back as another `WM_PAINT`, which left the surface waiting forever (typed text not shown until something else repainted). The field ignores what RichEdit invalidates while it is drawn (`Editor::drawing`), and `Surface::paint` asks again, once the frame is done, for what was requested during it.

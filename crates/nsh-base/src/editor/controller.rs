@@ -581,8 +581,8 @@ impl Ed {
                 }
             }
             st.unechoed.clear();
-            let before = st.selections.clone();
-            let changes = st.buffer.set_text(value, &before, &before);
+            let state = &mut *st;
+            let changes = state.buffer.set_text(value, &mut state.selections);
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
@@ -1562,8 +1562,8 @@ impl Ed {
     pub(crate) fn set_text(&self, text: &str) {
         let changes = {
             let mut st = self.st.borrow_mut();
-            let before = st.selections.clone();
-            let changes = st.buffer.set_text(text, &before, &before);
+            let state = &mut *st;
+            let changes = state.buffer.set_text(text, &mut state.selections);
             st.unechoed.clear();
             st.reported_pending = false;
             st.changed(&changes);
@@ -1643,20 +1643,21 @@ impl Ed {
             st.editing(1, |e| e.replace(vec![(range, text)]))
         };
         self.after(outcome);
-        // Advance from the end of the replaced range rather than calling
-        // `find(true)`: when the replacement itself contains the query, the
-        // selection spans the whole replacement so `current_match()` is `None`,
-        // and `find(true)` would search from `primary.start()` and re-select
-        // the match inside the replacement. Reading the post-edit primary
-        // selection's end also handles no-op replacements (where `e.replace`
-        // returns `Outcome::Nothing`) and `e.replace` normalizing `\r\n` to
-        // `\n`.
         {
             let mut st = self.st.borrow_mut();
+            // Start at the end of the replacement so a match inside it
+            // stays skipped. The selection accounts for no-ops and CRLF
+            // normalization, and is a caret after an insertion.
             let from = st.selections.primary().end();
-            let Some(index) = search::next_match(&st.matches, from) else {
+            let Some(mut index) = search::next_match(&st.matches, from) else {
                 return;
             };
+            // Like search::scan, skip an empty match exactly where the
+            // last one ended. With `[ ]*$` this visits each line once,
+            // whether or not the line had trailing spaces.
+            if st.matches[index] == (from..from) {
+                index = (index + 1) % st.matches.len();
+            }
             let range = st.matches[index].clone();
             st.selections = Selections::single(Selection::new(range.start, range.end));
         }

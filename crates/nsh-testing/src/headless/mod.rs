@@ -84,7 +84,7 @@ pub use self::{
 };
 use crate::{
     failure,
-    screen::{Back, Pick, Screen, SystemBar},
+    screen::{Back, Pick, PressKind, Screen, SystemBar},
     selector::Selector,
 };
 
@@ -724,6 +724,7 @@ impl Headless {
         } else {
             screen.set_native_header(false);
         }
+        screen.set_os(environment.os);
         if windows.is_some() {
             // The app host's root is not a user window.
             screen.set_window_hidden(ROOT_ID, true);
@@ -2793,7 +2794,12 @@ impl Headless {
 
     /// The one view `pick` gave for `selector`, or the error a step on
     /// `what` fails with.
-    fn picked(&self, pick: Pick, selector: &str, what: &str) -> Result<NodeId, String> {
+    fn picked(
+        &self,
+        pick: Pick,
+        selector: impl std::fmt::Display,
+        what: &str,
+    ) -> Result<NodeId, String> {
         match pick {
             Pick::One(id) => Ok(id),
             Pick::None => Err(format!(
@@ -2811,6 +2817,26 @@ impl Headless {
                 self.on_screen()
             )),
         }
+    }
+
+    /// A failed press can name a mounted view entirely outside its clip.
+    /// Keep the ordinary not-found prefix (and hence its error code).
+    fn picked_press(&self, selector: &Selector, kind: PressKind) -> Result<NodeId, String> {
+        let (pick, what) = match kind {
+            PressKind::Tap => (self.screen.pressable(selector), "pressable view"),
+            PressKind::Long => (self.screen.long_pressable(selector), "pressable view"),
+            PressKind::Mouse => (self.screen.view(selector), "view"),
+        };
+        if pick == Pick::None
+            && let Some(hint) = self.screen.press_miss(selector, kind)
+        {
+            return Err(format!(
+                "{}; {hint}; {}",
+                failure::not_found(what, selector),
+                self.on_screen()
+            ));
+        }
+        self.picked(pick, selector, what)
     }
 
     /// Fails the step on view `id`, which `selector` names, when another
@@ -2857,8 +2883,7 @@ impl Headless {
             None => format!("press({selector})"),
         });
         self.input_with(InputModality::Pointer);
-        let pick = self.screen.pressable(&parsed);
-        let mut id = self.picked(pick, selector, "pressable view")?;
+        let mut id = self.picked_press(&parsed, PressKind::Tap)?;
         let mut routed = None;
         // Where on the page the finger lands, when the test gives a point.
         let mut page = None;
@@ -2967,8 +2992,7 @@ impl Headless {
         let parsed = Selector::parse(selector)?;
         self.step(format!("pressAt({selector}, {}, {})", at.x.0, at.y.0));
         self.input_with(InputModality::Pointer);
-        let pick = self.screen.pressable(&parsed);
-        let id = self.picked(pick, selector, "pressable view")?;
+        let id = self.picked_press(&parsed, PressKind::Tap)?;
         // `at` is in the view the selector names, which may be inside the
         // pressable the press goes to (a paragraph's text in an editor):
         // it is moved into that view's coordinates. The touch reports it
@@ -3068,8 +3092,7 @@ impl Headless {
         let parsed = Selector::parse(selector)?;
         self.step(format!("longPressAt({selector}, {}, {})", at.x.0, at.y.0));
         self.input_with(InputModality::Pointer);
-        let pick = self.screen.long_pressable(&parsed);
-        let id = self.picked(pick, selector, "pressable view")?;
+        let id = self.picked_press(&parsed, PressKind::Long)?;
         let delay = self.screen.long_press_delay(id).map_or(
             Ok(Duration::from_millis(500)),
             crate::duration::long_press_delay,
@@ -3111,8 +3134,7 @@ impl Headless {
         let parsed = Selector::parse(selector)?;
         self.step(format!("longPress({selector})"));
         self.input_with(InputModality::Pointer);
-        let pick = self.screen.long_pressable(&parsed);
-        let id = self.picked(pick, selector, "pressable view")?;
+        let id = self.picked_press(&parsed, PressKind::Long)?;
         let delay = self.screen.long_press_delay(id).map_or(
             Ok(Duration::from_millis(500)),
             crate::duration::long_press_delay,
@@ -3621,13 +3643,12 @@ impl Headless {
                 .map_or(Points::ZERO, |s| if s.horizontal { s.x } else { s.y })
         };
         let start = at(&self.screen);
-        let mut target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
+        let (first, last) = self.screen.scroll_range(id);
+        let mut target = (start + distance).clamp(first, last);
         if (target - start).abs() < px(0.5) {
             return Err(format!(
                 "`{selector}` cannot scroll by {}: it is at {} of {}",
-                distance.0,
-                start.0,
-                self.screen.scroll_end(id).0
+                distance.0, start.0, last.0
             ));
         }
         let offset = |screen: &Screen| {
@@ -3641,7 +3662,8 @@ impl Headless {
         let mut set = start;
         loop {
             let now = at(&self.screen);
-            target = (target + now - set).clamp(Points::ZERO, self.screen.scroll_end(id));
+            let (first, last) = self.screen.scroll_range(id);
+            target = (target + now - set).clamp(first, last);
             if (target - now).abs() < px(0.5) || frames == 0 {
                 break;
             }
@@ -3767,7 +3789,8 @@ impl Headless {
             .screen
             .scroll(scroll)
             .map_or(Points::ZERO, |s| if horizontal { s.x } else { s.y });
-        let target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(scroll));
+        let (first, last) = self.screen.scroll_range(scroll);
+        let target = (start + distance).clamp(first, last);
         if let Some(state) = self.screen.scroll_mut(scroll) {
             if horizontal {
                 state.x = target;
@@ -5838,7 +5861,7 @@ mod tests {
         else {
             panic!("one list");
         };
-        let end = app.screen().scroll_end(rows);
+        let (_, end) = app.screen().scroll_range(rows);
         assert!(end > px(4000.0) && end < px(5000.0), "{end}");
         app.wait_for(&format!("At {}", end.0)).unwrap();
         let error = app.scroll("id:rows", px(10.0)).unwrap_err();
@@ -5846,6 +5869,178 @@ mod tests {
             error.starts_with("`id:rows` cannot scroll by 10: it is at "),
             "{error}"
         );
+    }
+
+    /// A card with room on both sides to be pushed into, and a list with
+    /// room above its rows that refreshes when pulled.
+    #[component]
+    fn Insets() -> impl IntoElement {
+        let (card, list) = (signal(0.0_f32), signal(0.0_f32));
+        let refreshes = signal(0_u32);
+        let sides = nsh_core::EdgeInsets {
+            left: px(80.0),
+            right: px(60.0),
+            ..Default::default()
+        };
+        let above = nsh_core::EdgeInsets {
+            top: px(40.0),
+            ..Default::default()
+        };
+        view()
+            .flex_1()
+            .child(text(move || format!("Card at {}", card.get())))
+            .child(text(move || format!("List at {}", list.get())))
+            .child(text(move || format!("Refreshes {}", refreshes.get())))
+            .child(
+                scroll()
+                    .test_id("card")
+                    .horizontal()
+                    .content_inset(sides)
+                    .on_scroll(move |e: &ScrollEvent| card.set(e.offset.x.0))
+                    .child(view().w_full().h(px(60.0))),
+            )
+            .child(
+                scroll()
+                    .test_id("list")
+                    .flex_1()
+                    .content_inset(above)
+                    .on_scroll(move |e: &ScrollEvent| list.set(e.offset.y.0))
+                    .on_refresh(move |_: &()| refreshes.update(|r| *r += 1))
+                    .children((0..30).map(|i| view().h(px(50.0)).child(text(format!("Row {i}"))))),
+            )
+    }
+
+    /// Where the scroll view `selector` names is along its axis.
+    fn offset(app: &Headless, selector: &str) -> Points {
+        let Pick::One(id) = app
+            .screen()
+            .scroll_view(&Selector::parse(selector).unwrap())
+        else {
+            panic!("one {selector}");
+        };
+        let scroll = app.screen().scroll(id).unwrap();
+        if scroll.horizontal {
+            scroll.x
+        } else {
+            scroll.y
+        }
+    }
+
+    #[test]
+    fn a_content_inset_is_room_to_scroll_into() {
+        let start = |os| {
+            let mut config = EngineConfig::new(crate::windowed_root::<Insets>());
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app
+        };
+        // How far below the top of its list the first row is.
+        let first_row = |app: &Headless| {
+            let top = |selector: &str| match app.screen().view(&Selector::parse(selector).unwrap())
+            {
+                Pick::One(id) => app.screen().bounds_in_root(id).unwrap().top(),
+                _ => panic!("one {selector}"),
+            };
+            top("Row 0") - top("id:list")
+        };
+        // Offsets count from the content, on Android from the room before it.
+        for (os, card, list) in [
+            (Os::MacOs, -80.0, -40.0),
+            (Os::Ios, -80.0, -40.0),
+            (Os::Android, 0.0, 0.0),
+        ] {
+            let mut app = start(os);
+            // The content starts after the room before it.
+            assert_eq!(offset(&app, "id:card"), px(card), "{os:?}");
+            assert_eq!(offset(&app, "id:list"), px(list), "{os:?}");
+            assert_eq!(first_row(&app), px(40.0), "{os:?}");
+            app.scroll("id:card", px(80.0)).unwrap();
+            app.wait_for(&format!("Card at {}", card + 80.0)).unwrap();
+            app.scroll("id:card", px(1000.0)).unwrap();
+            app.wait_for(&format!("Card at {}", card + 140.0)).unwrap();
+            app.wheel("id:card", point(px(-1000.0), px(0.0))).unwrap();
+            app.wait_for(&format!("Card at {card}")).unwrap();
+        }
+        // A pull starts at the first offset, and the list goes back to it.
+        for (os, list) in [(Os::Ios, -40.0), (Os::Android, 0.0)] {
+            let mut app = start(os);
+            app.drag("Row 2", point(px(0.0), px(30.0)), DragOptions::default())
+                .unwrap();
+            assert!(app.shows("Refreshes 0"));
+            app.drag("Row 2", point(px(0.0), px(300.0)), DragOptions::default())
+                .unwrap();
+            app.wait_for("Refreshes 1").unwrap();
+            app.wait_for(&format!("List at {list}")).unwrap();
+        }
+        // The browser host keeps no such room.
+        let mut app = start(Os::Web);
+        assert_eq!(first_row(&app), Points::ZERO);
+        let error = app.scroll("id:card", px(80.0)).unwrap_err();
+        assert!(
+            error.contains("cannot scroll by 80: it is at 0 of 0"),
+            "{error}"
+        );
+    }
+
+    /// A page under a header that grows from 40 to 90 points.
+    #[component]
+    fn UnderHeader() -> impl IntoElement {
+        let (grown, at) = (signal(false), signal(0.0_f32));
+        let above = move || nsh_core::EdgeInsets {
+            top: px(if grown.get() { 90.0 } else { 40.0 }),
+            ..Default::default()
+        };
+        view()
+            .flex_1()
+            .child(text(move || format!("At {}", at.get())))
+            .child(text("Header").on_press(move || grown.update(|g| *g = !*g)))
+            .child(
+                scroll()
+                    .test_id("page")
+                    .flex_1()
+                    .content_inset(above)
+                    .on_scroll(move |e: &ScrollEvent| at.set(e.offset.y.0))
+                    .child(view().h(px(5000.0))),
+            )
+    }
+
+    #[test]
+    fn a_changed_content_inset_moves_the_offset_as_the_platform_does() {
+        // The start under the small header and under the grown one, and
+        // where a page scrolled 140 points from it is as the header grows.
+        for (os, small, grown, then) in [
+            (Os::MacOs, -40.0, -90.0, 50.0),
+            (Os::Ios, -40.0, -90.0, 100.0),
+            (Os::Android, 0.0, 0.0, 140.0),
+        ] {
+            let mut config = EngineConfig::new(crate::windowed_root::<UnderHeader>());
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            // Where the page is, and the offset `onScroll` told last.
+            let at = |app: &mut Headless, y: f32, told: f32| {
+                app.settle();
+                assert_eq!(offset(app, "id:page"), px(y), "{os:?}");
+                assert!(app.shows(&format!("At {told}")), "{os:?}: {told}");
+            };
+            // UIKit tells of an offset it moves; elsewhere the next scroll
+            // does.
+            let ios = |moved: f32, last: f32| if os == Os::Ios { moved } else { last };
+            at(&mut app, small, ios(small, 0.0));
+            // A page at its start stays there.
+            app.press("Header").unwrap();
+            at(&mut app, grown, ios(grown, 0.0));
+            app.press("Header").unwrap();
+            at(&mut app, small, ios(small, 0.0));
+            app.scroll("id:page", px(140.0)).unwrap();
+            let scrolled = small + 140.0;
+            at(&mut app, scrolled, scrolled);
+            app.press("Header").unwrap();
+            at(&mut app, then, scrolled);
+            app.press("Header").unwrap();
+            at(&mut app, scrolled, scrolled);
+        }
     }
 
     /// Rows whose app moves the list 1000 points on as it passes 100 and
@@ -5883,7 +6078,7 @@ mod tests {
         assert_eq!(y(&app), px(1500.0));
         // Not past the end: 2000 on its own and 1000 from the app pass it.
         app.scroll("id:rows", px(2000.0)).unwrap();
-        assert_eq!(y(&app), app.screen().scroll_end(rows));
+        assert_eq!(y(&app), app.screen().scroll_range(rows).1);
     }
 
     /// A card that pans, a button, a pad listening to touches and a list

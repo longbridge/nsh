@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh.pickerchecks.other">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+  <permission android:name="com.longbridge.nsh.pickerchecks.other.READ" android:protectionLevel="normal" />
+  <application android:debuggable="true">
+    <!-- Reads its content: whom it grants it to, whoever holds a permission, anyone. -->
+    <provider android:name="com.longbridge.nsh.PickerGrantsRegression$OtherFiles" android:authorities="com.longbridge.nsh.pickerchecks.other.granted"
+        android:exported="true" android:permission="com.longbridge.nsh.pickerchecks.other.NONE" android:grantUriPermissions="true" />
+    <provider android:name="com.longbridge.nsh.PickerGrantsRegression$GuardedFiles" android:authorities="com.longbridge.nsh.pickerchecks.other.guarded"
+        android:exported="true" android:permission="com.longbridge.nsh.pickerchecks.other.READ" android:grantUriPermissions="true" />
+    <provider android:name="com.longbridge.nsh.PickerGrantsRegression$PublicFiles" android:authorities="com.longbridge.nsh.pickerchecks.other.public"
+        android:exported="true" android:grantUriPermissions="true" />
+  </application>
+</manifest>

@@ -573,7 +573,7 @@ public class NshView extends FrameLayout {
             assetApk = null;
             extensionAssets = installedExtensionAssets = null;
             assetDirs = new File[] {new File(file.getParentFile(), "assets")};
-            Native.load(handle, code, false, map, capabilities, app, null, null);
+            Native.load(handle, code, false, map, capabilities, app, null, null, null);
             return true;
         } catch (Exception e) {
             reportLoadError("cannot read bundle " + file + ": " + e);
@@ -613,12 +613,23 @@ public class NshView extends FrameLayout {
                 // Those already installed still run.
                 android.util.Log.e("nsh", "cannot read the app's extensions: " + e);
             }
-            Native.load(handle, code, true, null, capabilities, app, updater, extensions);
+            Native.load(handle, code, true, null, capabilities, app, updater, extensions, dir);
             return true;
         } catch (Exception e) {
             reportLoadError("cannot read the app bundle: " + e);
             return false;
         }
+    }
+
+    /**
+     * Launches the app {@link #loadAssetBundle} runs again, in its place: its {@code restartToPackage}. Called by native
+     * code in a function that app ran on the UI thread, so no other app has been loaded since.
+     *
+     * @param dir the directory in the APK's assets that app was loaded from
+     */
+    @SuppressWarnings("unused") // by native code
+    void relaunch(String dir) {
+        loadAssetBundle(dir);
     }
 
     /**
@@ -2066,10 +2077,10 @@ public class NshView extends FrameLayout {
     }
 
     /**
-     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan ({@link
-     * WindowGaps}). None before the window's first layout: the view's own frame is still the one it had in the window
-     * it was in before, if any (the activity made again for a configuration change), and the layout publishes the
-     * environment again ({@link #onLayout}).
+     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan, and from
+     * the nearest place inside the window when it is out of it ({@link WindowGaps}). None before the window's first
+     * layout: the view's own frame is still the one it had in the window it was in before, if any (the activity made
+     * again for a configuration change), and the layout publishes the environment again ({@link #onLayout}).
      */
     private int[] gaps() {
         View window = getRootView();
