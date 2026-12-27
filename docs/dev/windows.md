@@ -546,8 +546,9 @@ of any size: whenever every damage rectangle stays clear of the four curved corn
 an axis-aligned clip matches the rounded geometry layer byte-for-byte without pushing a Direct2D layer.
 
 For Chinese and Japanese, `words.rs` installs the system ICU word iterator through `nsh_core::words`.
-`RichEditor`, selectable views and individual selectable texts use it. Only the short run around
-the press is segmented. Without ICU each caller keeps its own selection rules.
+`RichEditor`, selectable views and individual selectable texts use it. The first press on an ideograph
+or kana starts a worker that looks up a word to load the dictionary. Only the short run around the
+press is segmented. While the dictionary loads or without ICU, each caller keeps its own selection rules.
 
 Drag-selection updates stay local to the changed lines and avoid repeated subtree walks (`selectable_view.rs`,
 `text.rs`, `mount.rs`). `Texts::of` collects text frames in one top-down `O(N)` pass accumulating `to_area: Mat4`
