@@ -4950,6 +4950,11 @@ expect Accepted: private with use io;
 type label:Complete (
 expect Inlined: 1
 expect value
+# The escaped comma and pipe are part of the first snippet choice.
+type label:Complete ma
+tap text:mapType
+expect Completed: use io; println.private(Map<K, V> | null)
+expect Accepted: mapType
 # The fifth editor's diagnostics: the unnecessary code in its part's
 # style, the deprecated code (also a warning) struck through and underlined.
 style span:unused color #00ff00ff
