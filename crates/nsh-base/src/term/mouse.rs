@@ -74,8 +74,8 @@ struct Mouse {
     shift: Signal<bool>,
 }
 
-/// The rows a notch scrolls where the event counts notches, not the lines
-/// the user set for one (Windows).
+/// The rows a notch scrolls where the event counts notches, not lines: those
+/// the user set for one (Windows), or more the faster it turns (macOS).
 const NOTCH_ROWS: f32 = 3.0;
 
 /// How long a list may take to say that it scrolled.
@@ -237,19 +237,21 @@ impl Mouse {
         }
     }
 
-    /// Shift + wheel over the rows scrolls them back or on. Platforms turn a
-    /// notch horizontal then, so the list, which scrolls one way, does
-    /// nothing with it; a touchpad's points scroll it as ever.
-    fn scroll_back(self: &Rc<Self>, e: &WheelEvent) {
-        let WheelDelta::Lines(l) = e.delta else {
-            return;
+    /// The wheel scrolls the rows back or on, not the program.
+    fn scroll_back(self: &Rc<Self>, delta: WheelDelta) {
+        // macOS and browsers turn a notch with Shift held before the event
+        // says so.
+        let turned = |x: f32, y: f32| if y == 0.0 { x } else { y };
+        let lh = self.lh.get_untracked().0;
+        let rows = match (delta, os()) {
+            (WheelDelta::Lines(l), Os::Windows | Os::MacOs) => turned(l.x, l.y),
+            (WheelDelta::Lines(l), _) => turned(l.x, l.y) * NOTCH_ROWS,
+            (WheelDelta::Points(p), Os::Web) => turned(p.x.0, p.y.0) / lh,
+            (WheelDelta::Points(p), _) => p.y.0 / lh,
         };
-        if !e.modifiers.shift {
+        if rows == 0.0 {
             return;
         }
-        // macOS turns the notch before the event says so.
-        let by = if l.y == 0.0 { l.x } else { l.y };
-        let rows = by * if os() == Os::Windows { 1.0 } else { NOTCH_ROWS };
         if let Some((aim, at)) = self.aim.get()
             && now().saturating_duration_since(at) < SCROLL_LAG
         {
@@ -289,10 +291,12 @@ impl Mouse {
     /// notch (one to three lines, a hundred points in a browser); a
     /// touchpad's add up to a row first.
     fn wheel(self: &Rc<Self>, e: &WheelEvent) {
-        // Shift went down with the pointer at rest.
-        if e.modifiers.shift {
-            self.shift.set(true);
-            return self.scroll_back(e);
+        // Shift went down with the pointer at rest, or in a window that has
+        // not the keyboard. A touchpad's gesture stays here to its end, also
+        // once Shift is up: none of it is the program's.
+        if e.modifiers.shift || self.term.scrolled_back.get_untracked() {
+            self.spent.set(Some(now()));
+            return self.scroll_back(e.delta);
         }
         if let Some(at) = self.spent.take()
             && now().saturating_duration_since(at) < WHEEL_REST
@@ -374,7 +378,14 @@ pub(super) fn layer(term: Term, cell_width: Memo<Points>, lh: Memo<Points>) -> i
             let rows = mouse.clone();
             list.listen_mouse_move(move |e| rows.pointer(e));
             let rows = mouse.clone();
-            list.listen_wheel(move |e| rows.scroll_back(e));
+            // Platforms turn a notch horizontal with Shift held, so the list,
+            // which scrolls one way, does nothing with it; a touchpad's points
+            // scroll it as ever.
+            list.listen_wheel(move |e| {
+                if e.modifiers.shift && matches!(e.delta, WheelDelta::Lines(_)) {
+                    rows.scroll_back(e.delta);
+                }
+            });
             let top = Cell::new(f32::INFINITY);
             list.listen_scroll(move |e| {
                 let at = e.offset.y.0;
