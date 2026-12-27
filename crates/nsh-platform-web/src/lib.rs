@@ -41,6 +41,8 @@ mod ffi;
 mod filesystem;
 mod gpu;
 mod net;
+#[cfg(target_os = "unknown")]
+mod random;
 mod shader;
 mod storage;
 #[cfg(test)]
