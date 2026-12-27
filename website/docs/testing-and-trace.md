@@ -115,6 +115,10 @@ are cut to a few KB (`… (<n> more characters)` marks what is left), so a long 
 shows all of them. Any failure makes `nsh test` exit with a non-zero code. `nsh init` creates an `App.test.tsx` with
 the app, and `nsh check` type checks test files with the rest (`.nsh/types` declares `nsh/test`).
 
+A repository can also hold a package with tests for another runner. When it looks for test files, `nsh test` leaves out
+those that import `bun:test`, `node:test`, `vitest`, `@jest/globals` or `@playwright/test` instead of `nsh/test`, and
+says how many. A file you name runs, and so do the files of a runner that `resolve.alias` in `nsh.json` replaces.
+
 Each test file runs on an engine of its own, and its tests run one after the other, in order. `open` starts the app on
 another engine, a fresh one each time, so tests never share state; the apps a test opened are closed when it ends. A
 test fails when it throws, when the promise it returns rejects, and after its timeout: 30 seconds, or the milliseconds
@@ -450,10 +454,20 @@ prefixes arrive.
 inside what the part before matched (`id:cart >> role:button[Remove]`), and `nth=<n>` keeps one of the matches, from 0
 (`text:Delete >> nth=1`). A selector finds the views a user would look at first: in the top modal, then on screen,
 and of a navigation stack only the top screen; the content of a scroll view or a list comes in the order it is on
-screen, top to bottom (left to right in a horizontal one), as Tab and screen readers go through it. It matches what the user sees: views with an area, outside `visibility: hidden`, inside the window and
-the views that clip them (`overflow: hidden`), or anywhere in the content of a scroll view the user can scroll, which
-scrolling brings in (`opacity` and transforms aside, as in Playwright). A step that acts on a view (`press`, `type`, `clear`, `submit`, `scroll`, `longPress`) needs exactly
-one: a selector matching several fails the step, and the error says how to narrow it.
+screen, top to bottom (left to right in a horizontal one), as Tab and screen readers go through it.
+
+Selectors and `app.texts()` check where a view is drawn, including transforms on the view and its parents. Its box
+must have some area inside the window and any views that clip it (`overflow: hidden`). Scrollable content also
+matches if scrolling can bring it into view. `visibility: hidden` hides a view and its children, but `opacity` has
+no effect. For example, a button scaled into the window matches even though `app.layout()` reports its original
+position. Tab and keyboard focus still follow layout: sliding a drawer off screen leaves its controls in the Tab order.
+
+Headless, selectors and `app.texts()` use the current values of transforms driven by `Animated`. With `--target`,
+the test runner does not receive those values from the platform. It uses the layout position for that part of
+the transform and still applies ordinary transforms.
+
+A step that acts on a view (`press`, `type`, `clear`, `submit`, `scroll`, `longPress`) needs exactly one match.
+If a selector matches several views, the step fails and the error says how to narrow it.
 
 | Step | Description |
 |---|---|

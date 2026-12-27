@@ -561,6 +561,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
   "CGImage",
   "CGLayer",
   "CGPath",
+  "CGRemoteOperation",
   "CGWindowLevel",
 ] }
 objc2-core-text = { version = "0.3.2", default-features = false, features = [

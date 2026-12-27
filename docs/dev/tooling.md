@@ -406,13 +406,18 @@ error, never a bare string, so adding a prefix cannot change what an existing se
 written `text:tapped: solo`. `Screen::resolve` lists the matches where a user would look first: the top modal (the last one
 presented, wherever it is in the tree, for presses, Tab and backs too), then the rest in tree
 order below the root (a scroll view's content in the order it is on screen, as the platforms' Tab and
-screen readers take it: a list's recycled cells are not in their rows' order in the tree), of a stack only its top screen, and only the views that show (`Screen::shown`, as Playwright's
-visibility): with an area (a `display: none` view has none), outside `visibility: hidden` (`ViewStyle::hidden`), not
+screen readers take it: a list's recycled cells are not in their rows' order in the tree), of a stack only its top screen, and only the views that show
+(`Screen::shown`): with an area (a `display: none` view has none), outside `visibility: hidden` (`ViewStyle::hidden`), not
 clipped away by `overflow: hidden`, a scroll view the user cannot scroll (`ScrollBehavior::enabled`) or the window
 (`Screen::set_viewport`: the headless viewport; on a host the platform's, which `Agent::sync_viewport` tells the model
 before each step). A scroll view the user can scroll shows all of its content (scrolling brings it in), a modal shows
-over the window wherever it is in the tree, header items and input accessories wherever the platform puts them;
-`opacity` and transforms aside. The spans of a text that take presses (`AttributedText::links`: a nested
+over the window wherever it is in the tree, header items and input accessories wherever the platform puts them.
+For selectors and `texts()`, `Screen::shown` checks each box and clip after applying the view's and its ancestors'
+transforms (`Geometry::Drawn`), regardless of `opacity`. It keeps the matrices on the current path and projects the
+four corners as `drawn_bounds_in_root` does. The start of scrollable content is measured along the scroll view's own
+axis. Tab and keyboard focus use the same walk without transforms (`Geometry::Layout`), as the desktops do: a
+drawer translated off screen keeps its Tab stops and a focused view in it still takes keys.
+The spans of a text that take presses (`AttributedText::links`: a nested
 `<Text onPress>`, a `TextView`'s links) are views of the model too (`Screen::set_spans`), inside their text view (or
 the span around them), found by their characters (`text:`, a bare string) and pressed as the platform presses them:
 the events go to the span's node; they are not texts of their own (`texts()` lists the text view's).
@@ -930,7 +935,9 @@ batch applied to a `Screen` once more on the main thread, in development hosts o
 
 The host's side is `nsh_testing::agent` (feature `agent`: no QuickJS, no network; the dev hosts link it). Its
 `Model` keeps the headless driver's `Screen`, fed every batch the surface applied and every error the app reported,
-so selectors resolve the same everywhere; the `Agent` takes each step on a thread of its own: it resolves the
+so selectors use the same rules. Headless, `Animator::show` also gives the model the current values of transforms
+driven by `Animated`. With `--target` the platform runs the animations and the model receives no per-frame values:
+it uses layout for those entries and still applies the other transforms. The `Agent` takes each step on a thread of its own: it resolves the
 selector on the model, scrolls the view into view when it is not (the innermost scroll view around it, inside the modal it is in, that
 hides it and can still move it, a gesture at a time: one already at the end a gesture would move it towards,
 `Native::scroll_room`, is not dragged past it, where a pull to refresh starts or a page sheet closes; a view under
@@ -995,7 +1002,9 @@ clock that moves with frames (`Clock::moves_with_frames`) is the display's pace 
 platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60 s) before it runs, and while the
 engine moves it (`Driver::advance` with `frames`) the frames the app waits for run on the way, a frame apart, as a
 headless display's do; the platform's own animations run in real time, as do stubbed responses' delays (the test's
-side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's waits move it no more, and settling does not wait for the animations, which stand: on Windows, Linux and macOS
+side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's gestures
+still move it along by the time they take (`Agent::play`), its waits move it no more, and settling does not wait for
+the animations, which stand: on Windows, Linux and macOS
 the surface times them by the engine's clock meanwhile (`Surface::clock`; Linux and macOS leave image fades and
 animated images on real time, macOS's being Core Animation's own; macOS's real-time timers, a scroll offset's commit
 and the pointer's repick, keep real time too), and lets them go on from where they stood once
@@ -1404,13 +1413,15 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
 - `fetch.rs`: versions and installation in `~/.nsh/nshms` (`nsh_bundler::nshm::installed_dir`, `NSH_HOME`). crates.io
   through its sparse index and `static.crates.io` downloads, checked against the index's sha256; Git through one bare
   clone per repository (`.git/<host>/<path>`), versions from semver tags, installed with `git archive`. Each version
-  goes to its own directory (`<crate>/<version>`, `<host>/<path>/<version>` or `/<commit12>`), written to a sibling
-  and renamed, never changed once there.
+  goes to its own directory (`<crate>/<version>`, `<host>/<path>/<commit>`), written to a sibling and renamed, never
+  changed once there. The directory of a Git nshm is its whole commit, so the one a build reads is the one `nsh.lock`
+  pins without a second record to compare. `repo_dir` gives two repositories two directories: `<host>/<path>` for an
+  `https` address whose host and path are plain names, `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made again.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
-  backtracking out of dead ends. A locked Git commit that no version tag named installs again by its commit, as the
-  search installed it, not by the version its `nsh.json` says (other commits say it too); the lock's `dir` counts
-  only while it is that directory (`Locked::candidate`, `fetch::installs_at`). The app's entry decides a package's
+  backtracking out of dead ends. A locked Git nshm installs by its commit, whatever named it then; the lock's `dir` counts
+  only while it is that commit's directory (`Locked::candidate`, `fetch::installs_at`), so a lock of an earlier nsh,
+  which installed by version, has its `dir` rewritten once. The app's entry decides a package's
   origin; two nshm naming different origins
   without one is an error. Published nshm cannot depend on directories. It also rejects two packages exporting one
   specifier or platform, and specifiers of NSH's own. `nsh.lock` v2 holds each package's version, source, commit,

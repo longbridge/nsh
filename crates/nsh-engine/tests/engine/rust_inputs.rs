@@ -28,6 +28,7 @@ fn Field() -> impl IntoElement {
         .child(
             input()
                 .placeholder("Type")
+                .spell_check(true)
                 .input_accessory("counter")
                 .on_change(move |v: &str| content.set(v.to_owned()))
                 .on_selection_change(move |s: &Selection| {
@@ -95,6 +96,7 @@ struct Seen {
     texts: Vec<(NodeId, String)>,
     accessories: HashMap<NodeId, Option<NodeId>>,
     corrections: HashMap<NodeId, (bool, AutoCapitalize)>,
+    spell_checks: HashMap<NodeId, Option<bool>>,
     labels: HashMap<NodeId, String>,
 }
 
@@ -115,6 +117,7 @@ impl Seen {
                         self.accessories.insert(id, config.accessory);
                         self.corrections
                             .insert(id, (config.auto_correct, config.auto_capitalize));
+                        self.spell_checks.insert(id, config.spell_check);
                     }
                     MountItem::ViewProps { id, props } => {
                         if let Some(label) = &props.accessibility.label {
@@ -201,6 +204,7 @@ fn a_rust_inputs_accessory_holds_its_content() {
     let input = seen.of(ViewKind::Input);
     let accessory = seen.of(ViewKind::InputAccessory);
     assert_eq!(seen.accessories.get(&input), Some(&Some(accessory)));
+    assert_eq!(seen.spell_checks.get(&input), Some(&Some(true)));
     assert!(seen.inside(seen.text("0 characters"), accessory));
 }
 

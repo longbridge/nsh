@@ -2842,6 +2842,10 @@ impl<M: TextEngine> Core<M> {
                         c.auto_correct = on;
                         false
                     }
+                    Prop::SpellCheck(on) => {
+                        c.spell_check = on;
+                        false
+                    }
                     Prop::MaxLength(len) => {
                         c.max_length = len;
                         false

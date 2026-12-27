@@ -270,6 +270,9 @@ and previous match, wrapping around; `replace(text)` replaces the current match 
 `replaceAll(text)` replaces every match as one edit and returns `{ count }`, how many. A regular expression's replacement refers to
 its groups as `$1` and `${name}`.
 
+To add a suffix one line at a time, search for `$` with `regex: true`. Once the caret is at a line end,
+`replace("!")` appends `!` and moves the caret to the end of the next line.
+
 `inSelection` finds only inside what was selected when it turned on (the carets' lines when nothing was): the scope
 stays while it stays on, through edits, as the selection moves from match to match. `findWithSelection` (`cmd+e` on
 macOS) reports the selected text, or the word at the caret, with `onFindWithSelection`, for the find bar to take as

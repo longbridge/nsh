@@ -335,7 +335,7 @@ impl<M: TextEngine> Core<M> {
         self.slots.remove(old_id as usize);
         self.layout.remove(old_layout);
         self.components.owners.remove(&old_id);
-        self.forget_node_extras(old_id);
+        self.forget_node_extras(old_id, true);
 
         // Apply the new child's attachment bookkeeping (mirroring `insert_with_mode`).
         self.set_hidden_in_text(new_key, false);
@@ -777,9 +777,15 @@ impl<M: TextEngine> Core<M> {
 
     /// Detaches `key` from its parent (Remove op).
     pub(super) fn detach(&mut self, key: Key) {
+        self.detach_from_view(key, true);
+    }
+
+    /// [`Self::detach`], out of the native view it is in too when
+    /// `emit_remove`.
+    pub(super) fn detach_from_view(&mut self, key: Key, emit_remove: bool) {
         let old_parent = self.nodes[key as usize].parent;
         self.input_bar_moves(key);
-        self.unlink(key, true);
+        self.unlink(key, emit_remove);
         if (!self.containers.is_empty() || self.left_containers > 0) && old_parent != NO_KEY {
             self.container_detached(key, old_parent);
         }
