@@ -6978,9 +6978,10 @@ mod tests {
         assert_eq!(state.appkit, Some(false));
         assert_eq!(write, Some(false));
 
+        // AppKit's own value is there already.
         let (state, write) = state.plan(false, None);
         assert_eq!(state, FieldSpelling::default());
-        assert_eq!(write, Some(false));
+        assert_eq!(write, None);
         let (state, write) = state.plan(true, None);
         assert_eq!(state, FieldSpelling::default());
         assert_eq!(write, None);
