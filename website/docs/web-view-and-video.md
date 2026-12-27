@@ -475,6 +475,19 @@ let input = signal(false);
 spawn(async move { input.set(web_input_available().await) });
 ```
 
+### Giving a page the keyboard
+
+On the web, `focus()` on the web view's ref gives its page the keyboard, as a click into the page does, and `blur()` takes it back: call it when a layer of the app over the page closes, or for a document the app has just opened. The page hears its window's `focus` event, and puts its caret there: a browser lets a page focus a field of its own only once it has the keyboard, and forgets the field it had when the keyboard leaves.
+
+```html
+<textarea></textarea>
+<script>
+  addEventListener("focus", () => document.querySelector("textarea").focus());
+</script>
+```
+
+A web view with `focusable={false}`, or in a disabled view, does not take the keyboard. One with `focusable` is a stop of Tab of its own on the web: `focus()` focuses the view, not its page.
+
 ### Website data
 
 A web view keeps the website data of its pages (cookies, local storage, IndexedDB, the cache) with the app's, so a

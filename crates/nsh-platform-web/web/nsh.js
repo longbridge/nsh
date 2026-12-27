@@ -6316,14 +6316,22 @@ class Player {
   /** `focus()` on a view that is a stop of Tab: it takes the keyboard
    * focus as Tab gives it, with the ring (`focusVisible`, where browsers
    * take it) and `focus:` whatever the browser's heuristics decide after a
-   * click; one a click focused becomes keyboard focused. */
+   * click; one a click focused becomes keyboard focused. On a web view
+   * that is none, its page takes the keyboard, as from a click into it: no
+   * page can take it from the app around it on its own. */
   focusPressable(el) {
-    if (el.tabIndex !== 0) return;
+    const page = el.tabIndex !== 0 && el._props?.focusable !== false && !this.keysOff(el) ? el._frameEl : null;
+    if (el.tabIndex !== 0 && !page) return;
     if (el.isConnected === false || el._leftWith) {
       // A reused popup item may still be detached or leaving with its old
       // popup when its focus command runs. Focus it after the batch puts it
       // back and finishes removals; the browser ignores or undoes it now.
       (this.focusing ??= new Set()).add(el);
+      return;
+    }
+    if (page) {
+      page.focus({ preventScroll: true });
+      this.pressFocus = page;
       return;
     }
     if (document.activeElement === el || (el._imeProxy && document.activeElement === el._imeProxy)) {
