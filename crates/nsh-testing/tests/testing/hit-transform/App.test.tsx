@@ -6,6 +6,16 @@ test("a cover moved off screen leaves the button under it free", async () => {
   expect(app.shows("Pressed: behind")).toBe(true);
 });
 
+test("selectors find a button scaled into the window", async () => {
+  const app = await open("./App.tsx", { width: 390, height: 740 });
+  expect(app.shows("Gone scrim")).toBe(false);
+  await app.waitFor("Start game");
+  // The selector sees the scaled button, but layout still reports its original frame.
+  expect(app.layout("id:start")!.x).toBe(520);
+  await app.press("Start game");
+  expect(app.shows("Pressed: start")).toBe(true);
+});
+
 test("a cover moved over a button covers it", async () => {
   const app = await open("./App.tsx");
   await expect(() => app.press("Moved under")).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });

@@ -5,6 +5,11 @@
 //! the user's in an app no test drives. A headless app, which nobody sees,
 //! watches no other app at all.
 //!
+//! Nor does a test take the user's keyboard. An overlay's panel does not
+//! activate the app, and AppKit makes such a panel key over the app in
+//! front as a field in it is pressed: what the user typed there then went
+//! to the test.
+//!
 //! No press leaves this process: the check takes the place of AppKit's
 //! global monitors, keeps their handlers and calls them as AppKit does for
 //! a press in another app. Each case owns a process, as a host's test
@@ -19,7 +24,7 @@ use std::{
     process::Command,
     ptr::NonNull,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -27,6 +32,7 @@ use std::{
 
 use block2::{Block, RcBlock};
 use dispatch2::DispatchQueue;
+use nsh_base::input;
 use nsh_core::{
     element::{desktop, overlay},
     prelude::*,
@@ -51,6 +57,8 @@ const CASE: &str = "NSH_USER_PRESSES_CASE";
 
 /// How many presses outside the overlay heard.
 static HEARD: AtomicUsize = AtomicUsize::new(0);
+/// What the overlay's field holds.
+static TYPED: Mutex<String> = Mutex::new(String::new());
 /// The test session of a case a test drives.
 static SERVER: OnceLock<Arc<DevServer>> = OnceLock::new();
 
@@ -112,7 +120,14 @@ fn content() -> impl IntoElement {
                 .on_press_outside(|_: &Point<Points>| {
                     HEARD.fetch_add(1, Ordering::SeqCst);
                 })
-                .child(view().w(px(80.0)).h(px(24.0)).bg(rgb(0xeecc88))),
+                .child(view().w(px(80.0)).h(px(24.0)).bg(rgb(0xeecc88)))
+                .child(
+                    input()
+                        .test_id("field")
+                        .w(px(80.0))
+                        .h(px(24.0))
+                        .on_change(|text: &str| *TYPED.lock().unwrap() = text.to_owned()),
+                ),
         )
 }
 
@@ -253,6 +268,17 @@ fn check(server: Option<&DevServer>) {
     println!(
         "monitors {monitors}, another app {another_app}, other window {other_window}, agent {agent}"
     );
+    if let Some(server) = server {
+        // Presses the field, then types in it.
+        let step = TestStep::Type {
+            selector: "id:field".into(),
+            text: "a".into(),
+        };
+        server.step(step, timeout).expect("typing in the overlay");
+        assert_eq!(*TYPED.lock().unwrap(), "a");
+        let key = on_main(|mtm| NSApplication::sharedApplication(mtm).keyWindow().is_some());
+        assert!(!key, "the test has the user's keyboard");
+    }
 }
 
 #[allow(clippy::field_reassign_with_default)]
@@ -318,5 +344,5 @@ pub(super) fn run() {
             "{case}: {stdout}, not {expected}"
         );
     }
-    println!("user_presses: only the agent's presses are outside a test's overlays");
+    println!("user_presses: only the agent's presses count, and the user keeps the keyboard");
 }
