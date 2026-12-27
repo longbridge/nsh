@@ -5516,6 +5516,31 @@ expect Name
 tap id:widths
 expect Widths: fill 390 fitted true
 
+# base-data-table-late-selection
+tap id:case-base-data-table-late-selection
+tap id:read
+expect Late selection: 1: cleared
+# The rows alone do not show it; the columns do.
+tap id:rows
+tap id:read
+expect Late selection: 2: cleared
+tap id:columns
+tap id:read
+expect Late selection: 3: 1,1
+# Without the rows, then without the columns, and back.
+tap id:rows
+tap id:read
+expect Late selection: 4: cleared
+tap id:rows
+tap id:read
+expect Late selection: 5: 1,1
+tap id:columns
+tap id:read
+expect Late selection: 6: cleared
+tap id:columns
+tap id:read
+expect Late selection: 7: 1,1
+
 # base-rich-editor-session
 tap id:case-base-rich-editor-session
 tap text:RunSession
