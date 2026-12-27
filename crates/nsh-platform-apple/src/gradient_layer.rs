@@ -19,13 +19,21 @@ const COLORS: CGFloat = 256.0;
 /// The most pixels of a line's picture: a texture's longest side.
 const MAX_PIXELS: CGFloat = 16_384.0;
 
+/// How far a line's picture goes on past either end in the color there, in
+/// lengths of the line: a box that changes its shape in an animation can be
+/// longer along the line than the picture is at that time.
+const PAST_ENDS: CGFloat = 1.0;
+
+type Stop = (Color, Percentage);
+
 /// Gives `g`, whose type and start and end points are `gradient`'s over a
 /// box of `size`, its colors up to `reach` along the gradient's line.
 ///
 /// [`COLORS`] colors smear a hard edge over the step from one to the next, and
-/// lose what is narrower, such as the lines of a grid in a large box. A linear
-/// gradient with such stops is a picture of its line instead, of `scale`
-/// pixels per point, stretched over the box by a layer inside `g`.
+/// lose what is narrower, such as the lines of a grid in a large box. So a
+/// linear gradient with one such edge has them all around it, and one with
+/// more is a picture of its line, of `scale` pixels per point, which a layer
+/// inside `g` stretches over the box.
 pub fn set_colors(
     g: &CAGradientLayer,
     gradient: &Gradient,
@@ -33,42 +41,42 @@ pub fn set_colors(
     reach: CGFloat,
     scale: CGFloat,
 ) {
-    let box_size = Size::new(Points(size.width as f32), Points(size.height as f32));
+    let side = |v: CGFloat| Points(v.max(1.0) as f32);
+    let box_size = Size::new(side(size.width), side(size.height));
     let stops = gradient.unrolled_stops(box_size, Percentage(reach as f32));
     // SAFETY: a getter; the layer is retained.
     let picture = unsafe { g.sublayers() }.and_then(|l| l.firstObject());
-    if let Some(angle) = gradient.kind.linear_angle(box_size)
-        && are_narrow(&stops)
-        && stretch_picture(g, &stops, angle, size, scale, picture.as_deref())
-    {
-        g.setLocations(None);
-        // SAFETY: no colors.
-        unsafe { g.setColors(None) };
-        return;
+    let angle = gradient.kind.linear_angle(box_size);
+    let line = (angle.filter(|_| are_narrow(&stops))).map(|a| Line::new(a, size, scale));
+    match (line, only_change(&stops)) {
+        (Some(line), None) => return draw_picture(g, &stops, &line, picture),
+        (Some(line), Some(edge)) => draw_edge(g, edge, &line),
+        (None, _) => draw_colors(g, &stops),
     }
     if let Some(picture) = picture {
         picture.removeFromSuperlayer();
     }
-    // A transparent stop takes its neighbor's hue (as CSS's premultiplied
-    // mixing does), so fades to transparent do not darken.
+}
+
+/// Whether `stops` have a hard edge or a band that [`COLORS`] colors may miss:
+/// two different colors less than two steps apart.
+fn are_narrow(stops: &[Stop]) -> bool {
+    stops
+        .windows(2)
+        .any(|s| s[0].0 != s[1].0 && (s[1].1.0 - s[0].1.0) as CGFloat * COLORS < 2.0)
+}
+
+/// The two of `stops` between which the color changes, if it does once.
+fn only_change(stops: &[Stop]) -> Option<[Stop; 2]> {
+    let mut changes = stops.array_windows().filter(|[a, b]| a.0 != b.0);
+    changes.next().filter(|_| changes.next().is_none()).copied()
+}
+
+fn draw_colors(g: &CAGradientLayer, stops: &[Stop]) {
     let colors: Vec<Retained<AnyObject>> = (0..stops.len())
         .map(|i| {
-            let c = stops[i].0;
-            let c = if c.is_transparent() {
-                let neighbor = stops[i + 1..]
-                    .iter()
-                    .chain(stops[..i].iter().rev())
-                    .map(|(n, _)| *n)
-                    .find(|n| !n.is_transparent());
-                neighbor.map_or(c, |n| Color(n.0 & 0xffff_ff00))
-            } else {
-                c
-            };
-            // SAFETY: a CGColor, which `colors` takes; CF objects are
-            // Objective-C objects.
-            unsafe {
-                Retained::from_raw(CFRetained::into_raw(srgb(c)).as_ptr().cast()).expect("color")
-            }
+            let near = stops[i + 1..].iter().chain(stops[..i].iter().rev());
+            color(stops[i].0, near.map(|s| s.0))
         })
         .collect();
     let locations: Vec<Retained<NSNumber>> = stops
@@ -80,40 +88,100 @@ pub fn set_colors(
     g.setLocations(Some(&NSArray::from_retained_slice(&locations)));
 }
 
-/// Whether `stops` have a hard edge or a band that [`COLORS`] colors may miss:
-/// two different colors less than two steps apart.
-fn are_narrow(stops: &[(Color, Percentage)]) -> bool {
-    stops
-        .windows(2)
-        .any(|s| s[0].0 != s[1].0 && (s[1].1.0 - s[0].1.0) as CGFloat * COLORS < 2.0)
+/// The color of a stop as [`CAGradientLayer::colors`] takes it. A transparent
+/// one takes the hue of the nearest of `neighbors` (as CSS's premultiplied
+/// mixing does), so fades to transparent do not darken.
+fn color(c: Color, neighbors: impl IntoIterator<Item = Color>) -> Retained<AnyObject> {
+    let c = if c.is_transparent() {
+        let neighbor = neighbors.into_iter().find(|n| !n.is_transparent());
+        neighbor.map_or(c, |n| Color(n.0 & 0xffff_ff00))
+    } else {
+        c
+    };
+    // SAFETY: CF objects are Objective-C objects.
+    unsafe { Retained::from_raw(CFRetained::into_raw(srgb(c)).as_ptr().cast()).expect("color") }
 }
 
-/// Draws the linear gradient of `stops` at `angle` as a picture of its line in
-/// `picture`, or in a new layer in `g`. `false` if there is no such picture.
-fn stretch_picture(
-    g: &CAGradientLayer,
-    stops: &[(Color, Percentage)],
-    angle: Radians,
-    size: CGSize,
-    scale: CGFloat,
-    picture: Option<&CALayer>,
-) -> bool {
-    // Clockwise from up; `y` goes down.
-    let (x, up) = (angle.0 as f64).sin_cos();
-    let y = -up;
-    let length = (size.width * x).abs() + (size.height * y).abs();
-    let pixels = (length * scale).round().min(MAX_PIXELS) as u32;
-    let Some(image) = rgba::premultiplied(pixels, 1, line(stops, pixels as usize)) else {
-        return false;
+/// Draws the change from one color to another in the middle third of `g`,
+/// whose ends move there from those of `line`. A gradient layer goes on past
+/// its ends in the colors it has there.
+fn draw_edge(g: &CAGradientLayer, [from, to]: [Stop; 2], line: &Line) {
+    let (first, last) = (from.1.0 as CGFloat, to.1.0 as CGFloat);
+    // A hard edge changes over a pixel, which smooths a slanted one.
+    let width = (last - first).max(1.0 / line.pixels);
+    let middle = (first + last) / 2.0;
+    let (start, end) = (g.startPoint(), g.endPoint());
+    let at = |t: CGFloat| {
+        CGPoint::new(
+            start.x + (end.x - start.x) * t,
+            start.y + (end.y - start.y) * t,
+        )
     };
-    let layer = picture.map_or_else(CALayer::new, Retained::from);
+    g.setStartPoint(at(middle - 1.5 * width));
+    g.setEndPoint(at(middle + 1.5 * width));
+    let (from, to) = (color(from.0, [to.0]), color(to.0, [from.0]));
+    // Without locations they are a third apart.
+    g.setLocations(None);
+    // SAFETY: an array of CGColors, as `colors` documents.
+    unsafe { g.setColors(Some(&NSArray::from_slice(&[&*from, &*from, &*to, &*to]))) };
+}
+
+/// The line of a linear gradient over a box of `size`.
+struct Line {
+    /// Its direction; `y` goes down.
+    direction: CGPoint,
+    length: CGFloat,
+    /// Those of its picture.
+    pixels: CGFloat,
+    size: CGSize,
+}
+
+impl Line {
+    fn new(angle: Radians, size: CGSize, scale: CGFloat) -> Line {
+        // Clockwise from up.
+        let (x, up) = (angle.0 as f64).sin_cos();
+        let length = (size.width * x).abs() + (size.height * up).abs();
+        Line {
+            direction: CGPoint::new(x, -up),
+            length,
+            pixels: (length * scale).round().clamp(1.0, MAX_PIXELS),
+            size,
+        }
+    }
+}
+
+/// Draws the gradient of `stops` along `line` as a picture of the line in
+/// `picture`, or in a new layer in `g`.
+fn draw_picture(
+    g: &CAGradientLayer,
+    stops: &[Stop],
+    line: &Line,
+    picture: Option<Retained<CALayer>>,
+) {
+    let layer = picture.unwrap_or_else(|| {
+        let layer = CALayer::new();
+        // Beside its contents a layer shows the pixels at their edge.
+        layer.setContentsRect(CGRect::new(
+            CGPoint::new(-PAST_ENDS, 0.0),
+            CGSize::new(1.0 + 2.0 * PAST_ENDS, 1.0),
+        ));
+        g.addSublayer(&layer);
+        g.setMasksToBounds(true);
+        g.setLocations(None);
+        // SAFETY: no colors.
+        unsafe { g.setColors(None) };
+        layer
+    });
+    let pixels = colors_along(stops, line.pixels as usize);
+    let image = rgba::premultiplied(line.pixels as u32, 1, pixels);
     // SAFETY: a CGImage is valid layer contents.
-    unsafe { layer.setContents(Some(image.as_ref())) };
-    // Along the line to its ends, and across it past the box's corners.
+    unsafe { layer.setContents(image.as_ref().map(|i| i.as_ref())) };
+    let (CGPoint { x, y }, size) = (line.direction, line.size);
     layer.setBounds(CGRect::new(
         CGPoint::ZERO,
         CGSize::new(
-            length,
+            line.length * (1.0 + 2.0 * PAST_ENDS),
+            // Past the box's corners.
             (size.width * y).abs() + (size.height * x).abs() + 2.0,
         ),
     ));
@@ -126,48 +194,67 @@ fn stretch_picture(
         tx: 0.0,
         ty: 0.0,
     });
-    if picture.is_none() {
-        g.addSublayer(&layer);
-    }
-    g.setMasksToBounds(true);
-    true
 }
 
 /// The premultiplied RGBA of `pixels` pixels along the line of a gradient of
 /// `stops`, each the mean of the colors over it.
-fn line(stops: &[(Color, Percentage)], pixels: usize) -> Vec<u8> {
+fn colors_along(stops: &[Stop], pixels: usize) -> Vec<u8> {
     let color = |c: Color| {
         let (r, g, b, a) = c.to_f64();
-        [r * a, g * a, b * a, a].map(|v| v * 255.0)
+        [r * a, g * a, b * a, a].map(|v| (v * 255.0) as f32)
     };
+    let bytes = |c: [f32; 4]| c.map(|v| (v + 0.5) as u8);
     // The first color goes on to the start, the last one to the end.
     let first = stops.first().map(|s| (s.0, Percentage(0.0)));
     let last = stops.last().map(|s| (s.0, Percentage(1.0)));
-    let mut stops = (first.iter().chain(stops).chain(&last))
-        .map(|&(c, at)| (color(c), at.0 as f64 * pixels as f64));
-    let mut sums = vec![[0.0; 4]; pixels];
+    let mut stops =
+        (first.iter().chain(stops).chain(&last)).map(|&(c, at)| (color(c), at.0 * pixels as f32));
+    let mut line = vec![[0; 4]; pixels];
     let Some(mut from) = stops.next() else {
-        return vec![0; pixels * 4];
+        return line.into_flattened();
     };
+    // The part so far of the pixel that a stop is in.
+    let mut sum = [0.0; 4];
     for to in stops {
-        let end = to.1.min(pixels as f64);
+        let slope: [f32; 4] = std::array::from_fn(|i| (to.0[i] - from.0[i]) / (to.1 - from.1));
+        let color =
+            |at: f32| -> [f32; 4] { std::array::from_fn(|i| from.0[i] + slope[i] * (at - from.1)) };
+        let end = to.1.min(pixels as f32);
         let mut at = from.1.max(0.0);
         while at < end {
             let pixel = at as usize;
-            let next = end.min((pixel + 1) as f64);
             // The mean of an even change is its middle.
-            let t = ((at + next) / 2.0 - from.1) / (to.1 - from.1);
-            for (sum, (a, b)) in sums[pixel].iter_mut().zip(from.0.iter().zip(to.0)) {
-                *sum += (a + (b - a) * t) * (next - at);
+            if at == pixel as f32 && end as usize > pixel {
+                let whole = &mut line[pixel..end as usize];
+                if from.0 == to.0 {
+                    whole.fill(bytes(from.0));
+                } else {
+                    // In 16 bits after the point.
+                    let fixed = |v: f32| (v * 65536.0) as i32;
+                    let start = color(at + 0.5).map(|v| fixed(v + 0.5));
+                    let step = slope.map(fixed);
+                    for (i, out) in whole.iter_mut().enumerate() {
+                        *out =
+                            std::array::from_fn(|c| ((start[c] + step[c] * i as i32) >> 16) as u8);
+                    }
+                }
+                at = (end as usize) as f32;
+            } else {
+                let next = end.min((pixel + 1) as f32);
+                let color = color((at + next) / 2.0);
+                for (sum, c) in sum.iter_mut().zip(color) {
+                    *sum += c * (next - at);
+                }
+                if next == (pixel + 1) as f32 {
+                    line[pixel] = bytes(sum);
+                    sum = [0.0; 4];
+                }
+                at = next;
             }
-            at = next;
         }
         from = to;
     }
-    sums.as_flattened()
-        .iter()
-        .map(|c| c.round() as u8)
-        .collect()
+    line.into_flattened()
 }
 
 #[cfg(test)]
@@ -242,7 +329,12 @@ mod tests {
             repeating: true,
         };
         let stops = lines.unrolled_stops(size(px(1300.0), px(10.0)), percentage(1.0));
-        for (x, pixel) in line(&stops, 2600).as_chunks::<4>().0.iter().enumerate() {
+        for (x, pixel) in colors_along(&stops, 2600)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let expected = if x % 48 < 2 { [255, 0, 0, 255] } else { [0; 4] };
             assert_eq!(*pixel, expected, "pixel {x}");
         }
@@ -252,9 +344,9 @@ mod tests {
     fn a_pixel_of_a_line_is_the_mean_of_its_colors() {
         // The first and the last color go on to the ends.
         let stops = [(RED, percentage(0.25)), (CLEAR, percentage(0.25))];
-        assert_eq!(line(&stops, 2), [128, 0, 0, 128, 0, 0, 0, 0]);
+        assert_eq!(colors_along(&stops, 2), [128, 0, 0, 128, 0, 0, 0, 0]);
         let stops = [(RED, percentage(0.0)), (BLUE, percentage(1.0))];
-        assert_eq!(line(&stops, 2), [191, 0, 64, 255, 64, 0, 191, 255]);
+        assert_eq!(colors_along(&stops, 2), [191, 0, 64, 255, 64, 0, 191, 255]);
     }
 
     /// Red to blue, then red to nothing, with an edge between them.
@@ -292,16 +384,42 @@ mod tests {
         }
     }
 
+    /// A pixel wide, however long the line is.
+    #[test]
+    fn a_single_edge_has_all_the_colors_of_the_layer() {
+        let (width, height) = (400, 40);
+        let size = CGSize::new(width as f64, height as f64);
+        for (angle, at) in [(90.0, 0.25), (90.0, 0.99), (270.0, 0.25), (180.0, 0.5)] {
+            let g = CAGradientLayer::new();
+            g.setFrame(CGRect::new(CGPoint::ZERO, size));
+            let (s, c) = (angle as f64).to_radians().sin_cos();
+            g.setStartPoint(CGPoint::new(0.5 - s / 2.0, 0.5 + c / 2.0));
+            g.setEndPoint(CGPoint::new(0.5 + s / 2.0, 0.5 - c / 2.0));
+            set_colors(&g, &linear(angle, &[(RED, at), (BLUE, at)]), size, 1.0, 1.0);
+            assert_eq!(made_of(&g), (true, 0));
+            let length = (size.width * s).abs() + (size.height * c).abs();
+            for (i, [r, _, b, _]) in drawn(&g, width, height).into_iter().enumerate() {
+                let x = (i % width) as f64 + 0.5 - size.width / 2.0;
+                let y = size.height / 2.0 - 0.5 - (i / width) as f64;
+                let from_edge = (0.5 - at as f64) * length + x * s - y * c;
+                if from_edge.abs() >= 1.0 {
+                    assert_eq!(r > b, from_edge < 0.0, "{angle}: {r}, {b} at {x}, {y}");
+                    assert!(r.min(b) < 8, "{angle}: {r}, {b} at {x}, {y}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_layer_goes_from_colors_to_a_picture_and_back() {
         let size = CGSize::new(1300.0, 650.0);
         let smooth = linear(90.0, &[(RED, 0.0), (BLUE, 1.0)]);
-        let edge = linear(90.0, &[(RED, 0.5), (BLUE, 0.5)]);
+        let band = linear(90.0, &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)]);
         let g = CAGradientLayer::new();
         set_colors(&g, &smooth, size, 1.0, 2.0);
         assert_eq!(made_of(&g), (true, 0));
         for _ in 0..2 {
-            set_colors(&g, &edge, size, 1.0, 2.0);
+            set_colors(&g, &band, size, 1.0, 2.0);
             assert_eq!(made_of(&g), (false, 1));
         }
         set_colors(&g, &smooth, size, 1.0, 2.0);

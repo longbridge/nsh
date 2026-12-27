@@ -1905,11 +1905,11 @@ fn is_mask(layer: &CALayer, want: Option<&CALayer>) -> bool {
 
 /// Configures `g` to draw `gradient` over a `size` box.
 fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
-    let size = CGSize::new(size.width.max(1.0), size.height.max(1.0));
+    let (w, h) = (size.width.max(1.0), size.height.max(1.0));
     // How far along the gradient line the layer's `0..1` reaches: the
     // line, but a repeating radial gradient's rings past the ending shape
     // to the farthest corner (Core Animation repeats nothing).
-    let reach = shape_gradient_geometry(g, gradient, size.width, size.height);
+    let reach = shape_gradient_geometry(g, gradient, w, h);
     set_colors(g, gradient, size, reach, PICTURE_SCALE);
 }
 

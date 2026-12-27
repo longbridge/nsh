@@ -1113,9 +1113,10 @@ pub(crate) fn quiet_frame(layer: &CALayer, frame: CGRect) {
 }
 
 /// What a resize changes in the layers drawn at a view's size: their
-/// frames, the shapes they draw, a radius clamped to the size and a
-/// gradient's ends (an angle's ends depend on the aspect ratio).
-fn sized_keys() -> [&'static NSString; 7] {
+/// frames, the shapes they draw, a radius clamped to the size, and a
+/// gradient's ends or the turn of its line's picture (both depend on the
+/// aspect ratio).
+fn sized_keys() -> [&'static NSString; 8] {
     [
         ns_string!("bounds"),
         ns_string!("position"),
@@ -1124,6 +1125,7 @@ fn sized_keys() -> [&'static NSString; 7] {
         ns_string!("cornerRadius"),
         ns_string!("startPoint"),
         ns_string!("endPoint"),
+        ns_string!("transform"),
     ]
 }
 
@@ -2012,6 +2014,43 @@ mod tests {
                 (-10.0..-0.005).contains(&v),
                 "{key} goes on where it went: {v}"
             );
+        }
+    }
+
+    /// The picture of a gradient's line turns as the way to a corner does.
+    #[test]
+    fn a_gradient_s_picture_moves_with_a_resize_uikit_animates() {
+        // SAFETY: the view and its layers live on this test thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = UIView::new(mtm);
+        let tree = TestTree::new();
+        tree.hold(&view.layer());
+        let resize = |w, h| view.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(w, h)));
+        resize(360.0, 40.0);
+        let stripes = "repeating-linear-gradient(to bottom right, red 0 20%, blue 20% 40%)";
+        let mut style = Style::default();
+        style
+            .set("backgroundImage", StyleValue::Str(stripes))
+            .unwrap();
+        let mut decor = Decor::default();
+        decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+
+        resize(60.0, 230.0);
+        let key = ns_string!("bounds.size");
+        let animation = CABasicAnimation::animationWithKeyPath(Some(key));
+        animation.setDuration(100.0);
+        view.layer().addAnimation_forKey(&animation, Some(key));
+        decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+
+        // SAFETY: a plain getter.
+        let first = |l: &CALayer| unsafe { l.sublayers() }.and_then(|l| l.firstObject());
+        let gradient = first(&view.layer()).expect("a gradient layer");
+        let picture = first(&gradient).expect("its picture");
+        for key in ["bounds", "position", "transform"] {
+            // SAFETY: a plain getter.
+            let moves = unsafe { picture.animationForKey(&NSString::from_str(key)) }.is_some();
+            assert!(moves, "{key}");
         }
     }
 
