@@ -6021,6 +6021,12 @@ class Player {
     this.call((w) => w.nsh_states(el._id, next));
   }
 
+  /** The press on `views` ended: on the elements they have by now, as its
+   * `onPress` may have had one drawn as another tag (`retag`). */
+  releaseStates(views) {
+    for (const v of views) this.setState(this.views?.get(v._id) ?? v, PRESSED, false);
+  }
+
   op_vp([, id, props]) {
     let el = this.view(id);
     if (!el) return;
@@ -15718,7 +15724,7 @@ class Player {
     const p = this.keyPress;
     this.keyPress = null;
     this.pressOut(p, inside);
-    for (const v of p.states) this.setState(v, PRESSED, false);
+    this.releaseStates(p.states);
   }
 
   /** The selectable text `el` is in. */
@@ -17813,7 +17819,7 @@ class Player {
       }
       if (p.mode || Math.hypot(tx, ty) > 10) {
         this.pressOut(p, false);
-        for (const v of p.states) this.setState(v, PRESSED, false);
+        this.releaseStates(p.states);
       }
     }
     if (p.mode === "pan") {
@@ -18056,7 +18062,7 @@ class Player {
     p.pressure = 0;
     if (p.touchPath.length) this.touchEvent(cancelled ? 3 : 2, e.pointerId);
     this.pointers.delete(e.pointerId);
-    for (const v of p.states) this.setState(v, PRESSED, false);
+    this.releaseStates(p.states);
     if (this.twoFinger) {
       this.endTwoFinger();
       return;
@@ -18259,7 +18265,7 @@ class Player {
       p.gate = null;
       p.gateScrolls = null;
       p.mode = null;
-      for (const v of p.states ?? []) this.setState(v, PRESSED, false);
+      this.releaseStates(p.states ?? []);
       p.states = [];
     }
   }

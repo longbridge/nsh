@@ -406,3 +406,19 @@ test('a view whose tracked states change under the mouse reports the end of thos
   player.setState(view, PRESSED, false);
   assert.deepEqual(states, [[4, FOCUSED]]);
 });
+
+test('a press that has its view drawn as another element ends on that one', () => {
+  const player = Object.create(Player.prototype);
+  const PRESSED = 1, HOVERED = 2;
+  const link = { _id: 4, _tracked: PRESSED | HOVERED }, plain = { _id: 4 };
+  player.views = new Map([[4, link]]);
+  const states = [];
+  player.call = (f) => f({ nsh_states: (id, next) => states.push([id, next]) });
+  player.setState(link, PRESSED, true);
+  player.keyPress = { states: [link] };
+  // `onPress` takes the `href` away: `retag` copies the view's fields.
+  player.pressOut = () => { player.views.set(4, Object.assign(plain, link)); };
+  player.keyPressEnd(true);
+  player.setState(plain, HOVERED, true);
+  assert.deepEqual(states, [[4, PRESSED], [4, 0], [4, HOVERED]]);
+});
