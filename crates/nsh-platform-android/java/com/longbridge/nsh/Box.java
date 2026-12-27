@@ -2508,8 +2508,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * drag: the drag is its scroll, and the pan takes only what it cannot (a sheet's list scrolls; at its top, a drag
      * down moves the sheet). A scroll view under a button that took the touch does not count. iOS shares the touch
      * the same way, with the scroll views between the touched view and the pan (`pan_touch`, `pan_scroll_handoff`).
+     * {@link TouchTracker} asks it for a `panActivation` too, before the scroll view sees the move.
      */
-    private static boolean scrollTakes(View v, long downTime, float dx, float dy) {
+    static boolean scrollTakes(View v, long downTime, float dx, float dy) {
         if (!(v instanceof ViewGroup)) return false;
         ViewGroup g = (ViewGroup) v;
         for (int i = g.getChildCount() - 1; i >= 0; i--) {
@@ -2518,7 +2519,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             if (c instanceof ScrollBox) {
                 // A scroll view the touch did not go to: nor did it go to anything inside.
                 if (!((ScrollBox) c).took(downTime)) continue;
-                if (((ScrollBox) c).scrolls(dx, dy)) return true;
+                if (!((ScrollBox) c).jsBlocked && ((ScrollBox) c).scrolls(dx, dy)) return true;
             }
             if (scrollTakes(c, downTime, dx, dy)) return true;
         }
@@ -2540,7 +2541,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (pannable() && action == MotionEvent.ACTION_MOVE && !panning && !jsBlocked) {
             float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
             float dx = e.getRawX() - downRawX, dy = e.getRawY() - downRawY;
-            if (panStarts(dx, dy, slop) && !scrollTakes(this, e.getDownTime(), dx, dy)) {
+            // Where its `panActivation` activated, it has the drag: `TouchTracker` asked the scroll views inside.
+            if (panStarts(dx, dy, slop)
+                    && (mounter.activeGate() == this || !scrollTakes(this, e.getDownTime(), dx, dy))) {
                 panDx = dx;
                 panDy = dy;
                 // The DOWN went to the child: the pan starts with this move

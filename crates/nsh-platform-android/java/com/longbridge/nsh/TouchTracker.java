@@ -271,13 +271,36 @@ final class TouchTracker {
         float d = mounter.density;
         Boolean decision = decideActivation(gateOffsets, (e.getX(i) - gateX) / d, (e.getY(i) - gateY) / d);
         if (decision == null) return -1;
-        if (!decision) {
+        if (!decision || innerScrollTakes(e, i)) {
             gateState = 2;
             return -1;
         }
         gateState = 1;
         mounter.gateBlock(gate);
         return gateId;
+    }
+
+    /**
+     * Whether the drag about to activate the gate's pan stays with a scroll view inside it. A quick finger can pass
+     * the pan's offset in the same move as a scroll view's touch slop: one that can still move for the drag keeps it,
+     * as it does when a slower finger lets it start first. Not one across the pan's one axis (a vertical list in a
+     * sideways pan): it has only the drags the pan fails on. An edge pan has the drags from its edge.
+     */
+    private boolean innerScrollTakes(MotionEvent e, int pointer) {
+        if (gateOffsets[5] >= 0) return false;
+        float dx = e.getX(pointer) - gateX, dy = e.getY(pointer) - gateY;
+        int axis = axis(gateOffsets);
+        if (axis != 0 && (axis == 1) != (Math.abs(dx) > Math.abs(dy))) return false;
+        return Box.scrollTakes(gate, e.getDownTime(), dx, dy);
+    }
+
+    /** `PanActivation::axis`: the one axis the pan of a `panActivation` is for, 1 horizontal, 2 vertical; 0 either. */
+    static int axis(float[] a) {
+        int way = (int) a[4];
+        if (way >= 0) return way <= 1 ? 1 : 2;
+        boolean x = !Float.isNaN(a[0]) || !Float.isNaN(a[3]);
+        boolean y = !Float.isNaN(a[1]) || !Float.isNaN(a[2]);
+        return x == y ? 0 : x ? 1 : 2;
     }
 
     /**

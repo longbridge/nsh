@@ -532,7 +532,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   finger's path, so it would take a 1.5:1 diagonal before the gate saw 10 points sideways. Android: the root's
   `TouchTracker` decides on each move before the views below see it and, on activation, blocks the `ScrollBox`es
   around (`gateBlocked`) and disallows their
-  interception; a scroll view that intercepts first (past its touch slop) wins as before. The gated `Box` takes the
+  interception; a scroll view that intercepts first (past its touch slop) wins as before, and one inside a non-edge
+  pan that can still move for the drag along the pan's axis (`TouchTracker.innerScrollTakes`) wins too when one quick
+  move passes its slop and the pan's offset together: the gate fails. The gated `Box` takes the
   touches that go down on it, so a scroll view it lies over (a sibling under it) never gets them, and hands a tap
   (no activation, within the touch slop) to the nearest pressable `Box` around it. Web: `nsh.js` defers its
   drag scrolling while the gate is undecided. The activation travels with the touches (`TouchEvent::activated`; the
