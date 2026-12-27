@@ -4619,6 +4619,29 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// UTC's offset is written as another zone's at that offset is, and its
+    /// other names stay `UTC`.
+    #[test]
+    fn utcs_offset_is_written_as_an_offset() {
+        let host = host_with_zones(&["America/New_York"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const zone of ["UTC", "Etc/GMT", "+00:00"])
+                report(["shortOffset", "longOffset", "short", "long"]
+                    .map(style => time(zone, style).format(0)).join());
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "00:00 GMT,00:00 GMT,00:00 UTC,00:00 UTC",
+                "00:00 GMT,00:00 GMT,00:00 UTC,00:00 UTC",
+                "00:00 GMT,00:00 GMT,00:00 GMT,00:00 GMT",
+            ]
+        );
+    }
+
     /// `timeZoneName: "short"` writes what it did before long names.
     #[test]
     fn short_zone_names_are_unchanged() {
