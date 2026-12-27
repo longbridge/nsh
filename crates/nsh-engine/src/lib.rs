@@ -2542,7 +2542,7 @@ impl Message {
     /// Whether the platform sends this once a display frame while something
     /// moves, for the engine to answer within that frame: a frame it asked
     /// for, a scroll, a zoom, a window being resized, a gesture or a mouse
-    /// moving over a view that listens. A collection between two of them
+    /// (or a file drag) moving over a view that listens. A collection between two of them
     /// drops frames ([`IDLE_GC_LONGEST_ANIMATING`]).
     fn paces_frames(&self) -> bool {
         matches!(
@@ -2557,6 +2557,7 @@ impl Message {
                     _,
                     EventKind::Touch
                         | EventKind::MouseMove
+                        | EventKind::FileDragOver
                         | EventKind::Wheel
                         | EventKind::Pinch
                         | EventKind::BackProgress
@@ -5633,10 +5634,10 @@ struct State<M: TextEngine> {
     scroll_events: FxHashMap<NodeId, ScrollEvent>,
     /// Touch moves not delivered yet: those queued in one frame become one.
     touch_move: Option<(NodeId, Box<nsh_core::TouchEvent>)>,
-    /// Mouse moves not delivered yet: the latest per view, in the order they
-    /// came; sent once per [`MOUSE_MOVE_INTERVAL`] at most, and before
+    /// Mouse moves (`onMouseMove`, `onFileDragOver`) not delivered yet: the
+    /// latest per view, in the order they came; sent once per [`MOUSE_MOVE_INTERVAL`] at most, and before
     /// any other event.
-    mouse_moves: Vec<(NodeId, EventPayload)>,
+    mouse_moves: Vec<(NodeId, EventKind, EventPayload)>,
     /// When `mouse_moves` were last delivered.
     mouse_moved: Option<Instant>,
     /// The views a key transition reaches: the core fills it, and the
@@ -6266,7 +6267,7 @@ impl<M: TextEngine> State<M> {
         }
     }
 
-    /// When the pending `onMouseMove`s are due.
+    /// When the pending `onMouseMove`s and `onFileDragOver`s are due.
     fn next_mouse_move(&self) -> Option<Instant> {
         if self.mouse_moves.is_empty() {
             return None;
@@ -6277,7 +6278,7 @@ impl<M: TextEngine> State<M> {
         )
     }
 
-    /// Delivers the pending `onMouseMove`s: to the Rust components whose
+    /// Delivers the pending `onMouseMove`s and `onFileDragOver`s: to the Rust components whose
     /// parts they are on, the others to JS.
     fn dispatch_mouse_moves(&mut self, script: Option<&Script>) {
         if self.mouse_moves.is_empty() {
@@ -6287,15 +6288,12 @@ impl<M: TextEngine> State<M> {
         // Drained in place, its capacity kept for the next frame's moves:
         // only input (`handle`) queues one, never their listeners.
         let mut moves = std::mem::take(&mut self.mouse_moves);
-        for (id, payload) in moves.drain(..) {
-            if self
-                .core
-                .component_event(id, EventKind::MouseMove, &payload)
-            {
+        for (id, event, payload) in moves.drain(..) {
+            if self.core.component_event(id, event, &payload) {
                 continue;
             }
             if let Some(script) = script {
-                script.dispatch_event(id, EventKind::MouseMove, &payload);
+                script.dispatch_event(id, event, &payload);
             }
         }
         self.mouse_moves = moves;
@@ -7263,15 +7261,18 @@ fn handle_in_app_points<M: TextEngine>(
             if state.trace {
                 log::info!(target: "nsh::perf", "event {event:?} on view {id}");
             }
-            // Mouse moves wait for the frame, the latest per view; any other
+            // Mouse moves (a file drag's too) wait for the frame, the latest per view; any other
             // event comes after the moves before it (a view hears where the
             // mouse went before it hears it leave). A drag on the desktops
             // also sends a touch move with each mouse move: that is the same
             // motion, not an event after it.
-            if event == EventKind::MouseMove {
-                match state.mouse_moves.iter_mut().find(|(v, _)| *v == id) {
-                    Some((_, pending)) => *pending = payload,
-                    None => state.mouse_moves.push((id, payload)),
+            if matches!(event, EventKind::MouseMove | EventKind::FileDragOver) {
+                let same = |(view, kind, _): &&mut (NodeId, EventKind, EventPayload)| {
+                    *view == id && *kind == event
+                };
+                match state.mouse_moves.iter_mut().find(same) {
+                    Some((_, _, pending)) => *pending = payload,
+                    None => state.mouse_moves.push((id, event, payload)),
                 }
                 return true;
             }

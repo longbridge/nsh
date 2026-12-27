@@ -997,6 +997,20 @@ pub fn hover_changes<'a, V: PartialEq>(
     )
 }
 
+/// Whether a file drag at `now` says anything after `last`, where its
+/// destination last heard it is, and keeps it as the last: systems repeat a
+/// drag's updates while it rests, and `onFileDragOver` tells moves and
+/// modifier key changes only. The button let go is the drop's to tell.
+pub fn file_drag_moved(
+    last: &std::cell::Cell<Option<crate::MouseEvent>>,
+    now: crate::MouseEvent,
+) -> bool {
+    last.replace(Some(now)).is_none_or(|last| {
+        (last.position, last.page_position, last.modifiers)
+            != (now.position, now.page_position, now.modifiers)
+    })
+}
+
 // --- Hit testing --------------------------------------------------------------------
 
 /// Whether the core lays out the children of a view of `kind`, so that
@@ -2989,6 +3003,28 @@ mod tests {
         );
         assert_eq!(tap_feedback_delay(Duration::ZERO, true, false), None);
         assert_eq!(tap_feedback_delay(Duration::ZERO, false, true), None);
+    }
+
+    #[test]
+    fn a_resting_file_drag_says_only_its_key_changes() {
+        let at = |x: f32, shift, button| {
+            let position = point(Points(x), Points(2.0));
+            let modifiers = crate::keymap::Modifiers {
+                shift,
+                ..Default::default()
+            };
+            crate::MouseEvent::new(position, position, modifiers, button)
+        };
+        let left = Some(crate::MouseButton::Left);
+        let last = std::cell::Cell::new(None);
+        assert!(file_drag_moved(&last, at(1.0, false, left)));
+        assert!(!file_drag_moved(&last, at(1.0, false, left)));
+        assert!(file_drag_moved(&last, at(1.0, true, left)));
+        // Let go where it rests: the drop's to tell.
+        assert!(!file_drag_moved(&last, at(1.0, true, None)));
+        assert!(file_drag_moved(&last, at(3.0, true, left)));
+        last.set(None);
+        assert!(file_drag_moved(&last, at(3.0, true, left)));
     }
 
     #[test]

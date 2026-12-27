@@ -79,6 +79,8 @@ const MODALITY_KEYS_SKIPPED = new Set(["Shift", "Control", "Alt", "AltGraph", "M
  * browsers decide `:focus-visible`, it leaves the input modality as it is. */
 const modalityShortcut = (e) =>
   (e.metaKey || e.ctrlKey || e.altKey) && !e.getModifierState?.("AltGraph");
+/** The `Modifiers` of a mouse, wheel or drag event `e`. */
+const modifierKeys = (e) => ({ control: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey, platform: !!e.metaKey });
 const PRESS_EVENTS = ["onPress", "onLongPress", "onPressIn", "onPressOut"];
 /** A view listening to one of these receives files dragged in from the system. */
 const FILE_DROP_EVENTS = ["onFileDrop", "onFileDragEnter", "onFileDragLeave"];
@@ -5981,7 +5983,7 @@ class Player {
     return {
       position: { x: position[0], y: position[1] },
       pagePosition: { x: pageX, y: pageY },
-      modifiers: { control: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey, platform: !!e.metaKey },
+      modifiers: modifierKeys(e),
       pressedButton: held ? held[1] : null,
       pointerType: e.pointerType === "pen" ? "pen" : "mouse",
       pressure: e.pressure ?? (held ? 0.5 : 0),
@@ -14978,7 +14980,7 @@ class Player {
     const releaseChain = this.ancestors(releaseView);
     const startIdx = releaseChain.findIndex((el) => this.isLiveAuxView(el) && entry.chain.includes(el));
     if (startIdx < 0) return;
-    const modifiers = { control: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey, platform: !!e.metaKey };
+    const modifiers = modifierKeys(e);
     const [pageX, pageY] = this.point(e);
     for (let i = startIdx; i < releaseChain.length; i++) {
       const el = releaseChain[i];
@@ -16755,8 +16757,8 @@ class Player {
   }
 
   /**
-   * Files and web links dragged in (`onFileDragEnter`, `onFileDragLeave`,
-   * `onFileDrop`): the nearest view up from the one under the pointer that
+   * Files and web links dragged in (`onFileDragEnter`, `onFileDragOver`,
+   * `onFileDragLeave`, `onFileDrop`): the nearest view up from the one under the pointer that
    * listens takes the drag. Only there is the browser's default (opening
    * the file or link) cancelled; elsewhere the page behaves as without NSH.
    * Only `Files` and `text/uri-list` drags count; plain text drags are left
@@ -16774,11 +16776,15 @@ class Player {
     };
     let current = null;
     let leaveTimer = 0;
+    // What `current` last heard of where the drag is: browsers repeat
+    // `dragover` while it rests.
+    let over = "";
     const leave = () => {
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       const old = current;
       current = null;
+      over = "";
       if (old?._events.has("onFileDragLeave")) this.event(old._id, "onFileDragLeave");
     };
     const track = (e) => {
@@ -16798,6 +16804,14 @@ class Player {
       if (el?._events.has("onFileDrop")) {
         e.preventDefault();
         e.dataTransfer.dropEffect = "copy";
+        if (el._events.has("onFileDragOver")) {
+          const payload = this.mouseEvent(el, e, true);
+          const now = JSON.stringify(payload);
+          if (now !== over) {
+            over = now;
+            this.event(el._id, "onFileDragOver", payload);
+          }
+        }
       }
     };
     root.addEventListener("dragenter", track);
@@ -16816,9 +16830,11 @@ class Player {
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       current = null;
+      over = "";
       if (target && (target !== el || !el?._events.has("onFileDrop")) && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
       if (!el?._events.has("onFileDrop")) return;
       e.preventDefault();
+      const modifiers = modifierKeys(e);
       if (!hasFiles(e)) {
         // Hover acceptance of `text/uri-list` is provisional because browsers
         // hide drag data until drop; if no acceptable link survives Rust's
@@ -16833,7 +16849,7 @@ class Player {
           return;
         }
         const [x, y] = this.point(e);
-        this.fileDrop(el, 1, entered ? { mimeTypes: [], x, y, files: [], links, entered: true } : { mimeTypes: [], x, y, files: [], links }, []);
+        this.fileDrop(el, 1, entered ? { mimeTypes: [], x, y, modifiers, files: [], links, entered: true } : { mimeTypes: [], x, y, modifiers, files: [], links }, []);
         return;
       }
       // The items are only readable in this handler: keep the `File`s now.
@@ -16870,7 +16886,7 @@ class Player {
           if (b) parts.push(b);
         });
         buffers.length = 0;
-        this.fileDrop(el, 1, { mimeTypes, x, y, files: meta }, parts);
+        this.fileDrop(el, 1, { mimeTypes, x, y, modifiers, files: meta }, parts);
       });
     });
   }
