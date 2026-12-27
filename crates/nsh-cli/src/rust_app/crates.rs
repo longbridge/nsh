@@ -2387,14 +2387,6 @@ pub(super) fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
     result
 }
 
-/// Whether the lock of the generated `workspace` is still the one
-/// [`seed_lock`] copied: Cargo adds the workspace's own packages to it the
-/// first time it resolves it.
-pub(super) fn lock_is_the_apps(workspace: &Path) -> bool {
-    fs::read_to_string(workspace.join("Cargo.lock"))
-        .is_ok_and(|lock| !lock.contains("name = \"nsh-app-"))
-}
-
 /// Resolve `workspace` without its lock when Cargo cannot with it, for a
 /// lock [`seed_lock`] copied from the app's: one of nsh's crates asks for
 /// another version of a crate than the app pins. The build then takes the

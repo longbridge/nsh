@@ -255,11 +255,33 @@ fn a_seeded_lock_cargo_cannot_resolve_is_not_used() {
     // The version the app pins goes with nsh.
     assert_eq!(settled(nsh("same", "1.5")), pinned);
     // Nsh asks for a newer one: the workspace is resolved without the lock.
-    let resolved = settled(nsh("newer", "~1.5.2"));
+    let newer = nsh("newer", "~1.5.2");
+    let resolved = settled(newer.clone());
     assert!(resolved.contains("version = \"1.5.2\""), "{resolved}");
     assert!(!resolved.contains("version = \"1.5.1\""), "{resolved}");
     // No version there is meets nsh: the lock is not what is wrong.
     assert_eq!(settled(nsh("missing", "~1.6")), pinned);
+
+    // A build settles the lock of an app whose own package has the prefix of
+    // the generated ones, as `nsh init` names it, until Cargo resolved it.
+    let package = "nsh-app-123-my-app";
+    write_crate(&app.join("ext"), package, "", "user = \"1\"\n");
+    let mut built = self::app(&app, &[(package, app.join("ext"))], None);
+    built.workspace = workspace.clone();
+    built.nsh = Nsh::Git {
+        checkout: dir.join("newer"),
+        url: super::NSH_REPOSITORY.to_owned(),
+        rev: None,
+    };
+    let deps = format!(
+        "{package} = {{ path = \"../ext\" }}\nkit = {{ git = \"{newer}\" }}\n\n[workspace]\n"
+    );
+    write_crate(&workspace, &built.bin("describe"), "", &deps);
+    fs::write(&lock, pinned.replace("\"ext\"", &format!("\"{package}\""))).unwrap();
+    built.share_nsh(&workspace).unwrap();
+    let resolved = fs::read_to_string(&lock).unwrap();
+    assert!(resolved.contains("version = \"1.5.2\""), "{resolved}");
+    assert!(!built.lock_is_the_apps(&workspace), "{resolved}");
     fs::remove_dir_all(dir).unwrap();
 }
 

@@ -260,7 +260,7 @@ incremental = false
             // From Git it does not, and every later build would fail with
             // such a lock.
             if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. })
-                && lock_is_the_apps(ws)
+                && self.lock_is_the_apps(ws)
                 && settle_lock(ws)?
             {
                 left = crate::nsh_lock::follow_patches(ws, &names());
@@ -276,6 +276,18 @@ incremental = false
     /// crates.io, are linked: the app's own crates or its nshm.
     fn links_others(&self) -> bool {
         !self.modules.is_empty() || self.crates.iter().any(|c| !c.is_nsh())
+    }
+
+    /// Whether the lock of the generated workspace `ws` is still the one
+    /// [`seed_lock`] copied: Cargo adds the workspace's own packages to it
+    /// the first time it resolves it. One of them is looked for by its whole
+    /// name, as `nsh init` names an app's own package `nsh-app-…` too. Only
+    /// the main workspace has such a copy, not GPUI's or the terminal's.
+    pub(super) fn lock_is_the_apps(&self, ws: &Path) -> bool {
+        let own = format!("name = {:?}", self.bin("describe"));
+        ws == self.workspace
+            && fs::read_to_string(ws.join("Cargo.lock"))
+                .is_ok_and(|lock| !lock.lines().any(|line| line == own))
     }
 
     /// Whether the workspace sends crates.io's nsh to a nightly's commit:
