@@ -80,7 +80,8 @@ const loadFont = (font) => {
 // The app's translations, a file per language (`app.locales`): the one it
 // shows in is there before it starts, another one is fetched when the app
 // first shows in it. The language `setLocale` chose is remembered, as the next
-// visit starts with it; before that it is the browser's.
+// visit starts with it, while the browser's languages stay the same: the app
+// may have chosen it from them. Otherwise it is the browser's.
 const localeKey = `nsh-locale:${app.id}`;
 const tables = {};
 const loadLocale = async (tag) => (tables[tag] = await (await get(app.locales[tag])).json());
@@ -89,7 +90,10 @@ function firstLocale() {
     for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (app.locales[tag]) return tag;
   };
   let chosen = null;
-  try { chosen = localStorage.getItem(localeKey); } catch { /* Storage is off. */ }
+  try {
+    const [tag, languages] = (localStorage.getItem(localeKey) ?? "").split(" ");
+    if (languages === String(navigator.languages)) chosen = tag;
+  } catch { /* Storage is off. */ }
   for (const tag of [chosen, ...navigator.languages]) {
     if (!tag) continue;
     let found = has(tag);
@@ -105,7 +109,7 @@ const locales = app.locales && {
   chosen: (tag) => {
     try {
       if (tag === null) localStorage.removeItem(localeKey);
-      else localStorage.setItem(localeKey, tag);
+      else localStorage.setItem(localeKey, `${tag} ${navigator.languages}`);
     } catch { /* Storage is off: the next visit starts with the browser's. */ }
   },
 };

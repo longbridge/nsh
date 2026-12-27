@@ -251,7 +251,7 @@ build to the same file) and takes `nsh.js` from the crate.
 - **Translations** ship apart from the bundle: `BundleOptions::translations_apart` leaves `virtual:nsh-i18n` the
   languages only (`{"locales": [...]}`; the browser's `Intl` needs no language data), and `web::publish_locales`
   writes a file per language with the texts it falls back to merged in. `start.js` fetches one of them with the
-  runtime, the language `setLocale` last chose (`localStorage` `nsh-locale:<id>`) or else the browser's, and hands
+  runtime, the language `setLocale` last chose (`localStorage` `nsh-locale:<id>`, while the browser's languages are the same) or else the browser's, and hands
   the tables to the player (`options.locales`); `browser/i18n.js` asks for another language's when `t` or
   `setLocale` first needs it and shows the previous language's texts until they are there. `nsh run` keeps them in
   the bundle.
