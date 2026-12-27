@@ -351,6 +351,10 @@ pub struct Bundle {
     /// Path to a sibling `bundle.js.map` recorded by [`Bundle::read_trusted`]
     /// and read lazily only if stack trace symbolication needs it.
     pub(crate) source_map_path: Option<std::path::PathBuf>,
+    /// The file [`Bundle::read_trusted`] read the code from, which
+    /// [`updates::Launcher`] reads again.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    pub(crate) path: Option<std::path::PathBuf>,
     /// What the code may do.
     pub policy: Policy,
     /// What relative request URLs resolve against (the page's URL on the
@@ -412,6 +416,12 @@ pub struct Bundle {
     /// ([`host_profile()`]) runs none of its code and reports why.
     #[cfg(feature = "js-core")]
     pub(crate) requirements: Option<Arc<nsh_package::Requirements>>,
+    /// What launches the app again ([`Bundle::launcher`]).
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    pub(crate) launcher: Option<Arc<updates::Launcher>>,
+    /// What runs the app's launcher in this bundle's place
+    /// ([`Bundle::with_relaunch`]).
+    relaunch: Option<Relaunch>,
     #[cfg(feature = "js-core")]
     coverage: Option<CoverageSink>,
 }
@@ -506,7 +516,7 @@ pub const TRIAL_PERIOD: Duration = Duration::from_secs(10);
 /// A run on trial ([`Bundle::trial`]): the engine tells it once whether
 /// the app is healthy or failed (later calls are its to ignore). A crash
 /// of the process tells it nothing, nor does an engine or a main thread
-/// that hangs.
+/// that hangs, nor an engine that stops by cutting a script off.
 pub trait Trial: Send + Sync + std::fmt::Debug + 'static {
     /// The app ran [`TRIAL_PERIOD`] past its first frame, or its engine
     /// stopped after the first frame, without a fatal error. Past the
@@ -605,6 +615,16 @@ impl Policy {
     }
 }
 
+/// [`Bundle::with_relaunch`].
+#[derive(Clone)]
+struct Relaunch(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Relaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Relaunch")
+    }
+}
+
 /// The code of a bundle.
 #[derive(Debug, Clone)]
 pub enum BundleCode {
@@ -635,6 +655,8 @@ impl Bundle {
             code: BundleCode::Bytecode(bytes),
             source_map: None,
             source_map_path: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
             policy: Policy::default(),
@@ -654,6 +676,9 @@ impl Bundle {
             unloaded_extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             requirements: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            launcher: None,
+            relaunch: None,
         }
     }
 
@@ -663,6 +688,8 @@ impl Bundle {
             code: BundleCode::Source(code),
             source_map: None,
             source_map_path: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
             policy: Policy::default(),
@@ -682,6 +709,9 @@ impl Bundle {
             unloaded_extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             requirements: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            launcher: None,
+            relaunch: None,
         }
     }
 
@@ -769,6 +799,32 @@ impl Bundle {
     pub fn with_base_url(mut self, url: impl Into<Arc<str>>) -> Self {
         self.base_url = Some(url.into());
         self
+    }
+
+    /// How the platform's view runs its launcher again in this app's place,
+    /// for a platform whose apps cannot start themselves again (iOS,
+    /// Android): called on the main thread for `restartToPackage`, it stops
+    /// this app's engine first and then picks what runs, as the updates of a
+    /// running app are its engine's. Not called while another engine of this
+    /// process runs from the same updates. Without it a downloaded package
+    /// runs from the app's next start.
+    #[doc(hidden)]
+    pub fn with_relaunch(mut self, relaunch: impl Fn() + Send + Sync + 'static) -> Self {
+        self.relaunch = Some(Relaunch(Arc::new(move || {
+            relaunch();
+            true
+        })));
+        self
+    }
+
+    /// What picked this bundle ([`updates::launch`]), to pick again in the
+    /// same process, its paths resolved now: for the platform's view as it
+    /// loads the bundle. `None` when the app takes no updates or its shipped
+    /// bundle came from no file.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[doc(hidden)]
+    pub fn launcher(&self) -> Option<updates::Launcher> {
+        self.launcher.as_ref()?.resolved()
     }
 
     /// Replaces the policy.
@@ -869,6 +925,10 @@ impl Bundle {
         bundle.system_paths.plugin_dir = nsh_core::access::canonicalize(path)?
             .parent()
             .map(std::path::Path::to_path_buf);
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        {
+            bundle.path = Some(path.to_owned());
+        }
         Ok(bundle)
     }
 }
@@ -1272,6 +1332,8 @@ struct UpdaterOverNetwork {
     config: Option<Arc<[u8]>>,
     /// [`Bundle::package`].
     running: Option<Arc<PackageInfo>>,
+    /// [`Bundle::with_relaunch`].
+    relaunch: Option<Relaunch>,
     /// The run's extensions ([`ExtensionStates`]).
     extensions: ExtensionStates,
     /// [`Bundle::policy`]: what an extension may declare at most.
@@ -1346,6 +1408,7 @@ impl UpdaterOverNetwork {
             assets,
             config: bundle.updater_config.clone(),
             running: bundle.package.clone(),
+            relaunch: bundle.relaunch.clone(),
             extensions,
             policy: Some(bundle.policy.clone()),
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -1365,6 +1428,7 @@ impl UpdaterOverNetwork {
             assets: Some(assets?),
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             // A Rust app takes no packages of its code.
@@ -1412,6 +1476,10 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
 
     fn runs_packages(&self) -> bool {
         cfg!(all(feature = "js-core", not(target_arch = "wasm32")))
+    }
+
+    fn relaunch(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        self.relaunch.as_ref().map(|relaunch| relaunch.0.clone())
     }
 
     #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -2159,6 +2227,24 @@ fn data_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
             .as_ref()
             .map(|root| root.join(app_dir_name(config.app.app_id())))
     })
+}
+
+/// Counts the engine of `config` among those that run from its app's
+/// updates, and has the app launched again in its place only while it is the
+/// one ([`Bundle::with_relaunch`]).
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
+    let updates = data_dir(config)?.join(updates::DIR);
+    let App::Js(bundle) = &mut config.app else {
+        return None;
+    };
+    if let Some(Relaunch(relaunch)) = bundle.relaunch.take() {
+        let updates = updates.clone();
+        bundle.relaunch = Some(Relaunch(Arc::new(move || {
+            !updates::shared(&updates) && relaunch()
+        })));
+    }
+    Some(updates::Running::from(updates))
 }
 
 /// The context for Rust code, with the app's native directories resolved
@@ -3083,7 +3169,8 @@ pub struct Engine {
     /// Interrupts running JS when the engine stops.
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// The app has quit listeners (`on_app_quit`, `Application.on("quit")`):
-    /// a drop gives them [`QUIT_TIMEOUT`] before interrupting JS.
+    /// a drop gives them [`QUIT_TIMEOUT`] before interrupting JS. So it does
+    /// for a run on trial, which does not pass with a script cut off.
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
     /// The app's disk cache of downloaded images.
     image_cache: Option<nsh_core::image::DiskCache>,
@@ -3107,7 +3194,7 @@ impl Engine {
     /// starts: what it sends (a theme, the environment) is applied before
     /// the first frame.
     pub fn start_with<M, F, S>(
-        config: EngineConfig,
+        #[cfg_attr(not(feature = "js-core"), allow(unused_mut))] mut config: EngineConfig,
         make_text_engine: F,
         sink: S,
         setup: impl FnOnce(&EngineControl),
@@ -3133,7 +3220,8 @@ impl Engine {
         let engine_tx = tx.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let engine_stop = stop.clone();
-        let quit_listeners = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let on_trial = matches!(&config.app, App::Js(bundle) if bundle.trial.is_some());
+        let quit_listeners = Arc::new(std::sync::atomic::AtomicBool::new(on_trial));
         let engine_quit_listeners = quit_listeners.clone();
         let engine_culls = culls.clone();
         let host = config.host.clone();
@@ -3142,12 +3230,17 @@ impl Engine {
         // panic is caught, so it must not be read from the thread-local
         // context `run` drops while unwinding.
         let on_lost = config.context.get::<OnEnginePanic>();
+        #[cfg(feature = "js-core")]
+        let running = runs_from_updates(&mut config);
         let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_panicked = panicked.clone();
         let thread = std::thread::Builder::new()
             .name("nsh-engine".into())
             .stack_size(ENGINE_STACK_SIZE)
             .spawn(move || {
+                // Until the thread ends.
+                #[cfg(feature = "js-core")]
+                let _running = running;
                 let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run(
                         config,
@@ -3341,13 +3434,17 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     driver.sync_quit_listeners();
     drive(&mut driver, &rx);
     driver.quit(&rx);
-    // Stopped on purpose (a crash never gets here): a trial is over.
-    if let Some(trial) = &driver.trial {
-        trial.healthy();
-    }
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
-    for trial in driver.active_extension_trials.values() {
-        trial.healthy();
+    // Stopped on purpose (a crash never gets here): a trial is over. Not
+    // when the stop had to cut a script off, which may hang: the package
+    // stays on trial and the next launch goes back, as after a crash.
+    if !driver.script.as_ref().is_some_and(Script::cut_off) {
+        if let Some(trial) = &driver.trial {
+            trial.healthy();
+        }
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        for trial in driver.active_extension_trials.values() {
+            trial.healthy();
+        }
     }
     with_autorelease_pool(|| drop(driver));
 }
@@ -3736,7 +3833,8 @@ struct Driver<M: TextEngine + 'static> {
     /// and that should be accepted on clean shutdown if not yet promoted.
     #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
     active_extension_trials: std::collections::HashMap<String, Arc<updates::ExtensionTrial>>,
-    /// Tells the dropping [`Engine`] whether the app has quit listeners.
+    /// Tells the dropping [`Engine`] whether the app has quit listeners, or
+    /// is on a trial.
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
     /// [`EngineControl::culls`].
     culls: Arc<std::sync::atomic::AtomicBool>,
@@ -5120,10 +5218,17 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.check_stopped();
     }
 
-    /// Tells the [`Engine`] whether the app has quit listeners now.
+    /// Tells the [`Engine`] whether the app has quit listeners now, or is
+    /// on a trial.
     fn sync_quit_listeners(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let on_trial = self.trial.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let on_trial = false;
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        let on_trial = on_trial || !self.active_extension_trials.is_empty();
         self.quit_listeners.store(
-            self.state.core.has_quit_listeners(),
+            on_trial || self.state.core.has_quit_listeners(),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -8605,6 +8710,7 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -8691,6 +8797,7 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -8965,6 +9072,7 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]

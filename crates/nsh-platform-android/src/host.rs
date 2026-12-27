@@ -220,6 +220,24 @@ impl Host {
         Ok(())
     }
 
+    /// Stops the running app, if one runs, and returns the generation of
+    /// the next one's web views.
+    pub(crate) fn stop(&self) -> u64 {
+        *self.answers.lock().expect("answers") = None;
+        let (old, web_generation) = {
+            let mut engine = self.engine.lock().expect("engine");
+            let generation = self.web_generation.fetch_add(1, Ordering::Relaxed) + 1;
+            (engine.take(), generation)
+        };
+        if let Some(old) = old {
+            drop(old);
+            // No `Delete` follows for its views: its native components
+            // are told here (`NshComponent.destroy`).
+            self.app_stopped();
+        }
+        web_generation
+    }
+
     /// Runs `app`, replacing the running app.
     pub(crate) fn load(self: &Arc<Self>, app: impl Into<App>) {
         let mut app = app.into();
@@ -235,18 +253,7 @@ impl Host {
             return;
         }
         // Stop the old engine first: its batches must not reach the new app.
-        *self.answers.lock().expect("answers") = None;
-        let (old, web_generation) = {
-            let mut engine = self.engine.lock().expect("engine");
-            let generation = self.web_generation.fetch_add(1, Ordering::Relaxed) + 1;
-            (engine.take(), generation)
-        };
-        if let Some(old) = old {
-            drop(old);
-            // No `Delete` follows for its views: its native components
-            // are told here (`NshComponent.destroy`).
-            self.app_stopped();
-        }
+        let web_generation = self.stop();
         *self.animation_queue.lock().expect("queue") = VecDeque::new();
         self.keymap
             .lock()
@@ -382,6 +389,22 @@ impl Host {
             }
             None => false,
         }
+    }
+
+    /// Has the view launch the app in `dir` of the APK's assets again
+    /// (`NshView.relaunch`, UI thread).
+    #[cfg(feature = "js")]
+    fn relaunch(&self, dir: &str) {
+        with_env(|env| {
+            let dir = env.new_string(dir)?;
+            env.call_method(
+                self.view.as_obj(),
+                "relaunch",
+                "(Ljava/lang/String;)V",
+                &[(&dir).into()],
+            )
+            .map(drop)
+        });
     }
 
     /// Tells Java the running app stopped for another one.
@@ -1510,6 +1533,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     app: JString<'_>,
     updater: JString<'_>,
     extensions: JString<'_>,
+    dir: JString<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1552,13 +1576,26 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     // it downloaded instead, and its extensions beside either.
     #[cfg(feature = "js")]
     if bytecode != 0 && !updater.is_null() {
+        // The updates are the running app's until its engine stops: its
+        // trial ends with it, and its package's files may go.
+        host.stop();
         if let Some(run) = crate::package::downloaded(&mut env, host, &mut bundle, &updater) {
             bundle = run;
         }
         crate::package::extensions(&mut env, host, &mut bundle, &extensions);
+        // `restartToPackage`: the view reads the APK's bundle again and
+        // comes back here. The engine has this, and the host the engine.
+        if let Ok(dir) = env.get_string(&dir).map(String::from) {
+            let view = Arc::downgrade(host);
+            bundle = bundle.with_relaunch(move || {
+                if let Some(host) = view.upgrade() {
+                    host.relaunch(&dir);
+                }
+            });
+        }
     }
     #[cfg(not(feature = "js"))]
-    let _ = (updater, extensions);
+    let _ = (updater, extensions, dir);
     host.load(bundle);
 }
 
