@@ -1016,6 +1016,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.detached_children = false;
+        self.forget_child_order(parent);
+        let node = &mut self.nodes[parent as usize];
         let layout = node.layout;
         let mut children = std::mem::take(&mut node.children);
         let mut kept = 0u32;
@@ -1206,6 +1208,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
+        self.forget_child_order(key);
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.font_sized_readers -= usize::from(node.rare().canvas_font_size.is_some());

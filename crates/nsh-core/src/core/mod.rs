@@ -2203,6 +2203,9 @@ pub struct Core<M: TextEngine> {
     /// What a view with everything selected last reported
     /// (`selection_ends.rs`).
     whole_selection: Option<selection_ends::WholeSelection>,
+    /// How the children of long parents a selection reached are listed
+    /// (`selection_ends.rs`).
+    child_orders: std::cell::RefCell<selection_ends::ChildOrders>,
     /// Raised when any node's intrinsic reclaimability changes without a
     /// `cull_epoch` bump (hover/press/focus state or overlay creation).
     reclaim_epoch: u64,

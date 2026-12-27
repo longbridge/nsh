@@ -193,16 +193,16 @@ impl<M: TextEngine> Core<M> {
             self.walk_shown(around, visit);
             return;
         };
-        let children = &self.nodes[around as usize].children;
-        let place = |key| children.iter().position(|&c| c == key);
+        let order = self.child_order(around);
+        let listed = order.of(&self.nodes[around as usize].children);
+        let place = |key| listed.iter().position(|&c| c == key);
         let (Some(at_a), Some(at_f)) = (place(a), place(f)) else {
+            self.walk_shown(around, visit);
             return;
         };
-        let (low, high) = (at_a.min(at_f), at_a.max(at_f));
-        let order = self.child_order(around);
         let between = match order {
-            ChildOrder::Unknown => &children[..],
-            _ => &children[low + 1..high],
+            ChildOrder::Unknown => listed,
+            _ => &listed[at_a.min(at_f) + 1..at_a.max(at_f)],
         };
         for &child in between {
             if child != a && child != f && self.walk_shown(child, visit) {
@@ -210,8 +210,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // Beside each end, what comes after the first and before the last.
-        let anchor_first = (at_a < at_f) != (order == ChildOrder::Reversed);
-        for (path, after) in [(&anchor, anchor_first), (&focus, !anchor_first)] {
+        for (path, after) in [(&anchor, at_a < at_f), (&focus, at_f < at_a)] {
             for level in shared..path.len() {
                 let Some(&inner) = path.get(level + 1) else {
                     if self.walk_shown(path[level], visit) {
@@ -219,18 +218,16 @@ impl<M: TextEngine> Core<M> {
                     }
                     break;
                 };
-                let node = &self.nodes[path[level] as usize];
-                let Some(at) = node.children.iter().position(|&c| c == inner) else {
-                    return;
-                };
                 let inside = match order {
                     ChildOrder::Unknown => ChildOrder::Unknown,
                     _ => self.child_order(path[level]),
                 };
-                let beside = match inside {
-                    ChildOrder::Unknown => &node.children[..],
-                    _ if after != (inside == ChildOrder::Reversed) => &node.children[at + 1..],
-                    _ => &node.children[..at],
+                let listed = inside.of(&self.nodes[path[level] as usize].children);
+                let at = listed.iter().position(|&c| c == inner);
+                let beside = match (&inside, at) {
+                    (ChildOrder::Unknown, _) | (_, None) => listed,
+                    (_, Some(at)) if after => &listed[at + 1..],
+                    (_, Some(at)) => &listed[..at],
                 };
                 for &child in beside {
                     if child != inner && self.walk_shown(child, visit) {
@@ -278,8 +275,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// How the texts in the children of `key` are listed
-    /// ([`crate::selection::reading_order`]), as far as their frames tell
-    /// without looking for the texts in them.
+    /// ([`crate::selection::reading_order`]). Each report of a drag and each
+    /// copy asks: what was found of a long parent is kept
+    /// ([`Core::selected_texts_changed`] drops it).
     fn child_order(&self, key: Key) -> ChildOrder {
         let node = &self.nodes[key as usize];
         // Cells are among a list's children in no order.
@@ -293,44 +291,152 @@ impl<M: TextEngine> Core<M> {
         {
             return ChildOrder::Mount;
         }
-        let tree = Nodes(self);
-        let shown = node.children.iter().filter(|&&key| {
-            let child = &self.nodes[key as usize];
-            // What is placed behind the others (a background) says nothing
-            // unless it has a text.
-            let placed = |layout| self.layout.style(layout).position == taffy::Position::Absolute;
-            !child.is_overlay()
-                && !child.kind.is_root()
-                && !tree.hidden(&key)
-                && (!child.layout.is_some_and(placed)
-                    || self.walk_shown(key, &mut |key| {
-                        let node = &self.nodes[key as usize];
-                        node.kind == Kind::Text || node.placeholder
-                    }))
-        });
-        let mut previous: Option<(Points, Points)> = None;
+        if node.children.len() < KEPT_ORDER_MIN {
+            return self.find_child_order(key);
+        }
+        let orders = self.child_orders.borrow();
+        if let Some((_, order)) = orders.kept.iter().find(|(k, _)| *k == key) {
+            #[cfg(all(test, debug_assertions))]
+            assert_eq!(*order, self.find_child_order(key), "a stale order");
+            return order.clone();
+        }
+        drop(orders);
+        let order = self.find_child_order(key);
+        let mut orders = self.child_orders.borrow_mut();
+        if orders.kept.len() == KEPT_ORDERS_MAX {
+            orders.kept.remove(0);
+        }
+        orders.kept.push((key, order.clone()));
+        orders.spared = 0;
+        order
+    }
+
+    /// [`Core::child_order`], looked up anew.
+    fn find_child_order(&self, key: Key) -> ChildOrder {
+        let children = &self.nodes[key as usize].children;
+        // One pair that shares a row settles it. A label placed above a
+        // long column is mostly mounted first or last.
+        if let [first, second, .., before, last] = children[..]
+            && children.len() >= KEPT_ORDER_MIN
+        {
+            for (a, b) in [(first, second), (first, last), (before, last)] {
+                let [Some(x), Some(y)] = [a, b].map(|key| self.place_of(key, 0)) else {
+                    continue;
+                };
+                if x.shares_row(&y) && [a, b].iter().all(|&key| self.holds(key) == Holds::Text) {
+                    return ChildOrder::Mount;
+                }
+            }
+        }
+        // Down or up the parent, whatever is in them.
         let (mut down, mut up) = (true, true);
-        // What all of them share of a row.
-        let (mut top, mut bottom) = (f32::NEG_INFINITY, f32::INFINITY);
-        for &child in shown {
+        let mut last: Option<(Points, Points)> = None;
+        for &child in children {
             let frame = self.nodes[child as usize].frame;
             let at = (frame.top(), frame.bottom());
-            if let Some(previous) = previous {
-                // Two that overlap are listed as mounted, and so are two
-                // with the same top.
-                down &= previous.0 <= at.0 && previous.1 <= at.1;
-                up &= at.1 <= previous.0 && at.0 < previous.0;
+            if let Some(last) = last {
+                down &= last.0 <= at.0 && last.1 <= at.1;
+                up &= at.1 <= last.0 && at.0 < last.0;
             }
-            (top, bottom) = (top.max(at.0.0), bottom.min(at.1.0));
-            previous = Some(at);
+            if !down && !up {
+                break;
+            }
+            last = Some(at);
         }
-        if down || top < bottom {
-            ChildOrder::Mount
-        } else if up {
-            ChildOrder::Reversed
-        } else {
+        if down {
+            return ChildOrder::Mount;
+        }
+        if up {
+            return ChildOrder::Sorted(children.iter().rev().copied().collect());
+        }
+        // By their tops: two texts that share a row leave all as mounted,
+        // and what has no text does not count.
+        let placed = children.iter().enumerate();
+        let mut placed: Vec<_> = placed
+            .filter_map(|(index, &key)| self.place_of(key, index))
+            .collect();
+        if !placed.iter().all(|p| p.top <= p.bottom) {
+            return ChildOrder::Unknown;
+        }
+        placed.sort_by(|a, b| {
+            let tops = a.top.partial_cmp(&b.top);
+            tops.unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut unsure = false;
+        // Of those that stay no two share a row, so only the lowest may
+        // share one with the next.
+        let mut stay: Vec<Placed> = Vec::with_capacity(placed.len());
+        let mut lowest: Option<(usize, Holds)> = None;
+        for next in placed {
+            let shared = lowest.filter(|&(at, _)| stay[at].shares_row(&next));
+            let mut holds = Holds::Unasked;
+            if let Some((at, mut before)) = shared {
+                if before == Holds::Unasked {
+                    before = self.holds(stay[at].key);
+                }
+                holds = self.holds(next.key);
+                match (before, holds) {
+                    (Holds::Text, Holds::Text) => return ChildOrder::Mount,
+                    (_, Holds::Nothing) => {
+                        lowest = Some((at, before));
+                        continue;
+                    }
+                    (Holds::Nothing, _) => {}
+                    // A row that is not rendered yet: its texts will tell.
+                    _ => {
+                        unsure = true;
+                        if before == Holds::Text {
+                            lowest = Some((at, before));
+                            continue;
+                        }
+                    }
+                }
+                stay[at].key = NO_KEY;
+                lowest = None;
+            }
+            if lowest.is_none_or(|(at, _)| stay[at].bottom <= next.bottom) {
+                lowest = Some((stay.len(), holds));
+            }
+            stay.push(next);
+        }
+        stay.retain(|p| p.key != NO_KEY);
+        if unsure {
             ChildOrder::Unknown
+        } else if stay.is_sorted_by_key(|p| p.index) {
+            ChildOrder::Mount
+        } else {
+            ChildOrder::Sorted(stay.iter().map(|p| p.key).collect())
         }
+    }
+
+    /// Where child `key` is in its parent, when its texts are listed there.
+    fn place_of(&self, key: Key, index: usize) -> Option<Placed> {
+        let node = &self.nodes[key as usize];
+        let shown = !node.is_overlay()
+            && !node.kind.is_root()
+            && (node.placeholder || !Nodes(self).hidden(&key));
+        shown.then(|| Placed {
+            top: node.frame.top(),
+            bottom: node.frame.bottom(),
+            index,
+            key,
+        })
+    }
+
+    /// What a selection may take of `root`.
+    fn holds(&self, root: Key) -> Holds {
+        let mut holds = Holds::Nothing;
+        self.walk_shown(root, &mut |key| {
+            if self.nodes[key as usize].placeholder {
+                holds = Holds::Row;
+            } else if let Some((text, _)) = Nodes(self).text(&key)
+                && text.selectable != Some(false)
+            {
+                holds = Holds::Text;
+            }
+            holds == Holds::Text
+        });
+        holds
     }
 
     /// Whether some content may have no native view for being far from its
@@ -452,10 +558,28 @@ impl<M: TextEngine> Core<M> {
         self.whole_selection.take_if(|w| w.area == area);
     }
 
+    /// The children of `key` are others now, or it is gone and its key free
+    /// for another.
+    pub(super) fn forget_child_order(&mut self, key: Key) {
+        self.child_orders.get_mut().kept.retain(|&(k, _)| k != key);
+    }
+
     /// Something of `key` or in it changed that a copy of it may show: its
     /// characters, whether it shows, its children, or how high it is.
     #[inline]
     pub(super) fn selected_texts_changed(&mut self, key: Key) {
+        let orders = self.child_orders.get_mut();
+        if !orders.kept.is_empty() {
+            orders.spared += 1;
+            let mut at = key;
+            while at != NO_KEY {
+                orders.kept.retain(|&(parent, _)| parent != at);
+                at = self.nodes[at as usize].parent;
+            }
+            if orders.spared == SPARED_MAX {
+                orders.kept.clear();
+            }
+        }
         if let Some(whole) = self.whole_selection.as_ref().filter(|w| !w.stale)
             && self
                 .key(whole.area)
@@ -539,15 +663,71 @@ impl<M: TextEngine> Core<M> {
     }
 }
 
+/// The fewest children a parent has for its order to be kept: that of fewer
+/// is found as quickly.
+const KEPT_ORDER_MIN: usize = if cfg!(test) { 4 } else { 64 };
+
+/// The most orders kept: a selection has two ends, each in few long parents.
+const KEPT_ORDERS_MAX: usize = 8;
+
+/// How many changes kept orders are looked up for before they go: nothing
+/// tells that a selection ended.
+const SPARED_MAX: u32 = 1000;
+
+/// The order of the long parents a selection reached
+/// ([`Core::child_order`]).
+#[derive(Default)]
+pub(super) struct ChildOrders {
+    kept: Vec<(Key, ChildOrder)>,
+    /// The changes since the last was found.
+    spared: u32,
+}
+
 /// The order a view's children are listed in ([`Core::child_order`]).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum ChildOrder {
     /// As they are mounted.
     Mount,
-    /// The last first (`flex-direction: column-reverse`).
-    Reversed,
-    /// Any, as with children placed absolutely or in lines that wrap.
+    /// These, by their tops; the others have no text to select.
+    Sorted(Arc<[Key]>),
+    /// Not known: a list's cells, or rows not rendered yet.
     Unknown,
+}
+
+impl ChildOrder {
+    fn of<'a>(&'a self, children: &'a [Key]) -> &'a [Key] {
+        match self {
+            Self::Sorted(keys) => keys,
+            Self::Mount | Self::Unknown => children,
+        }
+    }
+}
+
+/// A child's place in its parent ([`Core::find_child_order`]).
+struct Placed {
+    top: Points,
+    bottom: Points,
+    index: usize,
+    key: Key,
+}
+
+impl Placed {
+    /// Whether neither is below the other
+    /// ([`crate::selection::reading_order`]).
+    fn shares_row(&self, other: &Self) -> bool {
+        self.bottom > other.top && other.bottom > self.top
+    }
+}
+
+/// What a selection may take of a view ([`Core::holds`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Holds {
+    Unasked,
+    Nothing,
+    /// A row that waits as a placeholder.
+    Row,
+    /// A text that can be selected.
+    Text,
 }
 
 /// What a view whose texts are all selected last reported, some of them
@@ -653,7 +833,7 @@ mod tests {
 
     fn create_text(c: &mut Core<Fixed>, parent: NodeId, id: NodeId) {
         create(c, parent, id, &[]);
-        let text = format!("text {id}").into();
+        let text = format!("text {id}");
         let own = characters(id);
         c.apply(Op::CreateText { id: own, text }).unwrap();
         insert(c, id, own);
@@ -764,17 +944,8 @@ mod tests {
                                 looked.extend(listed.iter().position(|t| t.view == key));
                                 false
                             });
-                            // More only where the frames of children do
-                            // not tell their order.
                             looked.sort_unstable();
-                            assert!(
-                                if mixed {
-                                    (i..=j).all(|i| looked.contains(&i))
-                                } else {
-                                    looked.iter().copied().eq(i..=j)
-                                },
-                                "{i}..={j}: {looked:?}"
-                            );
+                            assert!(looked.iter().copied().eq(i..=j), "{i}..={j}: {looked:?}");
                             let lacks = c.area_texts(SCROLL, Reach::Between(ends)).is_some();
                             assert_eq!(lacks, !looked.iter().copied().all(made));
                         }
@@ -785,6 +956,126 @@ mod tests {
                 let out = Reach::Between([900, u64::from(text_id(0, 0))]);
                 assert!(c.area_texts(SCROLL, out).is_none());
             }
+        }
+    }
+
+    /// Whatever tells the order of a long parent's children, a small
+    /// selection of texts that have views lacks none, and looks at no others.
+    /// The order is found once, and anew when something in it changes.
+    #[test]
+    fn a_small_selection_looks_at_no_other_child() {
+        let number = StyleValue::Number;
+        let absolute = ("position", StyleValue::Str("absolute"));
+        for shape in ["wrap", "label", "badge", "divider", "reverse", "placed"] {
+            let mut c = Core::new(Fixed, Size::new(px(400.0), px(300.0)));
+            create(&mut c, ROOT, SCROLL, &[("height", number(200.0))]);
+            let direction = match shape {
+                "wrap" => "row",
+                "reverse" => "column-reverse",
+                _ => "column",
+            };
+            let mut page = vec![("flexDirection", StyleValue::Str(direction))];
+            if shape == "placed" {
+                page.push(("height", number(12_000.0)));
+            }
+            if shape == "wrap" {
+                page.push(("flexWrap", StyleValue::Str("wrap")));
+                page.push(("alignItems", StyleValue::Str("flex-start")));
+            }
+            create(&mut c, SCROLL, 4, &page);
+            let row = |n: u32, height: f32| {
+                let mut row = vec![("height", number(height)), ("width", number(100.0))];
+                if shape == "placed" {
+                    // Mounted in another order than they are placed in.
+                    row.extend([absolute, ("top", number((n * 7 % 400) as f32 * 30.0))]);
+                }
+                row
+            };
+            for n in 0..400 {
+                create(&mut c, 4, 100 + n, &row(n, 20.0 + (n % 3) as f32));
+                create_text(&mut c, 100 + n, 1000 + n);
+                if shape == "badge" && n == 200 {
+                    create(&mut c, 4, 700, &[absolute, ("top", number(5.0))]);
+                    create_text(&mut c, 700, 2000);
+                }
+            }
+            match shape {
+                "label" => {
+                    create(&mut c, 4, 700, &[absolute, ("top", number(5.0))]);
+                    create_text(&mut c, 700, 2000);
+                }
+                "divider" => create(&mut c, 4, 700, &[("height", number(0.0))]),
+                _ => {}
+            }
+            let _ = c.commit();
+            let area = c.key(SCROLL).unwrap();
+            let parent = c.key(4).unwrap();
+            let small = |c: &Core<Fixed>, shape: &str| {
+                let listed = list_texts(&Nodes(c), &area);
+                let made = |i: usize| c.nodes[listed[i].view as usize].created;
+                let three = |&i: &usize| made(i) && made(i + 1) && made(i + 2);
+                let first = (0..listed.len() - 2).find(three);
+                let first = first.unwrap_or_else(|| panic!("{shape}: too few views"));
+                let ends = [first, first + 2].map(|i| c.nodes[listed[i].view as usize].id);
+                let reach = Reach::Between(ends.map(u64::from));
+                assert!(c.area_texts(SCROLL, reach).is_none(), "{shape}");
+                let mut texts = 0;
+                c.walk_reach(area, reach, &mut |key| {
+                    texts += usize::from(c.nodes[key as usize].kind == Kind::Text);
+                    false
+                });
+                assert_eq!(texts, 3, "{shape}");
+            };
+            let kept = |c: &Core<Fixed>| {
+                let orders = c.child_orders.borrow();
+                orders.kept.iter().any(|(key, _)| *key == parent)
+            };
+            small(&c, shape);
+            assert!(kept(&c) || c.columns.contains_key(&parent), "{shape}");
+            // A text beside the page leaves it, a row that grows does not.
+            create_text(&mut c, ROOT, 3000);
+            let _ = c.commit();
+            assert!(kept(&c) || c.columns.contains_key(&parent), "{shape}");
+            let mut own = Box::<Style>::default();
+            let mut patch = StylePatch::default();
+            for (key, value) in row(1, 25.0) {
+                patch.set(&mut own, key, value).unwrap();
+            }
+            c.apply(Op::SetStyle {
+                id: 101,
+                style: own,
+                patch,
+            })
+            .unwrap();
+            let _ = c.commit();
+            assert!(!kept(&c), "{shape}");
+            small(&c, shape);
+            if shape == "placed" {
+                // A label over the first row leaves all as mounted, until it
+                // goes. No frame moves then.
+                assert!(matches!(c.child_order(parent), ChildOrder::Sorted(_)));
+                let child = 700;
+                create(&mut c, 4, child, &[absolute, ("top", number(5.0))]);
+                create_text(&mut c, child, 2000);
+                // With one after it, it leaves the children at the commit.
+                create(&mut c, 4, 701, &[absolute]);
+                let _ = c.commit();
+                assert_eq!(c.child_order(parent), ChildOrder::Mount);
+                c.apply(Op::Remove { parent: 4, child }).unwrap();
+                assert!(c.nodes[parent as usize].detached_children);
+                assert_eq!(c.child_order(parent), ChildOrder::Mount);
+                let _ = c.commit();
+                assert!(matches!(c.child_order(parent), ChildOrder::Sorted(_)));
+                small(&c, shape);
+            }
+            c.apply(Op::Remove {
+                parent: SCROLL,
+                child: 4,
+            })
+            .unwrap();
+            c.apply(Op::Release { id: 4 }).unwrap();
+            let _ = c.commit();
+            assert!(!kept(&c), "{shape}: its key is free");
         }
     }
 
