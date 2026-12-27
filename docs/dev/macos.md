@@ -1064,6 +1064,10 @@ AppKit gives each popover panel its own key view loop. For each Tab,
 `text_input::KeyLoop` follows the panel's loop after the view named by
 `ViewProps::tab_after` and then resumes the owner's loop. Shift+Tab follows
 the same links in reverse. AppKit's own links stay unchanged.
+The order is AppKit's: by position, and along a row in the direction of the
+view the stops are in (`userInterfaceLayoutDirection`), which `scroll::direct`
+sets on a horizontal scroll view's container. A plain row laid out right to
+left has the app's direction, so Tab goes backwards through it.
 
 A modal remembers the input or Tab stop that had the focus when it was
 presented (`ModalNav::focus_before`, held weakly) and gives it back when it
