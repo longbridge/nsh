@@ -1165,25 +1165,29 @@ impl ParagraphStyles {
 }
 
 impl Prepared {
-    /// Typesets the text in a box `width` wide and [`MEASURE_HEIGHT`] tall,
-    /// and the size `CTFramesetterSuggestFrameSizeWithConstraints` gives
-    /// it, read from that frame's lines: its widest line without trailing
-    /// white space (a paragraph's first line with its indent), and down to
-    /// the last line's descent, rounded up to a whole point. `None` when
-    /// the box does not hold all of the text.
-    fn frame_size(&self, width: CGFloat) -> Option<(CFRetained<CTFrame>, CGSize)> {
+    /// Typesets the text up to `range`'s end in a box `width` wide and
+    /// [`MEASURE_HEIGHT`] tall. Measures the widest line without trailing
+    /// white space (a paragraph's first line with its indent) and the
+    /// height down to the last line, without rounding to whole points.
+    /// `None` when the range does not fit.
+    fn frame_size(&self, range: CFRange, width: CGFloat) -> Option<(CFRetained<CTFrame>, CGSize)> {
         // CoreText suggests sizes in a box at most 1e7 wide: a line ending
         // in U+2028 measures as wide as that box.
         let rect = CGRect::new(
             CGPoint::new(0.0, 0.0),
             CGSize::new(width.min(MEASURE_WIDTH), MEASURE_HEIGHT),
         );
-        // SAFETY: a valid rectangle path and whole-string range; the
+        // SAFETY: a valid rectangle path and a prefix of the string; the
         // frame's own line array (of CTLines) and origins.
         unsafe {
             let path = CGPath::with_rect(rect, std::ptr::null());
-            let frame = self.framesetter.frame(WHOLE, &path, None);
-            if self.length > 0 && frame.visible_string_range().length < self.length {
+            let frame = self.framesetter.frame(range, &path, None);
+            let length = if range.length > 0 {
+                range.length
+            } else {
+                self.length
+            };
+            if length > 0 && frame.visible_string_range().length < length {
                 return None;
             }
             let lines = frame.lines();
@@ -1216,10 +1220,21 @@ impl Prepared {
                 },
                 NonNull::from(&mut origin),
             );
-            let height = (MEASURE_HEIGHT - origin.y + descent).ceil();
+            // At a font's natural rounded line height CoreText can leave
+            // the last line its own descent. A fixed line takes exactly
+            // the requested height unless an attachment needs more.
+            let height = if self.fixed_height() {
+                count as CGFloat * self.line_height
+            } else {
+                MEASURE_HEIGHT - origin.y + descent
+            };
             let widest = self.breaking_width(&lines, widest, width.min(MEASURE_WIDTH));
             Some((frame, CGSize::new(widest, height)))
         }
+    }
+
+    fn fixed_height(&self) -> bool {
+        self.line_height > 0.0 && self.max_line_height <= self.line_height
     }
 
     /// [`Self::frame_size`] of a text with a line limit that is so short
@@ -1239,7 +1254,7 @@ impl Prepared {
             return None;
         }
         // SAFETY: `frame` is a live `CTFrame`.
-        self.frame_size(width)
+        self.frame_size(WHOLE, width)
             .filter(|(frame, _)| unsafe { frame.lines().count() <= self.max_lines as CFIndex })
     }
 
@@ -1830,8 +1845,11 @@ impl TextEngine for CoreTextEngine {
             location: 0,
             length: last.end,
         });
-        let measured =
-            whole.or_else(|| cut.is_none().then(|| prepared.frame_size(width)).flatten());
+        let measured = whole.or_else(|| {
+            cut.is_none()
+                .then(|| prepared.frame_size(WHOLE, width))
+                .flatten()
+        });
         let mut size = match measured {
             Some((frame, mut size)) => {
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
@@ -1871,6 +1889,15 @@ impl TextEngine for CoreTextEngine {
                         std::ptr::null_mut(),
                     )
                 };
+                // A cut keeps CoreText's suggested width. Its suggested
+                // height rounds up, so measure just the visible prefix.
+                if cut.is_some()
+                    && let Some((_, exact)) = prepared.frame_size(range, width)
+                    && (prepared.fixed_height()
+                        || (0.0..1.0).contains(&(size.height - exact.height)))
+                {
+                    size.height = exact.height;
+                }
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
                     // SAFETY: `range` lies within `prepared.string`.
                     size.height += unsafe {
@@ -7678,10 +7705,7 @@ mod first_baseline {
             (small_first.1 - plain_first.1).abs() < 0.01,
             "baseline: small first {small_first:?}, plain first {plain_first:?}"
         );
-        assert!(
-            (plain_first.0 - 22.75f32.ceil()).abs() < 0.01,
-            "{plain_first:?}"
-        );
+        assert!((plain_first.0 - 22.75).abs() < 0.01, "{plain_first:?}");
 
         // Even when no root-sized glyph is present, the strut keeps the
         // smaller inline box from lowering the paragraph or moving its baseline.
@@ -8646,7 +8670,7 @@ mod labels {
                     if let Some((_, size)) = prepared.frame_of_label(at) {
                         frames += 1;
                         assert_eq!(end, prepared.length, "{context}: not cut");
-                        let (_, whole) = prepared.frame_size(at).unwrap();
+                        let (_, whole) = prepared.frame_size(WHOLE, at).unwrap();
                         assert_eq!(size, whole, "{context}");
                     }
                     // Not taken for a label: the limit's lines are broken.
@@ -9302,6 +9326,49 @@ mod frame_measure {
     use super::*;
 
     #[test]
+    fn fixed_line_heights_keep_their_fraction_on_the_last_line() {
+        let engine = CoreTextEngine::default();
+        for align in [TextAlign::Left, TextAlign::Center] {
+            for (s, size, height, max_lines, lines) in [
+                ("One", 13.0, 18.5, 0, 1),
+                ("One\nTwo\nThree", 13.0, 18.5, 0, 3),
+                ("One\nTwo\nThree", 13.0, 18.5, 1, 1),
+                (
+                    "One two three four five six seven eight nine",
+                    13.0,
+                    18.5,
+                    3,
+                    3,
+                ),
+                ("Last", 10.0, 14.0, 0, 1),
+            ] {
+                let mut text = AttributedText {
+                    align,
+                    max_lines,
+                    ..Default::default()
+                };
+                text.push(
+                    s,
+                    ResolvedTextStyle {
+                        font_size: Points(size),
+                        line_height: Points(height),
+                        ..Default::default()
+                    },
+                );
+                let prepared = engine.prepare(&text);
+                let measured = engine.measure(&prepared, Some(Points(60.0)));
+                assert_eq!(
+                    measured.height,
+                    Points(height * lines as f32),
+                    "{s:?}, {max_lines}"
+                );
+                let layout = engine.layout(&prepared, measured);
+                assert_eq!(engine.lines(&layout).len(), lines, "{s:?}, {align:?}");
+            }
+        }
+    }
+
+    #[test]
     fn hard_break_ellipsis_content_width_includes_the_token() {
         let engine = CoreTextEngine::default();
         let style = ResolvedTextStyle {
@@ -9569,7 +9636,8 @@ mod frame_measure {
         }
     }
 
-    /// Measuring from a frame's lines gives CoreText's suggested size,
+    /// Measuring from a frame's lines gives CoreText's suggested size
+    /// before its height is rounded up to whole points,
     /// and laying the text out in a box that frame holds reuses it with
     /// the same lines in the same places as typesetting it again.
     #[test]
@@ -9655,7 +9723,8 @@ mod frame_measure {
                                         let want = suggested(&p, width);
                                         assert!(
                                             (measured.width.0 - want.width.0).abs() < 0.01
-                                                && measured.height == want.height,
+                                                && (-0.001..1.0)
+                                                    .contains(&(want.height.0 - measured.height.0)),
                                             "{text:?} {t:?} at {width:?}: measured {measured:?} vs {want:?}"
                                         );
                                         let full = width.unwrap_or(measured.width);
