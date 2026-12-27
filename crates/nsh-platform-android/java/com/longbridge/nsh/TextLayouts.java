@@ -827,15 +827,11 @@ final class TextLayouts {
                           float shadowDx, float shadowDy, float shadowRadius, float[] attachments,
                           String strutFamily, int strutWeight, boolean strutItalic, float strutSize,
                           float strutLineHeight) {
-        boolean cuts = maxLines == 1 && ellipsize == 0 && cuts(text);
-        if (!plain(text, ints, floats, align, indent, attachments, cuts)) {
+        if (maxLines != 1 || ellipsize != 0 || !cuts(text) || !plain(text, ints, floats, align, indent, attachments)) {
             return prepareRuns(text, ints, floats, strings, align, maxLines, ellipsize, density, indent, shadowColor,
                     shadowDx, shadowDy, shadowRadius, attachments, strutFamily, strutWeight, strutItalic, strutSize,
                     strutLineHeight);
         }
-        java.util.function.Supplier<Prepared> runs = () -> prepareRuns(text, ints, floats, strings, align, maxLines,
-                ellipsize, density, indent, shadowColor, shadowDx, shadowDy, shadowRadius, attachments, strutFamily,
-                strutWeight, strutItalic, strutSize, strutLineHeight);
         TextPaint paint = paint(density, shadowColor, shadowDx, shadowDy, shadowRadius);
         int sizePx = Math.round(floats[0] * density);
         Typeface face = typeface(ints[6] >= 0 ? strings[ints[6]] : null, ints[2], (ints[3] & ITALIC) != 0);
@@ -866,15 +862,9 @@ final class TextLayouts {
         int aligned = align & 15;
         return new Plain(text, paint, floats[0] * density, aligned == ALIGN_CENTER ? Layout.Alignment.ALIGN_CENTER
                 : aligned == ALIGN_RIGHT ? Layout.Alignment.ALIGN_OPPOSITE : Layout.Alignment.ALIGN_NORMAL,
-                line.descent - line.ascent, line.descent, Math.max(0, strutHeight), density, cuts, runs);
+                line.descent - line.ascent, line.descent, Math.max(0, strutHeight), density);
     }
 
-    /**
-     * Texts about this many times as wide as their font is high, or wider, often do not fit. Their runs are prepared at
-     * once, on the text workers, and not on the engine thread once the box is known. So are those of a text that has a
-     * place to wrap ({@link #wraps}), but not of one a plain line cuts itself ({@link #cuts}).
-     */
-    private static final int PLAIN_EMS = 8;
     /** The most characters of a text a plain line cuts itself: each one's advance is kept for it. */
     private static final int CUT_LENGTH = 64;
 
@@ -893,43 +883,21 @@ final class TextLayouts {
     }
 
     /**
-     * Whether a text may wrap at its character {@code i}: at a space, a soft hyphen, a hyphen or slash before a letter,
-     * a dash or {@code |}, or anywhere in the scripts that wrap without spaces. Rarer places, such as before a letter
-     * after {@code !}, are not looked for: where a text wraps is up to {@code StaticLayout}, and this only says whose
-     * runs to prepare at once.
-     */
-    private static boolean wraps(String text, int i) {
-        char c = text.charAt(i);
-        if (c == ' ' || c == '\u00ad' || (c >= 0x2000 && c <= 0x200a && c != 0x2007)) return true;
-        if (c == '-' || c == '/') return i + 1 < text.length() && Character.isLetter(text.charAt(i + 1));
-        // Dashes, before a digit too, but for the no-break hyphen.
-        if (c == '|' || (c >= 0x2010 && c <= 0x2014 && c != 0x2011)) return i + 1 < text.length();
-        // The baht sign is among Thai's letters.
-        if (c < 0x0e00 || c == 0x0e3f) return false;
-        // Thai and Lao, Burmese, Hangul's letters, Khmer, then all from the ideographs up: kana, Hangul, their
-        // punctuation, fullwidth forms and private use.
-        return (c <= 0x0eff || (c >= 0x1000 && c <= 0x109f) || (c >= 0x1100 && c <= 0x11ff)
-                || (c >= 0x1780 && c <= 0x17ff) || c >= 0x2e80) && text.length() > 1;
-    }
-
-    /**
-     * Whether a text can be a {@link PlainLine}: one run of a style a paint holds, left to right without looking
-     * (Android's own test, {@code TextUtils.couldAffectRtl}, which takes surrogates for right to left), and nothing
-     * that breaks or moves its line. {@code cuts}: it cuts itself where it does not fit ({@link #cuts}). One that does
-     * not is a plain line only when it is short and has no place to wrap.
+     * Whether a text on one line that is cut at its end ({@link #cuts}) can be a {@link PlainLine}: one run of a style
+     * a paint holds, left to right without looking (Android's own test, {@code TextUtils.couldAffectRtl}, which takes
+     * surrogates for right to left), and nothing that breaks or moves its line. A text without that limit is none,
+     * though it may fit on one line: its box is not known yet, and where it does not fit its runs would be prepared
+     * after all, on the engine thread alone and not on the text workers.
      */
     private static boolean plain(String text, int[] ints, float[] floats, int align, float indent,
-                                 float[] attachments, boolean cuts) {
+                                 float[] attachments) {
         int length = text.length();
-        // The estimate below lets none this long through, and one that is cut has its own limit.
-        if (length == 0 || (!cuts && length > 2 * PLAIN_EMS)) return false;
         if (ints.length != SPAN_INTS || ints[0] != 0 || ints[1] < length) return false;
         // Spans draw decorations, a background, hidden text, variable font axes, letter spacing and a baseline shift.
         // Italic is the typeface's.
         if ((ints[3] & ~ITALIC) != 0 || ints[11] >= 0 || floats[2] != 0 || floats[8] != 0) return false;
         // An indent, attachments, a direction from right to left and `justify` take a layout with line breaking.
         if (indent > 0 || attachments.length > 0 || (align >> 4) > 1 || (align & 15) == ALIGN_JUSTIFY) return false;
-        float ems = 0;
         for (int i = 0; i < length; i++) {
             char c = text.charAt(i);
             if (c < ' ' || c == 0x85 || (c >= 0x0590 && c <= 0x08ff) || (c >= 0x200b && c <= 0x200f)
@@ -938,13 +906,8 @@ final class TextLayouts {
                 // Fullwidth forms are left to right.
                 if (c < 0xff00 || c > 0xffef) return false;
             }
-            if (cuts) continue;
-            if (wraps(text, i)) return false;
-            // From U+1100 up are mostly symbols, up to an em wide: at worst a text that would fit is laid out from its
-            // runs.
-            ems += c >= 0x1100 ? 1 : 0.55f;
         }
-        return cuts || ems <= PLAIN_EMS;
+        return true;
     }
 
     private static TextPaint paint(float density, int shadowColor, float shadowDx, float shadowDy,
@@ -1009,10 +972,7 @@ final class TextLayouts {
         @Override public int getEllipsisCount(int line) { return getText().length() - ellipsisStart; }
     }
 
-    /**
-     * A prepared text that is a {@link PlainLine} where it fits, and where it is cut at the end of its only line; its
-     * runs are prepared once it does not fit otherwise.
-     */
+    /** A prepared text that is a {@link PlainLine}, cut at its end where it does not fit. */
     private static final class Plain {
         private final String text;
         private final TextPaint paint;
@@ -1024,10 +984,8 @@ final class TextLayouts {
         final int natural;
         final long size;
         private final float lineHeightPx;
-        /** The advance of each character, for {@link #cut}; null where it does not cut. */
+        /** The advance of each character, for {@link #cut}. */
         private final float[] advances;
-        private java.util.function.Supplier<Prepared> prepare;
-        private Prepared runs;
         private PlainLine line;
         /** Its ellipsis's advance, once it is cut. */
         private float ellipsis = Float.NaN;
@@ -1038,7 +996,7 @@ final class TextLayouts {
         private int nextCut;
 
         Plain(String text, TextPaint paint, float fontSize, Layout.Alignment alignment, int height, int descent,
-              float lineHeightPx, float density, boolean cuts, java.util.function.Supplier<Prepared> prepare) {
+              float lineHeightPx, float density) {
             this.text = text;
             this.paint = paint;
             this.fontSize = fontSize;
@@ -1047,18 +1005,12 @@ final class TextLayouts {
             this.descent = descent;
             this.lineHeightPx = lineHeightPx;
             this.density = density;
-            this.prepare = prepare;
-            if (cuts) {
-                // What it is cut by. Its width is their sum, so that one number says whether it fits and where it is cut.
-                advances = new float[text.length()];
-                paint.getTextWidths(text, advances);
-                float total = 0;
-                for (float advance : advances) total += advance;
-                natural = (int) Math.ceil(total);
-            } else {
-                advances = null;
-                natural = (int) Math.ceil(paint.measureText(text));
-            }
+            // What it is cut by. Its width is their sum, so that one number says whether it fits and where it is cut.
+            advances = new float[text.length()];
+            paint.getTextWidths(text, advances);
+            float total = 0;
+            for (float advance : advances) total += advance;
+            natural = (int) Math.ceil(total);
             size = size(natural, height, 1, lineHeightPx, density);
         }
 
@@ -1072,9 +1024,8 @@ final class TextLayouts {
             return line;
         }
 
-        /** Where {@link #cutLines} has its line in a box less than {@link #natural} wide; -1 when its runs are laid out. */
+        /** Where {@link #cutLines} has its line in a box less than {@link #natural} wide. It makes that array. */
         private int cut(int widthPx) {
-            if (advances == null) return -1;
             int box = Math.max(0, widthPx);
             if (cutLines == null) {
                 cutLines = new PlainLine[2];
@@ -1107,14 +1058,6 @@ final class TextLayouts {
             shown[at] = '\u2026';
             java.util.Arrays.fill(shown, at + 1, length, '\ufeff');
             return new PlainLine(new String(shown), paint, fontSize, box, alignment, height, descent, at);
-        }
-
-        Prepared runs() {
-            if (runs == null) {
-                runs = prepare.get();
-                prepare = null;
-            }
-            return runs;
         }
     }
 
@@ -1333,8 +1276,7 @@ final class TextLayouts {
             int width = Float.isNaN(maxWidthDp) ? plain.natural : toPixels(maxWidthDp, plain.density, false);
             if (width >= plain.natural) return plain.size;
             int cut = plain.cut(width);
-            if (cut >= 0) return plain.cutSizes[cut];
-            prepared = plain.runs();
+            return plain.cutSizes[cut];
         }
         Prepared p = (Prepared) prepared;
         int width = p.desired();
@@ -1392,8 +1334,7 @@ final class TextLayouts {
             int width = toPixels(widthDp, plain.density, true);
             if (width >= plain.natural) return plain.line(width);
             int cut = plain.cut(width);
-            if (cut >= 0) return plain.cutLines[cut];
-            prepared = plain.runs();
+            return plain.cutLines[cut];
         }
         Prepared p = (Prepared) prepared;
         int width = toPixels(widthDp, p.density, true);
