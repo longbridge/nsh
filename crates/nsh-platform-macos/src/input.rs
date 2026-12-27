@@ -123,8 +123,6 @@ pub(crate) struct WindowPress {
     /// Where it was pressed (root coordinates), when, with which modifiers.
     x: f32,
     y: f32,
-    /// The same place in the window's own coordinates, which the drag starts from.
-    in_window: objc2_foundation::NSPoint,
     time: f64,
     modifiers: NSEventModifierFlags,
 }
@@ -1470,7 +1468,7 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
             // A press on a drag region left waiting (its release went elsewhere: the
             // window closed under it) must not take this press's drags.
             input.window_press.borrow_mut().take();
-            if window_part_press(surface, event, x, y) {
+            if window_part_press(surface, x, y) {
                 return;
             }
             if window_press(surface, event, x, y, time) {
@@ -2986,7 +2984,6 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
         view: hit.view,
         x,
         y,
-        in_window: event.locationInWindow(),
         time,
         modifiers: event.modifierFlags(),
     });
@@ -3008,7 +3005,7 @@ fn window_press_drag(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) {
         return;
     };
     if let Some(window) = event_root(surface).ns().window() {
-        crate::chrome::drag_window(surface, &window, event, pressed.in_window);
+        crate::chrome::drag_window(surface, &window, event, (pressed.x, pressed.y));
     }
 }
 
@@ -3076,7 +3073,7 @@ fn window_part(surface: &Surface, x: f32, y: f32) -> Option<(NshView, WindowPart
 /// the app, for its pressed look); a `windowResize` view resizes the
 /// window by its edge while the button is down. True when the press is not
 /// the app's.
-fn window_part_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) -> bool {
+fn window_part_press(surface: &Rc<Surface>, x: f32, y: f32) -> bool {
     match window_part(surface, x, y) {
         Some((view, WindowPart::Control(control))) => {
             *surface.input.window_control.borrow_mut() = Some((view, control));
@@ -3087,25 +3084,43 @@ fn window_part_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) -> 
                 return false;
             };
             cancel_pointer(surface);
-            resize_window(&window, event, edge);
+            resize_window(&window, edge, pointer_since_press(surface, &window, x, y));
             true
         }
         None => false,
     }
 }
 
-/// Resizes `window` by `edge` with the mouse from the press `event` until its
-/// button goes up, within the window's content size limits.
-fn resize_window(window: &NSWindow, event: &NSEvent, edge: ResizeEdge) {
+/// How far the pointer has gone, in whole points (`y` up), from where the left button
+/// went down on `window`, at `(x, y)` in root coordinates: nothing for a press handled
+/// on time, what a busy main thread missed for one handled late (#8527). An event's
+/// `locationInWindow` does not do: an overlay's is in its own panel. The test agent's
+/// press holds no button and leaves the cursor elsewhere, and one already released
+/// moves nothing.
+pub(crate) fn pointer_since_press(
+    surface: &Surface,
+    window: &NSWindow,
+    x: f32,
+    y: f32,
+) -> (f64, f64) {
+    if NSEvent::pressedMouseButtons() & 1 == 0 {
+        return (0.0, 0.0);
+    }
+    let pressed = objc2_foundation::NSPoint::new(f64::from(x), f64::from(y));
+    let pressed = event_root(surface).ns().convertPoint_toView(pressed, None);
+    let pressed = window.convertPointToScreen(pressed);
+    let at = NSEvent::mouseLocation();
+    ((at.x - pressed.x).round(), (at.y - pressed.y).round())
+}
+
+/// Resizes `window` by `edge` with the mouse until its button goes up, within the
+/// window's content size limits. `missed` is how far the pointer has gone since the
+/// press ([`pointer_since_press`]).
+fn resize_window(window: &NSWindow, edge: ResizeEdge, missed: (f64, f64)) {
     let start = window.frame();
-    // Where the press went down, not where the pointer has got to if the main thread
-    // was busy (#8527). The test agent's press holds no button and leaves the cursor
-    // elsewhere.
-    let from = if NSEvent::pressedMouseButtons() & 1 != 0 {
-        window.convertPointToScreen(event.locationInWindow())
-    } else {
-        NSEvent::mouseLocation()
-    };
+    let mut from = NSEvent::mouseLocation();
+    from.x -= missed.0;
+    from.y -= missed.1;
     let limits = |size: objc2_foundation::NSSize| {
         window
             .frameRectForContentRect(objc2_foundation::NSRect::new(

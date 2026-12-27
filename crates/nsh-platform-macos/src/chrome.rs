@@ -1531,7 +1531,7 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
             _ => window.zoom(None),
         }
     } else {
-        drag_window(surface, &window, event, event.locationInWindow());
+        drag_window(surface, &window, event, (x, y));
     }
     true
 }
@@ -1539,8 +1539,13 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
 /// Moves `window` with the pointer from `event`, a press on a drag region or its
 /// first drag past the slop: the window server does it, as it moves one by its
 /// title bar (snapping, Spaces, below the menu bar unless its level is above it).
-/// `pressed` is where the press went down, in the window's coordinates.
-pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent, pressed: NSPoint) {
+/// `pressed` is where the press went down (root coordinates).
+pub(crate) fn drag_window(
+    surface: &Surface,
+    window: &NSWindow,
+    event: &NSEvent,
+    pressed: (f32, f32),
+) {
     // The window server also moves a window that is not movable. A panel stays put.
     let panel = window
         .styleMask()
@@ -1549,21 +1554,16 @@ pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent,
         return;
     }
     crate::input::window_drag_started(surface, window);
-    catch_up_with_pointer(window, pressed);
+    catch_up_with_pointer(surface, window, pressed);
     window.performWindowDragWithEvent(event);
 }
 
-/// Moves `window` to where the pointer has taken it since it was pressed at
-/// `pressed` (window coordinates). The window server drags a window from where the
-/// pointer is when `performWindowDragWithEvent:` is called, whatever the event says:
-/// what the pointer covered while the main thread was busy would stay between them
-/// for the whole drag (#8527).
-fn catch_up_with_pointer(window: &NSWindow, pressed: NSPoint) {
-    // The test agent's press holds no button and leaves the cursor elsewhere; one the
-    // user has let go of by now no longer drags the window.
-    if NSEvent::pressedMouseButtons() & 1 == 0 {
-        return;
-    }
+/// Moves `window` by what the pointer covered since the press at `pressed`. The window
+/// server drags a window from where the pointer is when `performWindowDragWithEvent:`
+/// is called, whatever the event says: what the pointer covered while the main thread
+/// was busy would stay between them for the whole drag (#8527).
+fn catch_up_with_pointer(surface: &Surface, window: &NSWindow, pressed: (f32, f32)) {
+    let missed = crate::input::pointer_since_press(surface, window, pressed.0, pressed.1);
     let at = NSEvent::mouseLocation();
     // As in the native drag, a window above the menu bar's level may cover it.
     let ceiling = if window.level() > kCGMainMenuWindowLevel as NSWindowLevel {
@@ -1571,26 +1571,33 @@ fn catch_up_with_pointer(window: &NSWindow, pressed: NSPoint) {
     } else {
         NSScreen::screens(MainThreadMarker::from(window))
             .iter()
-            .find(|screen| contains(screen.frame(), at))
+            .find(|screen| {
+                // A pointer in the top row is at the frame's top edge, which is also
+                // the bottom edge of a display above (as in `NSMouseInRect`).
+                let frame = screen.frame();
+                at.x >= frame.origin.x
+                    && at.x < frame.origin.x + frame.size.width
+                    && at.y > frame.origin.y
+                    && at.y <= frame.origin.y + frame.size.height
+            })
             .map(|screen| {
                 let visible = screen.visibleFrame();
                 visible.origin.y + visible.size.height
             })
     };
     let frame = window.frame();
-    let origin = caught_up_origin(frame, window.convertPointToScreen(pressed), at, ceiling);
+    let origin = caught_up_origin(frame, missed, ceiling);
     if origin != frame.origin {
         window.setFrameOrigin(origin);
     }
 }
 
-/// Where a window of `frame` goes for the pointer that went from `from` to `at`
-/// (Cocoa screen coordinates, `y` up) before its drag began. The drag's slop is left
-/// out, so a drag that begins on time does not start with a jump. The window's top
-/// goes no higher than `ceiling`, the menu bar's bottom, unless it is above it
-/// already. In whole points, so the window stays on the pixel grid.
-fn caught_up_origin(frame: NSRect, from: NSPoint, at: NSPoint, ceiling: Option<f64>) -> NSPoint {
-    let (dx, dy) = (at.x - from.x, at.y - from.y);
+/// Where a window of `frame` goes for a pointer that covered `(dx, dy)` (Cocoa screen
+/// coordinates, `y` up) before its drag began. The drag's slop is left out, so a drag
+/// that begins on time does not start with a jump. The window's top goes no higher than
+/// `ceiling`, the menu bar's bottom, unless it is above it already. In whole points, so
+/// the window stays on the pixel grid.
+fn caught_up_origin(frame: NSRect, (dx, dy): (f64, f64), ceiling: Option<f64>) -> NSPoint {
     let distance = dx.hypot(dy);
     if distance <= crate::input::WINDOW_DRAG_SLOP {
         return frame.origin;
@@ -2538,10 +2545,8 @@ mod tests {
     fn a_late_drag_catches_up_with_the_pointer() {
         let point = NSPoint::new;
         let frame = NSRect::new(point(300.0, 400.0), NSSize::new(240.0, 120.0));
-        let from = point(420.0, 460.0);
         let moved = |dx: f64, dy: f64, ceiling| {
-            let at = point(from.x + dx, from.y + dy);
-            let origin = caught_up_origin(frame, from, at, ceiling);
+            let origin = caught_up_origin(frame, (dx, dy), ceiling);
             (origin.x - frame.origin.x, origin.y - frame.origin.y)
         };
         // A drag that begins on time, right past the slop, does not jump.
