@@ -415,10 +415,12 @@ then, whose rope is kept (shared) for their lines and columns. A `value` the app
 engine, in `regex-cursor`'s port of it that reads the rope's chunks where they lie (no copy of the whole text, and a
 search stops at its 10 000th match): Unicode case folding, linear time whatever the query, `^` / `$` at every line's
 start and end, whole words by word boundaries. `findNext` / `findPrevious` (commands) select the next / previous
-match from the primary selection, wrapping; `replace(text)` replaces the current match and selects the next, `replaceAll(text)` replaces every match as
-one edit and returns `{ count }` (`EditorReplaceAll`), how many. Replacements expand `$1` and `${name}` for regular expressions. `inSelection` keeps
-the matches inside a scope: what was selected when the search turned to the selection (the carets' lines when nothing
-was), kept while it stays on and carried through edits as marks are (`State::set_search`). The find bar is the app's;
+match from the primary selection, wrapping. `replace(text)` replaces the current match and selects the next.
+After replacing an empty match, it steps past any empty match at the new caret, as `findNext` does.
+`replaceAll(text)` replaces every match as one edit and returns the number replaced in `{ count }` (`EditorReplaceAll`).
+Replacements expand `$1` and `${name}` for regular expressions. `inSelection` keeps the matches inside a scope:
+what was selected when the search turned to the selection (the carets' lines when nothing was), kept while it
+stays on and carried through edits as marks are (`State::set_search`). The find bar is the app's;
 `findWithSelection` (`cmd+e`) reports the selected text (a caret: its word) with `onFindWithSelection` for it to take
 as its query.
 
