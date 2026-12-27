@@ -2646,7 +2646,9 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         }
     }
     // The bundle's appInfo(), updater metadata and platform package all
-    // use the identity selected for this build.
+    // use the identity selected for this build; the app's update manifests
+    // keep the one of `nsh.json`.
+    let manifest_id = options.config.id.clone();
     options.config.id = configured_id(
         options.config.id.as_deref(),
         options.target.asset_target(),
@@ -2727,7 +2729,14 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     };
     // The terminal host does not update itself.
     if !matches!(options.target, PackageTarget::Web | PackageTarget::Tui) {
-        crate::updater::add_config(config, &id, &config_dir(&entry), options.out, &mut built)?;
+        crate::updater::add_config(
+            config,
+            &id,
+            manifest_id.as_deref(),
+            &config_dir(&entry),
+            options.out,
+            &mut built,
+        )?;
     }
     crate::app_assets::add(
         config,
