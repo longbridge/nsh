@@ -844,6 +844,8 @@ impl<M: TextEngine> Core<M> {
                     self.layout.mark_dirty(layout);
                 }
                 self.needs_layout = true;
+                // It is read from its other end.
+                self.mark(key, dirty::VIEW_PROPS);
             }
             self.mark(key, dirty::SCROLL);
         }

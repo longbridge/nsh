@@ -1082,7 +1082,8 @@ browsers' touches into what phones report:
   `tabindex=-1` while its view or its content box has no area), as on macOS (`NshView::seen_by_keys`). A view that is
   shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a view a `zIndex` moved after its siblings in the DOM, which keeps its place in the core's tree order (`MountItem::TreeOrder`, `op_tord`, #6276), for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
-  `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
+  `reading-flow` (Chromium), it is read in the order it is on screen, from the right in a horizontal scroll view laid out
+  right to left (`ViewProps::right_to_left`) (`orderReading`: `reading-order` on its children,
   the DOM, which is also their paint order, left alone but in a selectable view as a selection starts, `orderSelecting`), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
   they are all that shows it: as the desktop backends, the runtime draws no ring of its own; a popped page gives the focus back to what had it when the page was pushed
   (`screenGone`). A click never moves the focus (`mousedown` is prevented outside fields, selectable
