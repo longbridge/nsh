@@ -8,7 +8,8 @@
 //! also recognizes `\,` and `\|` and inserts its first text. A variable
 //! inserts its default or nothing. A nested placeholder inserts its
 //! default. The editor asks neither the app nor the environment for values.
-//! A malformed construct stays as it is.
+//! An unfinished choice stays literal. An unfinished default keeps its
+//! opening as text and still expands the complete placeholders inside.
 
 use std::{borrow::Cow, ops::Range};
 
@@ -167,26 +168,34 @@ impl Parser<'_> {
             _ => return self.literal(open),
         };
         let start = self.text.len();
-        let stops = self.placeholders.len();
         match self.source.as_bytes().get(self.at) {
             Some(b'}') => {}
             Some(b':') => {
                 self.at += 1;
+                let prefix = &self.source[open..self.at];
+                let stops = self.placeholders.len();
                 self.any(true);
+                if self.at == self.source.len() {
+                    // Like Monaco, keep the opening as text but retain the
+                    // completed placeholders inside the unfinished default.
+                    self.text.insert_str(start, prefix);
+                    for stop in &mut self.placeholders[stops..] {
+                        stop.range.start += prefix.len();
+                        stop.range.end += prefix.len();
+                    }
+                    return;
+                }
             }
             Some(b'|') => {
                 self.at += 1;
                 self.choice();
+                if self.source.as_bytes().get(self.at) != Some(&b'}') {
+                    self.text.truncate(start);
+                    self.text.push_str(&self.source[open..self.at]);
+                    return;
+                }
             }
             _ => return self.literal(open),
-        }
-        if self.source.as_bytes().get(self.at) != Some(&b'}') {
-            // An unfinished default may already have expanded nested stops.
-            // Restore the consumed source without parsing it a second time.
-            self.text.truncate(start);
-            self.placeholders.truncate(stops);
-            self.text.push_str(&self.source[open..self.at]);
-            return;
         }
         self.at += 1;
         if let Some(number) = number {
@@ -351,15 +360,39 @@ mod tests {
             assert_eq!(parsed.text, source);
             assert!(parsed.placeholders.is_empty());
         }
-        let parsed = Parsed::parse("${1:ok} ${2:甲 ${3:乙}");
-        assert_eq!(parsed.text, "ok ${2:甲 ${3:乙}");
+    }
+
+    #[test]
+    fn unfinished_defaults_keep_completed_inner_stops() {
+        let parsed = Parsed::parse("${1:bar${2:foobar}");
+        assert_eq!(parsed.text, "${1:barfoobar");
         assert_eq!(
             parsed.placeholders,
             [Placeholder {
-                number: 1,
-                range: 0..2
+                number: 2,
+                range: 7..13
             }]
         );
+
+        let parsed = Parsed::parse("${1:ok} ${2:甲 ${3:乙}");
+        assert_eq!(parsed.text, "ok ${2:甲 乙");
+        assert_eq!(
+            parsed.placeholders,
+            [
+                Placeholder {
+                    number: 1,
+                    range: 0..2
+                },
+                Placeholder {
+                    number: 3,
+                    range: 11..14
+                },
+            ]
+        );
+
+        let parsed = Parsed::parse("${VAR:a ${1:b}$0");
+        assert_eq!(parsed.text, "${VAR:a b");
+        assert_eq!(parsed.stops(), vec![vec![8..9], vec![9..9]]);
     }
 
     #[test]
