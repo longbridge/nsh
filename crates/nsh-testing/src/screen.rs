@@ -478,6 +478,8 @@ struct View {
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
+    /// They are read from the right (`ViewProps::right_to_left`).
+    right_to_left: bool,
     /// An overlay the platform shows beyond its root view
     /// (`ViewProps::beyond_root`): its window's bounds do not hide it.
     beyond_root: bool,
@@ -1032,6 +1034,7 @@ impl Screen {
                 view.pointer_events = props.pointer_events;
                 view.hit_slop = props.hit_slop;
                 view.screen_order = props.screen_order;
+                view.right_to_left = props.right_to_left;
                 view.beyond_root = props.beyond_root;
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
@@ -2104,9 +2107,14 @@ impl Screen {
         if let Some(horizontal) = horizontal
             && children.len() > 1
         {
+            let from_right = self.nodes.get(&id).is_some_and(|v| v.right_to_left);
             let start = |child: &NodeId| {
                 let frame = self.nodes.get(child).map(|v| v.frame).unwrap_or_default();
-                let (main, cross) = if horizontal {
+                let (main, cross) = if from_right {
+                    // The sum is rounded: `nsh_core::scroll::reading_order`.
+                    let right = frame.right().0 + 196_608.0;
+                    (Points(-right), frame.origin.y)
+                } else if horizontal {
                     (frame.origin.x, frame.origin.y)
                 } else {
                     (frame.origin.y, frame.origin.x)

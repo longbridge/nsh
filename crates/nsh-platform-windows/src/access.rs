@@ -2213,6 +2213,32 @@ mod tests {
         assert_eq!(ids(&element_children(&root, true)), [8, 10, 4, 6]);
     }
 
+    /// A horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) is read from its right.
+    #[test]
+    fn a_right_to_left_scroll_view_is_read_from_its_right() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+        let row = view(2, ViewKind::Scroll, Accessibility::default());
+        row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+        row.insert_before(&root, None);
+        // The first two are one above the other: their right edges are the
+        // same but for rounding.
+        for (id, x, y, width) in [
+            (4, 220.33333, 0.0, 79.66668),
+            (6, 200.66667, 40.0, 99.333336),
+            (8, 100.0, 0.0, 60.0),
+            (10, 80.0, 40.0, 40.0),
+        ] {
+            let cell = pressable(id, Accessibility::default());
+            cell.state_mut().frame = crate::geom::rect(x, y, width, 40.0);
+            cell.insert_before(&row, None);
+        }
+        assert_eq!(ids(&element_children(&row, false)), [10, 8, 6, 4]);
+        row.state_mut().props.right_to_left = true;
+        assert_eq!(ids(&element_children(&row, false)), [4, 6, 8, 10]);
+    }
+
     #[test]
     fn names() {
         let (_root, all) = tree();

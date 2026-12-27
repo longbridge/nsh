@@ -7742,6 +7742,46 @@ mod tests {
         assert_eq!(app.screen().tab_stops().len(), rows.len());
     }
 
+    /// Two horizontal rows of buttons, the first laid out right to left.
+    #[component]
+    fn RowsBothWays() -> impl IntoElement {
+        let row = |name: &'static str, direction| {
+            scroll()
+                .horizontal()
+                .direction(direction)
+                .h(px(40.0))
+                .children((1..=3).map(move |at| {
+                    view()
+                        .size(px(40.0))
+                        .on_press(|| {})
+                        .child(text(format!("{name}{at}")))
+                }))
+        };
+        view()
+            .flex_1()
+            .child(row("R", LayoutDirection::Rtl))
+            .child(row("L", LayoutDirection::Ltr))
+    }
+
+    /// What reads the screen, and Tab, go through a horizontal scroll view
+    /// laid out right to left from its right.
+    #[test]
+    fn a_right_to_left_scroll_view_is_read_from_its_right() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<RowsBothWays>())).unwrap();
+        app.first_render().unwrap();
+        assert_eq!(app.screen().texts(), ["R1", "R2", "R3", "L1", "L2", "L3"]);
+        let screen = app.screen();
+        let lefts = screen.tab_stops().into_iter().map(|id| {
+            let frame = screen.bounds_in_root(id).expect("a stop is on screen");
+            frame.origin.x.0
+        });
+        let lefts: Vec<_> = lefts.collect();
+        assert_eq!(lefts.len(), 6);
+        assert!(lefts[..3].is_sorted_by(|a, b| a > b), "{lefts:?}");
+        assert!(lefts[3..].is_sorted_by(|a, b| a < b), "{lefts:?}");
+    }
+
     /// A short list of 30 rows of its own, four on screen, each a button
     /// that says when it has the focus, and a button after it.
     #[component]

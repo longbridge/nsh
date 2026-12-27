@@ -384,6 +384,7 @@ impl Mounter {
                         *replaced,
                         *mirrored,
                     );
+                    crate::key_focus::direct(view);
                 }
             }
             MountItem::ScrollContent { id, size } => {
@@ -477,6 +478,7 @@ impl Mounter {
                     || view.state().props.selection_margins != props.selection_margins;
                 view.set_can_target(!matches!(props.pointer_events, PointerEvents::None));
                 view.state_mut().props = props.clone();
+                crate::key_focus::direct(view);
                 crate::input::props_changed(surface, view);
                 crate::selectable_view::props_changed(surface, view);
                 if new_document {

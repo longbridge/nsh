@@ -5317,6 +5317,33 @@ mod tests {
         assert_eq!(crate::key_focus::focused(&surface), Some(second));
     }
 
+    /// Tab goes through a horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) from its right.
+    #[test]
+    fn tab_goes_through_a_right_to_left_scroll_view_from_its_right() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let row = view(
+            &surface.root,
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 300.0, 40.0),
+        );
+        row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+        for (id, x) in [(4, 200.0), (6, 100.0), (8, 0.0)] {
+            let stop = view(&row, id, ViewKind::View, rect(x, 0.0, 100.0, 40.0));
+            stop.state_mut().events.set(EventKind::Press, true);
+        }
+        let stops = || {
+            let mut stops = Vec::new();
+            collect_stops(&surface, &surface.root, &mut stops);
+            stops.iter().map(NshView::id).collect::<Vec<_>>()
+        };
+        assert_eq!(stops(), [8, 6, 4]);
+        row.state_mut().props.right_to_left = true;
+        assert_eq!(stops(), [4, 6, 8]);
+    }
+
     #[test]
     fn a_pointer_press_focuses_an_explicit_custom_view_without_a_press_handler() {
         let (surface, first) = focused_surface();

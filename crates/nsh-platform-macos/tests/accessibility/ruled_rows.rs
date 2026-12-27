@@ -46,6 +46,19 @@ fn Scrolled() -> impl IntoElement {
         .child(at(30., "Second"))
 }
 
+/// Rows side by side, the first furthest right.
+#[component]
+fn RightToLeft() -> impl IntoElement {
+    scroll()
+        .horizontal()
+        .direction(LayoutDirection::Rtl)
+        .w(px(600.))
+        .h(px(40.))
+        .child(row().child(text("First")))
+        .child(row().child(text("Second")))
+        .child(row().child(text("Third")))
+}
+
 pub(super) fn run() {
     check(
         Root::of::<Rows>(),
@@ -53,6 +66,10 @@ pub(super) fn run() {
     );
     check(
         Root::of::<Scrolled>(),
+        &["First", "Second", "Third"].map(|t| ("AXStaticText", t)),
+    );
+    check(
+        Root::of::<RightToLeft>(),
         &["First", "Second", "Third"].map(|t| ("AXStaticText", t)),
     );
     println!("accessibility ruled rows: ok");

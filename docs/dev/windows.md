@@ -305,7 +305,8 @@ when the pixel scale changes.
   in a dialog's field it goes back in that dialog), Alt+Left and the Browser Back key (also from a field) go back.
 - **Scrolling** (`scroll.rs`), then **Tab / Shift+Tab** (`input::tab`): the next focus stop in tree order — a text
   field or a focusable custom view (`keyboard::is_stop`) — (a scroll view's content as it is on screen,
-  `nsh_core::scroll::reading_order`: a list's recycled cells are not in their rows' order) within
+  `nsh_core::scroll::reading_order`: a list's recycled cells are not in their rows' order; from the right
+  where it is laid out right to left, `ViewProps::right_to_left`) within
   `navigation::focus_scope` (the newest dialog of the window the input is in, else the surface); a field's text is
   selected as in Windows' dialogs, a custom view reports its focus and scrolls into view. A stop has an area: what a
   `display: none` view holds is laid out at no size and passed by (`keyboard::has_area`).
