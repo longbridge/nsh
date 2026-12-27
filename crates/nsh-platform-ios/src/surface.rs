@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     io,
     ptr::NonNull,
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -199,6 +199,9 @@ pub(crate) struct RootViewIvars {
     /// guide: from iOS 26 on, once a keyboard has shown
     /// ([`RootView::track_keyboard_guide`]).
     keyboard_guide_tracked: Cell<bool>,
+    /// What moves together with the keyboard
+    /// ([`RootView::mark_keyboard`]), once one has shown.
+    keyboard_marker: OnceCell<Retained<UIView>>,
     /// Whether the app is in use where the surface shows, as the
     /// notifications of its window's scene said last (the application's
     /// while it has none: [`RootView::observe_lifecycle`]).
@@ -491,6 +494,7 @@ impl RootView {
             keyboard: Cell::new((Keyboard::Hidden, 250.0)),
             keyboard_frame: Cell::new(None),
             keyboard_guide_tracked: Cell::new(false),
+            keyboard_marker: OnceCell::new(),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
             appearance_set: Cell::new(false),
@@ -1148,6 +1152,7 @@ impl RootView {
                         curve: 0,
                         duration: 0.0,
                         start,
+                        marker: None,
                     },
                 );
             }
@@ -1168,8 +1173,33 @@ impl RootView {
                 curve,
                 duration,
                 start,
+                marker: Some(self.mark_keyboard()),
             },
         );
+    }
+
+    /// Has UIKit move a hidden view as it moves the keyboard, for what makes
+    /// room to take its spring and start from ([`KeyboardMotion::aligned`]).
+    ///
+    /// UIKit posts the keyboard's notification inside the animation that
+    /// moves it, so a view changed here moves on the same spring, from the
+    /// same moment. Outside of one (a keyboard that does not animate) the
+    /// view just moves, and has no animation to read.
+    ///
+    /// [`KeyboardMotion::aligned`]: crate::mount::KeyboardMotion::aligned
+    fn mark_keyboard(&self) -> Retained<UIView> {
+        let marker = self.ivars().keyboard_marker.get_or_init(|| {
+            let marker = UIView::new(self.mtm());
+            marker.setHidden(true);
+            self.addSubview(&marker);
+            marker
+        });
+        // Only the animation of the keyboard's last change is of interest.
+        marker.layer().removeAllAnimations();
+        // Any change will do.
+        let y = if marker.center().y == 0.0 { 1.0 } else { 0.0 };
+        marker.setCenter(CGPoint::new(0.0, y));
+        marker.clone()
     }
 
     /// Reads the docked keyboard from UIKit's layout guide from now on.
@@ -1213,6 +1243,7 @@ impl RootView {
                 curve: 0,
                 duration: 0.0,
                 start: now,
+                marker: None,
             },
         );
         true
@@ -1275,7 +1306,7 @@ impl RootView {
         let busy = match mounter.get(self.mtm()).try_borrow_mut() {
             Ok(mut m) => {
                 if let Some(m) = m.as_mut() {
-                    m.keyboard_changed(height, motion);
+                    m.keyboard_changed(height, motion.clone());
                 }
                 false
             }
@@ -1283,10 +1314,11 @@ impl RootView {
         };
         let settled = mounter.clone();
         if busy {
+            let motion = MainThreadBound::new(motion, self.mtm());
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
                 if let Some(m) = mounter.get(mtm).borrow_mut().as_mut() {
-                    m.keyboard_changed(height, motion);
+                    m.keyboard_changed(height, motion.into_inner(mtm));
                 }
             });
         }
