@@ -59,7 +59,8 @@ pub use self::drawing::drawing;
 use self::{
     nesting::Nesting,
     references::{
-        Element, Expanded, Link, References, Resource, ResourceKind, Target, attribute, func_iris,
+        Cut, Element, Expanded, Link, References, Resource, ResourceKind, Target, attribute,
+        func_iris,
     },
     sniff::sniff_text,
 };
@@ -485,6 +486,7 @@ fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
         references: References::of(doc),
         visiting: Vec::new(),
         cut: usize::MAX,
+        counted: 0,
         visits: 0,
         steps: 0,
     };
@@ -575,11 +577,13 @@ impl Expansion {
 
 struct TextScan<'a, 'input> {
     references: References<'a, 'input>,
-    /// The referenced elements being expanded, by the number of their
-    /// `NodeId`, to end a cycle.
+    /// The referenced elements being expanded, as [`Target::Id`], to end a
+    /// cycle.
     visiting: Vec<u32>,
     /// The first of `visiting` a cycle ended at since the innermost one began.
     cut: usize,
+    /// How many resources are [`counted`](Resource::counted).
+    counted: u32,
     visits: u32,
     steps: u32,
 }
@@ -593,31 +597,69 @@ impl<'a, 'input> TextScan<'a, 'input> {
         Ok(())
     }
 
-    /// Expands `target` with `expand`, and says whether the result is all of
-    /// it. It is not if `target` is in a cycle entered elsewhere, which ended
-    /// inside it: another reference to it lays out more, so that result must
-    /// not be remembered. `None` if this reference is what ends the cycle.
+    /// What the reference to `target` expands to, by `expand` unless it is
+    /// known.
+    #[inline]
     fn expand_target(
         &mut self,
-        target: roxmltree::NodeId,
+        target: u32,
+        how: Expanded,
         expand: impl FnOnce(&mut Self) -> Result<Expansion, Error>,
-    ) -> Result<Option<(Expansion, bool)>, Error> {
-        let target = target.get_usize() as u32;
+    ) -> Result<Expansion, Error> {
+        let known = self.references.known(target, how, self.visiting.len());
+        if let Some((expansion, cut)) = known {
+            self.cut = self.cut.min(cut);
+            return Ok(*expansion);
+        }
+        self.expand_unknown(target, how, expand)
+    }
+
+    /// If `target` is in a cycle entered elsewhere, which ends inside it, the
+    /// result is not all of it: a reference to it from another place lays out
+    /// more. It is right as long as the same elements are being expanded, and
+    /// is kept for that long: the siblings of the reference need no other walk.
+    #[inline(never)]
+    fn expand_unknown(
+        &mut self,
+        target: u32,
+        how: Expanded,
+        expand: impl FnOnce(&mut Self) -> Result<Expansion, Error>,
+    ) -> Result<Expansion, Error> {
+        let index = self.visiting.len();
+        let counted = self.counted;
         // Several numbers at a time, unlike `position`: a chain of references
         // can be hundreds long.
-        if self.visiting.contains(&target) {
-            let index = self.visiting.iter().position(|&of| of == target);
-            self.cut = self.cut.min(index.unwrap_or_default());
-            return Ok(None);
+        let (expansion, cut) = if self.visiting.contains(&target) {
+            let first = self.visiting.iter().position(|&of| of == target);
+            (Expansion::default(), first.unwrap_or_default())
+        } else {
+            let cuts = self.references.cuts();
+            self.visiting.push(target);
+            let outer = std::mem::replace(&mut self.cut, usize::MAX);
+            let expansion = expand(self)?;
+            let cut = std::mem::replace(&mut self.cut, outer);
+            self.visiting.pop();
+            self.references.forget_cuts(cuts);
+            (expansion, cut)
+        };
+        if cut >= index {
+            self.references.set_known(target, how, expansion);
+            return Ok(expansion);
         }
-        let index = self.visiting.len();
-        self.visiting.push(target);
-        let outer = std::mem::replace(&mut self.cut, usize::MAX);
-        let expansion = expand(self)?;
-        self.visiting.pop();
-        let whole = self.cut >= index;
-        self.cut = if whole { outer } else { outer.min(self.cut) };
-        Ok(Some((expansion, whole)))
+        self.cut = self.cut.min(cut);
+        // A resource that is counted once is not in what a sibling expands to.
+        if self.counted == counted {
+            let cut = Cut {
+                expansion,
+                cut,
+                depth: index,
+                target,
+                how,
+                outer: 0,
+            };
+            self.references.set_cut(cut);
+        }
+        Ok(expansion)
     }
 
     /// What `node` refers to.
@@ -643,21 +685,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
         } else {
             Expanded::Drawn
         };
-        if let Some(expansion) = self.references.expansion(target, how) {
-            return Ok(expansion);
-        }
-        let Some(node) = self.references.target(target) else {
-            return Ok(Expansion::default());
-        };
-        let expansion =
-            self.expand_target(node.id(), |scan| scan.expand(node, in_text, true, depth))?;
-        let Some((expansion, whole)) = expansion else {
-            return Ok(Expansion::default());
-        };
-        if whole {
-            self.references.set_expansion(target, how, expansion);
-        }
-        Ok(expansion)
+        self.expand_target(target, how, |scan| {
+            let Some(node) = scan.references.target(target) else {
+                return Ok(Expansion::default());
+            };
+            scan.expand(node, in_text, true, depth)
+        })
     }
 
     fn expand(
@@ -677,7 +710,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if !node.is_element() {
             return Ok(Expansion::default());
         }
-        self.visits = self.visits.saturating_add(1);
+        self.visits += 1;
         if self.visits > layers::MAX_VISITS {
             return Err(Error::TooManyNodes);
         }
@@ -733,7 +766,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             out.add(self.expand(child, true, false, depth + 1)?)?;
         }
         let element = self.element(node, "text");
-        out.add(self.references(element, MarkerTarget::default(), depth)?)?;
+        self.add_references(&mut out, element, MarkerTarget::default(), depth)?;
         Ok(out)
     }
 
@@ -755,7 +788,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             has_text: chars > 0,
             ..Expansion::default()
         };
-        out.add(self.references(element, MarkerTarget::default(), depth)?)?;
+        self.add_references(&mut out, element, MarkerTarget::default(), depth)?;
         Ok(out)
     }
 
@@ -772,12 +805,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // `parse_svg_use_element` parses the target one level deeper than
         // the element that referred to it, so a use counts two.
         let mut out = self.expand_ref(element.target, in_text, depth + 2)?;
-        out.add(Expansion {
-            nodes: 1,
-            ..Expansion::default()
-        })?;
+        // What it is added to checks the limit.
+        out.nodes += 1;
         let target = out.marker_target();
-        out.add(self.references(element, target, depth)?)?;
+        self.add_references(&mut out, element, target, depth)?;
         Ok(out)
     }
 
@@ -809,26 +840,41 @@ impl<'a, 'input> TextScan<'a, 'input> {
             image.vertices = 0;
             out.add(image)?;
         }
-        out.add(self.references(element, target, depth)?)?;
+        self.add_references(&mut out, element, target, depth)?;
         Ok(out)
     }
 
-    /// The text an element draws through its own attributes: a clip path, mask,
-    /// filter, pattern or marker it names.
-    fn references(
+    /// Adds the text an element draws through its own attributes: a clip path,
+    /// mask, filter, pattern or marker it names. Most name none.
+    #[inline]
+    fn add_references(
         &mut self,
+        out: &mut Expansion,
         element: Element,
         target: MarkerTarget,
         depth: u32,
-    ) -> Result<Expansion, Error> {
-        let mut out = Expansion::default();
+    ) -> Result<(), Error> {
+        if element.values.range().is_empty() {
+            return Ok(());
+        }
+        self.add_values(out, element, target, depth)
+    }
+
+    #[inline(never)]
+    fn add_values(
+        &mut self,
+        out: &mut Expansion,
+        element: Element,
+        target: MarkerTarget,
+        depth: u32,
+    ) -> Result<(), Error> {
         for value in element.values.range() {
             for link in self.references.value_links[value].range() {
                 self.step()?;
                 out.add(self.resource_use(link, target, depth)?)?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// What the reference `links[link]` lays out.
@@ -844,10 +890,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return Ok(Expansion::default());
         }
         let mut body = self.resource_body(index, depth + 4)?;
-        // Not when a cycle ended in it: see `expand_target`.
+        // Not when a cycle ended in it: see `expand_unknown`.
         let cached = self.references.is_cached(index);
+        let whole = self.references.is_whole(index);
         let resource = &mut self.references.resources[index];
-        resource.counted = cached && resource.body.is_some();
+        resource.counted = cached && whole;
+        self.counted += u32::from(resource.counted);
         // A resource's shapes are drawn where it is used, not as marker
         // targets of the element that references it.
         body.shapes = 0;
@@ -864,15 +912,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
     }
 
     fn resource_body(&mut self, index: usize, depth: u32) -> Result<Expansion, Error> {
-        if let Some(body) = self.references.resources[index].body {
-            return Ok(body);
-        }
-        self.step()?;
-        let Resource { node, .. } = self.references.resources[index];
-        if depth > MAX_DEPTH {
-            return Err(Error::TooManyNodes);
-        }
-        let body = self.expand_target(node.id(), |scan| {
+        let Resource { node, id, .. } = self.references.resources[index];
+        self.expand_target(id, Expanded::Content, |scan| {
+            scan.step()?;
+            if depth > MAX_DEPTH {
+                return Err(Error::TooManyNodes);
+            }
             let mut body = Expansion::default();
             if let Some(linked) = scan.references.linked(index) {
                 body.add(scan.resource_body(linked, depth + 4)?)?;
@@ -885,16 +930,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
             // too.
             let target = body.marker_target();
             let element = scan.element(node, node.tag_name().name());
-            body.add(scan.references(element, target, depth)?)?;
+            scan.add_references(&mut body, element, target, depth)?;
             Ok(body)
-        })?;
-        let Some((body, whole)) = body else {
-            return Ok(Expansion::default());
-        };
-        if whole {
-            self.references.resources[index].body = Some(body);
-        }
-        Ok(body)
+        })
     }
 
     /// Text in a resource named by a `<style>` element can be laid out for
@@ -905,7 +943,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         doc: &'a roxmltree::Document<'input>,
         total: &mut Expansion,
     ) -> Result<(), Error> {
-        if self.references.resources.is_empty() {
+        if self.references.resources.is_empty() || !self.references.has_styles {
             return Ok(());
         }
         let mut mentioned: HashSet<&str> = HashSet::new();
@@ -959,7 +997,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
     /// the referenced element. Unlike a `<use>`, a `tref` reads the target's
     /// text without expanding it, so it cannot cycle.
     fn text_chars(&mut self, target: u32) -> Result<usize, Error> {
-        if let Some(text) = self.references.expansion(target, Expanded::Text) {
+        if let Some((text, _)) = self.references.known(target, Expanded::Text, 0) {
             return Ok(text.chars);
         }
         let mut chars = 0usize;
@@ -977,7 +1015,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             chars,
             ..Expansion::default()
         };
-        self.references.set_expansion(target, Expanded::Text, text);
+        self.references.set_known(target, Expanded::Text, text);
         Ok(chars)
     }
 }
@@ -987,13 +1025,13 @@ impl<'a, 'input> TextScan<'a, 'input> {
 /// `xlink:href` first, then the first `href` in any namespace. It parses the
 /// value as an IRI: spaces around it are ignored and the id runs to the first
 /// space.
-fn href<'a, 'input>(node: roxmltree::Node<'a, 'input>) -> Option<&'a str> {
+fn href<'a>(node: roxmltree::Node<'a, '_>, tag: &str) -> Option<&'a str> {
     let value = |namespace| {
         node.attributes()
             .find(|attribute| attribute.name() == "href" && attribute.namespace() == namespace)
             .map(|attribute| attribute.value())
     };
-    let value = if node.tag_name().name() == "tref" {
+    let value = if tag == "tref" {
         value(Some(XLINK_NS)).or_else(|| node.attribute("href"))
     } else {
         value(None).or_else(|| value(Some(XLINK_NS)))

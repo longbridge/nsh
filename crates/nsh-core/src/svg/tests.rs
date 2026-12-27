@@ -830,19 +830,78 @@ fn svg_safety_text_in_a_cycle_is_bounded() {
 
 #[test]
 fn svg_safety_long_resource_links_in_a_cycle_are_bounded() {
-    // `f0` leads through 240 `href`s back to the filter it is used in, so its
-    // expansion is not kept and every use follows the links again. Each link
-    // is a step, or 18 KB take 15 million of them uncounted.
-    let links: String = (0..240)
-        .map(|i| format!(r##"<filter id="f{i}" href="#f{}"/>"##, i + 1))
-        .collect();
-    let uses = "url(#f0)".repeat(1000);
-    let a = r##"<feImage href="#a"/>"##.repeat(60);
-    let b = r##"<feImage href="#b"/>"##.repeat(66);
+    // Seven groups lead to each other, so each is counted in every order of the
+    // others, and `f0` to `f3` with it: their `href`s lead back to the filter
+    // that all of it is in, so no count of them can be kept. Each link is a
+    // step, or a small document takes minutes.
+    let count = 7;
+    let doc = |links: usize| {
+        let links: String = (0..links)
+            .map(|i| format!(r##"<filter id="f{i}" href="#f{}"/>"##, i + 1))
+            .chain([format!(r#"<filter id="f{links}" filter="url(#R)"/>"#)])
+            .collect();
+        let groups: String = (0..count)
+            .map(|i| {
+                let images: String = (0..count)
+                    .filter(|other| *other != i)
+                    .map(|other| format!(r##"<feImage href="#g{other}"/>"##))
+                    .collect();
+                format!(r#"<g id="g{i}" filter="url(#f0) url(#f1) url(#f2) url(#f3)">{images}</g>"#)
+            })
+            .collect();
+        format!(r#"{OPEN}{links}<filter id="R">{groups}</filter><g filter="url(#R)"/></svg>"#)
+    };
+    assert_eq!(check(&doc(10)), Ok(false));
+    assert_eq!(check(&doc(240)), Err(Error::TooManyNodes));
+}
+
+#[test]
+fn svg_safety_siblings_in_a_cycle_are_counted_once() {
+    // What `b` expands to inside `a` is counted for the first of its uses there.
+    // Counting it for each takes the product of the uses, over the limit.
+    let uses = |ids: &[&str]| -> String {
+        let uses = ids.iter().map(|id| format!(r##"<use href="#{id}"/>"##));
+        uses.collect::<String>().repeat(4000)
+    };
+    let rects = |id| format!(r#"<rect width="9" height="9" mask="url(#{id})"/>"#).repeat(4000);
+    for body in [
+        format!(
+            r#"<defs><g id="a"><g id="b">{}</g></g></defs>{}"#,
+            uses(&["a", "b"]),
+            uses(&["a", "b"])
+        ),
+        // Counting `c` inside `b` must not replace what it is in `a`.
+        format!(
+            r#"<defs><g id="a">{}</g><g id="b">{}</g><g id="c">{}</g></defs>{}"#,
+            uses(&["b", "c"]),
+            uses(&["c", "a"]),
+            uses(&["b", "a"]),
+            uses(&["a", "b", "c"])
+        ),
+        format!(
+            r#"<mask id="a">{}</mask><mask id="b">{}</mask>{}"#,
+            rects("b"),
+            rects("a"),
+            rects("a")
+        ),
+    ] {
+        assert_eq!(
+            check(&format!("{OPEN}{body}</svg>")),
+            Ok(false),
+            "{}",
+            &body[..40]
+        );
+    }
+}
+
+#[test]
+fn svg_a_clip_path_in_a_cycle_is_counted_once() {
+    // usvg converts the clip path once, for the first of the uses of `b`.
+    let text = "a".repeat(super::MAX_TEXT_CHARS / 2 + 1);
     let doc = format!(
-        r##"{OPEN}{links}<filter id="f240" filter="url(#R)"/><filter id="R"><g id="a" filter="{uses}"/><g id="b">{a}</g>{b}</filter><g filter="url(#R)"/></svg>"##
+        r##"{OPEN}<clipPath id="c"><text>{text}</text></clipPath><defs><g id="a"><use href="#b"/><use href="#b"/></g><g id="b" clip-path="url(#c)"><use href="#a"/></g></defs><use href="#a"/></svg>"##
     );
-    assert_eq!(check(&doc), Err(Error::TooManyNodes));
+    assert_eq!(check(&doc), Ok(true));
 }
 
 #[test]

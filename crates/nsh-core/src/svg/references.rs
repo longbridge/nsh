@@ -106,8 +106,8 @@ impl Property {
 pub(super) struct Resource<'a, 'input> {
     pub(super) kind: ResourceKind,
     pub(super) node: Node<'a, 'input>,
-    /// Its own content, before references multiply it.
-    pub(super) body: Option<Expansion>,
+    /// What it is as a [`Target::Id`].
+    pub(super) id: u32,
     /// Whether it is already counted, if usvg converts it once and reuses it.
     pub(super) counted: bool,
     /// Whether `cached` and `href` are read.
@@ -156,14 +156,34 @@ struct Id<'a> {
     in_document: bool,
     /// Whether it is the one every other reference reads.
     main: bool,
-    /// The first [`Id`] of the same element, which has its `expansions`.
+    /// The first [`Id`] of the same element, which has its `known`.
     first: u32,
     /// The place in [`References::resources`] of the element, from 1.
     resource: u32,
-    /// The places in [`References::expansions`] of what each [`Expanded`] of
-    /// the element is, from 1.
-    expansions: [u32; 3],
+    /// The places of what each [`Expanded`] of the element is: in
+    /// [`References::known`] from 1, or in [`References::cuts`] from [`CUTS`].
+    known: [u32; 4],
 }
+
+/// What a reference expands to where a cycle cuts it short.
+pub(super) struct Cut {
+    pub(super) expansion: Expansion,
+    /// The first of the elements being expanded that a cycle ended at.
+    pub(super) cut: usize,
+    /// How many elements are being expanded where the reference is.
+    pub(super) depth: usize,
+    pub(super) target: u32,
+    pub(super) how: Expanded,
+    /// What [`Id::known`] was before.
+    pub(super) outer: u32,
+}
+
+/// What [`Id::known`] is for the first of [`References::cuts`].
+const CUTS: u32 = 1 << 31;
+
+/// The most [`References::cuts`]. Each can take a step of the walk only, which
+/// would be too much memory; without one, a reference is counted again.
+const MAX_CUTS: usize = 1 << 16;
 
 /// The elements that have one id, in [`References::ids`] from 1. usvg looks for
 /// the target of a `<use>` in the document, and for others in the table of ids
@@ -176,6 +196,18 @@ struct Named {
     last: u32,
 }
 
+impl Named {
+    /// Adds the [`Id`] at `place`, in document order.
+    fn add(&mut self, id: &Id<'_>, place: u32) {
+        if id.in_document && self.first == 0 {
+            self.first = place;
+        }
+        if id.main {
+            self.last = place;
+        }
+    }
+}
+
 /// How a reference takes an element.
 #[derive(Clone, Copy)]
 pub(super) enum Expanded {
@@ -184,6 +216,8 @@ pub(super) enum Expanded {
     InText,
     /// Only its text: a `<tref>`.
     Text,
+    /// The content of a resource, before references multiply it.
+    Content,
 }
 
 /// What a `<use>`, `<tref>` or `<feImage>` refers to.
@@ -239,13 +273,21 @@ pub(super) struct References<'a, 'input> {
     /// The resources that have an id, in document order.
     pub(super) resources: Vec<Resource<'a, 'input>>,
     has_markers: bool,
-    expansions: Vec<Expansion>,
-    /// By [`NodeId`], once an element is drawn through a reference: 0 for one
-    /// that was not, 1 for one that was, or its place in `elements` from 2.
-    places: Vec<u32>,
+    /// Whether there is a `<style>`.
+    pub(super) has_styles: bool,
+    known: Vec<Expansion>,
+    /// The cuts made where the elements being expanded are, in that order.
+    cuts: Vec<Cut>,
+    /// The latest ids that were looked up, by a number for each.
+    latest: [Named; 32],
+    /// A bit for each [`NodeId`], set once the element is drawn through a
+    /// reference.
+    drawn: Vec<u32>,
     /// The elements that were drawn again through a reference. Most are drawn
     /// once, and need no place.
     elements: Vec<Element>,
+    /// By [`NodeId`], once there are `elements`: the place there, from 1.
+    places: Vec<u32>,
     /// By [`NodeId`], once a child inherits: the place in `kept`, 0 for
     /// one that is not read, and 1 for one that has nothing to inherit.
     kept_places: Vec<u32>,
@@ -264,15 +306,20 @@ impl<'a, 'input> References<'a, 'input> {
             names: HashMap::new(),
             resources: Vec::new(),
             has_markers: false,
-            expansions: Vec::new(),
-            places: Vec::new(),
+            has_styles: false,
+            known: Vec::new(),
+            cuts: Vec::new(),
+            latest: [Named::default(); 32],
+            drawn: Vec::new(),
             elements: Vec::new(),
+            places: Vec::new(),
             kept_places: Vec::new(),
             kept: Vec::new(),
             value_links: Vec::new(),
             links: Vec::new(),
         };
         for node in doc.descendants() {
+            this.has_styles |= node.tag_name().name() == "style";
             if node.attributes().any(|attribute| attribute.name() == "id") {
                 this.add_ids(node);
             }
@@ -296,14 +343,14 @@ impl<'a, 'input> References<'a, 'input> {
                 main,
                 first: first as u32,
                 resource: 0,
-                expansions: [0; 3],
+                known: [0; 4],
             };
             if main && let Some(kind) = ResourceKind::of(node.tag_name().name()) {
                 self.has_markers |= kind == ResourceKind::Marker;
                 self.resources.push(Resource {
                     kind,
                     node,
-                    body: None,
+                    id: first as u32,
                     counted: false,
                     is_read: false,
                     cached: false,
@@ -315,17 +362,43 @@ impl<'a, 'input> References<'a, 'input> {
         }
     }
 
+    /// The elements that have the id `id`. Most references name an id that was
+    /// just looked up, which takes less to find in a few than among all.
     fn named(&mut self, id: &str) -> Named {
-        if self.names.is_empty() && !self.ids.is_empty() {
+        let bytes = id.as_bytes();
+        let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+            return self.look_up(id);
+        };
+        let slot = usize::from(first).wrapping_mul(5) + usize::from(last) + id.len();
+        let slot = slot % self.latest.len();
+        let latest = self.latest[slot];
+        let place = latest.first.max(latest.last) as usize;
+        if self
+            .ids
+            .get(place.wrapping_sub(1))
+            .is_some_and(|of| of.id == id)
+        {
+            return latest;
+        }
+        let named = self.look_up(id);
+        self.latest[slot] = named;
+        named
+    }
+
+    #[inline(never)]
+    fn look_up(&mut self, id: &str) -> Named {
+        // A small document takes less time without the table.
+        if self.ids.len() <= 8 {
+            let mut named = Named::default();
+            for (of, place) in self.ids.iter().zip(1..).filter(|(of, _)| of.id == id) {
+                named.add(of, place);
+            }
+            return named;
+        }
+        if self.names.is_empty() {
             self.names.reserve(self.ids.len());
             for (id, place) in self.ids.iter().zip(1..) {
-                let named = self.names.entry(id.id).or_default();
-                if id.in_document && named.first == 0 {
-                    named.first = place;
-                }
-                if id.main {
-                    named.last = place;
-                }
+                self.names.entry(id.id).or_default().add(id, place);
             }
         }
         self.names.get(id).copied().unwrap_or_default()
@@ -346,6 +419,13 @@ impl<'a, 'input> References<'a, 'input> {
         resource == Some(index as u32)
     }
 
+    /// Whether the content of the resource is known, all of it.
+    pub(super) fn is_whole(&self, index: usize) -> bool {
+        let Resource { id, .. } = self.resources[index];
+        let known = self.known(id, Expanded::Content, usize::MAX);
+        known.is_some()
+    }
+
     /// See [`ResourceKind::cached`].
     pub(super) fn is_cached(&mut self, index: usize) -> bool {
         self.read_resource(index).cached
@@ -360,7 +440,7 @@ impl<'a, 'input> References<'a, 'input> {
     fn read_resource(&mut self, index: usize) -> &Resource<'a, 'input> {
         if !self.resources[index].is_read {
             let Resource { kind, node, .. } = self.resources[index];
-            let linked = href(node).and_then(|id| self.resource(id, kind));
+            let linked = href(node, node.tag_name().name()).and_then(|id| self.resource(id, kind));
             let resource = &mut self.resources[index];
             resource.is_read = true;
             resource.cached = kind.cached(node);
@@ -374,17 +454,50 @@ impl<'a, 'input> References<'a, 'input> {
         self.doc.get_node(self.ids[target as usize].node)
     }
 
-    /// What a reference to `target` expands to, if [`Self::set_expansion`] was
-    /// told: a `<use>` chain that fans out is counted once per target, not once
-    /// per path.
-    pub(super) fn expansion(&self, target: u32, how: Expanded) -> Option<Expansion> {
-        let place = self.ids[target as usize].expansions[how as usize];
-        Some(self.expansions[(place as usize).checked_sub(1)?])
+    /// What a reference to `target` expands to, and the first of the `depth`
+    /// elements being expanded that a cycle ended at, or [`usize::MAX`]. `None`
+    /// before [`Self::set_known`] or [`Self::set_cut`]: a `<use>` chain that
+    /// fans out is counted once per target, not once per path.
+    pub(super) fn known(
+        &self,
+        target: u32,
+        how: Expanded,
+        depth: usize,
+    ) -> Option<(&Expansion, usize)> {
+        let place = self.ids[target as usize].known[how as usize];
+        if let Some(cut) = self.cuts.get(place.wrapping_sub(CUTS) as usize) {
+            return (cut.depth == depth).then_some((&cut.expansion, cut.cut));
+        }
+        let known = self.known.get((place as usize).wrapping_sub(1))?;
+        Some((known, usize::MAX))
     }
 
-    pub(super) fn set_expansion(&mut self, target: u32, how: Expanded, expansion: Expansion) {
-        self.expansions.push(expansion);
-        self.ids[target as usize].expansions[how as usize] = self.expansions.len() as u32;
+    pub(super) fn set_known(&mut self, target: u32, how: Expanded, expansion: Expansion) {
+        self.known.push(expansion);
+        self.ids[target as usize].known[how as usize] = self.known.len() as u32;
+    }
+
+    pub(super) fn set_cut(&mut self, mut cut: Cut) {
+        if self.cuts.len() < MAX_CUTS {
+            let place = &mut self.ids[cut.target as usize].known[cut.how as usize];
+            cut.outer = std::mem::replace(place, CUTS + self.cuts.len() as u32);
+            self.cuts.push(cut);
+        }
+    }
+
+    /// How many cuts there are, for [`Self::forget_cuts`].
+    pub(super) fn cuts(&self) -> usize {
+        self.cuts.len()
+    }
+
+    /// Forgets all but the first `count` cuts, once an element they were made
+    /// in is expanded.
+    pub(super) fn forget_cuts(&mut self, count: usize) {
+        while self.cuts.len() > count
+            && let Some(cut) = self.cuts.pop()
+        {
+            self.ids[cut.target as usize].known[cut.how as usize] = cut.outer;
+        }
     }
 
     /// What `node`, a `tag`, refers to. `repeats` says that it is drawn through a
@@ -397,25 +510,32 @@ impl<'a, 'input> References<'a, 'input> {
         if !repeats {
             return self.read(node, tag, refers);
         }
-        if self.places.is_empty() {
-            self.places = vec![0; self.doc.descendants().len()];
-        }
         let index = node.id().get_usize();
-        let place = self.places[index];
-        if let Some(place) = place.checked_sub(2) {
-            return self.elements[place as usize];
+        if let Some(place) = self.places.get(index)
+            && let Some(element) = self.elements.get((*place as usize).wrapping_sub(1))
+        {
+            return *element;
         }
         let element = self.read(node, tag, refers);
-        if place == 1 {
-            self.elements.push(element);
+        if self.drawn.is_empty() {
+            self.drawn = vec![0; self.doc.descendants().len().div_ceil(32)];
         }
-        self.places[index] = 1 + self.elements.len() as u32 * place;
+        let bits = &mut self.drawn[index / 32];
+        let bit = 1 << (index % 32);
+        if *bits & bit != 0 {
+            if self.places.is_empty() {
+                self.places = vec![0; self.doc.descendants().len()];
+            }
+            self.elements.push(element);
+            self.places[index] = self.elements.len() as u32;
+        }
+        *bits |= bit;
         element
     }
 
     fn read(&mut self, node: Node<'a, 'input>, tag: &str, refers: bool) -> Element {
         let mut element = Element::default();
-        if refers && let Some(id) = href(node) {
+        if refers && let Some(id) = href(node, tag) {
             let named = self.named(id);
             let place = match tag {
                 "feImage" => named.last,
@@ -442,6 +562,7 @@ impl<'a, 'input> References<'a, 'input> {
     /// value counts, but a child inherits the one usvg keeps, which goes into
     /// `kept`: the first attribute, then the declarations of the
     /// first `style`, each in place of the one before unless that is important.
+    #[inline(always)]
     fn read_values(&mut self, node: Node<'a, 'input>, mut kept: Option<&mut Kept>) {
         let mut styled = false;
         for attribute in node.attributes() {
@@ -456,9 +577,13 @@ impl<'a, 'input> References<'a, 'input> {
                 }
             }
         }
-        if !styled {
-            return;
+        if styled {
+            self.read_styles(node, kept);
         }
+    }
+
+    #[inline(never)]
+    fn read_styles(&mut self, node: Node<'a, 'input>, mut kept: Option<&mut Kept>) {
         let styles = node
             .attributes()
             .filter(|attribute| attribute.name() == "style");
@@ -496,6 +621,7 @@ impl<'a, 'input> References<'a, 'input> {
         }
     }
 
+    #[inline(never)]
     fn value(
         &mut self,
         node: Node<'a, 'input>,
@@ -788,9 +914,13 @@ mod tests {
     fn svg_references_read_ids_as_usvg_does() {
         // A `<use>` takes the first element with the `id`, whatever it is, and
         // does not read an `xml:id`; a property takes the last one of either.
-        read(
-            r##"<mask id="a" xml:id="b"/><g xml:id="a"/><use href="#a"/><use href="#b"/><path mask="url(#a)"/>"##,
-            |references| {
+        // With more ids, they are found in a table.
+        for others in [0, 20] {
+            let others: String = (0..others).map(|n| format!(r#"<g id="o{n}"/>"#)).collect();
+            let body = format!(
+                r##"<mask id="a" xml:id="b"/><g xml:id="a"/>{others}<use href="#a"/><use href="#b"/><path mask="url(#a)"/>"##
+            );
+            read(&body, |references| {
                 let doc = references.doc;
                 let uses = doc
                     .descendants()
@@ -806,8 +936,8 @@ mod tests {
                 });
                 assert_eq!(names.collect::<Vec<_>>(), [Some("mask"), None]);
                 assert!(references.links.is_empty());
-            },
-        );
+            });
+        }
     }
 
     #[test]
