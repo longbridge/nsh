@@ -315,7 +315,10 @@
   over the whole box, a radial one's rings out to its farthest corner: Core Animation's gradient layers and Android's
   shaders repeat nothing, so macOS and iOS take `Gradient::unrolled_stops` (the stops repeated over the line, cut at
   its ends with the colors there, at most 16384; a period of at most 1e-4 of the line is drawn once) and Android's
-  `Decor.Gradient.place` does the same; stops at percentages, at lengths along linear and radial gradients
+  `Decor.Gradient.place` does the same; Core Animation draws a gradient layer from 256 colors, however long the
+  gradient's line is, so on macOS and iOS a linear one with a hard edge or a band too narrow for them is a picture of its
+  line, stretched over the box (`nsh_platform_apple::gradient_layer`), while radial and conic ones have the 256;
+  stops at percentages, at lengths along linear and radial gradients
   (a `DefiniteLength::Absolute` position: `Gradient::resolve_stops` places them against `Gradient::line_length` of the box when it is
   drawn, so every native backend passes the view's size; Android's `Decor.Gradient.place` does the same for the
   gradients `encode.rs` sends as written, with their stop count negated; the web hands them to the browser as `px`), or

@@ -61,15 +61,21 @@ pub fn opaque_image(data: &ImageData) -> Option<CFRetained<CGImage>> {
 /// A premultiplied copy of the straight RGBA pixels `rgba` (`width` ×
 /// `height`) as an image, made in one pass into the image's own storage.
 pub fn premultiplied_image(width: u32, height: u32, rgba: &[u8]) -> Option<CFRetained<CGImage>> {
+    let row = width as usize * 4;
+    let mut pixels = vec![0u8; row * height as usize];
+    nsh_core::image::premultiply(rgba, width, height, 1, &mut pixels, row);
+    premultiplied(width, height, pixels)
+}
+
+/// The image of the premultiplied RGBA `pixels` (`width` × `height`), which
+/// it keeps.
+pub fn premultiplied(width: u32, height: u32, pixels: Vec<u8>) -> Option<CFRetained<CGImage>> {
     unsafe extern "C-unwind" fn release(info: *mut c_void, _: NonNull<c_void>, _: usize) {
         // SAFETY: `info` is the Box transferred to this provider below,
         // and Core Graphics calls this exactly once when it releases it.
         drop(unsafe { Box::from_raw(info.cast::<Vec<u8>>()) });
     }
 
-    let row = width as usize * 4;
-    let mut pixels = vec![0u8; row * height as usize];
-    nsh_core::image::premultiply(rgba, width, height, 1, &mut pixels, row);
     let owner = Box::into_raw(Box::new(pixels));
     // SAFETY: the provider owns the boxed Vec, which nothing else reads or
     // changes, so its bytes outlive all the provider's readers.

@@ -19,6 +19,7 @@ use nsh_core::{
     canvas::FillRule,
     geometry::{Points, px},
 };
+use nsh_platform_apple::gradient_layer::set_colors;
 use objc2::{
     DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -1221,47 +1222,18 @@ fn add_reversed(path: &CFRetained<CGMutablePath>, rect: CGRect, radii: CornerRad
     crate::decor::add_rounded(path, rect, radii, true);
 }
 
+/// The scale of a gradient line's picture: the finest displays', which one of
+/// a lower scale draws as well.
+const PICTURE_SCALE: CGFloat = 3.0;
+
 /// Configures `g` to draw `gradient` over a `size` box.
 fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
-    let (w, h) = (size.width.max(1.0), size.height.max(1.0));
+    let size = CGSize::new(size.width.max(1.0), size.height.max(1.0));
     // How far along the gradient line the layer's `0..1` reaches: the
     // line, but a repeating radial gradient's rings past the ending shape
     // to the farthest corner (Core Animation repeats nothing).
-    let reach = shape_gradient_geometry(g, gradient, w, h);
-    let stops = gradient.unrolled_stops(
-        nsh_core::Size::new(nsh_core::Points(w as f32), nsh_core::Points(h as f32)),
-        nsh_core::geometry::Percentage(reach as f32),
-    );
-    // A transparent stop takes its neighbor's hue (as CSS's premultiplied
-    // mixing does), so fades to transparent do not darken.
-    let colors: Vec<Retained<objc2::runtime::AnyObject>> = (0..stops.len())
-        .map(|i| {
-            let c = stops[i].0;
-            let c = if c.is_transparent() {
-                let neighbor = stops[i + 1..]
-                    .iter()
-                    .chain(stops[..i].iter().rev())
-                    .map(|(n, _)| *n)
-                    .find(|n| !n.is_transparent());
-                neighbor.map_or(c, |n| Color(n.0 & 0xffff_ff00))
-            } else {
-                c
-            };
-            let color = crate::text::cg_color(c);
-            // SAFETY: a CGColor, which `colors` takes; CF objects are
-            // Objective-C objects.
-            unsafe {
-                Retained::from_raw(CFRetained::into_raw(color).as_ptr().cast()).expect("color")
-            }
-        })
-        .collect();
-    let locations: Vec<Retained<NSNumber>> = stops
-        .iter()
-        .map(|(_, p)| NSNumber::new_f64(p.0 as f64))
-        .collect();
-    // SAFETY: an array of CGColors, as `colors` documents.
-    unsafe { g.setColors(Some(&NSArray::from_retained_slice(&colors))) };
-    g.setLocations(Some(&NSArray::from_retained_slice(&locations)));
+    let reach = shape_gradient_geometry(g, gradient, size.width, size.height);
+    set_colors(g, gradient, size, reach, PICTURE_SCALE);
 }
 
 /// Sets `g`'s type and its start and end points for `gradient` over a
