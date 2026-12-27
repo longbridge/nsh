@@ -1225,18 +1225,22 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
     surface.event(id, kind, EventPayload::Scroll(point(Points(x), Points(y))));
 }
 
-/// Ends a glide, a spring back or a snap a new input interrupts
-/// (`onMomentumEnd` for a glide or a snap after a flick, as UIKit sends
-/// when a drag catches a glide).
+/// Ends what moves or holds the view as something else takes it: a glide, a
+/// spring back or a snap (`onMomentumEnd` for a glide or a snap after a
+/// flick, as UIKit sends when a drag catches a glide), or the user's drag
+/// (`onScrollDragEnd`, which letting go then does not send again).
 fn interrupt(surface: &Rc<Surface>, view: &NshView) {
     settle(surface, view);
-    let momentum = matches!(
-        phase(view),
-        Phase::Coast { momentum: true, .. } | Phase::Animate { momentum: true, .. }
-    );
+    let ended = match phase(view) {
+        Phase::Coast { momentum: true, .. } | Phase::Animate { momentum: true, .. } => {
+            Some(EventKind::MomentumEnd)
+        }
+        Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. } => Some(EventKind::ScrollDragEnd),
+        _ => None,
+    };
     set_phase(view, Phase::Idle);
-    if momentum {
-        emit(surface, view, EventKind::MomentumEnd);
+    if let Some(kind) = ended {
+        emit(surface, view, kind);
     }
 }
 
@@ -3368,7 +3372,7 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]
 
 /// `ScrollBehavior`.
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
-    let (inset, refresh, held, zoom) = {
+    let (inset, refresh, held, zoom, stopped) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -3384,9 +3388,9 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
         } else {
             1.0
         };
-        if !behavior.enabled && matches!(s.live.phase, Phase::Thumb { .. } | Phase::Wheel { .. }) {
-            s.live.phase = Phase::Idle;
-        }
+        // The user scrolls it and may not any more.
+        let stopped =
+            !behavior.enabled && matches!(s.live.phase, Phase::Thumb { .. } | Phase::Wheel { .. });
         // A refresh in progress keeps the room of the indicator now showing.
         let held = (refresh
             && !s.horizontal
@@ -3394,7 +3398,8 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
             && main(s) < 0.0
             && !matches!(s.live.phase, Phase::Wheel { gesture: true, .. }))
         .then(|| behavior.refresh_inset().0);
-        (inset, refresh, held, (zoom != s.zoom).then_some(zoom))
+        let zoom = (zoom != s.zoom).then_some(zoom);
+        (inset, refresh, held, zoom, stopped)
     };
     if let Some(zoom) = zoom {
         zoom_to(surface, view, zoom, None, false);
@@ -3407,7 +3412,10 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
         update_overlays(view);
     }
     refade(surface, view);
-    if let Some(room) = held {
+    if stopped {
+        end_input(surface, view);
+    } else if let Some(room) = held {
+        interrupt(surface, view);
         let to = current(view).with(false, -room);
         animate_to(surface, view, to, ANIMATION, false, false);
     }
@@ -3446,8 +3454,10 @@ pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool
     }
     let at = |y: f32| current(view).with(false, y);
     if refreshing && pos <= 0.5 {
+        interrupt(surface, view);
         animate_to(surface, view, at(-inset), ANIMATION, false, false);
     } else if !refreshing && pos < 0.0 {
+        interrupt(surface, view);
         animate_to(surface, view, at(0.0), ANIMATION, false, false);
     }
 }
@@ -4019,18 +4029,21 @@ pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
     moved_to(surface, view, pos);
 }
 
-/// The grabbed indicator was let go: it fades from now, snapping views
-/// settle on a snap point.
+/// The grabbed indicator was let go.
 pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
-    if !matches!(phase(view), Phase::Thumb { .. }) {
-        return;
+    if matches!(phase(view), Phase::Thumb { .. }) {
+        end_input(surface, view);
     }
-    set_phase(view, Phase::Idle);
+}
+
+/// The user's scroll ends where it is: the indicator fades from now, the
+/// view springs back from past an edge or settles on a snap point.
+fn end_input(surface: &Rc<Surface>, view: &NshView) {
+    interrupt(surface, view);
     if let Some(s) = view.state_mut().scroll.as_mut() {
         s.live.shown = now(surface);
     }
     ensure_ticking(surface, view);
-    emit(surface, view, EventKind::ScrollDragEnd);
     release(surface, view, Offset::default(), 0.0);
 }
 
