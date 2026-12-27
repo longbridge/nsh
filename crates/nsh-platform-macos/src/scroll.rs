@@ -1189,7 +1189,8 @@ fn bounce_index(
     (kind(outermost) == Some(Bounce::VerticalFit)).then_some(outermost)
 }
 
-/// Sends `kind` with the offset if JS listens to it.
+/// Sends `kind` with the offset if JS listens to it, once `onScroll` has
+/// told of that offset.
 fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
     if kind == EventKind::ScrollEnd {
         // Snapping animated values that follow it settle.
@@ -1200,11 +1201,12 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
         // A pan brought other images into sight.
         sharpen_images(view);
     }
+    if !view.state().events.contains(kind) {
+        return;
+    }
+    report(surface, view);
     let (id, x, y) = {
         let state = view.state();
-        if !state.events.contains(kind) {
-            return;
-        }
         let (x, y) = reported(&state);
         (state.id, x, y)
     };
@@ -3453,11 +3455,9 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         return zoom_to(surface, view, scale, center, animated);
     }
     let (target, animated) = {
-        let mut state = view.state_mut();
+        let state = view.state();
         let lims = limits(&state);
-        let Some(s) = state.scroll.as_mut() else {
-            return;
-        };
+        let Some(s) = &state.scroll else { return };
         let inset = s.behavior.content_inset.map(|v| v.0);
         let p = pos(s);
         let (target, animated) = match *command {
@@ -3480,11 +3480,15 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
             }
             _ => return,
         };
-        s.applied = s.applied.wrapping_add(1);
-        s.live.report = true;
         (clamp(target, lims), animated)
     };
+    // Before the scroll counts as applied: the end of a glide tells where
+    // that one was.
     interrupt(surface, view);
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.applied = s.applied.wrapping_add(1);
+        s.live.report = true;
+    }
     if animated {
         animate_to(surface, view, target, ANIMATION, false, true);
         report(surface, view);

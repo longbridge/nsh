@@ -1121,7 +1121,8 @@ fn enabled(host: &impl ScrollHost) -> bool {
     host.scroll(|s, _| s.behavior.enabled).unwrap_or(false)
 }
 
-/// Sends `kind` with the offset if JS listens to it.
+/// Sends `kind` with the offset if JS listens to it, once `onScroll` has
+/// told of that offset.
 fn emit(host: &impl ScrollHost, kind: EventKind) {
     if kind == EventKind::ScrollEnd {
         host.settled();
@@ -1129,6 +1130,7 @@ fn emit(host: &impl ScrollHost, kind: EventKind) {
     if !host.listens(kind) {
         return;
     }
+    report(host);
     let offset = host.scroll(|s, size| s.reported(size)).unwrap_or_default();
     host.event(kind, EventPayload::Scroll(offset));
 }
@@ -1897,7 +1899,7 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
         let center = center.map(|c| Offset::new(c.x.0, c.y.0));
         return zoom_to(host, scale, center, animated);
     }
-    let Some(Some((target, animated))) = host.scroll_mut(|s, size| {
+    let Some(Some((target, animated))) = host.scroll(|s, size| {
         let range = s.range(size);
         let inset = s.behavior.content_inset;
         let (target, animated) = match *command {
@@ -1922,13 +1924,17 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
             }
             _ => return None,
         };
-        s.applied = s.applied.wrapping_add(1);
-        s.live.report = true;
         Some((target.clamp(range), animated))
     }) else {
         return;
     };
+    // Before the scroll counts as applied: the end of a glide tells where
+    // that one was.
     interrupt(host);
+    host.scroll_mut(|s, _| {
+        s.applied = s.applied.wrapping_add(1);
+        s.live.report = true;
+    });
     if animated {
         animate_to(host, target, ANIMATION, false, true);
     } else {
@@ -3785,6 +3791,8 @@ mod tests {
         wakes: std::cell::RefCell<Vec<u64>>,
         /// What it reported, in order: `zoom <scale>` and `scroll <x> <y>`.
         reports: std::cell::RefCell<Vec<String>>,
+        /// The same with `events` among them, by their names.
+        log: std::cell::RefCell<Vec<String>>,
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
         events: std::cell::RefCell<Vec<EventKind>>,
@@ -3803,6 +3811,7 @@ mod tests {
                 ticks_started: std::cell::Cell::new(0),
                 wakes: Default::default(),
                 reports: Default::default(),
+                log: Default::default(),
                 key_moves: Default::default(),
                 events: Default::default(),
                 settles: std::cell::Cell::new(0),
@@ -3831,9 +3840,11 @@ mod tests {
         }
         fn event(&self, kind: EventKind, _: EventPayload) {
             self.events.borrow_mut().push(kind);
+            self.log.borrow_mut().push(format!("{kind:?}"));
         }
         fn report(&self, offset: Point<Points>, _: u32) {
             let line = format!("scroll {} {}", offset.x.0, offset.y.0);
+            self.log.borrow_mut().push(line.clone());
             self.reports.borrow_mut().push(line);
         }
         fn report_zoom(&self, scale: f32) {
@@ -3900,6 +3911,55 @@ mod tests {
         command(&host, &to(100.0));
         assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
         assert_eq!(host.settles.get(), 1);
+    }
+
+    #[test]
+    fn a_scroll_reports_where_it_ends_before_it_ends() {
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        let to = Command::ScrollTo {
+            x: Points(0.0),
+            y: Points(400.0),
+            animated: true,
+        };
+        command(&host, &to);
+        while host.tick(host.clock.get() + 60.0) {}
+        let log = host.log.take();
+        assert_eq!(log[log.len() - 2..], ["scroll 0 400", "ScrollEnd"]);
+        // Fingers that lift between two frames too.
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -50.0));
+        drag_end(&host, 0.0, 0.0);
+        host.tick(host.clock.get() + 60.0);
+        assert_eq!(
+            host.log.take(),
+            [
+                "ScrollDragStart",
+                "scroll 0 450",
+                "ScrollDragEnd",
+                "ScrollEnd"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_jump_out_of_a_glide_reports_only_where_it_goes() {
+        let host = TestHost::new(scroll_state((300.0, 5000.0), false));
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -50.0));
+        drag_end(&host, 0.0, -2000.0);
+        host.tick(50.0);
+        host.log.take();
+        // The core takes an offset with the jump's count for the jump's own.
+        let to = Command::ScrollTo {
+            x: Points(0.0),
+            y: Points(4000.0),
+            animated: false,
+        };
+        command(&host, &to);
+        assert_eq!(
+            host.log.take(),
+            ["MomentumEnd", "scroll 0 4000", "ScrollEnd"]
+        );
     }
 
     #[test]
