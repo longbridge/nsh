@@ -907,10 +907,11 @@ unsafe extern "C" fn call_lazy(
     let index = (opaque >> 1).wrapping_sub(1);
     // SAFETY: QuickJS passes `argc` live arguments.
     let assigned = (opaque & 1 != 0).then(|| V::dup(cx, unsafe { Args::new(argc, argv) }.get(0)));
-    let result = match (assigned, global_names().nth(index)) {
-        (assigned, None) => crate::standard::lazy(cx, index.wrapping_sub(STANDARD), assigned),
-        (None, Some(_)) => materialize(cx).map(|()| global_value(cx, index)),
-        (Some(value), Some(name)) => {
+    let result = match assigned {
+        _ if index >= STANDARD => crate::standard::lazy(cx, index - STANDARD, assigned),
+        None => materialize(cx).map(|()| global_value(cx, index)),
+        Some(value) => {
+            let name = global_names().nth(index).unwrap_or_default();
             js::assign_global(cx, &name.to_string_lossy(), value, false).map(|()| V::undefined())
         }
     };
