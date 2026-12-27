@@ -422,17 +422,25 @@ pub(crate) fn array_of<T>(cx: Ctx, items: &[T], make: impl Fn(&T) -> R<V>) -> R<
 
     if items.len() > BUFFERED {
         let array = new_array(cx, Vec::new())?;
-        if !inherits_an_index(cx, array.raw())? {
-            for (i, item) in items.iter().enumerate() {
-                let value = make(item)?.take();
-                // SAFETY: a live array, which takes the value. Assigned: no
-                // prototype has the index, so it becomes the array's own.
-                if unsafe { qjs::JS_SetPropertyUint32(cx, array.raw(), i as u32, value) } < 0 {
-                    return Err(Throw);
+        let assign = !inherits_an_index(cx, array.raw())?;
+        for (i, item) in items.iter().enumerate() {
+            let value = make(item)?.take();
+            // SAFETY: a live array, which takes the value. Assigned where no
+            // prototype has the index, so it becomes the array's own; that is
+            // faster than defining it.
+            let r = unsafe {
+                if assign {
+                    qjs::JS_SetPropertyUint32(cx, array.raw(), i as u32, value)
+                } else {
+                    let flags = qjs::JS_PROP_C_W_E as c_int;
+                    qjs::JS_DefinePropertyValueUint32(cx, array.raw(), i as u32, value, flags)
                 }
+            };
+            if r < 0 {
+                return Err(Throw);
             }
-            return Ok(array);
         }
+        return Ok(array);
     }
     if items.len() <= SMALL {
         // Without the heap: a deep list holds a buffer per level.

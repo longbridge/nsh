@@ -133,12 +133,13 @@ pub(crate) fn lazy(raw: js::Ctx, index: usize, assigned: Option<js::V>) -> js::R
     Ok(js::V::undefined())
 }
 
-/// Installs group `group` of [`LAZY`] with `install`, unless it was already. The
-/// accessors stay meanwhile, for the installation to assign, then the values
-/// replace those that can go (the app may have frozen or sealed
-/// `globalThis`). What the app made of a name (its own property, or none)
-/// makes room for the installation, then is put back. One that is not
-/// configurable cannot: the installation's assignment throws, at every use.
+/// Installs group `group` of [`LAZY`] with `install`, unless it was already.
+/// Plain properties replace the accessors first, which the installation
+/// assigns without a call; where they cannot (the app froze or sealed
+/// `globalThis`), the accessors stay to be assigned. What the app made of a
+/// name (its own property, or none) makes room for the installation, then is
+/// put back. One that is not configurable cannot: the installation's
+/// assignment throws, at every use.
 fn install_lazy(
     cx: &Ctx<'_>,
     group: usize,
@@ -162,6 +163,12 @@ fn install_lazy(
             let lazy = now.is_some_and(|now| web::is_lazy(raw, now, web::STANDARD + index));
             let (property, _) = was.insert((property, lazy));
             if lazy {
+                // A plain property the installation assigns without a call.
+                // SAFETY: a live object and atom.
+                if unsafe { define_plain(raw, global.raw(), property.atom, js::V::undefined()) } < 0
+                {
+                    return Err(Error::Exception);
+                }
                 continue;
             }
             // SAFETY: a live object, no proxy, and a live atom.
@@ -180,7 +187,7 @@ fn install_lazy(
         install(cx)?;
         for ((property, lazy), index) in were.iter().flatten().zip(first..) {
             let installed = &mut web(raw).standard_globals[index];
-            if *lazy {
+            if *lazy && !installed.is_undefined() {
                 let value = installed.clone_ref();
                 // SAFETY: a live object and atom.
                 if unsafe { define_plain(raw, global.raw(), property.atom, value) } < 0 {
@@ -195,15 +202,16 @@ fn install_lazy(
         Ok(())
     };
     let made = make();
-    if made.is_err() {
+    let failed = made.is_err();
+    if failed {
         // The next use tries again, and reports the error too.
         groups.set(groups.get() & !bit);
         web(raw).standard_globals[first..first + names.len()].fill_with(js::V::undefined);
     }
-    // What the app made of them, also after an error.
+    // What the app made of them; after an error, the accessors too.
     were.into_iter()
         .flatten()
-        .filter(|(_, lazy)| !lazy)
+        .filter(|(_, lazy)| failed || !lazy)
         .map(|(property, _)| property.restore())
         .fold(made, Result::and)
 }
@@ -241,10 +249,17 @@ impl ModuleDef for CryptoModule {
         let apps = own_property(cx, "crypto")?;
         let index = lazy_names().position(|(name, _)| name == "crypto");
         let value = web(raw).standard_globals[index.expect("a lazy global")].clone_ref();
-        if !value.is_undefined() {
-            js::define(raw, js::global(raw).raw(), "crypto", value, true)
-                .map_err(|js::Throw| Error::Exception)?;
+        // SAFETY: compares live values of a live context.
+        let own = apps
+            .descriptor
+            .as_ref()
+            .is_some_and(|now| unsafe { qjs::JS_IsStrictEqual(raw, now.value, value.raw()) });
+        if own || value.is_undefined() {
+            // Nothing of the app's to make room in.
+            return bounds::CryptoModule::evaluate(cx, exports);
         }
+        js::define(raw, js::global(raw).raw(), "crypto", value, true)
+            .map_err(|js::Throw| Error::Exception)?;
         let evaluated = bounds::CryptoModule::evaluate(cx, exports);
         apps.restore()?;
         evaluated
