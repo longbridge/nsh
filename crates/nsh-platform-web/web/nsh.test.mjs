@@ -12449,13 +12449,11 @@ const modal = (config, events = []) =>
   ({ _kind: "modal", _id: 3, _modal: config, _events: new Set(events) });
 
 test("a web view's page is told when an Escape would close something", (t) => {
-  const { player, engine, posted } = reportingPlayer(t);
+  const { player, posted } = reportingPlayer(t);
   player.syncPages();
   player.syncPages();
-  engine.escape = 0xffffffff;
-  player.syncPages();
-  engine.escape = -1;
-  player.syncPages();
+  player.op_oe(["oe", true]);
+  player.op_oe(["oe", false]);
   assert.deepEqual(posted, [{ closes: false }, { closes: true }, { closes: false }]);
   for (const [config, events, closes] of [
     [{}, [], true],
@@ -12522,23 +12520,6 @@ test("a page that cannot have the user's input reports none", (t) => {
   assert.deepEqual(engine.presses, [], "the page is under a modal");
 });
 
-test("an engine call looks for the top modal only when an overlay opens or closes", (t) => {
-  const { player, engine, posted } = reportingPlayer(t);
-  player.schedule = () => {};
-  let looked = 0;
-  player.topModal = () => { looked++; return null; };
-  player.syncPages();
-  looked = 0;
-  player.call(() => {});
-  player.call(() => {});
-  assert.equal(looked, 0);
-  player.call(() => { engine.escape = 0xffffffff; });
-  player.call(() => { engine.escape = -1; });
-  player.call(() => {});
-  assert.equal(looked, 1);
-  assert.deepEqual(posted, [{ closes: false }, { closes: true }, { closes: false }]);
-});
-
 test("a modal that changes whether Escape closes it tells the pages", (t) => {
   const { player, posted } = reportingPlayer(t);
   const el = { ...modal({}), isConnected: false };
@@ -12561,9 +12542,16 @@ test("focus going into a page that reports nothing is a press on its web view", 
     el._reports = false;
     player.blurredIntoPage();
     assert.deepEqual(engine.presses, [[8, 205, 40]]);
-    globalThis.document = { activeElement: {} };
+    globalThis.document = { activeElement: {}, hasFocus: () => true };
     player.blurredIntoPage();
     assert.equal(engine.presses.length, 1);
+    // The app's own `focus()` is no press; the next move into the page is.
+    frame.focus = () => { globalThis.document.activeElement = frame; };
+    player.focusPage(frame);
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 1);
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 2);
   } finally {
     globalThis.document = savedDocument;
   }

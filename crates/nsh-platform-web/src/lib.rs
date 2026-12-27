@@ -1753,7 +1753,12 @@ fn flush() {
                     // is matched too.
                     let used = !keymap.is_empty() || keymap.takes_typed();
                     let keymap = used.then(|| keymap.clone());
+                    let was = nsh_overlay_escape();
                     KEYMAP.with(|k| *k.borrow_mut() = keymap);
+                    let now = nsh_overlay_escape();
+                    if was != now {
+                        out.overlay_escape(now >= 0.0);
+                    }
                     continue;
                 }
                 match item {

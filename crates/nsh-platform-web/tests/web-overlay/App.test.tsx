@@ -49,3 +49,18 @@ test("with the keyboard in the app, a press in the page closes the menu once", a
   await app.wait(300);
   expect(app.shows("Menu: open=false closes=1")).toBe(true);
 });
+
+test("a press in a page that reports nothing closes the menu, the app focusing the page does not", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Page: text= escapes=0 downs=0", { timeout: 10_000 });
+  await app.type("id:field", "a");
+  await openMenu(app, 0);
+  await app.press("id:silent", { position: { x: 40, y: 30 } });
+  await app.waitFor("Menu: open=false closes=1");
+
+  await app.type("id:field", "b");
+  await openMenu(app, 1);
+  await app.press("Focus silent page");
+  await app.wait(300);
+  expect(app.shows("Menu: open=true closes=1")).toBe(true);
+});

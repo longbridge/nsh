@@ -3869,6 +3869,7 @@ class Player {
     this.fileOperations.clear();
     // Replacing an app skips the individual view deletions.
     this.reporting?.clear();
+    this.overlayCloses = false;
     for (const el of this.gpuViews ?? []) this.dropGpu(el, el._id);
     for (const el of [...(this.componentViews ?? [])]) this.dropComponent(el);
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
@@ -3947,9 +3948,6 @@ class Player {
       this.deferred = [];
       for (const g of deferred) this.call(g);
     }
-    // Here, not in `apply`: a batch of shortcuts alone has nothing for the
-    // DOM. What changes a modal syncs by itself: this runs on every call.
-    if (this.reporting?.size && this.overlayCloses() !== this.overlayClosed) this.syncPages();
   }
 
   /** The engine wants a frame (`request_frame`): the native animations
@@ -6366,7 +6364,7 @@ class Player {
       return;
     }
     if (page) {
-      page.focus({ preventScroll: true });
+      this.focusPage(page);
       if (!el._webShown) el._focusPage = true;
       this.pressFocus = page;
       return;
@@ -12800,8 +12798,16 @@ class Player {
     if (html != null || url) queueMicrotask(() => this.webNavigation(el, "onLoadStart", true));
   }
 
+  /** The app gives the page in `frame` the focus: no press of the user's
+   * (`blurredIntoPage`). */
+  focusPage(frame) {
+    // Without the window's focus the move sends no `blur` that takes this.
+    if (globalThis.document?.hasFocus?.() && document.activeElement !== frame) this.gaveFocus = frame;
+    frame.focus({ preventScroll: true });
+  }
+
   /** Web view `el` starts to load a page, which takes over the keyboard
-   * from the one there (`webLoaded`). */
+   * from the one there (`webShown`). */
   webLoading(el) {
     el._webShown = false;
     if (globalThis.document?.activeElement === el._frameEl) el._focusPage = true;
@@ -12813,19 +12819,25 @@ class Player {
     if (el._events.has("onNavigationStateChange")) this.event(el._id, "onNavigationStateChange", state);
   }
 
+  /** The page web view `el` was given is there. Where its frame took the
+   * focus before, the page never heard of it, and typing would reach
+   * neither the page nor the app. */
+  webShown(el) {
+    const frame = el._frameEl;
+    if (el._focusPage && document.activeElement === frame) {
+      frame.blur();
+      this.focusPage(frame);
+    }
+    el._focusPage = false;
+    el._webShown = true;
+  }
+
   webLoaded(el) {
     const frame = el._frameEl;
     if (!frame.getAttribute("src") && !frame.hasAttribute("srcdoc")) return;
-    // The frame took the focus before this page was in it, which never
-    // heard of it: typing would reach neither the page nor the app.
-    if (el._focusPage) {
-      el._focusPage = false;
-      if (document.activeElement === frame) {
-        frame.blur();
-        frame.focus({ preventScroll: true });
-      }
-    }
-    el._webShown = true;
+    // The load may be of HTML another replaced since: its bridge says which
+    // one is there.
+    if (!el._token) this.webShown(el);
     if (el._token) {
       // The frame may show another site's page by now (a link of the HTML),
       // which gets a port as well. Only the HTML's bridge knows the token:
@@ -12846,6 +12858,7 @@ class Player {
         (this.reporting ??= new Set()).add(el);
         this.syncPages();
         for (const data of waiting.held) port.postMessage(data);
+        this.webShown(el);
       };
       el._port?.close();
       el._port = waiting;
@@ -12862,8 +12875,10 @@ class Player {
     this.reporting?.delete(el);
   }
 
-  overlayCloses() {
-    return !this.trapped && this.wasm?.nsh_overlay_escape?.() >= 0;
+  /** Whether a plain Escape cancels an open overlay (`nsh_overlay_escape`). */
+  op_oe([, closes]) {
+    this.overlayCloses = closes;
+    this.syncPages();
   }
 
   modalCloses() {
@@ -12877,8 +12892,7 @@ class Player {
    * which they must know before the key comes. */
   syncPages() {
     if (!this.reporting?.size) return;
-    this.overlayClosed = this.overlayCloses();
-    const closes = this.overlayClosed || this.modalCloses();
+    const closes = !!this.overlayCloses || this.modalCloses();
     for (const el of this.reporting) {
       if (el._closes === closes) continue;
       el._closes = closes;
@@ -12926,6 +12940,9 @@ class Player {
   blurredIntoPage() {
     if (this.stopping || !this.wasm) return;
     const frame = globalThis.document?.activeElement;
+    const given = this.gaveFocus;
+    this.gaveFocus = null;
+    if (given && given === frame) return;
     const el = frame?.parentNode;
     if (!el || el._frameEl !== frame || el._reports || !this.root.contains(frame)) return;
     const rect = frame.getBoundingClientRect();
