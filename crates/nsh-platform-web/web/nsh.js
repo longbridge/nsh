@@ -5055,9 +5055,11 @@ class Player {
   detach(el, parent) {
     if (el._dying || el._removedFrom) return;
     if (el._kind === "screen" && parent?._kind === "stack") {
+      this.wheelGone(el);
       el._removedFrom = parent;
       this.changedStacks.add(parent);
     } else if (this.layoutAnimation?.delete && parent && !this.navigated(el, parent)) {
+      this.wheelGone(el);
       const entry = [el, this.layoutAnimation.delete];
       el._dying = entry;
       el.style.pointerEvents = "none";
@@ -11063,6 +11065,7 @@ class Player {
       restoreTransform(below);
     }
     stack._top = below ?? null;
+    this.wheelGone(screen);
     screen._popping = true;
     // The screen goes, then the app is told (and removes it); an address
     // the browser's back moved waits for the app's answer (`settlePop`).
@@ -12384,6 +12387,7 @@ class Player {
     if (el._leaving) return;
     this.endNavShader(this.root);
     this.endPresentation(el);
+    this.wheelGone(el);
     el._leaving = true;
     const motion = this.modalMotion(el);
     // Through its `transitionShader`: pictured as it shows, then gone under it at once.
@@ -16380,30 +16384,29 @@ class Player {
    * `onWheel` of the nearest view around `e`'s target that listens; true
    * when it takes the wheel: no scroll view is nearer, nor is it one
    * (`input::wheel_listener`). One scroll stays where it went
-   * (`input::WheelLatch`): a view that took it keeps it while it keeps
-   * coming (events 200 ms apart, whichever way it turns, as `wheelLock`
-   * keeps a scroll view's), and a scroll going on in a scroll view
-   * (`wheelLock`) is only observed. Deltas are lines for
+   * (`input::WheelLatch`): the view that heard it first hears it while it
+   * keeps coming (events 200 ms apart, whichever way it turns, as
+   * `wheelLock` keeps a scroll view's), one that observes it while a scroll
+   * view scrolls by it (`wheelLock`), which is never taken. Deltas are lines for
    * `DOM_DELTA_LINE`, points otherwise (a page is the viewport's height).
    */
   wheelEvent(e) {
     if (!this.wheelTracked?.size) return false;
     const now = performance.now();
-    const held = this.wheelTaker;
-    let el = null;
-    let takes = false;
-    if (held && now - held.t < 200
-      && held.el.isConnected && held.el._events?.has("onWheel")) {
-      el = held.el;
-      takes = true;
-    } else {
-      [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
+    const lock = this.wheelLock;
+    const scrolling = !!lock && now - lock.t <= 200 && lock.el.isConnected;
+    let heard = this.wheelHeard;
+    if (heard && (now - heard.t >= 200 || !heard.el.isConnected || !heard.el._events?.has("onWheel")
+      || (!heard.takes && !scrolling))) heard = null;
+    if (!heard) {
+      let [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
       if (takes && !e.ctrlKey) takes = this.wheelAlong(el, e);
-      const lock = this.wheelLock;
-      if (takes && lock && now - lock.t <= 200 && lock.el.isConnected) takes = false;
+      if (el) heard = { el, takes: takes && !scrolling };
     }
-    this.wheelTaker = takes ? { el, t: now } : null;
-    if (!el) return false;
+    this.wheelHeard = heard;
+    if (!heard) return false;
+    heard.t = now;
+    const { el, takes } = heard;
     const r = el.getBoundingClientRect();
     const z = this.cssZoom(el);
     const [pageX, pageY] = this.point(e);
@@ -16416,6 +16419,12 @@ class Player {
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
     });
     return takes;
+  }
+
+  /** `el` starts to animate out: a listener in it hears no more of the
+   * scroll it has (`wheelEvent`). */
+  wheelGone(el) {
+    if (this.wheelHeard && el.contains(this.wheelHeard.el)) this.wheelHeard = null;
   }
 
   /** Whether listener `el` takes wheel `e` along its axis
