@@ -6758,8 +6758,9 @@ class Player {
       const el = ordered[i];
       const track = el._track;
       let prev = (track && el.parentNode === track ? track : el).previousElementSibling;
-      while (prev && treeOrder(prev) == null) prev = prev.previousElementSibling;
-      if (prev && treeOrder(prev) > el._order) restacked = true;
+      let at;
+      while (prev && (at = treeOrder(prev)) == null) prev = prev.previousElementSibling;
+      if (prev && at > el._order) restacked = true;
     }
     this.restacked = restacked;
   }
