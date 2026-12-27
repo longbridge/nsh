@@ -1030,8 +1030,8 @@ impl RichEditorSession {
     }
 
     /// Gives a `RichEditorPlugin`'s decorations (keyed by its `key`):
-    /// highlights, placeholders, components in the text. They map through
-    /// every change natively until set again.
+    /// highlights, placeholders, concealed ranges and components in the
+    /// text. They map through every change natively until set again.
     pub(crate) fn set_decorations(
         this: Instance<Self>,
         key: String,
@@ -2113,6 +2113,34 @@ mod tests {
         assert_eq!(json.0["meta"]["custom"], json!(1));
         let back = transaction_from_json(&state, &json.0).unwrap();
         assert_eq!(state.apply(back).unwrap().doc().text_content(), "axb");
+    }
+
+    #[test]
+    fn concealed_ranges_keep_their_spec_through_json() {
+        use crate::rich_editor::state::Decoration;
+
+        let plugin = RichEditorPlugin::new("syntax".into()).plugin();
+        let state = editor("a🌙b")
+            .state()
+            .reconfigure(vec![plugin.clone()])
+            .unwrap();
+        let mut tr = state.tr();
+        let range = RichDecoration {
+            from: 2,
+            to: Some(4),
+            kind: plugins::RichDecorationKind::Conceal,
+            spec: Some(json::AttrsJson(json!({ "key": "moon" }))),
+            ..RichDecoration::default()
+        };
+        set_decorations_meta(&mut tr, &plugin.key(), &[range], || unreachable!()).unwrap();
+        let json = transaction_json(&tr, None);
+        let back = transaction_from_json(&state, &json.0).unwrap();
+        let expected = Decoration::conceal(2, 4).with_spec([("key".into(), json!("moon"))].into());
+        for change in [tr, back] {
+            let next = state.apply(change).unwrap();
+            let set = plugin.decorations(&next).unwrap();
+            assert_eq!(set.find(None, None), [&expected]);
+        }
     }
 
     #[test]

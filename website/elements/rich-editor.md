@@ -636,8 +636,8 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
   (ProseMirror's `handleKeyDown` returning `false`): the editor then moves the caret or deletes as if the key had not
   been captured. The answer comes a JS turn later, so a hand-back is dropped when the document or selection changed
   meanwhile (another key typed first).
-- `editor.setDecorations(key, decorations)`: inline attributes, node attributes and [components in the
-  text](#components-in-the-text), drawn without changing the document. They follow every change until set again.
+- `editor.setDecorations(key, decorations)`: style inline text or nodes, hide text or draw [components in the
+  text](#components-in-the-text) without changing the document. Decorations follow edits until you set them again.
   The attributes are `class` and, as in ProseMirror, `style`: CSS declarations (`"color: #f00; font-size: 20px"`) of the
   properties an element's `style` has, applied over the classes.
 - `filterTransaction(hook)` and `appendTransaction(hook)` see the transactions the app's own calls make (`run`,
@@ -646,6 +646,28 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
   before the transaction until they answered. To change it, return a transaction from `appendTransaction`: a call that
   changes the editor from inside either hook is refused (`run`, `insertContent`, `pasteText` and `pasteHTML` return
   `false`; `dispatch`, `setContent` and `setDecorations` throw). `on("revision", …)` hears every change, typing included.
+
+#### Hide text without deleting it
+
+Use `kind: "conceal"` to hide Markdown delimiters in a plain text document. The editor shows `Plan` without
+leaving gaps for the asterisks. `editor.getText()` still returns `**Plan**`.
+
+```tsx
+import { RichEditorPlugin, createRichEditor, starterKit } from "nsh/base";
+
+const editor = createRichEditor({
+  content: "**Plan**",
+  plugins: [starterKit(), new RichEditorPlugin("syntax")],
+});
+editor.setDecorations("syntax", [
+  { kind: "conceal", from: 1, to: 3 },
+  { kind: "conceal", from: 7, to: 9 },
+]);
+```
+
+The first paragraph's text starts at position 1. Each range starts at `from` and stops just before `to`.
+Count UTF-16 code units and keep both ends on character boundaries.
+Call `editor.setDecorations("syntax", [])` to show the delimiters again.
 
 #### Components in the text
 

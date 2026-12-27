@@ -5959,6 +5959,19 @@ tap text:CommitHeld
 expect Shown later
 covers [nsh/base] RichDecorationViewProps
 
+# base-rich-editor-conceal
+tap id:case-base-rich-editor-conceal
+expect See 🌙 tonight
+absent See **🌙** tonight
+tap text:InsertBeforeSyntax
+expect Plan: See 🌙 tonight
+tap text:RevealSyntax
+expect Plan: See **🌙** tonight
+tap text:UndoInsert
+expect See **🌙** tonight
+absent Plan: See **🌙** tonight
+covers [nsh/base] RichEditorPlugin
+
 # base-rich-editor-paste-hooks
 tap id:case-base-rich-editor-paste-hooks
 expect PasteHooks true paste true
