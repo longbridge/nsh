@@ -208,6 +208,19 @@ test('Tab reaches a sticky cell in its place in the tree, not where its track is
           };
           for (let i=1;i<order.length;i++) { tab(false, order[i-1], order[i]); tab(true, order[i], order[i-1]); }
           if (went.length) throw Error(label+': '+went.join(', '));
+          // Inserted anew after its siblings (its zIndex changed), a cell
+          // is out of its track, which has no place without it.
+          if (label==='top') {
+            for (const id of [4, 5, 6, 7, 8]) { const el=views.get(id); (el.parentNode===el._track?el._track:el).remove(); }
+            for (const id of [4, 5, 6, 7, 8]) list.append(views.get(id)._track ?? views.get(id));
+            player.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7, 8]]);
+            if (player.restacked) throw Error('restacked in tree order');
+            player.op_i(['i', 3, 4, null]);
+            player.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7, 8]]);
+            if (!player.restacked) throw Error('a cell out of its track: restack not seen');
+            tab(false, 2, 4); tab(false, 4, 5); tab(true, 4, 2);
+            if (went.length) throw Error('a cell out of its track: '+went.join(', '));
+          }
           root.remove();
         }
         document.body.dataset.result='passed';
