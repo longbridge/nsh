@@ -164,8 +164,12 @@ fn install_lazy(
             let (property, _) = was.insert((property, lazy));
             if lazy {
                 // A plain property the installation assigns without a call.
+                // `process` is not assigned, so its accessor waits for the
+                // value.
                 // SAFETY: a live object and atom.
-                if unsafe { define_plain(raw, global.raw(), property.atom, js::V::undefined()) } < 0
+                if index != PROCESS
+                    && unsafe { define_plain(raw, global.raw(), property.atom, js::V::undefined()) }
+                        < 0
                 {
                     return Err(Error::Exception);
                 }
@@ -209,7 +213,7 @@ fn install_lazy(
         web(raw).standard_globals[first..first + names.len()].fill_with(js::V::undefined);
     }
     // What the app made of them; after an error, the accessors too.
-    were.into_iter()
+    were.iter()
         .flatten()
         .filter(|(_, lazy)| failed || !lazy)
         .map(|(property, _)| property.restore())
@@ -340,13 +344,13 @@ fn own_property<'a, 'js>(cx: &'a Ctx<'js>, name: &'static str) -> Result<OwnProp
 
 impl OwnProperty<'_, '_> {
     /// Puts the property back as it was (deleting it when there was none).
-    fn restore(self) -> Result<()> {
+    fn restore(&self) -> Result<()> {
         let raw = self.cx.as_raw().as_ptr();
         // SAFETY: a live context; `Drop` frees the descriptor's values and the
         // atom after `JS_DefineProperty` took its own references.
         unsafe {
             let global = qjs::JS_GetGlobalObject(raw);
-            let result = match self.descriptor {
+            let result = match &self.descriptor {
                 Some(d) => {
                     let has = (qjs::JS_PROP_HAS_CONFIGURABLE | qjs::JS_PROP_HAS_ENUMERABLE) as i32;
                     let kind = if d.flags & qjs::JS_PROP_GETSET as i32 != 0 {
