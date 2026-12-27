@@ -323,6 +323,7 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_column(parent);
         self.nodes[parent as usize].children[pos] = new_key;
         self.nodes[new_key as usize].parent = parent;
+        self.note_arrival(parent, new_key);
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);
@@ -451,8 +452,6 @@ impl<M: TextEngine> Core<M> {
         if from != NO_KEY {
             self.input_bar_moves(child);
             self.note_move(from, parent);
-        } else {
-            self.note_arrival(parent, child);
         }
         let mut before = before.map(|b| self.key(b)).transpose()?;
         // Appended below the built-in bar, which stays on top.
@@ -562,6 +561,9 @@ impl<M: TextEngine> Core<M> {
             self.set_hidden_in_text(child, false);
         }
         self.nodes[child as usize].parent = parent;
+        if from != parent {
+            self.note_arrival(parent, child);
+        }
         self.group_readers_linked(child, true);
         if self.nodes[child as usize].kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
@@ -1274,15 +1276,12 @@ impl<M: TextEngine> Core<M> {
         self.orientation_pages.retain(|&(k, _)| k != key);
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
-        let watched =
-            !node.children.is_empty() && self.components.executor.watches.borrow().placements > 0;
         for &c in &node.children {
             if let Some(child) = self.nodes.get_mut(c as usize)
                 && child.parent == key
             {
                 child.parent = NO_KEY;
-                if watched {
-                    child.was_detached = true;
+                if child.positional.has(Positional::PLACEMENT) {
                     self.components.placement_roots.push(child.id);
                 }
             }

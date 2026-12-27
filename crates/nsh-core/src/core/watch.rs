@@ -9,7 +9,7 @@ use std::{cell::Cell, rc::Rc};
 
 use rustc_hash::FxHashSet;
 
-use super::{Core, Key, NO_KEY};
+use super::{Core, Key, NO_KEY, Positional};
 use crate::{
     Measurement, NodeId, TextEngine,
     element::{
@@ -278,29 +278,38 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn note_departure(&mut self, key: Key) {
         let parent = self.nodes[key as usize].parent;
         if parent != NO_KEY && self.components.executor.watches.borrow().placements > 0 {
-            self.nodes[key as usize].was_detached = true;
-            self.components
-                .placement_roots
-                .push(self.nodes[key as usize].id);
+            let node = &self.nodes[key as usize];
+            if node.positional.has(Positional::PLACEMENT) {
+                self.components.placement_roots.push(node.id);
+            }
             self.note_relinked(parent);
         }
     }
 
-    /// Notes that a node of no parent came into `parent`: what an order
-    /// watch knows to be out of the tree may be back.
+    /// Marks a container and what is above it. A marked subtree that moves
+    /// marks its new ancestors; an old mark only costs an extra check.
+    fn mark_placement(&mut self, mut key: Key) {
+        while key != NO_KEY {
+            let node = &mut self.nodes[key as usize];
+            if node.positional.has(Positional::PLACEMENT) {
+                break;
+            }
+            node.positional |= Positional::PLACEMENT;
+            key = node.parent;
+        }
+    }
+
+    /// Notes that a node came into `parent` from another parent or from none:
+    /// what an order watch knows to be out of the tree may be back, or a
+    /// group may have moved out with it.
     pub(super) fn note_arrival(&mut self, parent: Key, child: Key) {
-        let watches = self.components.executor.watches.borrow();
-        if !watches.away {
-            return;
-        }
         let node = &self.nodes[child as usize];
-        // A group can return in a new wrapper, but not in a new leaf.
-        let returning = node.was_detached || !node.children.is_empty();
-        if returning {
+        if node.positional.has(Positional::PLACEMENT) {
             self.components.placement_roots.push(node.id);
+            self.mark_placement(parent);
         }
-        if returning || watches.uncontained {
-            drop(watches);
+        // An item of a group that split can come back anywhere.
+        if self.components.executor.watches.borrow().uncontained {
             self.note_relinked(parent);
         }
     }
@@ -388,6 +397,9 @@ impl<M: TextEngine> Core<M> {
             } else {
                 self.common_ancestor(&paths)
             });
+            if placement && let Some(key) = container.get().and_then(|id| self.key(id).ok()) {
+                self.mark_placement(key);
+            }
             let mut order: Vec<usize> = (0..nodes.len()).collect();
             // Stable: what is not in the tree keeps its place among itself.
             order.sort_by(|&a, &b| match (&paths[a], &paths[b]) {

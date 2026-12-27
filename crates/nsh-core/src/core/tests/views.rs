@@ -1300,11 +1300,83 @@ fn FlappedGroup() -> impl IntoElement {
             false
         },
     );
+    // Keep a parent around the group when the flap releases its own view.
     flap().open(open).child(
-        view()
-            .child(view().element_ref(&refs[0]))
-            .child(view().element_ref(&refs[1])),
+        view().child(
+            view()
+                .child(view().element_ref(&refs[0]))
+                .child(view().element_ref(&refs[1])),
+        ),
     )
+}
+
+#[test]
+fn a_placement_watch_hears_a_closed_group_moved_straight_back_into_the_tree() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .get()
+        .unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        OPEN.with(Cell::get).unwrap().set(false);
+    }
+    c.commit().unwrap();
+    assert!(native_parent(&c, group).is_some());
+    c.apply(Op::Insert {
+        parent: ROOT_ID,
+        child: group,
+        before: None,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    AWAY.with(|a| {
+        assert_eq!(*a.borrow(), [vec![false; 2], vec![true; 2], vec![false; 2]]);
+    });
+}
+
+#[test]
+fn a_placement_watch_follows_the_new_ancestors_of_a_moved_group() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .get()
+        .unwrap();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let detach = || Op::Remove {
+        parent: ROOT_ID,
+        child: 901,
+    };
+    // The group stays in the tree. No new watch run can mark its new parent.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 901,
+                tag: Tag::View,
+            },
+            insert(ROOT_ID, 901),
+            insert(901, group),
+        ],
+    );
+    c.commit();
+    apply(&mut c, vec![detach(), insert(ROOT_ID, 901)]);
+    c.commit();
+    AWAY.with(|a| assert_eq!(*a.borrow(), [vec![false; 2]]));
+    c.apply(detach()).unwrap();
+    c.commit();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![true; 2])));
+    c.apply(insert(ROOT_ID, 901)).unwrap();
+    c.commit();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![false; 2])));
 }
 
 #[test]
@@ -1320,7 +1392,8 @@ fn a_placement_watch_follows_a_group_out_of_the_tree_and_back() {
         c.commit().unwrap();
         AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
         if !shown {
-            // Inserting and detaching a sibling leaves the group alone.
+            // A new row with children beside the closed group cannot carry
+            // it. Neither change should queue a walk from each container.
             let calls = AWAY.with(|a| a.borrow().len());
             apply(
                 &mut c,
@@ -1329,6 +1402,15 @@ fn a_placement_watch_follows_a_group_out_of_the_tree_and_back() {
                         id: 901,
                         tag: Tag::View,
                     },
+                    Op::Create {
+                        id: 902,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: 901,
+                        child: 902,
+                        before: None,
+                    },
                     Op::Insert {
                         parent: ROOT_ID,
                         child: 901,
@@ -1336,6 +1418,7 @@ fn a_placement_watch_follows_a_group_out_of_the_tree_and_back() {
                     },
                 ],
             );
+            assert!(c.components.placement_roots.is_empty());
             c.commit().unwrap();
             AWAY.with(|a| assert_eq!(a.borrow().len(), calls));
             c.apply(Op::Remove {
@@ -1343,6 +1426,7 @@ fn a_placement_watch_follows_a_group_out_of_the_tree_and_back() {
                 child: 901,
             })
             .unwrap();
+            assert!(c.components.placement_roots.is_empty());
             c.commit();
             AWAY.with(|a| assert_eq!(a.borrow().len(), calls));
         }
