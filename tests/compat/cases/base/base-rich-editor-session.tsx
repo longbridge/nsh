@@ -75,6 +75,11 @@ function App() {
       const runs = schema.parseMarkdown(md).content?.[0].content;
       return runs?.map((run) => `${run.text}[${run.marks?.map((mark) => mark.type).sort().join(",")}]`).join("") ?? "";
     });
+    step("Beside CJK text", () => {
+      const md = schema.serialize(schema.parseMarkdown("**注意：**1~3天或5~7天"));
+      const runs = schema.parseMarkdown(md).content?.[0].content;
+      return runs?.map((run) => `${run.text}[${run.marks?.map((mark) => mark.type).join(",") ?? ""}]`).join("") ?? "";
+    });
     step("Unicode spaces", () => {
       const md = schema.serialize(schema.parseMarkdown("**&#160;Plan&#12288;**"));
       const runs = schema.parseMarkdown(md).content?.[0].content;

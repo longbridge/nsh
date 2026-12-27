@@ -33,6 +33,11 @@ A blank line there would end the item.
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
 and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
 
+The Markdown reader takes its syntax tree from `TextView`'s (`text_view::markdown::read_tree`): emphasis beside
+Chinese, Japanese and Korean text follows the CJK-friendly rule, a bare URL ends where such text starts, and
+strikethrough takes two tildes. So what `TextView` shows bold is bold in the editor too, and stays so when the writer's
+Markdown is read again.
+
 The Markdown writer uses backtick fences for code blocks. It writes backticks and ASCII whitespace in a
 language as character references. This keeps the language in one token and line endings out of the code.
 

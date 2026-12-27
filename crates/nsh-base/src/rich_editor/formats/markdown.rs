@@ -2,6 +2,8 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! Emphasis and bare URLs beside Chinese, Japanese and Korean text and
+//! single tildes read as in `TextView` (`text_view::markdown::read_tree`).
 //! Backticks and ASCII whitespace in a code block's language are written as
 //! character references.
 //! A character reference keeps the first space or tab on a paragraph
@@ -44,12 +46,13 @@ use serde_json::Value;
 
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
-    mdast_parse::{html_end, to_mdast},
+    mdast_parse::html_end,
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
         model::{Attrs, Fragment, Mark, Node, Schema},
         tables::{TableMap, TableRole, colspan, rowspan, table_node_types, table_role},
     },
+    text_view::markdown::read_tree,
 };
 
 /// The schema's names for what Markdown expresses. The defaults are the
@@ -266,11 +269,7 @@ const PART: usize = 16 * 1024;
 /// footnote definitions apply to the whole text, so a text whose parts
 /// define any is parsed again as a whole.
 fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
-    let parse = |text: &str| {
-        to_mdast(text, markdown::ParseOptions::gfm())
-            .map(Mdast)
-            .map_err(FormatError::Markdown)
-    };
+    let parse = |text: &str| read_tree(text).map_err(FormatError::Markdown);
     let ends = part_ends(input, PART);
     if ends.len() > 1 {
         let mut start = 0;
@@ -2506,6 +2505,42 @@ mod tests {
         let doc = f.parse(&schema, "*__Note__: save*").unwrap();
         let out = f.serialize(&doc).unwrap();
         assert!(doc.eq(&f.parse(&schema, &out).unwrap()), "{out:?}");
+    }
+
+    #[test]
+    fn marks_beside_cjk_punctuation_are_read() {
+        for (md, text, mark) in [
+            ("**注意：**请看", "注意：", "bold"),
+            ("这是*「重点」*吗", "「重点」", "italic"),
+            ("~~删除：~~了", "删除：", "strike"),
+        ] {
+            let (doc, _) = round_trip(md);
+            let marked: Vec<_> = doc
+                .child(0)
+                .content()
+                .children()
+                .iter()
+                .filter(|n| !n.marks().is_empty())
+                .map(|n| (n.text().unwrap(), n.marks()[0].ty.name()))
+                .collect();
+            assert_eq!(marked, [(text, mark)]);
+        }
+    }
+
+    #[test]
+    fn single_tildes_are_text() {
+        let (doc, _) = round_trip("1~3天或5~7天");
+        let text = doc.child(0).child(0);
+        assert_eq!(text.text(), Some("1~3天或5~7天"));
+        assert!(text.marks().is_empty());
+    }
+
+    #[test]
+    fn bare_urls_end_where_cjk_text_starts() {
+        let (doc, _) = round_trip("见 https://example.com。下一句");
+        let paragraph = doc.child(0).content();
+        let texts: Vec<_> = paragraph.children().iter().map(Node::text).collect();
+        assert_eq!(texts, ["见 ", "https://example.com", "。下一句"].map(Some));
     }
 
     #[test]
