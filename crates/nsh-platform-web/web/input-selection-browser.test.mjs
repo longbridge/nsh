@@ -37,6 +37,8 @@ test('a field reports where its caret is before the text typed there', { skip: !
   await writeFile(join(dir, 'index.html'), `<!doctype html><body style="margin:0"><script type="module">
     import { Player } from '${module}';
     const player = Object.create(Player.prototype);
+    window.measured = 0;
+    player.caretMoved = () => { measured++; };
     player.views = new Map(); player.call = () => {}; player.setState = () => {};
     window.heard = [];
     player.event = (id, kind, data) => {
@@ -118,6 +120,25 @@ test('a field reports where its caret is before the text typed there', { skip: !
     await key('rawKeyDown', 'ArrowRight', 39);
     await key('keyDown', 'y', 89, { text: 'y' });
     assert.deepEqual(await evaluate('heard'), [[0, 4], [4, 4], 'Rusty'], 'with the arrow held');
+    await key('keyUp', 'y', 89);
+    await key('keyUp', 'ArrowRight', 39);
+
+    // A key held types its letters without a report for each, and nothing
+    // measures the caret before an edit.
+    await evaluate('start()');
+    await key('rawKeyDown', 'ArrowRight', 39);
+    await key('keyUp', 'ArrowRight', 39);
+    await evaluate('heard.length = 0; measured = 0');
+    for (const autoRepeat of [false, true, true]) await key('keyDown', 'y', 89, { text: 'y', autoRepeat });
+    assert.deepEqual(await evaluate('heard'), ['Rusty', 'Rustyy', 'Rustyyy'], 'a key held');
+    assert.equal(await evaluate('measured'), 0, 'the caret measured before an edit');
+    await key('keyUp', 'y', 89);
+
+    // The text just typed selected, and left at its end by a key still held.
+    await evaluate('heard.length = 0; field.setSelectionRange(0, 7); new Promise((r) => setTimeout(r, 50))');
+    await key('rawKeyDown', 'ArrowRight', 39);
+    await key('keyDown', 'y', 89, { text: 'y' });
+    assert.deepEqual(await evaluate('heard'), [[0, 7], [7, 7], 'Rustyyyy'], 'back where the last edit was');
     await key('keyUp', 'y', 89);
     await key('keyUp', 'ArrowRight', 39);
 
