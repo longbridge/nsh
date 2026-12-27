@@ -931,6 +931,11 @@ impl Ctx {
         if input.focused.replace(focused) == focused {
             return;
         }
+        if focused && !crate::popup::refocusing() {
+            // A click into the field moves the focus without NSH: a
+            // component, or a web view whose page had it, blurs now.
+            crate::native::focus_moved(Some(view.ns()));
+        }
         set_focused(&surface, &view, focused);
         if focused {
             // AppKit receives input clicks outside the drawn-text pointer path.

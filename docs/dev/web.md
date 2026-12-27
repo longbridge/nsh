@@ -1438,7 +1438,13 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   its origin unless it is the player's own (which must not reach it either); the browser hides what such a page
   does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
   the frame again. Navigations inside a frame are not checked against the `webview` capability (the core checks the
-  source it is given).
+  source it is given). `focus()` on a web view that is no stop of Tab focuses the `<iframe>` (`focusPressable`): a page
+  of another origin cannot take the keyboard from the app on its own, and Chrome drops the page's focused element as
+  the focus leaves the frame, so the page puts its caret back in its window's `focus` event
+  (`crates/nsh-platform-web/tests/web-focus`, `--target web` only). A page still loading hears no focus the frame
+  has already, so the frame gives it up and takes it again once the page is there (`webShown`; HTML says so with its
+  bridge's token, as a `load` may be of HTML replaced since): after a `focus()` that came first, and when a new
+  source or `reload` replaces the page that had the keyboard.
   The HTML's bridge also tells the player what its page gets events of its own for: each press (`press`, placed in
   the window and reported as `nsh_press_on_native`, so overlays hear `onPressOutside`; the page still gets the
   click) and, while an overlay or a modal would close on it (`closes`, which the player sends ahead, `syncPages`,
@@ -1447,8 +1453,9 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   under a modal, nor its Escape while the keyboard is elsewhere. That Escape, its repeats and its release are kept
   from the page, and the focus stays in it; otherwise the key is the page's, also when the app has an `escape`
   binding of its own. A page without the bridge (another site's, or without scripts) reports nothing: the focus
-  moving into it from the app (the window's `blur`) counts as a press on its view, but once it has the focus neither
-  a press in it nor Escape closes anything. `crates/nsh-platform-web/tests/web-overlay` checks this in Chrome.
+  moving into it from the app (the window's `blur`) counts as a press on its view, unless the player gave it
+  (`focusPage`), but once it has the focus neither a press in it nor Escape closes anything.
+  `crates/nsh-platform-web/tests/web-overlay` checks this in Chrome.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source
