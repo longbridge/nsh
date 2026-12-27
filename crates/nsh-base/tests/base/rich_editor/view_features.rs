@@ -1838,18 +1838,14 @@ fn replacement_decorations_conceal_and_substitute_rendered_text() {
     assert_eq!(doc_text(session.state().doc()), "- **hi**!");
 }
 
-#[test]
-fn keys_skip_concealed_delimiters_and_edit_the_visible_text() {
+fn concealed_editor(os: Os, lines: &[&str], hidden: Vec<Decoration>) -> (Headless, EditorSession) {
     use nsh_base::rich_editor::state::{DecorationSet, PluginSpec, PluginState, Transaction};
 
-    struct Delimiters;
+    struct Delimiters(Vec<Decoration>);
 
     impl PluginSpec for Delimiters {
         fn init_state(&self, _: &EditorStateConfig, state: &EditorState) -> Option<PluginState> {
-            Some(Arc::new(DecorationSet::create(
-                state.doc(),
-                vec![Decoration::conceal(1, 3), Decoration::conceal(7, 9)],
-            )))
+            Some(Arc::new(DecorationSet::create(state.doc(), self.0.clone())))
         }
 
         fn apply_state(
@@ -1870,19 +1866,29 @@ fn keys_skip_concealed_delimiters_and_edit_the_visible_text() {
         }
     }
 
+    let schema = starter::schema();
+    let doc = schema.node_from_json(&paragraphs(lines)).unwrap();
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(vec![Arc::new(Delimiters(hidden))]),
+    )
+    .unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    let held = session.clone();
+    let mut app = start_session(move || held.clone(), os, os == Os::MacOs, Idiom::Desktop);
+    app.type_text("id:editor", "").unwrap();
+    (app, session)
+}
+
+#[test]
+fn keys_skip_concealed_delimiters_and_edit_the_visible_text() {
     for os in [Os::Linux, Os::MacOs, Os::Windows] {
-        let schema = starter::schema();
-        let doc = schema.node_from_json(&paragraphs(&["**Plan**"])).unwrap();
-        let state = EditorState::create(
-            EditorStateConfig::new(schema)
-                .doc(doc)
-                .plugins(vec![Arc::new(Delimiters)]),
-        )
-        .unwrap();
-        let session = EditorSession::new(state, NodeViews::new());
-        let held = session.clone();
-        let mut app = start_session(move || held.clone(), os, os == Os::MacOs, Idiom::Desktop);
-        app.type_text("id:editor", "").unwrap();
+        let (mut app, session) = concealed_editor(
+            os,
+            &["**Plan**"],
+            vec![Decoration::conceal(1, 3), Decoration::conceal(7, 9)],
+        );
         keys(&mut app, &["ctrl+home", "right"]);
         assert_eq!(session.state().selection().head(), 4, "{os:?}");
         app.type_text("id:editor", "x").unwrap();
@@ -1902,6 +1908,27 @@ fn keys_skip_concealed_delimiters_and_edit_the_visible_text() {
         assert_eq!(doc_text(session.state().doc()), "**xlay**");
         app.type_text("id:editor", "z").unwrap();
         see(&mut app, "zxlay");
+    }
+}
+
+#[test]
+fn backspace_and_delete_join_paragraphs_across_concealed_markers() {
+    for os in [Os::Linux, Os::MacOs, Os::Windows] {
+        let (mut app, session) = concealed_editor(
+            os,
+            &["ab", "**cd** e"],
+            vec![Decoration::conceal(5, 7), Decoration::conceal(9, 11)],
+        );
+        keys(&mut app, &["ctrl+end", "home", "backspace"]);
+        assert_eq!(doc_text(session.state().doc()), "ab**cd** e", "{os:?}");
+
+        let (mut app, session) = concealed_editor(
+            os,
+            &["**ab**", "cd"],
+            vec![Decoration::conceal(1, 3), Decoration::conceal(5, 7)],
+        );
+        keys(&mut app, &["ctrl+home", "right", "right", "delete"]);
+        assert_eq!(doc_text(session.state().doc()), "**ab**cd", "{os:?}");
     }
 }
 

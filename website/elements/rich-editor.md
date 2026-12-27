@@ -674,6 +674,10 @@ Typing at either edge of a hidden range keeps the new text visible. With no sele
 skip the delimiters and remove the visible character in that direction. At the start, Delete removes `P`,
 leaving `**lan**` in the document. Backspace just before `P` leaves both asterisks in place.
 
+Hidden delimiters at a paragraph boundary do not prevent Backspace or Delete from joining the paragraphs.
+Deleting by word with Ctrl+Backspace or Ctrl+Delete (Option instead of Ctrl on macOS) removes any hidden
+delimiters within the deleted range.
+
 #### Components in the text
 
 A decoration of `kind: "view"` draws a component in the line at `from`: a reference count after a heading, a run button
