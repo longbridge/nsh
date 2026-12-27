@@ -401,6 +401,81 @@ pub(crate) fn new_array(cx: Ctx, items: Vec<V>) -> R<V> {
     })
 }
 
+/// An array of `make` for each of `items`, every one a property of its own
+/// whatever the prototypes have. `make` runs no app code.
+pub(crate) fn array_of<T>(cx: Ctx, items: &[T], make: impl Fn(&T) -> R<V>) -> R<V> {
+    /// As many go through a buffer of their own (64 KiB). More would hold a
+    /// long array twice.
+    const BUFFERED: usize = 4096;
+    /// Values owned until the array takes them.
+    struct Buffer(Ctx, Vec<Raw>);
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            for value in self.1.drain(..) {
+                // SAFETY: owned values of a live context.
+                unsafe { qjs::JS_FreeValue(self.0, value) };
+            }
+        }
+    }
+
+    if items.len() > BUFFERED {
+        let array = new_array(cx, Vec::new())?;
+        if !inherits_an_index(cx, array.raw())? {
+            for (i, item) in items.iter().enumerate() {
+                let value = make(item)?.take();
+                // SAFETY: a live array, which takes the value. Assigned: no
+                // prototype has the index, so it becomes the array's own.
+                if unsafe { qjs::JS_SetPropertyUint32(cx, array.raw(), i as u32, value) } < 0 {
+                    return Err(Throw);
+                }
+            }
+            return Ok(array);
+        }
+    }
+    let mut buffer = Buffer(cx, Vec::with_capacity(items.len()));
+    for item in items {
+        buffer.1.push(make(item)?.take());
+    }
+    let mut values = std::mem::take(&mut buffer.1);
+    // SAFETY: the array takes the values, also when it cannot be made.
+    V::checked(cx, unsafe {
+        qjs::JS_NewArrayFrom(cx, values.len() as c_int, values.as_mut_ptr())
+    })
+}
+
+/// Whether an item assigned to `array` may meet a prototype's: one has an
+/// index of its own, or is no plain object or array (a proxy, a string).
+fn inherits_an_index(cx: Ctx, array: Raw) -> R<bool> {
+    let plain = new_object(cx)?;
+    let mut object = V::dup(cx, array);
+    // SAFETY: live objects; the names are owned until freed.
+    unsafe {
+        loop {
+            object = V::checked(cx, qjs::JS_GetPrototype(cx, object.raw()))?;
+            if !is_object(object.raw()) {
+                return Ok(false);
+            }
+            if !qjs::JS_IsArray(object.raw())
+                && qjs::JS_GetClassID(object.raw()) != qjs::JS_GetClassID(plain.raw())
+            {
+                return Ok(true);
+            }
+            let (mut names, mut len) = (ptr::null_mut(), 0);
+            let flags = qjs::JS_GPN_STRING_MASK as c_int;
+            if qjs::JS_GetOwnPropertyNames(cx, &mut names, &mut len, object.raw(), flags) < 0 {
+                return Err(Throw);
+            }
+            // QuickJS makes the atom of an index from the number, with this
+            // bit, and lists those first.
+            let index = len > 0 && (*names).atom & (1 << 31) != 0;
+            qjs::JS_FreePropertyEnum(cx, names, len);
+            if index {
+                return Ok(true);
+            }
+        }
+    }
+}
+
 pub(crate) fn global(cx: Ctx) -> V {
     // SAFETY: a new reference to the global object.
     V::own(cx, unsafe { qjs::JS_GetGlobalObject(cx) })
@@ -461,55 +536,6 @@ fn try_define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -> R<boo
         r
     };
     if r < 0 { Err(Throw) } else { Ok(r > 0) }
-}
-
-/// Deletes `obj`'s own property `key`, unless it is not configurable.
-pub(crate) fn delete(cx: Ctx, obj: Raw, key: &str) -> R<()> {
-    let atom = new_atom(cx, key)?;
-    // SAFETY: a live object; the atom is ours to free.
-    let r = unsafe {
-        let r = qjs::JS_DeleteProperty(cx, obj, atom, 0);
-        qjs::JS_FreeAtom(cx, atom);
-        r
-    };
-    if r < 0 { Err(Throw) } else { Ok(()) }
-}
-
-/// The functions of an accessor property (`undefined` for one it lacks).
-pub(crate) struct Accessor {
-    pub(crate) getter: V,
-    pub(crate) setter: V,
-}
-
-impl Accessor {
-    /// Whether both functions are the ones of `other`.
-    pub(crate) fn same(&self, other: &Accessor) -> bool {
-        same(self.getter.raw(), other.getter.raw()) && same(self.setter.raw(), other.setter.raw())
-    }
-}
-
-/// `obj`'s own property `key` when it is an accessor, without calling it.
-pub(crate) fn own_accessor(cx: Ctx, obj: Raw, key: &str) -> R<Option<Accessor>> {
-    let atom = new_atom(cx, key)?;
-    // SAFETY: reads an own property's descriptor, whose values are owned
-    // when it is found.
-    unsafe {
-        let mut desc = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
-        let found = qjs::JS_GetOwnProperty(cx, &mut desc, obj, atom);
-        qjs::JS_FreeAtom(cx, atom);
-        if found < 0 {
-            return Err(Throw);
-        }
-        if found == 0 {
-            return Ok(None);
-        }
-        drop(V::own(cx, desc.value));
-        let accessor = Accessor {
-            getter: V::own(cx, desc.getter),
-            setter: V::own(cx, desc.setter),
-        };
-        Ok((desc.flags & qjs::JS_PROP_GETSET as c_int != 0).then_some(accessor))
-    }
 }
 
 /// An app's assignment to lazy global `name`: a property in place of the
@@ -1090,9 +1116,23 @@ pub(crate) fn data_view_getters(cx: Ctx) -> R<Vec<V>> {
     ["buffer", "byteOffset", "byteLength"]
         .into_iter()
         .map(|name| {
-            own_accessor(cx, proto.raw(), name)?
-                .map(|accessor| accessor.getter)
-                .ok_or_else(|| type_error(cx, "DataView.prototype lacks a getter"))
+            let atom = new_atom(cx, name)?;
+            // SAFETY: reads an own property's descriptor, whose values are
+            // owned when it is found.
+            unsafe {
+                let mut desc = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
+                let found = qjs::JS_GetOwnProperty(cx, &mut desc, proto.raw(), atom);
+                qjs::JS_FreeAtom(cx, atom);
+                if found < 0 {
+                    return Err(Throw);
+                }
+                if found == 0 {
+                    return Err(type_error(cx, "DataView.prototype lacks a getter"));
+                }
+                qjs::JS_FreeValue(cx, desc.value);
+                qjs::JS_FreeValue(cx, desc.setter);
+                Ok(V::own(cx, desc.getter))
+            }
         })
         .collect()
 }

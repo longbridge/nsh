@@ -137,9 +137,11 @@ fn an_apps_own_property_for_a_lazy_global_survives_the_first_read() {
             define("Request", { set(value) { assigned = value; } });
             define("Response", { value: "mine" });
             define("AbortSignal", { get: () => "mine" });
+            // NSH's own, of another global.
+            define("Event", own("CustomEvent"));
             delete globalThis.Blob;
 
-            out.push(new Event("ok").type, typeof own("Event").value);
+            out.push(new Event("ok").type, typeof own("Event").value, Event === CustomEvent);
             out.push(fetch, own("fetch").set === undefined, Headers, Response, typeof Blob);
             out.push(new URL("https://a.b/c").pathname, reads);
             globalThis.Request = "assigned";
@@ -155,7 +157,7 @@ fn an_apps_own_property_for_a_lazy_global_survives_the_first_read() {
         );
         assert_eq!(
             out,
-            r#"["ok","function","mine",true,"mine","mine","undefined","/c",1,"assigned","function","again",false,"mine"]"#,
+            r#"["ok","undefined",true,"mine",true,"mine","mine","undefined","/c",1,"assigned","function","again",false,"mine"]"#,
             "harden: {harden}"
         );
     }

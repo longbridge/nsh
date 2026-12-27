@@ -2247,10 +2247,7 @@ fn json_raw(cx: web::js::Ctx, json: &nsh_core::JsonValue) -> web::js::R<web::js:
         J::Bool(b) => V::bool(*b),
         J::Number(n) => V::num(n.as_f64().unwrap_or(0.0)),
         J::String(s) => js::string(cx, s)?,
-        J::Array(items) => {
-            let items = items.iter().map(|item| json_raw(cx, item));
-            js::new_array(cx, items.collect::<js::R<_>>()?)?
-        }
+        J::Array(items) => js::array_of(cx, items, |item| json_raw(cx, item))?,
         J::Object(fields) => {
             let object = js::new_object(cx)?;
             for (key, item) in fields {
@@ -6186,6 +6183,54 @@ source.set(2);"#,
                     )
                     .unwrap();
                 assert_eq!(out, "true true", "harden: {harden}");
+            });
+        }
+    }
+
+    /// The same for a list too long to go through a buffer, by whatever its
+    /// prototypes are.
+    #[test]
+    fn a_long_json_list_has_its_own_items_whatever_the_prototypes_have() {
+        let numbers: Vec<_> = (0..10_000).collect();
+        let json = serde_json::json!(numbers);
+        for prototypes in [
+            "",
+            "Object.defineProperty(Array.prototype, 9000, accessor);",
+            "Object.defineProperty(Object.prototype, 9000, accessor);",
+            "Object.defineProperty(Object.prototype, 9000, { value: 0 });",
+            "Object.setPrototypeOf(Array.prototype, new Proxy({}, { set() { calls++; return true; } }));",
+            "Object.setPrototypeOf(Array.prototype, new String('text'));",
+            "Object.setPrototypeOf(Array.prototype, null);",
+        ] {
+            let host = Host::with_options(HostOptions {
+                harden: false,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            host.eval_source(&format!(
+                r#"
+                globalThis.calls = 0;
+                const accessor = {{ get() {{ return -1; }}, set() {{ calls++; }} }};
+                {prototypes}
+                "#
+            ))
+            .unwrap();
+            host.cx.with(|cx| {
+                let value = json_value(&cx, &json).unwrap();
+                cx.globals().set("value", value).unwrap();
+                let out: String = cx
+                    .eval(
+                        r#"
+                        let own = 0;
+                        for (let i = 0; i < value.length; i++) {
+                            const d = Object.getOwnPropertyDescriptor(value, i);
+                            if (d && d.value === i && d.writable && d.enumerable && d.configurable) own++;
+                        }
+                        `${value.length} ${own} ${calls}`
+                        "#,
+                    )
+                    .unwrap();
+                assert_eq!(out, "10000 10000 0", "{prototypes}");
             });
         }
     }

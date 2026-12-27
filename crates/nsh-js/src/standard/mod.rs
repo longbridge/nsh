@@ -4,9 +4,9 @@
 //! Browser I/O uses host Web APIs; pure standard modules stay upstream-owned.
 #[cfg(feature = "crypto")]
 use rquickjs::module::{Declarations, Exports, ModuleDef};
-use rquickjs::{Ctx, Error, Module, Result, Value, object::Accessor, qjs};
+use rquickjs::{Ctx, Error, Module, Result, Value, qjs};
 
-use crate::web::{js, web};
+use crate::web::{self, js, web};
 
 mod bounds;
 mod console;
@@ -86,70 +86,44 @@ const LAZY: &[(&[&str], Init)] = &[(&["process"], init_process)];
 /// [`crate::sandbox::harden`].
 pub(crate) fn install<'js>(cx: &Ctx<'js>) -> Result<()> {
     init_buffer(cx)?;
-    let globals = cx.globals();
-    for &(names, init) in LAZY {
-        for &name in names {
-            globals.prop(
-                name,
-                Accessor::new(
-                    move |cx: Ctx<'js>| -> Result<Value<'js>> {
-                        init(&cx)?;
-                        // Not what the global object now has: that may
-                        // still be this accessor.
-                        Ok(installed(&cx, name).unwrap_or_else(|| Value::new_undefined(cx)))
-                    },
-                    move |cx: Ctx<'js>, value: Value<'js>| -> Result<()> {
-                        init(&cx)?;
-                        if installed(&cx, name).is_none() {
-                            // The installation's own assignment.
-                            keep(&cx, name, &value);
-                            return Ok(());
-                        }
-                        let raw = cx.as_raw().as_ptr();
-                        let value = js::V::dup(raw, value.as_raw());
-                        js::assign_global(raw, name, value, true)
-                            .map_err(|js::Throw| Error::Exception)
-                    },
-                )
-                .configurable()
-                .enumerable(),
-            )?;
-            let raw = cx.as_raw().as_ptr();
-            let accessor = accessor(cx, name)?.expect("just defined");
-            web(raw).standard_accessors.push((name, accessor));
-        }
+    let names = lazy_names().map(|(name, _)| name.as_bytes());
+    web::define_lazy(cx.as_raw().as_ptr(), web::STANDARD, names, true)
+        .map_err(|js::Throw| Error::Exception)
+}
+
+/// The names of [`LAZY`], each with its group's installation.
+fn lazy_names() -> impl Iterator<Item = (&'static str, Init)> {
+    LAZY.iter()
+        .flat_map(|&(names, init)| names.iter().map(move |&name| (name, init)))
+}
+
+/// The accessor of the lazy global at `index` of [`lazy_names`], read or
+/// `assigned`: installs its group, then gives the value installed, not what
+/// the global object now has, which may still be this accessor.
+pub(crate) fn lazy(raw: js::Ctx, index: usize, assigned: Option<js::V>) -> js::R<js::V> {
+    // SAFETY: a live context.
+    let cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+    let Some((name, init)) = lazy_names().nth(index) else {
+        return Ok(js::V::undefined());
+    };
+    init(&cx).map_err(|e| match e {
+        Error::Exception => js::Throw,
+        e => js::type_error(raw, &e.to_string()),
+    })?;
+    match (assigned, installed(raw, name)) {
+        (None, value) => return Ok(value.unwrap_or_default()),
+        (Some(value), Some(_)) => js::assign_global(raw, name, value, true)?,
+        // The installation's own assignment.
+        (Some(value), None) => web(raw).standard_globals.push((name, value)),
     }
-    Ok(())
+    Ok(js::V::undefined())
 }
 
 /// The value lazy global `name` was installed with, if it was.
-fn installed<'js>(cx: &Ctx<'js>, name: &str) -> Option<Value<'js>> {
-    let globals = &web(cx.as_raw().as_ptr()).standard_globals;
+fn installed(raw: js::Ctx, name: &str) -> Option<js::V> {
+    let globals = &web(raw).standard_globals;
     let (_, value) = globals.iter().find(|(n, _)| *n == name)?;
-    // SAFETY: a new reference to a value of this context.
-    Some(unsafe { Value::from_raw(cx.clone(), value.clone_ref().take()) })
-}
-
-/// Keeps what lazy global `name` was installed with, for its accessor.
-fn keep<'js>(cx: &Ctx<'js>, name: &'static str, value: &Value<'js>) {
-    let raw = cx.as_raw().as_ptr();
-    let value = js::V::dup(raw, value.as_raw());
-    web(raw).standard_globals.push((name, value));
-}
-
-/// Global `name`'s own property when it is an accessor.
-fn accessor(cx: &Ctx<'_>, name: &str) -> Result<Option<js::Accessor>> {
-    let raw = cx.as_raw().as_ptr();
-    js::own_accessor(raw, js::global(raw).raw(), name).map_err(|js::Throw| Error::Exception)
-}
-
-/// Whether global `name` is still the accessor [`install`] defined.
-fn is_lazy(cx: &Ctx<'_>, name: &str) -> Result<bool> {
-    let Some(now) = accessor(cx, name)? else {
-        return Ok(false);
-    };
-    let accessors = &web(cx.as_raw().as_ptr()).standard_accessors;
-    Ok(accessors.iter().any(|(n, a)| *n == name && a.same(&now)))
+    Some(value.clone_ref())
 }
 
 /// Installs the group of `name` with `install`, unless it was already. The
@@ -179,39 +153,43 @@ fn install_lazy(
     let global = js::global(raw);
     // SAFETY: a live object, no proxy.
     let extensible = unsafe { qjs::JS_IsExtensible(raw, global.raw()) } > 0;
-    let mut apps = Vec::new();
-    let make = || {
+    let mut were = Vec::with_capacity(names.len());
+    let mut make = || {
         for &name in names {
-            let lazy = is_lazy(cx, name)?;
-            if !lazy {
-                apps.push(own_property(cx, name)?);
+            let property = own_property(cx, name)?;
+            let index = lazy_names().position(|(n, _)| n == name);
+            let index = web::STANDARD + index.expect("a lazy global");
+            let now = property.descriptor.as_ref();
+            let lazy = now.is_some_and(|now| web::is_lazy(raw, now, index));
+            let atom = property.atom;
+            were.push((property, lazy));
+            // SAFETY: a live object and atom.
+            if extensible && unsafe { qjs::JS_DeleteProperty(raw, global.raw(), atom, 0) } < 0 {
+                return Err(Error::Exception);
             }
-            if extensible {
-                js::delete(raw, global.raw(), name)
-            } else if !lazy {
+            if !extensible && !lazy {
                 // It could not be put back once deleted.
                 js::define(raw, global.raw(), name, js::V::undefined(), true)
-            } else {
-                Ok(())
+                    .map_err(|js::Throw| Error::Exception)?;
             }
-            .map_err(|js::Throw| Error::Exception)?;
         }
         install(cx)?;
-        for &name in names {
-            if let Some(value) = installed(cx, name) {
-                let value = js::V::dup(raw, value.as_raw());
+        for (&name, (property, _)) in names.iter().zip(&were) {
+            if let Some(value) = installed(raw, name) {
                 js::define(raw, global.raw(), name, value, true)
-                    .map_err(|js::Throw| Error::Exception)?;
             } else {
-                keep(cx, name, &cx.globals().get(name)?);
+                js::get_atom(raw, global.raw(), property.atom)
+                    .map(|value| web(raw).standard_globals.push((name, value)))
             }
+            .map_err(|js::Throw| Error::Exception)?;
         }
         Ok(())
     };
     let made = make();
-    // Each of them, also after an error.
-    apps.into_iter()
-        .map(OwnProperty::restore)
+    // What the app made of them, also after an error.
+    were.into_iter()
+        .filter(|(_, lazy)| !lazy)
+        .map(|(property, _)| property.restore())
         .fold(made, Result::and)
 }
 
@@ -238,8 +216,7 @@ impl ModuleDef for CryptoModule {
 fn with_installed<T>(cx: &Ctx<'_>, name: &'static str, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let raw = cx.as_raw().as_ptr();
     let property = own_property(cx, name)?;
-    if let Some(value) = installed(cx, name) {
-        let value = js::V::dup(raw, value.as_raw());
+    if let Some(value) = installed(raw, name) {
         js::define(raw, js::global(raw).raw(), name, value, true)
             .map_err(|js::Throw| Error::Exception)?;
     }
@@ -296,12 +273,11 @@ impl Drop for OwnProperty<'_, '_> {
 /// Global `name`'s own property, without calling its getter.
 fn own_property<'a, 'js>(cx: &'a Ctx<'js>, name: &'static str) -> Result<OwnProperty<'a, 'js>> {
     let raw = cx.as_raw().as_ptr();
-    let name = std::ffi::CString::new(name).expect("no NUL in a global's name");
     // SAFETY: a live context; the global and the descriptor's values are
     // owned here (freed by `Drop`).
     unsafe {
         let global = qjs::JS_GetGlobalObject(raw);
-        let atom = qjs::JS_NewAtom(raw, name.as_ptr());
+        let atom = qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _);
         if atom == qjs::JS_ATOM_NULL {
             qjs::JS_FreeValue(raw, global);
             return Err(Error::Exception);
