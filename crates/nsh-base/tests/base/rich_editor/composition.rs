@@ -1111,6 +1111,70 @@ fn an_end_reported_as_text_keeps_the_composed_text_once() {
     assert_eq!(doc_text(editor.state().doc()), "abni");
 }
 
+/// Keys the user typed as the app sent "ni h", which AppKit reports before it
+/// hears of the end: the next message has them, not "ni h" again. AppKit ends
+/// the composition as told, with what it composed by then as its text after
+/// the end, or the user has committed before that, with the end after it.
+/// Told to end, it applies the value set first: a word committed before is in
+/// its text no more.
+#[test]
+fn keys_typed_on_macos_as_the_app_sends_go_into_the_next_message() {
+    for (before, on, commit, next) in [
+        // Told to end, the composed text stays as it is.
+        ("", &["ni ha", "ni hao"][..], None, "ao"),
+        ("你好", &["ni ha", "ni hao"], None, "ao"),
+        // One letter deleted, or nothing typed.
+        ("", &["ni"], None, ""),
+        ("你好", &["ni"], None, ""),
+        ("", &[], None, ""),
+        ("你好", &[], None, ""),
+        // Committed by the user: as letters, as a word.
+        ("", &["ni ha", "ni hao"], Some("nihao"), "ao"),
+        ("你好", &["ni ha", "ni hao"], Some("nihao"), "ao"),
+        ("", &["ni ha", "ni hao"], Some("你好"), "你好"),
+        ("你好", &["ni ha", "ni hao"], Some("你好"), "你好"),
+        ("", &[], Some("你"), ""),
+        ("你好", &[], Some("你"), ""),
+    ] {
+        let case = format!("{before:?}, {on:?}, then {commit:?}");
+        let (mut app, editor) = composing_on(Os::MacOs, "ab");
+        if !before.is_empty() {
+            sink_text(&mut app, before);
+        }
+        let start = Some(before.encode_utf16().count() as u32);
+        composition_event(&mut app, true, "ni h", start);
+        reads(&mut app, &editor, &format!("ab{before}ni h"));
+        let mut tr = editor.state().tr();
+        let end = tr.doc().content().size() - 1;
+        tr.delete(1, end).unwrap();
+        editor.dispatch(tr).unwrap();
+        app.wait_until("it ends", Duration::from_secs(5), |_| !editor.composing())
+            .unwrap();
+        for composed in on {
+            composition_event(&mut app, true, composed, start);
+            assert!(!editor.composing(), "{case}");
+        }
+        let mut held = String::new();
+        if let Some(commit) = commit {
+            held = format!("{before}{commit}");
+            sink_text(&mut app, &held);
+            compose(&mut app, false, "");
+        } else {
+            compose(&mut app, false, "");
+            sink_text(&mut app, on.last().unwrap_or(&"ni h"));
+        }
+        app.wait(Duration::from_millis(80)).unwrap();
+        assert_eq!(doc_text(editor.state().doc()), next, "{case}");
+        // The next word, after what the platform holds.
+        let start = held.encode_utf16().count() as u32;
+        composition_event(&mut app, true, "ma", Some(start));
+        reads(&mut app, &editor, &format!("{next}ma"));
+        sink_text(&mut app, &format!("{held}吗"));
+        compose(&mut app, false, "");
+        reads(&mut app, &editor, &format!("{next}吗"));
+    }
+}
+
 /// Screen readers read the composed text once the composition ends, with
 /// the caret after it, not at every key of it.
 #[test]
