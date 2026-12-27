@@ -2905,10 +2905,7 @@ fn down(
                 .is_some_and(|p| p.events.contains(EventKind::PressDown)))
         && let Some(drawn) = &hit.view.state().text
     {
-        crate::words::prepare(&drawn.text, || {
-            let (lx, ly) = local(&hit.view, x, y);
-            crate::text::char_at(&hit.view.state(), lx, ly)
-        });
+        crate::words::prepare(&drawn.text);
     }
     if matches!(key, Key::Touch(_)) && press.is_none() {
         input.taps.take();

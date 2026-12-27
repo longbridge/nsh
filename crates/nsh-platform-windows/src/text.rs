@@ -10888,7 +10888,7 @@ mod tests {
         let s = "𠀀选择这一句话";
         let mut text = AttributedText::default();
         text.push(s, plain(15.0));
-        crate::words::prepare(&text, || Some(3));
+        crate::words::prepare(&text);
         crate::words::wait_for_dictionary();
         assert_eq!(unit_at(s, 3, Unit::Word), (2, 4));
         assert_eq!(extend(s, (2, 4), 6, Unit::Word), (2, 7));

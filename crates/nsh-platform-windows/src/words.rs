@@ -1,6 +1,6 @@
 //! Dictionary words in Chinese and Japanese for `nsh_core::words`. Use
 //! Windows' ICU, warming its dictionary off the window thread on the first
-//! press on an ideograph or kana.
+//! press in text containing an ideograph or kana.
 
 use std::{
     ffi::c_void,
@@ -100,19 +100,25 @@ impl Icu {
 static START: Once = Once::new();
 static ICU: OnceLock<Option<Icu>> = OnceLock::new();
 
-pub(crate) fn prepare(text: &nsh_core::AttributedText, hit: impl FnOnce() -> Option<u32>) {
-    // Equal byte and UTF-16 lengths mean ASCII. Skip even the hit test.
+pub(crate) fn prepare(text: &nsh_core::AttributedText) {
+    // Equal byte and UTF-16 lengths mean ASCII. Skip even the byte scan.
     if START.is_completed() || text.text.len() == text.len_utf16() as usize {
         return;
     }
-    if let Some(index) = hit()
-        && text.text[utf16_to_byte(&text.text, index)..]
-            .chars()
-            .next()
-            .is_some_and(nsh_core::words::is_spaceless)
-    {
+    if contains_spaceless(&text.text) {
         start();
     }
+}
+
+// Check the text rather than hit-testing the press a second time. Test
+// both UTF-8 lead byte ranges without branching so the scan vectorizes.
+fn contains_spaceless(text: &str) -> bool {
+    let candidate = text.as_bytes().chunks(64).any(|block| {
+        block.iter().fold(false, |any, b| {
+            any | matches!(b, 0xE3..=0xE9) | (*b >= 0xEF)
+        })
+    });
+    candidate && text.chars().any(nsh_core::words::is_spaceless)
 }
 
 fn start() {
@@ -145,4 +151,20 @@ pub(crate) fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
 pub(crate) fn wait_for_dictionary() {
     assert!(START.is_completed());
     assert!(ICU.wait().is_some());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_spaceless;
+
+    #[test]
+    fn only_text_with_ideographs_or_kana_needs_the_dictionary() {
+        for text in ["English", "français", "Grüße", "한글", "hello 😀", "。"] {
+            assert!(!contains_spaceless(text), "{text}");
+        }
+        for text in ["中文", "かな", "ｶﾅ", "𠀀", "한글 漢字"] {
+            assert!(contains_spaceless(text), "{text}");
+        }
+        assert!(contains_spaceless(&format!("{}择", "a".repeat(64))));
+    }
 }
