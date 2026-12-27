@@ -2674,15 +2674,16 @@ cargo test -p nsh-core --release bench_ticking_labels -- --ignored --nocapture
 
 ## Plain lines of text (Android)
 
-A text in one style that is limited to one line with an ellipsis at its end is a `TextLayouts.PlainLine`: measured once
-and drawn with one `Canvas.drawText`, without spans, `PrecomputedText` or `StaticLayout`, whether it fits or is cut.
-Only Java changes: the ops and mount items of a commit are the same.
+A text in one style that is limited to one line with an ellipsis at its end is a `TextLayouts.PlainLine`, whether it
+fits or is cut: drawn with one `Canvas.drawText`, without spans, `PrecomputedText` or `StaticLayout`
+(`TextLayouts.cuts` and `plain` say which texts exactly). Only Java changes: the ops and mount items of a commit are
+the same.
 
-Against `e6082ad2b`, 2026-12-26 and 27, release runtime, in an app that is not debuggable (a debuggable one takes about 1.9
-times as long on the Redmi, in one run) and is compiled ahead of time (`cmd package compile`, `speed`, and `everything`
-on the Huawei), in turn with two packages of `main`: ms from an update to Android's frame commit callback, with 95%
-intervals, 20 runs of four openings without the first, each page opened from a native one in a new `NshView`. The first
-four pages have plain lines. The others have none and run the code of `main`:
+Against `e6082ad2b`, 2026-12-26 and 27, release runtime, in an app that is not debuggable and is compiled ahead of time
+(`cmd package compile`, `speed`, and `everything` on the Huawei), in turn with two packages of `main`: ms from an update
+to Android's frame commit callback, with 95% intervals, 20 runs of four openings without the first, each page opened
+from a native one in a new `NshView`. The first four pages have plain lines. The others have none and are laid out as
+on `main`. The holdings, the watchlist, the cards and the narrow prices are from 7166b9d05, the others from 89fcf3a08:
 
 | Page | Honor BKQ-AN00, Android 17: before | Change | 95% | Redmi 26020RN1AC, Android 16: before | Change | 95% | Huawei WLZ-AL10, Android 12: before | Change | 95% |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -2697,8 +2698,9 @@ four pages have plain lines. The others have none and run the code of `main`:
 
 A short text without a limit of one line is no plain line, though it often fits on one: its box is not known when texts
 are prepared, on up to four threads. As a plain line that does not fit it would be prepared again on the engine thread
-alone. Tried that way, the prices in a narrow box took 6.1 ms (4%) longer on the Redmi (2.5 to 9.7), and the names of 14
-characters on two lines 5.2 ms (4%) there and 2.9 ms (8%) on the Honor.
+alone. Tried that way, the prices in a narrow box took 6.1 ms (4%) longer on the Redmi (2.5 to 9.7). In an
+earlier revision, which tried texts that can wrap too, the names of 14 characters on two lines took 5.2 ms (4%) longer
+there and 2.9 ms (8%) on the Honor.
 
 Measure a page opened on its own as well as pages in turn in one view. In turn, after pages of plain lines, the page of
 texts of 45 characters took 8.4 ms (5%) longer on the Huawei, though it runs the same code (an earlier revision). A
