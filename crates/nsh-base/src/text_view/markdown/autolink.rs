@@ -36,9 +36,9 @@ pub(super) fn url_end(source: &str, at: usize) -> Option<(usize, bool)> {
             // Where the parser ends a literal itself.
             '<' => true,
             ']' => !opened && matches!(next, Some('(' | '[')),
-            // The end of the tag or the destination it is in, where it is no
+            // The end of the attribute or the destination it is, where it is no
             // literal: what comes after it is not its own.
-            '"' | '\'' => matches!(next, Some('>' | '/')),
+            '"' | '\'' => source[..at].ends_with(c) && ends_tag(&source[start + offset + 1..]),
             ')' | '>' => destination,
             c => c.is_whitespace(),
         };
@@ -59,6 +59,11 @@ pub(super) fn url_end(source: &str, at: usize) -> Option<(usize, bool)> {
 fn is_destination(before: &str) -> bool {
     let written = before.trim_end_matches([' ', '\t']);
     before.ends_with('<') || written.ends_with("](") || written.ends_with("]:")
+}
+
+/// Whether a tag ends at the start of `rest`.
+fn ends_tag(rest: &str) -> bool {
+    rest.starts_with('>') || rest.starts_with("/>")
 }
 
 /// Whether `c` ends a bare URL: CJK punctuation (full-width forms
@@ -189,13 +194,20 @@ mod tests {
             "[**https://a.dev**](https://a.dev)**，请看**",
             "[存档](https://b.dev/2020/https://a.dev)，请看",
             "<a href='https://a.dev'>请看</a>",
+            "<img src=\"https://a.dev/b.png\"/>请看",
         ] {
             check(text, text);
         }
-        // A bracket of its own.
+        // A bracket or a quotation mark of its own.
         check(
             "https://a.dev/a[0](b)，请看",
             "https://a.dev/a[0](b)|，请看",
+        );
+        check("https://a.dev/o'/，请看", "https://a.dev/o'/|，请看");
+        // Code that ends in the next line: this one is not in the code after it.
+        check(
+            "`a\nb` https://a.dev，见 `c`",
+            "`a\nb` https://a.dev|，见 `c`",
         );
     }
 

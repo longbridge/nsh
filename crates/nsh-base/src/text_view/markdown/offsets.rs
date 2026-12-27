@@ -50,6 +50,9 @@ fn places(text: &str, urls: bool) -> Places {
     }
     let bytes = text.as_bytes();
     let mut runs = Runs::default();
+    // Whether what is between backticks is code. That is not certain after one
+    // with no other in its line: a later line of the paragraph may have it.
+    let mut code = true;
     let mut i = 0;
     while let Some(start) = next_stop(bytes, i) {
         i = start + 1;
@@ -71,7 +74,7 @@ fn places(text: &str, urls: bool) -> Places {
                     i = end;
                 }
             }
-            b'`' if !cjk::escaped(bytes, start) => {
+            b'`' if code && !cjk::escaped(bytes, start) => {
                 while bytes.get(i) == Some(&b'`') {
                     i += 1;
                 }
@@ -79,12 +82,15 @@ fn places(text: &str, urls: bool) -> Places {
                     // Neither URLs nor runs are in it, and a pair of runs can
                     // be around it.
                     Some(end) => i = end,
-                    None => runs.lose(&mut places),
+                    None => {
+                        code = false;
+                        runs.lose(&mut places);
+                    }
                 }
             }
             b'[' | b'<' | b'|' | b'$' | b'_' | b'{' => runs.lose(&mut places),
             b'\r' if bytes.get(i) == Some(&b'\n') => {}
-            b'\n' | b'\r' => runs.end_line(&bytes[i..], &mut places),
+            b'\n' | b'\r' => code |= runs.end_line(&bytes[i..], &mut places),
             _ => {}
         }
     }

@@ -127,14 +127,17 @@ impl Runs {
     }
 
     /// A line ends before `rest`, and the paragraph with it if the next one is
-    /// blank. Another one may be part of the paragraph or not.
-    pub(super) fn end_line(&mut self, rest: &[u8], out: &mut Places) {
+    /// blank, which is returned. Another one may be part of the paragraph or
+    /// not.
+    pub(super) fn end_line(&mut self, rest: &[u8], out: &mut Places) -> bool {
         let next = rest.iter().find(|b| !matches!(b, b' ' | b'\t'));
-        if next.is_none_or(|b| matches!(b, b'\n' | b'\r')) {
+        let ends = next.is_none_or(|b| matches!(b, b'\n' | b'\r'));
+        if ends {
             *self = Runs::Closed;
         } else if !matches!(self, Runs::Closed) {
             self.lose(out);
         }
+        ends
     }
 }
 
