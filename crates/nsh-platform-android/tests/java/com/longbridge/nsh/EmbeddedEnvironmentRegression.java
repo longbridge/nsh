@@ -11,6 +11,7 @@ import android.widget.FrameLayout;
 import java.io.File;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -42,7 +43,7 @@ public final class EmbeddedEnvironmentRegression extends Instrumentation {
             File files = getTargetContext().getFilesDir();
             for (String name : new String[] {"bundle.js", "capabilities.json"}) {
                 try (InputStream asset = getTargetContext().getAssets().open(name)) {
-                    Files.write(new File(files, name).toPath(), asset.readAllBytes());
+                    Files.copy(asset, new File(files, name).toPath(), StandardCopyOption.REPLACE_EXISTING);
                 }
             }
             CompletableFuture<Object> read = new CompletableFuture<>();
