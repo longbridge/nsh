@@ -99,10 +99,13 @@ impl Item {
     }
 }
 
-// A branch of the history: its items, shared so that states share them.
+// A branch of the history: its items, shared so that states share them. The
+// last is apart: a change that merges into it, as typing's do, copies none
+// of the others.
 #[derive(Debug, Clone, Default)]
 struct Branch {
-    items: Vec<Arc<Item>>,
+    before: Arc<Vec<Arc<Item>>>,
+    last: Option<Arc<Item>>,
     event_count: usize,
 }
 
@@ -113,28 +116,65 @@ struct Popped {
 }
 
 impl Branch {
+    fn new(mut items: Vec<Arc<Item>>, event_count: usize) -> Self {
+        let last = items.pop();
+        Self {
+            before: Arc::new(items),
+            last,
+            event_count,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.before.len() + usize::from(self.last.is_some())
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &Arc<Item>> {
+        self.before.iter().chain(&self.last)
+    }
+
+    // The item at `index`, below `len`.
+    fn item(&self, index: usize) -> &Arc<Item> {
+        match self.before.get(index) {
+            Some(item) => item,
+            None => self.last.as_ref().expect("an item of the branch"),
+        }
+    }
+
+    fn into_items(self) -> Vec<Arc<Item>> {
+        let mut items = Arc::unwrap_or_clone(self.before);
+        items.extend(self.last);
+        items
+    }
+
+    // The first `len` items, with room for `more`.
+    fn first(&self, len: usize, more: usize) -> Vec<Arc<Item>> {
+        let mut items = Vec::with_capacity(len + more);
+        items.extend(self.iter().take(len).cloned());
+        items
+    }
+
     // Undoes the last event on `state`: the transaction, the branch
     // without the event and the selection before it.
     fn pop_event(&self, state: &EditorState, preserve_items: bool) -> Option<Popped> {
         if self.event_count == 0 {
             return None;
         }
-        let end = self
-            .items
-            .iter()
-            .rposition(|item| item.selection.is_some())?;
+        let end = (0..self.len())
+            .rev()
+            .find(|&i| self.item(i).selection.is_some())?;
         let mut remap: Option<Mapping> = None;
         let mut map_from = 0usize;
         if preserve_items {
-            let mapping = self.remapping(end, self.items.len());
+            let mapping = self.remapping(end, self.len());
             map_from = mapping.maps.len();
             remap = Some(mapping);
         }
         let mut tr = state.tr();
         let mut add_after: Vec<Arc<Item>> = Vec::new();
         let mut add_before: Vec<Arc<Item>> = Vec::new();
-        for i in (0..self.items.len()).rev() {
-            let item = &self.items[i];
+        for i in (0..self.len()).rev() {
+            let item = self.item(i);
             let Some(step) = &item.step else {
                 if remap.is_none() {
                     let mapping = self.remapping(end, i + 1);
@@ -175,13 +215,10 @@ impl Branch {
                     Some(mapping) => selection.map(&mapping.slice_from_ref(map_from)),
                     None => selection.clone(),
                 };
-                let mut items = self.items[..end].to_vec();
+                let mut items = self.first(end, add_before.len() + add_after.len());
                 items.extend(add_before.into_iter().rev());
                 items.extend(add_after);
-                let remaining = Branch {
-                    items,
-                    event_count: self.event_count - 1,
-                };
+                let remaining = Branch::new(items, self.event_count - 1);
                 return Some(Popped {
                     remaining,
                     tr,
@@ -201,48 +238,52 @@ impl Branch {
         options: &HistoryOptions,
         preserve_items: bool,
     ) -> Branch {
-        let mut new_items: Vec<Arc<Item>> = Vec::new();
+        let mut before = self.before.clone();
+        let mut last = self.last.clone();
         let mut event_count = self.event_count;
-        let mut old_items = self.items.clone();
-        let mut last_item = if preserve_items {
-            None
-        } else {
-            old_items.last().cloned()
-        };
+        // The items `before` has room for: it is copied once, for all of them.
+        let mut more = transform.steps.len();
         for (i, step) in transform.steps.iter().enumerate() {
-            let inverted = step.invert(&transform.docs[i]);
-            let mut item = Arc::new(Item {
+            let item = Item {
                 map: transform.mapping.maps[i].clone(),
-                step: Some(inverted),
-                selection: selection.clone(),
+                step: Some(step.invert(&transform.docs[i])),
+                selection: selection.take(),
                 mirror_offset: None,
-            });
-            if let Some(merged) = last_item.as_ref().and_then(|last| last.merge(&item)) {
-                item = Arc::new(merged);
-                if i > 0 {
-                    new_items.pop();
-                } else {
-                    old_items.pop();
-                }
-            }
-            new_items.push(item.clone());
-            if selection.take().is_some() {
+            };
+            if item.selection.is_some() {
                 event_count += 1;
             }
-            if !preserve_items {
-                last_item = Some(item);
+            let merged = match &last {
+                Some(last) if !preserve_items => last.merge(&item),
+                _ => None,
+            };
+            if merged.is_none()
+                && let Some(last) = last.take()
+            {
+                if Arc::get_mut(&mut before).is_none() {
+                    let mut items = Vec::with_capacity(before.len() + more);
+                    items.extend(before.iter().cloned());
+                    before = Arc::new(items);
+                }
+                Arc::make_mut(&mut before).push(last);
             }
+            last = Some(Arc::new(merged.unwrap_or(item)));
+            more -= 1;
         }
         let overflow = event_count.saturating_sub(options.depth);
-        // Every state keeps its own copy: no room to grow.
-        old_items.reserve_exact(new_items.len());
-        old_items.extend(new_items);
         if overflow > DEPTH_OVERFLOW {
-            cut_off_events(&mut old_items, overflow);
-            event_count -= overflow;
+            let mut items = Branch {
+                before,
+                last,
+                event_count,
+            }
+            .into_items();
+            cut_off_events(&mut items, overflow);
+            return Branch::new(items, event_count - overflow);
         }
         Branch {
-            items: old_items,
+            before,
+            last,
             event_count,
         }
     }
@@ -250,7 +291,7 @@ impl Branch {
     // The maps of the items from..to, with their mirrors.
     fn remapping(&self, from: usize, to: usize) -> Mapping {
         let mut maps = Mapping::new();
-        for (i, item) in self.items.iter().enumerate().take(to).skip(from) {
+        for (i, item) in self.iter().enumerate().take(to).skip(from) {
             let mirror = item
                 .mirror_offset
                 .filter(|&offset| i >= offset && i - offset >= from)
@@ -264,12 +305,9 @@ impl Branch {
         if self.event_count == 0 {
             return self.clone();
         }
-        let mut items = self.items.clone();
+        let mut items = self.first(self.len(), maps.len());
         items.extend(maps.iter().map(|map| Arc::new(Item::map_only(map.clone()))));
-        Branch {
-            items,
-            event_count: self.event_count,
-        }
+        Branch::new(items, self.event_count)
     }
 
     // The branch after a collaboration plugin rebased the last
@@ -279,16 +317,17 @@ impl Branch {
             return self.clone();
         }
         let mut rebased_items = Vec::new();
-        let start = self.items.len().saturating_sub(rebased_count);
+        let start = self.len().saturating_sub(rebased_count);
         let mapping = &transform.mapping;
         let mut new_until = transform.steps.len();
         let mut event_count = self.event_count;
-        event_count -= self.items[start..]
+        event_count -= self
             .iter()
+            .skip(start)
             .filter(|item| item.selection.is_some())
             .count();
         let mut i_rebased = rebased_count;
-        for item in &self.items[start..] {
+        for item in self.iter().skip(start) {
             i_rebased -= 1;
             let Some(pos) = mapping.get_mirror(i_rebased) else {
                 continue;
@@ -314,22 +353,22 @@ impl Branch {
                 rebased_items.push(Arc::new(Item::map_only(map)));
             }
         }
-        let mut items = self.items[..start].to_vec();
+        let mut items = self.first(start, rebased_items.len());
         for map in mapping.maps.iter().take(new_until).skip(rebased_count) {
             items.push(Arc::new(Item::map_only(map.clone())));
         }
         let rebased_len = rebased_items.len();
         items.extend(rebased_items);
-        let branch = Branch { items, event_count };
+        let branch = Branch::new(items, event_count);
         if branch.empty_item_count() > MAX_EMPTY_ITEMS {
-            branch.compress(self.items.len() - rebased_len)
+            branch.compress(self.len() - rebased_len)
         } else {
             branch
         }
     }
 
     fn empty_item_count(&self) -> usize {
-        self.items.iter().filter(|item| item.step.is_none()).count()
+        self.iter().filter(|item| item.step.is_none()).count()
     }
 
     // Maps the steps before `upto` over the map-only items after them and
@@ -339,8 +378,8 @@ impl Branch {
         let mut map_from = remap.maps.len();
         let mut items: Vec<Arc<Item>> = Vec::new();
         let mut events = 0;
-        for i in (0..self.items.len()).rev() {
-            let item = &self.items[i];
+        for i in (0..self.len()).rev() {
+            let item = self.item(i);
             if i >= upto {
                 items.push(item.clone());
                 if item.selection.is_some() {
@@ -377,10 +416,7 @@ impl Branch {
             }
         }
         items.reverse();
-        Branch {
-            items,
-            event_count: events,
-        }
+        Branch::new(items, events)
     }
 }
 
@@ -603,11 +639,33 @@ pub fn redo_depth(state: &EditorState) -> usize {
     history_state(state).map_or(0, |history| history.redo_depth())
 }
 
+/// The undo or redo of the last event that changes the document. A
+/// composition that was cancelled is an event too, which leaves the document
+/// as it was: undone alone, the key would seem to do nothing.
 fn hist_transaction(
     history: &HistoryState,
     state: &EditorState,
     redo: bool,
 ) -> Option<Transaction> {
+    let (mut tr, mut next) = pop_transaction(history, state, redo)?;
+    while tr.doc() == state.doc() {
+        let Some(more) = pop_transaction(&next, state, redo) else {
+            break;
+        };
+        (tr, next) = more;
+    }
+    tr.set_meta_any(HISTORY_META, Arc::new(HistoryMeta { redo, state: next }));
+    tr.set_origin(TransactionOrigin::History);
+    tr.set_meta(ADD_TO_HISTORY, Value::Bool(false));
+    Some(tr)
+}
+
+/// The transaction of one event, and the history after it.
+fn pop_transaction(
+    history: &HistoryState,
+    state: &EditorState,
+    redo: bool,
+) -> Option<(Transaction, HistoryState)> {
     let branch = if redo { &history.undone } else { &history.done };
     let popped = branch.pop_event(state, false)?;
     let selection = popped.selection.resolve(popped.tr.doc());
@@ -634,16 +692,7 @@ fn hist_transaction(
     };
     let mut tr = popped.tr;
     tr.set_selection(selection);
-    tr.set_meta_any(
-        HISTORY_META,
-        Arc::new(HistoryMeta {
-            redo,
-            state: new_state,
-        }),
-    );
-    tr.set_origin(TransactionOrigin::History);
-    tr.set_meta(ADD_TO_HISTORY, Value::Bool(false));
-    Some(tr)
+    Some((tr, new_state))
 }
 
 fn build_command(redo: bool, scroll: bool) -> impl Fn(&EditorState, Dispatch<'_>) -> bool {
@@ -738,8 +787,8 @@ mod tests {
     // How many events the items of the done branch hold.
     fn done_events(state: &EditorState) -> usize {
         let history = history_state(state).unwrap();
-        let items = &history.done.items;
-        items.iter().filter(|item| item.selection.is_some()).count()
+        let items = history.done.iter();
+        items.filter(|item| item.selection.is_some()).count()
     }
 
     #[test]

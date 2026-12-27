@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{BlockRoom, COMPOSITION_SIDE, DOC, Geometry, InlineMap, Run, UpperSpacer, slot_id},
+    geometry::{BlockRoom, DOC, Geometry, InlineMap, Run, UpperSpacer, slot_id},
     node_view::{DecorationViewCx, MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
@@ -1641,13 +1641,15 @@ fn attr_of(attrs: &std::collections::BTreeMap<String, Value>, name: &str) -> Opt
 #[derive(Debug, Clone, PartialEq)]
 enum Piece {
     /// Text with its marks, its inline decorations' classes and `style`
-    /// attributes and, in a highlighted code block, its token.
+    /// attributes, in a highlighted code block its token, and whether an
+    /// input method is composing it.
     Text {
         text: String,
         marks: Vec<Mark>,
         classes: Vec<String>,
         styles: Vec<String>,
         token: Option<Token>,
+        composed: bool,
     },
     /// An inline leaf node at `offset` of the content, drawn as `text`
     /// where it has one ([`Rv::leaf_text`]).
@@ -1664,9 +1666,6 @@ enum Piece {
         class: Option<String>,
         offset: usize,
     },
-    /// What an input method is composing at the caret, before the
-    /// document holds it: drawn in the line, in its block's typography.
-    Composition { text: String },
     /// What keeps an empty textblock a line high.
     Filler,
 }
@@ -1713,14 +1712,14 @@ struct Inline {
 }
 
 /// The pieces of textblock `node` whose content starts at `start`, under
-/// `decorations`, with `composition` (its position and text) where it is
-/// in the block; `leaf_text` is the text an inline leaf is drawn as;
+/// `decorations`, with what an input method composes in it marked
+/// (`composition`, offsets in its content); `leaf_text` is the text an inline leaf is drawn as;
 /// `tokens` color a code block's text (offsets in its content).
 fn inline_of(
     node: &Node,
     start: usize,
     decorations: &[Decoration],
-    composition: Option<(usize, &str)>,
+    composition: Option<(usize, usize)>,
     tokens: &[(usize, usize, Token)],
     leaf_text: impl Fn(&Node) -> Option<String>,
 ) -> Inline {
@@ -1734,7 +1733,7 @@ fn inline_of(
     let mut inline: Vec<InlineLook> = Vec::new();
     let mut raw_conceals: Vec<(usize, usize)> = Vec::new();
     let mut raw_glyphs: Vec<(usize, char)> = Vec::new();
-    // The view decorations and what an input method composes.
+    // The view decorations.
     let mut widgets: Vec<(usize, i32, Piece)> = Vec::new();
     for d in decorations {
         match &d.kind {
@@ -1781,26 +1780,10 @@ fn inline_of(
             _ => {}
         }
     }
-    // After the caret's position, so the caret's offset (and the input
-    // method's candidates at it) stays at the composition's start; the
-    // drawn caret goes past it (`Geometry::caret_glyph_rect`).
-    if let Some((pos, text)) = composition
-        && pos >= start
-        && pos <= end
-        && !text.is_empty()
-    {
-        cuts.push(pos - start);
-        let text = text.to_owned();
-        widgets.push((pos - start, COMPOSITION_SIDE, Piece::Composition { text }));
+    if let Some((from, to)) = composition {
+        cuts.extend([from, to]);
     }
-    crate::sort::sort_by_key(&mut widgets, |(at, side, piece)| {
-        let rank = match piece {
-            Piece::Composition { .. } => 0,
-            _ if *side < 0 => i64::from(*side),
-            _ => i64::from(*side) + 1,
-        };
-        (*at, rank)
-    });
+    crate::sort::sort_by_key(&mut widgets, |(at, side, _)| (*at, *side));
     let mut out = Inline::default();
     let mut text_at = 0u32;
     let mut emitted = 0usize;
@@ -1809,19 +1792,15 @@ fn inline_of(
             && (widgets[emitted].0 < upto || (inclusive && widgets[emitted].0 == upto))
         {
             let (at, side, piece) = widgets[emitted].clone();
-            let len = match &piece {
-                Piece::Composition { text } => utf16_len(text) as u32,
-                _ => 1,
-            };
             out.pieces.push(piece);
             out.map.runs.push(Run {
                 doc: at,
                 doc_len: 0,
                 text: *text_at,
-                text_len: len,
+                text_len: 1,
                 side,
             });
-            *text_at += len;
+            *text_at += 1;
             emitted += 1;
         }
     };
@@ -2025,6 +2004,7 @@ fn inline_of(
                             classes,
                             styles,
                             token,
+                            composed: composition.is_some_and(|(a, b)| a <= from && to <= b),
                         });
                     }
                     from = to;
@@ -2101,12 +2081,18 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
     let highlighted: Signal<Option<(String, Tokens)>> = signal(None);
     let pending: Rc<RefCell<Option<String>>> = Rc::default();
     let detected: Detected = Rc::default();
+    // Its own range: composing in one block draws no other again.
+    let composed_rv = rv.clone();
+    let composition = computed(move || {
+        composed_rv
+            .composition
+            .with(|at| at.and_then(|(block, from, to)| (block == id).then_some((from, to))))
+    });
     let content = computed(move || {
         inline_rv.deco_rev.get();
         let it = item.get();
-        let composition = inline_rv.composition.get();
         let has_decos = !inline_rv.decorations.borrow().is_empty();
-        let start = if has_decos || composition.is_some() {
+        let start = if has_decos {
             inline_rv.doc_rev.get();
             inline_rv.block_pos(id).unwrap_or(0) + 1
         } else {
@@ -2117,14 +2103,11 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
         } else {
             Vec::new()
         };
-        let head = composition
-            .as_ref()
-            .map(|_| inline_rv.st.borrow().selection().head());
         let inline = inline_of(
             &it.node,
             start,
             &decorations,
-            head.zip(composition.as_deref()),
+            composition.get(),
             &code_tokens(&inline_rv, &it.node, highlighted, &pending, &detected),
             |n| inline_rv.leaf_text(n),
         );
@@ -2342,10 +2325,7 @@ fn utf16_tokens(code: &str, tokens: &Tokens) -> Vec<(usize, usize, Token)> {
 /// The placeholder of an empty textblock that shows one (Tiptap's
 /// placeholder extension: `placeholders` by type, else `placeholder`;
 /// while editable, in the anchor's block, at the top level, unless the
-/// flags say otherwise). The block an input method composes in shows
-/// none: the composition, drawn at the caret before the document holds
-/// it, would sit over it (a native input hides its placeholder once it
-/// has marked text).
+/// flags say otherwise).
 fn placeholder_text(rv: &Rv, it: &BlockItem) -> Option<String> {
     let props = rv.props;
     if !it.node.is_textblock() || it.node.content().size() != 0 {
@@ -2361,11 +2341,10 @@ fn placeholder_text(rv: &Rv, it: &BlockItem) -> Option<String> {
     let label = by_type.or_else(|| props.placeholder.get().map(|s| s.to_string()))?;
     let include_children = props.include_children.get();
     let only_current = props.show_only_current.get();
-    let composing = rv.composition.with(Option::is_some);
-    if only_current || composing || !include_children {
+    if only_current || !include_children {
         rv.doc_rev.get();
     }
-    if only_current || composing {
+    if only_current {
         rv.sel_rev.get();
     }
     if general {
@@ -2390,9 +2369,6 @@ fn placeholder_text(rv: &Rv, it: &BlockItem) -> Option<String> {
     }
     let inside = |at: usize| at >= pos && at <= pos + it.node.node_size();
     if only_current && !inside(state.selection().anchor()) {
-        return None;
-    }
-    if composing && inside(state.selection().head()) {
         return None;
     }
     Some(label)
@@ -2544,6 +2520,7 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
             classes,
             styles,
             token,
+            composed,
         } => {
             if let Some((mark, view)) = marks
                 .iter()
@@ -2555,7 +2532,10 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
             if let Some(token) = token {
                 *span.style() = token.style();
             }
-            if marks.is_empty() {
+            if composed {
+                span = span.underline();
+            }
+            if marks.is_empty() && !composed {
                 if let Some(class) = parts::join(classes) {
                     span = span.app_class(class);
                 }
@@ -2593,6 +2573,9 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                             .flat_map(|m| parts::mark_classes(c, m))
                             .collect();
                         list.extend(classes.iter().cloned());
+                        if composed {
+                            list.extend(c.part(Part::Composition).map(|c| c.to_string()));
+                        }
                         parts::join(list)
                     })
                 })
@@ -2602,6 +2585,11 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                             .iter()
                             .flat_map(|m| parts::mark_styles(s, m))
                             .chain(styles.iter().map(|css| parts::css_style(css)))
+                            .chain(
+                                composed
+                                    .then(|| s.part(Part::Composition).cloned())
+                                    .flatten(),
+                            )
                             .collect();
                         merge_styles(&list)
                     })
@@ -2659,9 +2647,6 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                 .app_class(class.map(SharedString::from))
                 .child(view.render(&cx))
                 .into_element()
-        }
-        Piece::Composition { text: t } => {
-            part(text(t).underline(), rv, Part::Composition).into_element()
         }
         Piece::Filler => text("\u{200B}").into_element(),
     }
@@ -3156,7 +3141,7 @@ fn sink_anchor(rv: &Rv) -> Point<Points> {
     // platform would scroll the page to the editor's top as it focuses the
     // sink.
     let caret = rv
-        .caret_rect()
+        .sink_caret_rect()
         .or_else(|| rv.node_selection_box())
         .unwrap_or_default();
     // At the bottom of the caret's line: input methods open their
@@ -3247,24 +3232,33 @@ fn sink(rv: Rv) -> impl IntoElement {
     let menu = rv.clone();
     let moved = rv.clone();
     let trackpad = rv.clone();
-    let text = rv.clone();
     let value = rv.sink_value;
-    let doc_text = Rc::new(RefCell::new(DocText::default()));
     // What screen readers and other accessibility clients read of the
     // text: the sink's own text and selection are the keyboard's context,
     // so the editor gives the platform the selection in the document's
     // text and where it is drawn, in the viewport (the sink's parent),
-    // scroll applied (nsh#5292).
-    let text_selection = {
-        let (rv, doc_text) = (rv.clone(), doc_text.clone());
+    // scroll applied (nsh#5292). While an input method composes they keep
+    // what they read before: its text changes with every key, and a long
+    // document's text is made and given to the platform as a whole.
+    let accessible = {
+        let rv = rv.clone();
+        let last: RefCell<Option<Reading>> = RefCell::default();
+        let doc_text = RefCell::new(DocText::default());
         computed(move || {
+            if rv.composing_text.get()
+                && let Some(last) = &*last.borrow()
+            {
+                return last.clone();
+            }
             rv.doc_rev.get();
             rv.sel_rev.get();
             let state = rv.session.state();
             let sel = state.selection();
-            let mut text = doc_text.borrow_mut();
-            text.of(state.doc());
-            Some((text.offset(sel.from()), text.offset(sel.to())))
+            let mut doc = doc_text.borrow_mut();
+            let text = doc.of(state.doc());
+            let read = (text, (doc.offset(sel.from()), doc.offset(sel.to())));
+            *last.borrow_mut() = Some(read.clone());
+            read
         })
     };
     input()
@@ -3304,11 +3298,10 @@ fn sink(rv: Rv) -> impl IntoElement {
         // visible blocks are the editor's drawing, not a second element.
         .role(AccessibilityRole::Textbox)
         .accessibility_value(move || {
-            text.doc_rev.get();
-            let doc = text.session.state().doc().clone();
+            let (text, selection) = accessible.get();
             Some(AccessibilityValue {
-                text: Some(doc_text.borrow_mut().of(&doc)),
-                text_selection: text_selection.get(),
+                text: Some(text),
+                text_selection: Some(selection),
                 text_selection_rects: text_selection_rects.get(),
                 ..Default::default()
             })
@@ -4279,6 +4272,7 @@ mod tests {
                     classes: Vec::new(),
                     styles: Vec::new(),
                     token: Some(Token::Keyword),
+                    composed: false,
                 }));
                 let name = if i == 250 {
                     format!("compute_{i}_{version}")
@@ -4291,6 +4285,7 @@ mod tests {
                     classes: Vec::new(),
                     styles: Vec::new(),
                     token: Some(Token::Title),
+                    composed: false,
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
                     text: "(x: ".to_owned(),
@@ -4298,6 +4293,7 @@ mod tests {
                     classes: Vec::new(),
                     styles: Vec::new(),
                     token: None,
+                    composed: false,
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
                     text: "usize".to_owned(),
@@ -4305,6 +4301,7 @@ mod tests {
                     classes: Vec::new(),
                     styles: Vec::new(),
                     token: Some(Token::Built),
+                    composed: false,
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
                     text: ") -> ".to_owned(),
@@ -4312,6 +4309,7 @@ mod tests {
                     classes: Vec::new(),
                     styles: Vec::new(),
                     token: None,
+                    composed: false,
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
                     text: "usize".to_owned(),
@@ -4319,6 +4317,7 @@ mod tests {
                     classes: Vec::new(),
                     styles: Vec::new(),
                     token: Some(Token::Built),
+                    composed: false,
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
                     text: " { let v = ".to_owned(),
@@ -4326,6 +4325,7 @@ mod tests {
                     classes: Vec::new(),
                     styles: Vec::new(),
                     token: Some(Token::Keyword),
+                    composed: false,
                 }));
                 out.push(SpanPiece::Piece(Piece::Text {
                     text: format!("{i} }}\n"),
@@ -4333,6 +4333,7 @@ mod tests {
                     classes: Vec::new(),
                     styles: Vec::new(),
                     token: Some(Token::Number),
+                    composed: false,
                 }));
             }
             out
@@ -4544,6 +4545,7 @@ mod tests {
                 classes: Vec::new(),
                 styles: Vec::new(),
                 token: None,
+                composed: false,
             })
         };
         let chip = |key: Option<Value>| {
@@ -4584,42 +4586,26 @@ mod tests {
         }
     }
 
-    /// What an input method composes is drawn where its text will be:
-    /// before a view that comes after content inserted there.
+    /// What an input method composes is the document's text, drawn as a
+    /// span of its own.
     #[test]
-    fn a_composition_is_drawn_before_a_view_that_follows_it() {
+    fn composed_text_is_a_span_of_its_own() {
         let schema = starter::schema();
         let doc = schema
             .node_from_json(&json!({"type": "doc", "content": [
-                {"type": "paragraph", "content": [{"type": "text", "text": "Plan"}]}
+                {"type": "paragraph", "content": [{"type": "text", "text": "Plan ni on"}]}
             ]}))
             .unwrap();
-        let decorations = [
-            Decoration::view(5, 1, |_| view()),
-            Decoration::view(5, 0, |_| view()),
-            Decoration::view(5, -1, |_| view()),
-        ];
-        let inline = inline_of(
-            &doc.child(0).clone(),
-            1,
-            &decorations,
-            Some((5, "ni")),
-            &[],
-            |_| None,
-        );
+        let inline = inline_of(&doc.child(0).clone(), 1, &[], Some((5, 7)), &[], |_| None);
         let drawn: Vec<_> = inline
             .pieces
             .iter()
             .map(|p| match p {
-                Piece::Text { text, .. } | Piece::Composition { text } => text.as_str(),
-                Piece::View { .. } => "V",
+                Piece::Text { text, composed, .. } => (text.as_str(), *composed),
                 other => panic!("unexpected piece: {other:?}"),
             })
             .collect();
-        assert_eq!(drawn, ["Plan", "V", "ni", "V", "V"]);
-        // The caret's offset is the composition's start, and its end past it.
-        assert_eq!(inline.map.to_text(4), 5);
-        assert_eq!(inline.map.past_composition(4), Some(7));
+        assert_eq!(drawn, [("Plan ", false), ("ni", true), (" on", false)]);
     }
 
     #[test]
@@ -4635,6 +4621,7 @@ mod tests {
                 classes: Vec::new(),
                 styles: Vec::new(),
                 token: tok,
+                composed: false,
             })
         };
         let mut keys = SpanKeys::default();
@@ -4702,8 +4689,18 @@ struct DocText {
     /// Each top-level block, its text and whether it takes a line (a
     /// textblock, or a leaf with text, is in it): a [`BLOCK_BREAK`] goes
     /// before each one that does but the first.
-    blocks: Vec<(Node, String, bool)>,
+    blocks: Vec<(Node, BlockText, bool)>,
 }
+
+/// A block's text in [`DocText`], and its UTF-16 length.
+struct BlockText {
+    text: String,
+    units: usize,
+}
+
+/// The document's text and the selection in it (UTF-16 offsets), as
+/// accessibility clients read them.
+type Reading = (Arc<str>, (u32, u32));
 
 /// What separates two blocks' text in [`DocText`]: a line break, as in a
 /// native text view's value.
@@ -4758,51 +4755,40 @@ impl DocText {
             return text.clone();
         }
         let content = doc.content();
-        let (old, new_len) = (std::mem::take(&mut self.blocks), content.child_count());
-        let old_len = old.len();
-        let mut head = 0;
-        while head < old_len.min(new_len) && old[head].0.ptr_eq(content.child(head)) {
-            head += 1;
-        }
-        let mut tail = 0;
-        while tail < (old_len - head).min(new_len - head)
-            && old[old_len - 1 - tail]
-                .0
-                .ptr_eq(content.child(new_len - 1 - tail))
-        {
-            tail += 1;
-        }
-        let mut old = old.into_iter();
-        let mut blocks: Vec<(Node, String, bool)> = old.by_ref().take(head).collect();
+        let blocks = &mut self.blocks;
+        let (old_len, new_len) = (blocks.len(), content.child_count());
+        let (head, tail) = content.shared_ends(blocks.iter().map(|(block, ..)| block));
         // Read in the document, not in the block, so that the block's own
         // start (a textblock takes a line) counts as its descendants' do.
-        let mut start: usize = blocks.iter().map(|(b, ..)| b.node_size()).sum();
-        for i in head..new_len - tail {
-            let child = content.child(i);
-            let end = start + child.node_size();
-            let (text, line) = doc_reading(doc, start, end);
-            blocks.push((child.clone(), text, line));
-            start = end;
-        }
-        blocks.extend(old.skip(old_len - tail - head));
+        let mut start = content.offset_at(head);
+        let changed: Vec<_> = content.children()[head..new_len - tail]
+            .iter()
+            .map(|child| {
+                let end = start + child.node_size();
+                let (text, line) = doc_reading(doc, start, end);
+                start = end;
+                let units = utf16_len(&text);
+                (child.clone(), BlockText { text, units }, line)
+            })
+            .collect();
+        blocks.splice(head..old_len - tail, changed);
         let mut text = String::with_capacity(
             blocks
                 .iter()
-                .map(|(_, t, _)| t.len() + BLOCK_BREAK.len())
+                .map(|(_, t, _)| t.text.len() + BLOCK_BREAK.len())
                 .sum(),
         );
         let mut lines = false;
-        for (_, t, line) in &blocks {
+        for (_, t, line) in &*blocks {
             if *line {
                 if lines {
                     text.push_str(BLOCK_BREAK);
                 }
                 lines = true;
             }
-            text.push_str(t);
+            text.push_str(&t.text);
         }
         let text: Arc<str> = text.into();
-        self.blocks = blocks;
         self.doc = Some(doc.clone());
         self.text = Some(text.clone());
         text
@@ -4838,7 +4824,7 @@ impl DocText {
                 }
                 lines = true;
             }
-            offset += utf16_len(text);
+            offset += text.units;
             start = end;
         }
         offset as u32

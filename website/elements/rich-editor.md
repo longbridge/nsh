@@ -58,14 +58,19 @@ Without `schema` an editor uses the starter schema (`starterSchema()`); without 
 `onCompositionChange({ composing })` reports `true` when this view starts input-method composition and `false`
 when it ends, including cancellation. Updates to the text being composed keep the current state. The callback
 observes the session's updated `composing` value and any committed text, so an app can retain the editor view
-while composition is active and release it when it ends. Starting or canceling composition can keep the document
-and its revision unchanged; `onChange` reports document edits.
+while composition is active and release it when it ends.
 
-When the app changes the text an input method composes into while it composes in a view (`clearContent()` or
-`setContent()` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
-there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and the text
-being composed is dropped rather than typed into the new content later. Text the input method already committed is in
-the document as usual, and a change elsewhere in the document leaves the composition going.
+The text being composed is part of the document as it changes, underlined until it is committed: `getText()`,
+`getJSON()` and `isEmpty` read what the user sees, and `onChange` and the revision follow each change of it. Undo
+takes back a composition and its commit in one step. Input rules read the text once the composition ends. An app
+that must not act on unfinished text, such as saving a draft, can check `editor.composing`.
+
+When the app changes the text an input method composes into while it composes in a view
+(`setContent("")` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
+there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and nothing
+of it is typed into the new content later. So a Send button that reads `getText()` and then calls `setContent("")`
+sends the word still being composed and starts the next message empty. Moving the caret elsewhere from the app ends the
+composition too and leaves its text; a change elsewhere in the document leaves the composition going.
 
 `onReadonlyInput()` fires when someone types into an editor that cannot be edited (`editable={false}`,
 the editor's `editable: false` / `setEditable(false)`, or a plugin's `editable`), which stays out of the document: a hardware keyboard's characters, a software keyboard's

@@ -562,8 +562,8 @@ impl RichEditorSession {
         history::redo_depth(&self.session.state())
     }
 
-    /// Whether an input method is composing (its text is not in the
-    /// document until it commits).
+    /// Whether an input method is composing. The document holds the text as
+    /// composed so far, which can still change.
     #[getter]
     pub(crate) fn composing(&self) -> bool {
         self.session.composing()

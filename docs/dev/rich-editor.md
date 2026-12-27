@@ -317,15 +317,18 @@ for a correction that shortens the word it falls inside the old word, and the ch
 before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
 next key or a caret the editor follows (`follow_sink_caret`), so an edit whose text never comes does not keep a later
 move there from being followed.
-While an input method composes, its text shows in the line at the caret with the block's
-typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
+What an input method composes goes into the document as it changes, as in ProseMirror (`Rv::compose`, #8498), so a
+read has what the user sees and a clear takes it with the rest. Each change is a transaction tagged with the
+composition's id (`composition` meta, which the history groups with the commit). The composed text is underlined
+(`Rv::composition`, its range in its block), the caret is drawn after it, as a native text view draws it after its marked
 text (on its line, also where the text after it wraps to the next), while the sink (where the candidates open) stays
-at its start. The commit is one transaction tagged with the composition's id (`composition`
-meta, which the history groups). `RichEditorEvent::CompositionChange(bool)` (Rust
+at its start. Platforms report it in three ways: in the input's text (UIKit, Android, a browser), with its place there
+but not always the text (AppKit's `start`), or apart from the text, which changes only with a commit (GTK, RichEdit,
+GPUI); `Composition::text` makes the sink's text with it for the last two. Input rules run once it ends
+(`composed_rules`). An app's change of the text around the caret, or of the caret, ends it (`composition_moved`). `RichEditorEvent::CompositionChange(bool)` (Rust
 `.on_composition_change`, JS `onCompositionChange({ composing })`) reports each view's start/end transitions,
-including cancellation, after its session flag, held input and composition signal are updated. Updates within an
-active composition keep the same state and emit no further transition. Starting and canceling composition leave
-the document and transaction revision unchanged; a text commit remains a normal transaction. Observers can retain
+including cancellation, after its session flag and the document are updated. Updates within an
+active composition keep the same state and emit no further transition. Observers can retain
 the view while composing and release it on the end notification. While the editor cannot be edited (`editable` false,
 the session's `editable` / `setEditable(false)`, or a plugin's `editable`), the sink still takes text and the document keeps it out: each sink change that inserts
 text reports `RichEditorEvent::ReadonlyInput` (Rust

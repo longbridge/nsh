@@ -555,6 +555,9 @@ impl Ctx {
         }
         *input.composition.borrow_mut() = Some(text.to_owned());
         input.set_composing(true);
+        // What the input method committed before it composes on (a Korean
+        // syllable, then the next) is reported first.
+        self.flush_change();
         self.send_composition(true, text);
     }
 
@@ -2388,7 +2391,8 @@ pub(crate) fn place_caret(view: &NshView, at: Point<Points>) {
 /// `Command::CommitComposition`: GTK resets the input method, as it does
 /// when the focus leaves or the text changes under it, and the input method
 /// ends its preedit there (`preedit_changed`), committing it or dropping it
-/// as on a blur. A value JS wrote during the composition replaces what was
+/// as on a blur; one that composes on is ended, and what it composed is
+/// typed. A value JS wrote during the composition replaces what was
 /// composed now rather than at that end: a commit coming then would be a
 /// newer edit, and the value would be dropped as stale.
 pub(crate) fn commit_composition(view: &NshView) {
@@ -2406,7 +2410,25 @@ pub(crate) fn commit_composition(view: &NshView) {
         Editor::Area { view, .. } => view.upcast_ref(),
     };
     if let Some(im) = im_context(widget) {
+        let composed = input.composition.borrow().clone();
+        let text = editor.text();
         im.reset();
+        // Over Wayland a reset does not reach every input method (fcitx5
+        // composes on, and would commit wherever the caret went), but the
+        // focus leaving does, and drops what is composed.
+        if input.composition.borrow().is_some() {
+            im.focus_out();
+            im.focus_in();
+            if let Some(cx) = input.cx.get() {
+                cx.composition_ended();
+            }
+            let replaced = held
+                .as_ref()
+                .is_some_and(|(_, count)| *count >= input.count.get());
+            if let Some(composed) = composed.filter(|_| !replaced && editor.text() == text) {
+                insert_text(view, &composed);
+            }
+        }
     }
     if let Some((text, count)) = held
         && count >= input.count.get()

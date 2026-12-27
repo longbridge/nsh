@@ -28,11 +28,6 @@ pub(crate) fn slot_id(id: u64) -> u64 {
     id | (1 << 62)
 }
 
-/// The side of the run an input method's composition is drawn as. It is drawn
-/// where its text will be: after the views that stick before the caret's
-/// position, before the others.
-pub(crate) const COMPOSITION_SIDE: i32 = i32::MAX;
-
 /// A stretch of a textblock's content and of its rendered text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Run {
@@ -82,15 +77,6 @@ impl InlineMap {
             break;
         }
         t
-    }
-
-    /// The text offset just past the input method's composition drawn at
-    /// content offset `d`, if one is.
-    pub(crate) fn past_composition(&self, d: usize) -> Option<u32> {
-        self.runs
-            .iter()
-            .find(|run| run.doc == d && run.doc_len == 0 && run.side == COMPOSITION_SIDE)
-            .map(|run| run.text + run.text_len)
     }
 
     /// The content offset of text offset `t`.
@@ -653,9 +639,7 @@ impl Geometry {
     /// The drawn caret at `pos`: about the font's em tall (the ascender
     /// and descender less their own gap, as gpui-kit's input draws 0.85 of
     /// a normal line), centred in the line, rather than the whole line box
-    /// [`Self::caret_rect`] gives. While an input method composes at
-    /// `pos`, after the composed text and on its line, as a native text
-    /// view draws it: where the next character wraps, not at that one.
+    /// [`Self::caret_rect`] gives.
     pub(crate) fn caret_glyph_rect(
         &self,
         pos: usize,
@@ -663,10 +647,7 @@ impl Geometry {
     ) -> Option<Bounds<Points>> {
         let id = self.text_at(pos)?;
         let (origin, geo) = self.text_box(id)?;
-        let (t, affinity) = match geo.map.past_composition(pos - self.start(geo)) {
-            Some(t) => (t, Affinity::Upstream),
-            None => (self.text_offset(geo, pos), affinity),
-        };
+        let t = self.text_offset(geo, pos);
         let b = text_caret_rect(origin, geo, t, affinity);
         let Some(line) = line_of(&geo.lines, t, affinity).map(|i| &geo.lines[i]) else {
             return Some(b);

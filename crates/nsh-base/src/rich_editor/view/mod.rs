@@ -85,8 +85,7 @@ pub struct RichEditorProps {
     /// (Tiptap's placeholder extension): the one the selection is in, at
     /// the document's top level, while the document can be edited (`showOnlyCurrent`, `includeChildren`,
     /// `showOnlyWhenEditable`), in the block's own typography and the
-    /// `placeholder` part. The block an input method composes in shows
-    /// the composition instead.
+    /// `placeholder` part.
     pub placeholder: Prop<Option<SharedString>>,
     /// Placeholders by node type name (`{ heading: "Heading", paragraph:
     /// "Write…" }`), over `placeholder` for the blocks of those types.
@@ -311,8 +310,9 @@ pub enum RichEditorEvent {
     /// The editor lost the focus.
     Blur,
     /// An input method started or ended composition in this view. Reports
-    /// only state transitions, after the session and composition are
-    /// updated; a cancel can end composition without a document change.
+    /// only state transitions. The text it composes is the document's as it
+    /// changes, reported by `Change`: the start comes before the first of
+    /// it, the end after what was committed or taken out again.
     #[args(composing)]
     CompositionChange(bool),
     /// Text was typed while the editor cannot be edited; the document is

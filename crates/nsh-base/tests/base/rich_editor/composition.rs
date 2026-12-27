@@ -1,5 +1,7 @@
-//! Composition transitions are observable without manufacturing an editor
-//! transaction. Observers see settled state and can remove the view.
+//! What an input method composes goes into the document as it changes.
+//! Observers of its start and end see settled state and can remove the view.
+
+use nsh_base::rich_editor::state::TextSelection;
 
 use super::*;
 
@@ -50,49 +52,48 @@ fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
 }
 
 fn start_composition(close_on_end: bool) -> (Headless, EditorSession) {
-    start_composition_in(&["Seed"], close_on_end)
+    start_composition_in(&["Seed"], Os::Linux, close_on_end)
 }
 
-fn start_composition_in(texts: &[&str], close_on_end: bool) -> (Headless, EditorSession) {
+fn start_composition_in(texts: &[&str], os: Os, close_on_end: bool) -> (Headless, EditorSession) {
     let editor = session(paragraphs(texts));
     let shown = editor.clone();
-    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root_with::<
-        CompositionProbe,
-    >(move || CompositionProps {
-        session: Some(shown.clone()),
-        close_on_end,
-    })))
-    .unwrap();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<CompositionProbe>(
+        move || CompositionProps {
+            session: Some(shown.clone()),
+            close_on_end,
+        },
+    ));
+    config.environment.os = os;
+    let mut app = Headless::start(config).unwrap();
     app.wait_for("text:Transitions []").unwrap();
     app.type_text("id:composition-editor", "").unwrap();
     (app, editor)
 }
 
 #[test]
-fn start_repeated_updates_and_cancel_report_only_transitions_without_transactions() {
+fn start_repeated_updates_and_cancel_report_only_transitions() {
     let (mut app, editor) = start_composition(false);
     let state = editor.state();
     compose(&mut app, true, "");
     see(&mut app, "Transitions [true]");
     see(&mut app, "Settled true");
     assert!(editor.composing());
+    assert_eq!(editor.state().revision(), state.revision());
     for text in ["に", "にほ", "にほ"] {
         compose(&mut app, true, text);
     }
     see(&mut app, "Transitions [true]");
-    assert_eq!(editor.state().revision(), state.revision());
-    assert!(editor.state().doc().ptr_eq(state.doc()));
+    let composed = editor.state();
+    assert!(doc_text(composed.doc()).contains("にほ"));
+    // One transaction for each text composed, none for the repeated one.
+    assert_eq!(composed.revision(), state.revision() + 2);
     compose(&mut app, false, "");
     see(&mut app, "Transitions [true, false]");
     see(&mut app, "Observed Seed");
     see(&mut app, "Settled true");
     assert!(!editor.composing());
-    assert_eq!(
-        editor.state().revision(),
-        state.revision(),
-        "cancel creates no transaction"
-    );
-    assert!(editor.state().doc().ptr_eq(state.doc()));
+    assert_eq!(doc_text(editor.state().doc()), "Seed");
     compose(&mut app, false, "");
     see(&mut app, "Transitions [true, false]");
 }
@@ -102,10 +103,9 @@ fn an_end_observer_sees_the_committed_text_and_composition_state() {
     let (mut app, editor) = start_composition(false);
     let state = editor.state();
     compose(&mut app, true, "にほん");
-    // The platform holds changed input text while composition is active;
-    // ending it publishes the commit before the end observer runs.
+    // The platform reports the commit, then the end: the end observer runs
+    // with the commit in the document.
     sink_text(&mut app, "日本");
-    assert_eq!(editor.state().revision(), state.revision());
     compose(&mut app, false, "");
     see(&mut app, "Transitions [true, false]");
     see(&mut app, "Settled true");
@@ -153,8 +153,8 @@ fn the_generated_js_event_payload_names_the_composing_state() {
 /// Android keyboards compose the word before the caret again when it
 /// lands there (FlorisBoard's `setComposingRegion` over "notes" in
 /// "Release notes", which the sink holds as the caret's context): the
-/// document shows that word already, so the composition draws only what
-/// it adds, not the word a second time after the caret.
+/// document holds that word already, so only what the composition adds goes
+/// in, not the word a second time after the caret.
 #[test]
 fn a_composition_over_the_word_before_the_caret_draws_it_once() {
     let mut app = start_on(paragraphs(&["Release notes"]), Os::Android, false);
@@ -169,7 +169,7 @@ fn a_composition_over_the_word_before_the_caret_draws_it_once() {
     sink_text(&mut app, "Release notesx");
     see(&mut app, "Release notesx");
     assert!(!app.shows("Release notesnotesx"), "the word reads twice");
-    see(&mut app, &doc("Release notes"));
+    see(&mut app, &doc("Release notesx"));
     compose(&mut app, false, "");
     see(&mut app, &doc("Release notesx"));
     see(&mut app, "Sel 15-15");
@@ -196,7 +196,8 @@ fn an_app_change_ends_the_composition_without_carrying_it_into_the_new_content()
     // Cleared, then set to the next draft.
     for expected in ["", "Draft"] {
         for held_in_sink in [true, false] {
-            let (mut app, editor) = start_composition(false);
+            let os = if held_in_sink { Os::Web } else { Os::Linux };
+            let (mut app, editor) = start_composition_in(&["Seed"], os, false);
             app.clear_commands();
             compose(&mut app, true, "にほん");
             if held_in_sink {
@@ -204,11 +205,15 @@ fn an_app_change_ends_the_composition_without_carrying_it_into_the_new_content()
             }
             see(&mut app, "Transitions [true]");
             assert!(editor.composing());
+            // A read has what the user sees (#8498).
+            let read = doc_text(editor.state().doc());
+            assert!(read.contains("にほん"), "{read}");
             let mut tr = editor.state().tr();
+            let end = tr.doc().content().size() - 1;
             if expected.is_empty() {
-                tr.delete(1, 5).unwrap();
+                tr.delete(1, end).unwrap();
             } else {
-                tr.insert_text(expected, Some(1), Some(5));
+                tr.insert_text(expected, Some(1), Some(end));
             }
             editor.dispatch(tr).unwrap();
             see(&mut app, "Transitions [true, false]");
@@ -235,7 +240,7 @@ fn an_app_change_ends_the_composition_without_carrying_it_into_the_new_content()
 /// leaves it going: it commits as the user ends it.
 #[test]
 fn an_app_change_elsewhere_leaves_the_composition_alone() {
-    let (mut app, editor) = start_composition_in(&["Seed", "Other"], false);
+    let (mut app, editor) = start_composition_in(&["Seed", "Other"], Os::Linux, false);
     app.clear_commands();
     compose(&mut app, true, "にほん");
     sink_text(&mut app, "日本");
@@ -417,4 +422,393 @@ fn a_tap_and_a_long_press_commit_the_composition_where_it_was_typed() {
     // The finger lifted before the word was selected: its menu opens.
     app.wait(Duration::from_millis(50)).unwrap();
     assert!(app.menu().is_some());
+}
+
+/// What the document reads once what was sent has been applied.
+fn reads(app: &mut Headless, editor: &EditorSession, expected: &str) {
+    app.wait_until(expected, Duration::from_secs(5), |_| {
+        doc_text(editor.state().doc()) == expected
+    })
+    .unwrap_or_else(|_| panic!("{:?} is not {expected:?}", doc_text(editor.state().doc())));
+}
+
+/// The harness's editor on `os`, focused with the caret at its end.
+fn composing_on(os: Os, line: &str) -> (Headless, EditorSession) {
+    let made = session(paragraphs(&[line]));
+    let editor = made.clone();
+    let mut app = start_session(move || made.clone(), os, os == Os::MacOs, Idiom::Desktop);
+    app.type_text("id:editor", "").unwrap();
+    keys(&mut app, &["end"]);
+    let end = line.encode_utf16().count() + 1;
+    see(&mut app, &format!("Sel {end}-{end}"));
+    (app, editor)
+}
+
+/// Composes `composed` after `line`, as the platform reports it: the
+/// composed text alone (GTK, RichEdit), with where it is marked (AppKit),
+/// or before the text of the input that holds it (UIKit, Android, a
+/// browser).
+fn compose_after(app: &mut Headless, os: Os, line: &str, composed: &str) {
+    match os {
+        Os::Linux | Os::Windows => compose(app, true, composed),
+        Os::MacOs => {
+            let held = app.screen().input_field_text("id:editor").unwrap();
+            let start = held.unwrap_or_default().encode_utf16().count();
+            composition_event(app, true, composed, Some(start as u32));
+        }
+        Os::Web => {
+            compose(app, true, composed);
+            sink_text(app, composed);
+        }
+        Os::Ios | Os::Android => {
+            compose(app, true, composed);
+            sink_text(app, &format!("{line}{composed}"));
+        }
+    }
+}
+
+const EVERY_OS: [Os; 6] = [
+    Os::Linux,
+    Os::Windows,
+    Os::MacOs,
+    Os::Ios,
+    Os::Android,
+    Os::Web,
+];
+
+/// #8498: a composer's Send reads the word still being composed, and the
+/// clear after it takes that word too.
+#[test]
+fn a_send_reads_the_word_still_being_composed() {
+    for os in EVERY_OS {
+        let (mut app, editor) = composing_on(os, "Tesla price ");
+        for composed in ["n", "no", "now"] {
+            compose_after(&mut app, os, "Tesla price ", composed);
+        }
+        reads(&mut app, &editor, "Tesla price now");
+        assert!(editor.composing());
+        let mut tr = editor.state().tr();
+        let end = tr.doc().content().size() - 1;
+        tr.delete(1, end).unwrap();
+        editor.dispatch(tr).unwrap();
+        reads(&mut app, &editor, "");
+        app.wait_until("it ends", Duration::from_secs(5), |_| !editor.composing())
+            .unwrap();
+        compose(&mut app, false, "");
+        app.wait(Duration::from_millis(80)).unwrap();
+        assert_eq!(doc_text(editor.state().doc()), "", "{os:?}");
+    }
+}
+
+/// GTK drops what is composed when the focus leaves, as a press on a Send
+/// button does: the document keeps it, and the next word is typed after it.
+#[test]
+fn a_blur_keeps_what_gtk_drops() {
+    let (mut app, editor) = composing_on(Os::Linux, "Tesla price ");
+    for composed in ["n", "no", "now"] {
+        compose(&mut app, true, composed);
+    }
+    reads(&mut app, &editor, "Tesla price now");
+    editor.blur();
+    app.wait_until("blurred", Duration::from_secs(5), |_| !editor.is_focused())
+        .unwrap();
+    compose(&mut app, false, "");
+    app.settle();
+    assert_eq!(doc_text(editor.state().doc()), "Tesla price now");
+    assert!(!editor.composing());
+    editor.focus();
+    app.wait_until("focused", Duration::from_secs(5), |_| editor.is_focused())
+        .unwrap();
+    sink_text(&mut app, "!");
+    reads(&mut app, &editor, "Tesla price now!");
+    // Cancelled in the focused editor, it goes.
+    compose(&mut app, true, "ni");
+    reads(&mut app, &editor, "Tesla price now!ni");
+    compose(&mut app, false, "");
+    reads(&mut app, &editor, "Tesla price now!");
+}
+
+/// What the input method commits as the focus leaves takes the place of what
+/// it composed.
+#[test]
+fn a_commit_on_blur_is_not_typed_twice() {
+    for os in [Os::Linux, Os::Windows] {
+        let (mut app, editor) = composing_on(os, "ab");
+        compose(&mut app, true, "ni");
+        reads(&mut app, &editor, "abni");
+        editor.blur();
+        app.wait_until("blurred", Duration::from_secs(5), |_| !editor.is_focused())
+            .unwrap();
+        sink_text(&mut app, "你");
+        compose(&mut app, false, "");
+        app.settle();
+        assert_eq!(doc_text(editor.state().doc()), "ab你", "{os:?}");
+    }
+}
+
+/// The whole of a composition and its commit is one step to undo.
+#[test]
+fn a_composition_is_one_undo_step_on_every_platform() {
+    for os in EVERY_OS {
+        let (mut app, editor) = composing_on(os, "ab");
+        for composed in ["n", "ni", "ni'h"] {
+            compose_after(&mut app, os, "ab", composed);
+        }
+        reads(&mut app, &editor, "abni'h");
+        sink_text(
+            &mut app,
+            match os {
+                Os::Linux | Os::Windows | Os::Web => "你好",
+                _ => "ab你好",
+            },
+        );
+        compose(&mut app, false, "");
+        reads(&mut app, &editor, "ab你好");
+        keys(&mut app, &["mod+z"]);
+        reads(&mut app, &editor, "ab");
+    }
+}
+
+/// The platform reports a commit and, at once, the composition's next
+/// state (`composed`; its end when empty), as GTK, RichEdit and GPUI do.
+fn commit_at_once(app: &mut Headless, text: &str, composed: &str) {
+    for id in 1..4096 {
+        let control = app.engine().control();
+        control.dispatch_event(
+            id,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: text.to_owned(),
+                count: 0,
+            },
+        );
+        let fields = vec![
+            ("composing", PayloadValue::Bool(!composed.is_empty())),
+            ("text", PayloadValue::Str(composed.to_owned())),
+        ];
+        control.dispatch_event(id, EventKind::CompositionChange, EventPayload::Map(fields));
+    }
+    app.settle();
+}
+
+/// A commit that ends the composition, or goes on with the next one, is the
+/// only text the app hears: never the commit beside what it replaces.
+#[test]
+fn a_commit_replaces_the_composed_text_at_once() {
+    let (mut app, editor) = composing_on(Os::Linux, "ab");
+    let revision = editor.state().revision();
+    compose(&mut app, true, "가");
+    commit_at_once(&mut app, "가", "나");
+    reads(&mut app, &editor, "ab가나");
+    commit_at_once(&mut app, "가나", "");
+    app.wait(Duration::from_millis(80)).unwrap();
+    reads(&mut app, &editor, "ab가나");
+    assert!(!editor.composing());
+    assert_eq!(editor.state().revision(), revision + 2);
+}
+
+/// What was committed before the caret moved is not taken for a text the
+/// input still holds when the next composition starts with it.
+#[test]
+fn composing_the_same_text_on_the_next_line_keeps_it() {
+    let (mut app, editor) = composing_on(Os::Linux, "");
+    compose(&mut app, true, "は");
+    commit_at_once(&mut app, "は", "");
+    reads(&mut app, &editor, "は");
+    keys(&mut app, &["enter"]);
+    reads(&mut app, &editor, "は|");
+    compose(&mut app, true, "は");
+    compose(&mut app, true, "はし");
+    reads(&mut app, &editor, "は|はし");
+    // Nor when the commit starts with it.
+    commit_at_once(&mut app, "はし", "");
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_eq!(doc_text(editor.state().doc()), "は|はし");
+}
+
+/// A line break that comes with the commit is the Enter key's.
+#[test]
+fn a_line_break_in_the_commit_splits_the_paragraph() {
+    let (mut app, editor) = composing_on(Os::Linux, "");
+    compose(&mut app, true, "가");
+    commit_at_once(&mut app, "가\n", "");
+    reads(&mut app, &editor, "가|");
+}
+
+/// A character limit refuses composed text that does not fit; what it
+/// refused is not taken out of the document, and a commit that fits goes in.
+#[test]
+fn a_composition_past_a_character_limit_leaves_the_text() {
+    use nsh_base::rich_editor::extensions::character_count::{
+        CharacterCountOptions, character_count,
+    };
+    let schema = starter::schema();
+    let mut options = CharacterCountOptions::default();
+    options.limit = Some(6);
+    let mut plugins = starter::plugins(&schema);
+    plugins.push(character_count(options));
+    let doc = schema.node_from_json(&paragraphs(&["Japan"])).unwrap();
+    let state =
+        EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).unwrap();
+    let editor = EditorSession::new(state, NodeViews::new());
+    let made = editor.clone();
+    let mut app = start_session(move || made.clone(), Os::Linux, false, Idiom::Desktop);
+    app.type_text("id:editor", "").unwrap();
+    keys(&mut app, &["end"]);
+    compose(&mut app, true, "an");
+    compose(&mut app, false, "");
+    reads(&mut app, &editor, "Japan");
+    compose(&mut app, true, "an");
+    commit_at_once(&mut app, "你", "");
+    reads(&mut app, &editor, "Japan你");
+}
+
+/// GTK commits a syllable and goes on composing the next (Korean): the
+/// commit goes in before what is composed, also when the two read the same.
+#[test]
+fn a_commit_while_composing_goes_before_what_is_composed_next() {
+    let (mut app, editor) = composing_on(Os::Linux, "");
+    compose(&mut app, true, "가");
+    reads(&mut app, &editor, "가");
+    sink_text(&mut app, "가");
+    compose(&mut app, true, "나");
+    reads(&mut app, &editor, "가나");
+    // Committed, and the same syllable composed again: nothing says so.
+    sink_text(&mut app, "가나");
+    reads(&mut app, &editor, "가나나");
+    compose(&mut app, true, "난");
+    reads(&mut app, &editor, "가나난");
+    compose(&mut app, false, "");
+    reads(&mut app, &editor, "가나");
+}
+
+/// Input rules wait for the composition to end, then read the whole text.
+#[test]
+fn an_input_rule_waits_for_the_composition_to_end() {
+    for os in [Os::Linux, Os::Android] {
+        let made = session(paragraphs(&[""]));
+        let editor = made.clone();
+        let mut app = start_session(move || made.clone(), os, false, Idiom::Desktop);
+        app.type_text("id:editor", "").unwrap();
+        compose_after(&mut app, os, "", "**ni**");
+        reads(&mut app, &editor, "**ni**");
+        if os == Os::Linux {
+            sink_text(&mut app, "**ni**");
+        }
+        compose(&mut app, false, "");
+        reads(&mut app, &editor, "ni");
+    }
+}
+
+/// A caret the app takes elsewhere ends the composition where it is.
+#[test]
+fn a_caret_the_app_moves_leaves_the_composed_text() {
+    let (mut app, editor) = composing_on(Os::Linux, "ab");
+    compose(&mut app, true, "ni");
+    reads(&mut app, &editor, "abni");
+    let mut tr = editor.state().tr();
+    tr.set_selection(TextSelection::create(tr.doc(), 1, None));
+    editor.dispatch(tr).unwrap();
+    app.wait_until("it ends", Duration::from_secs(5), |_| !editor.composing())
+        .unwrap();
+    app.settle();
+    assert!(commit_sent(&app));
+    // The input method commits as it is reset: not typed at the new caret.
+    sink_text(&mut app, "ni");
+    compose(&mut app, false, "");
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_eq!(doc_text(editor.state().doc()), "abni");
+}
+
+/// An app that commits the editor's transactions later
+/// (`dispatchTransaction`) gets each change of the composition once.
+#[test]
+fn a_composition_goes_in_once_where_the_app_commits_later() {
+    let (mut app, editor) = composing_on(Os::Linux, "ab");
+    let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let taken = held.clone();
+    editor.set_dispatch_transaction(Some(std::sync::Arc::new(move |_, tr| {
+        taken.lock().unwrap().push(tr);
+    })));
+    for (composed, expected) in [("n", "abn"), ("ni", "abni"), ("你", "ab你")] {
+        compose(&mut app, true, composed);
+        let trs = std::mem::take(&mut *held.lock().unwrap());
+        assert_eq!(trs.len(), 1, "{composed}");
+        for tr in trs {
+            editor.update_state(editor.state().apply(tr).unwrap());
+        }
+        reads(&mut app, &editor, expected);
+        app.wait(Duration::from_millis(50)).unwrap();
+        assert!(editor.composing(), "{composed}");
+    }
+    commit_at_once(&mut app, "你", "");
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert!(held.lock().unwrap().is_empty(), "the commit went in before");
+}
+
+/// Text the app inserts through the editor's ref while an input method
+/// composes ends the composition: neither text is taken for the other's.
+#[test]
+fn the_views_own_insert_ends_the_composition() {
+    let (mut app, editor) = composing_on(Os::Web, "ab");
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "ni");
+    reads(&mut app, &editor, "abni");
+    let mut tr = editor.state().tr();
+    tr.insert_text("!!", None, None);
+    editor.dispatch(tr).unwrap();
+    app.wait_until("it ends", Duration::from_secs(5), |_| !editor.composing())
+        .unwrap();
+    // The platform's end of it, then a letter in the text it kept.
+    sink_text(&mut app, "ni");
+    compose(&mut app, false, "");
+    sink_text(&mut app, "nix");
+    reads(&mut app, &editor, "abni!!x");
+}
+
+/// AppKit reports the composed text with the commit the app's change made:
+/// the document holds it already.
+#[test]
+fn an_end_reported_as_text_keeps_the_composed_text_once() {
+    let (mut app, editor) = composing_on(Os::MacOs, "ab");
+    composition_event(&mut app, true, "ni", Some(2));
+    reads(&mut app, &editor, "abni");
+    let mut tr = editor.state().tr();
+    tr.set_selection(TextSelection::create(tr.doc(), 1, None));
+    editor.dispatch(tr).unwrap();
+    app.wait_until("it ends", Duration::from_secs(5), |_| !editor.composing())
+        .unwrap();
+    sink_text(&mut app, "abni");
+    compose(&mut app, false, "");
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_eq!(doc_text(editor.state().doc()), "abni");
+}
+
+/// Screen readers read the composed text once the composition ends, with
+/// the caret after it, not at every key of it.
+#[test]
+fn screen_readers_read_the_text_once_the_composition_ends() {
+    let read = |app: &Headless| {
+        let node = app.screen().accessibility(Some("role:textbox"));
+        let value = node.unwrap().expect("the editor's text box").value;
+        value.expect("its value")
+    };
+    for os in EVERY_OS {
+        let (mut app, editor) = composing_on(os, "Tesla ");
+        let before = read(&app);
+        for composed in ["n", "no", "now"] {
+            compose_after(&mut app, os, "Tesla ", composed);
+            reads(&mut app, &editor, &format!("Tesla {composed}"));
+            assert_eq!(read(&app), before, "{os:?}");
+        }
+        let text = match os {
+            Os::Linux | Os::Windows | Os::Web => "now",
+            _ => "Tesla now",
+        };
+        sink_text(&mut app, text);
+        compose(&mut app, false, "");
+        app.settle();
+        assert_eq!(doc_text(editor.state().doc()), "Tesla now", "{os:?}");
+        assert_eq!(read(&app), "Tesla now", "{os:?}");
+    }
 }

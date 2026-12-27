@@ -409,7 +409,7 @@ impl EditorSession {
     /// [`EditorSession::dispatch`], and whether a plugin's filter let `tr`
     /// through. The app's `dispatch_transaction` may commit it later, so
     /// one it takes counts as let through.
-    fn try_dispatch(&self, tr: Transaction) -> Result<bool, StateError> {
+    pub(crate) fn try_dispatch(&self, tr: Transaction) -> Result<bool, StateError> {
         let custom = self.lock().dispatch.clone();
         if let Some(custom) = custom {
             custom(self, tr);
@@ -800,8 +800,8 @@ impl EditorSession {
         self.request(ViewRequest::Blur);
     }
 
-    /// Whether an input method is composing in a view of the session (its
-    /// text is not in the document until it commits).
+    /// Whether an input method is composing in a view of the session. The
+    /// document holds the text as composed so far, which can still change.
     pub fn composing(&self) -> bool {
         self.0.composing.load(Ordering::Relaxed)
     }
