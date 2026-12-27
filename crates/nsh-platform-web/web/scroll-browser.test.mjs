@@ -52,7 +52,7 @@ test('entering a sticky track cancels the content-coordinate layout animation', 
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
-test('a cell keeps the focus as it sticks and as it no longer does', { skip: !chromium }, async () => {
+test('a cell keeps the focus, its place in the reading order and the offset as it sticks and as it no longer does', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-sticky-focus-browser-'));
   try {
     const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
@@ -86,6 +86,21 @@ test('a cell keeps the focus as it sticks and as it no longer does', { skip: !ch
               player.op_sticky(['sticky',1,[[cell._id,...range]]]); check('a stuck',true);
               player.op_sticky(['sticky',1,[]]); check('an unstuck',false);
             }
+          }
+          // Scrolled past the focused cell, the list stays there as the cell
+          // goes to its place out of view.
+          list.classList.add('nsh-oy');
+          const end=document.createElement('div'); end.style.cssText='position:absolute;top:1999px;width:1px;height:1px;'; list.append(end);
+          const first=cells[0], where=atomic?'':'without moveBefore, ';
+          first.focus({preventScroll:true}); list.scrollTop=500;
+          const still=(what)=>{
+            if (list.scrollTop!==500) throw Error(where+what+' scrolled the list to '+list.scrollTop);
+            if (document.activeElement!==first) throw Error(where+what+' lost the focus');
+          };
+          still('nothing');
+          for (const range of [[0,1000],[0,-40]]) {
+            player.op_sticky(['sticky',1,[[2,...range]]]); still('a cell that sticks');
+            player.op_sticky(['sticky',1,[]]); still('a cell that no longer sticks');
           }
           list.remove();
         }

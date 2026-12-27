@@ -380,7 +380,17 @@ test('Shift+Tab leaves the page past the scroll views a zIndex put before the fi
     make(6, 'view', 5, 'inner', 0, 40);
     make(2, 'view', 1, 'before', 0, 40);
     make(7, 'view', 1, 'after', 300, 40);
-    p.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7]]);
+    // Two that only hold text, which the browser stops at too: one before
+    // the first stop in the tree, reached as always, and one after it.
+    if (location.hash) for (const id of [8, 9]) {
+      const el = make(id, 'scroll', 1, null, 240, 50);
+      p.op_sc(['sc', id, false, true, false, false]);
+      p.op_scs(['scs', id, 300, 1000]);
+      el.id = id === 8 ? 'first' : 'text';
+      if (id === 8) p.root.prepend(el);
+      else p.view(2).before(el);
+    }
+    p.op_tord(['tord', location.hash ? [1, 8, 2, 3, 4, 5, 6, 9, 7] : [1, 2, 3, 4, 5, 6, 7]]);
     window.player = p;
     window.ready = p.restacked;
   </script>`);
@@ -439,6 +449,10 @@ test('Shift+Tab leaves the page past the scroll views a zIndex put before the fi
     for (let i = 0; i < 100 && !(await evaluate('window.ready === true')); i++) await new Promise((r) => setTimeout(r, 50));
     assert.deepEqual(await walk('after', true), ['inner', 'outer', 'before', 'body']);
     assert.equal(await evaluate('document.querySelectorAll("[inert]").length'), 0, 'what was passed over is back');
+    await evaluate('window.ready = false; location.hash = "texts"; location.reload()');
+    for (let i = 0; i < 100 && !(await evaluate('location.hash === "#texts" && window.ready === true').catch(() => false)); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(await walk('after', true), ['inner', 'outer', 'before', 'first', 'body'], 'past one that only holds text');
+    assert.equal(await evaluate('document.querySelectorAll("[inert]").length'), 0, 'it is back too');
   } finally {
     ws?.close();
     proc.kill();

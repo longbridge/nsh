@@ -4929,6 +4929,19 @@ class Player {
     }
   }
 
+  /** `placeChild` for a sticky cell with the focus in it. Chromium scrolls to
+   * what has the focus as `moveBefore` moves it: the views around it stay
+   * where they are scrolled. */
+  placeFocused(host, child, ref) {
+    const offsets = [];
+    for (let up = host; up; up = up.parentElement) offsets.push([up, up.scrollLeft, up.scrollTop]);
+    this.placeChild(host, child, ref);
+    for (const [up, left, top] of offsets) {
+      if (up.scrollLeft !== left) up.scrollLeft = left;
+      if (up.scrollTop !== top) up.scrollTop = top;
+    }
+  }
+
   /// Puts `child` before `ref` in `host`. Moving an already-connected view
   /// (a `zIndex` / `sharedElement` restack, a cell that sticks or no longer
   /// does, or `sharedBounds` reparenting its fading view) uses atomic
@@ -9119,8 +9132,8 @@ class Player {
           track._page = host !== own;
           if (track._page) host.classList.add("nsh-sticky");
           host.insertBefore(track, cell.parentNode === host ? cell : null);
-          // `placeChild` keeps the focus in it, and costs more.
-          if (cell.contains(document.activeElement)) this.placeChild(track, cell);
+          // `placeFocused` keeps the focus in it, and costs more.
+          if (cell.contains(document.activeElement)) this.placeFocused(track, cell);
           else track.appendChild(cell);
         }
         cell._track = track;
@@ -9155,7 +9168,7 @@ class Player {
       }
     } else if (cell.parentNode === track) {
       if (cell.contains(document.activeElement)) {
-        this.placeChild(track.parentNode, cell, track);
+        this.placeFocused(track.parentNode, cell, track);
         track.remove();
       } else {
         track.parentNode?.replaceChild(cell, track);
@@ -15637,6 +15650,17 @@ class Player {
           last = el;
           for (let up = el; (up = up.parentElement?.closest(".nsh-scroll")) && !up.contains(stop); ) last = up;
           passed.push(last);
+        }
+        // A browser also stops at a scroll view that has no stop in it: at
+        // those the DOM has on the way, though the tree has them after
+        // (going back) or before `stop`.
+        const place = stop.closest(".nsh-v")?._order;
+        if (place != null) {
+          for (const el of scope.querySelectorAll(".nsh-scroll")) {
+            if (el.inert || (back ? !(el._order > place) : !(el._order < place)) || el.contains(stop)) continue;
+            const side = stop.compareDocumentPosition(el);
+            if (side & (back ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING)) passed.push(el);
+          }
         }
       }
       for (const el of passed) el.inert = true;
