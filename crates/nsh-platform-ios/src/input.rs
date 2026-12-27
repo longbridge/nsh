@@ -16,6 +16,7 @@ use nsh_core::{
     ReturnKeyType, SubmitBehavior, TextAlign,
     element::PropEnum,
     geometry::{point, px, size},
+    platform::Os,
     text_edit::clip_chars,
 };
 use nsh_engine::EngineControl;
@@ -2228,6 +2229,11 @@ pub(crate) fn selection(view: &UIView) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether text of an input view is selected, rather than a caret in it.
+pub(crate) fn selects_text(view: &UIView) -> bool {
+    selection(view).is_none_or(|(start, end)| start != end)
+}
+
 /// Whether an input view's text is selected, all of it.
 fn selects_all(view: &UIView) -> bool {
     // SAFETY: UITextField and UITextView adopt UITextInput.
@@ -2239,16 +2245,22 @@ fn selects_all(view: &UIView) -> bool {
     length > 0 && selection(view) == Some((0, length as u32))
 }
 
+/// The caret at the end of the selection of an input view, in the view's own
+/// coordinates: where it is in the text, however far that is scrolled.
+pub(crate) fn caret_in_text(view: &UIView) -> Option<CGRect> {
+    // SAFETY: UITextField and UITextView adopt UITextInput; both input
+    // classes answer `nshCaretRectForPosition:`.
+    unsafe {
+        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
+        let end: Retained<AnyObject> = msg_send![&range?, end];
+        Some(msg_send![view, nshCaretRectForPosition: &*end])
+    }
+}
+
 /// The caret at the end of the selection of an input view, in the input's
 /// coordinates (its container), drawn or not.
 pub(crate) fn caret(view: &UIView) -> Option<Bounds<Points>> {
-    // SAFETY: UITextField and UITextView adopt UITextInput; both input
-    // classes answer `nshCaretRectForPosition:`.
-    let rect: CGRect = unsafe {
-        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
-        let end: Retained<AnyObject> = msg_send![&range?, end];
-        msg_send![view, nshCaretRectForPosition: &*end]
-    };
+    let rect = caret_in_text(view)?;
     let rect = match view.superview() {
         Some(container) => view.convertRect_toView(rect, Some(&container)),
         None => rect,
@@ -3184,6 +3196,11 @@ impl Input {
         }
     }
 
+    /// Whether the input is another view's sink ([`is_sink`]).
+    pub(crate) fn is_sink(&self) -> bool {
+        self.config.as_ref().is_some_and(is_sink)
+    }
+
     /// What return does (`submitBehavior`, resolved by the core).
     pub(crate) fn submit(&self) -> SubmitBehavior {
         self.config
@@ -3261,14 +3278,14 @@ fn traits(view: &AnyObject, config: &InputConfig) {
     // underlines and inline predictions (iOS 17) would show at the sink
     // instead, on top of the editor's text.
     let sink = is_sink(config);
-    let (spelling, predictions) = if sink {
-        (UITextSpellCheckingType::No, UITextInlinePredictionType::No)
-    } else {
-        (
-            UITextSpellCheckingType::Default,
-            UITextInlinePredictionType::Default,
-        )
-    };
+    let (spelling, predictions) = (
+        spell_checking_type(config, sink),
+        if sink {
+            UITextInlinePredictionType::No
+        } else {
+            UITextInlinePredictionType::Default
+        },
+    );
     // SAFETY: UITextField and UITextView adopt UITextInputTraits; each
     // setter takes the NSInteger-backed enum (BOOL, or string) passed here;
     // `inlinePredictionType`, new in iOS 17, only where the view has it.
@@ -3289,6 +3306,18 @@ fn traits(view: &AnyObject, config: &InputConfig) {
         let content_type =
             content_type(config.auto_fill).map_or(std::ptr::null(), |t| t as *const NSString);
         send(view, sel!(setTextContentType:), content_type);
+    }
+}
+
+/// Unset leaves the choice to UIKit, which underlines nothing while
+/// autocorrection is off (seen on iOS 26.5).
+fn spell_checking_type(config: &InputConfig, sink: bool) -> UITextSpellCheckingType {
+    if sink || !config.checks_spelling(Os::Ios) {
+        UITextSpellCheckingType::No
+    } else if config.spell_check.is_some() {
+        UITextSpellCheckingType::Yes
+    } else {
+        UITextSpellCheckingType::Default
     }
 }
 
@@ -3932,6 +3961,7 @@ fn keyboard_traits_changed(old: &InputConfig, new: &InputConfig) -> bool {
         || old.return_key != new.return_key
         || old.auto_capitalize != new.auto_capitalize
         || old.auto_correct != new.auto_correct
+        || old.spell_check != new.spell_check
         || old.auto_fill != new.auto_fill
         || is_sink(old) != is_sink(new)
 }
@@ -4003,18 +4033,61 @@ mod tests {
         assert!(!is_sink(&c));
     }
 
+    #[test]
+    fn spell_checking_type_follows_config_and_sink() {
+        let mut config = InputConfig::default();
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::Default
+        );
+        assert_eq!(
+            spell_checking_type(&config, true),
+            UITextSpellCheckingType::No,
+            "a sink's spelling belongs to its editor"
+        );
+        config.auto_correct = false;
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::Default,
+            "unset keeps iOS's default spelling even with autoCorrect off"
+        );
+        config.spell_check = Some(true);
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::Yes
+        );
+        config.spell_check = Some(false);
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::No
+        );
+        config.spell_check = Some(true);
+        config.secure = true;
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::No
+        );
+        config.secure = false;
+        config.auto_fill = AutoFill::Password;
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::No
+        );
+    }
+
     /// A focused input's keyboard is reloaded for what it shows (a
     /// RichEditor's sink entering a code block turns its corrections and
     /// capitals off), not for every new configuration.
     #[test]
     fn only_a_change_the_keyboard_shows_reloads_it() {
         let old = InputConfig::default();
-        let changes: [fn(&mut InputConfig); 7] = [
+        let changes: [fn(&mut InputConfig); 8] = [
             |c| c.keyboard = KeyboardType::Email,
             |c| c.keyboard_appearance = KeyboardAppearance::Dark,
             |c| c.return_key = ReturnKeyType::Send,
             |c| c.auto_capitalize = AutoCapitalize::None,
             |c| c.auto_correct = !c.auto_correct,
+            |c| c.spell_check = Some(false),
             |c| c.auto_fill = AutoFill::Email,
             |c| {
                 c.caret_hidden = true;

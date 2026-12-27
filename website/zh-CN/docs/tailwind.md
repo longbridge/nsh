@@ -190,7 +190,7 @@ view()
 - **视图上的文字类会被继承。** 视图上的 `text-*`、`font-*`、`leading-*`、`tracking-*` 等文字工具类（Rust 中的 `.text_color(..)`、`.font_weight(..)` 等）会像 CSS 继承那样传给其内部的文本和输入元素：`<View class="text-white">` 会让其中的标签变成白色。
 - **每个视图都是独立的盒子。** `overflow-x-hidden` 和 `overflow-y-hidden` 与 `overflow-hidden` 一样裁剪两个方向（滚动由 [scroll](../elements/scroll.md) 元素负责）；`invisible` 隐藏视图及其中的一切；`mix-blend-*` 让视图与其后绘制的一切混合；`block` 盒子的外边距与其子元素的外边距互不合并；`absolute` 视图与 CSS 一样，相对最近的定位祖先放置；`fixed` 让视图在其根视图中布局（其他元素按 `absolute` 定位）。
 - **文本保留空白。** 字符串中的空格和换行按原样绘制，`whitespace-*` 设置换行方式；JSX 编译器会像 JSX 一样合并字面 JSX 文本中的空白。
-- **过渡按属性组生效**：`transition` 对颜色、不透明度、阴影和变换做动画，`transition-all` 还包括圆角和边框宽度；滤镜、背景滤镜、渐变和布局会直接取新值。
+- **过渡按属性组生效**：`transition` 对颜色、不透明度、阴影和变换做动画，在 Windows、Linux 和 Web 上还包括滤镜。`transition-all` 还包括圆角和边框宽度。背景滤镜、渐变和布局会直接取新值。
 - **`focus-visible:` 与浏览器的 `:focus-visible` 一致**：在焦点显示时应用。Tab、组内的方向键、Escape 和打字会显示焦点；按压或轻点不会；快捷键（按住 Command、Control 或 Alt 的按键）不改变上一次输入的判断，所以按压之后用快捷键把焦点移到按钮上不显示焦点环；应用移动的焦点（`focus()`、日历或对话框打开时）在按键之后显示，在按压之后不显示；文本输入框获得焦点时总是显示。`focus:` 在元素获得焦点时就会应用，因此键盘的焦点环写在 `focus-visible:` 上。组件自己保留焦点时，按键作用的那一行（树的行、列表高亮的选项）在作为这一行时应用 `focus:`，组件的焦点显示时还应用 `focus-visible:`。
 - **焦点环不会被裁掉**：浏览器里，带 `overflow: hidden` 的祖先或滚动容器会裁掉超出其边缘的 outline 或 `ring-*`。视图处于焦点状态（`focus:`、`focus-visible:`、`focus-within:`）时，NSH 会把这样的焦点环改画在视图边框内侧（`outline-offset` 变为负的 outline 宽度，`ring-*` 变为 `inset-ring-*`），键盘焦点始终可见。其他 outline 和阴影按原样绘制。
 - **状态背景色显示在渐变之上。** 在 CSS 中渐变会盖住 `background-color`，因此 `bg-linear-*` 表面上的 `active:bg-*` 永远看不到；在 NSH 中，来自 `active:`、`hover:`、`focus:` 或 `group-*:` 的背景色会在该状态期间替换渐变（除非该状态设置了自己的渐变，例如 `active:from-*`）。`activeStyle` 等状态样式以及动画背景色也是如此。

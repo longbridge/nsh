@@ -1,15 +1,11 @@
 name: Website
 
-# Builds the documentation site with its live demos (the WebAssembly runtime,
-# `cargo xtask web`) and publishes it to GitHub Pages at nsh.dev, every
-# version of it (`website/scripts/versions.js`): the latest release at /, main
-# at /versions/main, earlier releases at /versions/<tag>
-# (`website/public/CNAME`). App Stories (/apps) come from the reviewed
-# catalog in longbridge/nsh-showcases, whose own workflow dispatches this one
-# after each merge and its weekly star refresh. The Effects pages (/effects)
-# come from longbridge/nsh-effects, whose workflow dispatches this one after
-# each push to its main. Languages other than English and Chinese come from
-# native-shell/nsh-website-translates, also at publish time.
+# Builds and tests the documentation site with its live demos (the
+# WebAssembly runtime, `cargo xtask web`), with App Stories from
+# longbridge/nsh-showcases and the Effects pages from longbridge/nsh-effects.
+# It publishes nothing: native-shell/publisher's nsh-website.yml deploys every
+# version of the site to nsh.dev. Main's runs also save the dependencies'
+# builds pull requests restore.
 
 on:
   push:
@@ -32,7 +28,7 @@ on:
     # and so cancels its runs still queued or running once it merges or closes.
     types: [opened, synchronize, reopened, ready_for_review, closed]
     # Only the site and the web runtime: Rust application's `web` job builds
-    # the web runtime for every change to the crates, and main's deployment
+    # the web runtime for every change to the crates, and main's run
     # builds the site after a merge (.github/ci/paths.py).
     paths:
       - "website/**"
@@ -48,22 +44,13 @@ on:
       - ".github/actions/cargo/**"
   merge_group:
     types: [checks_requested]
-  # A release puts its documentation at the root. (The release the Release
-  # workflow publishes with GITHUB_TOKEN starts no workflow itself.)
-  workflow_run:
-    workflows: [Release]
-    types: [completed]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
-# Pages takes one deployment at a time; queue rather than cancel, so the
-# latest push always ends up deployed.
 concurrency:
-  group: pages-${{ github.event.pull_request.number || github.ref }}
+  group: website-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
@@ -87,7 +74,7 @@ env:
 jobs:
   build:
     # Nothing for drafts or a pull request being closed.
-    if: (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft))
+    if: github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)
     # Debounce (AGENTS.md "CI"): waits without a runner, so a newer
     # push cancels this run before it takes one.
     environment:
@@ -97,7 +84,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          # The releases' tags and content (`website/scripts/versions.js`).
+          # The releases' tags (`website/src/lib/versions.ts`).
           fetch-depth: 0
 
       # The web runtime's C code (zstd): clang compiles it for wasm32 (llvm-ar
@@ -107,14 +94,15 @@ jobs:
         run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
 
       # No cache of its own: a pull request's would be one more entry per
       # pull request in the repository's cache storage, crowding out the
       # dependencies' builds; the download takes seconds.
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.2
           no-cache: true
@@ -245,7 +233,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # The published site requires the catalog (NSH_REQUIRE_SHOWCASES).
+      # As the published site does (NSH_REQUIRE_SHOWCASES).
       - name: Check out the App Stories catalog
         uses: actions/checkout@v6
         with:
@@ -299,7 +287,7 @@ jobs:
 
       - name: Install website dependencies
         working-directory: website
-        run: bun install
+        run: bun install --frozen-lockfile
 
       # `build` runs `cargo xtask web` first: nsh.wasm, the player and every
       # demo in website/demos, into website/public/play, and the gallery
@@ -341,69 +329,8 @@ jobs:
           path: .effects
           key: website-effects-${{ steps.effects.outputs.commit }}
 
-      # Each release's pages and player are built once and kept here, again
-      # when the site itself changes (the script's digest of it).
-      - name: Restore the releases' builds
-        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
-        uses: actions/cache/restore@v4
-        with:
-          path: website/.versions
-          key: website-versions-${{ github.run_id }}
-          restore-keys: website-versions-
-
-      # Machine translations, for the root only; none yet is fine.
-      - name: Take the machine translations
-        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
-        run: |
-          git clone --depth=1 https://github.com/native-shell/nsh-website-translates website/translations
-          rm -rf website/translations/.git
-
-      # The published site, after the tests of main's own build: main again
-      # at /versions/main, the releases from their tags (whose pages are as
-      # they were released, links included).
-      - name: Build every version
-        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
-        working-directory: website
-        env:
-          NSH_REQUIRE_SHOWCASES: "1"
-          SHOWCASES_DIR: ${{ github.workspace }}/.showcases
-          AR_wasm32_unknown_unknown: llvm-ar
-          NSH_REQUIRE_RELEASES: "1"
-          EFFECTS_DIR: ${{ github.workspace }}/.effects
-          GITHUB_TOKEN: ${{ github.token }}
-        run: bun scripts/versions.js && bun test tests/effects-player.test.ts
-
-      # Also after a failed build: the releases built so far are not built
-      # again by the next run.
-      - name: Save the releases' builds
-        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
-        uses: actions/cache/save@v4
-        with:
-          path: website/.versions
-          key: website-versions-${{ github.run_id }}
-
       # A report, not a gate: a Gallery over its budget never stops the
       # site from being published.
       - name: Check standalone Gallery code size
         continue-on-error: true
         run: node crates/nsh-platform-web/web/browser/package-size.mjs website/public/play/gallery --require-browser --brotli-budget=5000000
-
-      - uses: actions/configure-pages@v5
-        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
-
-      - uses: actions/upload-pages-artifact@v3
-        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
-        with:
-          path: website/dist
-
-  deploy:
-    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4

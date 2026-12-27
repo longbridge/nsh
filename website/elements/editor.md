@@ -115,8 +115,8 @@ unless the app registered it ([its own languages](#your-own-languages)).
 
 The languages: Rust, JavaScript, JSX, TypeScript, TSX, JSON, Python, Go, C, C++, C#, Java, Kotlin, Swift, Objective-C,
 Objective-C++, Ruby, PHP, Lua, Shell, Fish, PowerShell, SQL, HTML, XML, Vue, Svelte, CSS, SCSS, Sass, Less, Markdown,
-YAML, TOML, INI, Dockerfile, Makefile, CMake, Dart, Scala, Elixir, Erlang, Haskell, OCaml, F#, Clojure, Zig, Perl, R,
-Julia, Nix, Terraform, Protocol Buffers, GraphQL and Diff.
+LaTeX, BibTeX, YAML, TOML, INI, Dockerfile, Makefile, CMake, Dart, Scala, Elixir, Erlang, Haskell, OCaml, F#, Clojure,
+Zig, Perl, R, Julia, Nix, Terraform, Protocol Buffers, GraphQL and Diff.
 
 ```tsx
 <Editor value={source()} onChange={({ value }) => source.set(value)} language={file().name} tabSize={2} softWrap class="flex-1" />
@@ -269,6 +269,9 @@ the selection is on (from 0), and why a regular expression is not valid. `findNe
 and previous match, wrapping around; `replace(text)` replaces the current match and selects the next one, and
 `replaceAll(text)` replaces every match as one edit and returns `{ count }`, how many. A regular expression's replacement refers to
 its groups as `$1` and `${name}`.
+
+To add a suffix one line at a time, search for `$` with `regex: true`. Once the caret is at a line end,
+`replace("!")` appends `!` and moves the caret to the end of the next line.
 
 `inSelection` finds only inside what was selected when it turned on (the carets' lines when nothing was): the scope
 stays while it stays on, through edits, as the selection moves from match to match. `findWithSelection` (`cmd+e` on
