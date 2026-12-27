@@ -4950,6 +4950,11 @@ expect Accepted: private with use io;
 type label:Complete (
 expect Inlined: 1
 expect value
+# The escaped comma and pipe are part of the first snippet choice.
+type label:Complete ma
+tap text:mapType
+expect Completed: use io; println.private(Map<K, V> | null)
+expect Accepted: mapType
 # The fifth editor's diagnostics: the unnecessary code in its part's
 # style, the deprecated code (also a warning) struck through and underlined.
 style span:unused color #00ff00ff
@@ -5166,6 +5171,12 @@ expect Edits: 2:3-2:4=- 0:3-0:4=-
 # One edit for every match replaced.
 tap id:replace-all
 expect Edits: 2:0-2:3=quux 0:0-0:3=quux
+# Replacing $ twice adds a suffix to two successive lines.
+tap id:ends
+tap id:suffix
+expect Edits: 0:4-0:4=!
+tap id:suffix
+expect Edits: 1:3-1:3=!
 covers [nsh/base] Editor
 
 # base-diff
@@ -5510,6 +5521,31 @@ expect Name
 tap id:widths
 expect Widths: fill 390 fitted true
 
+# base-data-table-late-selection
+tap id:case-base-data-table-late-selection
+tap id:read
+expect Late selection: 1: cleared
+# The rows alone do not show it; the columns do.
+tap id:rows
+tap id:read
+expect Late selection: 2: cleared
+tap id:columns
+tap id:read
+expect Late selection: 3: 1,1
+# Without the rows, then without the columns, and back.
+tap id:rows
+tap id:read
+expect Late selection: 4: cleared
+tap id:rows
+tap id:read
+expect Late selection: 5: 1,1
+tap id:columns
+tap id:read
+expect Late selection: 6: cleared
+tap id:columns
+tap id:read
+expect Late selection: 7: 1,1
+
 # base-rich-editor-session
 tap id:case-base-rich-editor-session
 tap text:RunSession
@@ -5518,6 +5554,7 @@ expect Parse: 2 heading
 expect References: [Guide](/guide)
 expect Nested emphasis: Note[bold,italic]: save[bold]
 expect Unicode spaces: true Plan bold
+expect Soft break: true bold true
 expect Link label: https://example.org /guide Guide
 expect URL labels: true /doc true /map.png
 expect Destinations: docs\#intro My Docs\#1.png
@@ -6181,7 +6218,7 @@ tap id:reveal
 expect ⋯ 16
 expect Scrolled: 760 900
 expect line 41
-# b.txt's line 22 is row 15 of 17 (300): its bottom at the viewport's.
+# Line 22 of "b.txt " is row 15 of 17 (300), aligned to the viewport bottom.
 tap id:reveal-patch
 expect Patch scrolled: 220
 expect b22

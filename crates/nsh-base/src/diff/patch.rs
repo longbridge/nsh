@@ -484,7 +484,7 @@ fn git_names(names: &str) -> Option<(String, String)> {
 
 /// The name of a `---` or `+++` line: `None` for `/dev/null`; a tab ends it (`diff -u` puts the time after one).
 fn patch_name(name: &str, prefix: Option<&str>) -> Option<String> {
-    let name = name.split('\t').next().unwrap_or(name).trim_end();
+    let name = name.split('\t').next().unwrap_or(name);
     if name == "/dev/null" {
         return None;
     }

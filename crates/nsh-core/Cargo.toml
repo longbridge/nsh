@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 unicode-linebreak.workspace = true
 unicode-properties.workspace = true
+unicode-segmentation.workspace = true
 rustc-hash.workspace = true
 taffy.workspace = true
 serde.workspace = true

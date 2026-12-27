@@ -15,7 +15,7 @@ use nsh_core::{
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::web_download;
+use nsh_platform_apple::{web_download, web_frame};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -30,7 +30,8 @@ use rustc_hash::FxHashSet;
 
 use crate::native_view::NshView;
 
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`.
+/// Lets pages talk to the app: `window.nsh.postMessage(data)`. Only the page
+/// itself, not its frames ([`web_frame::posted_by_page`]).
 const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.webkit.messageHandlers.nsh.postMessage(String(data)); } };";
 
 fn webkit() -> bool {
@@ -85,6 +86,9 @@ define_class!(
     impl WebHandler {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn did_receive_message(&self, _controller: &AnyObject, message: &AnyObject) {
+            if !web_frame::posted_by_page(message) {
+                return;
+            }
             // SAFETY: `body` of a WKScriptMessage.
             let body: Option<Retained<AnyObject>> = unsafe { msg_send![message, body] };
             let data = body.map(|b| describe(&b)).unwrap_or_default();
@@ -178,13 +182,15 @@ define_class!(
         }
 
         /// The page's `getUserMedia` gets what the app's `webview.media`
-        /// capability grants; the system still asks the user.
+        /// capability grants, and so do its frames the web view may show;
+        /// the system still asks the user. WebKit's origin is the page's,
+        /// also when a frame asks.
         #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
         fn media_capture(
             &self,
             _web: &AnyObject,
-            _origin: &AnyObject,
-            _frame: &AnyObject,
+            page: &AnyObject,
+            frame: &AnyObject,
             kind: isize,
             decide: &block2::Block<dyn Fn(isize)>,
         ) {
@@ -199,6 +205,15 @@ define_class!(
             if !granted {
                 log::warn!(target: "js", "web view media capture is not granted: add it to capabilities.webview.media");
             }
+            let limits = &self.ivars().limits;
+            let granted = granted
+                && web_frame::may_capture(page, frame, |origin| {
+                    self.ivars().access.allows_webview_in(
+                        origin,
+                        limits.origin.borrow().as_ref(),
+                        limits.navigation.borrow().as_ref(),
+                    )
+                });
             // WKPermissionDecisionGrant = 1, Deny = 2.
             decide.call((if granted { 1 } else { 2 },));
         }
