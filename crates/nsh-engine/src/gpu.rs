@@ -113,7 +113,9 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
                 }
             };
         let info = adapter.get_info();
-        if !crate::shader::takes(&info, i + 1 == order.len(), vulkan_guard.as_deref())
+        let last_entry = i + 1 == order.len();
+        if !crate::shader::takes(&info, last_entry, vulkan_guard.as_deref())
+            || !reaches_windows(info.backend, last_entry)
             || crate::shader::loses_bindings(&adapter)
         {
             continue;
@@ -168,6 +170,18 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
     }
     log::warn!("GPU views: {}; they draw nothing", last.unwrap_or_default());
     None
+}
+
+/// Whether frames of an adapter on `backend`, found by an entry of
+/// [`crate::shader::backend_order`], reach a window.
+///
+/// OpenGL ES on Android only from the last entry, which offers it alone:
+/// wgpu makes a window's surface for every backend of its instance, and
+/// Vulkan's loader connects to the window even without a device, which then
+/// refuses EGL (`EGL_BAD_ALLOC`). Shaders take it from any entry: without a
+/// window they read their frames back.
+fn reaches_windows(backend: wgpu::Backend, last_entry: bool) -> bool {
+    last_entry || !(cfg!(target_os = "android") && backend == wgpu::Backend::Gl)
 }
 
 /// The limits a GPU views' device opens with: the adapter's, except for the
@@ -1954,6 +1968,16 @@ mod tests {
         assert!(views.wants_frame(), "a frame may be on its way");
         drop(held);
         assert!(!views.wants_frame(), "nothing due once let go");
+    }
+
+    #[test]
+    fn opengl_es_reaches_android_windows_only_from_an_entry_of_its_own() {
+        assert_eq!(
+            reaches_windows(wgpu::Backend::Gl, false),
+            !cfg!(target_os = "android")
+        );
+        assert!(reaches_windows(wgpu::Backend::Gl, true));
+        assert!(reaches_windows(wgpu::Backend::Vulkan, false));
     }
 
     /// Android's OpenGL ES presents under the lock a poll takes, and may wait
