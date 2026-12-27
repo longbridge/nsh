@@ -4328,7 +4328,7 @@ fn set_locale_lays_a_js_app_out_in_its_languages_direction() {
     assert_eq!(last, Some(true));
 }
 
-/// An app in English, which adds Arabic when pressed.
+/// An app in English, whose translations change (`CHANGE`) when pressed.
 const LANGUAGE_PACK: &str = r#"import { mount, Text, View } from "nsh";
 import { addTranslations, t } from "nsh/i18n";
 import { i18n } from "nsh:rt";
@@ -4337,7 +4337,7 @@ i18n(JSON.stringify({ translations: { en: { hello: "Hello" } } }));
 
 mount(() => (
   <View>
-    <Text onPress={() => addTranslations({ ar: { hello: "مرحبا" } })}>{t("hello")}</Text>
+    <Text onPress={() => CHANGE}>{t("hello")}</Text>
   </View>
 ));
 "#;
@@ -4351,10 +4351,9 @@ fn a_js_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
         ..Environment::default()
     };
     environment.locale_settings.languages = nsh_engine::Languages::one(arabic);
-    let (engine, rx) = start_in(LANGUAGE_PACK, environment);
     // The root's direction by the time `text` shows, and the text's id.
-    let shown = |text: &str| {
-        let batches = until(&rx, |b| shows(b, text));
+    let shown = |rx: &Receiver<MountBatch>, text: &str| {
+        let batches = until(rx, |b| shows(b, text));
         let items = batches.iter().flat_map(|b| &b.items);
         let direction = items.rev().find_map(|item| match item {
             MountItem::LayoutDirection { rtl } => Some(*rtl),
@@ -4363,13 +4362,28 @@ fn a_js_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
         let id = text_ids(batches.last().unwrap(), text).unwrap();
         (direction, id)
     };
-    // It has no Arabic: its English, left to right.
-    let (direction, id) = shown("Hello");
-    assert_eq!(direction, Some(false));
-    engine
-        .control()
-        .dispatch_event(id, EventKind::Press, EventPayload::None);
-    assert_eq!(shown("مرحبا").0, Some(true));
+    // It gets Arabic, or has no translations left: then the user's counts.
+    for (change, after) in [
+        (r#"addTranslations({ ar: { hello: "مرحبا" } })"#, "مرحبا"),
+        (
+            r#"i18n(JSON.stringify({ translations: {} }))"#,
+            "ar-SA.hello",
+        ),
+    ] {
+        let (engine, rx) = start_in(&LANGUAGE_PACK.replace("CHANGE", change), environment);
+        // It has no Arabic: its English, left to right.
+        let (direction, id) = shown(&rx, "Hello");
+        assert_eq!(direction, Some(false));
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+        assert_eq!(shown(&rx, after).0, Some(true), "{change}");
+    }
+    // A page's own direction stays, also where it is that of the user's
+    // Arabic.
+    environment.direction = nsh_core::element::LayoutDirection::Rtl;
+    let (_engine, rx) = start_in(&LANGUAGE_PACK.replace("CHANGE", "{}"), environment);
+    assert_eq!(shown(&rx, "Hello").0, Some(true));
 }
 
 /// Persian's data, as the bundle of an app listing it carries it: numbers

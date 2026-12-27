@@ -694,8 +694,11 @@ fn controls_exclude_held_modals_under_display_none() {
 
 #[test]
 fn an_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
-    use crate::platform::{Languages, LocaleSettings};
-    let lays_out_rtl = |translations: &[&str], languages: &[&str], rtl: bool| {
+    use crate::{
+        element::LayoutDirection,
+        platform::{Languages, LocaleSettings},
+    };
+    let in_page = |translations: &[&str], languages: &[&str], rtl: bool, direction| {
         let texts = translations
             .iter()
             .map(|language| (language.to_string(), Default::default()));
@@ -709,8 +712,12 @@ fn an_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
                 ..Default::default()
             },
             rtl,
+            direction,
             ..Default::default()
         })
+    };
+    let lays_out_rtl = |translations: &[&str], languages: &[&str], rtl: bool| {
+        in_page(translations, languages, rtl, LayoutDirection::Inherit)
     };
     // The user's Arabic, and an app that shows English in its place.
     assert!(lays_out_rtl(&["ar", "en"], &["ar-SA", "en-US"], true));
@@ -722,6 +729,14 @@ fn an_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
     // A direction that is not their language's stays.
     assert!(lays_out_rtl(&["en"], &["en-US"], true));
     assert!(!lays_out_rtl(&["ar"], &["ar-SA"], false));
+    // Nor does a page's own turn with the language.
+    assert!(in_page(&["en"], &["ar-SA"], true, LayoutDirection::Rtl));
+    assert!(!in_page(
+        &["ar"],
+        &["en-US", "ar-SA"],
+        false,
+        LayoutDirection::Ltr
+    ));
 }
 
 #[test]

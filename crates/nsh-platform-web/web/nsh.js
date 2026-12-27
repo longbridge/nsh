@@ -4251,7 +4251,8 @@ class Player {
       // first; `languagechange` tells their changes.
       languages: [...new Set([locale, ...languages.filter(Boolean)])],
       regional: regional(locale),
-      rtl: dir === "rtl" || dir === "ltr" ? dir === "rtl" : rightToLeft(locale),
+      rtl: rightToLeft(locale),
+      direction: dir === "rtl" || dir === "ltr" ? dir : null,
       reduceMotion: this.reducedMotion.matches,
       // Pages hear of no change of it; it is read again with the rest.
       accentColor: webAccent(),

@@ -659,10 +659,11 @@ when the JSON differs): `idiom`, `locale` (`navigator.languages[0]`), `languages
 first), `regional` (the locale's hour cycle and first day of the week from `Intl`, the rest the region's), `timeZone`
 (`Intl.DateTimeFormat().resolvedOptions().timeZone`), `lifecycle` (`background` while `document.visibilityState` is
 `hidden` or the page is in the back / forward cache, from a `persisted` `pagehide` to a `persisted` `pageshow`, else
-`active` with the focus and `inactive` without), `rtl` (`<html dir>`, else the locale's script),
-`reduceMotion`, `accentColor` (the `AccentColor` system color of a hidden probe in each `color-scheme`, `null` where
-the browser has none; read again with the rest), `fontScale` (the root font size / 16), `pixelRatio`, `safeArea` (`env(safe-area-inset-*)` read through a
-hidden probe element, clipped to the container) and `keyboard` (the container's part below `visualViewport`). The Rust
+`active` with the focus and `inactive` without), `rtl` (the locale's script), `direction` (`<html dir>`, `null` without
+one: the layout direction whatever language the app shows), `reduceMotion`, `accentColor` (the `AccentColor` system
+color of a hidden probe in each `color-scheme`, `null` where the browser has none; read again with the rest),
+`fontScale` (the root font size / 16), `pixelRatio`, `safeArea` (`env(safe-area-inset-*)` read through a hidden probe
+element, clipped to the container) and `keyboard` (the container's part below `visualViewport`). The Rust
 side keeps it (`PAGE`) for the next start; the appearance and the window keep their own calls (`nsh_set_dark`,
 `nsh_resize`). Changes come from media query listeners, `languagechange`, `visibilitychange`, `focus` and `blur` (the
 time zone is read again then: browsers report no change of it), `visualViewport`, `resize` and a mutation observer on
