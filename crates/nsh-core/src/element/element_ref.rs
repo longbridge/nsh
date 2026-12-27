@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     Command, EditAction, EventKind, EventPayload, JsonValue, LayoutAnimation, LayoutTransition,
-    ListScrollPosition, Measurement, MouseEvent, NodeId,
+    ListScrollPosition, Measurement, MouseEvent, NodeId, WheelEvent,
     geometry::{Bounds, Percentage, Point, Points},
 };
 
@@ -444,6 +444,18 @@ impl ElementRef {
         self.listen(
             EventKind::Scroll,
             events::typed(listener.into(), events::scroll),
+        );
+    }
+
+    /// The wheel over the element carrying the ref, as
+    /// [`super::Interactive::on_wheel`], for as long as
+    /// [`Self::listen_mouse_move`] listens. On a scroll view or a list it
+    /// only observes: they scroll as ever.
+    #[doc(hidden)]
+    pub fn listen_wheel(&self, listener: impl Fn(&WheelEvent) + 'static) {
+        self.listen(
+            EventKind::Wheel,
+            events::typed(listener.into(), events::wheel),
         );
     }
 

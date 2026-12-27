@@ -11,9 +11,10 @@ use nsh_base::{
     TerminalModes, TerminalMouseTracking, TerminalSize, VtEmulator, terminal,
 };
 use nsh_core::{
-    EventKind, EventPayload, Size,
-    element::{MouseButton, measure_text},
+    EventKind, EventPayload, Size, WheelEvent,
+    element::{MouseButton, WheelDelta, measure_text},
     keymap::Modifiers,
+    platform::Os,
     prelude::*,
 };
 use nsh_engine::EngineConfig;
@@ -90,10 +91,10 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
 }
 
 fn start(output: &str, own: bool) -> Headless {
-    start_on(output, own, nsh_core::platform::Os::Linux)
+    start_on(output, own, Os::Linux)
 }
 
-fn start_on(output: &str, own: bool, os: nsh_core::platform::Os) -> Headless {
+fn start_on(output: &str, own: bool, os: Os) -> Headless {
     let output = output.to_owned();
     let mut config = EngineConfig {
         viewport: Size::new(px(400.0), px(400.0)),
@@ -105,7 +106,7 @@ fn start_on(output: &str, own: bool, os: nsh_core::platform::Os) -> Headless {
         }))
     };
     config.environment.os = os;
-    if os == nsh_core::platform::Os::Linux {
+    if os == Os::Linux {
         config.environment.idiom = nsh_core::platform::Idiom::Desktop;
     }
     let mut app = Headless::start(config).unwrap();
@@ -318,6 +319,61 @@ fn a_view_scrolled_back_keeps_the_mouse() {
     assert!(wheel(&mut app, 18.0).contains(&report("65;")));
 }
 
+/// Shift + a notch over the terminal, as a platform reports it: to the
+/// `layer` that takes the pointer, or to what is under it.
+fn shift_notch(app: &mut Headless, (x, y): (f32, f32), layer: bool) -> String {
+    let at = point(px(20.0), px(20.0));
+    let held = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let e = WheelEvent::new(at, at, WheelDelta::Lines(point(x, y)), held);
+    let mouse = app.screen().id("id:terminal-mouse").unwrap();
+    for id in (1..4096).filter(|id| (*id == mouse) == layer) {
+        app.engine()
+            .control()
+            .dispatch_event(id, EventKind::Wheel, EventPayload::Wheel(e));
+    }
+    after(app)
+}
+
+#[test]
+fn shift_and_a_notch_scroll_back() {
+    // Windows counts the lines of a notch, macOS turns it sideways itself.
+    for (os, notch) in [
+        (Os::Windows, (0.0, -3.0)),
+        (Os::Linux, (0.0, -1.0)),
+        (Os::MacOs, (-1.0, 0.0)),
+    ] {
+        let lines: String = (0..40).map(|i| format!("line {i}\r\n")).collect();
+        let mut app = start_on(&format!("{lines}$ abc\x1b[?1002;1006h"), false, os);
+        let before = after(&mut app);
+        let shown = |app: &Headless, line: &str| app.screen().texts().contains(&line);
+        assert!(!shown(&app, "line 21"));
+        for i in 0..6 {
+            // The first before a move told of Shift.
+            assert_eq!(shift_notch(&mut app, notch, i == 0), before);
+        }
+        assert!(shown(&app, "line 21"), "{os:?}: {:?}", app.screen().texts());
+        // The view stays the terminal's until it is back at its end.
+        mouse(
+            &mut app,
+            EventKind::MouseMove,
+            (2.0, 1.0),
+            false,
+            None,
+            None,
+        );
+        assert_eq!(wheel(&mut app, 18.0), before);
+        for _ in 0..8 {
+            let on = (-notch.0, -notch.1);
+            assert_eq!(shift_notch(&mut app, on, false), before);
+        }
+        app.wait(Duration::from_millis(200)).unwrap();
+        assert!(wheel(&mut app, 18.0).contains(&report("65;")));
+    }
+}
+
 #[test]
 fn a_view_scrolled_back_before_the_program_tracks_keeps_the_mouse() {
     let lines: String = (0..40).map(|i| format!("line {i}\r\n")).collect();
@@ -331,7 +387,6 @@ fn a_view_scrolled_back_before_the_program_tracks_keeps_the_mouse() {
 
 #[test]
 fn fingers_keep_scrolling() {
-    use nsh_core::platform::Os;
     let mut app = start_on("$ abc\x1b[?1002;1006h", false, Os::Android);
     assert_eq!(wheel(&mut app, 18.0), "[]");
     // A mouse is there: the program has it, until the next finger.

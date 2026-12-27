@@ -10,7 +10,7 @@ use nsh_core::{
     TouchEvent, TouchPhase,
     element::{MouseButton, WheelDelta},
     keymap::Modifiers,
-    platform::Idiom,
+    platform::{Idiom, Os},
     prelude::*,
     time::{Instant, now},
 };
@@ -64,10 +64,16 @@ struct Mouse {
     /// When the wheel last scrolled the view back to its end: what is left
     /// of that gesture is not the program's.
     spent: Cell<Option<Instant>>,
+    /// The rows Shift + wheel scrolls once the list says where it is.
+    ahead: Cell<f32>,
     /// The pointer is a mouse's (or a pen's), not a finger.
     present: Signal<bool>,
     shift: Signal<bool>,
 }
+
+/// The rows a notch scrolls where the event counts notches, not the lines
+/// the user set for one (Windows).
+const NOTCH_ROWS: f32 = 3.0;
 
 /// How long the wheel rests between two gestures.
 const WHEEL_REST: Duration = Duration::from_millis(150);
@@ -179,7 +185,11 @@ impl Mouse {
                 if let Some(held @ (MIDDLE | RIGHT)) = self.held.get() {
                     self.release(held, e.modifiers, at);
                 }
-                return self.moved(NONE, e.modifiers, at);
+                // The move that tells of Shift is the terminal's too.
+                if !e.modifiers.shift {
+                    self.moved(NONE, e.modifiers, at);
+                }
+                return;
             }
         };
         match (self.held.get(), self.last.get()) {
@@ -221,10 +231,52 @@ impl Mouse {
         }
     }
 
+    /// Shift + wheel over the rows scrolls them back or on. Platforms turn a
+    /// notch horizontal then, so the list, which scrolls one way, does
+    /// nothing with it; a touchpad's points scroll it as ever.
+    fn scroll_back(self: &Rc<Self>, e: &WheelEvent) {
+        let WheelDelta::Lines(l) = e.delta else {
+            return;
+        };
+        if !e.modifiers.shift {
+            return;
+        }
+        // macOS turns the notch before the event says so.
+        let by = if l.y == 0.0 { l.x } else { l.y };
+        let rows = by * if os() == Os::Windows { 1.0 } else { NOTCH_ROWS };
+        let waiting = self.ahead.replace(self.ahead.get() + rows);
+        if waiting != 0.0 {
+            return;
+        }
+        let (mouse, at) = (self.clone(), self.term.list.measure_scroll_position());
+        spawn(async move {
+            let at = at.await;
+            let rows = mouse.ahead.take();
+            if let Some(at) = at {
+                // By row: a row on the screen is not `lh` high to the last
+                // fraction of a pixel.
+                let to = (at.index as f32 + rows).max(0.0);
+                let last = mouse.term.emu.borrow().line_count().saturating_sub(1);
+                let into = at.offset + mouse.lh.get_untracked() * to.fract();
+                mouse.term.list.scroll_to_index(
+                    (to as u32).min(last as u32),
+                    Percentage(0.0),
+                    -into,
+                    false,
+                );
+            }
+        });
+    }
+
     /// At most one report for an event, whatever a platform counts for a
     /// notch (one to three lines, a hundred points in a browser); a
     /// touchpad's add up to a row first.
-    fn wheel(&self, e: &WheelEvent) {
+    fn wheel(self: &Rc<Self>, e: &WheelEvent) {
+        // Shift went down with the pointer at rest.
+        if e.modifiers.shift {
+            self.shift.set(true);
+            return self.scroll_back(e);
+        }
         if let Some(at) = self.spent.take()
             && now().saturating_duration_since(at) < WHEEL_REST
         {
@@ -267,6 +319,7 @@ pub(super) fn layer(term: Term, cell_width: Memo<Points>, lh: Memo<Points>) -> i
         reported: Cell::default(),
         rest: Cell::default(),
         spent: Cell::default(),
+        ahead: Cell::default(),
         present,
         shift,
     });
@@ -302,6 +355,8 @@ pub(super) fn layer(term: Term, cell_width: Memo<Points>, lh: Memo<Points>) -> i
             }
             let rows = mouse.clone();
             list.listen_mouse_move(move |e| rows.pointer(e));
+            let rows = mouse.clone();
+            list.listen_wheel(move |e| rows.scroll_back(e));
             let top = Cell::new(f32::INFINITY);
             list.listen_scroll(move |e| {
                 let at = e.offset.y.0;
