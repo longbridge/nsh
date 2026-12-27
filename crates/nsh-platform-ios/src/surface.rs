@@ -171,6 +171,11 @@ impl Keyboard {
         }
     }
 
+    /// Whether the keyboard is still on its way at `now`.
+    fn moving(self, now: f64) -> bool {
+        matches!(self, Self::Transitioning { until, .. } if now < until)
+    }
+
     fn settle(self, guide_inset: impl FnOnce() -> f32) -> Self {
         match self {
             Self::Hidden => Self::Hidden,
@@ -293,7 +298,7 @@ define_class!(
                 .map(|r| r.engine.control());
             if let Some(control) = control {
                 control.resize(viewport);
-                if !self.reconcile_keyboard(false) {
+                if !self.reconcile_keyboard() {
                     self.publish_environment();
                 }
                 return;
@@ -1088,11 +1093,15 @@ impl RootView {
                 name.isEqualToString(UIKeyboardWillHideNotification),
             )
         };
-        if completed && self.ivars().keyboard.get().0 == Keyboard::Hidden {
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        let current = self.ivars().keyboard.get().0;
+        // A movement ends before its time when another takes its place, which
+        // UIKit announces next: the keyboard is not at rest. In the simulator
+        // the first one of a process is replaced as it starts.
+        if completed && (current == Keyboard::Hidden || current.moving(start)) {
             return;
         }
 
-        let start = objc2_quartz_core::CACurrentMediaTime();
         let info = note.userInfo();
         let get = |key| info.as_ref().and_then(|info| info.objectForKey(key));
         // SAFETY: UIKit documents these user info keys and their value types
@@ -1140,7 +1149,7 @@ impl RootView {
         if completed {
             if frame.is_none() || target.is_some() {
                 self.layoutIfNeeded();
-                self.reconcile_keyboard(true);
+                self.reconcile_keyboard();
             } else {
                 self.publish_keyboard(
                     Keyboard::Hidden,
@@ -1190,10 +1199,10 @@ impl RootView {
         }
     }
 
-    fn reconcile_keyboard(&self, completed: bool) -> bool {
+    fn reconcile_keyboard(&self) -> bool {
         let (keyboard, duration) = self.ivars().keyboard.get();
         let now = objc2_quartz_core::CACurrentMediaTime();
-        if !completed && matches!(keyboard, Keyboard::Transitioning { until, .. } if now < until) {
+        if keyboard.moving(now) {
             return false;
         }
         let settled = keyboard.settle(|| {
@@ -2125,6 +2134,18 @@ mod tests {
         assert_eq!(settle(transition, full), Keyboard::Shown(272.0));
         assert_eq!(settle(transition, keys), Keyboard::Shown(224.0));
         assert_eq!(settle(Keyboard::Shown(272.0), keys).inset(), 224.0);
+    }
+
+    #[test]
+    fn a_keyboard_on_its_way_is_not_at_rest() {
+        let opening = Keyboard::Transitioning {
+            inset: 336.0,
+            until: 0.38,
+        };
+        assert!(opening.moving(0.0));
+        assert!(!opening.moving(0.38));
+        assert!(!Keyboard::Shown(336.0).moving(0.0));
+        assert!(!Keyboard::Hidden.moving(0.0));
     }
 
     #[test]
