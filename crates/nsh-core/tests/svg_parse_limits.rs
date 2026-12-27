@@ -396,6 +396,17 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
             ),
         ),
         (
+            // What looks like a block in it has no end.
+            "a selector for many ancestors after a string with braces",
+            format!(
+                "<style>a{{b:\"}}@media x{{{{\"}}b {}a{{x:y}}</style>{}{}{}",
+                "g ".repeat(12),
+                "<g>".repeat(40),
+                "<a/>".repeat(100),
+                "</g>".repeat(40)
+            ),
+        ),
+        (
             "a long value for many elements",
             format!(
                 "<style>*{{font-family:{}}}</style>{}",

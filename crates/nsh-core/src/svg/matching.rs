@@ -25,7 +25,7 @@ use resvg::usvg::roxmltree::{Document, Node, NodeId};
 use super::{
     Error, href,
     layers::MAX_VISITS,
-    limits::{Css, Name, SHORT, Set, each_element, levels, style_properties, style_text},
+    limits::{self, Css, Name, SHORT, Set, each_element, levels, style_properties, style_text},
 };
 
 /// The most time usvg may take to match a document's rules and to apply them,
@@ -593,7 +593,7 @@ impl<'a> Rules<'a> {
     /// nearly all, which is quicker to tell than to read them; none otherwise.
     fn of_simple(sheets: &Sheets<'_, '_>) -> Option<Self> {
         let (mut bytes, mut selectors, mut longest) = (0, 0, 0);
-        let (mut parts, mut ancestors) = (0, 0);
+        let (mut parts, mut ancestors, mut declarations) = (0, 0, 0);
         let (mut attributes, mut before, mut children) = (false, false, false);
         for text in sheets.texts() {
             bytes += text.len() as u64;
@@ -602,6 +602,9 @@ impl<'a> Rules<'a> {
             // `;` of an `@import`, and so does this.
             let mut at = 0;
             let mut list = 1;
+            let has_none =
+                || limits::count(&text, |it| matches!(it, b'"' | b'\'' | b'/' | b'(')) == 0;
+            let mut is_clear = None;
             let (mut named, mut ended) = (false, false);
             // The spaces in a selector.
             let mut spaces = 0;
@@ -624,13 +627,26 @@ impl<'a> Rules<'a> {
                     }
                     b'}' if !named && list == 1 => {}
                     b'@' if !named && list == 1 => {
-                        let rest = &text[at..];
-                        let end = rest.find([';', '{', '}']).unwrap_or(rest.len());
-                        let is_rule = rest.starts_with(|c: char| c.is_ascii_alphabetic());
-                        if !is_rule || rest[end..].starts_with('}') {
+                        let rest = &text.as_bytes()[at..];
+                        let ends = |byte: &u8| matches!(byte, b';' | b'{' | b'}');
+                        let end = rest.iter().position(ends).unwrap_or(rest.len());
+                        let is_rule = rest.first().is_some_and(u8::is_ascii_alphabetic);
+                        if !is_rule || rest.get(end) == Some(&b'}') {
                             return None;
                         }
                         at += end + 1;
+                        // simplecss skips a block. This may do so only where no
+                        // brace is in a string, a comment or a `url()`, so that
+                        // both see the same blocks.
+                        if rest.get(end) == Some(&b'{') && *is_clear.get_or_insert_with(has_none) {
+                            let mut depth = 1;
+                            while depth > 0
+                                && let Some(byte) = text.as_bytes().get(at)
+                            {
+                                depth += i32::from(*byte == b'{') - i32::from(*byte == b'}');
+                                at += 1;
+                            }
+                        }
                     }
                     _ => {
                         if ended {
@@ -656,11 +672,14 @@ impl<'a> Rules<'a> {
                                 parts += 1;
                                 attributes = true;
                             }
-                            b']' | b'=' | b'~' | b'|' => {}
+                            b']' | b'=' | b'~' | b'|' | b'%' => {}
                             b'"' | b'\'' => {
                                 let value = text[at..].bytes();
                                 let end = value.clone().position(|it| it == byte)?;
-                                if !value.take(end).all(|it| PLAIN[usize::from(it)]) {
+                                // Not one that may end a declaration, as
+                                // this may be out of step with simplecss.
+                                let is_plain = |it| it == b' ' || PLAIN[usize::from(it)];
+                                if !value.take(end).all(is_plain) {
                                     return None;
                                 }
                                 at += end + 1;
@@ -672,8 +691,12 @@ impl<'a> Rules<'a> {
             }
             selectors += list;
             longest = longest.max(list);
+            declarations += limits::colons(&text);
         }
         let mut rules = Self::of_bytes(bytes, selectors, longest);
+        // Of all properties `font` sets the most.
+        let set = declarations.saturating_mul(properties("font") * longest);
+        rules.all.properties = rules.all.properties.min(set);
         // Beside a name each selector may have spaces around it.
         rules.all.parts = 3 * selectors + parts;
         // A `>` is no part for the element itself. `are_tiny` has to see that,

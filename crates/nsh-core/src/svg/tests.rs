@@ -1440,6 +1440,24 @@ fn svg_safety_references_of_a_stylesheet_are_followed() {
     }
 }
 
+#[test]
+fn a_word_is_found_wherever_it_starts() {
+    // Its first letters come before it, and it is read some bytes at once.
+    for before in 0..70 {
+        let text = format!("{}print inh in", "x".repeat(before));
+        assert!(!limits::has_word(&text, "inherit"), "{before}");
+        assert!(limits::has_word(&(text + "Herit"), "inherit"), "{before}");
+    }
+}
+
+#[test]
+fn the_colons_of_a_long_text_are_counted() {
+    for length in [0, 1, 63, 64, 65, 1_000] {
+        assert_eq!(limits::colons(&":".repeat(length)), length as u64);
+        assert_eq!(limits::colons(&"é:".repeat(length)), length as u64);
+    }
+}
+
 /// `check_text` ignores the case of a property, where usvg does not.
 #[test]
 fn svg_safety_inherit_in_capitals_is_followed() {

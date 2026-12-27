@@ -63,7 +63,8 @@ pub(super) fn is_short(text: &str) -> bool {
     text.len() <= SHORT && !text.contains("<!ENTITY") && !text.contains("use")
 }
 
-/// Whether `text` holds `word`, in any case. The word is in lower case.
+/// Whether `text` holds `word`, in any case. The word is in lower case, of
+/// three letters or more.
 pub(super) fn has_word(text: &str, word: &str) -> bool {
     /// The places looked at at once, which the compiler makes a few
     /// instructions of. A stylesheet may hold a whole font.
@@ -73,10 +74,12 @@ pub(super) fn has_word(text: &str, word: &str) -> bool {
     let places = (text.len() + 1).saturating_sub(word.len());
     (0..places).step_by(PLACES).any(|start| {
         let end = places.min(start + PLACES);
-        // Whether the first two letters may be there.
-        let pairs = text[start..end].iter().zip(&text[start + 1..=end]);
-        let found = pairs.fold(false, |found, (first, second)| {
-            found | ((first | 0x20 == word[0]) & (second | 0x20 == word[1]))
+        // Whether the first three letters may be there. Two are in many other
+        // words, as in "print" and "fill".
+        let seconds = text[start + 1..=end].iter().zip(&text[start + 2..end + 2]);
+        let found = (text[start..end].iter().zip(seconds)).fold(false, |found, (a, (b, c))| {
+            let [a, b, c] = [a, b, c].map(|byte| byte | 0x20);
+            found | ((a == word[0]) & (b == word[1]) & (c == word[2]))
         });
         found && (start..end).any(|at| text[at..at + word.len()].eq_ignore_ascii_case(word))
     })
@@ -343,13 +346,31 @@ fn most_cost(sheet: &str) -> (u64, u64) {
     if reread > MAX_REREAD {
         return (0, reread);
     }
-    // Each selector but the last ends so, and a declaration takes two bytes.
-    let ends = sheet.bytes().filter(|byte| matches!(byte, b',' | b'{'));
-    let selectors = ends.count() as u64 + 1;
+    // Each selector but the last ends so, and each declaration has a colon.
+    let selectors = count(sheet, |byte| matches!(byte, b',' | b'{')) + 1;
     let rules = (SELECTOR * selectors)
         .saturating_add(BYTE * length)
-        .saturating_add((DECLARATION * (length / 2 + 1)).saturating_mul(selectors + 2));
+        .saturating_add((DECLARATION * colons(sheet)).saturating_mul(selectors + 2));
     (rules, reread)
+}
+
+/// The colons of a stylesheet. It has no more declarations.
+pub(super) fn colons(sheet: &str) -> u64 {
+    count(sheet, |byte| byte == b':')
+}
+
+/// The bytes of `text` that are `counted`.
+#[inline(always)]
+pub(super) fn count(text: &str, counted: impl Fn(u8) -> bool) -> u64 {
+    // So few fit a byte, so that the compiler adds many at once.
+    let (chunks, rest) = text.as_bytes().as_chunks::<64>();
+    let of = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .fold(0u8, |all, &it| all + u8::from(counted(it)))
+    };
+    let all: u64 = chunks.iter().map(|chunk| u64::from(of(chunk))).sum();
+    all + u64::from(of(rest))
 }
 
 /// The text of a `<style>`. A comment splits it; usvg joins it.
