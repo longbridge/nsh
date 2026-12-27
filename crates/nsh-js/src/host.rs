@@ -2221,8 +2221,7 @@ fn map_object<'js>(
 
 /// JSON as a JS value (owned), for natives.
 pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -> qjs::JSValue {
-    let mut buffer = web::js::ITEM_BUFFER;
-    match json_raw(raw, json, &mut web::js::Items::new(raw, &mut buffer)) {
+    match json_root(raw, json) {
         Ok(value) => value.take(),
         Err(web::js::Throw) => qjs::JS_UNDEFINED,
     }
@@ -2231,11 +2230,21 @@ pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -
 /// JSON (a native component's event data) as a JS value.
 fn json_value<'js>(cx: &Ctx<'js>, json: &nsh_core::JsonValue) -> rquickjs::Result<Value<'js>> {
     let raw = cx.as_raw().as_ptr();
-    let mut buffer = web::js::ITEM_BUFFER;
-    match json_raw(raw, json, &mut web::js::Items::new(raw, &mut buffer)) {
+    match json_root(raw, json) {
         // SAFETY: a value of this context, whose ownership moves in.
         Ok(value) => Ok(unsafe { Value::from_raw(cx.clone(), value.take()) }),
         Err(web::js::Throw) => Err(rquickjs::Error::Exception),
+    }
+}
+
+/// [`json_raw`] with the buffer its lists share.
+fn json_root(cx: web::js::Ctx, json: &nsh_core::JsonValue) -> web::js::R<web::js::V> {
+    let mut buffer = web::js::ITEM_BUFFER;
+    let mut lists = web::js::Items::new(cx, &mut buffer);
+    match json {
+        // Directly: an event's payload is one object, most often a small one.
+        nsh_core::JsonValue::Object(fields) => json_object(cx, fields, &mut lists),
+        json => json_raw(cx, json, &mut lists),
     }
 }
 
@@ -2254,8 +2263,8 @@ fn json_raw(
         J::Bool(b) => V::bool(*b),
         J::Number(n) => V::num(n.as_f64().unwrap_or(0.0)),
         J::String(s) => js::string(cx, s)?,
-        J::Array(items) => lists.array_of(items, |lists, item| json_raw(cx, item, lists))?,
-        J::Object(fields) => json_object(cx, fields, lists)?,
+        J::Array(items) => return lists.array_of(items, |lists, item| json_raw(cx, item, lists)),
+        J::Object(fields) => return json_object(cx, fields, lists),
     })
 }
 

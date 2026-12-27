@@ -430,7 +430,6 @@ impl Drop for Items<'_> {
 }
 
 impl<'a> Items<'a> {
-    /// `buffer` has room for [`ITEMS`].
     pub(crate) fn new(cx: Ctx, buffer: &'a mut [MaybeUninit<Raw>]) -> Items<'a> {
         Items {
             cx,
@@ -484,7 +483,9 @@ impl<'a> Items<'a> {
         items: &[T],
         make: impl Fn(&mut Items, &T) -> R<V>,
     ) -> R<V> {
-        let mut buffer = Vec::with_capacity(ITEMS);
+        // Little more than these need, for the lists in them: many levels may
+        // each hold one.
+        let mut buffer = Vec::with_capacity(items.len().max(64));
         let mut more = Items::new(self.cx, buffer.spare_capacity_mut());
         more.array_at_once(items, make)
     }
