@@ -337,7 +337,7 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 | `next.nshpkg` | 已下载并验证，尚未运行 |
 | `trying.nshpkg` | 已启动，正在试运行 |
 | `current.nshpkg` | 最近一个证明运行正常的包 |
-| `trust/` | 之前接受过的构建号 |
+| `trust/` | 之前接受过的构建号，以及收下的吊销列表 |
 | `packages/` | 正在运行的包的图片和字体 |
 
 | 平台 | 应用数据目录 |
@@ -351,7 +351,7 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 ### 每次启动时
 
 1. 如果 `trying.nshpkg` 还在，说明上次启动没能证明运行正常：应用在试运行期间崩溃或被强制结束。它会被删除。
-2. `next.nshpkg` 会再验证一次：由某个根密钥认证的发布密钥签名、属于本应用、适用于当前运行时、构建号高于应用自带的构建号，并且不低于之前接受过的任何构建号。通过后它变成 `trying.nshpkg` 并开始试运行；被拒绝则删除。
+2. `next.nshpkg` 会再验证一次：由某个根密钥认证的发布密钥签名、未被吊销、属于本应用、适用于当前运行时、构建号高于应用自带的构建号，并且不低于之前接受过的任何构建号。通过后它变成 `trying.nshpkg` 并开始试运行；被拒绝则删除。
 3. 否则，如果 `current.nshpkg` 仍能通过验证且构建号高于应用自带的构建号，就运行它；否则删除它。
 
    需要应用当前构建所没有的[原生代码](./signed-packages.md#包需要的原生代码)（某个 nshm、它的更新版本、某个运行时部件）
@@ -372,9 +372,22 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 
 ### 停用密钥
 
-应用信任哪些密钥，在构建时就确定了。要不再信任某个发布密钥（例如它泄露了），请新建一个根密钥，用它认证新的发布密钥，再发布一个 `"packages": { "roots" }` 里只有新根密钥的应用构建。这个构建不会运行旧根密钥认证的任何包，包括已经安装的。用户手上的应用在更新到这个构建之前，仍然信任旧的根密钥。
+要让应用不再运行某个发布密钥签名的包（例如它泄露了），请吊销它：用根密钥签发[吊销列表](./signed-packages.md#吊销密钥和包)，再放进更新清单发布。
 
-OTA 更新不会应用[吊销列表](./signed-packages.md#吊销密钥和包)：`nsh revoke` 用于通过 `NshTrust` 打开包、并把列表交给它的宿主应用。
+```sh
+nsh revoke --root keys/root.secret --sequence 1 --key 3428d7136788c9ee -o revocations.json
+nsh update-manifest --package dist/com.example.notes-14.nshpkg --revocations revocations.json \
+  --notes CHANGES.md --key keys/update.secret -o dist
+```
+
+应用在下一次 `checkForPackage()` 或 `checkForUpdate()` 时收下列表，不论有没有更新。此后它拒绝下载列表里的包。当时正在运行的代码会一直运行到应用退出；下次启动会删除被吊销的包，运行应用构建时自带的代码，直到下载到由其他密钥签名的包。被吊销的密钥签过的构建号不再计入[回滚保护](#回滚保护)，所以下一个包的 `build` 只需高于正常的构建号。
+
+- 认证一个新的发布密钥，用它签这次发布的包。`nsh update-manifest` 会拒绝被自己的列表吊销的包。
+- 之后每次发布都带上最新的列表：此后一直没有检查更新的应用，以及新安装的应用，都从那里收到它。应用会保留已经收下的列表。
+- 应用的清单只为应用自己的包吊销。如果这个密钥也签过[扩展](./extensions.md)，给每个扩展运行 `nsh update-manifest` 时也要传入列表。
+- 应用只有能取到新的清单，才会知道这份列表。用不支持列表的 NSH 构建的应用会忽略它，请按下面的做法更新应用。
+
+应用信任哪些根密钥，在构建时就确定了。如果泄露的是根密钥，请新建一个根密钥，用它认证新的发布密钥，再发布一个 `"packages": { "roots" }` 里只有新根密钥的应用构建。这个构建不会运行旧根密钥认证的任何包，包括已经安装的。用户手上的应用在更新到这个构建之前，仍然信任旧的根密钥。两种应用同时在用时，`--revocations` 可以给多次，每个根密钥一份列表。
 
 ## 问题排查
 

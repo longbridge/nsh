@@ -324,11 +324,13 @@ nsh revoke --root keys/root.secret --extend revocations.json --key 3428d7136788c
 | `--package <sha256>` | A package's SHA-256 (as `nsh verify` prints it) to revoke. Repeatable. |
 | `-o, --out <file>` | The list to write. |
 
-A trust store only accepts a list with a higher sequence number than the one it has, so an old list cannot be
-replayed to un-revoke something. Publish the newest list where your apps fetch it, and apply it with
-`updateRevocations` before opening packages. Lists reach only the host apps that do this: an app that takes
-[OTA updates](./ota-updates.md) applies none, and stops trusting a key with
-[a new app build](./ota-updates.md#retire-a-key).
+A trust store only accepts a list with a higher sequence number than the one it has from the same root, so an old list
+cannot be replayed to un-revoke something. The lists of several roots apply together, and one stays in force when an app
+update no longer trusts its root: only a newer list from the same root takes back what it revokes.
+
+An app that takes [OTA updates](./ota-updates.md) gets the list in its update manifest
+([Retire a key](./ota-updates.md#retire-a-key)). A host app that opens packages itself fetches the newest list from where
+you publish it, and applies it with `updateRevocations` before opening packages.
 
 ## Rollback protection
 
@@ -460,7 +462,7 @@ refused there too.
 2. Raise `build` in `nsh.json` for every release; `nsh publish` refuses a package without one.
 3. Run `nsh verify --root root.pub` on the package before uploading it.
 4. Ship `root.pub` inside the host app; ship revocation lists separately, so you can revoke without an app update
-   (OTA updates [need one](./ota-updates.md#retire-a-key)).
+   (for OTA updates, [in the update manifest](./ota-updates.md#retire-a-key)).
 5. If a release key leaks, revoke it (`nsh revoke --extend … --key <id>`), certify a new one and publish again.
 6. With a platform that signs for its apps, give CI a root of its own that only the test apps trust, and ship the
    platform's root in the production apps; the platform signs CI's packages again (`nsh publish <package>`).

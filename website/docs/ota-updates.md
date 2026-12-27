@@ -401,7 +401,7 @@ The packages live in the `updates` directory of the app's data directory (`proce
 | `next.nshpkg` | Downloaded and verified, not run yet |
 | `trying.nshpkg` | Started, on trial |
 | `current.nshpkg` | The package that last proved healthy |
-| `trust/` | The builds accepted before |
+| `trust/` | The builds accepted before, and the revocation lists taken |
 | `packages/` | The running package's images and fonts |
 
 | Platform | The app's data directory |
@@ -416,8 +416,8 @@ The packages live in the `updates` directory of the app's data directory (`proce
 
 1. A `trying.nshpkg` still there means the last start never proved healthy: the app crashed or was killed during the
    trial. It is deleted.
-2. A `next.nshpkg` is verified again: signed by a release key one of the roots certifies, for this app, for this
-   runtime, its build higher than the app's own and not older than any build accepted before. It becomes
+2. A `next.nshpkg` is verified again: signed by a release key one of the roots certifies, not revoked, for this app,
+   for this runtime, its build higher than the app's own and not older than any build accepted before. It becomes
    `trying.nshpkg` and runs on trial. Refused, it is deleted.
 3. Otherwise `current.nshpkg` runs when it still verifies and its build is higher than the app's own; otherwise it is
    deleted.
@@ -450,13 +450,35 @@ fix: apps run it from the start after they downloaded it.
 
 ### Retire a key
 
-Which keys an app trusts is fixed when it is built. To stop trusting a release key, for example one that leaked, make a
-new root, certify a new release key with it, and ship a new app build with only the new root in `"packages": { "roots" }`.
-That build runs none of the packages certified by the old root, those already installed included. Apps in the field
-trust the old root until they are updated to it.
+To stop apps from running what a release key signed, for example one that leaked, revoke it: sign a
+[revocation list](./signed-packages.md#revoke-keys-and-packages) with the root, and publish the list in the update
+manifest.
 
-OTA updates do not apply [revocation lists](./signed-packages.md#revoke-keys-and-packages): `nsh revoke` is for host
-apps that open packages with `NshTrust` and give it the list.
+```sh
+nsh revoke --root keys/root.secret --sequence 1 --key 3428d7136788c9ee -o revocations.json
+nsh update-manifest --package dist/com.example.notes-14.nshpkg --revocations revocations.json \
+  --notes CHANGES.md --key keys/update.secret -o dist
+```
+
+An app takes the list at its next `checkForPackage()` or `checkForUpdate()`, whether or not there is an update. From
+then on it refuses downloads the list names. What it runs at that moment runs until it exits; the next start deletes
+the revoked package and runs the code the app was built with, until it downloads a package signed by another key. The
+builds the revoked key signed no longer count for [rollback protection](#rollback-protection), so the next package
+needs a `build` higher than the good ones only.
+
+- Certify a new release key and sign the package of that release with it. `nsh update-manifest` refuses a package its
+  own lists revoke.
+- Pass the newest list with every later release: an app that has not checked since, or was installed since, takes it
+  from there. An app keeps the list it took.
+- The app's manifest revokes for the app's packages only. When the key also signed [extensions](./extensions.md), pass
+  the list to `nsh update-manifest` for each extension too.
+- An app only learns of the list when it can fetch the new manifest. Apps built with an NSH that does not read lists
+  ignore it: update them as below.
+
+Which roots an app trusts is fixed when it is built. When a root leaked, make a new root, certify a new release key with
+it, and ship a new app build with only the new root in `"packages": { "roots" }`. That build runs none of the packages
+certified by the old root, those already installed included. Apps in the field trust the old root until they are updated
+to it. While apps with either root are in use, `--revocations` can be given once for each root's list.
 
 ## Troubleshooting
 

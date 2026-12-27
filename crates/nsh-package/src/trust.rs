@@ -127,7 +127,7 @@ struct RevocationsBody {
 }
 
 /// A revocation list signed by a root key.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Revocations(Signed);
 
@@ -155,8 +155,8 @@ impl Revocations {
 }
 
 /// A revocation list from `root`: `keys` (release key ids) and `packages`
-/// (SHA-256 hex) must not load any more. `sequence` must exceed the
-/// previous list's.
+/// (SHA-256 hex) must not load any more. `sequence` must exceed that of
+/// the root's previous list.
 pub fn revoke(
     root: &SecretKey,
     sequence: u64,
@@ -180,10 +180,73 @@ pub fn revoke(
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct State {
-    /// The newest revocation list accepted (as signed).
-    revocations: Option<Revocations>,
+    /// The revocation lists accepted for the app's packages.
+    #[serde(flatten)]
+    lists: Lists,
+    /// The revocation lists accepted for the app's extensions
+    /// ([`TrustStore::for_extensions`]).
+    #[serde(default, skip_serializing_if = "Lists::is_empty")]
+    extensions: Lists,
     /// The highest build accepted per app id.
     builds: BTreeMap<String, u64>,
+    /// The highest build accepted per app id and release key id (empty: not
+    /// known). An app's highest is its `builds`, unless a runtime that does
+    /// not write this accepted it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    signers: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+/// The newest revocation list of each root, as signed.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Lists {
+    /// The one accepted last: the only one older runtimes know.
+    #[serde(default)]
+    revocations: Option<Revocations>,
+    /// Those of other roots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_revocations: Vec<Revocations>,
+}
+
+impl Lists {
+    fn is_empty(&self) -> bool {
+        self.revocations.is_none() && self.other_revocations.is_empty()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Revocations> {
+        self.revocations.iter().chain(&self.other_revocations)
+    }
+
+    /// Everything they revoke. Their signatures were checked when they were
+    /// accepted.
+    fn revoked(&self) -> Result<Revoked, Error> {
+        let mut revoked = Revoked::default();
+        for list in self.iter() {
+            let body: RevocationsBody = list.0.unchecked()?;
+            revoked.keys.extend(body.keys);
+            revoked.packages.extend(body.packages);
+        }
+        Ok(revoked)
+    }
+
+    /// Takes `list` in place of the one its root signed before.
+    fn replace(&mut self, list: Revocations) {
+        if let Some(last) = self.revocations.take() {
+            self.other_revocations.push(last);
+        }
+        self.other_revocations
+            .retain(|have| have.0.signer != list.0.signer);
+        self.revocations = Some(list);
+    }
+}
+
+/// What the lists in force revoke.
+#[derive(Debug, Default)]
+struct Revoked {
+    /// Release key ids.
+    keys: BTreeSet<String>,
+    /// Package SHA-256s (hex).
+    packages: BTreeSet<String>,
 }
 
 const STATE_FILE: &str = "nsh-trust.json";
@@ -197,6 +260,10 @@ const BACKUP_FILE: &str = "nsh-trust.json.bak";
 pub struct TrustStore {
     roots: Vec<PublicKey>,
     state: State,
+    /// Which of the state's lists apply: the extensions' or the app's.
+    extensions: bool,
+    /// What those lists revoke.
+    revoked: Revoked,
     /// Where the state persists.
     dir: Option<PathBuf>,
 }
@@ -215,26 +282,54 @@ impl TrustStore {
     pub fn open(dir: impl Into<PathBuf>) -> Result<TrustStore, Error> {
         let dir = dir.into();
         // `None`: the file is not there.
+        let parse = |json: &[u8]| {
+            let state: State =
+                serde_json::from_slice(json).map_err(|e| Error::State(e.to_string()))?;
+            // A list that cannot be read is damage, not an empty list.
+            let damaged = |e: Error| Error::State(e.to_string());
+            let revoked = state.lists.revoked().map_err(damaged)?;
+            state.extensions.revoked().map_err(damaged)?;
+            Ok((state, revoked))
+        };
         let read = |name: &str| match std::fs::read(dir.join(name)) {
-            Ok(json) => {
-                Some(serde_json::from_slice(&json).map_err(|e| Error::State(e.to_string())))
-            }
+            Ok(json) => Some(parse(&json)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => Some(Err(Error::State(e.to_string()))),
         };
-        let state = match read(STATE_FILE) {
+        let (state, revoked) = match read(STATE_FILE) {
             Some(Ok(state)) => state,
             Some(Err(err)) => match read(BACKUP_FILE) {
-                Some(Ok(state)) => state,
+                Some(Ok(backup)) => backup,
                 _ => return Err(err),
             },
-            None => read(BACKUP_FILE).unwrap_or_else(|| Ok(State::default()))?,
+            None => read(BACKUP_FILE).unwrap_or_else(|| Ok(Default::default()))?,
         };
         Ok(TrustStore {
             roots: Vec::new(),
             state,
+            extensions: false,
+            revoked,
             dir: Some(dir),
         })
+    }
+
+    /// The same store for an app's extensions, whose roots may be others
+    /// than the app's: their revocation lists are kept apart, so neither
+    /// side revokes for the other. The accepted builds are shared, by id.
+    #[doc(hidden)]
+    pub fn for_extensions(mut self) -> Result<TrustStore, Error> {
+        self.extensions = true;
+        self.revoked = self.lists().revoked()?;
+        Ok(self)
+    }
+
+    /// The lists that apply to what this store verifies.
+    fn lists(&self) -> &Lists {
+        if self.extensions {
+            &self.state.extensions
+        } else {
+            &self.state.lists
+        }
     }
 
     /// Trusts `root` (certificates and revocation lists it signs).
@@ -250,29 +345,35 @@ impl TrustStore {
     }
 
     /// Accepts a revocation list signed by a trusted root, if it is newer
-    /// than the one the store has. Returns its sequence number.
+    /// than the one the store has of that root. Returns its sequence number.
+    /// The lists of several roots apply together, and one stays in force
+    /// when its root is no longer trusted: only a newer list of the same
+    /// root takes back what it revokes.
     pub fn update_revocations(&mut self, list: Revocations) -> Result<u64, Error> {
         let (body, _): (RevocationsBody, _) = list.0.open(REVOCATIONS, &self.roots)?;
-        let have = self.revocations().map_or(0, |r| r.sequence);
-        if body.sequence <= have && self.state.revocations.is_some() {
+        let previous = self
+            .lists()
+            .iter()
+            .find(|have| have.0.signer == list.0.signer)
+            .map(|have| have.0.unchecked::<RevocationsBody>())
+            .transpose()?;
+        if let Some(previous) = previous
+            && body.sequence <= previous.sequence
+        {
             return Err(Error::StaleRevocations {
                 got: body.sequence,
-                have,
+                have: previous.sequence,
             });
         }
-        self.state.revocations = Some(list);
+        let lists = if self.extensions {
+            &mut self.state.extensions
+        } else {
+            &mut self.state.lists
+        };
+        lists.replace(list);
+        self.revoked = self.lists().revoked()?;
         self.save()?;
         Ok(body.sequence)
-    }
-
-    /// The revocations in force: the stored list, if a trusted root signed
-    /// it (roots may be added after opening).
-    fn revocations(&self) -> Option<RevocationsBody> {
-        let list = self.state.revocations.as_ref()?;
-        list.0
-            .open::<RevocationsBody>(REVOCATIONS, &self.roots)
-            .ok()
-            .map(|(body, _)| body)
     }
 
     /// Verifies a package: its release key's certificate (signed by a
@@ -290,12 +391,12 @@ impl TrustStore {
     /// encoding ([`crate::decompress`]) leaves its later verifications a
     /// single hash.
     pub fn verify(&self, bytes: &[u8], bytecode_version: &str) -> Result<VerifiedPackage, Error> {
-        let revoked = self.revocations().unwrap_or_default();
+        let revoked = &self.revoked;
         let package = crate::package::open(bytes, &self.roots, &revoked.keys, bytecode_version)?;
         if revoked.packages.contains(&package.sha256) {
             return Err(Error::Revoked(format!("package {}", package.sha256)));
         }
-        if let Some(&accepted) = self.state.builds.get(&package.app.id)
+        if let Some(accepted) = self.accepted_build(&package.app.id)
             && package.app.build < accepted
         {
             return Err(Error::Rollback {
@@ -323,25 +424,60 @@ impl TrustStore {
     /// refuse the builds the app can still go back to); a build at or below
     /// the one accepted changes nothing.
     pub fn accept_receipt(&mut self, receipt: &PackageReceipt) -> Result<(), Error> {
-        let revoked = self.revocations().unwrap_or_default();
+        let revoked = &self.revoked;
         if revoked.keys.contains(&receipt.key_id) {
             return Err(Error::Revoked(format!("release key {}", receipt.key_id)));
         }
         if revoked.packages.contains(&receipt.sha256) {
             return Err(Error::Revoked(format!("package {}", receipt.sha256)));
         }
-        let build = self.state.builds.entry(receipt.app.id.clone()).or_insert(0);
-        if receipt.app.build > *build {
-            *build = receipt.app.build;
-            self.save()?;
+        if self.is_recorded(receipt) {
+            return Ok(());
         }
-        Ok(())
+        let (id, build) = (&receipt.app.id, receipt.app.build);
+        let highest = self.state.builds.entry(id.clone()).or_insert(0);
+        let signers = self.state.signers.entry(id.clone()).or_default();
+        if *highest != 0 && *highest < build && signers.values().max() != Some(highest) {
+            // Whoever signed that one is not known: it counts whatever is
+            // revoked later.
+            signers.insert(String::new(), *highest);
+        }
+        *highest = build.max(*highest);
+        signers.insert(receipt.key_id.clone(), build);
+        self.save()
+    }
+
+    /// Whether [`TrustStore::accept_receipt`] would change nothing: a higher
+    /// build of the package's app is recorded, or this one by the release
+    /// key that signed it.
+    #[doc(hidden)]
+    pub fn is_recorded(&self, receipt: &PackageReceipt) -> bool {
+        let (id, build) = (&receipt.app.id, receipt.app.build);
+        let by_key = || self.state.signers.get(id)?.get(&receipt.key_id);
+        match self.accepted_build(id) {
+            Some(accepted) if accepted == build => by_key() == Some(&build),
+            accepted => accepted > Some(build),
+        }
     }
 
     /// The highest build of app `id` accepted so far: older ones are
-    /// refused.
+    /// refused. Builds signed by a release key revoked since do not count,
+    /// as whoever had it could have signed any number: the next good build
+    /// may be lower.
     pub fn accepted_build(&self, id: &str) -> Option<u64> {
-        self.state.builds.get(id).copied()
+        let highest = *self.state.builds.get(id)?;
+        let Some(signers) = self.state.signers.get(id) else {
+            return Some(highest);
+        };
+        if signers.values().max() != Some(&highest) {
+            // Accepted by a runtime that did not record who signed it.
+            return Some(highest);
+        }
+        signers
+            .iter()
+            .filter(|(key, _)| !self.revoked.keys.contains(*key))
+            .map(|(_, &build)| build)
+            .max()
     }
 
     fn save(&self) -> Result<(), Error> {

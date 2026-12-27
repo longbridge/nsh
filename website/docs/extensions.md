@@ -182,6 +182,10 @@ nsh update-manifest --package .nsh/out/com.example.notes.tools-2.nshpkg --key ke
 The manifest offers the package by the extension's id. To have the command check the signature too, list the host's
 extension roots as `updater.packages.roots` in the extension's `nsh.json`.
 
+To stop an extension signed by a leaked release key, pass a revocation list signed by an extension root with
+`--revocations`, as [for the app's packages](./ota-updates.md#retire-a-key). The app takes it at the next
+`checkForExtension()` of that extension, and applies it to all its extensions. The app's own lists do not apply to them.
+
 In the app, [`nsh/updater`](../modules/nsh-updater.md) checks and downloads it, and `nsh/extensions` can activate it
 immediately without restarting:
 

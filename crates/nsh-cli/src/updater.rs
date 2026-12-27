@@ -12,7 +12,8 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use nsh_updater::{
-    Asset, CONFIG_ASSET, Config, Extensions, MANIFEST, Manifest, PackageAsset, Packages, SIGNATURE,
+    Asset, CONFIG_ASSET, Config, Extensions, MANIFEST, Manifest, PackageAsset, Packages,
+    Revocations, SIGNATURE,
 };
 use serde::Deserialize;
 
@@ -407,6 +408,7 @@ pub(crate) struct ManifestOptions<'a> {
     pub(crate) previous_packages: &'a [PathBuf],
     pub(crate) base_url: Option<&'a str>,
     pub(crate) channel: Option<&'a str>,
+    pub(crate) revocations: &'a [PathBuf],
     pub(crate) out: &'a Path,
 }
 
@@ -783,10 +785,11 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
         asset.url = url.to_owned();
         platforms.insert(platform.to_owned(), asset);
     }
+    let revocations = revocations(&options, &runtime)?;
     let package = options
         .package
         .map(|path| -> anyhow::Result<_> {
-            let mut asset = package_asset(path, &runtime, options.base_url)?;
+            let mut asset = package_asset(path, &runtime, &revocations, options.base_url)?;
             for previous in options.previous_packages {
                 if let Some(delta) = write_package_delta(previous, path, &options)? {
                     asset.deltas.push(delta);
@@ -825,6 +828,7 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
     manifest.localized_notes = localized_notes;
     manifest.platforms = platforms;
     manifest.package = package;
+    manifest.revocations = revocations;
     let bytes = serde_json::to_vec_pretty(&manifest)?;
     fs::create_dir_all(options.out)?;
     for (file, bytes) in &notes_files {
@@ -856,12 +860,63 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `--revocations`: the lists, each checked against the app's roots. Warns
+/// of what would leave apps without a list they should have: one of a root
+/// this build does not trust, or none where the manifest replaced has one.
+fn revocations(
+    options: &ManifestOptions<'_>,
+    runtime: &Config,
+) -> anyhow::Result<Vec<Revocations>> {
+    let roots = runtime.package_roots();
+    let mut lists = Vec::with_capacity(options.revocations.len());
+    for path in options.revocations {
+        let json = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let list = Revocations::from_json(&json)
+            .with_context(|| format!("--revocations {}", path.display()))?;
+        match trust_of(roots)?.update_revocations(list.clone()) {
+            Ok(_) => {}
+            Err(nsh_package::Error::UntrustedKey(_)) if roots.is_empty() => ui::warn(format!(
+                "--revocations {}: its signature is not checked, as nsh.json has no \
+                 updater.packages.roots",
+                path.display()
+            )),
+            Err(nsh_package::Error::UntrustedKey(key)) => ui::warn(format!(
+                "--revocations {}: signed by the root {key}, not one of nsh.json's \
+                 updater.packages.roots: only apps that trust it take the list",
+                path.display()
+            )),
+            Err(err) => return Err(err).context(format!("--revocations {}", path.display())),
+        }
+        lists.push(list);
+    }
+    let replaced = fs::read(options.out.join(MANIFEST))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok());
+    if lists.is_empty() && replaced.is_some_and(|old| !old.revocations.is_empty()) {
+        ui::warn(
+            "the manifest this replaces has a revocation list, the new one has none: apps that \
+             never took it will not know what it revokes. Pass --revocations",
+        );
+    }
+    Ok(lists)
+}
+
+/// A trust store of `roots` (base64), in memory.
+fn trust_of(roots: &[String]) -> anyhow::Result<nsh_package::TrustStore> {
+    let mut trust = nsh_package::TrustStore::new();
+    for root in roots {
+        trust.add_root(nsh_package::PublicKey::from_base64(root)?);
+    }
+    Ok(trust)
+}
+
 /// The manifest's entry of the signed package at `path`: checked as the
 /// app will (its roots in `nsh.json`, its id), so a release cannot offer a
 /// package every app refuses.
 fn package_asset(
     path: &Path,
     runtime: &Config,
+    revocations: &[Revocations],
     base_url: Option<&str>,
 ) -> anyhow::Result<PackageAsset> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
@@ -893,9 +948,10 @@ fn package_asset(
              ones will",
         );
     } else {
-        let mut trust = nsh_package::TrustStore::new();
-        for root in roots {
-            trust.add_root(nsh_package::PublicKey::from_base64(root)?);
+        let mut trust = trust_of(roots)?;
+        for list in revocations {
+            // Those of other roots are for other builds of the app.
+            let _ = trust.update_revocations(list.clone());
         }
         trust.verify(&bytes, "").with_context(|| {
             format!("{file}: the app's roots (updater.packages.roots) refuse it")
@@ -1090,6 +1146,7 @@ mod tests {
             previous_packages: &[],
             base_url: Some("https://github.com/owner/repo/releases/download/v1.3.0"),
             channel: None,
+            revocations: &[],
             out: &out,
         })
         .unwrap();
@@ -1150,6 +1207,7 @@ mod tests {
                 previous_packages: &[],
                 base_url: None,
                 channel,
+                revocations: &[],
                 out: &out,
             })
         };
@@ -1196,6 +1254,73 @@ mod tests {
         write(None).unwrap();
         let (bytes, signature) = read();
         assert!(offers(&installed, &bytes, &signature).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A manifest carries the revocation lists it was made with, and offers
+    /// no package they revoke.
+    #[test]
+    fn a_manifest_carries_revocation_lists() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-revoked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("App.tsx"), "export default () => null;").unwrap();
+        let root = nsh_package::SecretKey::generate().unwrap();
+        let text = format!(
+            r#"{{ "id": "com.example.app", "version": "1.2.1", "updater": {{
+                "github": "owner/repo", "packages": {{ "roots": ["{}"] }} }} }}"#,
+            root.public().to_base64()
+        );
+        fs::write(dir.join("nsh.json"), text).unwrap();
+        let package = signed_package(&dir, &root, "com.example.app");
+        let identity = nsh_package::identity(&fs::read(&package).unwrap()).unwrap();
+        let list = |name: &str, root: &nsh_package::SecretKey, packages: &[String]| {
+            let path = dir.join(name);
+            let list = nsh_package::revoke(root, 1, &[], packages);
+            fs::write(&path, list.to_json()).unwrap();
+            path
+        };
+        let out = dir.join("out");
+        let write = |lists: &[PathBuf]| {
+            manifest(ManifestOptions {
+                archives: &[],
+                package: Some(&package),
+                entry: &dir,
+                key: None,
+                notes: &[],
+                links: &[],
+                previous: &[],
+                previous_packages: &[],
+                base_url: Some("https://x.dev/r"),
+                channel: None,
+                revocations: lists,
+                out: &out,
+            })
+        };
+        let written = || -> Manifest {
+            serde_json::from_slice(&fs::read(out.join(MANIFEST)).unwrap()).unwrap()
+        };
+
+        let ours = list("ours.json", &root, &["ab".repeat(32)]);
+        // One of a root this build does not trust is for older builds.
+        let retired = nsh_package::SecretKey::generate().unwrap();
+        let theirs = list("theirs.json", &retired, &[]);
+        write(&[ours.clone(), theirs]).unwrap();
+        let lists = written().revocations;
+        assert_eq!(lists.len(), 2);
+        assert_eq!(lists[0].contents().unwrap().2, ["ab".repeat(32)]);
+        write(&[]).unwrap();
+        assert!(written().revocations.is_empty());
+
+        let refused = list("refused.json", &root, &[identity]);
+        let error = format!("{:#}", write(&[refused]).unwrap_err());
+        assert!(error.contains("revoked"), "{error}");
+        let damaged = fs::read_to_string(&ours).unwrap().replace("ab", "ac");
+        let mut json: serde_json::Value = serde_json::from_str(&damaged).unwrap();
+        json["signer"] = root.public().id().into();
+        json["signature"] = "AAAA".into();
+        fs::write(&ours, json.to_string()).unwrap();
+        assert!(write(&[ours]).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1311,6 +1436,7 @@ mod tests {
             previous_packages: &[],
             base_url: Some("https://x.dev/r"),
             channel: None,
+            revocations: &[],
             out: &out,
         };
         let delta = write_delta(&old, "1.0.0", &new, &bytes, &options)
@@ -1496,6 +1622,7 @@ mod tests {
             previous_packages: &[],
             base_url: Some("https://x.dev/r"),
             channel: None,
+            revocations: &[],
             out: &out,
         };
         let mut names = Vec::new();
@@ -1627,15 +1754,15 @@ mod tests {
         runtime.id = "com.example.app.tools".into();
         runtime.version = "1.0.0".into();
         runtime.github = Some("owner/repo".into());
-        let asset = package_asset(&path, &runtime, None).unwrap();
+        let asset = package_asset(&path, &runtime, &[], None).unwrap();
         assert_eq!((asset.version.as_str(), asset.build), ("1.0.0", 2));
         let mut packages = Packages::default();
         packages.roots = vec![root.public().to_base64()];
         runtime.packages = Some(packages);
-        assert!(package_asset(&path, &runtime, None).is_ok());
+        assert!(package_asset(&path, &runtime, &[], None).is_ok());
         // Its host's manifest does not offer it.
         runtime.id = "com.example.app".into();
-        assert!(package_asset(&path, &runtime, None).is_err());
+        assert!(package_asset(&path, &runtime, &[], None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1737,13 +1864,13 @@ mod tests {
         runtime.packages = Some(packages);
         let path = signed_package(&dir, &root, "com.example.app");
 
-        let asset = package_asset(&path, &runtime, None).unwrap();
+        let asset = package_asset(&path, &runtime, &[], None).unwrap();
         assert_eq!((asset.version.as_str(), asset.build), ("1.2.1", 7));
         assert_eq!(asset.url, "com.example.app-7.nshpkg");
         assert_eq!(asset.min_runtime, "0.1.0");
         assert_eq!(asset.sha256, nsh_updater::sha256(&fs::read(&path).unwrap()));
         assert_eq!(asset.size, Some(fs::metadata(&path).unwrap().len()));
-        let hosted = package_asset(&path, &runtime, Some("https://x.dev/r/")).unwrap();
+        let hosted = package_asset(&path, &runtime, &[], Some("https://x.dev/r/")).unwrap();
         assert_eq!(hosted.url, "https://x.dev/r/com.example.app-7.nshpkg");
         let mut manifest = Manifest::default();
         manifest.package = Some(asset);
@@ -1756,15 +1883,15 @@ mod tests {
 
         // Another app's, signed under another root, tampered with.
         let other = signed_package(&dir, &root, "com.example.other");
-        assert!(package_asset(&other, &runtime, None).is_err());
+        assert!(package_asset(&other, &runtime, &[], None).is_err());
         let stranger = nsh_package::SecretKey::generate().unwrap();
         let untrusted = signed_package(&dir, &stranger, "com.example.app");
-        assert!(package_asset(&untrusted, &runtime, None).is_err());
+        assert!(package_asset(&untrusted, &runtime, &[], None).is_err());
         let mut bytes = fs::read(&path).unwrap();
         let at = bytes.len() / 2;
         bytes[at] ^= 1;
         fs::write(&path, bytes).unwrap();
-        assert!(package_asset(&path, &runtime, None).is_err());
+        assert!(package_asset(&path, &runtime, &[], None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1791,7 +1918,7 @@ mod tests {
             .part("plot");
         let path = needy_package(&dir, &root, "com.example.app", needs.clone());
 
-        let asset = package_asset(&path, &runtime, None).unwrap();
+        let asset = package_asset(&path, &runtime, &[], None).unwrap();
         assert_eq!(asset.requirements(), needs);
         let mut manifest = Manifest::default();
         manifest.package = Some(asset);

@@ -429,7 +429,7 @@ Creates an Ed25519 key pair: `<NAME>.secret` and `<NAME>.pub` (e.g. `nsh keygen 
 ### nsh update-manifest
 
 ```sh
-nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--previous-package <FILE.nshpkg>]... [--base-url <URL>] [--channel <NAME>] [-o <DIR>]
+nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--previous-package <FILE.nshpkg>]... [--base-url <URL>] [--channel <NAME>] [--revocations <LIST>]... [-o <DIR>]
 ```
 
 Writes `latest.json` (and `latest.json.sig` with `--key`) for the archives `nsh package` made on each platform and,
@@ -448,6 +448,9 @@ pass the release's own `https://github.com/<owner>/<repo>/releases/download/<tag
 does not move them (see [App Updates](/docs/app-updates#publish-a-release)).
 `--channel <NAME>` says the release is for one of `nsh.json`'s `updater.channels`: apps then take the manifest only from
 that channel. Without it, they take it from any source, so the same manifest can serve every channel.
+`--revocations <LIST>` puts a revocation list (`nsh revoke`'s) in the manifest: apps refuse the release keys and packages
+it names from their next check on. Pass the newest list with every release; repeatable, one list of each root
+([OTA Updates](/docs/ota-updates#retire-a-key)).
 
 ### nsh certify
 

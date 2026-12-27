@@ -1458,6 +1458,17 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     }
 
     #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
+    fn update_revocations(
+        &self,
+        updates: &std::path::Path,
+        roots: &[String],
+        extensions: bool,
+        lists: &[nsh_package::Revocations],
+    ) {
+        updates::update_revocations(updates, roots, extensions, lists);
+    }
+
+    #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
     fn host_profile(&self) -> nsh_package::HostProfile {
         self.host.clone()
     }

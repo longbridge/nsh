@@ -265,13 +265,19 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
 - **A package is never wider than the app.** Its capabilities are granted at most the shipped app's, its id must be the
   shipped app's, and the update source and roots come from the shipped app, so a package cannot redirect later
   updates.
+- **Revocation lists come in the manifest** (`Manifest::revocations`, `nsh update-manifest --revocations`), as a TUF
+  client gets revoked keys with the metadata it fetches anyway: no further request, and with `publicKey` a list left
+  out breaks the signature. The manifest does not vouch for them; the store takes a list only from a package root.
+  Every check (`take_revocations`, then `UpdaterHost::update_revocations`) hands them on before it looks for a newer
+  build. A list that cannot be read or taken is logged and never fails the check, which may bring the fix. The app's lists
+  and its extensions' are separate in the state (`TrustStore::for_extensions`), since their roots may belong to others.
 - **Public records** (`Config`, `Manifest`, `Asset`, `Available`, `Packages`, `PackageAsset`, `AvailablePackage`) are non-exhaustive and implement `Default`, so later
   fields do not require applications to change exhaustive struct literals.
 
 ## Limits
 
-- No revocation list reaches `updates/trust`: `TrustStore::update_revocations` is called for host apps (`NshTrust`) and
-  `nsh verify` only. An app stops trusting a key with a new app build that has other `packages.roots`.
+- A manifest has no time of issue, so a server that goes on serving an old one keeps the app from newer builds and
+  from newer revocation lists, and the app cannot tell.
 - iOS and Android Google Play (`.aab`) builds only check and report a link (`--link`): stores do not allow replacing
   the binary, and neither `.aab` bundles nor the embedded `nsh.aar` SDK declare `REQUEST_INSTALL_PACKAGES` or
   `UpdateApkProvider`. Direct Android `.apk` builds self-update via the system package installer; OTA packages of the

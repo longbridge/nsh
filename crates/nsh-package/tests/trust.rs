@@ -415,7 +415,205 @@ fn a_package_revoked_after_it_was_verified_is_not_accepted() {
         store.accept_receipt(&receipt),
         Err(Error::Revoked(_))
     ));
-    assert_eq!(store.accepted_build("a.b"), Some(1));
+    // It signed build 1 as well.
+    assert_eq!(store.accepted_build("a.b"), None);
+    assert!(matches!(
+        store.verify(&v1, BYTECODE),
+        Err(Error::Revoked(_))
+    ));
+}
+
+/// Whoever had a revoked key could sign any build number: the ones it
+/// signed no longer keep the app from its next build. Those of other keys
+/// do.
+#[test]
+fn builds_of_a_revoked_key_do_not_hold_back_later_ones() {
+    let k = keys(&["*"]);
+    let (stolen, next) = (
+        SecretKey::generate().unwrap(),
+        SecretKey::generate().unwrap(),
+    );
+    let certified = |key: &SecretKey| certify(&k.root, &key.public(), &["*".into()], 0, u64::MAX);
+    let (stolen_cert, next_cert) = (certified(&stolen), certified(&next));
+    let v5 = build(&contents("a.b", 5), &k.release, &k.cert).unwrap();
+    let forged = build(&contents("a.b", u64::MAX), &stolen, &stolen_cert).unwrap();
+    let v4 = build(&contents("a.b", 4), &next, &next_cert).unwrap();
+    let v6 = build(&contents("a.b", 6), &next, &next_cert).unwrap();
+    let mut store = store(&[k.root.public()]);
+    store.accept(&store.verify(&v5, BYTECODE).unwrap()).unwrap();
+    store
+        .accept(&store.verify(&forged, BYTECODE).unwrap())
+        .unwrap();
+    assert!(matches!(
+        store.verify(&v6, BYTECODE),
+        Err(Error::Rollback {
+            accepted: u64::MAX,
+            ..
+        })
+    ));
+    store
+        .update_revocations(revoke(&k.root, 1, &[stolen.public().id()], &[]))
+        .unwrap();
+    assert_eq!(store.accepted_build("a.b"), Some(5));
+    assert!(matches!(
+        store.verify(&v4, BYTECODE),
+        Err(Error::Rollback { accepted: 5, .. })
+    ));
+    store.accept(&store.verify(&v6, BYTECODE).unwrap()).unwrap();
+    assert_eq!(store.accepted_build("a.b"), Some(6));
+
+    // The same build signed by another key too counts for both.
+    let again = build(&contents("a.b", 6), &k.release, &k.cert).unwrap();
+    store
+        .accept(&store.verify(&again, BYTECODE).unwrap())
+        .unwrap();
+    store
+        .update_revocations(revoke(
+            &k.root,
+            2,
+            &[stolen.public().id(), next.public().id()],
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(store.accepted_build("a.b"), Some(6));
+}
+
+/// The state a runtime wrote that did not record which key signed a build,
+/// nor more than one list: both still count, and running the build again
+/// records its key.
+#[test]
+fn state_of_an_earlier_runtime_still_counts() {
+    let dir = std::env::temp_dir().join(format!("nsh-trust-earlier-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let k = keys(&["*"]);
+    let gone = SecretKey::generate().unwrap();
+    let list = revoke(&k.root, 7, &[gone.public().id()], &[]);
+    let state = serde_json::json!({ "revocations": list, "builds": { "a.b": 5 } });
+    std::fs::write(dir.join("nsh-trust.json"), state.to_string()).unwrap();
+    let open = || {
+        let mut store = TrustStore::open(&dir).unwrap();
+        store.add_root(k.root.public());
+        store
+    };
+    let v4 = build(&contents("a.b", 4), &k.release, &k.cert).unwrap();
+    let v5 = build(&contents("a.b", 5), &k.release, &k.cert).unwrap();
+    let mut store = open();
+    assert!(matches!(
+        store.verify(&v4, BYTECODE),
+        Err(Error::Rollback { accepted: 5, .. })
+    ));
+    let gone_cert = certify(&k.root, &gone.public(), &["*".into()], 0, u64::MAX);
+    let by_gone = build(&contents("a.b", 9), &gone, &gone_cert).unwrap();
+    assert!(matches!(
+        store.verify(&by_gone, BYTECODE),
+        Err(Error::Revoked(_))
+    ));
+    assert!(matches!(
+        store.update_revocations(revoke(&k.root, 7, &[], &[])),
+        Err(Error::StaleRevocations { have: 7, .. })
+    ));
+
+    // A newer build by another key: 5, whose key is not known, still counts
+    // once that one is revoked.
+    let next = SecretKey::generate().unwrap();
+    let next_cert = certify(&k.root, &next.public(), &["*".into()], 0, u64::MAX);
+    let v6 = build(&contents("a.b", 6), &next, &next_cert).unwrap();
+    let mut newer = open();
+    newer.accept(&newer.verify(&v6, BYTECODE).unwrap()).unwrap();
+    newer
+        .update_revocations(revoke(&k.root, 8, &[next.public().id()], &[]))
+        .unwrap();
+    assert_eq!(open().accepted_build("a.b"), Some(5));
+
+    // The build that is running, again: its key is recorded.
+    std::fs::write(dir.join("nsh-trust.json"), state.to_string()).unwrap();
+    let mut store = open();
+    let receipt = store.verify(&v5, BYTECODE).unwrap().receipt();
+    assert!(!store.is_recorded(&receipt));
+    store.accept_receipt(&receipt).unwrap();
+    assert!(open().is_recorded(&receipt));
+    store
+        .update_revocations(revoke(&k.root, 8, &[k.release.public().id()], &[]))
+        .unwrap();
+    assert_eq!(open().accepted_build("a.b"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each root's newest list counts, and goes on counting when an update of
+/// the app no longer trusts the root.
+#[test]
+fn lists_of_several_roots_count_together_and_outlive_their_root() {
+    let dir = std::env::temp_dir().join(format!("nsh-trust-roots-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let k = keys(&["*"]);
+    let next_root = SecretKey::generate().unwrap();
+    let both = |release: &SecretKey| {
+        let cert = certify(&next_root, &release.public(), &["*".into()], 0, u64::MAX);
+        build(&contents("a.b", 1), release, &cert).unwrap()
+    };
+    let bad = SecretKey::generate().unwrap();
+    let (by_release, by_bad) = (both(&k.release), both(&bad));
+    let id = |key: &SecretKey| [key.public().id()];
+    let mut store = TrustStore::open(&dir).unwrap();
+    store.add_root(k.root.public());
+    store.add_root(next_root.public());
+    store
+        .update_revocations(revoke(&k.root, 5, &id(&k.release), &[]))
+        .unwrap();
+    // The other root counts its own lists: 1 is news.
+    store
+        .update_revocations(revoke(&next_root, 1, &id(&bad), &[]))
+        .unwrap();
+    assert!(matches!(
+        store.update_revocations(revoke(&k.root, 5, &[], &[])),
+        Err(Error::StaleRevocations { got: 5, have: 5 })
+    ));
+
+    let mut store = TrustStore::open(&dir).unwrap();
+    store.add_root(next_root.public());
+    for package in [&by_release, &by_bad] {
+        assert!(matches!(
+            store.verify(package, BYTECODE),
+            Err(Error::Revoked(_))
+        ));
+    }
+    // A root takes back what it revoked, not what another did.
+    store
+        .update_revocations(revoke(&next_root, 2, &[], &[]))
+        .unwrap();
+    assert!(store.verify(&by_bad, BYTECODE).is_ok());
+    assert!(store.verify(&by_release, BYTECODE).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An app's extensions have lists of their own, in the same state.
+#[test]
+fn lists_of_extensions_are_kept_apart() {
+    let dir = std::env::temp_dir().join(format!("nsh-trust-extensions-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let k = keys(&["*"]);
+    let bytes = build(&contents("a.b", 1), &k.release, &k.cert).unwrap();
+    let list = |sequence| revoke(&k.root, sequence, &[k.release.public().id()], &[]);
+    let open = |extensions: bool| {
+        let mut store = TrustStore::open(&dir).unwrap();
+        if extensions {
+            store = store.for_extensions().unwrap();
+        }
+        store.add_root(k.root.public());
+        store
+    };
+    open(true).update_revocations(list(3)).unwrap();
+    assert!(open(true).verify(&bytes, BYTECODE).is_err());
+    assert!(open(false).verify(&bytes, BYTECODE).is_ok());
+    // The app's do not replace them, nor count against them.
+    open(false).update_revocations(list(1)).unwrap();
+    assert!(open(false).verify(&bytes, BYTECODE).is_err());
+    assert!(matches!(
+        open(true).update_revocations(list(3)),
+        Err(Error::StaleRevocations { got: 3, have: 3 })
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -466,7 +664,16 @@ fn damaged_state_is_read_from_its_second_copy() {
 
     let (state, copy) = (dir.join("nsh-trust.json"), dir.join("nsh-trust.json.bak"));
     let whole = std::fs::read(&state).unwrap();
-    for damaged in [&whole[..whole.len() / 2], b"", b"\0\0\xff"] {
+    // A list whose content is damaged, in a file that still parses.
+    let mut json: serde_json::Value = serde_json::from_slice(&whole).unwrap();
+    json["revocations"]["body"] = "AAAA".into();
+    let unreadable = json.to_string();
+    for damaged in [
+        &whole[..whole.len() / 2],
+        b"",
+        b"\0\0\xff",
+        unreadable.as_bytes(),
+    ] {
         std::fs::write(&state, damaged).unwrap();
         let mut store = TrustStore::open(&dir).unwrap();
         store.add_root(k.root.public());

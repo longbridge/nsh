@@ -677,6 +677,11 @@ enum Command {
         /// `updater.channels`: apps take the manifest only from that channel.
         #[arg(long)]
         channel: Option<String>,
+        /// A revocation list (`nsh revoke`): apps that take packages or
+        /// extensions refuse what it names from their next check on. Pass
+        /// the newest with every release (repeatable: one of each root).
+        #[arg(long)]
+        revocations: Vec<PathBuf>,
         /// The directory the manifest is written to.
         #[arg(short, long, default_value = ".")]
         out: PathBuf,
@@ -1947,6 +1952,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             previous_package,
             base_url,
             channel,
+            revocations,
             out,
         } => updater::manifest(updater::ManifestOptions {
             archives: &archives,
@@ -1959,6 +1965,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             previous_packages: &previous_package,
             base_url: base_url.as_deref(),
             channel: channel.as_deref(),
+            revocations: &revocations,
             out: &out,
         }),
         Command::Certify {

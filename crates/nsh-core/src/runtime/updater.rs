@@ -184,6 +184,23 @@ pub trait UpdaterHost: Send + Sync + 'static {
         Err("this host runs no extensions".into())
     }
 
+    /// Takes the revocation lists of a checked update manifest into the
+    /// trust state under `updates` (the app's updates directory), where
+    /// [`verify_package`](Self::verify_package) and the app's launcher read
+    /// them: those one of `roots` signed, the app's `packages.roots`, or
+    /// with `extensions` its `extensions.roots`. The default ignores them:
+    /// the host runs no packages.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
+    fn update_revocations(
+        &self,
+        updates: &std::path::Path,
+        roots: &[String],
+        extensions: bool,
+        lists: &[nsh_updater::Revocations],
+    ) {
+        let _ = (updates, roots, extensions, lists);
+    }
+
     /// What the app offers the packages it runs (its runtime, the Rust nshm
     /// it links, its runtime parts), the profile its launcher checks a
     /// package against: `checkForPackage` and `checkForExtension` offer only
@@ -842,6 +859,7 @@ mod native {
             return Ok(None);
         };
         let worker = host.clone();
+        let updates = sys.data_dir.as_ref().map(|dir| dir.join(UPDATES));
         let checked = blocking(move || {
             let Some(bytes) = worker.config() else {
                 return Ok(None);
@@ -875,6 +893,9 @@ mod native {
                 Some(url) => Some(get_all(&*worker, &url)?),
                 None => None,
             };
+            if let Some(updates) = &updates {
+                take_revocations(&*worker, &config, updates, None, &manifest, signature.as_deref())?;
+            }
             #[cfg(target_os = "android")]
             let (available, direct_apk) = {
                 let direct_apk = android_updater().is_some_and(|android| android.can_install(&bytes));
@@ -2003,6 +2024,34 @@ mod native {
     /// The package that last proved healthy, as `nsh_engine::updates` has it.
     const CURRENT: &str = "current.nshpkg";
 
+    /// Gives the trust state in `updates` the revocation lists `manifest`
+    /// carries for the app's packages, or for `extension`: before the check
+    /// decides on a newer build, and whether or not there is one. Fails for
+    /// a manifest the check refuses too.
+    fn take_revocations(
+        host: &dyn UpdaterHost,
+        config: &Config,
+        updates: &std::path::Path,
+        extension: Option<&str>,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+    ) -> Result<(), String> {
+        let roots = match extension {
+            Some(_) => config.extension_roots(),
+            None => config.package_roots(),
+        };
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let lists = config
+            .revocations(extension, manifest, signature)
+            .map_err(|e| e.to_string())?;
+        if !lists.is_empty() {
+            host.update_revocations(updates, roots, extension.is_some(), &lists);
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_package(
         sys: System,
         locale: Option<String>,
@@ -2015,6 +2064,7 @@ mod native {
             return Ok(None);
         };
         let worker = host.clone();
+        let data = data_dir.clone();
         let checked = blocking(move || {
             let Some(bytes) = worker.config() else {
                 return Ok(None);
@@ -2043,6 +2093,15 @@ mod native {
                 Some(url) => Some(get_all(&*worker, &url)?),
                 None => None,
             };
+            let updates = data.join(UPDATES);
+            take_revocations(
+                &*worker,
+                &config,
+                &updates,
+                None,
+                &manifest,
+                signature.as_deref(),
+            )?;
             let available = config
                 .check_package(
                     &manifest,
@@ -2435,6 +2494,7 @@ mod native {
             return Ok(None);
         };
         let worker = host.clone();
+        let data = data_dir.clone();
         let wanted = id.clone();
         let checked = blocking(move || {
             let Some(bytes) = worker.config() else {
@@ -2464,6 +2524,14 @@ mod native {
                 Some(url) => Some(get_all(&*worker, &url)?),
                 None => None,
             };
+            take_revocations(
+                &*worker,
+                &config,
+                &data.join(UPDATES),
+                Some(&wanted),
+                &manifest,
+                signature.as_deref(),
+            )?;
             let available = config
                 .check_extension(
                     &wanted,
@@ -4064,6 +4132,9 @@ mod native {
             extension_verified: std::sync::Mutex<Vec<(String, u64)>>,
             /// The profile it reports (`host_profile`).
             profile: nsh_updater::HostProfile,
+            /// `update_revocations`' calls: the directory, whether for
+            /// extensions, and how many lists.
+            revoked: std::sync::Mutex<Vec<(PathBuf, bool, usize)>>,
         }
 
         enum ScriptedResponse {
@@ -4095,6 +4166,7 @@ mod native {
                     installed: Vec::new(),
                     extension_verified: std::sync::Mutex::new(Vec::new()),
                     profile: nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION")),
+                    revoked: std::sync::Mutex::new(Vec::new()),
                 }
             }
 
@@ -4104,6 +4176,18 @@ mod native {
         }
 
         impl UpdaterHost for ScriptedHost {
+            fn update_revocations(
+                &self,
+                updates: &std::path::Path,
+                roots: &[String],
+                extensions: bool,
+                lists: &[nsh_updater::Revocations],
+            ) {
+                assert_eq!(roots, [PUBLIC]);
+                let call = (updates.to_owned(), extensions, lists.len());
+                self.revoked.lock().unwrap().push(call);
+            }
+
             fn config(&self) -> Option<Vec<u8>> {
                 self.package_config.clone()
             }
@@ -5006,6 +5090,80 @@ mod native {
             // A host that knows only its runtime links no nshm.
             assert!(check(fits, runtime_only.clone()).is_none());
             assert!(check(entry(serde_json::json!({})), runtime_only).is_some());
+        }
+
+        /// Every check hands on the manifest's revocation lists, with or
+        /// without something newer; not those of a manifest it refuses.
+        #[test]
+        fn checks_hand_on_the_revocation_lists() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let dir = TempDir::new("revocations");
+            let host = |id: &str, lists: usize| {
+                let list = serde_json::json!({ "body": "e30=", "signer": "ab", "signature": "" });
+                let mut host = ScriptedHost::new(b"", []);
+                host.package_config = Some(
+                    format!(
+                        r#"{{"id":"dev.noop.app","version":"1.0.0","build":1,"publicKey":"{PUBLIC}","source":"runtime","packages":{{"roots":["{PUBLIC}"]}},"extensions":{{"api":"1.0","roots":["{PUBLIC}"],"source":"runtime"}}}}"#
+                    )
+                    .into_bytes(),
+                );
+                let mut manifest = serde_json::json!({ "id": id, "version": "1.0.0" });
+                if lists > 0 {
+                    manifest["revocations"] = vec![list; lists].into();
+                }
+                host.package_manifest = Some(serde_json::to_vec(&manifest).unwrap());
+                let host = Arc::new(host);
+                let mut sys = System::default().with_updater(Some(host.clone()));
+                sys.data_dir = Some(dir.path().to_path_buf());
+                (host, sys)
+            };
+            let url = || Some("https://updates.example/latest.json".to_owned());
+            let options = || UpdateCheckOptions {
+                url: url(),
+                ..Default::default()
+            };
+            let updates = dir.path().join(UPDATES);
+            let taken = |host: &ScriptedHost| std::mem::take(&mut *host.revoked.lock().unwrap());
+
+            let (scripted, sys) = host("dev.noop.app", 2);
+            assert!(
+                rt.block_on(check_package(sys.clone(), None, url()))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(taken(&scripted), [(updates.clone(), false, 2)]);
+            assert!(
+                rt.block_on(check(sys.clone(), options()))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(taken(&scripted), [(updates.clone(), false, 2)]);
+            let tools = || "dev.noop.app.tools".to_owned();
+            assert!(
+                rt.block_on(check_extension(sys, tools(), None, url()))
+                    .is_err()
+            );
+            assert!(taken(&scripted).is_empty());
+
+            let (scripted, sys) = host("dev.noop.app.tools", 1);
+            assert!(
+                rt.block_on(check_package(sys.clone(), None, url()))
+                    .is_err()
+            );
+            assert!(rt.block_on(check(sys.clone(), options())).is_err());
+            assert!(taken(&scripted).is_empty());
+            assert!(
+                rt.block_on(check_extension(sys, tools(), None, url()))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(taken(&scripted), [(updates, true, 1)]);
+
+            let (scripted, sys) = host("dev.noop.app", 0);
+            rt.block_on(check_package(sys, None, url())).unwrap();
+            assert!(taken(&scripted).is_empty());
         }
 
         #[test]

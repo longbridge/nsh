@@ -293,8 +293,9 @@ nsh revoke --root keys/root.secret --extend revocations.json --key 3428d7136788c
 | `--package <sha256>` | 要吊销的包的 SHA-256（即 `nsh verify` 打印的值）。可重复指定。 |
 | `-o, --out <file>` | 要写入的列表。 |
 
-信任存储只接受序号比当前所持列表更高的列表，因此无法通过重放旧列表来撤销吊销。请把最新的列表发布到应用获取它的地方，
-并在打开包之前用 `updateRevocations` 应用它。只有这样做的宿主应用才会用到列表：使用 [OTA 更新](./ota-updates.md)的应用不会应用任何吊销列表，要不再信任某个密钥，需要发布[新的应用构建](./ota-updates.md#停用密钥)。
+对同一个根密钥，信任存储只接受序号比当前所持列表更高的列表，因此无法通过重放旧列表来撤销吊销。多个根密钥的列表同时生效；应用更新后不再信任某个根密钥时，它的列表仍然有效：只有同一个根密钥更新的列表才能撤销它的吊销。
+
+使用 [OTA 更新](./ota-updates.md)的应用从更新清单里收到列表（见[停用密钥](./ota-updates.md#停用密钥)）。自己打开包的宿主应用，从你发布列表的地方获取最新的一份，并在打开包之前用 `updateRevocations` 应用它。
 
 ## 回滚保护
 
@@ -421,7 +422,7 @@ adb shell am start -S -n com.example.counter/com.longbridge.nsh.DevActivity \
 1. 根密钥离线保存；按团队或按应用系列签发发布密钥，有效期不超过一年。
 2. 每次发布都提高 `nsh.json` 中的 `build`；没有构建号的包 `nsh publish` 会拒绝。
 3. 上传前对包运行 `nsh verify --root root.pub`。
-4. 将 `root.pub` 内置在宿主应用中；吊销列表单独分发，这样无需更新应用就能吊销（OTA 更新[需要更新应用](./ota-updates.md#停用密钥)）。
+4. 将 `root.pub` 内置在宿主应用中；吊销列表单独分发，这样无需更新应用就能吊销（OTA 更新放在[更新清单](./ota-updates.md#停用密钥)里）。
 5. 如果发布密钥泄露，吊销它（`nsh revoke --extend … --key <id>`），签发新的发布密钥并重新发布。
 6. 由平台为应用统一签名时，给 CI 一个只有测试应用信任的根密钥，正式应用内置平台的根密钥；平台为 CI 的包重新签名（`nsh publish <package>`）。
 

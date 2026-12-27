@@ -27,10 +27,13 @@
 //!
 //! A root also signs **revocation lists** ([`Revocations`]): release keys and
 //! package hashes that must not load any more. Each list has a sequence
-//! number; a trust store only accepts a list newer than the one it has, so an
-//! old list cannot be replayed to un-revoke something. A trust store also
-//! remembers the highest build it accepted per app id and refuses older
-//! builds (an attacker cannot serve an older, vulnerable signed package).
+//! number; a trust store only accepts a list newer than the one it has of
+//! the same root, so an old list cannot be replayed to un-revoke something.
+//! The lists of several roots apply together, and stay in force when their
+//! root is no longer trusted. A trust store also remembers the highest build
+//! it accepted per app id and refuses older builds (an attacker cannot serve
+//! an older, vulnerable signed package); the builds a release key signed stop
+//! counting once it is revoked.
 //! With a state directory ([`TrustStore::open`]) both survive restarts.
 //!
 //! # A package's requirements of its host

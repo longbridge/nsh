@@ -24,7 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-pub use nsh_package::{HostProfile, LinkedNshm, NshmRequirement, Requirements, Unmet, Unsatisfied};
+pub use nsh_package::{
+    HostProfile, LinkedNshm, NshmRequirement, Requirements, Revocations, Unmet, Unsatisfied,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -602,6 +604,26 @@ impl Config {
         self.offered_package(parsed, running_build, host, allow_http)
     }
 
+    /// The revocation lists of the app's manifest, or of `extension`'s,
+    /// whatever else it offers: what a check gives the trust store before
+    /// [`Config::check`], [`Config::check_package`] or
+    /// [`Config::check_extension`]. Fails as those do. The manifest does not
+    /// vouch for them: the store takes a list only from a root it trusts.
+    pub fn revocations(
+        &self,
+        extension: Option<&str>,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+    ) -> Result<Vec<Revocations>, Error> {
+        self.need_source()?;
+        let parsed = self.open(manifest, signature)?;
+        match extension {
+            Some(id) => is_for_extension(id, &parsed)?,
+            None => self.is_for_this_app(&parsed)?,
+        }
+        Ok(parsed.revocations)
+    }
+
     /// This configuration with `url` as the feed of an extension's newer
     /// builds (`checkForExtension`), when the app lets its code name it
     /// (`"extensions": { "source": "runtime" }`). Plain HTTP as
@@ -642,12 +664,7 @@ impl Config {
         }
         self.need_source()?;
         let parsed = self.open(manifest, signature)?;
-        if parsed.id != id {
-            return Err(Error::Manifest(format!(
-                "the manifest is {:?}'s, not the extension {id:?}'s",
-                parsed.id
-            )));
-        }
+        is_for_extension(id, &parsed)?;
         let allow_http = self.runtime_http == Some(RuntimeHttp::Package);
         self.offered_package(parsed, installed_build, host, allow_http)
     }
@@ -800,6 +817,17 @@ impl Config {
     }
 }
 
+/// Fails for a manifest that is not extension `id`'s.
+fn is_for_extension(id: &str, manifest: &Manifest) -> Result<(), Error> {
+    if manifest.id == id {
+        return Ok(());
+    }
+    Err(Error::Manifest(format!(
+        "the manifest is {:?}'s, not the extension {id:?}'s",
+        manifest.id
+    )))
+}
+
 /// Whether semver-like `have` (`1.2.3`) is at least `needs`, as packages
 /// compare their minimum runtime: missing parts count as 0, pre-release
 /// and build suffixes are ignored.
@@ -847,6 +875,38 @@ pub struct Manifest {
     /// take packages run it without a new app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<PackageAsset>,
+    /// Lists of the release keys and packages that must not run any more
+    /// (`nsh update-manifest --revocations`), each signed by a package root:
+    /// a check takes them before it looks for a newer package. Omitted when
+    /// empty; older runtimes ignore it. One this runtime cannot read is
+    /// left out: it must not keep the app from an update.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "readable_lists"
+    )]
+    pub revocations: Vec<Revocations>,
+}
+
+/// The lists of [`Manifest::revocations`] this runtime can read.
+fn readable_lists<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Revocations>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(lists) = value else {
+        log::error!("updates: the manifest's revocations are not a list");
+        return Ok(Vec::new());
+    };
+    Ok(lists
+        .into_iter()
+        .filter_map(|list| match serde_json::from_value(list) {
+            Ok(list) => Some(list),
+            Err(err) => {
+                log::error!("updates: cannot read a revocation list of the manifest: {err}");
+                None
+            }
+        })
+        .collect())
 }
 
 /// The signed package (`.nshpkg`) of a [`Manifest`].
@@ -1423,6 +1483,62 @@ mod tests {
         assert!(config().check(&http, None, "linux-x86_64").is_err());
     }
 
+    /// Lists come only from a manifest that is signed and the app's, and one
+    /// without them reads and writes as before.
+    #[test]
+    fn a_manifest_brings_revocation_lists() {
+        let config = Config {
+            public_key: Some(public()),
+            ..config()
+        };
+        let list = serde_json::json!({ "body": "e30=", "signer": "ab", "signature": "" });
+        let bytes = |id: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "id": id, "version": "1.0.0", "revocations": [list],
+            }))
+            .unwrap()
+        };
+        let read = |extension, manifest: &[u8], signed: &[u8]| {
+            let signature = sign(SECRET, signed).unwrap();
+            config.revocations(extension, manifest, Some(signature.as_bytes()))
+        };
+        let ours = bytes("com.example.app");
+        assert_eq!(read(None, &ours, &ours).unwrap().len(), 1);
+        assert!(read(None, &ours, b"other").is_err());
+        assert!(config.revocations(None, &ours, None).is_err());
+        assert!(read(Some("com.example.tools"), &ours, &ours).is_err());
+        let tools = bytes("com.example.tools");
+        assert!(read(None, &tools, &tools).is_err());
+        assert_eq!(
+            read(Some("com.example.tools"), &tools, &tools)
+                .unwrap()
+                .len(),
+            1
+        );
+        let plain = manifest("2.0.0", "a.tar.gz");
+        assert!(read(None, &plain, &plain).unwrap().is_empty());
+        let written = serde_json::to_value(Manifest::default()).unwrap();
+        assert!(written.get("revocations").is_none());
+
+        // One it cannot read keeps neither the others nor the update away.
+        let later = serde_json::json!({
+            "body": "e30=", "signer": "ab", "signature": "", "algorithm": "later",
+        });
+        for (lists, readable) in [
+            (serde_json::json!([later, list, 7]), 1),
+            (serde_json::Value::Null, 0),
+            (serde_json::json!({}), 0),
+        ] {
+            let mut json: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+            json["revocations"] = lists;
+            let bytes = serde_json::to_vec(&json).unwrap();
+            assert_eq!(read(None, &bytes, &bytes).unwrap().len(), readable);
+            let signature = sign(SECRET, &bytes).unwrap();
+            let offered = config.check(&bytes, Some(signature.as_bytes()), "linux-x86_64");
+            assert!(offered.unwrap().is_some());
+        }
+    }
+
     #[test]
     fn github_reads_the_latest_release_without_the_api() {
         assert_eq!(
@@ -1820,9 +1936,11 @@ mod tests {
     /// runtimes and tools read what they did.
     #[test]
     fn a_plain_manifest_has_no_new_fields() {
-        let mut plain = Manifest::default();
-        plain.id = "com.example.app".into();
-        plain.version = "1.0.0".into();
+        let plain = Manifest {
+            id: "com.example.app".into(),
+            version: "1.0.0".into(),
+            ..Manifest::default()
+        };
         assert_eq!(
             serde_json::to_string(&plain).unwrap(),
             r#"{"id":"com.example.app","version":"1.0.0","platforms":{}}"#

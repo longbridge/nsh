@@ -111,7 +111,11 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   against the certificate, the minimum runtime, the file table tiling the
   data exactly, each file's hash, the package hash not revoked, and the build not older than the highest accepted for
   that app (`accept` records it; rollback protection). Revocation lists (`nsh revoke`, signed by a root) only replace
-  an older list (sequence numbers), so an old list cannot be replayed. The state (newest list, accepted builds)
+  an older list of the same root (sequence numbers), so an old list cannot be replayed. The newest of each root apply
+  together. Their signatures are checked when they are accepted, not at each start, so a list outlives its root. Builds are recorded
+  with the release key that signed them (`signers`): those of a revoked key do not count, as whoever had it could
+  have signed `u64::MAX`. A build a runtime before this recorded counts until its key is known (the next launch of the
+  installed package records it). The state (newest lists, accepted builds)
   persists in the store's directory (`nsh-trust.json`, synced to disk, then renamed over the old one) and in a second
   copy (`nsh-trust.json.bak`), read when the first is damaged or missing. With both damaged the store does not open:
   starting over would accept what it refused.

@@ -118,7 +118,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 
 /// A JSON body with its signature. The body is kept as the exact bytes that
 /// were signed (base64), so verifying never depends on re-serializing JSON.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Signed {
     /// The signed JSON, base64.

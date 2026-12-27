@@ -155,6 +155,8 @@ nsh update-manifest --package .nsh/out/com.example.notes.tools-2.nshpkg --key ke
 
 清单按扩展自己的 id 提供这个包。如果希望命令同时检查签名，在扩展的 `nsh.json` 里把宿主的扩展根列为 `updater.packages.roots`。
 
+如果发布密钥泄露，要停用它签名的扩展，请像[应用的包](./ota-updates.md#停用密钥)那样，用 `--revocations` 传入由扩展根签名的吊销列表。应用在下一次对这个扩展调用 `checkForExtension()` 时收下它，并对所有扩展生效。应用自己的列表对扩展不起作用。
+
 在应用里，用 [`nsh/updater`](../modules/nsh-updater.md) 检查和下载，也可以直接通过 `nsh/extensions` 在不重启应用的情况下立即激活：
 
 ```tsx

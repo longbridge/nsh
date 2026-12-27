@@ -14,7 +14,8 @@
 //!   until it was ended): it is deleted and the app goes back.
 //!   A download during the trial writes `next.nshpkg` without touching it;
 //! - `current.nshpkg`: the package that last proved healthy;
-//! - `trust/`: the trust store's state (accepted builds, revocations). A
+//! - `trust/`: the trust store's state (accepted builds, and the revocation
+//!   lists update manifests brought, the app's and its extensions' apart). A
 //!   build is accepted once its package is `current.nshpkg`; a launch that
 //!   finds the installed build missing there adds it;
 //! - `packages/`: the running package's extracted assets;
@@ -53,7 +54,7 @@ use std::{
 };
 
 use nsh_package::{
-    ApiVersion, HostProfile, PackageReceipt, PublicKey, TrustStore, VerifiedPackage,
+    ApiVersion, HostProfile, PackageReceipt, PublicKey, Revocations, TrustStore, VerifiedPackage,
 };
 
 use crate::{AppError, Bundle, BundleCode, LoadedPackage, Policy, Trial};
@@ -90,9 +91,22 @@ static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
 /// app's trial and its extensions' may accept at once.
 static TRUST_LOCK: Mutex<()> = Mutex::new(());
 
-/// The trust store in `updates`, trusting `roots`.
-fn open_trust(updates: &Path, roots: &[PublicKey]) -> Result<TrustStore, String> {
-    let mut trust = TrustStore::open(updates.join(TRUST)).map_err(|e| e.to_string())?;
+/// Whose packages a trust store verifies: their revocation lists are kept
+/// apart, as an app's extensions may have other roots than the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Of {
+    App,
+    Extensions,
+}
+
+/// The trust store in `updates` for the packages `of`, trusting `roots`.
+fn open_trust(updates: &Path, roots: &[PublicKey], of: Of) -> Result<TrustStore, String> {
+    let trust = TrustStore::open(updates.join(TRUST));
+    let mut trust = match of {
+        Of::App => trust,
+        Of::Extensions => trust.and_then(TrustStore::for_extensions),
+    }
+    .map_err(|e| e.to_string())?;
     for root in roots {
         trust.add_root(*root);
     }
@@ -103,9 +117,9 @@ fn open_trust(updates: &Path, roots: &[PublicKey]) -> Result<TrustStore, String>
 /// older ones are refused. It follows the installation: a package is never
 /// lost to a record that could not be written, and the next launch writes
 /// one that is missing ([`record_installed`]).
-fn accept_installed(updates: &Path, roots: &[PublicKey], receipt: &PackageReceipt) {
+fn accept_installed(updates: &Path, roots: &[PublicKey], of: Of, receipt: &PackageReceipt) {
     let _trust = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let accepted = open_trust(updates, roots)
+    let accepted = open_trust(updates, roots, of)
         .and_then(|mut trust| trust.accept_receipt(receipt).map_err(|e| e.to_string()));
     if let Err(err) = accepted {
         log::error!(
@@ -119,18 +133,57 @@ fn accept_installed(updates: &Path, roots: &[PublicKey], receipt: &PackageReceip
 
 /// [`accept_installed`] for the package a launch runs off trial, if `trust`
 /// has no record of its build: the process that installed it ended before it
-/// wrote it, or could not.
+/// wrote it, or could not, or ran a runtime that did not record which key
+/// signed it.
 fn record_installed(
     trust: &TrustStore,
     updates: &Path,
     roots: &[PublicKey],
+    of: Of,
     receipt: &PackageReceipt,
 ) {
-    if trust
-        .accepted_build(&receipt.app.id)
-        .is_none_or(|accepted| accepted < receipt.app.build)
-    {
-        accept_installed(updates, roots, receipt);
+    if !trust.is_recorded(receipt) {
+        accept_installed(updates, roots, of, receipt);
+    }
+}
+
+/// Takes the revocation lists of an update manifest into the trust store in
+/// `updates` (the app's [`updates_dir`]): from then on, the packages and
+/// release keys they name are refused, when downloaded and at each launch.
+/// What runs now runs until the app exits. `roots` are the app's
+/// (`packages.roots`), or with `extensions` its extensions'
+/// (`extensions.roots`); each side's lists apply to its own packages. Every
+/// check brings the lists again, so one the store has is no news, nor is one
+/// of a root only other builds of the app trust. Never fails: a list that
+/// cannot be taken is logged, and must not keep the app from an update.
+pub fn update_revocations(
+    updates: &Path,
+    roots: &[String],
+    extensions: bool,
+    lists: &[Revocations],
+) {
+    let roots: Vec<PublicKey> = roots
+        .iter()
+        .filter_map(|root| PublicKey::from_base64(root).ok())
+        .collect();
+    let of = if extensions { Of::Extensions } else { Of::App };
+    let _trust = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut trust = match open_trust(updates, &roots, of) {
+        Ok(trust) => trust,
+        Err(err) => {
+            log::error!("updates: cannot open the trust store for a revocation list: {err}");
+            return;
+        }
+    };
+    for list in lists {
+        match trust.update_revocations(list.clone()) {
+            Ok(sequence) => log::info!("updates: took revocation list {sequence}"),
+            Err(
+                err @ (nsh_package::Error::StaleRevocations { .. }
+                | nsh_package::Error::UntrustedKey(_)),
+            ) => log::debug!("updates: revocation list not taken: {err}"),
+            Err(err) => log::error!("updates: revocation list refused: {err}"),
+        }
     }
 }
 
@@ -592,7 +645,7 @@ impl Shipped {
     }
 
     fn trust(&self, dir: &Path) -> Result<TrustStore, String> {
-        open_trust(dir, &self.roots)
+        open_trust(dir, &self.roots, Of::App)
     }
 }
 
@@ -688,7 +741,7 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
     if chosen.is_none() && current.exists() {
         match open(&trust, &current, &packages, shipped, host) {
             Ok((loaded, _)) => {
-                record_installed(&trust, dir, &shipped.roots, &loaded.receipt);
+                record_installed(&trust, dir, &shipped.roots, Of::App, &loaded.receipt);
                 chosen = Some(Chosen {
                     loaded,
                     trial: None,
@@ -1050,7 +1103,7 @@ impl PackageTrial {
             return Err(err.to_string());
         }
         std::fs::rename(&trying, self.dir.join(CURRENT)).map_err(|e| e.to_string())?;
-        accept_installed(&self.dir, &self.shipped.roots, &self.receipt);
+        accept_installed(&self.dir, &self.shipped.roots, Of::App, &self.receipt);
         Ok(())
     }
 }
@@ -1242,7 +1295,7 @@ impl ExtensionHost {
 
     /// The app's trust store (`updates/trust`) with the extension roots.
     fn trust(&self, updates: &Path) -> Result<TrustStore, String> {
-        open_trust(updates, &self.roots)
+        open_trust(updates, &self.roots, Of::Extensions)
     }
 }
 
@@ -1520,7 +1573,8 @@ fn choose_extension(
         (Some(chosen), _) => chosen,
         (None, Some(Ok(package))) => match unpack_extension(&package, dir) {
             Ok(assets) => {
-                record_installed(trust, updates, &host.roots, &package.receipt());
+                let receipt = package.receipt();
+                record_installed(trust, updates, &host.roots, Of::Extensions, &receipt);
                 (package, assets)
             }
             Err(err) => {
@@ -2018,7 +2072,7 @@ impl ExtensionTrial {
         )?;
         {
             let _trust = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let trust = open_trust(&self.updates, &self.roots)?;
+            let trust = open_trust(&self.updates, &self.roots, Of::Extensions)?;
             // Bind promotion strictly to the exact verified receipt digest & identity.
             let verified = trust.verify(&bytes, "").map_err(|e| e.to_string())?;
             if verified.sha256 != self.receipt.sha256
@@ -2040,7 +2094,7 @@ impl ExtensionTrial {
         reject_symlink(&current)?;
         // Installed, then accepted, as the app's package ([`PackageTrial`]).
         std::fs::rename(&trying, &current).map_err(|e| e.to_string())?;
-        accept_installed(&self.updates, &self.roots, &self.receipt);
+        accept_installed(&self.updates, &self.roots, Of::Extensions, &self.receipt);
         // A trial since the launch began with this clean-up: other assets
         // there now are of another instance, which runs the build before.
         if self.trying_file != TRYING {
@@ -3784,6 +3838,98 @@ mod tests {
         let back = choose(&dir, &keys.shipped(1), &any_host());
         assert_eq!(chosen_build(&back), Some(2));
         assert_eq!(accepted(&dir, ID), Some(2));
+    }
+
+    /// A list a check brought stops the package at the next launch, and the
+    /// next build by another key runs, whatever build the revoked one had.
+    #[test]
+    fn a_revoked_release_key_stops_the_installed_package() {
+        let (keys, dir) = (Keys::new(), temp("revoked-key"));
+        let next = Keys {
+            root: keys.root.clone(),
+            ..Keys::new()
+        };
+        let next = Keys {
+            cert: certify(
+                &next.root,
+                &next.release.public(),
+                &[ID.into()],
+                0,
+                u64::MAX,
+            ),
+            ..next
+        };
+        let roots = [keys.root.public().to_base64()];
+        put(&dir, NEXT, &keys.package(ID, u64::MAX));
+        let first = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        first.trial.unwrap().healthy();
+        assert_eq!(accepted(&dir, ID), Some(u64::MAX));
+
+        let list = |root: &SecretKey, sequence| {
+            nsh_package::revoke(root, sequence, &[keys.release.public().id()], &[])
+        };
+        // One of a root the app does not trust changes nothing, and does
+        // not keep the store from the others.
+        let stranger = SecretKey::generate().unwrap();
+        let lists = [list(&stranger, 9), list(&keys.root, 1)];
+        update_revocations(&dir, &roots, false, &lists[..1]);
+        assert_eq!(accepted(&dir, ID), Some(u64::MAX));
+        update_revocations(&dir, &roots, false, &lists);
+        // Every check brings it again.
+        update_revocations(&dir, &roots, false, &lists);
+
+        let file = dir.join("download.nshpkg");
+        std::fs::write(&file, next.package(ID, 3)).unwrap();
+        assert!(verify_download(&file, &dir, ID, &roots, 1, &any_host()).is_ok());
+        std::fs::write(&file, keys.package(ID, 4)).unwrap();
+        assert!(verify_download(&file, &dir, ID, &roots, 1, &any_host()).is_err());
+
+        assert!(choose(&dir, &keys.shipped(1), &any_host()).is_none());
+        assert!(!dir.join(CURRENT).exists());
+        put(&dir, NEXT, &next.package(ID, 3));
+        let chosen = choose(&dir, &keys.shipped(1), &any_host());
+        assert_eq!(chosen_build(&chosen), Some(3));
+        chosen.unwrap().trial.unwrap().healthy();
+        assert_eq!(accepted(&dir, ID), Some(3));
+    }
+
+    /// An app updated from a runtime that did not record who signed the
+    /// installed build records it at its next launch, once.
+    #[test]
+    fn a_launch_records_who_signed_the_installed_build() {
+        let (keys, dir) = (Keys::new(), temp("signer"));
+        put(&dir, CURRENT, &keys.package(ID, 7));
+        std::fs::create_dir_all(dir.join(TRUST)).unwrap();
+        let state = dir.join(TRUST).join("nsh-trust.json");
+        std::fs::write(
+            &state,
+            format!(r#"{{ "revocations": null, "builds": {{ "{ID}": 7 }} }}"#),
+        )
+        .unwrap();
+        let run = || chosen_build(&choose(&dir, &keys.shipped(1), &any_host()));
+        assert_eq!(run(), Some(7));
+        let written = std::fs::read(&state).unwrap();
+        assert!(String::from_utf8_lossy(&written).contains(&keys.release.public().id()));
+        std::fs::remove_file(dir.join(TRUST).join("nsh-trust.json.bak")).unwrap();
+        assert_eq!(run(), Some(7));
+        assert!(!dir.join(TRUST).join("nsh-trust.json.bak").exists());
+    }
+
+    /// The extensions' lists stop extensions, not the app's packages.
+    #[test]
+    fn a_revoked_extension_does_not_run() {
+        let keys = extension_keys(&["com.example.app.*"]);
+        let updates = temp("ext-revoked");
+        let dir = updates.join(EXTENSIONS).join(EXT);
+        std::fs::create_dir_all(&dir).unwrap();
+        put(&dir, CURRENT, &keys.extension(Ext::default()));
+        let roots = [keys.root.public().to_base64()];
+        let list = nsh_package::revoke(&keys.root, 1, &[keys.release.public().id()], &[]);
+        update_revocations(&updates, &roots, false, std::slice::from_ref(&list));
+        assert!(choose_ext(&keys, &updates).unwrap().is_ok());
+        update_revocations(&updates, &roots, true, &[list]);
+        assert!(choose_ext(&keys, &updates).is_none());
+        assert!(!dir.join(CURRENT).exists());
     }
 
     #[test]
