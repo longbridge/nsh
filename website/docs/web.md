@@ -533,7 +533,7 @@ The page reports the rest of the environment, and keeps it current:
 |---|---|
 | Locale (`Intl`'s default) | `navigator.languages[0]` |
 | Time zone (`Date`'s local time, `Intl`'s default `timeZone`) | the browser's (`Intl.DateTimeFormat().resolvedOptions().timeZone`), daylight saving time included |
-| The layout direction (`rtl:` / `ltr:`) | `<html dir>` when set, else the locale's script |
+| The layout direction (`rtl:` / `ltr:`) | `<html dir>` when set, else [the language the app shows](./device-and-environment.md#right-to-left) |
 | `reduceMotion()` | `prefers-reduced-motion` |
 | `fontScale()` | the root element's font size / 16 px (the browser's text size setting) |
 | `pixelRatio()` | `devicePixelRatio` (it changes with zoom and screens) |

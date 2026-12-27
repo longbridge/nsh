@@ -693,6 +693,38 @@ fn controls_exclude_held_modals_under_display_none() {
 }
 
 #[test]
+fn an_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
+    use crate::platform::{Languages, LocaleSettings};
+    let lays_out_rtl = |translations: &[&str], languages: &[&str], rtl: bool| {
+        let texts = translations
+            .iter()
+            .map(|language| (language.to_string(), Default::default()));
+        let mut c = core();
+        c.set_translations(crate::i18n::Translations::from_map(texts.collect()));
+        let languages = Languages::parse(languages.iter().copied()).unwrap();
+        c.lays_out_rtl(&crate::platform::Environment {
+            locale: languages.first(),
+            locale_settings: LocaleSettings {
+                languages,
+                ..Default::default()
+            },
+            rtl,
+            ..Default::default()
+        })
+    };
+    // The user's Arabic, and an app that shows English in its place.
+    assert!(lays_out_rtl(&["ar", "en"], &["ar-SA", "en-US"], true));
+    assert!(!lays_out_rtl(&["en", "zh-CN"], &["ar-SA"], true));
+    // Their second language, where the app has no French.
+    assert!(lays_out_rtl(&["ar", "en"], &["fr-FR", "ar-MA"], false));
+    // Without translations, the user's first.
+    assert!(lays_out_rtl(&[], &["ar-SA"], true));
+    // A direction that is not their language's stays.
+    assert!(lays_out_rtl(&["en"], &["en-US"], true));
+    assert!(!lays_out_rtl(&["ar"], &["ar-SA"], false));
+}
+
+#[test]
 fn right_to_left_layouts() {
     let mut c = core();
     let n = |v: f32| StyleValue::Number(v);
