@@ -79,9 +79,9 @@ use objc2_app_kit::{
     NSApplication, NSButton, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage,
     NSMenu, NSMenuItem, NSRunningApplication, NSScreen, NSView, NSViewFrameDidChangeNotification,
     NSWindow, NSWindowButton, NSWindowDidMoveNotification, NSWindowDidResizeNotification,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWindowLevel, NSWindowStyleMask, NSWindowTitleVisibility,
 };
-use objc2_core_graphics::CGImage;
+use objc2_core_graphics::{CGImage, kCGMainMenuWindowLevel};
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
     NSString, NSUserDefaults, ns_string,
@@ -1531,7 +1531,7 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
             _ => window.zoom(None),
         }
     } else {
-        drag_window(surface, &window, event);
+        drag_window(surface, &window, event, event.locationInWindow());
     }
     true
 }
@@ -1539,7 +1539,8 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
 /// Moves `window` with the pointer from `event`, a press on a drag region or its
 /// first drag past the slop: the window server does it, as it moves one by its
 /// title bar (snapping, Spaces, below the menu bar unless its level is above it).
-pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent) {
+/// `pressed` is where the press went down, in the window's coordinates.
+pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent, pressed: NSPoint) {
     // The window server also moves a window that is not movable. A panel stays put.
     let panel = window
         .styleMask()
@@ -1548,7 +1549,59 @@ pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent)
         return;
     }
     crate::input::window_drag_started(surface, window);
+    catch_up_with_pointer(window, pressed);
     window.performWindowDragWithEvent(event);
+}
+
+/// Moves `window` to where the pointer has taken it since it was pressed at
+/// `pressed` (window coordinates). The window server drags a window from where the
+/// pointer is when `performWindowDragWithEvent:` is called, whatever the event says:
+/// what the pointer covered while the main thread was busy would stay between them
+/// for the whole drag (#8527).
+fn catch_up_with_pointer(window: &NSWindow, pressed: NSPoint) {
+    // The test agent's press holds no button and leaves the cursor elsewhere; one the
+    // user has let go of by now no longer drags the window.
+    if NSEvent::pressedMouseButtons() & 1 == 0 {
+        return;
+    }
+    let at = NSEvent::mouseLocation();
+    // As in the native drag, a window above the menu bar's level may cover it.
+    let ceiling = if window.level() > kCGMainMenuWindowLevel as NSWindowLevel {
+        None
+    } else {
+        NSScreen::screens(MainThreadMarker::from(window))
+            .iter()
+            .find(|screen| contains(screen.frame(), at))
+            .map(|screen| {
+                let visible = screen.visibleFrame();
+                visible.origin.y + visible.size.height
+            })
+    };
+    let frame = window.frame();
+    let origin = caught_up_origin(frame, window.convertPointToScreen(pressed), at, ceiling);
+    if origin != frame.origin {
+        window.setFrameOrigin(origin);
+    }
+}
+
+/// Where a window of `frame` goes for the pointer that went from `from` to `at`
+/// (Cocoa screen coordinates, `y` up) before its drag began. The drag's slop is left
+/// out, so a drag that begins on time does not start with a jump. The window's top
+/// goes no higher than `ceiling`, the menu bar's bottom, unless it is above it
+/// already. In whole points, so the window stays on the pixel grid.
+fn caught_up_origin(frame: NSRect, from: NSPoint, at: NSPoint, ceiling: Option<f64>) -> NSPoint {
+    let (dx, dy) = (at.x - from.x, at.y - from.y);
+    let distance = dx.hypot(dy);
+    if distance <= crate::input::WINDOW_DRAG_SLOP {
+        return frame.origin;
+    }
+    let part = 1.0 - crate::input::WINDOW_DRAG_SLOP / distance;
+    let (dx, mut dy) = ((dx * part).round(), (dy * part).round());
+    if let Some(ceiling) = ceiling {
+        let room = ceiling - (frame.origin.y + frame.size.height);
+        dy = dy.min(room.max(0.0));
+    }
+    NSPoint::new(frame.origin.x + dx, frame.origin.y + dy)
 }
 
 /// Whether `rect` holds `point`, its edges included.
@@ -2479,6 +2532,32 @@ mod tests {
         };
         assert_eq!(title(&action, &labels), "コピー");
         assert_eq!(title(&action, &english), "Copy");
+    }
+
+    #[test]
+    fn a_late_drag_catches_up_with_the_pointer() {
+        let point = NSPoint::new;
+        let frame = NSRect::new(point(300.0, 400.0), NSSize::new(240.0, 120.0));
+        let from = point(420.0, 460.0);
+        let moved = |dx: f64, dy: f64, ceiling| {
+            let at = point(from.x + dx, from.y + dy);
+            let origin = caught_up_origin(frame, from, at, ceiling);
+            (origin.x - frame.origin.x, origin.y - frame.origin.y)
+        };
+        // A drag that begins on time, right past the slop, does not jump.
+        assert_eq!(moved(0.0, 0.0, None), (0.0, 0.0));
+        assert_eq!(moved(3.0, 0.0, None), (0.0, 0.0));
+        assert_eq!(moved(2.5, -2.0, None), (0.0, 0.0));
+        // A late one makes up for what the pointer covered, less the slop.
+        assert_eq!(moved(107.0, 0.0, None), (104.0, 0.0));
+        assert_eq!(moved(-60.0, 80.0, None), (-58.0, 78.0));
+        // The top (520) stops at the menu bar, and only going up.
+        assert_eq!(moved(-60.0, 80.0, Some(550.0)), (-58.0, 30.0));
+        assert_eq!(moved(-60.0, -80.0, Some(550.0)), (-58.0, -78.0));
+        assert_eq!(moved(0.0, 80.0, Some(520.0)), (0.0, 0.0));
+        // A window already over the menu bar is not pushed back down.
+        assert_eq!(moved(53.0, 0.0, Some(500.0)), (50.0, 0.0));
+        assert_eq!(moved(0.0, 80.0, Some(500.0)), (0.0, 0.0));
     }
 
     #[test]

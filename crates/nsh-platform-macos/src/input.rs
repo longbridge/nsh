@@ -91,7 +91,7 @@ use crate::{
 /// view's `wheelLineHeight` takes its place ([`crate::scroll::wheel`]).
 pub(crate) const WHEEL_LINE: f32 = 10.0;
 /// Movement in points before a window press becomes a native drag.
-const WINDOW_DRAG_SLOP: f64 = 3.0;
+pub(crate) const WINDOW_DRAG_SLOP: f64 = 3.0;
 /// The mouse's middle button (`buttonNumber`).
 const MIDDLE_BUTTON: isize = 2;
 /// The mouse's back button (`buttonNumber`), as Linux's button 8.
@@ -123,6 +123,8 @@ pub(crate) struct WindowPress {
     /// Where it was pressed (root coordinates), when, with which modifiers.
     x: f32,
     y: f32,
+    /// The same place in the window's own coordinates, which the drag starts from.
+    in_window: objc2_foundation::NSPoint,
     time: f64,
     modifiers: NSEventModifierFlags,
 }
@@ -2984,6 +2986,7 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
         view: hit.view,
         x,
         y,
+        in_window: event.locationInWindow(),
         time,
         modifiers: event.modifierFlags(),
     });
@@ -2996,18 +2999,16 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
 /// `start_window_move` takes the current event: a press whose drags were already taken off
 /// the queue (a tracking loop) no longer moves it (#2274).
 fn window_press_drag(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) {
-    let far = surface
+    let pressed = surface
         .input
         .window_press
-        .borrow()
-        .as_ref()
-        .is_some_and(|p| (x - p.x).hypot(y - p.y) as f64 >= WINDOW_DRAG_SLOP);
-    if !far {
+        .borrow_mut()
+        .take_if(|p| (x - p.x).hypot(y - p.y) as f64 >= WINDOW_DRAG_SLOP);
+    let Some(pressed) = pressed else {
         return;
-    }
-    surface.input.window_press.borrow_mut().take();
+    };
     if let Some(window) = event_root(surface).ns().window() {
-        crate::chrome::drag_window(surface, &window, event);
+        crate::chrome::drag_window(surface, &window, event, pressed.in_window);
     }
 }
 
@@ -3086,19 +3087,25 @@ fn window_part_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) -> 
                 return false;
             };
             cancel_pointer(surface);
-            let _ = event;
-            resize_window(&window, edge);
+            resize_window(&window, event, edge);
             true
         }
         None => false,
     }
 }
 
-/// Resizes `window` by `edge` with the mouse until its button goes up,
-/// within the window's content size limits.
-fn resize_window(window: &NSWindow, edge: ResizeEdge) {
+/// Resizes `window` by `edge` with the mouse from the press `event` until its
+/// button goes up, within the window's content size limits.
+fn resize_window(window: &NSWindow, event: &NSEvent, edge: ResizeEdge) {
     let start = window.frame();
-    let from = NSEvent::mouseLocation();
+    // Where the press went down, not where the pointer has got to if the main thread
+    // was busy (#8527). The test agent's press holds no button and leaves the cursor
+    // elsewhere.
+    let from = if NSEvent::pressedMouseButtons() & 1 != 0 {
+        window.convertPointToScreen(event.locationInWindow())
+    } else {
+        NSEvent::mouseLocation()
+    };
     let limits = |size: objc2_foundation::NSSize| {
         window
             .frameRectForContentRect(objc2_foundation::NSRect::new(
