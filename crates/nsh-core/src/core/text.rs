@@ -1053,12 +1053,10 @@ impl<M: TextEngine> Core<M> {
             };
             let before = self.rounded_layout(layout).size;
             self.layout_attachment(a, Some(width));
-            if self.rounded_layout(layout).size == before {
-                // The same size lays its content out as before.
-                continue;
-            }
-            resized = true;
-            if self.nodes[a as usize].created {
+            resized |= self.rounded_layout(layout).size != before;
+            // What is in one that kept its size moved with a padding that is
+            // a share of the width.
+            if self.nodes[a as usize].created && self.layout.stale(layout) {
                 self.emit_attachment_frames(a, false);
             }
         }

@@ -1550,10 +1550,11 @@ impl<C> LayoutTree<C> {
     }
 
     /// Lays the box of `node` out with its percentages of a width being of
-    /// `width`, whatever is around it, until [`Self::restore_style`] is given
-    /// the node and the style this returns: `None` where it has none. For a
-    /// view in boxes that take their width from it, which leaves a percentage
-    /// of theirs nothing to be of.
+    /// `width`, the one around all the boxes `node` is in, until
+    /// [`Self::restore_style`] is given the node and the style this returns.
+    /// These boxes take their width from `node`, which leaves a percentage of
+    /// theirs nothing to be of. `None` where `node` has none, or where one of
+    /// them has a width of its own: they are of that one.
     pub(crate) fn fix_percentages(
         &mut self,
         node: NodeId,
@@ -1561,6 +1562,14 @@ impl<C> LayoutTree<C> {
     ) -> Option<(NodeId, Rc<Style>)> {
         let node = self.laid_out(node);
         let style = with_percentages_of(&self.nodes[key(node)].style, width)?;
+        let mut around = self.nodes[key(node)].parent.get();
+        while let Some(node) = around {
+            let n = &self.nodes[key(node)];
+            if !n.style.size.width.is_auto() {
+                return None;
+            }
+            around = n.parent.get();
+        }
         let own = self.lay_out_as(node, style);
         // Laid out around it in another width before, or in none.
         let mut around = self.nodes[key(node)].parent.get();

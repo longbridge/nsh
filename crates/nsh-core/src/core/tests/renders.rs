@@ -466,6 +466,98 @@ fn a_render_in_a_paragraph_takes_its_share_of_the_paragraphs_width() {
     check::<FramedMention>();
 }
 
+/// A [`Mention`] with a width of its own.
+#[component]
+fn SizedMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(dynamic(move || -> Option<Rendered> {
+        props
+            .render_item
+            .get()
+            .map(|r| r.render("a", "Ann".to_owned()).w(px(100.0)))
+    }))
+}
+
+/// Where a box around a render's content has a width of its own, the
+/// content's percentages are of that one.
+#[test]
+fn a_render_in_a_paragraph_takes_its_share_of_a_sized_box_around_it() {
+    let (_, batch) = core_with_mention::<SizedMention>(&[
+        ("width", StyleValue::Str("50%")),
+        ("height", StyleValue::Number(20.0)),
+    ]);
+    let chip = frame_of(&batch, 12).expect("the content's frame");
+    assert_eq!(chip.size, size_pt(50.0, 20.0));
+}
+
+/// A view in a paragraph whose padding is a share of the paragraph's width
+/// holds its content elsewhere in another width, though its size stays.
+#[test]
+fn a_view_in_a_paragraph_moves_its_content_with_its_padding() {
+    let chip = [
+        ("width", StyleValue::Number(100.0)),
+        ("height", StyleValue::Number(20.0)),
+        ("paddingLeft", StyleValue::Str("10%")),
+    ];
+    let mut in_text = core();
+    apply(
+        &mut in_text,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 12,
+                tag: Tag::View,
+            },
+            style_op(12, &chip),
+            Op::Insert {
+                parent: 2,
+                child: 12,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let rendered = core_with_mention::<Mention>(&chip).0;
+    let framed = core_with_mention::<FramedMention>(&chip).0;
+    for (name, mut c) in [
+        ("a view", in_text),
+        ("a render", rendered),
+        ("a render in a box", framed),
+    ] {
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 13,
+                    tag: Tag::View,
+                },
+                style_op(
+                    13,
+                    &[
+                        ("width", StyleValue::Number(10.0)),
+                        ("height", StyleValue::Number(10.0)),
+                    ],
+                ),
+                Op::Insert {
+                    parent: 12,
+                    child: 13,
+                    before: None,
+                },
+            ],
+        );
+        let left = |batch: MountBatch| frame_of(&batch, 13).map(|f| f.origin.x.0);
+        assert_eq!(left(c.commit().unwrap()), Some(32.0), "{name}");
+        c.set_viewport(size_pt(200.0, 480.0));
+        assert_eq!(left(c.commit().unwrap()), Some(20.0), "{name}");
+    }
+}
+
 #[component]
 fn InlineSpanMention(props: MentionProps) -> impl IntoElement {
     text("Hi ").child(dynamic(move || -> Option<Rendered> {
