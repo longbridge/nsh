@@ -85,6 +85,7 @@ and spaces dropped, a device name such as `NUL` prefixed with `_`; display metad
   nsh\bundle.nshc         a TSX app, compiled
   nsh\assets\…           the assets it imports (a Rust crate's `assets!()` too)
   nsh\app.json           the window title, the app id, the version, the appearance and nsh.json's window options
+  WebView2Loader.dll     starts WebView2, when nsh's x86_64 release runner may show a web view; its licence is next to it
 .nsh\out\<Name>.zip
 .nsh\out\<Name>.iss        the Inno Setup script for the installer
 .nsh\out\<Name>-setup.exe  the installer, when Inno Setup 6 is installed

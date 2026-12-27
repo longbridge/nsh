@@ -69,8 +69,8 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
   `string_quotes`, paired on the line), the string, a bracket pair's contents, the pair, the line's text, the whole
   lines, the text; `shrinkSelection` retraces those steps while nothing else moved the selections.
 - **The text is controlled or the editor's own.** `value` replaces the text as one undoable edit that changes only
-  what differs (the common prefix and suffix stay, so carets and folds away from the change stay put); the value
-  `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled
+  what differs (the common prefix and suffix stay, so carets and folds away from the change stay with their text); the
+  value `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled
   editor. After setting `value`, restore the view with the ref’s `setFolds` and `revealLineAtTop` in the same turn.
   Every ref call first takes a pending `value`, so the folds and the line apply to the new text before the editor
   sends the frame; the change events of that new text can fire inside the ref call.
@@ -417,7 +417,8 @@ engine, in `regex-cursor`'s port of it that reads the rope's chunks where they l
 search stops at its 10 000th match): Unicode case folding, linear time whatever the query, `^` / `$` at every line's
 start and end, whole words by word boundaries. `findNext` / `findPrevious` (commands) select the next / previous
 match from the primary selection, wrapping. `replace(text)` replaces the current match and selects the next.
-After replacing an empty match, it steps past any empty match at the new caret, as `findNext` does.
+It starts at the end of the replacement and skips an empty match there, just as `search::scan` skips
+an empty match at the end of the previous match. A non-empty match starting there is next.
 `replaceAll(text)` replaces every match as one edit and returns the number replaced in `{ count }` (`EditorReplaceAll`).
 Replacements expand `$1` and `${name}` for regular expressions. `inSelection` keeps the matches inside a scope:
 what was selected when the search turned to the selection (the carets' lines when nothing was), kept while it

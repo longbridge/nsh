@@ -5276,7 +5276,8 @@ mod tests {
 
     #[test]
     fn only_registered_schemes_open() {
-        for scheme in ["http", "HTTPS", "mailto", "ms-settings"] {
+        // Others depend on the apps installed: a CI image has no `mailto`.
+        for scheme in ["http", "HTTPS"] {
             assert!(is_url_scheme(scheme), "{scheme}");
         }
         for scheme in ["", "shell", "calc.exe", "txtfile", "nsh-unregistered"] {

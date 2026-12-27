@@ -39,6 +39,23 @@ public final class WindowGapsTest {
         same("an embedded view's gaps while panned",
                 WindowGaps.of(at(24, 168 - pan), vw, vh, at(0, -pan), w, h), 24, 168, 24, 96);
 
+        // A pager's pages beside the one shown are measured as they come in:
+        // wholly out of the window, and partly.
+        same("the page before the one shown", WindowGaps.of(at(-w, 0), w, h, at(0, 0), w, h), 0, 0, 0, 0);
+        same("the page after the one shown", WindowGaps.of(at(w, 0), w, h, at(0, 0), w, h), 0, 0, 0, 0);
+        same("a page half in", WindowGaps.of(at(-w / 2, 0), w, h, at(0, 0), w, h), 0, 0, 0, 0);
+        same("the page above the one shown", WindowGaps.of(at(0, -h), w, h, at(0, 0), w, h), 0, 0, 0, 0);
+        same("the page below the one shown", WindowGaps.of(at(0, h), w, h, at(0, 0), w, h), 0, 0, 0, 0);
+        same("a page below a panned window", WindowGaps.of(at(0, h - pan), w, h, at(0, -pan), w, h), 0, 0, 0, 0);
+        same("a page below a toolbar, beside the one shown",
+                WindowGaps.of(at(-w, 168), w, vh, at(0, 0), w, h), 0, 168, 0, h - 168 - vh);
+        same("a card out at the right",
+                WindowGaps.of(at(w - 100, 168), 300, 200, at(0, 0), w, h), w - 300, 168, 0, h - 368);
+        same("a view wider than its window", WindowGaps.of(at(-100, 0), w + 400, h, at(0, 0), w, h), 0, 0, -400, 0);
+        // Below a collapsing toolbar, the view reaches out of the window by
+        // the toolbar's scroll range: its bottom inset counts that.
+        same("a view partly below the window", WindowGaps.of(at(0, 168), w, h, at(0, 0), w, h), 0, 168, 0, -168);
+
         System.out.println("WindowGapsTest: all passed");
     }
 
