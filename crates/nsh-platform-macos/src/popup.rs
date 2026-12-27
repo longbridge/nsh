@@ -752,9 +752,9 @@ pub(crate) fn panel_owns_key(window: &NSWindow) -> bool {
     })
 }
 
-/// The panel `panel` became the key window or stopped being it: its
-/// window's state (`focused`) follows.
-fn key_changed(panel: &NSWindow) {
+/// The panel `panel` became the key window or stopped being it
+/// (`resigned`): its window's state (`focused`) follows.
+fn key_changed(panel: &NSWindow, resigned: bool) {
     let found = OPEN.with_borrow(|o| {
         o.iter()
             .find(|p| is_panel(&p.panel, panel))
@@ -765,7 +765,12 @@ fn key_changed(panel: &NSWindow) {
     {
         if !panel.isKeyWindow() {
             crate::input::cancel_press_on_blur(&surface, root);
-            key_resigned(&surface, root);
+            // Not as the panel becomes the key window: pressed in an app
+            // that is not active, it is told so before the window server
+            // gives it the keyboard, and is not the key one yet.
+            if resigned {
+                key_resigned(&surface, root);
+            }
         }
         let target = if root == nsh_core::ROOT_ID {
             crate::window_state::Target::Main
@@ -1221,14 +1226,14 @@ define_class!(
         fn become_key_window(&self) {
             // SAFETY: NSWindow's own transition.
             let () = unsafe { msg_send![super(self), becomeKeyWindow] };
-            key_changed(self);
+            key_changed(self, false);
         }
 
         #[unsafe(method(resignKeyWindow))]
         fn resign_key_window(&self) {
             // SAFETY: NSWindow's own transition.
             let () = unsafe { msg_send![super(self), resignKeyWindow] };
-            key_changed(self);
+            key_changed(self, true);
         }
     }
 );
