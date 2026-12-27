@@ -37,13 +37,7 @@
 //! else its `viewBox`) is one point. Icons and logos carry a `viewBox`; one
 //! without a size and a `viewBox` reaches as far as what it draws.
 
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    fmt,
-    io::Read,
-    panic,
-};
+use std::{borrow::Cow, collections::HashSet, fmt, io::Read, panic};
 
 use resvg::{tiny_skia, usvg};
 
@@ -64,7 +58,9 @@ mod tests;
 pub use self::drawing::drawing;
 use self::{
     nesting::Nesting,
-    references::{Link, References, Resource, ResourceKind, attribute, func_iris},
+    references::{
+        Element, Expanded, Link, References, Resource, ResourceKind, Target, attribute, func_iris,
+    },
     sniff::sniff_text,
 };
 
@@ -481,19 +477,13 @@ fn parse_tree(
 /// overflow the stack. Every visited element also counts against
 /// [`layers::MAX_VISITS`], the bound usvg itself lays a document out under.
 ///
-/// What an element refers to is read from its attributes once ([`References`]),
-/// not at each visit, and every step of the walk counts against [`MAX_STEPS`],
+/// What an element refers to is read from its attributes a few times at most
+/// ([`References`]), not at each visit, and every step of the walk counts against [`MAX_STEPS`],
 /// so its time is bounded whatever the document says.
 fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
-    let references = References::of(doc);
-    let resources = references.resources.len();
     let mut scan = TextScan {
-        references,
-        memo: HashMap::new(),
-        text_memo: HashMap::new(),
-        resource_memo: vec![None; resources],
-        counted: vec![false; resources],
-        visiting: HashMap::new(),
+        references: References::of(doc),
+        visiting: Vec::new(),
         cut: usize::MAX,
         visits: 0,
         steps: 0,
@@ -585,18 +575,8 @@ impl Expansion {
 
 struct TextScan<'a, 'input> {
     references: References<'a, 'input>,
-    /// A referenced subtree's expansion by (element, inside text): a `<use>`
-    /// chain that fans out is counted once per target, not once per path.
-    memo: HashMap<(roxmltree::NodeId, bool), Expansion>,
-    /// The length of the text of a `<tref>` target.
-    text_memo: HashMap<roxmltree::NodeId, usize>,
-    /// A resource's own content, before references multiply it.
-    resource_memo: Vec<Option<Expansion>>,
-    /// Resources usvg converts once and reuses that are already counted.
-    counted: Vec<bool>,
-    /// The referenced elements being expanded, each with how many were before
-    /// it, to end a cycle.
-    visiting: HashMap<roxmltree::NodeId, usize>,
+    /// The referenced elements being expanded, to end a cycle.
+    visiting: Vec<roxmltree::NodeId>,
     /// The first of `visiting` a cycle ended at since the innermost one began.
     cut: usize,
     visits: u32,
@@ -621,43 +601,55 @@ impl<'a, 'input> TextScan<'a, 'input> {
         target: roxmltree::NodeId,
         expand: impl FnOnce(&mut Self) -> Result<Expansion, Error>,
     ) -> Result<Option<(Expansion, bool)>, Error> {
-        if let Some(&index) = self.visiting.get(&target) {
+        if let Some(index) = self.visiting.iter().position(|&of| of == target) {
             self.cut = self.cut.min(index);
             return Ok(None);
         }
         let index = self.visiting.len();
-        self.visiting.insert(target, index);
+        self.visiting.push(target);
         let outer = std::mem::replace(&mut self.cut, usize::MAX);
         let expansion = expand(self)?;
-        self.visiting.remove(&target);
+        self.visiting.pop();
         let whole = self.cut >= index;
         self.cut = if whole { outer } else { outer.min(self.cut) };
         Ok(Some((expansion, whole)))
     }
 
+    /// What `node` refers to.
+    fn element(&mut self, node: roxmltree::Node<'a, 'input>) -> Element {
+        self.references.element(node, !self.visiting.is_empty())
+    }
+
     fn expand_ref(
         &mut self,
-        target: Option<roxmltree::Node<'a, 'input>>,
+        target: Target,
         in_text: bool,
         depth: u32,
     ) -> Result<Expansion, Error> {
         if depth > MAX_DEPTH {
             return Err(Error::TooManyNodes);
         }
-        let Some(target) = target else {
+        let Target::Id(target) = target else {
             return Ok(Expansion::default());
         };
-        if let Some(expansion) = self.memo.get(&(target.id(), in_text)) {
-            return Ok(*expansion);
+        let how = if in_text {
+            Expanded::InText
+        } else {
+            Expanded::Drawn
+        };
+        if let Some(expansion) = self.references.expansion(target, how) {
+            return Ok(expansion);
         }
-        let expansion = self.expand_target(target.id(), |scan| {
-            scan.expand(target, in_text, true, depth)
-        })?;
+        let Some(node) = self.references.target(target) else {
+            return Ok(Expansion::default());
+        };
+        let expansion =
+            self.expand_target(node.id(), |scan| scan.expand(node, in_text, true, depth))?;
         let Some((expansion, whole)) = expansion else {
             return Ok(Expansion::default());
         };
         if whole {
-            self.memo.insert((target.id(), in_text), expansion);
+            self.references.set_expansion(target, how, expansion);
         }
         Ok(expansion)
     }
@@ -733,7 +725,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         for child in node.children() {
             out.add(self.expand(child, true, false, depth + 1)?)?;
         }
-        out.add(self.references(node, MarkerTarget::default(), depth)?)?;
+        let element = self.element(node);
+        out.add(self.references(node, element, MarkerTarget::default(), depth)?)?;
         Ok(out)
     }
 
@@ -742,8 +735,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
         node: roxmltree::Node<'a, 'input>,
         depth: u32,
     ) -> Result<Expansion, Error> {
-        let Some(&target) = self.references.targets.get(&node.id()) else {
-            return Ok(Expansion::default());
+        let element = self.element(node);
+        let target = match element.target {
+            Target::None => return Ok(Expansion::default()),
+            Target::Missing => None,
+            Target::Id(target) => Some(target),
         };
         let chars = target.map_or(Ok(0), |target| self.text_chars(target))?;
         let mut out = Expansion {
@@ -752,7 +748,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             has_text: chars > 0,
             ..Expansion::default()
         };
-        out.add(self.references(node, MarkerTarget::default(), depth)?)?;
+        out.add(self.references(node, element, MarkerTarget::default(), depth)?)?;
         Ok(out)
     }
 
@@ -762,18 +758,19 @@ impl<'a, 'input> TextScan<'a, 'input> {
         in_text: bool,
         depth: u32,
     ) -> Result<Expansion, Error> {
-        let Some(&target) = self.references.targets.get(&node.id()) else {
+        let element = self.element(node);
+        if let Target::None = element.target {
             return Ok(Expansion::default());
-        };
+        }
         // `parse_svg_use_element` parses the target one level deeper than
         // the element that referred to it, so a use counts two.
-        let mut out = self.expand_ref(target, in_text, depth + 2)?;
+        let mut out = self.expand_ref(element.target, in_text, depth + 2)?;
         out.add(Expansion {
             nodes: 1,
             ..Expansion::default()
         })?;
         let target = out.marker_target();
-        out.add(self.references(node, target, depth)?)?;
+        out.add(self.references(node, element, target, depth)?)?;
         Ok(out)
     }
 
@@ -783,7 +780,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         in_text: bool,
         depth: u32,
     ) -> Result<Expansion, Error> {
-        let vertices = self.references.vertices(node);
+        let element = self.element(node);
+        let vertices = u64::from(element.vertices);
         let mut out = Expansion {
             nodes: 1,
             shapes: u64::from(vertices > 0),
@@ -794,7 +792,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             out.add(self.expand(child, in_text, false, depth + 1)?)?;
         }
         let target = out.marker_target();
-        out.add(self.references(node, target, depth)?)?;
+        out.add(self.references(node, element, target, depth)?)?;
         Ok(out)
     }
 
@@ -803,21 +801,20 @@ impl<'a, 'input> TextScan<'a, 'input> {
     fn references(
         &mut self,
         node: roxmltree::Node<'a, 'input>,
+        element: Element,
         target: MarkerTarget,
         depth: u32,
     ) -> Result<Expansion, Error> {
         let mut out = Expansion::default();
-        if node.tag_name().name() == "feImage"
-            && let Some(&embedded) = self.references.targets.get(&node.id())
-        {
-            let mut image = self.expand_ref(embedded, false, depth + 2)?;
+        if node.tag_name().name() == "feImage" && !matches!(element.target, Target::None) {
+            let mut image = self.expand_ref(element.target, false, depth + 2)?;
             // What `feImage` draws is not part of the marker inheritance of
             // the element that embeds it.
             image.shapes = 0;
             image.vertices = 0;
             out.add(image)?;
         }
-        for value in self.references.values(node) {
+        for value in element.values.range() {
             for link in self.references.value_links[value].range() {
                 self.step()?;
                 out.add(self.resource_use(link, target, depth)?)?;
@@ -835,13 +832,14 @@ impl<'a, 'input> TextScan<'a, 'input> {
     ) -> Result<Expansion, Error> {
         let Link { resource, middle } = self.references.links[link];
         let index = resource as usize;
-        let Resource { kind, cached, .. } = self.references.resources[index];
-        if cached && self.counted[index] {
+        if self.references.resources[index].counted {
             return Ok(Expansion::default());
         }
         let mut body = self.resource_body(index, depth + 4)?;
         // Not when a cycle ended in it: see `expand_target`.
-        self.counted[index] = self.resource_memo[index].is_some();
+        let cached = self.references.is_cached(index);
+        let resource = &mut self.references.resources[index];
+        resource.counted = cached && resource.body.is_some();
         // A resource's shapes are drawn where it is used, not as marker
         // targets of the element that references it.
         body.shapes = 0;
@@ -849,7 +847,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // A marker is laid out once at each end, and once per vertex for
         // middle markers. The counts are the subtree's expanded ones, so
         // `<use>` copies count.
-        let multiplier = match kind {
+        let multiplier = match resource.kind {
             ResourceKind::Marker if middle => target.vertices.max(1),
             ResourceKind::Marker => target.shapes.max(1),
             _ => 1,
@@ -858,18 +856,18 @@ impl<'a, 'input> TextScan<'a, 'input> {
     }
 
     fn resource_body(&mut self, index: usize, depth: u32) -> Result<Expansion, Error> {
-        if let Some(body) = self.resource_memo[index] {
+        if let Some(body) = self.references.resources[index].body {
             return Ok(body);
         }
         self.step()?;
-        let Resource { node, href, .. } = self.references.resources[index];
+        let Resource { node, .. } = self.references.resources[index];
         if depth > MAX_DEPTH {
             return Err(Error::TooManyNodes);
         }
         let body = self.expand_target(node.id(), |scan| {
             let mut body = Expansion::default();
-            if let Some(linked) = href {
-                body.add(scan.resource_body(linked as usize, depth + 4)?)?;
+            if let Some(linked) = scan.references.linked(index) {
+                body.add(scan.resource_body(linked, depth + 4)?)?;
             }
             for child in node.children() {
                 body.add(scan.expand(child, false, true, depth + 1)?)?;
@@ -878,14 +876,15 @@ impl<'a, 'input> TextScan<'a, 'input> {
             // mask another mask in `mask`; usvg converts the linked resource
             // too.
             let target = body.marker_target();
-            body.add(scan.references(node, target, depth)?)?;
+            let element = scan.element(node);
+            body.add(scan.references(node, element, target, depth)?)?;
             Ok(body)
         })?;
         let Some((body, whole)) = body else {
             return Ok(Expansion::default());
         };
         if whole {
-            self.resource_memo[index] = Some(body);
+            self.references.resources[index].body = Some(body);
         }
         Ok(body)
     }
@@ -920,14 +919,19 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let vertices = total.vertices.max(1);
         for index in 0..self.references.resources.len() {
             let Resource {
-                kind, cached, node, ..
+                kind,
+                node,
+                counted,
+                ..
             } = self.references.resources[index];
-            if !attribute(node, "id").is_some_and(|id| mentioned.contains(id))
-                || cached && self.counted[index]
+            if counted
+                || !attribute(node, "id").is_some_and(|id| mentioned.contains(id))
+                || !self.references.is_named(index)
             {
                 continue;
             }
             let body = self.resource_body(index, 0)?;
+            let cached = self.references.is_cached(index);
             let multiplier = match kind {
                 // A marker is laid out once per end and vertex of every
                 // element the rule matches.
@@ -946,12 +950,13 @@ impl<'a, 'input> TextScan<'a, 'input> {
     /// The characters a `<tref>` to `target` lays out: every text node under
     /// the referenced element. Unlike a `<use>`, a `tref` reads the target's
     /// text without expanding it, so it cannot cycle.
-    fn text_chars(&mut self, target: roxmltree::Node<'a, 'input>) -> Result<usize, Error> {
-        if let Some(chars) = self.text_memo.get(&target.id()) {
-            return Ok(*chars);
+    fn text_chars(&mut self, target: u32) -> Result<usize, Error> {
+        if let Some(text) = self.references.expansion(target, Expanded::Text) {
+            return Ok(text.chars);
         }
         let mut chars = 0usize;
-        for node in target.descendants() {
+        let element = self.references.target(target);
+        for node in element.iter().flat_map(roxmltree::Node::descendants) {
             self.step()?;
             if node.is_text() {
                 chars = chars.saturating_add(node.text().unwrap_or_default().chars().count());
@@ -960,7 +965,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 }
             }
         }
-        self.text_memo.insert(target.id(), chars);
+        let text = Expansion {
+            chars,
+            ..Expansion::default()
+        };
+        self.references.set_expansion(target, Expanded::Text, text);
         Ok(chars)
     }
 }
