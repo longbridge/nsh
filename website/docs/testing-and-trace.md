@@ -119,6 +119,10 @@ If a headless press finds no match on screen, the error can still point to a vie
 clipped by an ancestor. When a single match would give the press a target, the error reports the view's bounds
 in points. The press still fails with `ERR_NSH_TEST_NOT_FOUND`.
 
+A repository can also hold a package with tests for another runner. When it looks for test files, `nsh test` leaves out
+those that import `bun:test`, `node:test`, `vitest`, `@jest/globals` or `@playwright/test` instead of `nsh/test`, and
+says how many. A file you name runs, and so do the files of a runner that `resolve.alias` in `nsh.json` replaces.
+
 Each test file runs on an engine of its own, and its tests run one after the other, in order. `open` starts the app on
 another engine, a fresh one each time, so tests never share state; the apps a test opened are closed when it ends. A
 test fails when it throws, when the promise it returns rejects, and after its timeout: 30 seconds, or the milliseconds

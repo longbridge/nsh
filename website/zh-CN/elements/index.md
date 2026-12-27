@@ -166,7 +166,7 @@ TSX 从 `nsh/base` 导入，Rust 从 `nsh_base` crate 导入。它们负责行�
 | `delayLongPress` | `.long_press_delay(ms)` | `number` | `500` | 按压变为长按前的毫秒数。 |
 | `hitSlop` | `.hit_slop(EdgeInsets::all(px(8.0)))` | `number \| Partial<Edges>` | | 把触摸区域扩展到边界之外，单位为点。 |
 
-`PressEvent` 为 `{ position, pagePosition, modifiers, clickCount }`：指针在视图中和在其根视图中的位置（`Point`）、按压开始时按住的修饰键，以及连续点击的次数（双击为 2）。平台不报告指针时，它是视图的原点，没有修饰键，点击一次。
+`PressEvent` 为 `{ position, pagePosition, modifiers, clickCount }`：指针在视图中和在其根视图中的位置（`Point`）、按压开始时按住的修饰键，以及连续点击的次数（双击为 2）。平台不报告指针时，它是视图的原点，没有修饰键，`clickCount` 为 0。Android 上由屏幕阅读器发出的长按位于视图底部的起始角，与没有指针的 `onContextMenu` 相同，因此放在该处的菜单会在视图下方打开。
 
 样式键 `pointerEvents`（Rust 中为 `.pointer_events(PointerEvents::BoxNone)`，类为 `pointer-events-*`）决定视图及其中的视图接收哪些触摸：`"none"` 都不接收（其中设置了 `"auto"` 的视图会重新接收），`"box-none"` 只有其中的视图接收，`"box-only"` 只有视图本身接收（[触摸与手势](../docs/touch-and-gestures.md#pointerevents)）。
 
