@@ -4859,17 +4859,7 @@ class Player {
       el._slots = [];
     } else if (kind === "web") {
       el = document.createElement("div");
-      const frame = document.createElement("iframe");
-      frame.className = "nsh-fill";
-      // A browser keeps both from a frame unless the page around it gives
-      // them. Either still needs the user's press in the page, and reading
-      // the clipboard stays refused. `*`: a site that redirects to another
-      // origin, or links to one, keeps the right.
-      frame.allowFullscreen = true;
-      frame.allow = "clipboard-write *";
-      el.append(frame);
-      el._frameEl = frame;
-      frame.addEventListener("load", () => this.webLoaded(el));
+      el.append(this.webFrame(el));
     } else if (kind === "video") {
       el = document.createElement("div");
       const video = document.createElement("video");
@@ -12749,12 +12739,31 @@ class Player {
    */
   op_web([, id, url, html, base, before, after, scroll, js]) {
     const el = this.view(id);
-    const frame = el?._frameEl;
+    let frame = el?._frameEl;
     if (!frame) return;
     const key = JSON.stringify([url, html, base, before, after, scroll, js]);
     if (el._web === key) return;
     el._web = key;
     this.webLoading(el);
+    // Chrome drops a source given just as the frame's first page is put in
+    // it: that page stays, and no `load` comes for the new one. Until one
+    // has loaded, a new source gets a frame of its own over the last one,
+    // which goes as the new page replaces its frame's empty document.
+    if (el._webOpening && el.isConnected) {
+      const focused = document.activeElement === frame;
+      this.dropOldFrame(el);
+      el._oldFrame = frame;
+      const next = this.webFrame(el);
+      frame.after(next);
+      next.contentWindow?.addEventListener("pagehide", () => {
+        if (next === el._frameEl) this.dropOldFrame(el);
+      });
+      if (focused) this.focusPage(next);
+      if (this.pressFocus === frame) this.pressFocus = next;
+      frame = next;
+    }
+    if (html != null || url) el._webOpening ??= true;
+    else this.dropOldFrame(el);
     el._port?.close();
     el._port = null;
     this.stopReporting(el);
@@ -12818,6 +12827,28 @@ class Player {
     frame.focus({ preventScroll: true });
   }
 
+  /** A new, empty frame for web view `el`, its `_frameEl` from now on. */
+  webFrame(el) {
+    const frame = document.createElement("iframe");
+    frame.className = "nsh-fill";
+    // A browser keeps both from a frame unless the page around it gives
+    // them. Either still needs the user's press in the page, and reading
+    // the clipboard stays refused. `*`: a site that redirects to another
+    // origin, or links to one, keeps the right.
+    frame.allowFullscreen = true;
+    frame.allow = "clipboard-write *";
+    frame.addEventListener("load", () => {
+      if (frame === el._frameEl) this.webLoaded(el);
+    });
+    return (el._frameEl = frame);
+  }
+
+  /** Takes the frame a new one replaced (`op_web`) out of web view `el`. */
+  dropOldFrame(el) {
+    el._oldFrame?.remove();
+    el._oldFrame = null;
+  }
+
   /** Web view `el` starts to load a page, which takes over the keyboard
    * from the one there (`webShown`). */
   webLoading(el) {
@@ -12847,6 +12878,8 @@ class Player {
   webLoaded(el) {
     const frame = el._frameEl;
     if (!frame.getAttribute("src") && !frame.hasAttribute("srcdoc")) return;
+    el._webOpening = false;
+    this.dropOldFrame(el);
     // The load may be of HTML another replaced since: its bridge says which
     // one is there.
     if (!el._token) this.webShown(el);
@@ -15227,8 +15260,10 @@ class Player {
         this.areaSelectionChanged();
       }
       if (this.keyPress) this.keyPressEnd(false);
-      // Firefox moves `activeElement` after the event.
-      setTimeout(() => this.blurredIntoPage(), 0);
+      // Firefox moves `activeElement` after the event. Once for the moves of
+      // one turn: only where the focus ends up counts.
+      clearTimeout(this.pageBlur);
+      this.pageBlur = setTimeout(() => this.blurredIntoPage(), 0);
     });
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());

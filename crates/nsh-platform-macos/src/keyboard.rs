@@ -72,7 +72,7 @@ use nsh_core::{
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView, NSWindow};
 use objc2_foundation::NSString;
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 
 use crate::{surface::Surface, view::NshView};
 
@@ -81,10 +81,9 @@ use crate::{surface::Surface, view::NshView};
 pub(crate) struct KeyboardState {
     /// The local monitor of this surface, while it runs.
     monitor: RefCell<Option<Retained<AnyObject>>>,
-    /// The modifier keys held, by virtual key code: the next `flagsChanged`
-    /// of a code in here is its release. Only modifiers, whose transitions
-    /// AppKit reports this way.
-    modifiers: RefCell<FxHashSet<u16>>,
+    /// Held modifier codes and whether this surface reported their press.
+    /// Even a field's own press counts when telling the two Shifts apart.
+    modifiers: RefCell<FxHashMap<u16, bool>>,
     /// The event last reported, so the monitor and a responder's own
     /// `keyDown:` do not report it twice.
     last: Cell<Option<Mark>>,
@@ -385,6 +384,10 @@ pub(crate) fn flags_changed(surface: &Surface, event: &NSEvent) {
         // one event cannot account it twice.
         let flags = event.modifierFlags();
         reconcile(surface, flags, None);
+        // The toggle flag alone cannot clear a held Caps Lock code.
+        if event.keyCode() == CAPS_LOCK {
+            surface.keyboard.modifiers.borrow_mut().remove(&CAPS_LOCK);
+        }
         surface
             .keyboard
             .caps
@@ -401,15 +404,26 @@ pub(crate) fn flags_changed(surface: &Surface, event: &NSEvent) {
     let Some((name, down)) = transition else {
         return;
     };
-    let Some(view) = focused(surface, event) else {
+    let code = event.keyCode();
+    let held = &surface.keyboard.modifiers;
+    let mut view = focused(surface, event).filter(|view| listens(surface, view));
+    if down {
+        held.borrow_mut().insert(code, view.is_some());
+    } else {
+        // Focus can move into a field while a modifier is held. Its
+        // ancestors need the matching release only if the surface
+        // reported that key's press before the editor took focus.
+        let reported = held.borrow_mut().remove(&code).unwrap_or(false);
+        if reported && view.is_none() {
+            view = editing_field(surface, event).filter(|view| listens(surface, view));
+        }
+    }
+    let Some(view) = view else {
         return;
     };
-    if !listens(surface, &view) {
-        return;
-    }
     let mut key = KeyEvent::default();
     key.key = SharedString::new_static(name);
-    key.code = SharedString::new_static(dom_code(event.keyCode()));
+    key.code = SharedString::new_static(dom_code(code));
     key.modifiers = crate::input::modifiers(event.modifierFlags());
     key.timestamp = crate::input::event_time(surface, event);
     key.default_prevented = captures(surface, &view, event);
@@ -495,7 +509,15 @@ fn focused(surface: &Surface, event: &NSEvent) -> Option<NshView> {
 /// Its ancestors' listeners hear it and their capture rules may take it;
 /// every other key stays the field's.
 fn passing_field(surface: &Surface, event: &NSEvent) -> Option<NshView> {
+    let input = editing_field(surface, event)?;
     let stroke = crate::keymap::keystroke(event);
+    let multiline = crate::text_input::multiline(&input);
+    nsh_core::keyboard::input_passes_key(stroke.as_ref(), multiline, composing(surface, event))
+        .then_some(input)
+}
+
+/// The input whose field is editing in the event's window.
+fn editing_field(surface: &Surface, event: &NSEvent) -> Option<NshView> {
     let window = event.window(surface.mtm)?;
     let root = crate::window::root_in(surface, &window)?;
     let own = root.ns() != surface.root.ns();
@@ -524,9 +546,7 @@ fn passing_field(surface: &Surface, event: &NSEvent) -> Option<NshView> {
     {
         return None;
     }
-    let multiline = crate::text_input::multiline(&input);
-    nsh_core::keyboard::input_passes_key(stroke.as_ref(), multiline, composing(surface, event))
-        .then_some(input)
+    Some(input)
 }
 
 /// The next view up the keyboard ancestry: the logical parent the core
@@ -895,7 +915,7 @@ fn modifier_name(code: u16) -> Option<&'static str> {
     })
 }
 
-/// Records `event`'s modifier transition and returns the key's name and
+/// Reads `event`'s modifier transition and returns the key's name and
 /// whether it went down. AppKit reports the modifier keys only this way.
 ///
 /// A modifier's direction comes from its own flag, which is set while the
@@ -918,13 +938,7 @@ fn modifier_transition(surface: &Surface, event: &NSEvent) -> Option<(&'static s
         on != surface.keyboard.caps.replace(on)
     } else {
         let held_by = modifier_flag(code)?;
-        let mut held = surface.keyboard.modifiers.borrow_mut();
-        let was = held.remove(&code);
-        let down = flags.contains(held_by) && !was;
-        if down {
-            held.insert(code);
-        }
-        down
+        flags.contains(held_by) && !surface.keyboard.modifiers.borrow().contains_key(&code)
     };
     Some((name, down))
 }
@@ -947,7 +961,7 @@ fn modifier_flag(code: u16) -> Option<NSEventModifierFlags> {
 /// gone, and it still has to be seen as a release).
 fn reconcile(surface: &Surface, flags: NSEventModifierFlags, except: Option<u16>) {
     let mut held = surface.keyboard.modifiers.borrow_mut();
-    held.retain(|&code| {
+    held.retain(|&code, _| {
         except == Some(code) || modifier_flag(code).is_none_or(|flag| flags.contains(flag))
     });
 }

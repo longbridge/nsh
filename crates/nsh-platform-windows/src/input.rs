@@ -2903,6 +2903,18 @@ fn down(
             p.clicked(modifiers.core(), clicks)
         })
     };
+    // RichEditor handles PressDown on an ancestor of the text, whereas
+    // selectable texts and views handle the click here on the window thread.
+    if button == 0
+        && clicks == 1
+        && (selects
+            || press
+                .as_ref()
+                .is_some_and(|p| p.events.contains(EventKind::PressDown)))
+        && let Some(drawn) = &hit.view.state().text
+    {
+        crate::words::prepare(&drawn.text);
+    }
     if matches!(key, Key::Touch(_)) && press.is_none() {
         input.taps.take();
     }
