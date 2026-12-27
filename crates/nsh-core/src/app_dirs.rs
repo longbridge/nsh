@@ -23,8 +23,11 @@ pub struct AppDirs {
 /// reactive runtime is entered. On Android it defaults to
 /// `filesDir/nsh/<app id>`.
 ///
+/// It is also there in the work a call gives to [`crate::element::blocking`].
+///
 /// Returns `None` when no native directory is configured, including on
-/// the web and off the engine thread. Create the directory before writing.
+/// the web, and on other threads (`background`, or one the app starts).
+/// Create the directory before writing.
 pub fn data_dir() -> Option<PathBuf> {
     engine_context::<AppDirs>()?.data_dir.clone()
 }
@@ -33,11 +36,13 @@ pub fn data_dir() -> Option<PathBuf> {
 ///
 /// The engine uses `<cache root>/<app id>`, which on Android defaults to
 /// `cacheDir/nsh/<app id>`. It is available in native module calls before
-/// the reactive runtime is entered.
+/// the reactive runtime is entered, and in the work they give to
+/// [`crate::element::blocking`].
 ///
 /// Returns `None` when disk caching is disabled, when no native directory
-/// is available (including on the web), or off the engine thread. Create
-/// the directory before writing to it.
+/// is available (including on the web), and on other threads
+/// (`background`, or one the app starts). Create the directory before
+/// writing to it.
 pub fn cache_dir() -> Option<PathBuf> {
     engine_context::<AppDirs>()?.cache_dir.clone()
 }

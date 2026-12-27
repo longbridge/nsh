@@ -235,6 +235,14 @@ pub struct WebNavigation {
     pub can_go_forward: bool,
 }
 
+/// A GPU view could not draw ([`super::GpuView::on_error`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GpuViewErrorEvent {
+    /// What failed, without driver diagnostics or panic details.
+    pub message: String,
+}
+
 /// A device refused a shader fill's pipeline ([`super::ShaderView::on_error`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -633,6 +641,12 @@ pub(crate) fn message(p: &EventPayload) -> Option<Cow<'_, str>> {
         EventPayload::Error { message } => Some(Cow::Borrowed(message)),
         _ => string(p, "message").map(Cow::Borrowed),
     }
+}
+
+pub(crate) fn gpu_view_error(p: &EventPayload) -> Option<Cow<'_, GpuViewErrorEvent>> {
+    Some(Cow::Owned(GpuViewErrorEvent {
+        message: message(p)?.into_owned(),
+    }))
 }
 
 pub(crate) fn shader_error(p: &EventPayload) -> Option<Cow<'_, ShaderErrorEvent>> {

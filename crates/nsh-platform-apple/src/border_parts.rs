@@ -109,10 +109,10 @@ pub fn side_part(w: f64, h: f64, widths: [f64; 4], side: usize) -> Part {
     part
 }
 
-/// The widths [`side_part`] splits a dashed or dotted border by. Such a
-/// border strokes each side's line all around the box and only masks it, so
-/// a side without width keeps a part of its own (its line drawn nowhere),
-/// which hides its neighbours' dashes along its edge.
+/// The widths [`side_part`] splits a dashed or dotted border with rounded
+/// corners by. Such a border strokes each side's line all around the box and
+/// only masks it, so a side without width keeps a part of its own (its line
+/// drawn nowhere), which hides its neighbours' dashes along its edge.
 pub fn pattern_widths(widths: [f64; 4]) -> [f64; 4] {
     let widest = widths.iter().fold(0.0_f64, |m, &w| m.max(w));
     widths.map(|w| if w > 0.0 { w } else { widest })

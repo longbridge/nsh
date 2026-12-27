@@ -415,14 +415,24 @@ pub(crate) struct Stats {
     symlink: bool,
 }
 
-/// Milliseconds since the Unix epoch (negative before it) as a time.
+/// Milliseconds since the Unix epoch (negative before it) as a time; the
+/// epoch for no number.
 fn time(millis: f64) -> std::time::SystemTime {
-    let since = std::time::Duration::from_secs_f64(millis.abs() / 1000.0);
-    if millis < 0.0 {
-        std::time::UNIX_EPOCH - since
-    } else {
-        std::time::UNIX_EPOCH + since
-    }
+    let at = |seconds: f64| {
+        let since = std::time::Duration::try_from_secs_f64(seconds).ok()?;
+        if millis < 0.0 {
+            std::time::UNIX_EPOCH.checked_sub(since)
+        } else {
+            std::time::UNIX_EPOCH.checked_add(since)
+        }
+    };
+    let seconds = millis.abs() / 1000.0;
+    // A file may have the last time the system tells (archives carry any),
+    // which `f64` rounds past it: the one just before. Both are out of a
+    // `Date`'s range.
+    at(seconds)
+        .or_else(|| at(seconds * (1.0 - 4.0 * f64::EPSILON)))
+        .unwrap_or(std::time::UNIX_EPOCH)
 }
 
 #[class]
@@ -2048,6 +2058,32 @@ pub(crate) mod confined {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extreme_times_are_told_without_a_panic() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let millis = |time: SystemTime| match time.duration_since(UNIX_EPOCH) {
+            Ok(after) => after.as_secs_f64() * 1000.0,
+            Err(before) => -before.duration().as_secs_f64() * 1000.0,
+        };
+        for ordinary in [0.0, 1_700_000_000_000.0, -86_400_000.0] {
+            assert_eq!(millis(super::time(ordinary)), ordinary);
+        }
+        // The last second `st_mtime` holds, and the first.
+        #[cfg(unix)]
+        for sign in [1.0, -1.0] {
+            let told = millis(super::time(sign * i64::MAX as f64 * 1000.0));
+            assert!(told * sign > 9.2e21, "{told}");
+        }
+        for none in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+            assert_eq!(super::time(none), UNIX_EPOCH);
+        }
+        assert_eq!(
+            super::time(1500.0),
+            UNIX_EPOCH + Duration::from_millis(1500)
+        );
+    }
+
     #[cfg(unix)]
     fn writable_system(root: &std::path::Path) -> crate::element::System {
         use std::sync::Arc;

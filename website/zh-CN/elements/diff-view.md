@@ -148,7 +148,7 @@ const files = signal<DiffFile[]>([]);
 
 ## 应用自己的高亮
 
-`decorations` 用应用自己的高亮器给任一侧文本中的范围着色：TextMate 或 VS Code 主题的颜色、语言服务器的语义记号、应用标出的某个符号。一个装饰就是 [`Editor`](./editor.md#decorations) 的装饰再加上 `side`：`"old"` 或 `"new"`，表示 `range` 按哪一侧的文本计算。行从 0 开始计，列按 UTF-16 码元计，和 JS 字符串及 `Editor` 一样。装饰的 `class` 和 `style` 设置范围内文本的样式；`lineClass` 和 `lineStyle` 设置它在这一侧所覆盖各行的样式，盖在改动底色之上、文本之下。`token` 按内置高亮给这类记号的颜色给文本着色（`comment`、`keyword`、`string`、`number`、`title`、`attr`、`built`、`deletion`）。`highlighting={false}` 关闭内置高亮器：文本不再解析，只由装饰着色。
+`decorations` 用应用自己的高亮器给任一侧文本中的范围着色：TextMate 或 VS Code 主题的颜色、语言服务器的语义记号、应用标出的某个符号。一个装饰就是 [`Editor`](./editor.md#decorations) 的装饰再加上 `side`：`"old"` 或 `"new"`，表示 `range` 按哪一侧的文本计算。行从 0 开始计，列按 UTF-16 码元计，和 JS 字符串及 `Editor` 一样。装饰的 `class` 和 `style` 设置范围内文本的样式；`lineClass` 和 `lineStyle` 设置它在这一侧所覆盖各行的样式，盖在改动底色之上、文本之下。`token` 按内置高亮给这类记号的颜色给文本着色（`comment`、`keyword`、`string`、`number`、`title`、`attr`、`built`、`deletion`、`bold`、`italic`、`operator`）。`highlighting={false}` 关闭内置高亮器：文本不再解析，只由装饰着色。
 
 ```tsx tabs
 import { DiffView, type DiffDecoration } from "nsh/base";

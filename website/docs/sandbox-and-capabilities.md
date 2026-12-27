@@ -229,6 +229,9 @@ own path. An app without `capabilities` loads local files as before.
 
 Top-level navigations inside the web view are checked too, by the platform's navigation delegate, before they load.
 The page's own subresources (its scripts, images, XHRs) are the web content's business and are not checked.
+On Windows a refused page is never shown and `onError` reports it, but the other server may still get its request:
+WebView2 sends a navigation's `GET` while it asks the app. A form's `POST` is not sent.
+So `hosts` limits what a web view shows; it does not stop a page from sending data out.
 `about:blank` and inline HTML (`html`) need only web views to be granted at all: `"webview": { "hosts": [] }`
 allows them without allowing any remote page. A `baseUrl` gives inline HTML that URL's origin in the native
 web views, so the base URL needs the grant a page there would: its host in `hosts`.
@@ -254,7 +257,13 @@ Android, Windows and Linux, and the rest are denied. The system still asks the u
 declare what it needs: `nsh package` writes `NSMicrophoneUsageDescription` / `NSCameraUsageDescription` (word them your
 own way with `ios.infoPlist` / `macos.infoPlist`), the macOS `com.apple.security.device.audio-input` /
 `com.apple.security.device.camera` entitlements, and Android's `RECORD_AUDIO` / `CAMERA` permissions, which the app asks
-for when a page first needs them. The development hosts (`nsh run`) carry the usage descriptions for any app. Pages need a secure context (`https:` or `localhost`) for `getUserMedia`.
+for when a page first needs them. On Android the microphone also needs `MODIFY_AUDIO_SETTINGS`, which the system grants
+without asking; `nsh package` writes it too, and an app that embeds NSH declares it in its own manifest beside
+`RECORD_AUDIO`. The development hosts (`nsh run`) carry the usage descriptions for any app. Pages need a secure context (`https:` or `localhost`) for `getUserMedia`.
+
+A frame inside the page (an `iframe` with `allow="camera; microphone"`) captures only when it is of the page's own origin or
+of one the web view may show: list a meeting service's host under `hosts` to embed its call. `allowOrigin` and
+`allowNavigation` count here as they do for pages.
 
 ```json
 { "capabilities": { "webview": { "hosts": ["phone.example.com"], "media": ["microphone"] } } }
@@ -341,7 +350,8 @@ Lets the app open URLs outside it ([`openUrl`](../modules/nsh.md#openurl), a `Te
 `links="open"`): `"openUrl": true` for every scheme, `"openUrl": { "schemes": ["https", "mailto"] }` for the schemes
 listed. A URL whose scheme is not granted rejects with `ERR_ACCESS_DENIED` (`permission` `"openUrl"`, `resource` the
 URL). URLs that would run code or reach the app's own data
-(`javascript:`, `data:`, `file:`, ...) are never opened, whatever the capability.
+(`javascript:`, `data:`, `file:`, ...) are never opened, whatever the capability. On Windows neither are the system's
+own schemes for folders, searches and help (`shell:`, `search-ms:`, ...).
 
 ### `windows`
 

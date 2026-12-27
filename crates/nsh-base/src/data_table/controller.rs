@@ -90,6 +90,9 @@ pub(crate) struct State {
     pub(crate) columns: Columns,
     pub(crate) defs: Vec<DataTableColumn>,
     pub(crate) selection: Selection,
+    /// The app's `selection`, until the selection is changed otherwise: it
+    /// applies once its row and column are there.
+    given: Selection,
     /// The row and column a context menu was asked for.
     pub(crate) active: Option<(Option<usize>, Option<usize>)>,
     /// The width of a digit in the font, for the row header's width.
@@ -102,6 +105,17 @@ pub(crate) struct State {
     /// until `hasMore` turns true again: an app that turns it off during a load
     /// would repeat a failing one without end.
     load_more_at: Option<usize>,
+}
+
+/// A drag of a column's resize handle.
+#[derive(Clone, Copy)]
+struct ColumnDrag {
+    /// The column, by its definition's place.
+    def: usize,
+    /// Its width when the drag started.
+    from: f32,
+    /// It went past [`MOVE_SLOP`]: no tap, wherever it ends.
+    moved: bool,
 }
 
 /// A drag of a title that moves its column.
@@ -177,8 +191,8 @@ pub(crate) struct Dt {
     scroll_goal_y: Rc<Cell<Option<f64>>>,
     rows_window: RowWindow,
     cols_window: RowWindow,
-    /// The width a resize drag started from.
-    resizing: Rc<RefCell<Option<(usize, f32)>>>,
+    /// The resize drag under way.
+    resizing: Rc<RefCell<Option<ColumnDrag>>>,
     /// The column whose handle was last pressed without a drag, and when:
     /// a second press within `DOUBLE_PRESS` fits the column.
     handle_tap: Rc<RefCell<Option<(usize, nsh_core::time::Instant)>>>,
@@ -287,6 +301,7 @@ impl Dt {
                 columns: Columns::default(),
                 defs: Vec::new(),
                 selection: Selection::None,
+                given: Selection::None,
                 active: None,
                 digit: None,
                 pending_fits: Vec::new(),
@@ -420,7 +435,7 @@ impl Dt {
                         old.get(c)
                             .and_then(|d| defs.iter().position(|n| n.key == d.key))
                     };
-                    st.selection = match st.selection {
+                    let moved = |selection| match selection {
                         Selection::Column(c) => kept(c).map_or(Selection::None, Selection::Column),
                         Selection::Cell(r, c) => {
                             kept(c).map_or(Selection::None, |c| Selection::Cell(r, c))
@@ -441,6 +456,12 @@ impl Dt {
                         }
                         other => other,
                     };
+                    // One not showing yet keeps the places the app gave, and
+                    // so does any while the table has no columns.
+                    if st.given == st.selection && !defs.is_empty() {
+                        st.given = moved(st.given);
+                    }
+                    st.selection = moved(st.selection);
                     // Keep a column context-menu mark on its column while it stays visible.
                     st.active = match st.active {
                         Some((row, Some(c))) => kept(c)
@@ -568,6 +589,7 @@ impl Dt {
                     let mut st = dt.st.borrow_mut();
                     changed = st.selection != next;
                     st.selection = next;
+                    st.given = next;
                 }
                 if !dt.clamp_selection_quiet(allowed) && changed {
                     dt.bump_data();
@@ -659,10 +681,17 @@ impl Dt {
             let mut st = self.st.borrow_mut();
             // A definition index, not a place: hidden columns keep theirs.
             let columns = st.defs.len();
-            let mut next = selection::clamp(st.selection, allowed, rows, columns);
-            if shows_hidden_column(next, &st.columns) {
-                next = Selection::None;
-            }
+            let kept = |selection| {
+                let selection = selection::clamp(selection, allowed, rows, columns);
+                match shows_hidden_column(selection, &st.columns) {
+                    true => Selection::None,
+                    false => selection,
+                }
+            };
+            let next = match kept(st.selection) {
+                Selection::None => kept(st.given),
+                selection => selection,
+            };
             let changed = next != st.selection;
             st.selection = next;
             changed
@@ -1053,6 +1082,9 @@ impl Dt {
             let mut st = self.st.borrow_mut();
             let changed = st.selection != next;
             st.selection = next;
+            if st.given != next {
+                st.given = Selection::None;
+            }
             changed
         };
         if changed {
@@ -2223,12 +2255,21 @@ impl Dt {
             }
             st.columns.width(def)
         };
-        *self.resizing.borrow_mut() = Some((def, width));
+        *self.resizing.borrow_mut() = Some(ColumnDrag {
+            def,
+            from: width,
+            moved: false,
+        });
     }
 
     pub(crate) fn resize_move(&self, offset: Points) {
-        let Some((def, from)) = *self.resizing.borrow() else {
-            return;
+        let (def, from) = {
+            let mut resizing = self.resizing.borrow_mut();
+            let Some(drag) = resizing.as_mut() else {
+                return;
+            };
+            drag.moved |= offset.0.abs() > MOVE_SLOP;
+            (drag.def, drag.from)
         };
         if self.st.borrow().columns.display_of(def).is_none() {
             self.resizing.borrow_mut().take();
@@ -2262,13 +2303,15 @@ impl Dt {
         }
     }
 
-    /// The drag ended at `offset`. A press that did not move the handle,
-    /// twice in a row, fits the column.
+    /// The drag ended at `offset`. A press that did not move the handle
+    /// (nor moved it and came back, as a drag the system took does), twice
+    /// in a row, fits the column.
     pub(crate) fn resize_end(&self, offset: Points) {
-        let Some((def, _)) = self.resizing.borrow_mut().take() else {
+        let Some(ColumnDrag { def, moved, .. }) = self.resizing.borrow_mut().take() else {
             return;
         };
-        if offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none() {
+        if moved || offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none()
+        {
             *self.handle_tap.borrow_mut() = None;
             return;
         }

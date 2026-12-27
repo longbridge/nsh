@@ -385,8 +385,8 @@ impl ViewState {
         };
         let (ox, oy, oz) = (at(o.x, w), at(o.y, h), o.z.0);
         let mut m = Mat4::new().translate_3d(ox, oy, oz);
-        for (i, op) in t.ops().iter().enumerate() {
-            let v = self.anim.transform[i].unwrap_or(op.value);
+        for op in t.animated_ops(&self.anim.transform) {
+            let v = op.value;
             m = match op.kind {
                 TransformKind::TranslateX => m.translate(v, 0.0),
                 TransformKind::TranslateY => m.translate(0.0, v),

@@ -402,6 +402,7 @@ Elevation 用于解释叠放关系，而不是表达重要程度。基础表面�
 
 - 标题栏使用应用的 surface token，随应用的浅色、深色和自定义主题变化；侧边栏布局中，侧边栏和内容区各自的颜色一直延伸到窗口顶边，上方不再有整宽的横条；
 - 用 `titleBar()` / `title_bar()` 为原生窗口按钮留位（`left` 是 macOS 红绿灯，`right` 是 Windows 与 Linux 的按钮），不要写死 padding，高度也取自这个 API；
+- 盖在窗口上的面板也要避开这些按钮：侧边 sheet 在有窗口按钮的一侧从标题栏下方开始（[Sheet](../elements/sheet.md#the-window-buttons)），关闭按钮才不会被窗口按钮压住；
 - 标题栏里放真实内容：侧边栏的品牌或折叠按钮、页面标题、搜索、主要操作，而不是在标题栏下面再叠一个空 header；
 - 标题栏背景标记 `.window_drag(true)`，可交互的子元素用 `.window_drag(false)`；保留平台的双击行为。
 

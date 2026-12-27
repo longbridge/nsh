@@ -116,7 +116,7 @@ draws no line until the pointer is on it (`PointerOnly`), so columns stand apart
 
 A column's `cellClass` and `headerClass` come after the part's classes (`column_parts`, `view.rs`), and a
 `cellClasses` entry for that cell comes after those. Two presses of a
-resize handle that moved less than `MOVE_SLOP`, within `DOUBLE_PRESS` (400 ms), fit the column (`Dt::resize_end`).
+resize handle that never moved past `MOVE_SLOP`, within `DOUBLE_PRESS` (400 ms), fit the column (`Dt::resize_end`).
 `bounces` sets the bounce of both scroll views.
 
 A resize handle supplies its hit band and a one-point indicator part. The app colors that part as its column

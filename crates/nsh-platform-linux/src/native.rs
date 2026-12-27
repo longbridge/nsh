@@ -17,8 +17,8 @@
 //!   never reports `onLoad`.
 //! - **Web views** (feature `webview`): a `WebKitWebView` (WebKitGTK 6.0)
 //!   filling the view, see `web`. Without the feature (nsh built without
-//!   WebKitGTK), a web view shows a neutral placeholder and ignores its
-//!   commands.
+//!   WebKitGTK), or where WebKitGTK cannot be opened (`webkit`), a web view
+//!   shows a neutral placeholder and ignores its commands.
 //! - **Registered components**: [`AppView::register_component`] names a
 //!   factory; the core creates a [`ViewKind::Native`] container, names the
 //!   component ([`MountItem::Component`]) and sends its props as JSON as
@@ -333,9 +333,8 @@ enum Host {
     /// A web view; `None` until its first props make it.
     #[cfg(feature = "webview")]
     Web(Option<web::WebHost>),
-    /// A web view's placeholder (kept by the view).
-    #[cfg(not(feature = "webview"))]
-    Web,
+    /// A web view without WebKitGTK: its placeholder (kept by the view).
+    NoWeb,
     /// A registered component; `None` until named, or when unknown.
     Component(Option<Box<dyn NativeComponent>>),
 }
@@ -355,25 +354,55 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
                     "WebView is not available: nsh is built without WebKitGTK (feature `webview` of nsh-platform-linux); it shows a placeholder"
                 );
             }
-            // Gray reads on light and dark apps alike.
-            let label = gtk::Label::new(None);
-            label.set_markup(
-                "<span foreground=\"#8c8c8c\">WebView is not available on Linux</span>",
-            );
-            label.set_wrap(true);
-            // Small boxes clip the text rather than overflow.
-            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            label.set_lines(3);
-            label.set_justify(gtk::Justification::Center);
-            label.set_halign(gtk::Align::Center);
-            label.set_valign(gtk::Align::Center);
-            label.set_can_target(false);
-            fill(view, label.upcast_ref());
-            Host::Web
+            show_placeholder(view);
+            Host::NoWeb
         }
         _ => Host::Component(None),
     };
     surface.native.hosts.borrow_mut().insert(view.id(), host);
+}
+
+/// Shows a web view's placeholder in `view`.
+fn show_placeholder(view: &NshView) {
+    // Gray reads on light and dark apps alike.
+    let label = gtk::Label::new(None);
+    label.set_markup("<span foreground=\"#8c8c8c\">WebView is not available</span>");
+    label.set_wrap(true);
+    // Small boxes clip the text rather than overflow.
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_lines(3);
+    label.set_justify(gtk::Justification::Center);
+    label.set_halign(gtk::Align::Center);
+    label.set_valign(gtk::Align::Center);
+    label.set_can_target(false);
+    fill(view, label.upcast_ref());
+}
+
+/// WebKitGTK cannot be opened (`why`): the web view's placeholder shows,
+/// and the app hears it (`onError`, `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`)
+/// to show what it has instead.
+#[cfg(feature = "webview")]
+fn web_unavailable(surface: &Rc<Surface>, view: &NshView, why: &str) -> Host {
+    log::error!(target: "js", "WebView is not available: {why}");
+    show_placeholder(view);
+    let emitter = Emitter {
+        surface: Rc::downgrade(surface),
+        view: view.downgrade(),
+        id: view.id(),
+    };
+    emitter.emit(EventKind::Error, || {
+        EventPayload::Map(vec![
+            (
+                "message",
+                PayloadValue::Str(format!("WebView is not available: {why}")),
+            ),
+            (
+                "code",
+                PayloadValue::Str(nsh_core::element::codes::UNAVAILABLE.into()),
+            ),
+        ])
+    });
+    Host::NoWeb
 }
 
 /// A view was deleted: its control stops (a removal animation may keep
@@ -400,16 +429,11 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
             Some(Host::Web(None))
         );
         if unmade {
-            match web::WebHost::new(surface, view, p) {
-                Ok(web) => {
-                    if let Some(Host::Web(slot)) =
-                        surface.native.hosts.borrow_mut().get_mut(&view.id())
-                    {
-                        *slot = Some(web);
-                    }
-                }
-                Err(err) => log::error!(target: "js", "web view: {err}"),
-            }
+            let host = match web::WebHost::new(surface, view, p) {
+                Ok(web) => Host::Web(Some(web)),
+                Err(why) => web_unavailable(surface, view, &why),
+            };
+            surface.native.hosts.borrow_mut().insert(view.id(), host);
         }
     }
     let mut hosts = surface.native.hosts.borrow_mut();
@@ -421,8 +445,7 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
         #[cfg(feature = "webview")]
         (Some(Host::Web(Some(web))), NativeProps::WebView(p)) => web.set(view, p),
         // Nothing to configure on the placeholder.
-        #[cfg(not(feature = "webview"))]
-        (Some(Host::Web), NativeProps::WebView(_)) => {}
+        (Some(Host::NoWeb), NativeProps::WebView(_)) => {}
         _ => log::debug!("native: props for a view of another kind"),
     }
 }
@@ -1625,6 +1648,35 @@ mod tests {
                 let _ = std::fs::remove_file(clip);
             }
             assert!(at < 0.1, "the second video stands at {at} s");
+        });
+    }
+
+    /// Where WebKitGTK cannot be opened a web view shows its placeholder,
+    /// and its later props do not try again.
+    #[cfg(feature = "webview")]
+    #[test]
+    fn a_web_view_without_an_engine_shows_its_placeholder() {
+        run(|| {
+            let surface = surface();
+            let create = MountItem::Create {
+                id: 2,
+                kind: ViewKind::WebView,
+            };
+            apply(&surface, &[create]);
+            let web = view(&surface, 2);
+            let host = web_unavailable(&surface, &web, "no library");
+            surface.native.hosts.borrow_mut().insert(2, host);
+            let props = NativeProps::WebView(Default::default());
+            apply(&surface, &[MountItem::NativeProps { id: 2, props }]);
+            assert!(matches!(
+                surface.native.hosts.borrow().get(&2),
+                Some(Host::NoWeb)
+            ));
+            let shown = web.first_child().and_downcast::<gtk::Label>();
+            assert_eq!(
+                shown.map(|label| label.text().to_string()).as_deref(),
+                Some("WebView is not available")
+            );
         });
     }
 

@@ -2,6 +2,8 @@
 
 Contributions are welcome. If you find a bug or have an idea, please open an issue or submit a pull request.
 
+Report a vulnerability privately instead: see the [security policy](SECURITY.md).
+
 Please write clean code that follows the style and organization of the existing code, and make sure all tests pass.
 
 Please submit **one PR that does one thing**. It makes your change easier to review and faster to merge.
