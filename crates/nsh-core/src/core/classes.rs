@@ -3167,7 +3167,8 @@ impl<M: TextEngine> Core<M> {
 
     /// The outermost of `key` and its ancestors whose classes say
     /// `pointer-events-none`, with no `pointer-events-auto` above it: the
-    /// top of the region `key`'s class `pointer-events` depends on.
+    /// top of the region `key`'s class `pointer-events` depends on. A region
+    /// ends at a popup or dialog ([`super::Node::takes_pointer_apart`]).
     pub(super) fn pointer_region(&self, key: Key) -> Option<Key> {
         let mut top = None;
         let mut k = key;
@@ -3178,6 +3179,9 @@ impl<M: TextEngine> Core<M> {
                 // Above an `auto`, nothing reaches below it.
                 Some(_) if top.is_some() => return top,
                 _ => {}
+            }
+            if node.takes_pointer_apart() {
+                break;
             }
             k = node.parent;
         }
@@ -3224,19 +3228,24 @@ impl<M: TextEngine> Core<M> {
     /// it mounts `box-none` when a `pointer-events-auto` inside it is one,
     /// `none` when it holds none and the view above it lets touches
     /// through (the top of the region), and nothing more below a `none`.
+    /// A popup or dialog opened in it inherits none of this.
     /// Only the views whose value changed are mounted again.
     pub(super) fn update_pointer_events(&mut self, top: Key) {
         let inherited = {
-            let parent = self.nodes[top as usize].parent;
-            let mut k = parent;
+            let mut k = top;
             let mut found = None;
-            while k != NO_KEY {
-                let node = &self.nodes[k as usize];
-                if let Some(v) = node.class_props.as_ref().and_then(|c| c.pointer_events) {
-                    found = Some(v);
+            while !self.nodes[k as usize].takes_pointer_apart() {
+                k = self.nodes[k as usize].parent;
+                if k == NO_KEY {
                     break;
                 }
-                k = node.parent;
+                found = self.nodes[k as usize]
+                    .class_props
+                    .as_ref()
+                    .and_then(|c| c.pointer_events);
+                if found.is_some() {
+                    break;
+                }
             }
             found
         };
@@ -3244,8 +3253,11 @@ impl<M: TextEngine> Core<M> {
         // `top` is the outermost `none` (or a view without one): nothing
         // above it blocks touches natively.
         let mut stack = vec![(top, inherited, false)];
-        while let Some((k, inherited, blocked)) = stack.pop() {
+        while let Some((k, mut inherited, mut blocked)) = stack.pop() {
             let node = &self.nodes[k as usize];
+            if node.takes_pointer_apart() {
+                (inherited, blocked) = (None, false);
+            }
             let own = node.class_props.as_ref().and_then(|c| c.pointer_events);
             let effective = own.or(inherited);
             let mounted = match effective {
@@ -3269,7 +3281,7 @@ impl<M: TextEngine> Core<M> {
             for &c in &node.children {
                 stack.push((c, effective, blocked));
             }
-            if self.nodes[k as usize].class_pointer != mounted {
+            if node.class_pointer != mounted {
                 self.nodes[k as usize].class_pointer = mounted;
                 self.mark(k, dirty::VIEW_PROPS);
             }
@@ -3279,27 +3291,36 @@ impl<M: TextEngine> Core<M> {
     /// Sets `pointer_auto_inside` over `key`'s subtree (`inherited`: the
     /// class value above it); returns whether a `pointer-events-auto` is in
     /// it or it is one under a `none`.
-    fn mark_pointer_auto(&mut self, key: Key, inherited: Option<PointerEvents>) -> bool {
-        let own = self.nodes[key as usize]
-            .class_props
-            .as_ref()
-            .and_then(|c| c.pointer_events);
+    fn mark_pointer_auto(&mut self, key: Key, mut inherited: Option<PointerEvents>) -> bool {
+        let node = &self.nodes[key as usize];
+        let apart = node.takes_pointer_apart();
+        if apart {
+            inherited = None;
+        }
+        let own = node.class_props.as_ref().and_then(|c| c.pointer_events);
         let effective = match own.or(inherited) {
             // Not inherited (`update_pointer_events`).
             Some(PointerEvents::BoxNone | PointerEvents::BoxOnly) => Some(PointerEvents::Auto),
             e => e,
         };
-        let children = std::mem::take(&mut self.nodes[key as usize].children);
         let mut inside = false;
-        for &c in &children {
-            inside |= self.mark_pointer_auto(c, effective);
+        // Most views hold none: they are read only.
+        if !node.children.is_empty() {
+            let children = std::mem::take(&mut self.nodes[key as usize].children);
+            for &c in &children {
+                inside |= self.mark_pointer_auto(c, effective);
+            }
+            self.nodes[key as usize].children = children;
         }
-        self.nodes[key as usize].children = children;
-        self.nodes[key as usize].pointer_auto_inside = inside;
+        if self.nodes[key as usize].pointer_auto_inside != inside {
+            self.nodes[key as usize].pointer_auto_inside = inside;
+        }
         // Any value of its own but `none` takes some touches under a `none`.
-        inside
-            || own.is_some_and(|o| o != PointerEvents::None)
-                && inherited == Some(PointerEvents::None)
+        // Those in a popup need no way through the views that open it.
+        !apart
+            && (inside
+                || own.is_some_and(|o| o != PointerEvents::None)
+                    && inherited == Some(PointerEvents::None))
     }
 
     /// Applies the node props classes and styles set.

@@ -1307,6 +1307,14 @@ impl Node {
         self.is_overlay() || self.kind == Kind::Modal
     }
 
+    /// A popup or dialog: its native view is in the root view (or the
+    /// dialog) it shows in, not in the view that opens it, so it inherits no
+    /// `pointer-events` from there. Not a `position: fixed` view, which
+    /// inherits as in CSS.
+    fn takes_pointer_apart(&self) -> bool {
+        matches!(self.kind, Kind::Overlay | Kind::Modal)
+    }
+
     fn is_layout_root(&self) -> bool {
         self.kind.is_root() || self.fixed_view || self.decoration
     }

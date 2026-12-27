@@ -250,7 +250,8 @@
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
-  target, `none` at the top of what it blocks, and nothing below that (`classes.rs` `update_pointer_events`, run over
+  target, `none` at the top of what it blocks, and nothing below that. A popup or dialog inherits none of it from the
+  view that opens it, which its native view is not in (`Node::takes_pointer_apart`) (`classes.rs` `update_pointer_events`, run over
   a region when a style or a class, an insert or a removal changes it; the node
   keeps what it mounts, `class_pointer`, so only changes are sent; `pointer_none_classes` counts the views with
   `none`, so apps without one skip it).
