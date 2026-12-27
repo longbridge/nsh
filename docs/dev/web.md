@@ -283,7 +283,19 @@ Rust toolchain or a linker; how is in the module docs of `crates/nsh-cli/src/web
 through wasm-bindgen (`crates/nsh-cli/src/bindgen.rs`) is split the same way, before wasm-bindgen runs
 (`web::link`): wasm-bindgen rewrites the module it reads, and its output could not be split, so it runs on the main
 module alone. What wasm-bindgen reads or rewrites stays in the main module, and the CLI checks that its output still
-has what the side modules import from it. A Rust app's runtime, with wasm-bindgen or without, splits off the gates
+has what the side modules import from it. A side module can call a JS import or generic shim through a forwarding
+function in the main module: wasm-bindgen can change the import's signature without changing the one the
+side calls. Descriptors, generic import shims and references to their table slots stay in the main module.
+
+A GPU view's first canvas (`op_gpu`) loads `nsh_feature_gpu` on browsers with WebGPU. The app registers
+its renderers as usual; props, size and visibility can change while the WebGPU device and drawing code
+load. When the device is ready it attaches only the views still mounted, with their current state.
+A failed download reports `onError` once to each waiting renderer. A new renderer can retry the download.
+If WebGPU is absent or the device request fails, the runtime also reports the failure to later renderers
+without trying again. Unlike the native shader feature, the browser's GLSL translator is not needed by
+`gpuView` alone.
+
+A Rust app's runtime, with wasm-bindgen or without, splits off the gates
 of the `nsh/base` parts and of shaders (`web::rust_on_demand`), and those of the parts of its own UI sets
 (`web::rust_on_demand_parts`, below), which the page loads the first time the app makes a component of the part by
 name or shows a shader, not before it starts. A part of its own sets whose component the app also makes by type
@@ -1426,9 +1438,14 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   its origin unless it is the player's own (which must not reach it either); the browser hides what such a page
   does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
   the frame again. Navigations inside a frame are not checked against the `webview` capability (the core checks the
-  source it is given). The frame has `allowfullscreen` and `allow="clipboard-write *"`, without which the browser refuses
-  a page's full-screen control and "Copy" button (`click-browser.test.mjs`). Both need the user's press in the
-  page; reading the clipboard is not given.
+  source it is given). `focus()` on a web view that is no stop of Tab focuses the `<iframe>` (`focusPressable`): a page
+  of another origin cannot take the keyboard from the app on its own, and Chrome drops the page's focused element as
+  the focus leaves the frame, so the page puts its caret back in its window's `focus` event
+  (`crates/nsh-platform-web/tests/web-focus`, `--target web` only). A page still loading hears no focus the frame
+  has already, so the frame gives it up and takes it again as the page loads (`webLoaded`): after a `focus()` that
+  came first, and when a new source or `reload` replaces the page that had the keyboard. The frame has
+  `allowfullscreen` and `allow="clipboard-write *"`, without which the browser refuses a page's full-screen control and
+  "Copy" button (`click-browser.test.mjs`). Both need the user's press in the page; reading the clipboard is not given.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source

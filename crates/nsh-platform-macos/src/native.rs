@@ -64,13 +64,15 @@ use nsh_core::{
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::{Access, App, EngineControl};
-use nsh_platform_apple::web_download;
+use nsh_platform_apple::{web_download, web_frame};
 use objc2::{
     DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
 };
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
+use objc2_app_kit::{
+    NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSTextView, NSView, NSWindow,
+};
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue,
@@ -424,6 +426,63 @@ struct Waiting {
     /// Tells this wait from a later one of a node with the same id.
     serial: u64,
     sent: Vec<Sent>,
+    /// `focus()` on a web view whose page is not there yet.
+    focus: Option<WaitingFocus>,
+}
+
+/// A `focus()` that waits for the `WKWebView` it goes to.
+struct WaitingFocus {
+    /// The view scrolls into view (`Command::Focus`).
+    reveal: bool,
+    /// The window the view was in, and what had its keyboard, when it was
+    /// asked for.
+    window: objc2::rc::Weak<NSWindow>,
+    from: objc2::rc::Weak<NSResponder>,
+}
+
+/// What has the keyboard focus of `window`: its first responder, or the
+/// field its field editor edits (the fields of a window share one).
+fn keyboard_owner(window: &NSWindow) -> Option<Retained<NSResponder>> {
+    let responder = crate::popup::focus_window(window).firstResponder()?;
+    let field = responder
+        .downcast_ref::<NSTextView>()
+        .filter(|editor| editor.isFieldEditor())
+        .and_then(|editor| editor.delegate())
+        .and_then(|field| field.downcast::<NSResponder>().ok());
+    Some(field.unwrap_or(responder))
+}
+
+impl WaitingFocus {
+    fn new(view: &NshView, reveal: bool) -> Self {
+        let window = view.key_window();
+        let owner = window.as_deref().and_then(keyboard_owner);
+        WaitingFocus {
+            reveal,
+            window: window
+                .as_ref()
+                .map_or_else(Default::default, objc2::rc::Weak::from_retained),
+            from: owner
+                .as_ref()
+                .map_or_else(Default::default, objc2::rc::Weak::from_retained),
+        }
+    }
+
+    /// Whether no other view took the keyboard meanwhile (the user clicked
+    /// a field and types): the page then leaves it there.
+    fn stands(&self, surface: &Surface, view: &NshView) -> bool {
+        let Some(window) = view.key_window() else {
+            return false;
+        };
+        let Some(now) = keyboard_owner(&window) else {
+            return true;
+        };
+        // The window itself or its root has it when no view does.
+        now.downcast_ref::<NSWindow>().is_some()
+            || now
+                .downcast_ref::<NSView>()
+                .is_some_and(|v| v == crate::input::root_in(surface, &window).ns())
+            || self.from.load().is_some_and(|from| from == now)
+    }
 }
 
 /// One thing a waiting video or web view was sent.
@@ -454,6 +513,7 @@ fn start_later(surface: &Rc<Surface>, view: &NshView) {
         Waiting {
             serial,
             sent: Vec::new(),
+            focus: None,
         },
     );
     let (id, weak) = (view.id(), objc2::rc::Weak::new(&**view));
@@ -489,18 +549,23 @@ fn start_later(surface: &Rc<Surface>, view: &NshView) {
         if step {
             return later;
         }
-        let sent = surface
+        let (sent, focus) = surface
             .native
             .waiting
             .borrow_mut()
             .remove(&id)
-            .map(|w| w.sent)
+            .map(|w| (w.sent, w.focus))
             .unwrap_or_default();
         for sent in sent {
             match sent {
                 Sent::Props(p) => apply_props(surface, &view, &p),
                 Sent::Command(c) => apply_command(surface, &view, &c),
             }
+        }
+        if let Some(focus) = focus
+            && focus.stands(surface, &view)
+        {
+            focus_page(surface, &view, focus.reveal);
         }
         Next::Done
     });
@@ -923,10 +988,59 @@ pub(crate) fn component_props(
 /// A command for a web view, video or component.
 pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
     if let Some(waiting) = surface.native.waiting.borrow_mut().get_mut(&view.id()) {
-        waiting.sent.push(Sent::Command(command.clone()));
+        match command {
+            Command::Focus | Command::FocusInPlace => {
+                waiting.focus = Some(WaitingFocus::new(view, matches!(command, Command::Focus)));
+            }
+            _ => waiting.sent.push(Sent::Command(command.clone())),
+        }
         return;
     }
     apply_command(surface, view, command);
+}
+
+/// `command`, a `focus()` or `blur()` on `view` (node `id`), ends the
+/// `focus()` calls before it that still wait for their page: a `focus()`
+/// those in its window, a `blur()` its own, the root's
+/// (`dismiss_keyboard`) all.
+pub(crate) fn end_waiting_focus(
+    surface: &Surface,
+    id: NodeId,
+    view: Option<&NshView>,
+    command: &Command,
+) {
+    let mut waiting = surface.native.waiting.borrow_mut();
+    let mut asked = waiting
+        .iter_mut()
+        .filter(|(_, w)| w.focus.is_some())
+        .peekable();
+    if asked.peek().is_none() {
+        return;
+    }
+    let window = view.and_then(NshView::key_window);
+    for (at, w) in asked {
+        let ends = match command {
+            Command::Blur => id == nsh_core::ROOT_ID || *at == id,
+            _ => w.focus.as_ref().and_then(|f| f.window.load()) == window,
+        };
+        if ends {
+            w.focus = None;
+        }
+    }
+}
+
+/// `focus()` on a web view ([`crate::input::focus_page`]); without WebKit
+/// there is no page to take it.
+fn focus_page(surface: &Rc<Surface>, view: &NshView, reveal: bool) {
+    // The hosts are not borrowed while the first responder moves.
+    let web = match surface.native.hosts.borrow().get(&view.id()) {
+        Some(Host::Web(web)) => web.web.clone(),
+        _ => None,
+    };
+    if let Some(web) = web {
+        // SAFETY: a WKWebView is an NSView.
+        crate::input::focus_page(surface, view, unsafe { as_view(&web) }, reveal);
+    }
 }
 
 /// Carries out `command` on the control of `view`.
@@ -943,6 +1057,8 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
                 put_component(surface, view.id(), component);
             }
         }
+        Command::Focus => focus_page(surface, view, true),
+        Command::FocusInPlace => focus_page(surface, view, false),
         Command::SendInput(input) => {
             let web = match surface.native.hosts.borrow().get(&view.id()) {
                 Some(Host::Web(web)) => web.web.clone(),
@@ -1288,8 +1404,9 @@ pub(crate) fn component_animated(
 
 // --- Keyboard focus -----------------------------------------------------------------
 
-/// The component that has NSH's keyboard focus: its view is the first
-/// responder, or a view in it is (`handed`).
+/// The component, or the `focusable` web view ([`hand_to_page`]), that has
+/// NSH's keyboard focus: its view is the first responder, or a view in it
+/// is (`handed`).
 struct Focused {
     surface: u64,
     id: NodeId,
@@ -1320,7 +1437,24 @@ pub(crate) fn moving_focus<R>(direction: FocusDirection, f: impl FnOnce() -> R) 
 /// Whether `view` resigns the first responder to a view of its component
 /// ([`NativeComponent::focus`]): it keeps NSH's focus.
 pub(crate) fn handing_in(view: &NshView) -> bool {
-    HANDING_IN.get() == Some(view.id()) && view.kind() == ViewKind::Native
+    HANDING_IN.get() == Some(view.id())
+        && matches!(view.kind(), ViewKind::Native | ViewKind::WebView)
+}
+
+/// The keyboard moves from `view`, a `focusable` web view with NSH's focus,
+/// to its page (`page`, in `window`): the view keeps the focus and reports
+/// its blur once the keyboard leaves the page ([`focus_moved`]), as a
+/// component's view does.
+pub(crate) fn hand_to_page(surface: &Surface, view: &NshView, window: &NSWindow, page: &NSView) {
+    FOCUSED.set(Some(Focused {
+        surface: surface.key(),
+        id: view.id(),
+        view: Retained::from(view.ns()),
+        handed: true,
+    }));
+    let was = HANDING_IN.replace(Some(view.id()));
+    crate::popup::make_first_responder(window, Some(page));
+    HANDING_IN.set(was);
 }
 
 /// Whether `view` holds NSH's keyboard focus through its component's own
@@ -2165,7 +2299,8 @@ fn report(player: &AnyObject, emitter: &Emitter, status: &Status) {
     }
 }
 
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`.
+/// Lets pages talk to the app: `window.nsh.postMessage(data)`. Only the page
+/// itself, not its frames ([`web_frame::posted_by_page`]).
 const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.webkit.messageHandlers.nsh.postMessage(String(data)); } };";
 
 /// Ivars of [`WebHandler`].
@@ -2211,6 +2346,9 @@ define_class!(
     impl WebHandler {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn did_receive_message(&self, _controller: &AnyObject, message: &AnyObject) {
+            if !web_frame::posted_by_page(message) {
+                return;
+            }
             // SAFETY: `body` of a WKScriptMessage.
             let body: Option<Retained<AnyObject>> = unsafe { msg_send![message, body] };
             let data = body.map(|b| describe(&b)).unwrap_or_default();
@@ -2282,13 +2420,15 @@ define_class!(
         }
 
         /// The page's `getUserMedia` gets what the app's `webview.media`
-        /// capability grants; the system still asks the user.
+        /// capability grants, and so do its frames the web view may show;
+        /// the system still asks the user. WebKit's origin is the page's,
+        /// also when a frame asks.
         #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
         fn media_capture(
             &self,
             _web: &AnyObject,
-            _origin: &AnyObject,
-            _frame: &AnyObject,
+            page: &AnyObject,
+            frame: &AnyObject,
             kind: isize,
             decide: &block2::Block<dyn Fn(isize)>,
         ) {
@@ -2305,6 +2445,17 @@ define_class!(
             if !granted {
                 log::warn!(target: "js", "web view media capture is not granted: add it to capabilities.webview.media");
             }
+            let limits = &self.ivars().limits;
+            let granted = granted
+                && web_frame::may_capture(page, frame, |origin| {
+                    access.is_some_and(|a| {
+                        a.allows_webview_in(
+                            origin,
+                            limits.origin.borrow().as_ref(),
+                            limits.navigation.borrow().as_ref(),
+                        )
+                    })
+                });
             // WKPermissionDecisionGrant = 1, Deny = 2.
             decide.call((if granted { 1 } else { 2 },));
         }

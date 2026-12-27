@@ -254,6 +254,7 @@ export default function BaseEditor() {
             completer.presentCompletions(e.id, [
               { label: "print", kind: "function", detail: "(value)" },
               { label: "println" },
+              { label: "mapType", kind: "snippet", insertText: "${1|Map<K\\, V> \\| null,string|}" },
               {
                 label: "private",
                 additionalTextEdits: e.trigger === "character" ? [{

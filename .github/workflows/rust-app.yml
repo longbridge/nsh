@@ -361,6 +361,8 @@ jobs:
           ./target/debug/nsh test crates/nsh-platform-web/tests/selection --target web
           # One Escape in a dialog's field closes the dialog.
           ./target/debug/nsh test crates/nsh-platform-web/tests/dialog-escape --target web
+          # focus() on a web view gives its page the keyboard.
+          ./target/debug/nsh test crates/nsh-platform-web/tests/web-focus --target web
           ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-viewport --target web
           # A shader transition reads the clock as it mounts.
           ./target/debug/nsh test crates/nsh-platform-web/tests/shader-transition --target web

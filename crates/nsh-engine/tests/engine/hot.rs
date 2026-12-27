@@ -1296,8 +1296,15 @@ fn hot_updates_of_one_turn_keep_the_focus() {
     let first = form.patch(&[("one", "two")]);
     let second = form.patch(&[("one", "three")]);
     let control = form.engine.control();
+    // The engine waits in the callback until both are queued, else it may
+    // take the first in a turn of its own.
+    let (queued, wait) = crossbeam_channel::bounded::<()>(0);
+    control.advance_clock(Duration::ZERO, move || {
+        let _ = wait.recv();
+    });
     control.hot_update(first);
     control.hot_update(second);
+    drop(queued);
     let items = form.items();
     let focused: Vec<_> = commands(&items)
         .into_iter()

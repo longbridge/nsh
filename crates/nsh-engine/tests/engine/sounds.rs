@@ -12,10 +12,13 @@ use nsh_engine::{Engine, Environment};
 
 use crate::{ChannelSink, components::app_config};
 
+/// The sounds loaded, by id and name, and what was asked of them.
+type Heard = (Vec<(u32, char)>, Vec<String>);
+
 /// Decodes anything as a second of sound, and records what it is asked of
 /// which sound (`play a`: the last byte of the sound's file).
 #[derive(Default)]
-struct Speaker(Mutex<(Vec<(u32, char)>, Vec<String>)>);
+struct Speaker(Mutex<Heard>);
 
 impl Speaker {
     fn log(&self) -> Vec<String> {

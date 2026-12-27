@@ -2939,3 +2939,23 @@ fn lazy_web_globals_survive_overridden_promise_and_array_values() {
         );
     }
 }
+
+#[test]
+fn intl_constructors_run_without_new() {
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        const same = (a, b) => { if (a !== b) throw new Error(`${a} is not ${b}`); };
+        same(Intl.NumberFormat("en").format(1234.5), "1,234.5");
+        same(Intl.DateTimeFormat("en", { timeZone: "UTC" }).format(0), "1/1/1970");
+        same(Intl.Collator("en").compare("a", "b"), -1);
+        same(Intl.NumberFormat("en") instanceof Intl.NumberFormat, true);
+        for (const name of ["ListFormat", "RelativeTimeFormat"]) {
+            let thrown;
+            try { Intl[name]("en"); } catch (e) { thrown = e; }
+            same(thrown instanceof TypeError, true);
+        }
+    "#,
+    )
+    .unwrap();
+}

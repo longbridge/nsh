@@ -946,7 +946,7 @@ test("input autofill hints are set, changed and cleared on both field kinds", ()
   }
 });
 
-test("input autoCorrect sets spellcheck and the autocorrect attribute on both field kinds", () => {
+test("input spellCheck controls spellcheck while autoCorrect controls the autocorrect attribute on both field kinds", () => {
   const { player } = fakePlayer();
   const attrs = new Map();
   const field = {
@@ -960,12 +960,18 @@ test("input autoCorrect sets spellcheck and the autocorrect attribute on both fi
   for (const multiline of [false, true]) {
     field.tagName = multiline ? "TEXTAREA" : "INPUT";
     for (const autoCorrect of [true, false, true]) {
-      player.op_in(["in", 1, { multiline, autoCorrect }, null]);
+      player.op_in(["in", 1, { multiline, autoCorrect, spellCheck: autoCorrect }, null]);
       assert.equal(field.spellcheck, autoCorrect);
       assert.equal(attrs.get("autocorrect"), autoCorrect ? "on" : "off");
     }
+    player.op_in(["in", 1, { multiline, autoCorrect: false, spellCheck: true }, null]);
+    assert.equal(field.spellcheck, true);
+    assert.equal(attrs.get("autocorrect"), "off");
+    player.op_in(["in", 1, { multiline, autoCorrect: true, spellCheck: false }, null]);
+    assert.equal(field.spellcheck, false);
+    assert.equal(attrs.get("autocorrect"), "on");
     // A password shown as plain text is never corrected, whatever autoCorrect says.
-    player.op_in(["in", 1, { multiline, autoCorrect: true, autoComplete: "current-password" }, null]);
+    player.op_in(["in", 1, { multiline, autoCorrect: true, spellCheck: false, autoComplete: "current-password" }, null]);
     assert.equal(field.spellcheck, false);
     assert.equal(attrs.get("autocorrect"), "off");
   }
@@ -1676,7 +1682,10 @@ test("stopping a player releases GPU canvases and ignores queued observer callba
   const { player } = fakePlayer();
   const el = { _id: 2, insertBefore() {} };
   player.views = new Map([[2, el]]);
+  let requests = 0;
+  player.wasm.nsh_feature_gpu = () => { requests++; };
   player.op_gpu(["gpu", 2, true]);
+  assert.equal(requests, 1);
   player.stop();
   player.stop();
   assert.equal(removed, 1);
@@ -4917,6 +4926,31 @@ function withCanvases(f) {
     globalThis.document = document;
   }
 }
+
+test("one failed GPU load notifies the runtime once and a replacement renderer can retry", async (t) => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { gpu: {} } });
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, "navigator", saved);
+    else delete globalThis.navigator;
+  });
+  t.mock.method(console, "warn", () => {});
+  const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
+  player.options = { sides: { nsh_feature_gpu: { url: "gpu.wasm", gate: "g" } } };
+  let failures = 0;
+  player.wasm = { nsh_gpu_load_failed() { failures++; } };
+  const canvas = {};
+  player.views = new Map([[2, { _gpuCanvas: canvas }], [3, { _gpuCanvas: {} }]]);
+  player.op_gpu(["gpu", 2, true]);
+  player.op_gpu(["gpu", 3, true]);
+  await assert.rejects(player.sideLoads.get("nsh_feature_gpu"), /HTTP 503/);
+  assert.equal(failures, 1);
+  player.op_gpu(["gpu", 2, true]);
+  await player.sideLoads.get("nsh_feature_gpu");
+  assert.deepEqual(compiled, ["gpu.wasm", "gpu.wasm"]);
+  assert.deepEqual(gates, ["g"]);
+  assert.equal(player.view(2)._gpuCanvas, canvas);
+});
 
 test("two players can mount GPU canvases with the same view id", (t) => {
   const { document, ResizeObserver } = globalThis;
@@ -12125,6 +12159,60 @@ test("focus() on a link of text focuses its stop", () => {
   }
   assert.deepEqual(focused, [[10, { focusVisible: true, preventScroll: true }, true]]);
   assert.equal(player.linkFocusCall, false);
+});
+
+test("focus() on a web view focuses its page, unless it is kept out or disabled", () => {
+  const { player } = fakePlayer();
+  const focused = [];
+  const web = (id, props = null, parentElement = null) => ({
+    _id: id,
+    _props: props,
+    tabIndex: -1,
+    parentElement,
+    _frameEl: { focus(options) { focused.push([id, options]); } },
+  });
+  const later = Object.assign(web(5), { isConnected: false });
+  const all = [web(2), web(3, { focusable: false }), web(4, null, { _props: { disabled: true } }), later];
+  player.root = {};
+  player.views = new Map(all.map((el) => [el._id, el]));
+  for (const { _id } of all) player.op_cmd(["cmd", _id, "focus"]);
+  assert.deepEqual(focused, [[2, { preventScroll: true }]]);
+  assert.equal(player.pressFocus, all[0]._frameEl);
+  // One not in the page yet takes it once the batch has put it there.
+  assert.deepEqual([...player.focusing], [later]);
+});
+
+test("a web view's page takes the focus its frame got before it loaded, once, and only while the frame has it", () => {
+  const { player } = fakePlayer();
+  const savedDocument = globalThis.document;
+  const calls = [];
+  const frame = {
+    getAttribute: () => "https://b.test/",
+    hasAttribute: () => false,
+    focus() { calls.push("focus"); globalThis.document.activeElement = frame; },
+    blur() { calls.push("blur"); globalThis.document.activeElement = null; },
+  };
+  globalThis.document = { activeElement: null };
+  try {
+    const el = { _id: 2, _events: new Set(), tabIndex: -1, _frameEl: frame };
+    player.focusPressable(el);
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), ["focus", "blur", "focus"]);
+    // A navigation of the page's own keeps what the page focused.
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), []);
+    // Another page replaces the one with the keyboard.
+    player.webLoading(el);
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), ["blur", "focus"]);
+    // The app took the focus back while the page loaded.
+    player.webLoading(el);
+    globalThis.document.activeElement = null;
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), []);
+  } finally {
+    globalThis.document = savedDocument;
+  }
 });
 
 test("a link of text is an a for web pages, paths of the site, mail and phone", () => {

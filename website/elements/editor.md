@@ -270,6 +270,9 @@ and previous match, wrapping around; `replace(text)` replaces the current match 
 `replaceAll(text)` replaces every match as one edit and returns `{ count }`, how many. A regular expression's replacement refers to
 its groups as `$1` and `${name}`.
 
+To add a suffix one line at a time, search for `$` with `regex: true`. Once the caret is at a line end,
+`replace("!")` appends `!` and moves the caret to the end of the next line.
+
 `inSelection` finds only inside what was selected when it turned on (the carets' lines when nothing was): the scope
 stays while it stays on, through edits, as the selection moves from match to match. `findWithSelection` (`cmd+e` on
 macOS) reports the selected text, or the word at the caret, with `onFindWithSelection`, for the find bar to take as
@@ -697,8 +700,10 @@ it near the bottom of the window):
   you type and cancels acceptance if you edit inside an extra replacement.
 - An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
   `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
-  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes. A nested placeholder inserts its
-  default text. The first placeholder is selected, Tab and Shift+Tab walk the stops, and placeholders with the same
+  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes.
+  Within a choice, use `\,` for a literal comma and `\|` for a literal pipe. In TypeScript, for example,
+  `insertText: "${1|a\\,b,c|}"` inserts `a,b`. A nested placeholder inserts its default text.
+  The first placeholder is selected, Tab and Shift+Tab walk the stops, and placeholders with the same
   number are selected and edited together. `$0` (else the snippet's end) is last; Escape or an edit outside the
   placeholders ends the walk. Only `"snippet"` items are expanded; another item inserts its text as it is.
 - The list closes as the caret leaves the word, on a space or other punctuation, when the editor loses the focus and

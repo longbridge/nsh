@@ -19,6 +19,7 @@ use nsh_core::{
     canvas::FillRule,
     element::{PropEnum, Spring},
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
+    platform::Os,
     shader::ShaderLayer,
 };
 use rustc_hash::FxHashMap;
@@ -1218,7 +1219,7 @@ fn input_json(c: &InputConfig) -> String {
     let mut s = String::from("{");
     let _ = write!(
         s,
-        "\"placeholder\":{},\"secure\":{},\"keyboard\":{},\"returnKey\":{},\"multiline\":{},\"editable\":{},\"submit\":{},\"autoFocus\":{},\"autoCapitalize\":{},\"autoCorrect\":{},\"placeholderColor\":{}",
+        "\"placeholder\":{},\"secure\":{},\"keyboard\":{},\"returnKey\":{},\"multiline\":{},\"editable\":{},\"submit\":{},\"autoFocus\":{},\"autoCapitalize\":{},\"autoCorrect\":{},\"spellCheck\":{},\"placeholderColor\":{}",
         json_str(&c.placeholder),
         c.secure,
         json_str(enum_name(&c.keyboard)),
@@ -1229,6 +1230,7 @@ fn input_json(c: &InputConfig) -> String {
         c.auto_focus,
         json_str(enum_name(&c.auto_capitalize)),
         c.auto_correct,
+        c.checks_spelling(Os::Web),
         c.placeholder_color.is_some(),
     );
     if let Some(m) = c.max_length {
@@ -2827,6 +2829,21 @@ mod tests {
         config.style.color = Color(0);
         let css = field_css(&config);
         assert!(css.contains("opacity:0;overflow:hidden;"), "{css}");
+    }
+
+    #[test]
+    fn input_spelling_is_resolved_for_the_dom() {
+        let mut config = InputConfig::default();
+        config.auto_correct = false;
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
+        config.spell_check = Some(true);
+        assert!(input_json(&config).contains("\"spellCheck\":true"));
+        config.auto_correct = true;
+        config.spell_check = Some(false);
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
+        config.spell_check = Some(true);
+        config.auto_fill = nsh_core::AutoFill::Password;
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
     }
 
     /// A field's `selectionColor` is its `::selection`'s background, by
