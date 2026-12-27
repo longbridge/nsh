@@ -75,7 +75,8 @@ fn header(bytes: &[u8]) -> Option<(Stated, Orientation)> {
     Some((size, orientation))
 }
 
-/// Skip chunk payloads by length, including any image data before eXIf.
+/// Skip chunk payloads by length up to the image data. The decoder reads no
+/// eXIf after it either.
 fn png_orientation(bytes: &[u8]) -> Option<Orientation> {
     let mut chunks = bytes.get(33..)?; // signature and IHDR
     loop {
@@ -83,7 +84,7 @@ fn png_orientation(bytes: &[u8]) -> Option<Orientation> {
         let data = chunks.get(8..)?;
         match &chunks[4..8] {
             b"eXIf" => return Orientation::from_exif_chunk(data.get(..len)?),
-            b"IEND" => return None,
+            b"IDAT" | b"IEND" => return None,
             _ => chunks = data.get(len..)?.get(4..)?, // CRC
         }
     }

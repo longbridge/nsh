@@ -2372,6 +2372,15 @@ mod tests {
         let picture = decoded(&png, 0).unwrap();
         assert_eq!(picture.natural, Natural::Pixels(2, 3));
         assert_eq!((picture.texture.width(), picture.texture.height()), (2, 3));
+
+        // The header read stops at the image data, as the decoder does for
+        // eXIf, so the size and the pixels agree when the chunk comes last.
+        let at = |name: &[u8]| png.windows(4).position(|w| w == name).unwrap() - 4;
+        let (exif, data, end) = (at(b"eXIf"), at(b"IDAT"), at(b"IEND"));
+        assert!(exif < data);
+        let late = [&png[..exif], &png[data..end], &png[exif..data], &png[end..]].concat();
+        assert_eq!(info_size(&late), Some(Natural::Pixels(3, 2)));
+        assert_eq!(decoded(&late, 0).unwrap().natural, Natural::Pixels(3, 2));
     }
 
     #[test]
