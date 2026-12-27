@@ -672,6 +672,24 @@ pub(crate) fn draws_outside(style: &ViewStyle) -> bool {
             .is_some_and(|e| e.box_shadows.iter().any(|s| !s.inset && s.is_visible()))
 }
 
+/// Whether plain layers draw all that `s` asks for ([`Visual::dress`],
+/// [`Visual::dress_whole`]): no Core Image filter, which only a view turns on for
+/// its layer, nor glass or a material, which are views.
+pub(crate) fn layers_draw(s: &ViewState) -> bool {
+    let style = s.style();
+    style.glass_effect == GlassEffect::None
+        && style.macos_backdrop.is_none()
+        && style.effects.as_deref().is_none_or(|e| {
+            !e.background_clip_text
+                && e.backdrop_filters.is_empty()
+                && nsh_core::blur_radius(&e.filters) <= Points::ZERO
+                && !brightness_matrix(
+                    layer_brightness(style, crate::decor::Kind::View),
+                    opaque_background(s.background(), style, false),
+                )
+        })
+}
+
 /// Whether `style` has a visible outer box shadow.
 pub(crate) fn has_outer_shadow(style: &ViewStyle) -> bool {
     style
@@ -825,43 +843,10 @@ impl Visual {
         let style = state.style();
         let text = kind == crate::decor::Kind::Text;
         let effects = style.effects.as_deref();
-        // `backgroundClip: "text"`: the gradients paint inside the text's
-        // glyphs (`text::paint`), not over the box.
-        let box_gradients = !text && !effects.is_some_and(|e| e.background_clip_text);
         self.set_foreground_blur(Some(view), layer, style, kind);
-        let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
-        let outer: Vec<&BoxShadow> = shadows
-            .iter()
-            .filter(|s| !s.inset && s.is_visible())
-            .collect();
-        let inner: Vec<&BoxShadow> = shadows
-            .iter()
-            .filter(|s| s.inset && s.is_visible())
-            .collect();
-        // An opaque fill or gradient (both above the shadows) hides the box.
-        // (Text views draw no gradient layers.)
-        let covered = filled
-            || box_gradients
-                && effects.is_some_and(|e| {
-                    e.background_images
-                        .iter()
-                        .any(|g| g.stops.iter().all(|s| s.color.0 & 0xff == 0xff))
-                });
-        self.set_shadows(layer, &outer, local, radii, covered);
-        // Text draws in the layer's own contents, below every sublayer:
-        // effects inside the box would cover it.
-        let inner: &[&BoxShadow] = if text { &[] } else { &inner };
-        let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
         let glass_layer = view.glass_layer();
         let paint = glass_layer.as_deref().unwrap_or(layer);
-        self.set_insets(paint, inner, local, radii, border);
-        let gradients = if box_gradients {
-            effects.map_or(&[][..], |e| &e.background_images[..])
-        } else {
-            &[][..]
-        };
-        self.set_gradients(paint, gradients, local, radii);
-        self.set_outline(layer, style, local, radii);
+        self.dress(layer, paint, style, local, radii, filled, text);
         let brightness = layer_brightness(style, kind);
         // AppKit applies a layer's Core Image filters only when its view
         // asks it to, before they are attached; a view that never had
@@ -997,6 +982,99 @@ impl Visual {
             // SAFETY: the layer owns the mask, which has no superlayer of
             // its own (or none).
             unsafe { layer.setMask(top) };
+        }
+    }
+
+    /// Draws the shadows, gradients and outline of `style` in `layer`, what
+    /// is inside the box in `paint`; all that is drawn of a leaf's box
+    /// ([`crate::decor::BoxSides::dress`]), which is both.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dress(
+        &mut self,
+        layer: &CALayer,
+        paint: &CALayer,
+        style: &ViewStyle,
+        local: CGRect,
+        radii: CornerRadii,
+        filled: bool,
+        text: bool,
+    ) {
+        let effects = style.effects.as_deref();
+        // `backgroundClip: "text"`: the gradients paint inside the text's
+        // glyphs (`text::paint`), not over the box.
+        let box_gradients = !text && !effects.is_some_and(|e| e.background_clip_text);
+        let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
+        let outer: Vec<&BoxShadow> = shadows
+            .iter()
+            .filter(|s| !s.inset && s.is_visible())
+            .collect();
+        let inner: Vec<&BoxShadow> = shadows
+            .iter()
+            .filter(|s| s.inset && s.is_visible())
+            .collect();
+        // An opaque fill or gradient (both above the shadows) hides the box.
+        // (Text views draw no gradient layers.)
+        let covered = filled
+            || box_gradients
+                && effects.is_some_and(|e| {
+                    e.background_images
+                        .iter()
+                        .any(|g| g.stops.iter().all(|s| s.color.0 & 0xff == 0xff))
+                });
+        self.set_shadows(layer, &outer, local, radii, covered);
+        // Text draws in the layer's own contents, below every sublayer:
+        // effects inside the box would cover it.
+        let inner: &[&BoxShadow] = if text { &[] } else { &inner };
+        let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
+        self.set_insets(paint, inner, local, radii, border);
+        let gradients = if box_gradients {
+            effects.map_or(&[][..], |e| &e.background_images[..])
+        } else {
+            &[][..]
+        };
+        self.set_gradients(paint, gradients, local, radii);
+        self.set_outline(layer, style, local, radii);
+    }
+
+    /// Draws what covers all of `layer`, a leaf's box: the veil of a
+    /// `brightness()` below 1, the clip path and the mask.
+    pub(crate) fn dress_whole(
+        &mut self,
+        layer: &CALayer,
+        style: &ViewStyle,
+        local: CGRect,
+        radii: CornerRadii,
+        opaque: bool,
+    ) {
+        let brightness = layer_brightness(style, crate::decor::Kind::View);
+        self.set_veil(layer, brightness, opaque, local, radii);
+        let masks = style.effects.as_deref();
+        self.set_masks(
+            layer,
+            masks.map_or(&[][..], |e| &e.mask_images[..]),
+            style.clip_path(),
+            local,
+            None,
+        );
+    }
+
+    /// Takes what [`Self::dress`] and [`Self::dress_whole`] drew out of `layer`.
+    pub(crate) fn undress(&mut self, layer: &CALayer) {
+        self.set_masks(layer, &[], None, CGRect::ZERO, None);
+        if let Some(veil) = self.veil.take() {
+            veil.removeFromSuperlayer();
+        }
+        if let Some((holder, _)) = self.shadows.take() {
+            holder.removeFromSuperlayer();
+        }
+        if let Some((holder, _)) = self.insets.take() {
+            holder.removeFromSuperlayer();
+        }
+        for gradient in self.gradients.drain(..) {
+            gradient.removeFromSuperlayer();
+        }
+        if let Some(outline) = self.outline.take() {
+            outline.removeFromSuperlayer();
         }
     }
 

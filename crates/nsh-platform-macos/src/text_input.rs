@@ -1365,7 +1365,7 @@ impl KeyLoop {
 
 /// The last view before the overlay in the app's tree can be just a
 /// layer (often the trigger's text). Its parent is in the key view loop.
-fn tab_predecessor(surface: &Surface, overlay: &NshView) -> Option<Retained<NSView>> {
+pub(crate) fn tab_predecessor(surface: &Surface, overlay: &NshView) -> Option<Retained<NSView>> {
     let id = overlay.state().props().tab_after?;
     let mut view = surface.mounter.try_borrow().ok()?.views.get(&id)?.clone();
     while view.is_leaf_layer() {
@@ -1401,6 +1401,8 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         return false;
     };
     let scope = crate::navigation::focus_scope(surface);
+    // Before the loop, as it can make views.
+    let leaves = crate::leaf_stops::LeafStops::new(surface, &scope, leave.then_some(from));
     let order = KeyLoop::new(surface, &window);
     // An editor whose pad is raised above transformed views (`place_pad`)
     // sits in the loop beside the highest of them, away from its input:
@@ -1419,6 +1421,17 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         let Some(next) = order.next(&at, backward) else {
             return false;
         };
+        // The loop goes through views: a row that is none becomes one now.
+        if let Some(row) = leaves.between(&at, &next, backward) {
+            if let Some(row) = row.settle()
+                && row.ns().canBecomeKeyView()
+            {
+                return crate::popup::make_first_responder(&window, Some(row.ns()));
+            }
+            if !row.is_leaf() {
+                return tab_walk(surface, from, backward, leave);
+            }
+        }
         // A raised field can come between its input and the end of the
         // panel. Pass over it until we return to the input's own place.
         if next == start {

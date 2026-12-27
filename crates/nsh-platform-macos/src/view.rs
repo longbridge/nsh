@@ -643,6 +643,8 @@ pub(crate) struct Ivars {
     stale: Cell<bool>,
     /// Its frame waits to be placed ([`crate::mount::Mounter`]'s `unplaced`).
     unplaced: Cell<bool>,
+    /// It waits for its view ([`NshView::settle_later`]).
+    unsettled: Cell<bool>,
     /// A subview that may not stay ours ([`stays_ours`]) can have come in
     /// since a scan of its subviews last found none ([`first_foreign`]).
     foreign: Cell<bool>,
@@ -738,6 +740,7 @@ impl Ivars {
             canvas_layers: RefCell::new(None),
             stale: Cell::new(false),
             unplaced: Cell::new(false),
+            unsettled: Cell::new(false),
             // Not known until a first scan.
             foreign: Cell::new(true),
             dropped_draw: Cell::new(false),
@@ -777,6 +780,7 @@ impl Ivars {
             canvas_layers,
             stale,
             unplaced,
+            unsettled,
             foreign,
             dropped_draw,
             rastered,
@@ -809,6 +813,7 @@ impl Ivars {
         self.canvas_layers.replace(canvas_layers.into_inner());
         self.stale.replace(stale.into_inner());
         self.unplaced.replace(unplaced.into_inner());
+        self.unsettled.replace(unsettled.into_inner());
         self.foreign.replace(foreign.into_inner());
         self.dropped_draw.replace(dropped_draw.into_inner());
         self.rastered.replace(rastered.into_inner());
@@ -1313,6 +1318,16 @@ define_class!(
             // view that is not opaque before it sees the press: nsh decides
             // (`windowDrag`, `crate::chrome`).
             false
+        }
+
+        /// VoiceOver or another client moves the focus to it.
+        #[unsafe(method(setAccessibilityFocused:))]
+        fn set_accessibility_focused(&self, focused: bool) {
+            if focused {
+                crate::leaf_stops::settle(&NshView(self.retain()));
+            }
+            // SAFETY: NSView's own setter, with its argument.
+            let _: () = unsafe { msg_send![super(self), setAccessibilityFocused: focused] };
         }
 
         #[unsafe(method(acceptsFirstResponder))]
@@ -2480,8 +2495,9 @@ impl ViewObj {
             parent = superview(&view);
         }
         // A view of an overlay shown in a panel of its own
-        // ([`crate::popup`]): its root view is its logical ancestor.
-        if crate::popup::any_open() {
+        // ([`crate::popup`]), or a leaf (#2066): its root view is its logical
+        // ancestor.
+        if self.ivars().leaf_of.get() != 0 || crate::popup::any_open() {
             let mut parent = NshView::from_ns(self).and_then(|v| v.parent_view());
             while let Some(view) = parent {
                 if let Some(surface) = of(&view.0) {
@@ -3238,6 +3254,9 @@ thread_local! {
     /// The scroll views to put in order once the changes being made are
     /// done ([`NshView::restack`]); `None` when none are awaited.
     static RESTACK: RefCell<Option<Vec<NshView>>> = const { RefCell::new(None) };
+    /// Rows of scroll views that got a style only their views can show since
+    /// they were mounted, out of sight ([`NshView::settle_later`]).
+    static UNSETTLED: RefCell<Vec<objc2::rc::Weak<ViewObj>>> = const { RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -3392,6 +3411,58 @@ thread_local! {
     /// theme would make a view of each at once, in the frame that starts
     /// their transitions.
     pub(crate) static ANIMATED_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
+}
+
+/// Gives those of the rows waiting for them their views that `shown` says are
+/// in sight, and lets go of those that need none any more.
+pub(crate) fn settle_shown(mut shown: impl FnMut(&NshView) -> bool) {
+    if UNSETTLED.with_borrow(Vec::is_empty) {
+        return;
+    }
+    let looks: Vec<NshView> = UNSETTLED.with_borrow_mut(|views| {
+        views
+            .extract_if(.., |view| {
+                let Some(view) = view.load().map(NshView) else {
+                    return true;
+                };
+                // Not one made anew for another node.
+                let waits = view.ivars().unsettled.get()
+                    && view.is_leaf_layer()
+                    && !view.drawn_as_leaf(&view.state());
+                !waits || shown(&view)
+            })
+            .filter_map(|view| view.load().map(NshView))
+            .collect()
+    });
+    if !looks.is_empty() {
+        crate::surface::quiet(|| settle(looks));
+    }
+}
+
+/// Makes those of `views` views that are leaves still and that only their
+/// views can show, those of one scroll view together.
+fn settle(views: Vec<NshView>) {
+    let mut by_parent: Vec<(NshView, Vec<NshView>)> = Vec::new();
+    for view in views {
+        view.set_unsettled(false);
+        let Some(parent) = view.parent_view() else {
+            continue;
+        };
+        if !view.is_leaf_layer() || view.drawn_as_leaf(&view.state()) {
+            continue;
+        }
+        if parent.kind() != ViewKind::Scroll {
+            view.unleaf(&parent);
+            continue;
+        }
+        match by_parent.last_mut() {
+            Some((last, rows)) if *last == parent => rows.push(view),
+            _ => by_parent.push((parent, vec![view])),
+        }
+    }
+    for (parent, rows) in by_parent {
+        parent.leaves_of_scroll_to_views(&rows);
+    }
 }
 
 /// Makes `view` layer-backed with the policies every view of ours uses.
@@ -3927,6 +3998,13 @@ impl NshView {
     /// ([`crate::mount::Mounter::draw_when_shown`]).
     pub(crate) fn is_stale(&self) -> bool {
         self.ivars().stale.get()
+    }
+
+    /// Marks whether it waits for its view ([`Self::settle_later`]).
+    fn set_unsettled(&self, unsettled: bool) {
+        if self.ivars().unsettled.replace(unsettled) != unsettled {
+            self.adjust_waiting(1, unsettled);
+        }
     }
 
     /// Marks whether its frame waits to be placed; true if that changed.
@@ -4942,7 +5020,7 @@ impl NshView {
     }
 
     /// Where its frame puts it, with its parent's mirroring and its shift.
-    fn placed_rect(&self) -> NSRect {
+    pub(crate) fn placed_rect(&self) -> NSRect {
         let mirror = self.parent_view().and_then(|p| {
             let s = p.state();
             s.scroll
@@ -5107,22 +5185,22 @@ impl NshView {
                 } else {
                     Default::default()
                 };
-                let old = self.ivars().box_paint.replace(paint);
-                if paint != old {
-                    paint.write(old, b);
-                }
                 let border = self
                     .is_leaf_layer()
                     .then(|| crate::decor::box_border(&s))
                     .flatten();
+                let dressed = self.is_leaf_layer() && crate::decor::is_dressed(s.style());
+                let mut paint = paint;
                 let mut sides = self.ivars().box_sides.borrow_mut();
-                if border.is_some() || sides.is_some() {
-                    sides.get_or_insert_with(Box::default).show(
-                        border,
-                        b,
-                        size.width as f32,
-                        size.height as f32,
-                    );
+                if border.is_some() || dressed || sides.is_some() {
+                    let (w, h) = (size.width as f32, size.height as f32);
+                    let sides = sides.get_or_insert_with(Box::default);
+                    sides.show(border, b, w, h);
+                    paint = sides.dress(&s, paint, b, w, h);
+                }
+                let old = self.ivars().box_paint.replace(paint);
+                if paint != old {
+                    paint.write(old, b);
                 }
             }
         }
@@ -5367,14 +5445,21 @@ impl NshView {
     /// view costs its own view, not one for each row around it.
     fn insert_in_scroll(&self, parent: &NshView, before: Option<&NshView>) {
         // One that was a view stays one: what made it one may come back.
-        // So does a sticky cell, which its pinning moves.
+        // So does a sticky cell, which its pinning moves. A leaf that moves
+        // stays one.
+        let moves = self.ivars().listed_in.get() == Retained::as_ptr(&parent.0) as usize;
+        let stays = || {
+            moves
+                && self.may_stay()
+                && (self.ivars().unsettled.get() || self.drawn_as_leaf(&self.state()))
+        };
         let leaf = parent.takes_leaves()
             && !self.ivars().backed.get()
             && !crate::scroll::is_sticky(parent, self.id())
             && !ANIMATED_IDS.with_borrow(|ids| ids.contains(&self.id()))
             && match self.kind() {
-                ViewKind::Text => self.leaf_eligible(),
-                ViewKind::View => self.box_ok(false),
+                ViewKind::Text => self.leaf_eligible() || stays(),
+                ViewKind::View => self.box_ok(false) || stays(),
                 _ => false,
             };
         if !leaf && parent.has_leaves() {
@@ -6408,6 +6493,64 @@ impl NshView {
         }
     }
 
+    /// Whether its layer in its parent's shows all of its decoration.
+    fn drawn_as_leaf(&self, s: &ViewState) -> bool {
+        match s.kind {
+            ViewKind::Text => crate::decor::bare(s),
+            _ => crate::decor::boxable_row(s),
+        }
+    }
+
+    /// Whether it is a row of a scroll view shown as a leaf, or a leaf in one.
+    pub(crate) fn in_leaf_row(&self) -> bool {
+        let mut at = self.clone();
+        while at.is_leaf_layer()
+            && let Some(parent) = at.parent_view()
+        {
+            if parent.kind() == ViewKind::Scroll {
+                return true;
+            }
+            at = parent;
+        }
+        false
+    }
+
+    /// Whether it has no hosted or child views, inputs or scroll view of its
+    /// own.
+    fn holds_nothing(&self, s: &ViewState) -> bool {
+        s.natives().is_empty()
+            && s.input_count == 0
+            && s.scroll.is_none()
+            && self.container().subviews().count() == 0
+    }
+
+    /// Whether this leaf of a scroll view, or in one, can stay a leaf with what
+    /// it got since it was mounted, but for its decoration: a name, a role
+    /// and the like or a `testID`, as its own view answers accessibility for
+    /// it like a table cell's; presses and states tracked for its style, as
+    /// leaves are picked too (Tab finds it by [`crate::leaf_stops`]).
+    fn may_stay(&self) -> bool {
+        let s = self.state();
+        s.props.as_deref().is_none_or(names_only)
+            && row_events(s.events)
+            && s.style().transition.is_none()
+            && s.style().animation.is_none()
+            && s.anim().background.is_none()
+            && s.anim().border_color.is_none()
+            && s.shader.is_none()
+            && s.gpu.is_none()
+            && self.holds_nothing(&s)
+    }
+
+    /// A leaf of a scroll view that its layer cannot show gets its view as it
+    /// comes in sight ([`settle_shown`]).
+    fn settle_later(&self) {
+        if !self.ivars().unsettled.get() {
+            self.set_unsettled(true);
+            UNSETTLED.with_borrow_mut(|views| views.push(objc2::rc::Weak::from_retained(&self.0)));
+        }
+    }
+
     /// Makes it (and its sibling leaves) views again once something needs
     /// it to be one: a listener, props or tracked states.
     pub(crate) fn settle_leaf(&self) {
@@ -6432,17 +6575,32 @@ impl NshView {
             }
             _ => false,
         };
-        if !ok {
-            // A cell, or a view in one, becomes a view alone (or with sibling
-            // non-Cell leaves when the parent is not cell-only, #2066).
-            if self.kind() == ViewKind::View {
-                return self.materialize_cell();
-            }
-            if parent.is_cell_leaf() {
-                parent.materialize_cell();
-            }
-            parent.materialize_leaf(self);
+        if ok {
+            return;
         }
+        if self.in_leaf_row() && self.may_stay() {
+            if self.state().events.contains(nsh_core::EventKind::Press) {
+                crate::leaf_stops::note();
+            }
+            if !self.drawn_as_leaf(&self.state()) {
+                self.settle_later();
+            }
+            return;
+        }
+        self.unleaf(&parent);
+    }
+
+    /// Makes this leaf of `parent` a view.
+    pub(crate) fn unleaf(&self, parent: &NshView) {
+        // A cell, or a view in one, becomes a view alone (or with sibling
+        // non-Cell leaves when the parent is not cell-only, #2066).
+        if self.kind() == ViewKind::View {
+            return self.materialize_cell();
+        }
+        if parent.is_cell_leaf() {
+            parent.materialize_cell();
+        }
+        parent.materialize_leaf(self);
     }
 
     /// Detaches parent bookkeeping without calling `removeFromSuperview` or
@@ -7089,6 +7247,30 @@ pub(crate) fn leaf_events(mut events: nsh_core::EventMask) -> bool {
     events.is_empty()
 }
 
+/// Whether `props` have nothing but accessibility and a `testID`.
+fn names_only(props: &nsh_core::ViewProps) -> bool {
+    // An alert and a live region are announced from their view.
+    let a = &props.accessibility;
+    let announced = a.role == nsh_core::AccessibilityRole::Alert
+        || a.live_region != nsh_core::LiveRegion::default();
+    *props == *ViewState::default_props()
+        || !announced && {
+            let mut props = props.clone();
+            props.accessibility = Default::default();
+            props.test_id = None;
+            props == *ViewState::default_props()
+        }
+}
+
+/// Whether a leaf of a scroll view hears all of `events`.
+fn row_events(mut events: nsh_core::EventMask) -> bool {
+    use nsh_core::EventKind as E;
+    for kind in [E::Press, E::LongPress, E::PressDown, E::PressUp] {
+        events.set(kind, false);
+    }
+    leaf_events(events)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7375,9 +7557,13 @@ mod tests {
             ]
         );
 
-        // One is tracked later: a view alone. Another moves, and stays a
-        // leaf; so does one that goes below a view.
+        // One is tracked later and stays a leaf; one that takes the focus is
+        // a view alone. Another moves, and stays a leaf; so does one that
+        // goes below a view.
         cell.state_mut().tracked = 1;
+        cell.settle_leaf();
+        assert!(cell.is_leaf_layer());
+        cell.state_mut().props_mut().focusable = Some(true);
         cell.settle_leaf();
         a.unparent();
         a.insert_before(&scroll, Some(&plain));
@@ -7589,5 +7775,230 @@ mod tests {
         assert!(rows.iter().all(|r| r.1 == (r.0 == 15)), "{rows:?}");
         let at = |id| rows.iter().position(|r| r.0 == id).unwrap();
         assert!(at(12) < at(13) && at(15) < at(12), "{rows:?}");
+    }
+
+    /// Rows that need more than a leaf's layer since they were mounted: one
+    /// with a name or a listener stays a leaf (this one until the keyboard
+    /// focus goes to it), one with a blur becomes a view as it comes in
+    /// sight. One change to all rows of a page makes no view in its batch.
+    #[test]
+    fn rows_of_a_scroll_view_stay_leaves_with_what_they_get_later() {
+        use nsh_core::{EventKind, EventMask, MountItem, ViewProps, ViewStyle};
+        // SAFETY: detached hierarchy with no windows, on this thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let surface =
+            crate::surface::Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        let apply = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+        };
+        let view = |id| surface.mounter.borrow().views[&id].clone();
+        let mut items = vec![MountItem::Create {
+            id: 10,
+            kind: ViewKind::Scroll,
+        }];
+        for id in 11..=17 {
+            items.push(MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            });
+            items.push(MountItem::Insert {
+                parent: 10,
+                child: id,
+                before: None,
+            });
+        }
+        items.push(MountItem::Insert {
+            parent: ROOT_ID,
+            child: 10,
+            before: None,
+        });
+        apply(&items);
+        let views = || {
+            (11..=17)
+                .filter(|&id| !view(id).is_leaf_layer())
+                .collect::<Vec<_>>()
+        };
+        assert!(views().is_empty());
+        let mut press = EventMask::default();
+        press.set(EventKind::Press, true);
+        let mut pan = EventMask::default();
+        pan.set(EventKind::PanStart, true);
+        let named = ViewProps {
+            test_id: Some("row".into()),
+            ..Default::default()
+        };
+        let focusable = ViewProps {
+            focusable: Some(true),
+            ..Default::default()
+        };
+        let lifted = ViewStyle {
+            effects: Some(std::sync::Arc::new(nsh_core::Effects {
+                filters: vec![nsh_core::Filter::Blur(nsh_core::Points(2.0))],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let shadow = ViewStyle {
+            effects: Some(std::sync::Arc::new(nsh_core::Effects {
+                box_shadows: vec![nsh_core::BoxShadow {
+                    color: nsh_core::Color(0x0000_0080),
+                    blur: nsh_core::Points(4.0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let props = |id, props: &ViewProps| MountItem::ViewProps {
+            id,
+            props: Box::new(props.clone()),
+        };
+        apply(&[
+            props(11, &named),
+            MountItem::Events {
+                id: 12,
+                events: press,
+            },
+            MountItem::ViewStyle {
+                id: 13,
+                style: Box::new(lifted),
+            },
+            // Its layer casts it.
+            MountItem::ViewStyle {
+                id: 17,
+                style: Box::new(shadow),
+            },
+            // These cannot wait: what they do is AppKit's.
+            props(14, &focusable),
+            MountItem::Events {
+                id: 15,
+                events: pan,
+            },
+            // It has its listener for a while only.
+            MountItem::Events {
+                id: 16,
+                events: press,
+            },
+            MountItem::Events {
+                id: 16,
+                events: EventMask::default(),
+            },
+        ]);
+        assert_eq!(views(), [14, 15]);
+        // SAFETY: a main-thread read of a layer's sublayers.
+        let layers =
+            |id| unsafe { view(id).shown_layer().unwrap().sublayers() }.map_or(0, |l| l.len());
+        assert_eq!((layers(17), layers(11)), (1, 0));
+        // Out of sight it goes on waiting.
+        settle_shown(|_| false);
+        assert_eq!(views(), [14, 15]);
+        settle_shown(|_| true);
+        assert_eq!(views(), [13, 14, 15]);
+        // One with a listener stays a leaf when it moves.
+        apply(&[
+            MountItem::Remove { id: 12 },
+            MountItem::Insert {
+                parent: 10,
+                child: 12,
+                before: None,
+            },
+        ]);
+        assert_eq!(views(), [13, 14, 15]);
+        crate::leaf_stops::settle(&view(12));
+        assert_eq!(views(), [12, 13, 14, 15]);
+        let order: Vec<NodeId> = view(10).child_views().iter().map(NshView::id).collect();
+        assert_eq!(order, [11, 13, 14, 15, 16, 17, 12]);
+        // Its layer draws an outline and a gradient too, each in a layer; not
+        // a shadow its clip would cut off, which waits for its view.
+        let mut ringed = ViewStyle::default();
+        ringed.outline.width = nsh_core::Points(1.0);
+        ringed.outline.color = nsh_core::Color(0xff00_00ff);
+        ringed.effects = Some(std::sync::Arc::new(nsh_core::Effects {
+            background_images: vec![nsh_core::Gradient {
+                kind: nsh_core::GradientKind::Linear {
+                    angle: nsh_core::prelude::Radians(0.0),
+                },
+                stops: [0x0000_ffff, 0x00ff_00ff]
+                    .map(|c| nsh_core::ColorStop {
+                        color: nsh_core::Color(c),
+                        position: None,
+                    })
+                    .into(),
+                repeating: false,
+            }],
+            ..Default::default()
+        }));
+        apply(&[MountItem::Frame {
+            id: 17,
+            frame: nsh_core::Bounds::new(
+                Default::default(),
+                nsh_core::Size::new(nsh_core::Points(100.0), nsh_core::Points(20.0)),
+            ),
+        }]);
+        // Corners that differ mask a gradient: it lets go of the mask when they
+        // are one again.
+        let mut uneven = ringed.clone();
+        uneven.corner_radius.top_left = Some(nsh_core::Points(6.0));
+        for style in [uneven, ringed] {
+            apply(&[MountItem::ViewStyle {
+                id: 17,
+                style: Box::new(style),
+            }]);
+        }
+        // SAFETY: as above.
+        let sublayers = unsafe { view(17).shown_layer().unwrap().sublayers() }.unwrap();
+        assert!(sublayers.iter().all(|l| l.mask().is_none()));
+        settle_shown(|_| true);
+        assert_eq!((views(), layers(17)), (vec![12, 13, 14, 15], 2));
+        // So does it a veil, a mask and a blend mode, on the box itself.
+        let covered = ViewStyle {
+            background_color: nsh_core::Color(0xffff_ffff),
+            blend_mode: nsh_core::BlendMode::Multiply,
+            effects: Some(std::sync::Arc::new(nsh_core::Effects {
+                filters: vec![
+                    nsh_core::Filter::Brightness(0.5),
+                    nsh_core::Filter::DropShadow {
+                        offset_x: nsh_core::Points(0.0),
+                        offset_y: nsh_core::Points(1.0),
+                        blur: nsh_core::Points(2.0),
+                        color: nsh_core::Color(0x0000_00ff),
+                    },
+                ],
+                mask_images: vec![nsh_core::Gradient {
+                    kind: nsh_core::GradientKind::Linear {
+                        angle: nsh_core::prelude::Radians(0.0),
+                    },
+                    stops: Default::default(),
+                    repeating: false,
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        apply(&[MountItem::ViewStyle {
+            id: 17,
+            style: Box::new(covered),
+        }]);
+        let covers = || {
+            let layer = view(17).shown_layer().unwrap();
+            (
+                layer.mask().is_some(),
+                layer.compositingFilter().is_some(),
+                layer.shadowOpacity(),
+            )
+        };
+        settle_shown(|_| true);
+        assert_eq!((views(), layers(17)), (vec![12, 13, 14, 15], 1));
+        assert_eq!(covers(), (true, true, 1.0));
+        // They go with the style.
+        apply(&[MountItem::ViewStyle {
+            id: 17,
+            style: Box::default(),
+        }]);
+        assert_eq!((views(), layers(17)), (vec![12, 13, 14, 15], 0));
+        assert_eq!(covers(), (false, false, 0.0));
     }
 }

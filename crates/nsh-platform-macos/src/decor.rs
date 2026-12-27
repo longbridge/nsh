@@ -1056,11 +1056,40 @@ fn undecorated(style: &ViewStyle) -> bool {
 /// ([`box_paint`]), and a plain border ([`box_border`]). Other borders,
 /// shadows, gradients and the rest need its view.
 pub(crate) fn boxable(s: &ViewState) -> bool {
-    boxable_style(s.style())
-        && s.anim().background.is_none()
+    boxable_style(s.style()) && unanimated(s)
+}
+
+/// No color animates, and no shader or GPU view draws.
+fn unanimated(s: &ViewState) -> bool {
+    s.anim().background.is_none()
         && s.anim().border_color.is_none()
         && s.shader.is_none()
         && s.gpu.is_none()
+}
+
+/// [`boxable`], or with effects, an outline, a blend mode and corners that
+/// differ too, which the box of a scroll view's row draws itself
+/// ([`BoxSides::dress`]) when it gets them after it was mounted: a view for each
+/// row of a page that changes them all costs more than what they draw. Not what
+/// its clip would cut off, nor what takes a Core Image filter or glass.
+pub(crate) fn boxable_row(s: &ViewState) -> bool {
+    let style = s.style();
+    boxable(s)
+        || crate::visual::layers_draw(s)
+            && !(s.clips()
+                && (crate::visual::draws_outside(style)
+                    || crate::visual::drop_shadow(style).is_some()))
+            && unanimated(s)
+            && (shared(&style.radii()).is_some() || !s.clips())
+            && (!style.borders.is_visible() || plain_border(style, false).is_some())
+}
+
+/// Whether [`BoxSides::dress`] draws any of `style`.
+pub(crate) fn is_dressed(style: &ViewStyle) -> bool {
+    style.effects.is_some()
+        || style.outline.is_visible()
+        || style.blend_mode != Default::default()
+        || shared(&style.radii()).is_none()
 }
 
 /// What [`boxable`] asks of the style alone.
@@ -1153,11 +1182,39 @@ fn plain_border(style: &ViewStyle, in_front: bool) -> Option<BoxBorder> {
 }
 
 /// The layers a box shows its border with ([`BoxBorder`]), and what they
-/// show.
+/// show; and those of its effects.
 #[derive(Default)]
 pub(crate) struct BoxSides {
     shown: Option<(BoxBorder, (f32, f32))>,
     layers: Vec<Retained<CALayer>>,
+    effects: Option<Box<BoxEffects>>,
+}
+
+/// The effects and the outline of a row's box ([`BoxSides::dress`]).
+#[derive(Default)]
+struct BoxEffects {
+    /// The box, once they are drawn in it.
+    host: Option<Retained<CALayer>>,
+    /// What they were drawn for.
+    shown: Option<BoxDress>,
+    visual: crate::visual::Visual,
+    /// Its background where the box cannot show it, as in [`Decor::shape`]:
+    /// with corners that differ, or opaque above the outer shadows, which it
+    /// hides inside the box, so that they need no mask.
+    fill: Option<Retained<CAShapeLayer>>,
+}
+
+/// All that the effects of a row's box depend on.
+#[derive(Clone, PartialEq)]
+struct BoxDress {
+    effects: Option<std::sync::Arc<nsh_core::Effects>>,
+    outline: nsh_core::Outline,
+    blend: nsh_core::BlendMode,
+    /// The width of its border, inside which the inset shadows are.
+    border: f32,
+    paint: BoxPaint,
+    radii: CornerRadii,
+    size: (f32, f32),
 }
 
 impl BoxSides {
@@ -1170,7 +1227,7 @@ impl BoxSides {
         }
         self.shown = next;
         let Some(b) = border else {
-            return self.clear();
+            return self.clear_sides();
         };
         let [top, right, bottom, left] = b.widths;
         // Facing sides share a box smaller than both: no pixel is painted
@@ -1207,9 +1264,103 @@ impl BoxSides {
         }
     }
 
+    /// Draws the effects and the outline of `s` in `host`, a box
+    /// `w` × `h` points large that shows `paint`. Returns what the box shows of
+    /// it itself.
+    pub(crate) fn dress(
+        &mut self,
+        s: &ViewState,
+        paint: BoxPaint,
+        host: &CALayer,
+        w: f32,
+        h: f32,
+    ) -> BoxPaint {
+        let style = s.style();
+        if !is_dressed(style) {
+            self.undress();
+            return paint;
+        }
+        let covered = crate::visual::has_outer_shadow(style) && paint.background.0 & 0xff == 0xff;
+        let filled = covered || shared(&style.radii()).is_none();
+        let own = BoxPaint {
+            background: if filled {
+                Default::default()
+            } else {
+                paint.background
+            },
+            ..paint
+        };
+        let radii = shape_of(s, Kind::View).radii;
+        let next = BoxDress {
+            effects: style.effects.clone(),
+            outline: style.outline,
+            blend: style.blend_mode,
+            border: style.borders.uniform().map_or(0.0, |(w, _)| w.0),
+            paint,
+            radii: style.radii(),
+            size: (w, h),
+        };
+        let dress = self.effects.get_or_insert_with(Box::default);
+        if dress.shown.as_ref() == Some(&next) {
+            return own;
+        }
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(w as CGFloat, h as CGFloat));
+        dress
+            .visual
+            .dress(host, host, style, local, radii, covered, false);
+        let opaque = crate::visual::opaque_background(paint.background, style, false);
+        dress.visual.dress_whole(host, style, local, radii, opaque);
+        if dress.shown.as_ref().map_or(Default::default(), |s| s.blend) != next.blend {
+            crate::visual::set_blend(host, next.blend);
+        }
+        if crate::visual::drop_shadow(style).is_some() || host.shadowOpacity() != 0.0 {
+            sync_drop_shadow(host, style);
+        }
+        if dress.host.is_none() {
+            dress.host = Some(objc2::Message::retain(host));
+        }
+        if filled {
+            let fill = dress.fill.get_or_insert_with(|| {
+                let fill = CAShapeLayer::new();
+                fill.setZPosition(BEHIND);
+                host.addSublayer(&fill);
+                fill
+            });
+            fill.setFrame(local);
+            fill.setPath(Some(&rounded(local, radii)));
+            fill.setFillColor(cg_color(paint.background).as_deref());
+        } else if let Some(fill) = dress.fill.take() {
+            fill.removeFromSuperlayer();
+        }
+        dress.shown = Some(next);
+        own
+    }
+
+    fn undress(&mut self) {
+        if let Some(mut dress) = self.effects.take() {
+            if let Some(host) = dress.host.take() {
+                dress.visual.undress(&host);
+                if host.shadowOpacity() != 0.0 {
+                    host.setShadowOpacity(0.0);
+                }
+                if dress.shown.is_some_and(|s| s.blend != Default::default()) {
+                    crate::visual::set_blend(&host, Default::default());
+                }
+            }
+            if let Some(fill) = dress.fill.take() {
+                fill.removeFromSuperlayer();
+            }
+        }
+    }
+
     /// Takes its layers out of the box, before the box's other layers go
-    /// to its view's or the view draws the border itself.
+    /// to its view's or the view draws the border and the effects itself.
     pub(crate) fn clear(&mut self) {
+        self.undress();
+        self.clear_sides();
+    }
+
+    fn clear_sides(&mut self) {
         self.shown = None;
         for layer in self.layers.drain(..) {
             layer.removeFromSuperlayer();

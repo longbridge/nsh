@@ -1829,6 +1829,7 @@ pub(crate) fn focusing_in_place() -> bool {
 }
 
 fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
+    crate::leaf_stops::settle(view);
     if !is_key_stop(view) || has_key_focus(view) || crate::native::holds_focus(view) {
         return;
     }
@@ -6115,5 +6116,94 @@ mod tests {
             up(&surface, 296.0, 10.0, 150.0);
         }
         crate::scroll::test_set_overlay_scroller(None);
+    }
+
+    /// A built-in bar lifted above the container of a fading scroll view is
+    /// picked over the rows, which stay leaves, and back among them once
+    /// nothing fades.
+    #[test]
+    fn a_lifted_bar_is_picked_above_the_leaves_of_a_scroll_view() {
+        use nsh_core::{
+            Bounds, MountItem, Point, Points, ScrollBehavior, Size, StickyCell, ViewKind,
+        };
+        use nsh_engine::Environment;
+
+        const SCROLL: u32 = 10;
+        const ROW: u32 = 11;
+        const BAR: u32 = 12;
+        const LATER: u32 = 13;
+        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let create = |id, kind| MountItem::Create { id, kind };
+        let insert = |parent, child, before| MountItem::Insert {
+            parent,
+            child,
+            before,
+        };
+        let frame = |id, x, y, w, h| MountItem::Frame {
+            id,
+            frame: Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w), Points(h)),
+            ),
+        };
+        let fade = |by| MountItem::ScrollBehavior {
+            id: SCROLL,
+            behavior: Box::new(ScrollBehavior {
+                fading_edge: nsh_core::FadingEdge::both(Points(by)),
+                ..Default::default()
+            }),
+        };
+        let apply = |items: Vec<MountItem>| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in &items {
+                mounter.apply(&surface, item);
+            }
+        };
+        let view = |id| surface.mounter.borrow().views[&id].clone();
+        let mut bar = StickyCell::default();
+        bar.cell = BAR;
+        bar.pinned = true;
+        apply(vec![
+            create(SCROLL, ViewKind::Scroll),
+            frame(SCROLL, 0.0, 0.0, 300.0, 200.0),
+            insert(nsh_core::ROOT_ID, SCROLL, None),
+            create(ROW, ViewKind::View),
+            frame(ROW, 0.0, 0.0, 300.0, 40.0),
+            insert(SCROLL, ROW, None),
+            create(BAR, ViewKind::View),
+            frame(BAR, 290.0, 0.0, 10.0, 200.0),
+            insert(SCROLL, BAR, None),
+            MountItem::StickyCells {
+                id: SCROLL,
+                cells: vec![bar],
+            },
+            create(LATER, ViewKind::View),
+            frame(LATER, 0.0, 40.0, 300.0, 40.0),
+            insert(SCROLL, LATER, None),
+        ]);
+        let scroll = view(SCROLL);
+        let picked = |x, y| super::pick_in(&scroll, (x, y)).map(|hit| hit.view.id());
+        let rows_and_bar = |lifted: bool| {
+            crate::scroll::front_sticky(&scroll);
+            assert!(view(ROW).is_leaf_layer() && view(LATER).is_leaf_layer());
+            assert!(!view(BAR).is_leaf_layer());
+            let above = crate::view::superview(view(BAR).ns()).unwrap();
+            assert_eq!(!std::ptr::eq(&*above, &*scroll.container()), lifted);
+            assert_eq!(
+                (picked(10.0, 10.0), picked(10.0, 50.0)),
+                (Some(ROW), Some(LATER))
+            );
+            assert_eq!(
+                (picked(295.0, 10.0), picked(295.0, 50.0)),
+                (Some(BAR), Some(BAR))
+            );
+        };
+        rows_and_bar(false);
+        apply(vec![fade(20.0)]);
+        rows_and_bar(true);
+        apply(vec![fade(0.0)]);
+        rows_and_bar(false);
     }
 }

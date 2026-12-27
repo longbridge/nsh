@@ -286,6 +286,19 @@ impl Mounter {
         }
     }
 
+    /// Gives the rows that wait for their views ([`crate::view::settle_shown`])
+    /// theirs if they are in sight.
+    fn settle_shown(&self) {
+        let Ok(mut sights) = self.sights.try_borrow_mut() else {
+            return crate::view::settle_shown(NshView::shown);
+        };
+        // Nothing moves while it decides (the views change after).
+        sights.clear();
+        let tree = MounterViews(&self.views);
+        crate::view::settle_shown(|view| self.alive(view) && sights.shows(&tree, &view.id()));
+        sights.clear();
+    }
+
     /// Takes views the surface put off while a batch held the mounter
     /// ([`crate::surface::Surface::draw_when_shown`]); whether it could.
     pub(crate) fn adopt_stale(&self, views: &mut Vec<NshView>) -> bool {
@@ -305,6 +318,7 @@ impl Mounter {
     /// part is resolved once per pass ([`Sights`]), which keeps a pass
     /// over the hundreds of out-of-sight views of a long page cheap.
     pub(crate) fn revisit(&self) -> bool {
+        self.settle_shown();
         let Ok(mut stale) = self.stale.try_borrow_mut() else {
             return false;
         };
@@ -574,6 +588,7 @@ impl Mounter {
         let mut rasters = std::mem::take(&mut self.rasters);
         let painting = rasters.painting();
         self.show_moved(rasters);
+        self.settle_shown();
         self.draw_shown();
         crate::view::dress_shown_leaves();
         crate::view::restack_scrolls();
@@ -908,7 +923,7 @@ impl Mounter {
                     .unwrap_or(crate::view::ViewState::default_style());
                 // A decoration a box cannot draw (a border, a shadow,
                 // effects) needs its layer.
-                if !crate::decor::boxable(&view.state()) {
+                if !crate::decor::boxable(&view.state()) && !view.in_leaf_row() {
                     view.ensure_backed();
                 }
                 if old.hidden != style.hidden {

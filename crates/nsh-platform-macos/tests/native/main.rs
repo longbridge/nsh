@@ -105,6 +105,7 @@ mod keyboard;
 #[cfg(target_os = "macos")]
 mod keymap_ime;
 #[cfg(target_os = "macos")]
+mod late_rows;
 mod layout_animation_bench;
 #[cfg(target_os = "macos")]
 mod mask_corners;
@@ -701,6 +702,7 @@ fn main() {
                 overlay_open_focus::run();
                 zoom::run();
                 scroll_rows::run();
+                late_rows::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
                 deleted_tracking::run();

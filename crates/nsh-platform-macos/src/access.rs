@@ -1218,6 +1218,7 @@ pub(crate) fn label(view: &NshView, label: &Option<Arc<str>>) {
 
 /// Moves VoiceOver and, for an input or a stop of Tab, keyboard focus to `view`.
 pub(crate) fn focus(view: &NshView) {
+    crate::leaf_stops::settle(view);
     if view.kind() == ViewKind::Input {
         crate::text_input::focus(view);
     } else if crate::input::is_key_stop(view)

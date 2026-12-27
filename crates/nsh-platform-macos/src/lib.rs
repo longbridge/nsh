@@ -48,6 +48,7 @@ mod image;
 mod input;
 mod keyboard;
 mod keymap;
+mod leaf_stops;
 mod login_item;
 mod mount;
 mod native;

@@ -177,7 +177,14 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   `setTranslatesAutoresizingMaskIntoConstraints(false)` / `_NSViewLayoutAux` until a view is actually attached;
   in a plain `View`, mixing with a non-leaf sibling materializes them together in z-order; in a scroll view the leaves stay
   leaves around it, and a leaf and a view next to each other have a `zPosition` each, as AppKit puts the views' layers on
-  top at the same one: `insert_in_scroll`, `stack_child`). A box draws a solid background, one corner
+  top at the same one: `insert_in_scroll`, `stack_child`). A page may change all its rows at once, and a view costs
+  more than 0.1 ms, so a leaf of a scroll view that needs more after it was mounted does not become a view in that batch: it
+  stays a leaf with a name, a role, a `testID`, presses or tracked states (`may_stay`), and its box draws shadows, gradients,
+  an outline, corners that differ, a mask, a clip path, a blend mode and a veil itself (`decor::BoxSides::dress`). Tab goes
+  through AppKit's key view loop, which has views only: `leaf_stops` finds the leaves each step of the loop passes, and only
+  the one Tab stops at, or `focus()` goes to, becomes a view. What only a view draws (a Core Image filter, glass) makes it one
+  as it comes in sight (`settle_shown`).
+  A box draws a solid background, one corner
   radius, and one solid side or two facing ones around square corners (`decor::BoxBorder`: a plain layer per side), so a row
   with a rule stays a box. Styles come after their `Insert` in a batch: `Mounter::begin_batch` reads them first, so
   that a view or text a leaf's layer cannot show goes in as a view at once. A text that only hears the mouse coming and
