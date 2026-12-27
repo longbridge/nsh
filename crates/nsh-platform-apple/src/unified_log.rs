@@ -16,11 +16,11 @@
 //!   log shows it as it is. The log stores about 1 KB of an entry, so a
 //!   longer message takes several entries, split between its lines where it
 //!   can be; a NUL in it is written `\0`.
-//! - What is logged is the runners' rule
-//!   (`nsh_engine::logging::logged_by_default`): warnings, errors and the
-//!   app's `js` lines, everything from info up in development; under another
-//!   logger that filters ([`logger`], the macOS runner's
-//!   `nsh_engine::logging`), every line it passes on.
+//! - What is logged is the runners' rule: warnings (but not
+//!   `nsh_engine::logging::html_parser_noise`), errors and the app's `js`
+//!   lines, everything from info up in development; under another logger
+//!   that filters ([`logger`], the macOS runner's `nsh_engine::logging`),
+//!   every line it passes on.
 //! - Lines also go to stderr wherever it goes but `/dev/null`: always when
 //!   run by `nsh run`, and otherwise to a terminal, a file or a pipe
 //!   (`2> app.log`, `open --stderr`, launchd's `StandardErrorPath`) unless a
@@ -45,6 +45,7 @@ use std::{
 };
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use nsh_engine::logging::html_parser_noise;
 use objc2_foundation::NSBundle;
 
 unsafe extern "C" {
@@ -126,7 +127,10 @@ impl Logger {
 
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.filtered || nsh_engine::logging::logged_by_default(metadata, self.everything)
+        self.filtered
+            || self.everything
+            || (metadata.level() <= Level::Warn && !html_parser_noise(metadata))
+            || metadata.target() == "js"
     }
 
     fn log(&self, record: &Record<'_>) {
@@ -397,7 +401,13 @@ mod tests {
         assert!(release.enabled(&line(Level::Warn, "nsh_core::core")));
         assert!(release.enabled(&line(Level::Info, "js")));
         assert!(!release.enabled(&line(Level::Info, "nsh_engine::updates")));
-        assert!(logger(true).enabled(&line(Level::Info, "nsh_engine::updates")));
+        assert!(!release.enabled(&line(Level::Warn, "html5ever::tree_builder")));
+        // What an app that raised `log::max_level` asked for.
+        assert!(release.enabled(&line(Level::Debug, "js")));
+        let development = logger(true);
+        assert!(development.enabled(&line(Level::Info, "nsh_engine::updates")));
+        assert!(development.enabled(&line(Level::Debug, "my_app")));
+        assert!(development.enabled(&line(Level::Warn, "html5ever::tree_builder")));
         // Under another logger, which already chose its lines.
         let filtered = Logger {
             filtered: true,
