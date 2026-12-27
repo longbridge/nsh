@@ -74,7 +74,8 @@ holding a JS function (`HostInput::callback`) asked once per drag with `Callback
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
 sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
-also steps the scroll view or list near whose edge the pointer is.
+also steps the scroll view or list near whose edge the pointer is. While a drag goes on, the core binds Escape in its
+window with every combination of modifiers, over the app's, the views' and the overlays' bindings.
 
 ## WebView downloads
 
