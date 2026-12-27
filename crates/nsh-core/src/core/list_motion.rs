@@ -188,8 +188,20 @@ impl<M: TextEngine> Core<M> {
         if at_once {
             switches.push((self.mount.len(), current));
         }
+        // In one pass from the back: a list can take out many rows in one
+        // turn, each apart from the next.
+        let mut from = self.mount.len();
+        let mut to = from + switches.len();
+        self.mount
+            .resize(to, MountItem::LayoutAnimation(LayoutAnimation::default()));
         for (at, animation) in switches.into_iter().rev() {
-            self.mount.insert(at, MountItem::LayoutAnimation(animation));
+            while from > at {
+                from -= 1;
+                to -= 1;
+                self.mount.swap(from, to);
+            }
+            to -= 1;
+            self.mount[to] = MountItem::LayoutAnimation(animation);
         }
     }
 
