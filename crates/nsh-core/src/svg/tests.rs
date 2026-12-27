@@ -858,31 +858,34 @@ fn svg_safety_long_resource_links_in_a_cycle_are_bounded() {
 #[test]
 fn svg_safety_siblings_in_a_cycle_are_counted_once() {
     // What `b` expands to inside `a` is counted for the first of its uses there.
-    // Counting it for each takes the product of the uses, over the limit.
-    let uses = |ids: &[&str]| -> String {
+    // Counting it for each takes the product of the uses and of what is in `b`,
+    // over the limit though little of it is drawn.
+    let blank = "<desc/>".repeat(8000);
+    let uses = |ids: &[&str], count| -> String {
         let uses = ids.iter().map(|id| format!(r##"<use href="#{id}"/>"##));
-        uses.collect::<String>().repeat(4000)
+        uses.collect::<String>().repeat(count)
     };
-    let rects = |id| format!(r#"<rect width="9" height="9" mask="url(#{id})"/>"#).repeat(4000);
+    let rects = |id, count| format!(r#"<rect mask="url(#{id})"/>"#).repeat(count);
     for body in [
         format!(
-            r#"<defs><g id="a"><g id="b">{}</g></g></defs>{}"#,
-            uses(&["a", "b"]),
-            uses(&["a", "b"])
+            r#"<defs><g id="a"><g id="b">{blank}{}</g>{}</g></defs>{}"#,
+            uses(&["a", "b"], 1),
+            uses(&["b"], 1000),
+            uses(&["a"], 1)
         ),
         // Counting `c` inside `b` must not replace what it is in `a`.
         format!(
-            r#"<defs><g id="a">{}</g><g id="b">{}</g><g id="c">{}</g></defs>{}"#,
-            uses(&["b", "c"]),
-            uses(&["c", "a"]),
-            uses(&["b", "a"]),
-            uses(&["a", "b", "c"])
+            r#"<defs><g id="a">{blank}{}</g><g id="b">{blank}{}</g><g id="c">{blank}{}</g></defs>{}"#,
+            uses(&["b", "c"], 40),
+            uses(&["c", "a"], 40),
+            uses(&["a", "b"], 40),
+            uses(&["a"], 1)
         ),
         format!(
-            r#"<mask id="a">{}</mask><mask id="b">{}</mask>{}"#,
-            rects("b"),
-            rects("a"),
-            rects("a")
+            r#"<mask id="a">{}</mask><mask id="b">{blank}{}</mask>{}"#,
+            rects("b", 1000),
+            rects("a", 1),
+            rects("a", 1)
         ),
     ] {
         assert_eq!(
