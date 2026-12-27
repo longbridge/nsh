@@ -20,6 +20,10 @@ function App() {
   const held = signal("");
   const other = signal("");
   const field = signal("");
+  const opened = signal("");
+  const showing = signal(false);
+  const source = signal(PAGE);
+  let late: WebViewRef | undefined;
   const button = (label: string, press: () => void) => (
     <View role="button" onPress={press}>
       <Text>{label}</Text>
@@ -31,10 +35,29 @@ function App() {
       {button("Blur page", () => page?.blur())}
       {button("Focus kept out", () => kept?.focus())}
       {button("Focus disabled", () => off?.focus())}
+      {button("Open page", () => showing.set(true))}
+      {button("Change page", () => source.set(PAGE.replace("xy", "uv")))}
+      {button("Reload page", () => late?.reload())}
+      {button("Change and focus page", () => {
+        source.set(PAGE.replace("xy", "st"));
+        late?.focus();
+      })}
       <Input testID="field" value={field()} onChange={(e) => field.set(e.value)} style={{ height: 24, width: 200 }} />
       <Text>{`Field: ${field()}`}</Text>
       <Text>{`Page: ${held()}`}</Text>
       <Text>{`Others: ${other()}`}</Text>
+      <Text>{`Opened: ${opened()}`}</Text>
+      {showing() ? (
+        <WebView
+          ref={(node) => {
+            late = node;
+            node?.focus();
+          }}
+          html={source()}
+          onMessage={(e) => opened.set(e.data)}
+          style={{ height: 80 }}
+        />
+      ) : null}
       <WebView ref={(node) => (page = node)} html={PAGE} onMessage={(e) => held.set(e.data)} style={{ height: 80 }} />
       <WebView ref={(node) => (kept = node)} focusable={false} html={PAGE} onMessage={(e) => other.set(e.data)} style={{ height: 80 }} />
       <View disabled>

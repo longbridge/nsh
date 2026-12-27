@@ -12148,6 +12148,39 @@ test("focus() on a web view focuses its page, unless it is kept out or disabled"
   assert.deepEqual([...player.focusing], [later]);
 });
 
+test("a web view's page takes the focus its frame got before it loaded, once, and only while the frame has it", () => {
+  const { player } = fakePlayer();
+  const savedDocument = globalThis.document;
+  const calls = [];
+  const frame = {
+    getAttribute: () => "https://b.test/",
+    hasAttribute: () => false,
+    focus() { calls.push("focus"); globalThis.document.activeElement = frame; },
+    blur() { calls.push("blur"); globalThis.document.activeElement = null; },
+  };
+  globalThis.document = { activeElement: null };
+  try {
+    const el = { _id: 2, _events: new Set(), tabIndex: -1, _frameEl: frame };
+    player.focusPressable(el);
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), ["focus", "blur", "focus"]);
+    // A navigation of the page's own keeps what the page focused.
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), []);
+    // Another page replaces the one with the keyboard.
+    player.webLoading(el);
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), ["blur", "focus"]);
+    // The app took the focus back while the page loaded.
+    player.webLoading(el);
+    globalThis.document.activeElement = null;
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), []);
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 test("a link of text is an a for web pages, paths of the site, mail and phone", () => {
   const savedDocument = globalThis.document;
   globalThis.document = { baseURI: "https://page.test/app/n/1" };

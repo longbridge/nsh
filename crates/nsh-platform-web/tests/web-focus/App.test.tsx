@@ -35,3 +35,31 @@ test("a web view kept out of the focus, or disabled, does not take the keyboard"
     expect(app.shows("Others: xy")).toBe(true);
   }
 });
+
+test("a page that is still loading takes the keyboard once it is there", async () => {
+  const app = await typingInTheField();
+  await app.press("Open page");
+  await app.waitFor("Opened: xy", { timeout: 10_000 });
+  await app.keyboard.press("z");
+  await app.waitFor("Opened: xzy");
+});
+
+test("the page of a new source has the keyboard the one before it had", async () => {
+  const app = await typingInTheField();
+  await app.press("Open page");
+  await app.waitFor("Opened: xy", { timeout: 10_000 });
+  await app.press("Change page");
+  await app.waitFor("Opened: uv", { timeout: 10_000 });
+  await app.keyboard.press("z");
+  await app.waitFor("Opened: uzv");
+  await app.press("Reload page");
+  await app.waitFor("Opened: uv", { timeout: 10_000 });
+  await app.keyboard.press("z");
+  await app.waitFor("Opened: uzv");
+  // The keyboard is in the app's field as the source changes.
+  await app.type("id:field", "b");
+  await app.press("Change and focus page");
+  await app.waitFor("Opened: st", { timeout: 10_000 });
+  await app.keyboard.press("z");
+  await app.waitFor("Opened: szt");
+});
