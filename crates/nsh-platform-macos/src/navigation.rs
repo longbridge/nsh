@@ -503,11 +503,13 @@ fn modal_host(surface: &Surface, id: NodeId, config: &ModalConfig) -> NshView {
     surface.root.clone()
 }
 
-/// The input or Tab stop that has the keyboard focus in the window of
-/// `root` (not the root, which holds it when nothing else does). A field
-/// edits in the window's shared field editor, a subview of the field only
-/// while it edits, and a text view sits in a scroll view: the input is the
-/// responder's nearest view of ours.
+/// The input, Tab stop or web view that has the keyboard focus in the
+/// window of `root` (not the root, which holds it when nothing else does).
+/// A field edits in the window's shared field editor, a subview of the
+/// field only while it edits, a text view sits in a scroll view, and a
+/// page's `WKWebView` in its web view: it is the responder's nearest view
+/// of ours. A web view is no Tab stop by default, but its page takes the
+/// keyboard, unless `focusable={false}` or `disabled` keeps it out.
 fn focused(root: &NshView) -> Option<objc2::rc::Weak<ViewObj>> {
     let root = root.ns();
     let responder = crate::popup::focus_window(&*root.window()?).firstResponder()?;
@@ -517,7 +519,9 @@ fn focused(root: &NshView) -> Option<objc2::rc::Weak<ViewObj>> {
     }
     while &*at != root {
         if let Some(view) = NshView::from_ns(&at)
-            && (view.kind() == ViewKind::Input || crate::input::is_key_stop(&view))
+            && (view.kind() == ViewKind::Input
+                || view.kind() == ViewKind::WebView && view.state().props().focus_stop(true)
+                || crate::input::is_key_stop(&view))
         {
             let obj: &ViewObj = &view;
             return Some(objc2::rc::Weak::from(obj));
@@ -531,8 +535,9 @@ fn focused(root: &NshView) -> Option<objc2::rc::Weak<ViewObj>> {
 /// opened), if the focus fell to the root or the window meanwhile and
 /// `view` can still take it inside `scope` (the newest modal still
 /// presented, else the root). A field gets the caret at the end, as
-/// `focus()` puts it (AppKit would select its whole text).
-fn restore_focus(surface: &Surface, scope: &NSView, view: Option<objc2::rc::Weak<ViewObj>>) {
+/// `focus()` puts it (AppKit would select its whole text), and a web view
+/// hands it to its page.
+fn restore_focus(surface: &Rc<Surface>, scope: &NSView, view: Option<objc2::rc::Weak<ViewObj>>) {
     let Some(view) = view
         .and_then(|w| w.load())
         .and_then(|v| NshView::from_ns(&v))
@@ -560,6 +565,8 @@ fn restore_focus(surface: &Surface, scope: &NSView, view: Option<objc2::rc::Weak
         {
             crate::text_input::focus(&view);
         }
+    } else if view.kind() == ViewKind::WebView {
+        crate::native::focus_page(surface, &view, false);
     } else if crate::input::is_key_stop(&view) {
         crate::popup::make_first_responder(&window, Some(view.ns()));
     }
