@@ -330,7 +330,9 @@ edited at once (`compose_now`). The composed text is underlined, the caret is dr
 text (on its line, also where the text after it wraps to the next), while the sink (where the candidates open) stays
 at its start. Platforms report it in three ways: in the input's text (UIKit, Android, a browser), with its place there
 but not always the text (AppKit's `start`), or apart from the text, which changes only with a commit (GTK, RichEdit,
-GPUI); `Composition::text` makes the sink's text with it for the last two. Input rules run once it ends
+GPUI); `Composition::text` makes the sink's text with it for the last two. The third kind says where in its text a
+composition starts (`at`, which does not reach JS): the platform may compose in a text the sink held before
+(`Sink::emptied`), when the app was busy as the caret moved. Input rules run once it ends
 (`composed_rules`). An app's change of the text around the caret, or of the caret, ends it (`composition_moved`). `RichEditorEvent::CompositionChange(bool)` (Rust
 `.on_composition_change`, JS `onCompositionChange({ composing })`) reports each view's start/end transitions,
 including cancellation, after its session flag and the document are updated. Updates within an
