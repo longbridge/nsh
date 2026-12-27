@@ -169,6 +169,8 @@ mod reload_prompt;
 #[cfg(target_os = "macos")]
 mod removed_focus;
 #[cfg(target_os = "macos")]
+mod rgba_pages_bench;
+#[cfg(target_os = "macos")]
 mod scaled_input;
 #[cfg(target_os = "macos")]
 mod screen_density;
@@ -297,6 +299,8 @@ fn main() {
                 caret_report::run();
             } else if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
+            } else if std::env::var_os("NSH_RGBA_PAGES_BENCH").is_some() {
+                rgba_pages_bench::run();
             } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
                 window_escape::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {

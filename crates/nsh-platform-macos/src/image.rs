@@ -590,8 +590,8 @@ impl SurfacePicture {
 enum Frame {
     /// 8-bit sRGB / Display P3 pixels in an `IOSurface`.
     Surface(SurfacePicture),
-    /// A `CGImage` (HDR / >8 bpc, non-sRGB/P3 color spaces, zero-copy opaque
-    /// RGBA, filtered variants, or allocation fallback).
+    /// A `CGImage` (HDR / >8 bpc, non-sRGB/P3 color spaces, filtered
+    /// variants, or allocation fallback).
     Image(CFRetained<CGImage>),
 }
 
@@ -1113,6 +1113,23 @@ fn images() -> &'static Images<Picture> {
     &IMAGES
 }
 
+/// Pixel buffers to bake a look into, in the same budget: a filter reads a
+/// `CGImage`, so they are images over the buffer itself where [`images`] would
+/// first copy them into a surface to show.
+fn filter_sources() -> &'static Images<Picture> {
+    static SOURCES: LazyLock<Images<Picture>> = LazyLock::new(|| {
+        Images::new(
+            nsh_core::image::budget(),
+            |bytes: &ImageData, _: &Target| {
+                let picture = rgba_filter_source(bytes)?;
+                let cost = picture.cost();
+                Ok((picture.clone(), picture.natural, cost))
+            },
+        )
+    });
+    &SOURCES
+}
+
 /// Pictures with a look, in the same budget.
 fn variants() -> &'static MemoryCache<VariantKey, Picture> {
     static VARIANTS: LazyLock<MemoryCache<VariantKey, Picture>> =
@@ -1279,17 +1296,21 @@ fn fetch_inner(
         .and_then(|d| d.rgba())
         .map(|(w, h, _)| Natural::Pixels(w, h));
     let transient = rgba_natural.is_some();
+    let images = match transient && !look.plain() {
+        true => filter_sources(),
+        false => images(),
+    };
     // In memory: here and now, as the callers expect.
     if let Some(natural) = rgba_natural
         && !look.plain()
         && let Some(hit) =
-            get_live_transient_variant(&look.variant(images().key_of(&request, natural)))
+            get_live_transient_variant(&look.variant(images.key_of(&request, natural)))
     {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(Ok(hit));
         return (None, None);
     }
-    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
+    if let Some((decoded, key, lease)) = images.cached_keyed(&request) {
         let hit = match look.plain() {
             true => Some((decoded.value, DisplayLease::from_lease(lease))),
             false if !transient => variants()
@@ -1308,7 +1329,7 @@ fn fetch_inner(
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(result);
     });
-    let ticket = images().load_keyed(
+    let ticket = images.load_keyed(
         request,
         Box::new(move |result| {
             let (decoded, key, lease) = match result {
@@ -1526,15 +1547,31 @@ fn from_rgba(data: &ImageData) -> Result<Picture, String> {
 
     let (width, height, pixels) = data.rgba().ok_or("not an RGBA image")?;
     let natural = Natural::Pixels(width, height);
-    if rgba::is_opaque(pixels) {
+    let opaque = rgba::is_opaque(pixels);
+    // Opaque pixels go into a surface too, though an image over the
+    // buffer itself needs no copy here: Core Animation would convert and
+    // copy that image on the main thread, in the commit that shows it.
+    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, !opaque) {
+        return Ok(Picture::still(Frame::Surface(surface), natural));
+    }
+    if opaque {
         let image = rgba::opaque_image(data).ok_or("cannot make a CGImage")?;
         return Ok(Picture::still(Frame::Image(image), natural));
     }
-    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, true) {
-        return Ok(Picture::still(Frame::Surface(surface), natural));
-    }
     let image = rgba::premultiplied_image(width, height, pixels).ok_or("cannot make a CGImage")?;
     Ok(Picture::still(Frame::Image(image), natural))
+}
+
+/// A pixel buffer as what a filter reads ([`filter_sources`]): an image over
+/// its own pixels when they are opaque, else over one premultiplied copy; any
+/// thread.
+fn rgba_filter_source(data: &ImageData) -> Result<Picture, String> {
+    let (width, height, _) = data.rgba().ok_or("not an RGBA image")?;
+    let image = nsh_platform_apple::rgba::image(data).ok_or("cannot make a CGImage")?;
+    Ok(Picture::still(
+        Frame::Image(image),
+        Natural::Pixels(width, height),
+    ))
 }
 
 /// Draws an SVG, its longest side `longest` pixels; any thread.
@@ -2805,17 +2842,64 @@ mod tests {
     }
 
     #[test]
-    fn opaque_rgba_keeps_source_alive_and_renders_without_premultiplication() {
+    fn opaque_rgba_is_ready_to_show_and_keeps_no_source() {
+        let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
+        let weak = Arc::downgrade(&pixels);
+        let data = pixel_source(3, 1, pixels);
+        let picture = from_rgba(&data).unwrap();
+        // Core Animation shows a surface as it is; it would convert a
+        // `CGImage` on the main thread.
+        assert!(picture.is_surface());
+        assert_eq!(picture.cost(), page_size());
+        drop(data);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            rgba(&picture.cg_image().unwrap()).2,
+            [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
+        );
+    }
+
+    /// A filter reads a `CGImage`: opaque pixels reach it uncopied, not
+    /// through a surface, and it bakes the same pixels.
+    #[test]
+    fn a_filter_reads_opaque_rgba_from_the_source() {
+        let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 10, 200, 30, 255]);
+        let count = Arc::clone(&pixels);
+        let data = pixel_source(2, 1, pixels);
+        let source = rgba_filter_source(&data).unwrap();
+        assert!(!source.is_surface());
+        assert_eq!(source.pixel_width(), 2);
+
+        let mut invert = [0.0; 20];
+        for channel in 0..3 {
+            invert[channel * 6] = -1.0;
+            invert[channel * 5 + 4] = 1.0;
+        }
+        invert[18] = 1.0;
+        let look = Look {
+            blur: 0.0,
+            matrix: Some(invert),
+        };
+        let baked = |picture: &Picture| rgba(&look.apply(picture).cg_image().unwrap()).2;
+        assert_eq!(baked(&source), baked(&from_rgba(&data).unwrap()));
+
+        // The image shares the buffer, and lets go of it.
+        drop(data);
+        assert!(Arc::strong_count(&count) > 1);
+        drop(source);
+        assert_eq!(Arc::strong_count(&count), 1);
+    }
+
+    /// What opaque pixels fall back to without a surface.
+    #[test]
+    fn opaque_rgba_image_keeps_source_alive_and_copies_nothing() {
         use objc2_core_graphics::CGImageAlphaInfo;
 
         let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
         let weak = Arc::downgrade(&pixels);
         let data = pixel_source(3, 1, pixels);
-        let picture = from_rgba(&data).unwrap();
-        assert!(!picture.is_surface());
+        let image = nsh_platform_apple::rgba::opaque_image(&data).unwrap();
         drop(data);
-        assert!(weak.upgrade().is_some());
-        let image = picture.cg_image().unwrap();
         assert_eq!(
             CGImage::alpha_info(Some(&image)),
             CGImageAlphaInfo::NoneSkipLast
@@ -2824,7 +2908,6 @@ mod tests {
             rgba(&image).2,
             [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
         );
-        drop(picture);
         assert!(weak.upgrade().is_some());
         drop(image);
         assert!(weak.upgrade().is_none());
@@ -2881,21 +2964,16 @@ mod tests {
         let mut times = Vec::new();
         for _ in 0..30 {
             let start = Instant::now();
-            let image = if baseline {
-                nsh_platform_apple::rgba::premultiplied_image(
-                    width,
-                    height,
-                    std::hint::black_box(data.rgba().unwrap().2),
-                )
-                .unwrap()
+            let picture = if baseline {
+                let pixels = std::hint::black_box(data.rgba().unwrap().2);
+                let image =
+                    nsh_platform_apple::rgba::premultiplied_image(width, height, pixels).unwrap();
+                Picture::still(Frame::Image(image), Natural::Pixels(width, height))
             } else {
-                from_rgba(std::hint::black_box(&data))
-                    .unwrap()
-                    .cg_image()
-                    .unwrap()
+                from_rgba(std::hint::black_box(&data)).unwrap()
             };
             times.push(start.elapsed().as_secs_f64() * 1000.0);
-            std::hint::black_box(&image);
+            std::hint::black_box(&picture);
         }
         times.sort_by(f64::total_cmp);
         let after = usage();
