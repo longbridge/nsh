@@ -2853,6 +2853,8 @@ final class Mounter {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
             box.rowsLayer = pointerEvents == 1 && a.role == A11y.ROLE_ROW_GROUP;
+            box.saysSteps = a.saysSteps();
+            if (box.saysSteps) steppers = true;
             box.sheetScrollHandoff = sheetScrollHandoff;
             box.setKeepsEdgeSwipe(keepsEdgeSwipe);
         }
@@ -5217,6 +5219,38 @@ final class Mounter {
     boolean wants(int id, int kind) {
         if (kind >= 64) return (eventsHigh.get(id) & (1L << (kind - 64))) != 0;
         return (events.get(id) & (1L << kind)) != 0;
+    }
+
+    /** Whether a box that says its steps ({@link Box#saysSteps}) was ever mounted: most apps have none. */
+    private boolean steppers;
+
+    /**
+     * Whether a service hears what {@code v} shows from an element around it that steps ({@link A11y#saysSteps}), as a
+     * plot says its axes' labels. That element has a scroll view's actions, so TalkBack takes its children for a
+     * list's items and stops on each one with a text in it (#8483): these are not important for accessibility. What
+     * can be acted on in it, announces its changes or has a name or a value of its own stays, with what is in it, and
+     * so does what a scroll view, an input or a native component in it holds.
+     */
+    boolean saidAround(View v) {
+        if (!steppers) return false;
+        View around = v;
+        do {
+            ViewParent parent = around.getParent();
+            if (!(parent instanceof Box || parent instanceof TextBox)) return false;
+            around = (View) parent;
+        } while (!(around instanceof Box && ((Box) around).saysSteps));
+        int by = ((Node) around).nodeId();
+        for (View cur = v; cur != around; cur = (View) cur.getParent()) {
+            if (cur instanceof ComponentBox || cur instanceof WidgetBox) return false;
+            int id = ((Node) cur).nodeId();
+            // The box in it that holds its children is itself.
+            if (id == by) return true;
+            if (cur.isFocusable() || cur.isClickable() || wants(id, Native.LONG_PRESS)) return false;
+            A11y a = a11y.get(id);
+            if (a != null && (a.accessible == 1 || a.label != null || a.hasValue || a.liveRegion != 0
+                    || a.actionNames.length > 0)) return false;
+        }
+        return true;
     }
 
     /** Whether {@code id} takes a drop of text ({@code TextDrop}): it listens and is enabled. */
