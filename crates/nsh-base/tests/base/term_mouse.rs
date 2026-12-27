@@ -56,6 +56,8 @@ static CELL: AtomicU32 = AtomicU32::new(0);
 struct HarnessProps {
     output: String,
     own: bool,
+    /// The view around the terminal has a context menu.
+    menu: bool,
 }
 
 #[component]
@@ -79,22 +81,27 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             api.write("\x1b[?1002;1006h".into());
         }))
         .child(
-            view().test_id("box").w(px(400.0)).h(px(95.0)).child(
-                terminal()
-                    .component_ref(&term)
-                    .font_family("monospace")
-                    .flex_1()
-                    .on_data(move |d: &SharedString| sent.update(|s| s.push(d.to_string()))),
-            ),
+            view()
+                .test_id("box")
+                .w(px(400.0))
+                .h(px(95.0))
+                .when(props.menu, |v| v.on_context_menu(|_: &ContextMenuEvent| {}))
+                .child(
+                    terminal()
+                        .component_ref(&term)
+                        .font_family("monospace")
+                        .flex_1()
+                        .on_data(move |d: &SharedString| sent.update(|s| s.push(d.to_string()))),
+                ),
         )
         .child(text(move || format!("Sent {:?}", sent.get())))
 }
 
 fn start(output: &str, own: bool) -> Headless {
-    start_on(output, own, Os::Linux)
+    start_on(output, own, false, Os::Linux)
 }
 
-fn start_on(output: &str, own: bool, os: Os) -> Headless {
+fn start_on(output: &str, own: bool, menu: bool, os: Os) -> Headless {
     let output = output.to_owned();
     let mut config = EngineConfig {
         viewport: Size::new(px(400.0), px(400.0)),
@@ -102,6 +109,7 @@ fn start_on(output: &str, own: bool, os: Os) -> Headless {
             HarnessProps {
                 output: output.clone(),
                 own,
+                menu,
             }
         }))
     };
@@ -272,10 +280,34 @@ fn the_other_buttons_are_pressed_once() {
     assert_eq!(new.matches(&report("")).count(), 3, "{new}");
 
     // Moved too far for a click, but within the cell.
-    let clicked = mouse(&mut app, EventKind::MouseUp, (3.0, 1.0), false, None, right);
+    let (from, to) = ((3.0, 0.6), (3.0, 1.4));
+    mouse(&mut app, EventKind::MouseMove, from, false, None, None);
+    mouse(&mut app, EventKind::MouseMove, to, false, right, None);
+    let clicked = mouse(&mut app, EventKind::MouseUp, to, false, None, right);
     let new = clicked.strip_prefix(dragged.trim_end_matches(']')).unwrap();
     assert!(new.contains(&report("2;4;2M")), "{new}");
     assert!(new.contains(&report("2;4;2m")), "{new}");
+    assert_eq!(new.matches(&report("")).count(), 2, "{new}");
+}
+
+#[test]
+fn a_click_the_apps_menu_takes_is_not_the_programs() {
+    let output = "$ abc\x1b[?1002;1006h";
+    let mut app = start(output, false);
+    app.right_click("id:terminal-mouse").unwrap();
+    let clicked = after(&mut app);
+    assert_eq!(clicked.matches(&report("2;")).count(), 2, "{clicked}");
+
+    let mut app = start_on(output, false, true, Os::Linux);
+    app.right_click("id:terminal-mouse").unwrap();
+    assert_eq!(after(&mut app), "[]");
+    // Nor one where the hand slipped into the next cell.
+    let right = Some(MouseButton::Right);
+    let (from, to) = ((2.0, 1.0), (3.0, 1.0));
+    mouse(&mut app, EventKind::MouseMove, from, false, None, None);
+    mouse(&mut app, EventKind::MouseMove, to, false, right, None);
+    let slipped = mouse(&mut app, EventKind::MouseUp, to, false, None, right);
+    assert_eq!(slipped, "[]");
 }
 
 #[test]
@@ -352,7 +384,7 @@ fn shift_and_a_notch_scroll_back() {
         (Os::MacOs, -3.0, 0.0),
     ] {
         let lines: String = (0..40).map(|i| format!("line {i}\r\n")).collect();
-        let mut app = start_on(&format!("{lines}$ abc\x1b[?1002;1006h"), false, os);
+        let mut app = start_on(&format!("{lines}$ abc\x1b[?1002;1006h"), false, false, os);
         let before = after(&mut app);
         let (back, on) = (
             WheelDelta::Lines(point(x, y)),
@@ -387,7 +419,12 @@ fn shift_and_a_notch_scroll_back() {
 #[test]
 fn a_gesture_that_began_with_shift_is_not_the_programs() {
     let lines: String = (0..40).map(|i| format!("line {i}\r\n")).collect();
-    let mut app = start_on(&format!("{lines}$ abc\x1b[?1002;1006h"), false, Os::MacOs);
+    let mut app = start_on(
+        &format!("{lines}$ abc\x1b[?1002;1006h"),
+        false,
+        false,
+        Os::MacOs,
+    );
     let before = after(&mut app);
     let by = |y: f32| WheelDelta::Points(point(px(0.0), px(y)));
     for i in 0..18 {
@@ -418,7 +455,7 @@ fn a_view_scrolled_back_before_the_program_tracks_keeps_the_mouse() {
 
 #[test]
 fn fingers_keep_scrolling() {
-    let mut app = start_on("$ abc\x1b[?1002;1006h", false, Os::Android);
+    let mut app = start_on("$ abc\x1b[?1002;1006h", false, false, Os::Android);
     assert_eq!(wheel(&mut app, 18.0), "[]");
     // A mouse is there: the program has it, until the next finger.
     mouse(

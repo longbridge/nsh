@@ -462,13 +462,11 @@ impl ElementRef {
     /// `listener` hears `kind` on the element until the current owner is
     /// disposed, after the element's own listeners.
     fn listen(&self, kind: EventKind, listener: Listener<EventPayload>) {
-        let enabled = Rc::new(Cell::new(false));
         let action = move |id: NodeId, on: bool| Action::Listen {
             id,
             kind,
             listener: listener.clone(),
             on,
-            enabled: enabled.clone(),
         };
         let Some(target) = self.target() else {
             return;

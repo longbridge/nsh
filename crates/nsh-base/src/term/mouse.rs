@@ -9,6 +9,7 @@ use std::{
 use nsh_core::{
     TouchEvent, TouchPhase,
     element::{MouseButton, WheelDelta},
+    input::within_press_slop,
     keymap::Modifiers,
     platform::{Idiom, Os},
     prelude::*,
@@ -54,6 +55,9 @@ struct Mouse {
     /// The cell the pointer was in last, none once it left: a move inside
     /// it sends nothing.
     last: Cell<Option<Place>>,
+    /// Where the pointer was last with none but the primary button down:
+    /// where the drag of another button began.
+    rest_at: Cell<Option<Point<Points>>>,
     /// The button the program was told is down.
     held: Cell<Option<u8>>,
     /// The button just let go was reported: the click that may follow is
@@ -148,6 +152,7 @@ impl Mouse {
             return;
         }
         let at = self.place(p.location);
+        self.rest_at.set(Some(p.location));
         match e.phase {
             // Shift is the selection's, pressed before the pointer moved.
             TouchPhase::Start if e.modifiers.shift || self.held.get().is_some() => {}
@@ -178,7 +183,8 @@ impl Mouse {
 
     /// The pointer moved with no button or another than the primary one
     /// down. No event says such a button went down: a drag tells the
-    /// program first, where the pointer was.
+    /// program first, where the pointer was, once it went too far for a
+    /// click ([`Self::aux_click`]).
     fn mouse_moved(&self, e: &MouseEvent) {
         self.pointer(e);
         let at = self.place(e.position);
@@ -187,6 +193,7 @@ impl Mouse {
             Some(MouseButton::Right) => RIGHT,
             Some(_) => return,
             None => {
+                self.rest_at.set(Some(e.position));
                 // Released outside the view.
                 if let Some(held @ (MIDDLE | RIGHT)) = self.held.get() {
                     self.release(held, e.modifiers, at);
@@ -198,9 +205,11 @@ impl Mouse {
                 return;
             }
         };
-        match (self.held.get(), self.last.get()) {
+        match (self.held.get(), self.rest_at.get()) {
             (Some(held), _) if held == button => {}
-            (None, Some(began)) => self.press(button, e.modifiers, began),
+            // A click yet, which the app's context menu may take.
+            (None, Some(began)) if within_press_slop(began, e.position) => return,
+            (None, Some(began)) => self.press(button, e.modifiers, self.place(began)),
             // Another button is down, or this one was pressed outside the
             // view.
             _ => return,
@@ -215,15 +224,12 @@ impl Mouse {
             _ => return,
         };
         let at = self.place(e.position);
-        // A press that moved too far for a click, but within a cell.
-        if self.held.get().is_none()
-            && let Some(began) = self.last.get()
-        {
-            self.press(button, e.modifiers, began);
-        }
+        self.rest_at.set(Some(e.position));
         self.reported.set(self.release(button, e.modifiers, at));
     }
 
+    /// A click of another button than the primary one, unless the app's
+    /// context menu took it.
     fn aux_click(&self, e: &AuxClickEvent) {
         let button = match e.button {
             AuxClickButton::Middle => MIDDLE,
@@ -336,6 +342,7 @@ pub(super) fn layer(term: Term, cell_width: Memo<Points>, lh: Memo<Points>) -> i
         cell_width,
         lh,
         last: Cell::default(),
+        rest_at: Cell::default(),
         held: Cell::default(),
         reported: Cell::default(),
         rest: Cell::default(),
@@ -438,7 +445,10 @@ pub(super) fn layer(term: Term, cell_width: Memo<Points>, lh: Memo<Points>) -> i
         })
         .on_touch(move |e: &TouchEvent| touch.touch(e))
         .on_mouse_move(move |e: &MouseEvent| moved.mouse_moved(e))
-        .on_mouse_leave(move |_: &MouseEvent| left.last.set(None))
+        .on_mouse_leave(move |_: &MouseEvent| {
+            left.last.set(None);
+            left.rest_at.set(None);
+        })
         .on_mouse_up(move |e: &MouseEvent| up.mouse_up(e))
         .on_aux_click(move |e: &AuxClickEvent| aux.aux_click(e))
         .on_wheel(move |e: &WheelEvent| wheel.wheel(e))

@@ -11,12 +11,7 @@
 //! at the start of a commit, so a view starts with all the props set in
 //! the JS turn before.
 
-use std::{
-    any::Any,
-    cell::{Cell, RefCell},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -1725,6 +1720,9 @@ pub(super) struct Components {
     /// Elements to measure once this commit is laid out
     /// ([`crate::element::ElementRef::measure`]).
     pub(super) measures: Vec<(NodeId, AnswerSlot<Option<crate::Measurement>>)>,
+    /// The nodes that listen to an event only for listeners refs added
+    /// ([`Core::listen_by_ref`]).
+    pub(super) ref_listening: Vec<(NodeId, EventKind)>,
     /// Lists to tell where their viewports start once this commit is laid
     /// out ([`crate::element::ElementRef::measure_scroll_position`]).
     pub(super) scroll_positions: Vec<(NodeId, AnswerSlot<Option<crate::ListScrollPosition>>)>,
@@ -1928,6 +1926,7 @@ impl Default for Components {
             next_fetch: 1,
             animations: FxHashMap::default(),
             measures: Vec::new(),
+            ref_listening: Vec::new(),
             scroll_positions: Vec::new(),
             transition_times: Vec::new(),
             text_contents: Vec::new(),
@@ -9519,37 +9518,45 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Adds a ref's `listener` of `kind` to node `id`, or takes it off
-    /// ([`crate::element::ElementRef::listen_mouse_move`]). `enabled` remembers that
-    /// the node listens to `kind` only for it.
+    /// ([`crate::element::ElementRef::listen_mouse_move`]).
     fn listen_by_ref(
         &mut self,
         id: NodeId,
         kind: EventKind,
         listener: Listener<EventPayload>,
         on: bool,
-        enabled: &Cell<bool>,
     ) {
         let id = self.base_of(id);
-        // The node may be gone by the time its listener is.
-        let (Ok(key), Some(host)) = (self.key(id), self.host_of(id)) else {
-            return;
-        };
-        let Some(inst) = self.components.instances.get_mut(&host) else {
+        let listening = &mut self.components.ref_listening;
+        let entry = listening.iter().position(|&(n, k)| n == id && k == kind);
+        let host = self.key(id).ok().zip(self.host_of(id));
+        let inst = host.and_then(|(_, host)| self.components.instances.get_mut(&host));
+        let (Some((key, host)), Some(inst)) = (host, inst) else {
+            // The node may be gone by the time its listener is.
+            if let Some(entry) = entry {
+                self.components.ref_listening.swap_remove(entry);
+            }
             return;
         };
         if on {
             inst.handlers.push(id, kind, listener);
-        } else {
-            inst.handlers.remove_listener(id, &listener);
-            // Another ref's is still there, or the node's own.
-            if !enabled.get() || inst.handlers.of(id).iter().any(|(k, _)| *k == kind) {
+            if self.nodes[key as usize].events.contains(kind) {
                 return;
             }
+            if entry.is_none() {
+                self.components.ref_listening.push((id, kind));
+            }
+        } else {
+            inst.handlers.remove_listener(id, &listener);
+            let Some(entry) = entry else {
+                return;
+            };
+            // Another ref's is still there, or the node's own.
+            if inst.handlers.of(id).iter().any(|(k, _)| *k == kind) {
+                return;
+            }
+            self.components.ref_listening.swap_remove(entry);
         }
-        if on && self.nodes[key as usize].events.contains(kind) {
-            return;
-        }
-        enabled.set(on);
         let op = if id == host {
             // A listener the app gives the component, or takes back,
             // meanwhile leaves the root's own.
@@ -9577,8 +9584,7 @@ impl<M: TextEngine> Core<M> {
                 kind,
                 listener,
                 on,
-                enabled,
-            } => self.listen_by_ref(id, kind, listener, on, &enabled),
+            } => self.listen_by_ref(id, kind, listener, on),
             // Answered as the command leaves for the platform
             // (`Core::take_commands`) or when the platform reports it.
             Action::WriteClipboard(command, answer) => {

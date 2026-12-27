@@ -80,8 +80,6 @@ pub(crate) enum Action {
         kind: crate::EventKind,
         listener: super::Listener<crate::EventPayload>,
         on: bool,
-        /// Whether the node listens to `kind` only for this listener.
-        enabled: Rc<Cell<bool>>,
     },
     /// The temporary file of a video's `blob:` or `data:` source is written,
     /// or could not be.

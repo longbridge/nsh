@@ -17,7 +17,8 @@ The terminal cursor stays hidden during composition and returns when it ends. `o
 text once composition ends, including any parts confirmed during that composition; cancelling sends no composed text.
 
 While the program tracks the mouse (tmux, Vim and htop can), clicks, drags and the wheel go to it through `onData`.
-Hold Shift to select text or scroll back instead; while you are scrolled back the mouse stays with the terminal. The
+Hold Shift to select text or scroll back instead (in a browser, Shift and the wheel do not scroll back); while you are
+scrolled back the mouse stays with the terminal. A right click that opens the app's own context menu is not sent. The
 reports are in SGR form (mode 1006), which current programs ask for. Fingers keep scrolling the terminal, and iOS
 sends no mouse reports.
 
