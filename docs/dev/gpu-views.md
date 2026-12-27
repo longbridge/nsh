@@ -126,6 +126,11 @@ window does not show; a renderer's events after the last tick ask Java for one (
 surface are dropped on a thread of their own: the render thread may be waiting for one of the window's buffers, which
 HWUI releases, and the UI thread never waits for it.
 
+On OpenGL ES (a phone without Vulkan, or whose Vulkan driver is passed over) the UI thread does not poll the device
+(`main_thread_polls`): a poll takes the lock of the GL context, which the render thread holds while `eglSwapBuffers`
+waits for the GPU and for a free buffer, and HWUI frees one only once the UI thread draws. The render thread polls
+instead, until the GPU finished each frame, as it does for `on_gpu_done` callbacks.
+
 ## Tests
 
 `crates/nsh-gpu` tests the registration, `crates/nsh-engine/src/gpu.rs` renders offscreen and reads pixels back (skipped

@@ -249,8 +249,9 @@ enum Submit {
 /// instance alone takes some 200 ms to open (Direct3D 12's: a few). Then
 /// every backend at once, as before, for a machine whose only Direct3D 12
 /// adapter is the software one ([`takes`]). Android offers OpenGL ES alone
-/// second, for a phone whose Vulkan driver the renderer passes over
-/// ([`broken_vulkan`]).
+/// second, for a phone without Vulkan or whose Vulkan driver the renderer
+/// passes over ([`broken_vulkan`]): OpenGL ES cannot show frames on a window
+/// from an instance that has Vulkan as well ([`takes`]).
 pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     if cfg!(all(target_os = "linux", not(target_os = "android"))) {
         vec![wgpu::Backends::GL, wgpu::Backends::PRIMARY]
@@ -293,7 +294,10 @@ pub(crate) fn power_preference(
 /// from the last entry, which offers every backend, so that a hardware
 /// adapter of another one sorts ahead of it. On Android never one whose
 /// Vulkan driver is known to crash ([`broken_vulkan`]) or crashed in a
-/// previous launch (`guard`): OpenGL ES is next.
+/// previous launch (`guard`): OpenGL ES is next. OpenGL ES there only from
+/// the last entry, which offers it alone: wgpu makes a window's surface for
+/// every backend of its instance, and Vulkan's loader connects to the window
+/// even without a device, which then refuses EGL (`EGL_BAD_ALLOC`).
 pub(crate) fn takes(
     adapter: &wgpu::AdapterInfo,
     last_entry: bool,
@@ -315,7 +319,13 @@ pub(crate) fn takes(
         );
         return false;
     }
-    last_entry || !cfg!(windows) || adapter.device_type != wgpu::DeviceType::Cpu
+    if last_entry {
+        return true;
+    }
+    if cfg!(target_os = "android") {
+        return adapter.backend != wgpu::Backend::Gl;
+    }
+    !cfg!(windows) || adapter.device_type != wgpu::DeviceType::Cpu
 }
 
 /// Whether `adapter` is an OpenGL context on Linux in which wgpu 30 leaves
@@ -3348,6 +3358,16 @@ mod tests {
     }
 
     #[test]
+    fn android_takes_opengl_es_only_from_an_instance_without_vulkan() {
+        let integrated = wgpu::DeviceType::IntegratedGpu;
+        let gl = adapter_info(wgpu::Backend::Gl, 0x13b5, "Mali-G57", integrated);
+        assert_eq!(takes(&gl, false, None), !cfg!(target_os = "android"));
+        assert!(takes(&gl, true, None));
+        let vulkan = adapter_info(wgpu::Backend::Vulkan, 0x13b5, "Mali-G57", integrated);
+        assert!(takes(&vulkan, false, None));
+    }
+
+    #[test]
     fn windows_dx12_entry_uses_default_adapter_preference() {
         for fallback in [
             wgpu::PowerPreference::LowPower,
@@ -3427,7 +3447,7 @@ mod tests {
             assert_eq!(
                 backend_order().last(),
                 Some(&wgpu::Backends::GL),
-                "OpenGL ES alone comes after a passed-over Vulkan adapter"
+                "OpenGL ES alone comes after a passed-over adapter"
             );
         }
     }
