@@ -3,9 +3,12 @@ package com.longbridge.nsh;
 import android.content.ContentProvider;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
@@ -74,6 +77,33 @@ public final class FilesProvider extends ContentProvider {
                 .build();
     }
 
+    /** The parameters of a file made once it is opened: the key of its maker, and the bytes it will have. */
+    private static final String LATE = "late";
+    private static final String LATE_SIZE = "size";
+
+    /** {@code uri} ({@link #uriFor}) of a file that is made once it is opened ({@link Activities#contentUri}). */
+    static Uri lateUri(Uri uri, long late, long size) {
+        Uri.Builder made = uri.buildUpon().appendQueryParameter(LATE, Long.toString(late));
+        if (size >= 0) made.appendQueryParameter(LATE_SIZE, Long.toString(size));
+        return made.build();
+    }
+
+    /** The number {@code uri} has as {@code name}, or {@code null}. */
+    private static Long number(Uri uri, String name) {
+        String value = uri.getQueryParameter(name);
+        if (value == null) return null;
+        try {
+            return Long.valueOf(value);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** Whether the file of {@code uri} is still to be made. */
+    private static boolean isLate(Uri uri, File file) {
+        return !file.isFile() && number(uri, LATE) != null;
+    }
+
     /** The MIME type of the file at {@code path}, its extension's, else
      * {@code application/octet-stream}. */
     public static String typeOf(Context context, File file) {
@@ -110,7 +140,7 @@ public final class FilesProvider extends ContentProvider {
             if (OpenableColumns.DISPLAY_NAME.equals(columns[i])) {
                 row[i] = file.getName();
             } else if (OpenableColumns.SIZE.equals(columns[i])) {
-                row[i] = file.exists() ? file.length() : 0L;
+                row[i] = isLate(uri, file) ? number(uri, LATE_SIZE) : (Long) (file.exists() ? file.length() : 0L);
             }
         }
         cursor.addRow(row);
@@ -127,12 +157,32 @@ public final class FilesProvider extends ContentProvider {
     public ParcelFileDescriptor openFile(Uri uri, String mode)
             throws FileNotFoundException {
         File file = fileFor(uri);
+        if (file != null && isLate(uri, file)) {
+            // The other app waits on this thread; the app's own main thread would hold up what makes the file.
+            if (Looper.getMainLooper().isCurrentThread() || !Activities.nativeMake(number(uri, LATE))) {
+                throw new FileNotFoundException(uri.toString());
+            }
+        }
         if (file == null || !file.isFile()) throw new FileNotFoundException(uri.toString());
         if ("r".equals(mode)) return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
         // Viewers only ever read; only an output file takes another app's answer.
         if (!isOutput(getContext(), file)) throw new FileNotFoundException(uri.toString());
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode));
     }
+
+    /** A thumbnail alone does not make a file: only what reads the whole of it does. */
+    @Override
+    public AssetFileDescriptor openTypedAssetFile(Uri uri, String mimeTypeFilter, Bundle opts)
+            throws FileNotFoundException {
+        File file = fileFor(uri);
+        if (opts != null && opts.containsKey(THUMBNAIL_SIZE) && file != null && isLate(uri, file)) {
+            throw new FileNotFoundException(uri.toString());
+        }
+        return super.openTypedAssetFile(uri, mimeTypeFilter, opts);
+    }
+
+    /** {@code ContentResolver.EXTRA_SIZE} (Android 10): the size of the thumbnail asked for. */
+    private static final String THUMBNAIL_SIZE = "android.content.extra.SIZE";
 
     @Override
     public Uri insert(Uri uri, ContentValues values) {

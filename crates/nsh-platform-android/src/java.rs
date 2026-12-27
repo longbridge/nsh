@@ -223,7 +223,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         activities_content_uri: env.get_static_method_id(
             activities_class,
             "contentUri",
-            "(Ljava/lang/String;)[Ljava/lang/Object;",
+            "(Ljava/lang/String;JJ)[Ljava/lang/Object;",
         )?,
         picker_probe: env.get_static_method_id(picker_class, "probe", "([B)[Ljava/lang/Object;")?,
         picker_encode: env.get_static_method_id(

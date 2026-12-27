@@ -88,14 +88,17 @@ final class Activities {
     /**
      * {@code nsh::activity::content_uri}: the {@code content:} URI another app reads the file at {@code path} through
      * ({@link FilesProvider}) and its MIME type, as {@code [uri, type]}; an empty array when the provider does not serve
-     * the file (it is outside the app's own storage), {@code null} before any {@code NshView} was made. Any thread.
+     * the file (it is outside the app's own storage), {@code null} before any {@code NshView} was made. A file that is
+     * made once it is opened has the key of its maker as {@code late} (0: none) and the bytes it will have as
+     * {@code size} (-1: not known). Any thread.
      */
-    static Object[] contentUri(String path) {
+    static Object[] contentUri(String path, long late, long size) {
         Context context = Permissions.application();
         if (context == null) return null;
         File file = new File(path);
         android.net.Uri uri = FilesProvider.uriFor(context, file);
         if (uri == null) return new Object[0];
+        if (late != 0) uri = FilesProvider.lateUri(uri, late, size);
         return new Object[] {uri, FilesProvider.typeOf(context, file)};
     }
 
@@ -116,6 +119,9 @@ final class Activities {
 
     /** Answers Rust's request {@code key}: the result's code and data, or an error ({@code reason}, {@code message}). */
     private static native void nativeResult(long key, int code, Intent data, String reason, String message);
+
+    /** Makes the file of maker {@code key} ({@link #contentUri}), waiting for it: whether it is at its path now. */
+    static native boolean nativeMake(long key);
 
     /**
      * {@code activity}'s {@link Results}, added when it has none; {@code null} once the activity saved its state (the

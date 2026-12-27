@@ -42,16 +42,17 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicI64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use jni::{
     JNIEnv,
     objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue},
     signature::{Primitive, ReturnType},
-    sys::{jint, jlong},
+    sys::{jboolean, jint, jlong},
 };
 use rustc_hash::FxHashMap;
 use tokio::sync::oneshot;
@@ -108,6 +109,16 @@ type Answer = Result<ActivityResult, ActivityError>;
 /// The activities started and not answered yet, by key.
 static PENDING: Mutex<Option<FxHashMap<i64, oneshot::Sender<Answer>>>> = Mutex::new(None);
 static NEXT: AtomicI64 = AtomicI64::new(1);
+
+/// What writes a file another app opens, and whether it could.
+type Make = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The makers of [`late_content_uri`]'s files, by key, and since when.
+static LATE: Mutex<Option<FxHashMap<i64, (Instant, Make)>>> = Mutex::new(None);
+
+/// How long another app may open a file made later: it can come back to
+/// what was shared with it.
+const LATE_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 /// Starts `intent` from the activity in front and resolves with what it
 /// answers, once it does (the user going back answers
@@ -239,15 +250,59 @@ pub struct ContentUri {
 /// `FilesProvider` serves. Check the app may read the file
 /// first (`System::readable_file` in a module). Any thread.
 pub fn content_uri(env: &mut JNIEnv<'_>, path: &Path) -> Result<Option<ContentUri>, ActivityError> {
+    served_uri(env, path, 0, None)
+}
+
+/// [`content_uri`] of a file that is made once another app opens it: `make`
+/// then writes the whole file to `path` and returns `true`, or `false` when
+/// it cannot, which fails the other app's open. It runs on a thread the
+/// other app waits on, never the main one, maybe several times and at once,
+/// for an hour from now. `size` is what an app that asks before it opens is
+/// told. Any thread.
+pub fn late_content_uri(
+    env: &mut JNIEnv<'_>,
+    path: &Path,
+    size: Option<u64>,
+    make: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<Option<ContentUri>, ActivityError> {
+    let key = NEXT.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut late = LATE.lock().unwrap_or_else(|e| e.into_inner());
+        let late = late.get_or_insert_with(FxHashMap::default);
+        late.retain(|_, (since, _)| since.elapsed() < LATE_LIFETIME);
+        late.insert(key, (Instant::now(), Arc::new(make)));
+    }
+    let served = served_uri(env, path, key, size);
+    if !matches!(served, Ok(Some(_)))
+        && let Some(late) = LATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        late.remove(&key);
+    }
+    served
+}
+
+/// `Activities.contentUri`: `late` is the key of the file's maker in
+/// [`LATE`], 0 for a file there already is.
+fn served_uri(
+    env: &mut JNIEnv<'_>,
+    path: &Path,
+    late: i64,
+    size: Option<u64>,
+) -> Result<Option<ContentUri>, ActivityError> {
     let made = (|| -> jni::errors::Result<Option<Option<ContentUri>>> {
         let path = env.new_string(path.to_string_lossy())?;
+        let size = size.and_then(|size| i64::try_from(size).ok()).unwrap_or(-1);
         // SAFETY: the signature checked in `java::init`.
         let made = unsafe {
             env.call_static_method_unchecked(
                 <&JClass<'_>>::from(java().activities.as_obj()),
                 java().activities_content_uri,
                 ReturnType::Array,
-                &[JValue::Object(&path).as_jni()],
+                &[
+                    JValue::Object(&path).as_jni(),
+                    JValue::Long(late).as_jni(),
+                    JValue::Long(size).as_jni(),
+                ],
             )
         }?
         .l()?;
@@ -334,6 +389,26 @@ extern "system" fn Java_com_longbridge_nsh_Activities_nativeResult(
         }
     };
     answer(key, result);
+}
+
+/// `Activities.nativeMake`: makes the file of maker `key`, waiting for it.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Activities_nativeMake(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    key: jlong,
+) -> jboolean {
+    let make = LATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|late| late.get(&key))
+        .filter(|(since, _)| since.elapsed() < LATE_LIFETIME)
+        .map(|(_, make)| make.clone());
+    let made = make.is_some_and(|make| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make())).unwrap_or(false)
+    });
+    jboolean::from(made)
 }
 
 #[cfg(test)]

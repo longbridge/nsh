@@ -140,8 +140,59 @@ const REFUSED_SCHEMES: &[&str] = &[
     "asset",
 ];
 
+/// A local file that is made only once the target the user chose reads it:
+/// the share sheet shows at once, with the file's name and type, and a file
+/// that takes long to make (a download) is made for a target only.
+#[derive(Clone)]
+pub struct LateFile {
+    path: PathBuf,
+    size: Option<u64>,
+    make: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl LateFile {
+    /// A file at `path` (absolute, in a directory that exists), which `make`
+    /// writes: the whole file is at `path` when it returns `true`, and
+    /// `false` fails the target. `make` runs on a thread of the system that
+    /// may block, never the main one; a target may read the file several
+    /// times, also at once, so `make` writes it the first time and gives the
+    /// same answer afterwards. On Android a target may read it after the
+    /// share was answered, up to an hour later.
+    pub fn new(path: impl Into<PathBuf>, make: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            path: path.into(),
+            size: None,
+            make: Arc::new(make),
+        }
+    }
+
+    /// The bytes the file will have, for a target that asks before it reads.
+    pub fn size(mut self, bytes: u64) -> Self {
+        self.size = Some(bytes);
+        self
+    }
+}
+
+impl std::fmt::Debug for LateFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LateFile")
+            .field("path", &self.path)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for LateFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.size == other.size && Arc::ptr_eq(&self.make, &other.make)
+    }
+}
+
+impl Eq for LateFile {}
+
 /// What the app asks the system to share. At least one of
-/// [`Self::text`], [`Self::url`] and [`Self::files`] is given.
+/// [`Self::text`], [`Self::url`], [`Self::files`] and
+/// [`Self::late_files`] is given.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShareRequest {
@@ -155,6 +206,10 @@ pub struct ShareRequest {
     pub url: Option<String>,
     /// Local files to share, by absolute path.
     pub files: Vec<PathBuf>,
+    /// Files made only once the target the user chose reads them, shared
+    /// after [`Self::files`] (iOS and Android; elsewhere a share with one
+    /// fails with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`).
+    pub late_files: Vec<LateFile>,
     /// The view the share sheet points at where it shows as a popover
     /// (iPad, macOS); `None`: the middle of the window.
     pub anchor: Option<NodeId>,
@@ -191,6 +246,13 @@ impl ShareRequest {
         self
     }
 
+    /// Shares `file`, made once the target the user chose reads it, after
+    /// the files there already are.
+    pub fn late_file(mut self, file: LateFile) -> Self {
+        self.late_files.push(file);
+        self
+    }
+
     /// Points the share sheet at `anchor` where it shows as a popover; a
     /// ref that names no view yet leaves it at the middle of the window.
     pub fn anchor(mut self, anchor: &ElementRef) -> Self {
@@ -212,7 +274,11 @@ impl ShareRequest {
     /// says what is wrong.
     pub(crate) fn check(&self) -> Result<(), String> {
         let text = self.text.as_deref().filter(|text| !text.is_empty());
-        if text.is_none() && self.url.is_none() && self.files.is_empty() {
+        if text.is_none()
+            && self.url.is_none()
+            && self.files.is_empty()
+            && self.late_files.is_empty()
+        {
             return Err("share: give `text`, `url` or `files`".into());
         }
         for (name, value) in [("title", &self.title), ("text", &self.text)] {
@@ -225,10 +291,14 @@ impl ShareRequest {
         if let Some(url) = &self.url {
             check_url(url)?;
         }
-        if self.files.len() > MAX_FILES {
+        if self.files.len() + self.late_files.len() > MAX_FILES {
             return Err(format!("share: at most {MAX_FILES} files"));
         }
-        if let Some(path) = self.files.iter().find(|path| !absolute(path)) {
+        let mut paths = self
+            .files
+            .iter()
+            .chain(self.late_files.iter().map(|file| &file.path));
+        if let Some(path) = paths.find(|path| !absolute(path)) {
             return Err(format!(
                 "share: `{}` is not an absolute path",
                 path.display()
@@ -277,6 +347,8 @@ pub(crate) struct ShareSheet {
     pub(crate) url: Option<String>,
     /// The files' absolute paths.
     pub(crate) files: Vec<String>,
+    /// The files to make once they are read.
+    pub(crate) late_files: Vec<LateFile>,
     /// The view the sheet points at where it is a popover: the platform
     /// places it at that element's native view, in whatever window or
     /// modal it is, when it is in a window. `None`: the middle of the
@@ -297,8 +369,19 @@ impl ShareSheet {
                 .into_iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
+            late_files: request.late_files,
             anchor: request.anchor,
         }
+    }
+
+    /// The paths of all its files, those made later last.
+    fn all_files(&self) -> Vec<String> {
+        let late = self.late_files.iter();
+        self.files
+            .iter()
+            .cloned()
+            .chain(late.map(|file| file.path.to_string_lossy().into_owned()))
+            .collect()
     }
 
     /// The text a platform that shares one string shares: the text and
@@ -611,6 +694,14 @@ pub async fn show(request: ShareRequest) -> Result<ShareOutcome, ShareError> {
         return Err(ShareError::denied());
     }
     request.check().map_err(ShareError::failed)?;
+    if cfg!(not(any(target_os = "ios", target_os = "android")))
+        && !request.late_files.is_empty()
+        && backend().is_none()
+    {
+        return Err(ShareError::unavailable(
+            "share: this platform shares no file that is made later",
+        ));
+    }
     let owner = nsh_core::element::engine_id();
     let (reply, mut answer) = Reply::new(owner);
     // One sheet at a time: the one still open ends as dismissed, so a

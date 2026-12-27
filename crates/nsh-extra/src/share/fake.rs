@@ -91,7 +91,7 @@ impl FakeShare {
                         ("title", text(&sheet.title)),
                         ("text", text(&sheet.text)),
                         ("url", text(&sheet.url)),
-                        ("files", JsonValue::from(sheet.files.clone())),
+                        ("files", JsonValue::from(sheet.all_files())),
                         ("anchored", JsonValue::Bool(sheet.anchor.is_some())),
                     ])
                 })

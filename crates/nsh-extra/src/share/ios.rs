@@ -1,8 +1,9 @@
 //! The share sheet on iOS: `UIActivityViewController`, presented over the
 //! top controller of the surface's window (`nsh::presenting_controller`'s
 //! surface, found with `nsh::native_view`). The text and the link are items
-//! of their own, the files file URLs; the title is the subject the first
-//! item gives (a mail's subject line). On an iPad the sheet is a popover
+//! of their own, the files file URLs (one made later an item that makes it
+//! when its target asks); the title is the subject the first item gives (a
+//! mail's subject line). On an iPad the sheet is a popover
 //! pointing at the anchor's view, or at the middle of the surface without
 //! an arrow. Its completion answers the share: shared with the activity
 //! type that finished, or dismissed. A new share of the same engine closes
@@ -23,19 +24,20 @@ use nsh_core::{
     element::{EngineId, run_on_main_thread},
 };
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
-    rc::Retained,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, class, define_class,
+    msg_send,
+    rc::{Allocated, Retained},
     runtime::{AnyObject, Bool, ProtocolObject},
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_ui_kit::{
-    UIActivityItemSource, UIActivityType, UIActivityTypeSaveToCameraRoll, UIActivityViewController,
-    UIPopoverArrowDirection, UIView, UIViewController, UIViewControllerTransitionCoordinator,
-    UIViewControllerTransitionCoordinatorContext,
+    UIActivityItemProvider, UIActivityItemSource, UIActivityType, UIActivityTypeSaveToCameraRoll,
+    UIActivityViewController, UIPopoverArrowDirection, UIView, UIViewController,
+    UIViewControllerTransitionCoordinator, UIViewControllerTransitionCoordinatorContext,
 };
 
-use super::{Reply, ShareError, ShareOutcome, ShareSheet};
+use super::{LateFile, Reply, ShareError, ShareOutcome, ShareSheet};
 
 /// The most main-thread turns a share looks for its surface's views on.
 /// A batch being applied holds the surface, and UIKit can run the main
@@ -148,6 +150,109 @@ impl ShareItem {
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
     }
+}
+
+// `LPLinkMetadata`, which gives the sheet's heading of a file made later.
+#[link(name = "LinkPresentation", kind = "framework")]
+unsafe extern "C" {}
+
+/// What a file made later holds: the file, the subject it gives and the
+/// icon of its type.
+pub(crate) struct LateIvars {
+    file: LateFile,
+    subject: Option<Retained<NSString>>,
+    icon: Option<Retained<AnyObject>>,
+}
+
+define_class!(
+    /// A file of the sheet that is made once the target the user chose asks
+    /// for it (`UIActivityItemProvider`, which asks on a thread of its own):
+    /// until then an empty file of its name stands for it, which the sheet
+    /// reads the type from.
+    #[unsafe(super(UIActivityItemProvider))]
+    #[ivars = LateIvars]
+    pub(crate) struct LateItem;
+
+    impl LateItem {
+        #[unsafe(method_id(item))]
+        fn item(&self) -> Retained<AnyObject> {
+            let file = &self.ivars().file;
+            // On the main thread the wait would hold up the app, and the
+            // maker's own work with it.
+            if MainThreadMarker::new().is_some() || !(file.make)() {
+                // Without the empty file the target fails, instead of
+                // sending it.
+                let _ = std::fs::remove_file(&file.path);
+            }
+            object(file_url(&file.path))
+        }
+
+        #[unsafe(method_id(activityViewController:subjectForActivityType:))]
+        fn subject(
+            &self,
+            _controller: &UIActivityViewController,
+            _activity: Option<&UIActivityType>,
+        ) -> Retained<NSString> {
+            self.ivars().subject.clone().unwrap_or_default()
+        }
+
+        // Read from the empty file, the heading would tell a size of zero.
+        #[unsafe(method_id(activityViewControllerLinkMetadata:))]
+        fn metadata(&self, _controller: &UIActivityViewController) -> Option<Retained<AnyObject>> {
+            let ivars = self.ivars();
+            let name = ivars.file.path.file_name().unwrap_or_default().to_string_lossy();
+            // SAFETY: `LPLinkMetadata`'s and `NSItemProvider`'s own
+            // initializers and properties, with objects of the types they
+            // take (a string, a provider of an image).
+            unsafe {
+                let metadata: Retained<AnyObject> = msg_send![class!(LPLinkMetadata), new];
+                let () = msg_send![&metadata, setTitle: &*NSString::from_str(&name)];
+                if let Some(icon) = &ivars.icon {
+                    let provider: Allocated<AnyObject> = msg_send![class!(NSItemProvider), alloc];
+                    let provider: Retained<AnyObject> =
+                        msg_send![provider, initWithObject: &**icon];
+                    let () = msg_send![&metadata, setIconProvider: &*provider];
+                }
+                Some(metadata)
+            }
+        }
+    }
+);
+
+impl LateItem {
+    /// The item of `file`, with an empty file in its place where there is
+    /// none yet.
+    fn new(file: LateFile, subject: Option<Retained<NSString>>) -> std::io::Result<Retained<Self>> {
+        if let Err(error) = std::fs::File::create_new(&file.path)
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+        let url = file_url(&file.path);
+        // SAFETY: a controller of a file URL, asked for the icons of the
+        // file's type (an array of images) on the main thread.
+        let icon = unsafe {
+            let controller: Retained<AnyObject> = msg_send![
+                class!(UIDocumentInteractionController),
+                interactionControllerWithURL: &*url
+            ];
+            let icons: Retained<NSArray<AnyObject>> = msg_send![&controller, icons];
+            icons.lastObject()
+        };
+        let this = Self::alloc().set_ivars(LateIvars {
+            file,
+            subject,
+            icon,
+        });
+        // SAFETY: the superclass's designated initializer, with a URL, which
+        // a share sheet takes.
+        Ok(unsafe { msg_send![super(this), initWithPlaceholderItem: &*url] })
+    }
+}
+
+/// The file URL of `path`.
+fn file_url(path: &std::path::Path) -> Retained<NSURL> {
+    NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
 }
 
 /// `value` as the object an `NSArray` of items holds.
@@ -267,13 +372,27 @@ fn present(owner: Option<EngineId>, sheet: &ShareSheet, reply: Reply) -> bool {
     for path in &sheet.files {
         items.push(object(NSURL::fileURLWithPath(&NSString::from_str(path))));
     }
+    let title = sheet.title.as_deref().map(NSString::from_str);
+    if let Some(title) = &title
+        && !items.is_empty()
+    {
+        let first = items.remove(0);
+        let item = ShareItem::new(first, Some(title.clone()));
+        items.insert(0, object(item));
+    }
+    for file in &sheet.late_files {
+        match LateItem::new(file.clone(), title.clone()) {
+            Ok(item) => items.push(object(item)),
+            Err(error) => {
+                return fail(ShareError::failed(format!(
+                    "share: cannot make `{}`: {error}",
+                    file.path.display()
+                )));
+            }
+        }
+    }
     if items.is_empty() {
         return fail(ShareError::failed("share: nothing to share"));
-    }
-    if let Some(title) = &sheet.title {
-        let first = items.remove(0);
-        let item = ShareItem::new(first, Some(NSString::from_str(title)));
-        items.insert(0, object(item));
     }
     let items = NSArray::from_retained_slice(&items);
     // SAFETY: the items are objects a share sheet takes (strings, URLs and

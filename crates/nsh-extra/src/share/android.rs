@@ -4,7 +4,7 @@
 //! the link go as `EXTRA_TEXT`, the title as `EXTRA_SUBJECT` and the
 //! chooser's title, the files as the `content:` URIs the runtime's file
 //! provider serves them at (`nsh::activity::content_uri`: only files of the
-//! app's own storage). The chooser tells which app the user chose through
+//! app's own storage; one made later is made when the chosen app opens it). The chooser tells which app the user chose through
 //! an `IntentSender` broadcast, heard in Rust (`nsh::receiver`), which
 //! answers the share as shared to that app's package; Android tells
 //! nothing of what the app then does. The chooser's result without that
@@ -275,6 +275,28 @@ fn send_intent<'local>(
             Ok(None) => {
                 return Err(ShareError::unavailable(format!(
                     "share: `{path}` is not in the app's own storage, which Android shares from"
+                )));
+            }
+            Err(error) => {
+                return Err(ShareError::failed(format!(
+                    "share: cannot show the share sheet: {error}"
+                )));
+            }
+        };
+        mime = Some(match mime {
+            None => served.mime.clone(),
+            Some(mime) => common_type(&mime, &served.mime),
+        });
+        uris.push(served.uri);
+    }
+    for file in &sheet.late_files {
+        let make = file.make.clone();
+        let served = match activity::late_content_uri(env, &file.path, file.size, move || make()) {
+            Ok(Some(served)) => served,
+            Ok(None) => {
+                return Err(ShareError::unavailable(format!(
+                    "share: `{}` is not in the app's own storage, which Android shares from",
+                    file.path.display()
                 )));
             }
             Err(error) => {
