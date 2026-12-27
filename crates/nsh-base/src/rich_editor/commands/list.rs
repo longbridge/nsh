@@ -16,7 +16,8 @@ use crate::rich_editor::{
 
 /// Wraps the selected blocks in a list of `list_ty` (with `attrs`). At the
 /// start of an item that is not the list's first, the blocks join the item
-/// before instead (a nested list).
+/// before instead (a nested list); it does nothing where the node before is
+/// not one they can join, such as a rule.
 pub fn wrap_in_list(list_ty: NodeType, attrs: Option<Attrs>) -> BoxCommand {
     command(move |state, mut dispatch| {
         let selection = state.selection();
@@ -58,8 +59,14 @@ pub fn wrap_range_in_list(
             .compatible_content(list_ty)
         && range.start_index() == 0
     {
-        // The list's first item has no item before.
-        if range.from.index(range.depth - 1) == 0 {
+        // The list's first item has nothing before it, and the replace step
+        // joins nodes only where their contents are compatible: a leaf has none.
+        let index = range.from.index(range.depth - 1);
+        let joins = index > 0 && {
+            let before = range.from.node(range.depth - 1).child(index - 1);
+            before.ty().compatible_content(range.parent().ty())
+        };
+        if !joins {
             return false;
         }
         let insert = resolve(&doc, range.start() - 2);
@@ -550,6 +557,63 @@ mod tests {
             )],
         );
         assert!(wrapped.doc().eq(&expected), "{:?}", wrapped.doc().to_json());
+    }
+
+    // `wrap_in_list` at the start of the last item `[paragraph "p"]` of a list
+    // holding `before` and that item; the list it leaves. The schema's lists
+    // take more than items.
+    fn wrap_after(before: &[&str]) -> Option<String> {
+        let s = crate::rich_editor::model::SchemaSpec::from_json(&serde_json::json!({
+            "nodes": [
+                ["doc", {"content": "list+"}],
+                ["list", {"content": "(hr | figure | item)+"}],
+                ["item", {"content": "(paragraph | list)+"}],
+                ["figure", {"content": "title list?"}],
+                ["hr", {}],
+                ["title", {"content": "text*"}],
+                ["paragraph", {"content": "text*"}],
+                ["text", {}]
+            ]
+        }))
+        .unwrap();
+        let node = |name: &&str| match *name {
+            "hr" => n(&s, "hr", vec![]),
+            "figure" => n(&s, "figure", vec![n(&s, "title", vec![t(&s, "t")])]),
+            _ => n(&s, "item", vec![p(&s, "a")]),
+        };
+        let mut children: Vec<_> = before.iter().map(node).collect();
+        children.push(n(&s, "item", vec![p(&s, "p")]));
+        let doc = n(&s, "doc", vec![n(&s, "list", children)]);
+        // Before the closing tokens of the paragraph, the item and the list.
+        let cursor = doc.content().size() - 3;
+        let wrap = wrap_in_list(s.node_type("list").unwrap(), None);
+        let wrapped = apply(&state(doc, cursor, cursor), wrap.as_ref())?;
+        wrapped.doc().check().unwrap();
+        Some(wrapped.doc().child(0).to_string())
+    }
+
+    #[test]
+    fn wrap_in_list_leaves_an_item_after_a_leaf() {
+        assert_eq!(wrap_after(&["hr"]), None);
+        assert_eq!(wrap_after(&["item", "hr"]), None);
+    }
+
+    #[test]
+    fn wrap_in_list_leaves_an_item_after_a_node_it_cannot_join() {
+        // A figure takes a list, but its content is not an item's.
+        assert_eq!(wrap_after(&["figure"]), None);
+    }
+
+    #[test]
+    fn wrap_in_list_nests_an_item_in_the_item_before() {
+        let nested = r#"item(paragraph("a"), list(item(paragraph("p"))))"#;
+        assert_eq!(wrap_after(&["item"]), Some(format!("list({nested})")));
+        assert_eq!(
+            wrap_after(&["hr", "item"]),
+            Some(format!("list(hr, {nested})"))
+        );
+        // The first item has none before.
+        assert_eq!(wrap_after(&[]), None);
     }
 
     #[test]
