@@ -15,14 +15,15 @@
 //! view a key or a focused field moves. Mirrored (right to left)
 //! horizontal lists keep their offsets left to right:
 //! [`ViewState::child_origin`] places each child at the mirror image of
-//! its frame, and keys are mirrored here.
+//! its frame, and the core mirrors wheels and keys.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, iter::successors, rc::Rc};
 
 use nsh_core::{
     Color, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
     StickyCell, ViewKind,
     geometry::{Percentage, Radians, point},
+    input::scroll_target,
     scroll::{
         self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState,
         wheel_glide::Notches,
@@ -937,35 +938,21 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
     true
 }
 
-/// The innermost scroll view from `view` outwards that a key moving
-/// towards `sign` along an axis can move; for vertical keys one along
-/// that axis first, then a horizontal one (as vertical wheels move those).
+/// The scroll view a key moving towards `sign` along an axis moves, from
+/// `view` outwards: the one a wheel there would ([`scroll_target`]).
 fn key_scroll_view(view: &NshView, horizontal: bool, sign: f32) -> Option<NshView> {
-    let mut chain = Vec::new();
-    let mut current = Some(view.clone());
-    while let Some(v) = current {
-        current = v.parent_view();
-        if v.kind() != ViewKind::Scroll {
-            continue;
-        }
-        let (dx, dy) = {
-            let state = v.state();
-            let mirrored = state.scroll.as_ref().is_some_and(|s| s.mirrored);
-            if horizontal {
-                // can_scroll mirrors horizontal deltas; keys are mirrored
-                // in `key`, so undo it here.
-                (if mirrored { -sign } else { sign }, 0.0)
-            } else {
-                (0.0, sign)
-            }
-        };
-        if can_scroll(&v, dx, dy) {
-            chain.push(v);
-        }
-    }
-    let along = |v: &NshView| v.state().scroll.as_ref().is_some_and(|s| s.horizontal) == horizontal;
-    let first = chain.iter().position(along).unwrap_or(0);
-    chain.into_iter().nth(first)
+    let (dx, dy) = if horizontal { (sign, 0.0) } else { (0.0, sign) };
+    // Zoomed content scrolls along both axes.
+    let axis = |s: &ScrollState| {
+        if s.zooms() { horizontal } else { s.horizontal }
+    };
+    scroll_target(
+        successors(Some(view.clone()), NshView::parent_view).collect(),
+        Points(dx),
+        Points(dy),
+        |v| v.state().scroll.as_ref().map(axis),
+        |v| v.kind() == ViewKind::Scroll && can_scroll(v, dx, dy),
+    )
 }
 
 #[cfg(test)]
@@ -1221,8 +1208,49 @@ mod tests {
         assert!(!can_scroll(&row, 10.0, 0.0));
         // Vertical wheels move horizontal lists, unmirrored.
         assert!(can_scroll(&row, 0.0, 10.0));
-        assert_eq!(key_scroll_view(&row, true, -1.0), None);
+        // And so does Left.
+        assert_eq!(key_scroll_view(&row, true, -1.0), Some(row.clone()));
+        assert_eq!(key_scroll_view(&row, true, 1.0), None);
+    }
+
+    #[test]
+    fn vertical_keys_leave_a_row_to_its_page() {
+        let page = scroll_view(300.0, 400.0, (300.0, 1000.0), false);
+        let row = scroll_view(300.0, 100.0, (1000.0, 100.0), true);
+        for view in [&page, &row] {
+            let state = &mut *view.state_mut();
+            state.scroll.as_mut().unwrap().behavior.enabled = true;
+        }
+        // Alone it moves with them, as with a wheel.
+        assert_eq!(key_scroll_view(&row, false, 1.0), Some(row.clone()));
+        row.insert_before(&page, None);
+        assert_eq!(key_scroll_view(&row, false, 1.0), Some(page.clone()));
+        // Not when the page is at its end either.
+        page.state_mut().scroll.as_mut().unwrap().y = Points(600.0);
+        assert_eq!(key_scroll_view(&row, false, 1.0), None);
         assert_eq!(key_scroll_view(&row, true, 1.0), Some(row.clone()));
+    }
+
+    #[test]
+    fn horizontal_keys_move_a_zoomed_photo_in_a_pager_at_its_end() {
+        let pager = scroll_view(300.0, 400.0, (300.0, 400.0), true);
+        let photo = scroll_view(300.0, 400.0, (300.0, 400.0), false);
+        for view in [&pager, &photo] {
+            let state = &mut *view.state_mut();
+            state.scroll.as_mut().unwrap().behavior.enabled = true;
+        }
+        photo.insert_before(&pager, None);
+        {
+            let state = &mut *photo.state_mut();
+            let s = state.scroll.as_mut().unwrap();
+            s.behavior.max_zoom = 3.0;
+            s.zoom = 3.0;
+        }
+        assert_eq!(key_scroll_view(&photo, true, 1.0), Some(photo.clone()));
+        assert_eq!(key_scroll_view(&photo, false, 1.0), Some(photo.clone()));
+        // At its right edge there is nothing left for Right to move.
+        photo.state_mut().scroll.as_mut().unwrap().x = Points(600.0);
+        assert_eq!(key_scroll_view(&photo, true, 1.0), None);
     }
 
     fn key(vk: u16, modifiers: Modifiers) -> KeyEvent {
