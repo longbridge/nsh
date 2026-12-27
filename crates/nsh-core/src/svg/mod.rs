@@ -616,8 +616,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
     }
 
     /// What `node` refers to.
-    fn element(&mut self, node: roxmltree::Node<'a, 'input>) -> Element {
-        self.references.element(node, !self.visiting.is_empty())
+    fn element(&mut self, node: roxmltree::Node<'a, 'input>, tag: &str) -> Element {
+        self.references
+            .element(node, tag, !self.visiting.is_empty())
     }
 
     fn expand_ref(
@@ -675,7 +676,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if self.visits > layers::MAX_VISITS {
             return Err(Error::TooManyNodes);
         }
-        match node.tag_name().name() {
+        let tag = node.tag_name().name();
+        match tag {
             // Definitions are not drawn where they are written; `<use>`
             // reaches them from its own position, and a presentation
             // attribute reaches a resource from the element that names it.
@@ -690,7 +692,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             "text" => self.expand_text(node, depth),
             "tref" => self.expand_tref(node, depth),
             "use" => self.expand_use(node, in_text, depth),
-            _ => self.expand_children(node, in_text, depth),
+            _ => self.expand_children(node, tag, in_text, depth),
         }
     }
 
@@ -725,8 +727,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         for child in node.children() {
             out.add(self.expand(child, true, false, depth + 1)?)?;
         }
-        let element = self.element(node);
-        out.add(self.references(node, element, MarkerTarget::default(), depth)?)?;
+        let element = self.element(node, "text");
+        out.add(self.references(element, MarkerTarget::default(), depth)?)?;
         Ok(out)
     }
 
@@ -735,7 +737,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         node: roxmltree::Node<'a, 'input>,
         depth: u32,
     ) -> Result<Expansion, Error> {
-        let element = self.element(node);
+        let element = self.element(node, "tref");
         let target = match element.target {
             Target::None => return Ok(Expansion::default()),
             Target::Missing => None,
@@ -748,7 +750,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             has_text: chars > 0,
             ..Expansion::default()
         };
-        out.add(self.references(node, element, MarkerTarget::default(), depth)?)?;
+        out.add(self.references(element, MarkerTarget::default(), depth)?)?;
         Ok(out)
     }
 
@@ -758,7 +760,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         in_text: bool,
         depth: u32,
     ) -> Result<Expansion, Error> {
-        let element = self.element(node);
+        let element = self.element(node, "use");
         if let Target::None = element.target {
             return Ok(Expansion::default());
         }
@@ -770,17 +772,18 @@ impl<'a, 'input> TextScan<'a, 'input> {
             ..Expansion::default()
         })?;
         let target = out.marker_target();
-        out.add(self.references(node, element, target, depth)?)?;
+        out.add(self.references(element, target, depth)?)?;
         Ok(out)
     }
 
     fn expand_children(
         &mut self,
         node: roxmltree::Node<'a, 'input>,
+        tag: &str,
         in_text: bool,
         depth: u32,
     ) -> Result<Expansion, Error> {
-        let element = self.element(node);
+        let element = self.element(node, tag);
         let vertices = u64::from(element.vertices);
         let mut out = Expansion {
             nodes: 1,
@@ -792,21 +795,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
             out.add(self.expand(child, in_text, false, depth + 1)?)?;
         }
         let target = out.marker_target();
-        out.add(self.references(node, element, target, depth)?)?;
-        Ok(out)
-    }
-
-    /// The text a node draws through its own attributes: a clip path, mask,
-    /// filter, pattern or marker it names, and an `<feImage>` it embeds.
-    fn references(
-        &mut self,
-        node: roxmltree::Node<'a, 'input>,
-        element: Element,
-        target: MarkerTarget,
-        depth: u32,
-    ) -> Result<Expansion, Error> {
-        let mut out = Expansion::default();
-        if node.tag_name().name() == "feImage" && !matches!(element.target, Target::None) {
+        // Only an `<feImage>` has a target here.
+        if !matches!(element.target, Target::None) {
             let mut image = self.expand_ref(element.target, false, depth + 2)?;
             // What `feImage` draws is not part of the marker inheritance of
             // the element that embeds it.
@@ -814,6 +804,19 @@ impl<'a, 'input> TextScan<'a, 'input> {
             image.vertices = 0;
             out.add(image)?;
         }
+        out.add(self.references(element, target, depth)?)?;
+        Ok(out)
+    }
+
+    /// The text an element draws through its own attributes: a clip path, mask,
+    /// filter, pattern or marker it names.
+    fn references(
+        &mut self,
+        element: Element,
+        target: MarkerTarget,
+        depth: u32,
+    ) -> Result<Expansion, Error> {
+        let mut out = Expansion::default();
         for value in element.values.range() {
             for link in self.references.value_links[value].range() {
                 self.step()?;
@@ -876,8 +879,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
             // mask another mask in `mask`; usvg converts the linked resource
             // too.
             let target = body.marker_target();
-            let element = scan.element(node);
-            body.add(scan.references(node, element, target, depth)?)?;
+            let element = scan.element(node, node.tag_name().name());
+            body.add(scan.references(element, target, depth)?)?;
             Ok(body)
         })?;
         let Some((body, whole)) = body else {

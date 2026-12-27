@@ -272,8 +272,8 @@ impl<'a, 'input> References<'a, 'input> {
             value_links: Vec::new(),
             links: Vec::new(),
         };
-        for node in doc.descendants().filter(Node::is_element) {
-            if node.attribute("id").is_some() {
+        for node in doc.descendants() {
+            if node.attributes().any(|attribute| attribute.name() == "id") {
                 this.add_ids(node);
             }
         }
@@ -387,15 +387,15 @@ impl<'a, 'input> References<'a, 'input> {
         self.ids[target as usize].expansions[how as usize] = self.expansions.len() as u32;
     }
 
-    /// What `node` refers to. `repeats` says that it is drawn through a
+    /// What `node`, a `tag`, refers to. `repeats` says that it is drawn through a
     /// reference, which can lead to it again.
-    pub(super) fn element(&mut self, node: Node<'a, 'input>, repeats: bool) -> Element {
-        let refers = matches!(node.tag_name().name(), "use" | "tref" | "feImage");
+    pub(super) fn element(&mut self, node: Node<'a, 'input>, tag: &str, repeats: bool) -> Element {
+        let refers = matches!(tag, "use" | "tref" | "feImage");
         if self.resources.is_empty() && !refers {
             return Element::default();
         }
         if !repeats {
-            return self.read(node, refers);
+            return self.read(node, tag, refers);
         }
         if self.places.is_empty() {
             self.places = vec![0; self.doc.descendants().len()];
@@ -405,7 +405,7 @@ impl<'a, 'input> References<'a, 'input> {
         if let Some(place) = place.checked_sub(2) {
             return self.elements[place as usize];
         }
-        let element = self.read(node, refers);
+        let element = self.read(node, tag, refers);
         if place == 1 {
             self.elements.push(element);
         }
@@ -413,11 +413,11 @@ impl<'a, 'input> References<'a, 'input> {
         element
     }
 
-    fn read(&mut self, node: Node<'a, 'input>, refers: bool) -> Element {
+    fn read(&mut self, node: Node<'a, 'input>, tag: &str, refers: bool) -> Element {
         let mut element = Element::default();
         if refers && let Some(id) = href(node) {
             let named = self.named(id);
-            let place = match node.tag_name().name() {
+            let place = match tag {
                 "feImage" => named.last,
                 _ => named.first,
             };
@@ -430,7 +430,7 @@ impl<'a, 'input> References<'a, 'input> {
             return element;
         }
         if self.has_markers {
-            element.vertices = vertex_bound(node);
+            element.vertices = vertex_bound(node, tag);
         }
         let start = self.value_links.len();
         self.read_values(node, None);
@@ -608,9 +608,9 @@ pub(super) fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
 /// An upper bound on the vertices a shape has, for counting middle markers:
 /// the length of its path data or points list, as counting characters cannot
 /// overrun the number of vertices. 0 for an element no marker is drawn on.
-fn vertex_bound(node: Node<'_, '_>) -> u32 {
+fn vertex_bound(node: Node<'_, '_>, tag: &str) -> u32 {
     let length = |name| attribute(node, name).map_or(1, |text| text.len().max(1) as u32);
-    match node.tag_name().name() {
+    match tag {
         "path" => length("d"),
         "polyline" | "polygon" => length("points"),
         "line" => 2,
@@ -683,7 +683,7 @@ mod tests {
         let doc = xml(&text).unwrap();
         let mut references = References::of(&doc);
         for node in doc.descendants().filter(Node::is_element) {
-            references.element(node, false);
+            references.element(node, node.tag_name().name(), false);
         }
         f(&mut references)
     }
@@ -696,7 +696,7 @@ mod tests {
                 .descendants()
                 .find(|node| node.attribute("id") == Some("x"))
                 .unwrap();
-            let values = references.element(x, false).values;
+            let values = references.element(x, x.tag_name().name(), false).values;
             references.value_links[values.range()]
                 .iter()
                 .flat_map(|links| &references.links[links.range()])
@@ -795,9 +795,14 @@ mod tests {
                 let uses = doc
                     .descendants()
                     .filter(|node| node.tag_name().name() == "use");
-                let names = uses.map(|node| match references.element(node, false).target {
-                    Target::Id(id) => Some(references.target(id).unwrap().tag_name().name()),
-                    _ => None,
+                let names = uses.map(|node| {
+                    match references
+                        .element(node, node.tag_name().name(), false)
+                        .target
+                    {
+                        Target::Id(id) => Some(references.target(id).unwrap().tag_name().name()),
+                        _ => None,
+                    }
                 });
                 assert_eq!(names.collect::<Vec<_>>(), [Some("mask"), None]);
                 assert!(references.links.is_empty());
