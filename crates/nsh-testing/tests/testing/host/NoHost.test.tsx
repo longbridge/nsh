@@ -14,6 +14,20 @@ test("a module's stand-in does not make the test an embedding app", async () => 
   await app.waitFor("text:/result: rejected: ERR_FEATURE_UNAVAILABLE_ON_PLATFORM /");
 });
 
+test("what a module's stand-in throws reaches the app with its properties", async () => {
+  const app = await open("./App.tsx", {
+    modules: {
+      nsh: {
+        "Image.prefetch": () => {
+          throw Object.assign(new RangeError("the session is over"), { code: "SESSION_EXPIRED" });
+        },
+      },
+    },
+  });
+  await app.press("label:prefetch");
+  await app.waitFor("text:result: rejected: RangeError SESSION_EXPIRED the session is over");
+});
+
 test("without a page host, posts are dropped", async () => {
   const app = await open("./App.tsx");
   await app.press("label:post other");

@@ -41,6 +41,7 @@ use crossbeam_channel::{Receiver, SendError, Sender};
 use nsh_core::host_channel::HostBridge;
 use nsh_core::{
     JsonValue,
+    element::Exception,
     host_channel::{HostError, HostInbox, HostRequest, ModuleFake, check_name},
 };
 
@@ -709,6 +710,16 @@ impl HostCall {
         }
     }
 
+    /// Fails the call of a stand-in ([`HostChannel::handle_module_fake`])
+    /// with what the test's function threw, as the module's own error would.
+    /// `nsh test`'s hook, not part of the embedding API.
+    #[doc(hidden)]
+    pub fn throw(mut self, exception: Exception) {
+        if let Some(reply) = self.reply.take() {
+            reply.answer(Err(exception));
+        }
+    }
+
     /// The reply alone, to answer from elsewhere (`None` for a post).
     pub fn into_reply(mut self) -> Option<HostReply> {
         self.reply.take()
@@ -972,18 +983,22 @@ impl HostReply {
     }
 
     /// Answers with `result`. An app that stopped meanwhile drops it.
-    pub fn reply(mut self, result: Result<JsonValue, String>) {
+    pub fn reply(self, result: Result<JsonValue, String>) {
+        self.answer(result.map_err(Exception::from));
+    }
+
+    fn answer(mut self, result: Result<JsonValue, Exception>) {
         self.send(result);
         self.answered();
     }
 
     /// Puts `result` on the queue of the engine that made the call, once.
-    fn send(&mut self, result: Result<JsonValue, String>) {
+    fn send(&mut self, result: Result<JsonValue, Exception>) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(if self.to_core {
-                Message::CoreHostReply(self.id, result)
+                Message::CoreHostReply(self.id, result.map_err(|e| e.message))
             } else {
-                Message::HostReply(self.id, result)
+                Message::HostReply(self.id, result.map_err(Box::new))
             });
         }
     }
@@ -1004,7 +1019,7 @@ impl Drop for HostReply {
                 "host.call(\"{}\"): the embedding app did not answer",
                 self.name
             );
-            self.send(Err(message));
+            self.send(Err(message.into()));
         }
         self.answered();
     }

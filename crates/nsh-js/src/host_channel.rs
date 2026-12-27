@@ -34,7 +34,7 @@ use std::{
 
 use nsh_core::{
     EventKind, JsonValue, ROOT_ID,
-    element::{IntoThrown, JsError},
+    element::{Exception, IntoThrown, JsError},
     host_channel::{HostBridge, HostInbox, MAX_PENDING_CALLS, ModuleFake, check_name},
 };
 use rquickjs::qjs;
@@ -456,8 +456,8 @@ pub(crate) fn expire(cx: Ctx, now: nsh_core::time::Instant) {
             (id, nsh_core::host_channel::timed_out(&call.name, timeout))
         })
         .collect();
-    for (id, error) in expired {
-        finish(cx, id, Err(error));
+    for (id, e) in expired {
+        finish(cx, id, Err(error(cx, e)));
     }
 }
 
@@ -516,18 +516,44 @@ pub(crate) fn deliver(cx: Ctx, name: &str, data: JsonValue) {
     }
 }
 
-/// Settles call `id` with the embedding app's answer, or its error
-/// message (`ERR_NSH_HOST_ERROR`).
-pub(crate) fn settle(cx: Ctx, id: u64, result: Result<JsonValue, String>) {
-    finish(
-        cx,
-        id,
-        result.map_err(|message| nsh_core::host_channel::host_error(&message)),
-    );
+/// Settles call `id` with the embedding app's answer or its error message
+/// (`ERR_NSH_HOST_ERROR`), or a stand-in's with what it threw.
+pub(crate) fn settle(cx: Ctx, id: u64, result: Result<JsonValue, Exception>) {
+    let result = result.map_err(|e| match &e.thrown {
+        Some(thrown) => rethrown(cx, thrown),
+        None => error(cx, nsh_core::host_channel::host_error(&e.message)),
+    });
+    finish(cx, id, result);
+}
+
+/// What `thrown` was in the VM of the test ([`Exception::thrown`]): an error
+/// of its class with its properties, as a native module's is, or the value
+/// itself.
+fn rethrown(cx: Ctx, thrown: &JsonValue) -> V {
+    let text = |key| thrown.get(key).and_then(JsonValue::as_str);
+    let Some(message) = text("message") else {
+        return from_json(cx, thrown);
+    };
+    let class = match text("name") {
+        Some("TypeError") => JsError::Type,
+        Some("RangeError") => JsError::Range,
+        _ => JsError::Error,
+    };
+    let e = error(cx, class(message.to_owned()));
+    for (key, value) in thrown.as_object().into_iter().flatten() {
+        let given = matches!(
+            (key.as_str(), value.as_str()),
+            ("message", _) | ("name", Some("Error" | "TypeError" | "RangeError"))
+        );
+        if !given {
+            let _ = js::define(cx, e.raw(), key, from_json(cx, value), true);
+        }
+    }
+    e
 }
 
 /// Settles call `id` with `result`.
-fn finish(cx: Ctx, id: u64, result: Result<JsonValue, JsError>) {
+fn finish(cx: Ctx, id: u64, result: Result<JsonValue, V>) {
     let Some(call) = channel(cx).calls.borrow_mut().remove(&id) else {
         return;
     };
@@ -537,10 +563,7 @@ fn finish(cx: Ctx, id: u64, result: Result<JsonValue, JsError>) {
             let value = from_json(cx, &value);
             deferred.resolve(cx, value.raw());
         }
-        Err(e) => {
-            let e = error(cx, e);
-            deferred.reject(cx, e.raw());
-        }
+        Err(e) => deferred.reject(cx, e.raw()),
     }
 }
 
@@ -604,6 +627,7 @@ mod tests {
 
     use nsh_core::{
         JsonValue, Op,
+        element::Exception,
         host_channel::{HostBridge, ModuleFake},
     };
     use serde_json::json;
@@ -724,7 +748,7 @@ host.post("seen", "home");
         assert_eq!(calls[1].2, json!([1, 2]));
         assert_eq!(*bridge.posts.borrow(), [("seen".to_owned(), json!("home"))]);
         assert_eq!(pending_calls(&host), 2);
-        host.host_reply(calls[1].0, Err("disk full".into()));
+        host.host_reply(calls[1].0, Err("disk full".to_owned().into()));
         host.host_reply(calls[0].0, Ok(json!({ "name": "Ada" })));
         // A second answer, or one for no call, is ignored.
         host.host_reply(calls[0].0, Ok(json!(null)));
@@ -774,6 +798,46 @@ Image.getSize("b.png", {{ at: 2 }}).then((s) => report("size " + s.width));
         assert_eq!(calls[0].2, json!(["b.png", { "at": 2 }]));
         host.host_reply(calls[0].0, Ok(json!({ "width": 64 })));
         assert_eq!(reported(&host), ["size 64"]);
+    }
+
+    #[test]
+    fn a_stand_in_rejects_with_what_it_threw() {
+        let host = Host::new().unwrap();
+        let bridge = Rc::new(Bridge {
+            fakes: vec![("Image.getSize".into(), ModuleFake::Call("size".into()))],
+            ..Bridge::default()
+        });
+        host.set_host_bridge(bridge.clone());
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ Image }} from "nsh";
+for (let i = 0; i < 3; i++)
+  Image.getSize("a.png").catch((e) =>
+    report(`${{e instanceof RangeError}} ${{e instanceof Error}} ${{e}} ${{JSON.stringify(e)}}`));
+"#
+        ))
+        .unwrap();
+        host.run_jobs();
+        let calls = bridge.fake_calls.borrow().clone();
+        assert_eq!(calls.len(), 3);
+        let thrown = [
+            json!({ "name": "RangeError", "message": "expired", "code": "SESSION", "tries": [1, 2] }),
+            json!({ "name": "AbortError", "message": "given up" }),
+            json!(404),
+        ];
+        for (call, thrown) in calls.iter().zip(thrown) {
+            let mut exception = Exception::from("its message".to_owned());
+            exception.thrown = Some(thrown);
+            host.host_reply(call.0, Err(exception));
+        }
+        assert_eq!(
+            reported(&host),
+            [
+                r#"true true RangeError: expired {"code":"SESSION","tries":[1,2]}"#,
+                r#"false true AbortError: given up {"name":"AbortError"}"#,
+                "false false 404 404",
+            ]
+        );
     }
 
     #[test]

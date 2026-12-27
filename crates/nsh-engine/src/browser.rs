@@ -317,8 +317,13 @@ impl Script {
     pub(crate) fn host_event(&self, name: &str, data: nsh_core::JsonValue) {
         self.0.host_event(name, data);
     }
-    pub(crate) fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
-        self.0.host_reply(id, result);
+    // No stand-in answers here: they are `nsh test`'s, headless.
+    pub(crate) fn host_reply(
+        &self,
+        id: u64,
+        result: Result<nsh_core::JsonValue, nsh_core::element::Exception>,
+    ) {
+        self.0.host_reply(id, result.map_err(|e| e.message));
     }
     pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.0.animations_finished(finished);

@@ -1,4 +1,4 @@
-import { mount, signal, Text, View } from "nsh";
+import { Image, mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { host } from "nsh";
 
@@ -21,6 +21,11 @@ function App() {
       result.set(`threw: ${(e as Error & { code?: string }).code ?? "-"}`);
     }
   };
+  const prefetch = () =>
+    Image.prefetch("https://example.com/a.png").then(
+      () => result.set("prefetched"),
+      (e: Error & { code?: string }) => result.set(`rejected: ${e.name} ${e.code ?? "-"} ${e.message}`),
+    );
   return (
     <View>
       <Text>{`available: ${host.available()}`}</Text>
@@ -50,6 +55,9 @@ function App() {
       </View>
       <View onPress={post("other", null)} accessibilityLabel="post other">
         <Text>post other</Text>
+      </View>
+      <View onPress={prefetch} accessibilityLabel="prefetch">
+        <Text>prefetch</Text>
       </View>
       <Text>{`result: ${result()}`}</Text>
       <Text>{`noted: ${JSON.stringify(noted())}`}</Text>

@@ -1155,9 +1155,15 @@ impl Host {
         });
     }
 
-    /// Settles call `id` (`host.call`) with the embedding app's answer, or
-    /// rejects it with the message.
-    pub fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
+    /// Settles call `id` with its answer: the embedding app's (`host.call`),
+    /// whose error is a message, or the test's to a stand-in's call, which
+    /// rejects with what the test's function threw
+    /// ([`Exception::thrown`](nsh_core::element::Exception::thrown)).
+    pub fn host_reply(
+        &self,
+        id: u64,
+        result: Result<nsh_core::JsonValue, nsh_core::element::Exception>,
+    ) {
         if !self.cx.is_live() {
             return;
         }

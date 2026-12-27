@@ -2507,8 +2507,12 @@ enum Message {
     /// An event of one of this app's calls ([`HostSender`]): delivered as
     /// [`Message::HostEvent`], but never kept for the next app.
     CallerEvent(String, nsh_core::JsonValue),
-    /// The embedding app's answer to call `.0` (`host.call`).
-    HostReply(u64, Result<nsh_core::JsonValue, String>),
+    /// The embedding app's answer to call `.0` (`host.call`), or the test's
+    /// to a stand-in's.
+    HostReply(
+        u64,
+        Result<nsh_core::JsonValue, Box<nsh_core::element::Exception>>,
+    ),
     /// The embedding app's answer to call `.0` the core made
     /// ([`nsh_core::element::host_call`], and JS's calls without a
     /// channel of their own).
@@ -7599,7 +7603,7 @@ fn handle_in_app_points<M: TextEngine>(
         }
         Message::HostReply(id, result) => {
             if let Some(script) = script {
-                script.host_reply(id, result);
+                script.host_reply(id, result.map_err(|e| *e));
             }
         }
         Message::CoreHostReply(id, result) => state.core.answer_host(
