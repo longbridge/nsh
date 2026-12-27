@@ -2900,6 +2900,7 @@ class Player {
     // (shaders) and an app's own UI sets this runtime has:
     // one linked for an app (`nsh package`) exports only those it uses.
     for (const name of Object.keys(instance.exports)) {
+      if (name === "nsh_feature_gpu") continue;
       if (/^nsh_(part|std|feature|ui_set)_/.test(name)) instance.exports[name]();
     }
     // An app's own runtime (Rust components: nsh.json "rust") registers
@@ -7081,6 +7082,24 @@ class Player {
       this.dropGpu(el, id);
       return;
     }
+    // A web package defers the backend, not registration or prop updates.
+    // A whole module has the gate already and checks WebGPU in Rust.
+    const gate = "nsh_feature_gpu";
+    if (this.options.sides?.[gate]) {
+      if (!navigator.gpu) {
+        if (!this.warnedGpu) this.wasm.nsh_gpu_unavailable();
+        this.warnedGpu = true;
+        return;
+      }
+      // One shared request, one failure notification for all waiting views.
+      const first = !this.sideLoads.has(gate);
+      const load = this.loadSide(gate, this.options.sides);
+      if (first) load.catch((err) => {
+        console.warn("[nsh]", err);
+        this.wasm.nsh_gpu_load_failed();
+      });
+    } else this.wasm[gate]?.();
+    // A replacement renderer can retry a failed download on the same canvas.
     if (el._gpuCanvas) return;
     const canvas = document.createElement("canvas");
     canvas.className = "nsh-fill nsh-shader nsh-gpu";
