@@ -1531,7 +1531,8 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
             _ => window.zoom(None),
         }
     } else {
-        drag_window(surface, &window, event, (x, y));
+        let pressed = crate::input::ScreenPress::new(surface, &window, event, x, y);
+        drag_window(surface, &window, event, pressed);
     }
     true
 }
@@ -1539,12 +1540,11 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
 /// Moves `window` with the pointer from `event`, a press on a drag region or its
 /// first drag past the slop: the window server does it, as it moves one by its
 /// title bar (snapping, Spaces, below the menu bar unless its level is above it).
-/// `pressed` is where the press went down (root coordinates).
 pub(crate) fn drag_window(
     surface: &Surface,
     window: &NSWindow,
     event: &NSEvent,
-    pressed: (f32, f32),
+    pressed: crate::input::ScreenPress,
 ) {
     // The window server also moves a window that is not movable. A panel stays put.
     let panel = window
@@ -1554,16 +1554,16 @@ pub(crate) fn drag_window(
         return;
     }
     crate::input::window_drag_started(surface, window);
-    catch_up_with_pointer(surface, window, pressed);
+    catch_up_with_pointer(window, pressed);
     window.performWindowDragWithEvent(event);
 }
 
-/// Moves `window` by what the pointer covered since the press at `pressed`. The window
+/// Moves `window` by what the pointer covered since `pressed`. The window
 /// server drags a window from where the pointer is when `performWindowDragWithEvent:`
 /// is called, whatever the event says: what the pointer covered while the main thread
 /// was busy would stay between them for the whole drag (#8527).
-fn catch_up_with_pointer(surface: &Surface, window: &NSWindow, pressed: (f32, f32)) {
-    let missed = crate::input::pointer_since_press(surface, window, pressed.0, pressed.1);
+fn catch_up_with_pointer(window: &NSWindow, pressed: crate::input::ScreenPress) {
+    let missed = pressed.pointer_since();
     let at = NSEvent::mouseLocation();
     // As in the native drag, a window above the menu bar's level may cover it.
     let ceiling = if window.level() > kCGMainMenuWindowLevel as NSWindowLevel {
