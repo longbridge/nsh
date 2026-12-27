@@ -14,12 +14,11 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU32, Ordering},
     },
+    time::Duration,
 };
 
 use block2::DynBlock;
-use dispatch2::{
-    DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained, GlobalQueueIdentifier,
-};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
 use nsh_engine::CacheOptions;
 use objc2::{
     AnyThread, Message, msg_send,
@@ -27,12 +26,12 @@ use objc2::{
 };
 use objc2_foundation::{
     NSCachedURLResponse, NSData, NSHTTPCookieStorage, NSHTTPURLResponse, NSObjectProtocol,
-    NSString, NSURL, NSURLCache, NSURLCacheStoragePolicy, NSURLRequest, NSURLSession,
-    NSURLSessionConfiguration, NSURLSessionDataTask, NSURLSessionTask, ns_string,
+    NSString, NSURL, NSURLCache, NSURLCacheStoragePolicy, NSURLRequest, NSURLRequestCachePolicy,
+    NSURLSession, NSURLSessionConfiguration, NSURLSessionDataTask, NSURLSessionTask, ns_string,
 };
 use rustc_hash::FxHashMap;
 
-use crate::unnamed_files::{UnnamedFiles, pieces};
+use crate::unnamed_files::{UnnamedFiles, aside, pieces};
 
 /// The HTTP cache of an embedded app holds as much as the system's shared
 /// one does by default.
@@ -47,6 +46,12 @@ const MAX_MEMORY_CAPACITY: usize = DISK_CAPACITY;
 const NO_DISK_MEMORY_CAPACITY: usize = 10_000_000;
 /// A body of this size or less is stored as it is.
 const SMALL: usize = 1024;
+/// How long a received body stays where it is for others to come
+/// ([`MemoryOnly::later`]), and how many bytes do at most.
+const TOGETHER: Duration = Duration::from_millis(100);
+const MAX_WAITING: usize = 250_000;
+/// With more a busy device does not get to them.
+const TOO_MANY: usize = 4_000_000;
 /// The share of its memory an `NSURLCache` gives one response at most: one
 /// in so many. A larger one it keeps on the disk only.
 const IN_MEMORY: usize = 20;
@@ -174,8 +179,8 @@ pub struct MemoryOnly {
     /// again about each response it takes from the cache, and what a request
     /// without credentials finds there would be written to the disk.
     urls: Arc<Mutex<Urls>>,
-    /// Where bodies go to `files`, in the order they came.
-    queue: DispatchRetained<DispatchQueue>,
+    /// Bodies on their way to `files`.
+    waiting: Arc<Mutex<Waiting>>,
     files: Arc<Mutex<UnnamedFiles>>,
     /// Goes up with each response that sets a cookie, or takes one away.
     changes: AtomicU32,
@@ -192,20 +197,41 @@ struct Urls {
 }
 
 /// The last answer to a URL.
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct Stored {
-    /// Where its body is.
+    /// Where its body is; 0 if the cache has no memory for it.
     body: usize,
     /// What it takes of the cache's memory; 0 if it answers no other request.
     takes: usize,
-    /// How many answers are on their way to it ([`MemoryOnly::later`]).
-    pending: u32,
     /// Went to no signed-in user: the disk may have it, too.
     public: bool,
+    /// The disk may have one from an earlier run.
+    earlier: bool,
 }
 
-/// A response on its way to the cache.
-struct Pending {
+/// The bodies that are still where they were received.
+#[derive(Default)]
+struct Waiting {
+    bodies: Vec<Moving>,
+    /// What they take together.
+    length: usize,
+    /// When they are moved.
+    when: Option<When>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum When {
+    Later,
+    Soon,
+    Now,
+}
+
+/// A stored response whose body is to move ([`MemoryOnly::later`]).
+struct Moving {
+    url: usize,
+    /// Where its body is, and how long.
+    body: usize,
+    length: usize,
     cache: Retained<NSURLCache>,
     task: Retained<NSURLSessionDataTask>,
     response: Retained<NSCachedURLResponse>,
@@ -213,7 +239,29 @@ struct Pending {
 
 // SAFETY: `NSURLCache` and `NSURLSessionTask` are thread-safe (documented),
 // and an `NSCachedURLResponse` does not change.
-unsafe impl Send for Pending {}
+unsafe impl Send for Moving {}
+
+impl Moving {
+    /// Moves the body to `files`. A cache without a disk gets a copy: a body
+    /// was received in a buffer that has room left from growing, up to as
+    /// much again.
+    fn run(self, urls: &Mutex<Urls>, files: &Mutex<UnnamedFiles>) {
+        let received = self.response.data();
+        let data = match self.cache.diskCapacity() {
+            0 => None,
+            _ => lock(files).put(&received).ok(),
+        };
+        let data = data.unwrap_or_else(|| NSData::from_vec(to_vec(&received)));
+        let mut urls = lock(urls);
+        // Unless another answer came.
+        if let Some(last) = (urls.last.get_mut(&self.url)).filter(|last| last.body == self.body) {
+            last.body = address(&data);
+            // (The disk has had a public one.)
+            let response = in_memory(&self.response, &data);
+            (self.cache).storeCachedResponse_forDataTask(&response, &self.task);
+        }
+    }
+}
 
 // SAFETY: `NSHTTPCookieStorage` and `NSURLCache` are thread-safe
 // (documented); the rest is behind a lock.
@@ -268,18 +316,12 @@ impl MemoryOnly {
     }
 
     fn new(configuration: &NSURLSessionConfiguration) -> Self {
-        // (With a lower one the bodies pile up in memory on a busy device.)
-        let soon = DispatchQueueAttr::with_qos_class(
-            DispatchQueueAttr::SERIAL,
-            DispatchQoS::UserInitiated,
-            0,
-        );
         Self {
             cookies: configuration.HTTPCookieStorage(),
             cache: configuration.URLCache(),
             urls: Arc::default(),
-            queue: DispatchQueue::new("nsh.http-store", Some(&soon)),
             files: Arc::default(),
+            waiting: Arc::default(),
             changes: AtomicU32::new(0),
         }
     }
@@ -392,28 +434,39 @@ impl MemoryOnly {
         }
         let cache = self.cache.as_ref()?;
         let data = proposed.data();
-        let before = last.unwrap_or_default();
+        let body = address(&data);
         let at_once = |data: &NSData| match public {
             true => proposed.retain(),
             false => in_memory(proposed, data),
         };
-        let small = data.length() <= SMALL && before.pending == 0;
+        let small = data.length() <= SMALL;
         if public && small {
+            // (One on its way to its place must not come after it.)
+            urls.last.entry(url).and_modify(|last| last.body = 0);
             return Some(at_once(&data));
         }
-        if before.body == address(&data) {
+        if let Some(last) = last
+            && last.body == body
+        {
             // It comes from the cache.
-            if before.pending > 0 {
-                // Which has let go of it since, for a newer one.
-                return None;
-            }
-            if !public && before.public {
+            if !public && last.public {
                 // The same body, now an answer to a signed-in user.
-                urls.last.insert(url, Stored { public, ..before });
-                drop(urls);
+                let private = Stored {
+                    public,
+                    earlier: false,
+                    ..last
+                };
+                urls.last.insert(url, private);
                 cache.removeCachedResponseForDataTask(task);
             }
-            return Some(at_once(&data));
+            let response = at_once(&data);
+            // It may have a new head, from the server.
+            let mut waiting = lock(&self.waiting);
+            let moving = (waiting.bodies.iter_mut().rev()).find(|moving| moving.body == body);
+            if let Some(moving) = moving {
+                moving.response = response.clone();
+            }
+            return Some(response);
         }
         let most = match cache.diskCapacity() {
             0 => NO_DISK_MEMORY_CAPACITY,
@@ -424,89 +477,77 @@ impl MemoryOnly {
             true => takes,
             false => 0,
         };
-        urls.taken = urls.taken + takes - before.takes;
+        urls.taken = urls.taken + takes - last.map_or(0, |last| last.takes);
         let all = urls.taken.saturating_mul(2).min(most);
         let capacity = make_room(cache, takes, all, &mut urls.grown);
         let kept = data.length() <= capacity / IN_MEMORY;
-        let stored = Stored {
-            body: match kept && small {
-                true => address(&data),
-                false => before.body,
-            },
-            takes,
-            pending: before.pending + u32::from(kept && !small),
-            public,
-        };
-        urls.last.insert(url, stored);
-        drop(urls);
-        if kept && !small {
-            // Until it is there, the one before must not answer.
-            if last.is_some() {
-                cache.removeCachedResponseForDataTask(task);
-            }
-            self.later(url, cache, task, proposed, public, last.is_none());
-            return None;
-        }
         // An entry in memory does not replace one on the disk, which would
         // answer again once the memory's is gone. From then on, none of the
-        // URL is written there.
-        if !public && (last.is_none_or(|last| last.public) || !kept) {
+        // URL is written there. One from an earlier run is no longer fresh if
+        // the request went to the server, or answered it, unless the request
+        // was not to have it.
+        let earlier = last.is_none_or(|last| last.earlier);
+        let remove = !public
+            && (!kept || last.is_some_and(|last| last.public) || earlier && overrides_cache(task));
+        let stored = Stored {
+            body: if kept { body } else { 0 },
+            takes,
+            public,
+            earlier: earlier && !remove,
+        };
+        urls.last.insert(url, stored);
+        if remove {
             cache.removeCachedResponseForDataTask(task);
+        }
+        if kept && !small {
+            let response = at_once(&data);
+            drop(urls);
+            self.later(Moving {
+                url,
+                body,
+                length: data.length(),
+                cache: cache.retain(),
+                task: task.retain(),
+                response: response.clone(),
+            });
+            return Some(response);
         }
         // (The disk may still take a public one.)
         (kept || public).then(|| at_once(&data))
     }
 
-    /// Stores `proposed` on another thread, as the system does what goes to
-    /// the disk, with its body in [`UnnamedFiles`]; if `remove`, in place of
-    /// what the disk may have from an earlier run. A cache without a disk
-    /// gets a copy: a body was received in a buffer that has room left from
-    /// growing, up to as much again.
-    fn later(
-        &self,
-        url: usize,
-        cache: &NSURLCache,
-        task: &NSURLSessionDataTask,
-        proposed: &NSCachedURLResponse,
-        public: bool,
-        remove: bool,
-    ) {
-        let pending = Pending {
-            cache: cache.retain(),
-            task: task.retain(),
-            response: proposed.retain(),
+    /// Has the body of `response`, which was just stored, moved out of the
+    /// process's memory. Some time later and together with others, as the
+    /// system writes what goes to the disk: the next request would be slower.
+    fn later(&self, moving: Moving) {
+        let mut waiting = lock(&self.waiting);
+        waiting.length += moving.length;
+        waiting.bodies.push(moving);
+        let when = match waiting.length {
+            0..=MAX_WAITING => When::Later,
+            length if length > TOO_MANY => When::Now,
+            _ => When::Soon,
         };
-        let (urls, files) = (self.urls.clone(), self.files.clone());
-        let store = move || {
-            // (All of it, not its fields, which are not `Send`.)
-            let Pending {
-                cache,
-                task,
-                response,
-            } = &{ pending };
-            if remove {
-                cache.removeCachedResponseForDataTask(task);
-            }
-            let received = response.data();
-            let data = match cache.diskCapacity() {
-                0 => None,
-                _ => lock(&files).put(&received).ok(),
-            };
-            let data = data.unwrap_or_else(|| {
-                // SAFETY: nothing changes the body of a response.
-                NSData::with_bytes(unsafe { received.as_bytes_unchecked() })
-            });
-            let policy = match public {
-                true => response.storagePolicy(),
-                false => NSURLCacheStoragePolicy::AllowedInMemoryOnly,
-            };
-            cache.storeCachedResponse_forDataTask(&with_body(response, &data, policy), task);
-            if let Some(last) = lock(&urls).last.get_mut(&url) {
-                last.body = address(&data);
-                last.pending -= 1;
+        if waiting.when.is_some_and(|before| before >= when) {
+            return;
+        }
+        waiting.when = Some(when);
+        drop(waiting);
+        let (waiting, urls, files) = (self.waiting.clone(), self.urls.clone(), self.files.clone());
+        let all = move || {
+            let bodies = std::mem::take(&mut *lock(&waiting)).bodies;
+            for moving in bodies {
+                autoreleasepool(|_| moving.run(&urls, &files));
             }
         };
-        self.queue.exec_async(move || autoreleasepool(|_| store()));
+        match when {
+            When::Later => {
+                let at = DispatchTime::NOW.time(TOGETHER.as_nanos() as i64);
+                let _ = aside().after(at, all);
+            }
+            When::Soon => aside().exec_async(all),
+            When::Now => ahead(all),
+        }
     }
 
     /// Whether `task`'s request went with credentials, or was answered with
@@ -549,8 +590,26 @@ fn make_room(cache: &NSURLCache, takes: usize, all: usize, grown: &mut bool) -> 
     room
 }
 
+/// Whether `task` was to go to the server whatever the cache has.
+fn overrides_cache(task: &NSURLSessionDataTask) -> bool {
+    (task.currentRequest()).is_none_or(|request| {
+        request.cachePolicy() != NSURLRequestCachePolicy::UseProtocolCachePolicy
+    })
+}
+
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The bytes of `data`, which may be in pieces: asking for its `bytes` would
+/// put them together in a copy of its own first.
+pub fn to_vec(data: &NSData) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(data.length());
+    pieces(data, |piece, _| {
+        bytes.extend_from_slice(piece);
+        true
+    });
+    bytes
 }
 
 /// Where the bytes of `data` start. A body that was just received is in

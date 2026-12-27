@@ -24,6 +24,7 @@ use std::{
 };
 
 use block2::{RcBlock, StackBlock};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, GlobalQueueIdentifier};
 use objc2::{AnyThread, rc::Retained, runtime::Bool};
 use objc2_foundation::{NSData, NSRange};
 
@@ -57,8 +58,13 @@ unsafe impl Sync for Map {}
 
 impl Drop for Map {
     fn drop(&mut self) {
-        // SAFETY: the mapping `open` made; no piece is left.
-        unsafe { libc::munmap(self.at.as_ptr(), self.length) };
+        // The last piece can go while a response is stored, which would wait
+        // for the system to give the file's space back.
+        let (at, length) = (self.at.as_ptr() as usize, self.length);
+        aside().exec_async(move || {
+            // SAFETY: the mapping `open` made; no piece is left.
+            unsafe { libc::munmap(at as *mut c_void, length) };
+        });
     }
 }
 
@@ -105,6 +111,13 @@ pub(crate) fn pieces(data: &NSData, each: impl FnMut(&[u8], usize) -> bool) {
         }
     });
     data.enumerateByteRangesUsingBlock(&block);
+}
+
+/// Where the system does what no one waits for.
+pub(crate) fn aside() -> DispatchRetained<DispatchQueue> {
+    DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::Utility,
+    ))
 }
 
 fn open(length: usize) -> io::Result<Last> {

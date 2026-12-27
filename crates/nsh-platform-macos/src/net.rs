@@ -521,7 +521,7 @@ define_class!(
             task: &NSURLSessionDataTask,
             data: &NSData,
         ) {
-            report(self.ivars().session, task, FetchEvent::Data(data.to_vec()));
+            report(self.ivars().session, task, FetchEvent::Data(http_store::to_vec(data)));
         }
     }
 );
@@ -859,9 +859,13 @@ mod tests {
         let many = (0..40).map(|n| format!("/cached/size/300000/{n}"));
         let paths: Vec<_> = many.chain(["/cached/size/900000/0".to_owned()]).collect();
         for path in &paths {
-            server.get(&*app, path, token, true);
+            let sent = server.count();
+            for _ in 0..2 {
+                server.get(&*app, path, token, true);
+            }
+            assert_eq!(server.count(), sent + 1, "{path} was sent again at once");
         }
-        // The session stores a response after it has handed it over.
+        // And once the bodies are in their files.
         std::thread::sleep(Duration::from_millis(500));
         let sent = server.count();
         for path in &paths {
