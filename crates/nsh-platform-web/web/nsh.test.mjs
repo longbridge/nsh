@@ -762,6 +762,43 @@ test("a view that only highlights files dragged over it hears the drag leave whe
   assert.deepEqual(heard, [[97, "onFileDragEnter"], [97, "onFileDrop"]]);
 });
 
+test("a file drag tells its moves and key changes, once each while it rests", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, f) => listeners.set(type, f) };
+  const target = { _id: 98, _events: new Set(["onFileDragEnter", "onFileDragOver", "onFileDrop"]), parentNode: root };
+  const quiet = { _id: 99, _events: new Set(["onFileDrop"]), parentNode: root };
+  player.mousePoint = (el, e) => [e.clientX - 10, e.clientY - 20];
+  player.point = (e) => [e.clientX, e.clientY];
+  const heard = [];
+  player.fileDrop = (el, kind, info) => heard.push([el._id, kind ? "drop" : "enter", info.modifiers]);
+  player.event = (id, name, e) => heard.push([id, name, e.position, e.pagePosition, e.modifiers.control, e.pressedButton]);
+  player.installFileDrop(root);
+  const fire = (type, on, clientX, ctrlKey) => listeners.get(type)({
+    target: on, clientX, clientY: 34, ctrlKey, buttons: type === "drop" ? 0 : 1,
+    dataTransfer: { types: ["Files"], items: [] }, preventDefault() {},
+  });
+  const over = (x, control) => [98, "onFileDragOver", { x: x - 10, y: 14 }, { x, y: 34 }, control, "left"];
+  fire("dragenter", target, 12, false);
+  fire("dragover", target, 12, false);
+  fire("dragover", target, 12, true);
+  fire("dragover", target, 12, true);
+  fire("dragover", target, 15, true);
+  fire("dragover", quiet, 15, true);
+  fire("dragover", target, 15, true);
+  fire("drop", target, 15, true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(heard, [
+    [98, "enter", undefined],
+    over(12, false),
+    over(12, true),
+    over(15, true),
+    [98, "enter", undefined],
+    over(15, true),
+    [98, "drop", { control: true, alt: false, shift: false, platform: false }],
+  ]);
+});
+
 test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
   const { player } = fakePlayer();
   const listeners = new Map();
@@ -786,7 +823,7 @@ test("a directory-only file drop keeps the async microtask and current-app guard
   listeners.get("drop")(dirDrop());
   assert.equal(calls.length, 0);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, files: [] }, parts: [] }]);
+  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, modifiers: { control: false, alt: false, shift: false, platform: false }, files: [] }, parts: [] }]);
 
   calls.length = 0;
   listeners.get("drop")(dirDrop());
@@ -5224,6 +5261,16 @@ test("going back with animation \"none\" and no shader that runs leaves at once"
   player.goBack(top);
   assert.equal(top.style.visibility, "hidden");
   assert.ok(sent.some(([name]) => name === "onDismiss"), "dismissed at once");
+});
+
+test("a page going back lets go of the scroll a view in it hears", () => {
+  const { player, stack } = stackPlayer(false);
+  screenOf(stack, 2, "default");
+  const row = {};
+  const top = Object.assign(screenOf(stack, 4, "none"), { contains: (el) => el === row });
+  player.wheelHeard = { el: row, takes: false, t: 0 };
+  player.goBack(top);
+  assert.equal(player.wheelHeard, null);
 });
 
 test("a page the browser went back from with its own motion leaves at once", (t) => {

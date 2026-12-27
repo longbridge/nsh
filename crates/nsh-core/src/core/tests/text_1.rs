@@ -1353,7 +1353,7 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
     let smooth = <Prop as HostProps>::decode("smoothWheel", &HostTestValue::Bool(true), &mut cx)
         .expect("a scroll prop")
         .expect("a value");
-    assert_eq!(smooth, Prop::Scroll(ScrollProp::SmoothWheel(true)));
+    assert_eq!(smooth, Prop::Scroll(ScrollProp::SmoothWheel(Some(true))));
     let momentum =
         <Prop as HostProps>::decode("wheelMomentum", &HostTestValue::Bool(true), &mut cx)
             .expect("a scroll prop")

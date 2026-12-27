@@ -41,7 +41,7 @@
 //!
 //! The drag ends on release (a drop when a destination is under the
 //! pointer: its `onDrop`), on Escape (a
-//! binding of the drag's window, as an overlay's `onCancel`), when the
+//! binding of the drag's window, whatever modifiers are held), when the
 //! system cancels the touch, or when the source goes away or stops being
 //! one.
 //!

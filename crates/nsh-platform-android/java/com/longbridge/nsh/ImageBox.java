@@ -118,6 +118,12 @@ final class ImageBox extends View implements Node {
 
     Mounter mounter;
 
+    /** Not where an element around it says it ({@link Mounter#saidAround}). */
+    @Override
+    public boolean isImportantForAccessibility() {
+        return super.isImportantForAccessibility() && (mounter == null || !mounter.saidAround(this));
+    }
+
     @Override
     public int nodeId() {
         return id;

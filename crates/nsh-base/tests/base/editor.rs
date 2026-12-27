@@ -1171,6 +1171,34 @@ fn replace_advances_past_a_zero_length_match_at_the_new_caret() {
 }
 
 #[test]
+fn replace_skips_an_empty_match_left_by_a_non_empty_one() {
+    let mut app = start_regex_search("one  \n二", "[ ]*$");
+    app.press("id:search").unwrap();
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Sel 0:3-0:5");
+    app.press("id:suffix").unwrap();
+    see(&mut app, "Sel 1:1");
+    app.press("id:suffix").unwrap();
+    see(&mut app, "Sel 0:4");
+    see(&mut app, "one!");
+    see(&mut app, "二!");
+
+    // Deleting the spaces also leaves an empty match at the line end.
+    let mut app = start_regex_search("one  \n二 ", "[ ]*$");
+    app.press("id:search").unwrap();
+    app.press("id:find-next").unwrap();
+    app.press("id:empty").unwrap();
+    see(&mut app, "Sel 1:1-1:2");
+
+    // A non-empty match starting where the replacement ends is next.
+    let mut app = start_regex_search("xxx", "x");
+    app.press("id:search").unwrap();
+    app.press("id:find-next").unwrap();
+    app.press("id:suffix").unwrap();
+    see(&mut app, "Sel 0:1-0:2");
+}
+
+#[test]
 fn find_next_and_previous_step_through_zero_length_regex_matches() {
     let mut app = start_regex_search("one\ntwo\nthree", "^");
     app.press("id:search").unwrap();
@@ -5801,4 +5829,67 @@ fn changes_report_their_separate_edits() {
         .unwrap();
     app.type_text("id:editor", "x").unwrap();
     see(&mut app, r#"Edits 0:5-0:5 "x""#);
+}
+
+/// An editor whose `value` the app replaces while text is selected.
+#[component]
+fn ReplacedValue() -> impl IntoElement {
+    let value = signal(String::from("abcd"));
+    let selected = signal(String::new());
+    let button = move |id: &str, text: &'static str| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || value.set(text.into()))
+    };
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
+                editor()
+                    .value(move || SharedString::from(value.get()))
+                    .on_change(move |e: &EditorChange| value.set(e.value.to_string()))
+                    .on_selection_change(move |all: &Vec<EditorSelection>| {
+                        selected.set(selections_text(all));
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(button("wide", "a中a"))
+        .child(button("above", "new\nabcd"))
+        .child(text(move || format!("Selected {}", selected.get())))
+}
+
+fn replacing_value() -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ReplacedValue>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    focus(&mut app);
+    keys(&mut app, &["ctrl+home", "shift+right", "shift+right"]);
+    see(&mut app, "Selected 0:0-0:2");
+    app
+}
+
+#[test]
+fn a_value_with_wider_characters_keeps_the_selection_on_a_boundary() {
+    let mut app = replacing_value();
+    app.press("id:wide").unwrap();
+    see(&mut app, "a中a");
+    see(&mut app, "Selected 0:0-0:1");
+    focus(&mut app);
+    // Reads the selected text: an offset inside `中` stopped the engine.
+    keys(&mut app, &["mod+d"]);
+    see(&mut app, "Selected 0:0-0:1 0:2-0:3");
+}
+
+#[test]
+fn a_value_with_a_line_added_above_keeps_the_selection_on_its_text() {
+    let mut app = replacing_value();
+    app.press("id:above").unwrap();
+    see(&mut app, "Selected 1:0-1:2");
 }

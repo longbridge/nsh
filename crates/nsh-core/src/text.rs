@@ -1041,6 +1041,26 @@ impl AttributedText {
         total
     }
 
+    /// Whether a copy of `other` gives the same characters
+    /// ([`Self::copied_text`]).
+    pub(crate) fn same_copy(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.selectable == other.selectable
+            && self.copy_texts == other.copy_texts
+            && !self.has_hidden()
+            && !other.has_hidden()
+    }
+
+    /// Whether some run is bold, italic or a link: else
+    /// [`Self::copied_html`] is the plain text, escaped.
+    pub(crate) fn may_format_copy(&self) -> bool {
+        !self.links.is_empty()
+            || self
+                .spans
+                .iter()
+                .any(|s| s.style.font_weight >= 600 || s.style.italic)
+    }
+
     /// The characters of the UTF-16 range `range` as an HTML fragment, for
     /// the `text/html` flavor of a copy: the characters
     /// [`Self::copied_text`] gives, escaped, with bold runs (weight 600 or
