@@ -102,6 +102,9 @@ const LINK_SELECTOR = "a.nsh-v[href], a.nsh-link[href]";
 /** The schemes of the addresses a link of text is drawn as an `a` for
  * (`textLinkAddress`): what a browser opens from a page. */
 const TEXT_LINK_SCHEMES = new Set(["http:", "https:", "mailto:", "tel:"]);
+/** An address that runs code in the page (`javascript:`), as a browser reads
+ * it: past leading controls and spaces, and tabs and line breaks within. */
+const SCRIPT_ADDRESS = /^[\0- ]*j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:/i;
 
 /**
  * Whether pointer event `e` holds a modifier key. A click with one on a link
@@ -2897,6 +2900,7 @@ class Player {
     // (shaders) and an app's own UI sets this runtime has:
     // one linked for an app (`nsh package`) exports only those it uses.
     for (const name of Object.keys(instance.exports)) {
+      if (name === "nsh_feature_gpu") continue;
       if (/^nsh_(part|std|feature|ui_set)_/.test(name)) instance.exports[name]();
     }
     // An app's own runtime (Rust components: nsh.json "rust") registers
@@ -6018,6 +6022,9 @@ class Player {
   op_vp([, id, props]) {
     let el = this.view(id);
     if (!el) return;
+    // A link to code (`javascript:`) is a view with no address: the browser
+    // would run it in the page on a click with a modifier.
+    if (props.href != null && SCRIPT_ADDRESS.test(props.href)) props.href = null;
     el = this.retag(el, elementTag(props));
     if (props.href != null) el.setAttribute("href", this.siteBase ? this.linkHref(props.href) : props.href);
     else el.removeAttribute("href");
@@ -7075,6 +7082,24 @@ class Player {
       this.dropGpu(el, id);
       return;
     }
+    // A web package defers the backend, not registration or prop updates.
+    // A whole module has the gate already and checks WebGPU in Rust.
+    const gate = "nsh_feature_gpu";
+    if (this.options.sides?.[gate]) {
+      if (!navigator.gpu) {
+        if (!this.warnedGpu) this.wasm.nsh_gpu_unavailable();
+        this.warnedGpu = true;
+        return;
+      }
+      // One shared request, one failure notification for all waiting views.
+      const first = !this.sideLoads.has(gate);
+      const load = this.loadSide(gate, this.options.sides);
+      if (first) load.catch((err) => {
+        console.warn("[nsh]", err);
+        this.wasm.nsh_gpu_load_failed();
+      });
+    } else this.wasm[gate]?.();
+    // A replacement renderer can retry a failed download on the same canvas.
     if (el._gpuCanvas) return;
     const canvas = document.createElement("canvas");
     canvas.className = "nsh-fill nsh-shader nsh-gpu";
@@ -10529,12 +10554,12 @@ class Player {
     } else field.removeAttribute("enterkeyhint");
     field.readOnly = !config.editable;
     // A password shown as plain text (a password field that is not secure)
-    // is never capitalized or checked (the closest the browser has to
+    // is never capitalized or autocorrected (the closest the browser has to
     // Android's visible password keyboard).
     const password = !config.secure && (config.autoComplete === "current-password" || config.autoComplete === "new-password");
     const correct = config.autoCorrect && !password;
     field.autocapitalize = password || config.autoCapitalize === "none" ? "off" : config.autoCapitalize;
-    field.spellcheck = correct;
+    field.spellcheck = config.spellCheck;
     // `spellcheck` alone only stops suggestions: Chrome on Android still asks
     // the keyboard to autocorrect unless this attribute is off.
     field.setAttribute("autocorrect", correct ? "on" : "off");

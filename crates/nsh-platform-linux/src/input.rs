@@ -4211,7 +4211,9 @@ fn pans_freely(view: &NshView) -> bool {
 }
 
 /// Fingers resting on the touchpad stop the glides under them, both of a
-/// diagonal scroll; lifting them without scrolling ends that.
+/// diagonal scroll; lifting them without scrolling ends that. They hold no
+/// view whose scrolling is off: it takes no gesture, and one switched on
+/// before they move would miss the beginning of it.
 fn touchpad_hold(surface: &Rc<Surface>, phase: gdk::TouchpadGesturePhase, x: f32, y: f32) -> bool {
     let input = &surface.input;
     if phase == gdk::TouchpadGesturePhase::Begin {
@@ -4221,9 +4223,10 @@ fn touchpad_hold(surface: &Rc<Surface>, phase: gdk::TouchpadGesturePhase, x: f32
         let Some(hit) = pick(&event_root(surface), x, y) else {
             return false;
         };
-        let mut scrolls = chain(&hit.view)
-            .into_iter()
-            .filter(|v| v.kind() == ViewKind::Scroll);
+        let mut scrolls = chain(&hit.view).into_iter().filter(|v| {
+            let state = v.state();
+            state.scroll.as_ref().is_some_and(|s| s.behavior.enabled)
+        });
         let Some(view) = scrolls.next() else {
             return false;
         };
@@ -4703,6 +4706,44 @@ mod tests {
                 let glides = [&rows, &columns].map(|v| crate::scroll::catch(&surface, v));
                 assert_eq!(glides, [!rests; 2]);
             }
+        });
+    }
+
+    #[test]
+    fn resting_fingers_hold_no_view_whose_scrolling_is_off() {
+        use nsh_core::MountItem;
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            // A row that scrolls sideways, switched off, in a list.
+            let surface = surface();
+            for (id, parent) in [(2, ROOT_ID), (4, 2)] {
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Scroll,
+                        },
+                        MountItem::Insert {
+                            parent,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: frame(0.0, 0.0, 300.0, 400.0),
+                        },
+                    ],
+                );
+            }
+            let (list, row) = (view(&surface, 2), view(&surface, 4));
+            row.state_mut().scroll.as_mut().unwrap().behavior.enabled = false;
+            let begin = gdk::TouchpadGesturePhase::Begin;
+            assert!(touchpad_hold(&surface, begin, 100.0, 100.0));
+            let wheel = surface.input.wheel.borrow();
+            assert!(wheel.as_ref().is_some_and(|w| w.held && w.view == list));
         });
     }
 

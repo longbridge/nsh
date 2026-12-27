@@ -1794,6 +1794,12 @@ pub(crate) fn is_key_stop(view: &NshView) -> bool {
             return false;
         }
     }
+    reachable_by_keys(view)
+}
+
+/// Whether the keyboard focus may go to `view`: it is shown
+/// ([`NshView::seen_by_keys`]) and the pointer could reach it.
+fn reachable_by_keys(view: &NshView) -> bool {
     view.can_target() && !view.ns().isHiddenOrHasHiddenAncestor() && view.seen_by_keys()
 }
 
@@ -1835,14 +1841,66 @@ fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
     let Some(window) = view.key_window() else {
         return;
     };
-    // A field that edits keeps the focus while a click is handled (the
-    // view refuses it then): the window takes it first, as `blur()` does.
-    if crate::text_input::editing_in(&root_in(surface, &window)) {
-        crate::popup::make_first_responder(&window, None);
-    }
     let before = IN_PLACE.replace(!reveal);
-    crate::popup::make_first_responder(&window, Some(view.ns()));
+    hand_focus(surface, &window, view.ns());
     IN_PLACE.set(before);
+}
+
+/// Makes `to` the first responder of `window`. A field that edits keeps the
+/// focus while a click is handled (the view refuses it then): the window
+/// takes it first, as `blur()` does.
+fn hand_focus(surface: &Surface, window: &objc2_app_kit::NSWindow, to: &objc2_app_kit::NSView) {
+    if crate::text_input::editing_in(&root_in(surface, window)) {
+        crate::popup::make_first_responder(window, None);
+    }
+    crate::popup::make_first_responder(window, Some(to));
+}
+
+/// `focus()` on a web view: its page (`page`, the `WKWebView` in `view`)
+/// gets the keyboard, as a click into it gives it, and WebKit puts the
+/// caret back where the page had it. A web view needs no `focusable` for
+/// that; `focusable={false}` and `disabled` keep the focus out, as on
+/// Windows. A window under a modal dialog keeps the focus it has.
+pub(crate) fn focus_page(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    page: &objc2_app_kit::NSView,
+    reveal: bool,
+) {
+    if !view.state().props().focus_stop(true) || !reachable_by_keys(view) {
+        return;
+    }
+    let Some(window) = view.key_window() else {
+        return;
+    };
+    if crate::window::is_blocked(surface, Some(&root_in(surface, &window))) {
+        return;
+    }
+    let stop = is_key_stop(view);
+    if crate::native::focused_web(surface, &window) == Some(view.id())
+        && (!stop || crate::native::holds_focus(view))
+    {
+        return;
+    }
+    if stop {
+        // A `focusable` web view is a stop of its own: it has NSH's focus
+        // (`focus:`, `onFocus`) while its page has the keyboard. AppKit may
+        // have moved that on by itself (a click into another page): the
+        // blur of a focus it had before comes first.
+        let now = crate::popup::focus_window(&window)
+            .firstResponder()
+            .and_then(|r| r.downcast::<objc2_app_kit::NSView>().ok());
+        crate::native::focus_moved(now.as_deref());
+        focus_control_with(surface, view, reveal);
+        if has_key_focus(view) {
+            crate::native::hand_to_page(surface, view, &window, page);
+        }
+        return;
+    }
+    hand_focus(surface, &window, page);
+    if reveal {
+        crate::scroll::reveal(surface, view);
+    }
 }
 
 /// `blur()` on a view that is not an input and has the keyboard focus
@@ -4831,16 +4889,15 @@ fn gesture_event(
     let input = &surface.input;
     if phase.contains(NSEventPhase::MayBegin) {
         // Fingers resting on the trackpad stop what moves; lifting them
-        // without scrolling ends that (`Cancelled`).
+        // without scrolling ends that (`Cancelled`). They hold no view whose
+        // scrolling is off: it takes no gesture, and one switched on before
+        // they move would miss the beginning of it.
         end_momentum(surface);
         if let Some(w) = input.wheel.borrow_mut().take() {
             stop_wheel(surface, &w, time);
         }
-        let scroll = pick(&event_root(surface), x, y).and_then(|hit| {
-            chain(&hit.view)
-                .into_iter()
-                .find(|v| v.kind() == ViewKind::Scroll)
-        });
+        let scroll = pick(&event_root(surface), x, y)
+            .and_then(|hit| chain(&hit.view).into_iter().find(crate::scroll::enabled));
         if let Some(view) = scroll {
             crate::scroll::wheel_begin(surface, &view);
             let mut wheel = new_wheel(Some(view), time);
@@ -5824,6 +5881,75 @@ mod tests {
         let wheel = NSEvent::eventWithCGEvent(&cg).expect("wheel NSEvent");
         forward_to_host(&surface, &wheel, true);
         assert_momentum_stop_revisited(&scroll, &offscreen);
+    }
+
+    /// Fingers rest on a row whose scrolling is off, in a list: they hold
+    /// the list. The app switches it on before they move, and the row takes
+    /// all of the gesture, up to the system's momentum that glides it.
+    #[test]
+    fn resting_fingers_hold_no_view_whose_scrolling_is_off() {
+        use nsh_core::{Bounds, MountItem, Point, Points, Size, ViewKind};
+        use nsh_engine::Environment;
+
+        const LIST_ID: u32 = 10;
+        const ROW_ID: u32 = 20;
+
+        let _guard = detached_views_lock();
+        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let frame = Bounds::new(Point::default(), Size::new(Points(300.0), Points(200.0)));
+        surface.root.state_mut().frame = frame;
+        surface.root.place();
+        for (id, parent, content) in [
+            (LIST_ID, ROOT_ID, Size::new(Points(300.0), Points(2000.0))),
+            (ROW_ID, LIST_ID, Size::new(Points(900.0), Points(200.0))),
+        ] {
+            for item in [
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame { id, frame },
+                MountItem::ScrollContent { id, size: content },
+            ] {
+                surface.mounter.borrow_mut().apply(&surface, &item);
+            }
+        }
+        let view = |id| surface.mounter.borrow().views.get(&id).cloned().unwrap();
+        let (list, row) = (view(LIST_ID), view(ROW_ID));
+        let switch = |on: bool| {
+            let mut state = row.state_mut();
+            let s = state.scroll.as_mut().unwrap();
+            s.horizontal = true;
+            s.behavior.enabled = on;
+        };
+        let gesture = |phase, dx, time| {
+            gesture_event(&surface, phase, 100.0, 100.0, dx, 0.0, time);
+        };
+
+        switch(false);
+        gesture(NSEventPhase::MayBegin, 0.0, 1000.0);
+        let held = surface
+            .input
+            .wheel
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.view.clone());
+        assert!(held == Some(list));
+
+        switch(true);
+        gesture(NSEventPhase::Began, 10.0, 1200.0);
+        for i in 1..5 {
+            gesture(NSEventPhase::Changed, 10.0, 1200.0 + 16.0 * f64::from(i));
+        }
+        gesture(NSEventPhase::Ended, 0.0, 1280.0);
+        assert!(crate::scroll::momentum_begin(&surface, &row));
     }
 
     fn press_in_scroll_fixture() -> (Rc<Surface>, NshView, NshView, NshView) {

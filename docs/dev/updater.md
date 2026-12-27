@@ -25,18 +25,25 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    Play Store link keeps Play Store users on the Play Store.
    With `{ channel }` it reads that channel's manifest instead (`Config::channel`); a name the asset does not declare
    rejects before any request.
+   A manifest is this app's when its `id`, or one its `replaces` names, is `Config::id` or `Config::manifest_id`
+   (`nsh.json`'s id, written when the package has another: `--id`, an Android application id made from it)
+   (`Config::is_for_this_app`). One with a `channel` is taken only by a check of that channel, not from the default
+   source or a runtime feed (`Config::open`). Manifests without these fields, from an earlier `nsh`, pass as before when
+   they carry the app's id; runtimes older than the fields ignore them.
 4. `downloadUpdate` streams the asset into `<data dir>/updates/download-<sha256>.part` (resuming an existing partial
-   with HTTP `Range`), checks its size and SHA-256 (and ZIP/APK structure on Android via `nsh_updater::apk::validate_apk`),
-   and renames it to `download-<sha256>`. When `Available::delta`
+   with HTTP `Range`), checks its size (at most 4 GiB when the manifest says none) and SHA-256 (and
+   ZIP/APK structure on Android via `nsh_updater::apk::validate_apk`), and renames it to `download-<sha256>`. When `Available::delta`
    offers a patch from the running version on desktop it goes first: the installed app written as the patch's reference
    (`delta::base`: entries sorted, no modes, owners or times, so publisher and app write the same bytes) must hash to
    `base`, the patch downloads resumably as `delta-<result>.patch`, and what it makes, a `.tar` of the new app, must
-   hash to `result`; any failure logs and downloads the archive. `{ signal }` (`updater/abort.rs`) rejects at once with
-   `AbortError` and lets the blocking transfer stop at its next chunk, retry wait or stall timeout, deleting its `.part`
-   files; the next download waits for that transfer to end first.
+   hash to `result`. That `.tar` may take 2 GiB of disk at most; memory is not bounded further there, because a result
+   that large needs the largest zstd window. Any failure logs and downloads the archive. `{ signal }`
+   (`updater/abort.rs`) rejects at once with `AbortError` and lets the blocking transfer stop at its next chunk, retry
+   wait or stall timeout, deleting its `.part` files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
-   - On desktop, unpacks next to the app, checks the new app, swaps it in (or, on Windows when Restart Manager confirms
-     that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
+   - On desktop, unpacks next to the app (at most 8 GiB, and 1,000,000 parts in the paths of its entries and 64 in one, `install::LIMITS`; permissions kept, but no
+     set-user-ID, set-group-ID or sticky bit), checks the new app, swaps it in (or, on Windows when Restart
+     Manager confirms that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
      once the app's windows and media engines have closed; locks held by another process or of unknown ownership reject
      immediately with the holding process names when known), then restarts the app as
      `Application.restart()` does (`DesktopCommand::Restart`): this run quits, and the new version starts once it has
@@ -95,12 +102,15 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    `checkForExtension` filters the same way (`Config::check_extension`).
 4. `downloadPackage` writes `<data dir>/<app id>/updates/next-<sha256>.nshpkg.part` (resuming an existing partial with
    HTTP `Range`), checks size and SHA-256, verifies it with the roots as the launcher will (`UpdaterHost::verify_package`,
-   the engine's `updates::verify_download`: signature, certificate, revocations, app id, build, runtime, and the
+   the engine's `updates::verify_download`: signature, certificate, app id, build, runtime, and the
    nshm and parts it needs against the engine's host profile; nothing accepted), then renames it to `next.nshpkg`. Transport and HTTP failures keep the part for the next call; a refused
    package (hash, size or verification failure) removes it. When the entry offers a patch from a package the device
    has, the patch downloads instead, is checked against the manifest and verified as a whole download; any failure
    downloads the whole package. `downloadExtension` does the same. Packages above a size bound, and a device on the
-   shipped bundle, download whole.
+   shipped bundle, download whole. A patch's hash comes from the manifest, which need not be signed, so
+   `delta::apply` also bounds what a patch may take. A package's, known by its base, stops at `PACKAGE_PATCH_LIMIT`, and
+   is refused when it asks for a zstd window larger than the base and a result of that size need (64 MiB): a frame of
+   10 bytes can ask for 2 GiB.
 5. The launchers (`nsh-{macos,linux,windows,ios}-app`, Android's `AppActivity` through `Native.load`) call
    `nsh_engine::updates::launch` / `package_to_run` with the platform's host profile (`host_profile()`, from the UI
    sets it serves). A `trying.nshpkg` left by the last launch crashed: it is
@@ -156,7 +166,9 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   manifest at run time, which the user chooses in its settings. `"channels"` keeps the choice of *where* in the
   package: the code passes a name, `Config::channel` looks it up, and every channel needs HTTPS and `publicKey` as
   `url` does. Only the source changes, so the id, the signature and the newer-version check hold on every channel,
-  and leaving one never downgrades. `checkForPackage` reads only the default source, unless the app opts in to
+  and leaving one never downgrades. The manifest names its channel (`nsh update-manifest --channel`) only when asked to:
+  a stable release is often the same signed file in every channel, and a beta moved to the default source must be
+  written again without it. `checkForPackage` reads only the default source, unless the app opts in to
   runtime feeds (below).
 - **Runtime feeds are an opt-in exception** (#3298). A build serving several self-hosted servers learns the feed
   at run time. `updater.source: "runtime"` lets `checkForUpdate({ url })` and `checkForPackage({ url })` name the
@@ -180,6 +192,9 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
 - **Signing.** `SHA-256` in the manifest does not help if the host is compromised, since the manifest comes from the
   same place. A custom host therefore needs `publicKey`; GitHub may have one. The signature has its own context, so a
   signature over a manifest is not valid as anything else signed by a `nsh keygen` key, or the other way around.
+- **An app that moves to a new id says so.** `nsh.json` `"updater": { "replaces" }` lists every id it had, not only the
+  last, since an installed app may skip releases; it goes into each manifest, where the signature covers it. A package
+  (`.nshpkg`) of the new id is not offered to the old app (`check_package`), which could not run it.
 - **`releases/latest/download/`, not the GitHub API.** No 60 requests per hour limit, and it skips drafts and
   prereleases. The archives' relative URLs resolve next to it, so they follow the newest release too: one published
   between a check and its download moves them to a release without those files. GitHub releases therefore write
@@ -255,6 +270,8 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
 
 ## Limits
 
+- No revocation list reaches `updates/trust`: `TrustStore::update_revocations` is called for host apps (`NshTrust`) and
+  `nsh verify` only. An app stops trusting a key with a new app build that has other `packages.roots`.
 - iOS and Android Google Play (`.aab`) builds only check and report a link (`--link`): stores do not allow replacing
   the binary, and neither `.aab` bundles nor the embedded `nsh.aar` SDK declare `REQUEST_INSTALL_PACKAGES` or
   `UpdateApkProvider`. Direct Android `.apk` builds self-update via the system package installer; OTA packages of the

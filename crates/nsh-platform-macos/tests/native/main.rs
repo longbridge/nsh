@@ -95,6 +95,8 @@ mod input_scroll_into_view;
 #[cfg(target_os = "macos")]
 mod input_smoothing;
 #[cfg(target_os = "macos")]
+mod input_spelling;
+#[cfg(target_os = "macos")]
 mod input_tab_stops;
 #[cfg(target_os = "macos")]
 mod input_wheel_chain;
@@ -108,6 +110,8 @@ mod keymap_ime;
 mod layout_animation_bench;
 #[cfg(target_os = "macos")]
 mod mask_corners;
+#[cfg(target_os = "macos")]
+mod menu_backspace;
 #[cfg(target_os = "macos")]
 mod menu_copy;
 #[cfg(target_os = "macos")]
@@ -237,6 +241,10 @@ mod user_presses;
 mod web_background;
 #[cfg(target_os = "macos")]
 mod web_file_input;
+#[cfg(target_os = "macos")]
+mod web_focus;
+#[cfg(target_os = "macos")]
+mod web_frames;
 #[cfg(target_os = "macos")]
 mod web_load_wait;
 #[cfg(target_os = "macos")]
@@ -373,6 +381,9 @@ fn main() {
             } else if std::env::var_os("NSH_MENU_LABELS_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_labels::run();
+            } else if std::env::var_os("NSH_MENU_BACKSPACE_CHECK_ONLY").is_some() {
+                window_press::run();
+                menu_backspace::run();
             } else if std::env::var_os("NSH_MENU_LIFETIME_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_lifetime::run();
@@ -438,6 +449,8 @@ fn main() {
                 input_restyle::run();
             } else if std::env::var_os("NSH_INPUT_SMOOTHING_CHECK_ONLY").is_some() {
                 input_smoothing::run();
+            } else if std::env::var_os("NSH_INPUT_SPELLING_CHECK_ONLY").is_some() {
+                input_spelling::run();
             } else if std::env::var_os("NSH_REMOVED_FOCUS_CHECK_ONLY").is_some() {
                 removed_focus::run();
             } else if std::env::var_os("NSH_BLUR_FOCUS_CHECK_ONLY").is_some() {
@@ -521,6 +534,8 @@ fn main() {
                 refresh_dismiss::run();
             } else if std::env::var_os("NSH_DOWNLOAD_REDIRECT_CHECK_ONLY").is_some() {
                 download_redirect::run();
+            } else if std::env::var_os("NSH_WEB_FRAMES_CHECK_ONLY").is_some() {
+                web_frames::run();
             } else if std::env::var_os("NSH_WEB_LOAD_WAIT_CHECK_ONLY").is_some() {
                 web_load_wait::run();
             } else if std::env::var_os("NSH_WEB_RUST_ACCESS_CHECK_ONLY").is_some() {
@@ -531,6 +546,8 @@ fn main() {
                 web_url_scheme_page::run();
             } else if std::env::var_os("NSH_WEB_BACKGROUND_CHECK_ONLY").is_some() {
                 web_background::run();
+            } else if std::env::var_os("NSH_WEB_FOCUS_CHECK_ONLY").is_some() {
+                web_focus::run();
             } else if std::env::var_os("NSH_INPUT_SCROLL_INTO_VIEW_CHECK_ONLY").is_some() {
                 input_scroll_into_view::run();
             } else if std::env::var_os("NSH_INPUT_LAYER_SCROLL_CHECK_ONLY").is_some() {
@@ -646,6 +663,7 @@ fn main() {
                 text_clip::run();
                 stale_text_overflow::run();
                 menu_labels::run();
+                menu_backspace::run();
                 menu_lifetime::run();
                 popup_menu_dispatch::run();
                 menu_copy::run();
@@ -686,6 +704,7 @@ fn main() {
                 input_line_height::run();
                 input_restyle::run();
                 input_smoothing::run();
+                input_spelling::run();
                 input_press::run();
                 scroll_thumb_press::run();
                 scroll_thumb_cursor::run();
@@ -724,11 +743,13 @@ fn main() {
                 transition_hover::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();
+                web_frames::run();
                 web_load_wait::run();
                 web_rust_access::run();
                 web_url_scheme_component::run();
                 web_url_scheme_page::run();
                 web_background::run();
+                web_focus::run();
                 mount::run();
                 multi_view::run();
                 // Last: it makes the process an accessory app.
