@@ -16327,8 +16327,8 @@ class Player {
    * (`input::wheel_listener`). One scroll stays where it went
    * (`input::WheelLatch`): the view that heard it first hears it while it
    * keeps coming (events 200 ms apart, whichever way it turns, as
-   * `wheelLock` keeps a scroll view's), and a scroll going on in a scroll
-   * view (`wheelLock`) is only observed. Deltas are lines for
+   * `wheelLock` keeps a scroll view's), one that observes it while a scroll
+   * view scrolls by it (`wheelLock`), which is never taken. Deltas are lines for
    * `DOM_DELTA_LINE`, points otherwise (a page is the viewport's height).
    */
   wheelEvent(e) {
@@ -16338,13 +16338,11 @@ class Player {
     const scrolling = !!lock && now - lock.t <= 200 && lock.el.isConnected;
     let heard = this.wheelHeard;
     if (heard && (now - heard.t >= 200 || !heard.el.isConnected || this.leavingTree(heard.el)
-      || !heard.el._events?.has("onWheel"))) heard = null;
-    // One that nothing scrolls by may still find a taker.
-    if (!heard || (!heard.takes && !scrolling)) {
+      || !heard.el._events?.has("onWheel") || (!heard.takes && !scrolling))) heard = null;
+    if (!heard) {
       let [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
       if (takes && !e.ctrlKey) takes = this.wheelAlong(el, e);
-      takes &&= !scrolling;
-      if (el && (takes || !heard)) heard = { el, takes };
+      if (el) heard = { el, takes: takes && !scrolling };
     }
     this.wheelHeard = heard;
     if (!heard) return false;

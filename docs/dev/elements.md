@@ -247,10 +247,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   whatever moves under it (rows of the list it scrolls), a trackpad gesture through the system's momentum (macOS,
   GPUI), steps while they keep coming (`WHEEL_LATCH`; mouse notches along their axis, a touchpad's whichever way they
   turn; Linux until the touchpad scroll stops). A scroll a scroll view has started is not taken over by a listener that
-  comes under the pointer meanwhile, which observes it only if no view heard it before; steps nothing scrolls by may
-  still find a taker. A view that leaves the tree hears no more of it, though a removal animation still shows it
-  (`WheelLatch::removed`), and the next one found observes the rest. There is no
-  `preventDefault`: events reach JS after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
+  comes under the pointer meanwhile, which observes it only if no view heard it before. Steps nothing scrolls by go to
+  the listener under the pointer, one by one, until one takes them. A view that leaves the tree hears no more of the
+  scroll, though a removal animation still shows it (`WheelLatch::removed`), and the next one found observes the rest.
+  There is no `preventDefault`: events reach JS after the fact, so the rule is what is mounted, as with
+  `onContextMenu`. Linux
   `scroll_event`, macOS `scroll_event` (momentum included; a gesture going on still ends), Windows `input::wheel`
   (`WM_MOUSEWHEEL` notches as lines of 16 points), GPUI `events.rs` (GPUI's `ScrollDelta` unit), the web `nsh.js`
   `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height), Android `Mounter.wheel` (a mouse's `ACTION_SCROLL`

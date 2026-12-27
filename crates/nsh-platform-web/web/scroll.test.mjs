@@ -1041,6 +1041,7 @@ test('one scroll stays on the listener that observes its start', (t) => {
   t.mock.method(performance, 'now', () => clock);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { p, el } = scroller();
+  el.isConnected = true;
   const heard = [];
   p.event = (id) => heard.push(id);
   p.point = (e) => [e.clientX, e.clientY];
@@ -1068,6 +1069,12 @@ test('one scroll stays on the listener that observes its start', (t) => {
   wheelOver(second);
   wheelOver(el);
   assert.deepEqual(heard, [4, 4, 5, 5]);
+  // Nothing scrolled by the last event: the next one is for the listener
+  // under the pointer.
+  first._dying = null;
+  p.wheelLock = null;
+  wheelOver(first);
+  assert.deepEqual(heard, [4, 4, 5, 5, 4]);
 });
 
 test('a wheel the browser would scroll the same way is its own', (t) => {

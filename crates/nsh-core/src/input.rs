@@ -1514,10 +1514,10 @@ impl<V: Clone> WheelLatch<V> {
     /// (nothing scrolls), as [`wheel_listener`] answers but for the scroll
     /// it is part of: `find` is that answer where the pointer is now. A
     /// gesture goes to the listener its first event that `moved` found,
-    /// discrete steps to theirs while they keep coming. Whether it takes a
-    /// gesture is decided then; steps nothing scrolls by may still find a
-    /// taker. While `scrolling` (a scroll view's scroll is going on: notches
-    /// latched to it, a touchpad gesture or its glide) a listener only
+    /// discrete steps to theirs while they keep coming; one that observes
+    /// them has them only while `scrolling` (a scroll view's scroll is going
+    /// on: notches latched to it, a touchpad gesture or its glide), as steps
+    /// nothing scrolls by are no scroll. While `scrolling` a listener only
     /// observes. `alive`: the view still shows and still listens (one that
     /// does not lets the rest of the scroll go, which the next one found
     /// observes).
@@ -1582,10 +1582,10 @@ impl<V: Clone> WheelLatch<V> {
                 };
                 let heard = match held.filter(alive) {
                     Some(heard) if heard.1 || scrolling => heard,
-                    observer => match find() {
-                        Some(taker) if taker.1 && !scrolling => taker,
-                        found => observer.or(observe(found))?,
-                    },
+                    _ => {
+                        let (view, takes) = find()?;
+                        (view, takes && !scrolling)
+                    }
                 };
                 self.state = Some(Latched::Steps {
                     heard: heard.clone(),
@@ -2787,12 +2787,12 @@ mod tests {
         assert_eq!(scrolling, Some((7, false)));
         let next = latch.route(notch(later + 60.0), true, true, alive, decided);
         assert_eq!(next, Some((7, false)));
-        // Nothing scrolls by them: they stay on their observer, until a
-        // taker comes under the pointer.
+        // Nothing scrolls by them any more: each goes to the listener under
+        // the pointer, which may take it.
         let idle = latch.route(notch(later + 110.0), true, false, alive, || {
             Some((1, false))
         });
-        assert_eq!(idle, Some((7, false)));
+        assert_eq!(idle, Some((1, false)));
         let taken = latch.route(notch(later + 160.0), true, false, alive, || Some((8, true)));
         assert_eq!(taken, Some((8, true)));
         // A notch along the other axis is another scroll; a touchpad's
