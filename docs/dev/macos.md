@@ -650,8 +650,10 @@ between the surface's own windows keeps the tracked modifiers (AppKit still repo
 responder). A `flagsChanged` in a window the surface does not own (another `AppView`, a host window, a panel) reports
 nothing but still drops the codes its flags no longer hold and re-reads Caps Lock's state, since the keyboard is global; losing the app's focus
 (`NSApplicationDidResignActive`) drops them all. No release is made up for either. A release AppKit delivers is
-reported on whichever focused view has it by then. Keys pressed before the app launched, or released while another
-app was in front, have no transition to report.
+reported on whichever focused view has it by then. If focus moves into an input after the surface reported a modifier
+press, the matching release bubbles from that input so a shared ancestor can clear its held state. A modifier pressed
+and released while editing stays with the field. Keys pressed before the app launched, or released while another app
+was in front, have no transition to report.
 
 A press on a view the app made `focusable={true}` moves the keyboard focus there (innermost such view under the point,
 as the other desktops' widgets do on a press); a field that edits gives it up, as any click outside it makes it do. `focus()`
