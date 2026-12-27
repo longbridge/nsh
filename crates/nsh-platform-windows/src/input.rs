@@ -45,7 +45,7 @@
 //! (`TouchEvent::activated`), where the view becomes the responder.
 //!
 //! A scroll stays on the scroll view it began in (a touchpad gesture until
-//! it pauses, mouse wheel notches while they come within 200 ms), as in
+//! it pauses, mouse wheel notches within 200 ms near the first one), as in
 //! browsers: inner views passing under the pointer do not take it over, and
 //! its view reaching an edge does not hand the rest to an outer one.
 //! Windows has no touchpad gesture phases for wheel messages: a precise
@@ -2040,7 +2040,7 @@ fn raw_wheel(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     })
 }
 
-/// `onWheel` for a wheel from the window: the nearest view around the one
+/// Hosted items and `onWheel` for a wheel from the window. The nearest view around the one
 /// under the pointer that listens hears it ([`input::wheel_listener`]),
 /// in lines of 16 points for notches (`WM_MOUSEWHEEL`'s default), in
 /// points for precise deltas, and one scroll stays where it went
@@ -2049,9 +2049,7 @@ fn raw_wheel(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
 /// that view takes the wheel, so nothing scrolls or zooms natively.
 fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     let (x, y) = (event.x, event.y);
-    if event.dx == 0.0 && event.dy == 0.0 {
-        return false;
-    }
+    let moved = event.dx != 0.0 || event.dy != 0.0;
     let input = &surface.input;
     let time = event.time * 1000.0;
     // The axis the scroll views take it on: Shift turns a mouse's vertical
@@ -2067,16 +2065,26 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
         precise: event.precise,
         time,
     };
-    if input
-        .wheel_listener
-        .borrow_mut()
-        .retarget(step, point(Points(x), Points(y)))
+    // Precise steps include touchpad momentum. Only mouse notches can
+    // change target before the deltas pause.
+    if moved
+        && !event.precise
+        && input
+            .wheel_listener
+            .borrow_mut()
+            .retarget(step, point(Points(x), Points(y)))
     {
         input.latch.borrow_mut().take();
-        // A high-resolution wheel otherwise keeps going until it pauses.
-        wheel_input(surface, x, y, 0.0, 0.0, time, WheelInput::Stop);
+    }
+    // A hosted view under the pointer gets the first notch after a move.
+    if raw_wheel(surface, event) {
+        return true;
     }
     let root = surface.input_root();
+    input.last.set(Some((root.id(), x, y)));
+    if !moved {
+        return false;
+    }
     let scrolling = wheel_latched_in(input, &root, horizontal, time);
     let routed = input.wheel_listener.borrow_mut().route(
         step,
@@ -2125,13 +2133,6 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
 /// A wheel event from the window.
 pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
     let (x, y) = (event.x, event.y);
-    if raw_wheel(surface, &event) {
-        return;
-    }
-    surface
-        .input
-        .last
-        .set(Some((surface.input_root().id(), x, y)));
     if wheel_event(surface, &event) {
         return;
     }
@@ -11142,6 +11143,92 @@ mod tests {
         );
 
         reset(&surface);
+    }
+
+    #[test]
+    fn precise_steps_keep_one_drag_across_views() {
+        let (surface, left, _) = scroll_scene(false);
+        surface.root.state_mut().frame = rect(0.0, 0.0, 600.0, 300.0);
+        let right = view(
+            &surface.root,
+            4,
+            ViewKind::Scroll,
+            rect(300.0, 0.0, 300.0, 300.0),
+        );
+        right.state_mut().scroll.as_mut().unwrap().behavior.enabled = true;
+        right.state_mut().scroll.as_mut().unwrap().content =
+            nsh_core::Size::new(Points(300.0), Points(2000.0));
+        for (x, time) in [(50.0, 1.0), (70.0, 1.03), (450.0, 1.06)] {
+            wheel(
+                &surface,
+                WheelEvent {
+                    x,
+                    y: 50.0,
+                    dx: 0.0,
+                    dy: 10.0,
+                    precise: true,
+                    time,
+                    modifiers: Default::default(),
+                },
+            );
+        }
+        assert_eq!(left.state().scroll.as_ref().unwrap().y.0, 30.0);
+        assert_eq!(right.state().scroll.as_ref().unwrap().y.0, 0.0);
+        wheel_input(&surface, 450.0, 50.0, 0.0, 0.0, 1300.0, WheelInput::Stop);
+        let drag: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(_, kind, _)| {
+                matches!(kind, EventKind::ScrollDragStart | EventKind::ScrollDragEnd)
+                    .then_some(kind)
+            })
+            .collect();
+        assert_eq!(drag, [EventKind::ScrollDragStart, EventKind::ScrollDragEnd]);
+    }
+
+    #[test]
+    fn first_notch_over_a_hosted_view_reaches_it() {
+        struct Receiver(Rc<Cell<u32>>);
+        impl Hosted for Receiver {
+            fn draw(&self, _: &mut crate::render::DrawCx<'_>, _: (f32, f32)) {}
+            fn raw(&self) -> bool {
+                true
+            }
+            fn wheel(&self, _: f32, _: f32, _: &WheelEvent) -> bool {
+                self.0.set(self.0.get() + 1);
+                true
+            }
+        }
+        let (surface, _, _) = scroll_scene(false);
+        surface.root.state_mut().frame = rect(0.0, 0.0, 600.0, 300.0);
+        let host = view(
+            &surface.root,
+            4,
+            ViewKind::Native,
+            rect(300.0, 0.0, 300.0, 300.0),
+        );
+        let hits = Rc::new(Cell::new(0));
+        let receiver: Rc<dyn Hosted> = Rc::new(Receiver(hits.clone()));
+        host.set_native(&receiver, rect(0.0, 0.0, 300.0, 300.0));
+        let turn = |x, time| {
+            wheel(
+                &surface,
+                WheelEvent {
+                    x,
+                    y: 50.0,
+                    dx: 0.0,
+                    dy: 48.0,
+                    precise: false,
+                    time,
+                    modifiers: Default::default(),
+                },
+            )
+        };
+        turn(50.0, 1.0);
+        assert!(surface.input.latch.borrow().is_some());
+        turn(450.0, 1.05);
+        assert_eq!(hits.get(), 1);
+        assert!(surface.input.latch.borrow().is_none());
     }
 
     #[test]
