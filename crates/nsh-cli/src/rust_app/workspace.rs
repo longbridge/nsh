@@ -241,16 +241,7 @@ incremental = false
                 self.app_components(android, "nsh", "android"),
             ),
         )?;
-        self.share_nsh(ws);
-        // Cargo moves what the app pins to what nsh's crates ask for when
-        // they are new to the lock, from crates.io or a checkout. From Git
-        // it does not, and every later build would fail with such a lock.
-        if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. })
-            && lock_is_the_apps(ws)
-            && settle_lock(ws)?
-        {
-            self.share_nsh(ws);
-        }
+        self.share_nsh(ws)?;
         self.unify_features(ws);
         Ok(())
     }
@@ -260,13 +251,25 @@ incremental = false
     /// share one core: from the patches its manifest has for them, when it
     /// has any (built against a checkout, or a nightly with nshm), or at the
     /// release its generated crates ask crates.io for.
-    pub(super) fn share_nsh(&self, ws: &Path) {
+    pub(super) fn share_nsh(&self, ws: &Path) -> anyhow::Result<()> {
         let names = || -> Vec<&str> { NSH_CRATES.iter().chain(OWN_NSHM).copied().collect() };
         if self.nsh.source().is_some() || self.nightly_patched() {
-            crate::nsh_lock::follow_patches(ws, &names(), VERSION);
+            let mut left = crate::nsh_lock::follow_patches(ws, &names());
+            // Cargo moves what the app pins to what nsh's crates ask for
+            // when they are new to the lock, from crates.io or a checkout.
+            // From Git it does not, and every later build would fail with
+            // such a lock.
+            if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. })
+                && lock_is_the_apps(ws)
+                && settle_lock(ws)?
+            {
+                left = crate::nsh_lock::follow_patches(ws, &names());
+            }
+            crate::nsh_lock::warn_unpatched(&left, VERSION);
         } else if self.nsh == Nsh::Registry && self.links_others() {
             crate::nsh_lock::share_release(ws, &names(), VERSION);
         }
+        Ok(())
     }
 
     /// Whether crates other than nsh's own, which may ask for nsh from
@@ -1075,7 +1078,7 @@ opt-level = \"s\"
             true,
         )?;
         self.write_host(&ws, "gpui-host", "nsh-gpui-host", "development host", true)?;
-        self.share_nsh(&ws);
+        self.share_nsh(&ws)?;
         Ok(ws)
     }
 
@@ -1093,7 +1096,7 @@ opt-level = \"s\"
             false,
         )?;
         self.write_tui_host(&ws)?;
-        self.share_nsh(&ws);
+        self.share_nsh(&ws)?;
         Ok(ws)
     }
 
