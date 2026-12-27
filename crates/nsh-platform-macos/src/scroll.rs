@@ -684,14 +684,17 @@ fn unstretched(p: f32, min: f32, max: f32, r: Rubber) -> f32 {
 /// its deltas having put content at `raw` and it showing at `p`: `(raw,
 /// shown)` after it. Past an edge a move further out stretches the content
 /// ([`stretched`]), and a move back takes the stretch back one to one, as
-/// AppKit's does (what goes past the edge then scrolls the content).
+/// AppKit's does (what goes past the edge then scrolls the content). A view
+/// that does not bounce has no stretch to take back: it stays at the edge,
+/// and a move back scrolls it at once.
 fn gesture_move(raw: f32, p: f32, d: f32, min: f32, max: f32, r: Rubber) -> (f32, f32) {
     if (p < min && d > 0.0) || (p > max && d < 0.0) {
         let shown = p + d;
         return (unstretched(shown, min, max, r), shown);
     }
     let raw = raw + d;
-    (raw, stretched(raw, min, max, r))
+    let shown = stretched(raw, min, max, r);
+    (if r.bounces { raw } else { shown }, shown)
 }
 
 /// The fingers' speed through a trackpad gesture as AppKit's scrolling
@@ -5224,6 +5227,13 @@ mod tests {
             (-120.0, -6.0)
         );
         assert_eq!(gesture_move(-120.0, -6.0, 10.0, 0.0, 600.0, r), (4.0, 4.0));
+        // Without a bounce, fingers that went past an edge scroll back at once.
+        let past = gesture_move(580.0, 580.0, 300.0, 0.0, 600.0, rigid);
+        assert_eq!(past, (600.0, 600.0));
+        assert_eq!(
+            gesture_move(past.0, past.1, -10.0, 0.0, 600.0, rigid),
+            (590.0, 590.0)
+        );
         let refresh = Rubber {
             bounces: true,
             refresh: Some(64.0),

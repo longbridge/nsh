@@ -304,7 +304,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   with an `NSScrollView` logging its events: 300 points of the fingers' deltas past the top showed 15, 719 showed 37;
   WebKit's rubber band adds up the same deltas, which `scrollingDeltaY` and the public
   `kCGScrollWheelEventPointDeltaAxis1` carry). A move back towards the content takes the stretch back one to one, and
-  fingers that touch stretched content go on from where it shows (`unstretched`). A view that pulls to refresh is less
+  fingers that touch stretched content go on from where it shows (`unstretched`). A view that does not bounce stays at
+  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A view that pulls to refresh is less
   stiff past its top short of its threshold, as AppKit's refresh controller: the fingers' moves divided by
   `0.1 + 0.9 p^4` of the share `p` of the threshold shown, which takes 5.6 times the threshold to reach it
   (`stretch_for`).
