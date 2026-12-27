@@ -103,10 +103,12 @@ added and deleted line counts, and `▾`, and a press on it collapses the file t
 every change is reported with `onFileToggle({ file })`. A collapsed file stays collapsed while a new `patch` still has it.
 
 When Git reports a file change without a hunk, `DiffView` shows a one-line summary. For example,
-`100644 → 100755` means the file became executable. The summary uses Git's codes: `A` for added, `D` for deleted,
-`R` for renamed, `C` for copied and `Bin` for binary. A number after `R` or `C` is the similarity percentage from
-the patch. The summary sits below the file header and collapses with the file. Without a header, it includes the
-path. Copying code skips the summary.
+`Mode 100644 → 100755` means the file became executable. A rename or copy shows the similarity percentage
+when the patch supplies it, as in `Renamed (100%)`. The summary sits below the default header and collapses
+with the file. Without a header, it includes the path. Copying code skips the summary.
+
+The `fileHeader` styles apply only to the header. If you supply `renderFileHeader`, `DiffView` leaves out the
+summary so your header can describe the change.
 
 Changes count across files, in order: a file's changes are `firstHunk` to `firstHunk + hunks - 1`, which
 `goToHunk`, `renderHunkActions` and `hunks()` use (a `DiffHunk`'s `file` is its file's index and its lines count in
@@ -730,7 +732,7 @@ and the rows and sides grow with it.
 | `lineSelected` | Over the selected lines' rows of their side | The theme's selection color (as the `Editor`'s selections) |
 | `annotation` | The box of an annotation, under its line | Across its line's side |
 | `addAnnotation` | The box of the add control, the gutter's width and a line tall | The control at its right |
-| `fileHeader` | File headers and summaries in a patch | Path and counts on `secondary` with a `border` line below. Summaries use `muted-foreground` on `background` |
+| `fileHeader` | The header of a file of a patch | The path and counts on `secondary`, a `border` line below |
 
 ## Props
 

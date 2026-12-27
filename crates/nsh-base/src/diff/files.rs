@@ -1,8 +1,8 @@
 //! The files of a patch: each file's texts diffed on their own, then joined
 //! into the view's two sides, so the rows, cells, highlighting and ref work
 //! on one pair of texts as they do for one file; each file shows under a
-//! header row (`Row::File`) and collapses to it. Files with no source
-//! hunks show the change in a `Row::Summary` instead of code.
+//! header row (`Row::File`) and collapses to it. Without a custom header,
+//! files with no source hunks show the change in a `Row::Summary`.
 //!
 //! How indexes stay coherent across files:
 //!
@@ -377,7 +377,7 @@ fn status(file: &FilePatch) -> DiffFileStatus {
     }
 }
 
-/// Git's name-status codes, binary marker and modes. Check the patch's
+/// The file change, binary marker and modes. Check the patch's
 /// hunks, not the model's: ignoring whitespace can leave no changes even
 /// though the patch supplies lines to show.
 fn summary(file: &FilePatch, status: DiffFileStatus) -> Option<SharedString> {
@@ -386,26 +386,26 @@ fn summary(file: &FilePatch, status: DiffFileStatus) -> Option<SharedString> {
     }
     let mut parts = Vec::new();
     match status {
-        DiffFileStatus::Added => parts.push("A".to_string()),
-        DiffFileStatus::Deleted => parts.push("D".to_string()),
+        DiffFileStatus::Added => parts.push("Added".to_string()),
+        DiffFileStatus::Deleted => parts.push("Deleted".to_string()),
         DiffFileStatus::Renamed | DiffFileStatus::Copied => {
-            let code = if file.renamed { "R" } else { "C" };
+            let action = if file.renamed { "Renamed" } else { "Copied" };
             parts.push(match file.similarity {
-                Some(score) => format!("{code}{score:03}"),
-                None => code.to_string(),
+                Some(score) => format!("{action} ({score}%)"),
+                None => action.to_string(),
             });
         }
         DiffFileStatus::Modified => {}
     }
     if file.binary {
-        parts.push("Bin".to_string());
+        parts.push("Binary file".to_string());
     }
     match (&file.old_mode, &file.new_mode) {
-        (Some(old), Some(new)) => parts.push(format!("{old} → {new}")),
-        (Some(mode), None) | (None, Some(mode)) => parts.push(mode.clone()),
+        (Some(old), Some(new)) => parts.push(format!("Mode {old} → {new}")),
+        (Some(mode), None) | (None, Some(mode)) => parts.push(format!("Mode {mode}")),
         (None, None) => {}
     }
-    (!parts.is_empty()).then(|| parts.join(" ").into())
+    (!parts.is_empty()).then(|| parts.join(" · ").into())
 }
 
 fn file_name(file: &DiffFile) -> String {
@@ -484,9 +484,15 @@ impl Files {
         self.sections.len()
     }
 
-    /// The rows: each file's (its header first when `headers`), unless it
-    /// is collapsed, moved into the joined texts.
-    pub(crate) fn rows(&self, old: &str, new: &str, layout: Layout, headers: bool) -> Vec<Row> {
+    /// A custom header shows the file change itself, even for a single file.
+    pub(crate) fn rows(
+        &self,
+        old: &str,
+        new: &str,
+        layout: Layout,
+        custom_header: bool,
+    ) -> Vec<Row> {
+        let headers = self.count() > 1 || custom_header;
         let mut rows = Vec::new();
         for (i, f) in self.sections.iter().enumerate() {
             if headers {
@@ -496,6 +502,9 @@ impl Files {
                 continue;
             }
             if let Some(summary) = &f.summary {
+                if custom_header {
+                    continue;
+                }
                 rows.push(Row::Summary {
                     text: if headers {
                         summary.clone()
@@ -687,17 +696,13 @@ fn header(dv: Dv, row: usize, content: FileRow) -> AnyElement {
     let file = match content {
         FileRow::Header(file) => file,
         FileRow::Summary(label) => {
-            return part(
-                place
-                    .justify_center()
-                    .px(px(PAD))
-                    .bg(move || theme().background)
-                    .text_color(move || theme().muted_foreground)
-                    .child(text(label).number_of_lines(1)),
-                props,
-                DiffViewPart::FileHeader,
-            )
-            .into_element();
+            return place
+                .justify_center()
+                .px(px(PAD))
+                .bg(move || theme().background)
+                .text_color(move || theme().muted_foreground)
+                .child(text(label).number_of_lines(1))
+                .into_element();
         }
     };
     if let Some(render) = props.render_file_header.get_untracked() {
@@ -959,9 +964,15 @@ rename to e
         // No similarity was given for the copy. The rename still has
         // source lines, even though ignoring whitespace left no changes.
         assert!(joined.model.hunks.is_empty());
-        assert_eq!(joined.sections[0].summary.as_deref(), Some("C"));
-        assert_eq!(joined.sections[1].summary.as_deref(), Some("D 100755"));
-        assert_eq!(joined.sections[2].summary.as_deref(), Some("A Bin 100644"));
+        assert_eq!(joined.sections[0].summary.as_deref(), Some("Copied"));
+        assert_eq!(
+            joined.sections[1].summary.as_deref(),
+            Some("Deleted · Mode 100755")
+        );
+        assert_eq!(
+            joined.sections[2].summary.as_deref(),
+            Some("Added · Binary file · Mode 100644")
+        );
         assert_eq!(joined.sections[3].summary, None);
     }
 
@@ -970,12 +981,19 @@ rename to e
         let joined = join(PATCH, None, false);
         let mut files = Files::default();
         files.set(joined.sections);
-        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, true);
+        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
         assert_eq!(rows[0], Row::File { file: 0 });
         assert_eq!(file_row(&rows, 1), Some(10));
         assert_eq!(file_row(&rows, 2), Some(14));
         assert_eq!(rows.len(), 16);
-        assert_eq!(rows[15], Row::Summary { text: "Bin".into() });
+        assert_eq!(
+            rows[15],
+            Row::Summary {
+                text: "Binary file".into()
+            }
+        );
+        let custom = files.rows(&joined.old, &joined.new, Layout::Unified, true);
+        assert_eq!(custom, rows[..15]);
         // c.txt's hunk header is the third of all; its deleted line is
         // joined old line 5, in hunk 2.
         assert_eq!(
@@ -1002,16 +1020,9 @@ rename to e
         assert_eq!(files.set_collapsed("a.rs", Some(true)), None);
         assert_eq!(files.collapsed_file_of_hunk(1).as_deref(), Some("a.rs"));
         assert_eq!(files.collapsed_file_of_hunk(2), None);
-        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, true);
+        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
         assert_eq!(&rows[..2], &[Row::File { file: 0 }, Row::File { file: 1 }]);
         assert_eq!(rows.len(), 7);
-        // Without headers there is no header row.
-        files.set_collapsed("a.rs", Some(false));
-        assert!(
-            !files
-                .rows(&joined.old, &joined.new, Layout::Split, false)
-                .contains(&Row::File { file: 0 })
-        );
         assert_eq!(files.set_collapsed("missing", None), None);
     }
 

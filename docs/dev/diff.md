@@ -84,8 +84,9 @@ only whitespace shows its header and lines with no change counted. Indexes stay 
 
 When Git reports a file change without a hunk, `join` keeps its summary in `FileSection`. It checks the patch's
 hunks, not the model's: `ignoreWhitespace` can leave no changes but all the source lines. `Files::rows` places one
-`Row::Summary` under the file header, or includes the path in the summary when there is no header. It collapses with
-the file. Like the header, it takes one row across both sides and contributes no lines to selection or statistics.
+`Row::Summary` under the built-in file header, or includes the path in the summary when there is no header.
+With `renderFileHeader` it emits no summary row. The summary spans both sides and collapses with the file,
+but is not a `fileHeader` part and contributes no lines to selection or statistics.
 
 A header row (`Row::File`, one row tall) is above each file when the patch has several files or the app sets
 `renderFileHeader` (told the `DiffFile`: `path`, `oldPath` for renames and copies, `status`, `binary`, `added`,
@@ -283,7 +284,7 @@ behind its text, over the tint. A change of `decorations` bumps `hl_rev`, so onl
 | `lineSelected` | Over the selected rows of their side, gutter and text: the theme's selection color |
 | `annotation` | The box of an annotation, under its line across its side (split) or the view (unified) |
 | `addAnnotation` | The box of the add control: the gutter's width, a line tall, the control at its right |
-| `fileHeader` | A file's header: `▾` / `▸`, the path (`old → new` when moved), `+n` green and `−n` red on `secondary`, a `border` line below; a press collapses or expands the file. The summary uses `muted-foreground` on `background` |
+| `fileHeader` | A file's header: `▾` / `▸`, the path (`old → new` when moved), `+n` green and `−n` red on `secondary`, a `border` line below; a press collapses or expands the file |
 
 ## Limits
 

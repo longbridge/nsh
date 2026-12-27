@@ -562,10 +562,12 @@ impl State {
         self.split = options.layout == Layout::Split;
         self.documents = Default::default();
         self.rows = if self.files.any() {
-            let headers =
-                self.files.count() > 1 || props.render_file_header.get_untracked().is_some();
-            self.files
-                .rows(&self.old.text, &self.new.text, options.layout, headers)
+            self.files.rows(
+                &self.old.text,
+                &self.new.text,
+                options.layout,
+                props.render_file_header.get_untracked().is_some(),
+            )
         } else {
             layout::rows(
                 &self.model,
