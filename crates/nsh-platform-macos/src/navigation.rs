@@ -213,11 +213,21 @@ struct ModalNav {
     /// the app's removal only forgets it.
     closed: bool,
     reported: Reported,
-    /// The input or Tab stop that had the keyboard focus when it was
-    /// presented (a popover's trigger, a field; held weakly, as the app
-    /// may remove it meanwhile): it gets the focus back when the modal
-    /// closes, as on the other desktops.
-    focus_before: Option<objc2::rc::Weak<ViewObj>>,
+    /// What had the keyboard focus when it was presented (a popover's
+    /// trigger, a field): it gets the focus back when the modal closes, as
+    /// on the other desktops.
+    focus_before: Option<FocusBefore>,
+}
+
+/// What had the keyboard focus as a modal was presented.
+#[derive(Clone)]
+struct FocusBefore {
+    /// The input, Tab stop or web view; held weakly, as the app may remove
+    /// it meanwhile.
+    view: objc2::rc::Weak<ViewObj>,
+    /// The page of `view`, a web view, had it rather than the view (a
+    /// `focusable` web view is a stop itself).
+    page: bool,
 }
 
 /// What leaves the screen during a pop.
@@ -510,13 +520,14 @@ fn modal_host(surface: &Surface, id: NodeId, config: &ModalConfig) -> NshView {
 /// page's `WKWebView` in its web view: it is the responder's nearest view
 /// of ours. A web view is no Tab stop by default, but its page takes the
 /// keyboard, unless `focusable={false}` or `disabled` keeps it out.
-fn focused(root: &NshView) -> Option<objc2::rc::Weak<ViewObj>> {
+fn focused(root: &NshView) -> Option<FocusBefore> {
     let root = root.ns();
     let responder = crate::popup::focus_window(&*root.window()?).firstResponder()?;
-    let mut at = responder.downcast::<NSView>().ok()?;
-    if !crate::view::is_descendant(&at, root) {
+    let responder = responder.downcast::<NSView>().ok()?;
+    if !crate::view::is_descendant(&responder, root) {
         return None;
     }
+    let mut at = responder.clone();
     while &*at != root {
         if let Some(view) = NshView::from_ns(&at)
             && (view.kind() == ViewKind::Input
@@ -524,24 +535,27 @@ fn focused(root: &NshView) -> Option<objc2::rc::Weak<ViewObj>> {
                 || crate::input::is_key_stop(&view))
         {
             let obj: &ViewObj = &view;
-            return Some(objc2::rc::Weak::from(obj));
+            return Some(FocusBefore {
+                view: objc2::rc::Weak::from(obj),
+                page: view.kind() == ViewKind::WebView && at != responder,
+            });
         }
         at = crate::view::superview(&at)?;
     }
     None
 }
 
-/// Gives the keyboard focus back to `view` (what had it before a modal
+/// Gives the keyboard focus back to `before` (what had it before a modal
 /// opened), if the focus fell to the root or the window meanwhile and
-/// `view` can still take it inside `scope` (the newest modal still
+/// it can still take it inside `scope` (the newest modal still
 /// presented, else the root). A field gets the caret at the end, as
-/// `focus()` puts it (AppKit would select its whole text), and a web view
-/// hands it to its page.
-fn restore_focus(surface: &Rc<Surface>, scope: &NSView, view: Option<objc2::rc::Weak<ViewObj>>) {
-    let Some(view) = view
-        .and_then(|w| w.load())
-        .and_then(|v| NshView::from_ns(&v))
-    else {
+/// `focus()` puts it (AppKit would select its whole text), and a page
+/// gets it through its web view.
+fn restore_focus(surface: &Rc<Surface>, scope: &NSView, before: Option<FocusBefore>) {
+    let Some(before) = before else {
+        return;
+    };
+    let Some(view) = before.view.load().and_then(|v| NshView::from_ns(&v)) else {
         return;
     };
     let Some(window) = scope.window() else {
@@ -565,7 +579,7 @@ fn restore_focus(surface: &Rc<Surface>, scope: &NSView, view: Option<objc2::rc::
         {
             crate::text_input::focus(&view);
         }
-    } else if view.kind() == ViewKind::WebView {
+    } else if before.page {
         crate::native::focus_page(surface, &view, false);
     } else if crate::input::is_key_stop(&view) {
         crate::popup::make_first_responder(&window, Some(view.ns()));
@@ -1348,7 +1362,7 @@ impl Nav {
             if let Some(n) = self.modals.get_mut(&newer)
                 && n.focus_before
                     .as_ref()
-                    .and_then(|w| w.load())
+                    .and_then(|before| before.view.load())
                     .is_some_and(|v| crate::view::is_descendant(&v, view.ns()))
             {
                 n.focus_before = focus_before.clone();
