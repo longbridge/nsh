@@ -70,7 +70,12 @@ pub(super) fn run() {
     );
     check(
         Root::of::<RightToLeft>(),
-        &["First", "Second", "Third"].map(|t| ("AXStaticText", t)),
+        &[
+            ("AXScrollArea", ""),
+            ("AXStaticText", "First"),
+            ("AXStaticText", "Second"),
+            ("AXStaticText", "Third"),
+        ],
     );
     println!("accessibility ruled rows: ok");
 }

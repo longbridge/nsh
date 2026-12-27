@@ -73,7 +73,10 @@ use nsh_core::{
     },
 };
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
-use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView, NSWindowOrderingMode};
+use objc2_app_kit::{
+    NSApplication, NSResponder, NSScroller, NSScrollerStyle, NSUserInterfaceLayoutDirection,
+    NSView, NSWindowOrderingMode,
+};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint};
@@ -3142,12 +3145,12 @@ pub(crate) fn config(
     replaced: bool,
     mirrored: bool,
 ) {
-    let changed = {
+    let (changed, sideways) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
-        s.horizontal = horizontal;
+        let was = std::mem::replace(&mut s.horizontal, horizontal);
         // The view shows its indicator only when it asks to, on either
         // axis: a mouse without a horizontal wheel still moves a
         // horizontal view with Shift + wheel, with the vertical wheel
@@ -3158,8 +3161,12 @@ pub(crate) fn config(
             s.live.alpha = 0.0;
         }
         let mirrored = mirrored && horizontal;
-        std::mem::replace(&mut s.mirrored, mirrored) != mirrored
+        let changed = std::mem::replace(&mut s.mirrored, mirrored) != mirrored;
+        (changed, was || horizontal)
     };
+    if sideways {
+        direct(view);
+    }
     if changed {
         // The children's places depend on the mirroring.
         for child in view.child_views() {
@@ -3171,6 +3178,31 @@ pub(crate) fn config(
     update_overlays(view);
     // The axis the edges fade along.
     update_fade(view);
+}
+
+/// AppKit's Tab goes along a row in the direction of the view the stops are
+/// in, the app's unless it has its own: a horizontal scroll view's container
+/// gets the one it is laid out in. The views in it do not inherit it.
+pub(crate) fn direct(view: &NshView) {
+    let Some(container) = view.container_view() else {
+        return;
+    };
+    let direction = {
+        let s = view.state();
+        match &s.scroll {
+            None => return,
+            Some(scroll) if !scroll.horizontal => {
+                NSApplication::sharedApplication(view.ns().mtm()).userInterfaceLayoutDirection()
+            }
+            Some(scroll) if scroll.mirrored || s.props().right_to_left => {
+                NSUserInterfaceLayoutDirection::RightToLeft
+            }
+            Some(_) => NSUserInterfaceLayoutDirection::LeftToRight,
+        }
+    };
+    if container.userInterfaceLayoutDirection() != direction {
+        container.setUserInterfaceLayoutDirection(direction);
+    }
 }
 
 /// `ScrollContent`. Content that shrank below the offset pulls it back on

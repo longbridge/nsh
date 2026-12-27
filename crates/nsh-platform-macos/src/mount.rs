@@ -1089,6 +1089,9 @@ impl Mounter {
                 {
                     self.selection_dirty.set(true);
                 }
+                if old.right_to_left != props.right_to_left {
+                    crate::scroll::direct(view);
+                }
                 view.settle_leaf();
                 crate::input::props_changed(surface, view, old);
                 crate::access::props_changed(view);
