@@ -190,6 +190,7 @@ pub trait UpdaterHost: Send + Sync + 'static {
     /// them: those one of `roots` signed, the app's `packages.roots`, or
     /// with `extensions` its `extensions.roots`. The default ignores them:
     /// the host runs no packages.
+    #[doc(hidden)]
     #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
     fn update_revocations(
         &self,

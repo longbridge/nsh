@@ -153,9 +153,10 @@ fn record_installed(
 /// What runs now runs until the app exits. `roots` are the app's
 /// (`packages.roots`), or with `extensions` its extensions'
 /// (`extensions.roots`); each side's lists apply to its own packages. Every
-/// check brings the lists again, so one the store has is no news, nor is one
-/// of a root only other builds of the app trust. Never fails: a list that
-/// cannot be taken is logged, and must not keep the app from an update.
+/// check brings the lists again, so one the store has is no news. Never
+/// fails: a list that cannot be taken is logged, and must not keep the app
+/// from an update.
+#[doc(hidden)]
 pub fn update_revocations(
     updates: &Path,
     roots: &[String],
@@ -178,10 +179,13 @@ pub fn update_revocations(
     for list in lists {
         match trust.update_revocations(list.clone()) {
             Ok(sequence) => log::info!("updates: took revocation list {sequence}"),
+            Err(nsh_package::Error::StaleRevocations { got, have }) if got == have => {
+                log::debug!("updates: a revocation list {have} was taken before");
+            }
             Err(
                 err @ (nsh_package::Error::StaleRevocations { .. }
                 | nsh_package::Error::UntrustedKey(_)),
-            ) => log::debug!("updates: revocation list not taken: {err}"),
+            ) => log::warn!("updates: revocation list not taken: {err}"),
             Err(err) => log::error!("updates: revocation list refused: {err}"),
         }
     }
@@ -1183,11 +1187,10 @@ fn run_extensions(
             return;
         }
     };
-    if access != Access::Leave
-        && let Some(shipped) = shipped
-    {
-        install_shipped(&root, shipped, &trust, &host);
-    }
+    let shipped = shipped.filter(|_| access != Access::Leave);
+    let outdated = shipped.map_or_else(Vec::new, |shipped| {
+        install_shipped(&root, shipped, &trust, &host)
+    });
     let mut ids: Vec<String> = std::fs::read_dir(&root)
         .into_iter()
         .flatten()
@@ -1200,7 +1203,21 @@ fn run_extensions(
     for id in ids {
         let dir = root.join(&id);
         let chosen = if access.may_change(&dir) {
-            choose_extension(&dir, &id, &updates, &trust, &host)
+            let chosen = choose_extension(&dir, &id, &updates, &trust, &host);
+            match shipped {
+                // The installed build does not verify any more (its release
+                // key was revoked, say) and is deleted: the one the app
+                // ships, which it was not older than, takes its place.
+                Some(shipped)
+                    if chosen.is_none()
+                        && outdated.contains(&id)
+                        && !dir.join(CURRENT).exists() =>
+                {
+                    install_shipped(&root, shipped, &trust, &host);
+                    choose_extension(&dir, &id, &updates, &trust, &host)
+                }
+                _ => chosen,
+            }
         } else {
             choose_installed_extension(&dir, &id, &trust, &host)
         };
@@ -1432,10 +1449,13 @@ fn verify_extension(
 /// Installs the extensions the app ships (`dir/*.nshpkg`) as `current`
 /// when they are newer than the installed ones: an app release can carry
 /// an extension without a download. They come with the app, so they run
-/// without a trial.
-fn install_shipped(root: &Path, dir: &Path, trust: &TrustStore, host: &Host) {
+/// without a trial. Returns the ids of those that run here but are not newer
+/// than the installed ones, by the build those claim: they are verified
+/// once, when chosen.
+fn install_shipped(root: &Path, dir: &Path, trust: &TrustStore, host: &Host) -> Vec<String> {
+    let mut outdated = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return outdated;
     };
     let mut files: Vec<PathBuf> = entries
         .flatten()
@@ -1460,6 +1480,7 @@ fn install_shipped(root: &Path, dir: &Path, trust: &TrustStore, host: &Host) {
         let ext = root.join(&package.app.id);
         let installed = |name: &str| build_of(&ext.join(name));
         if installed(CURRENT).is_some_and(|build| build >= package.app.build) {
+            outdated.push(package.app.id);
             continue;
         }
         // Installed in its raw encoding, as downloads are ([`install`]).
@@ -1482,6 +1503,7 @@ fn install_shipped(root: &Path, dir: &Path, trust: &TrustStore, host: &Host) {
             Err(err) => log::error!("extensions: cannot install {}: {err}", file.display()),
         }
     }
+    outdated
 }
 
 /// [`choose`] for the extension installed in `dir`: `Ok` to run, `Err` to
@@ -3930,6 +3952,71 @@ mod tests {
         update_revocations(&updates, &roots, true, &[list]);
         assert!(choose_ext(&keys, &updates).is_none());
         assert!(!dir.join(CURRENT).exists());
+    }
+
+    /// The build the app ships comes back at the first start after its
+    /// update's release key was revoked, not at the second.
+    #[test]
+    fn a_shipped_extension_replaces_its_revoked_update() {
+        let keys = extension_keys(&["com.example.app.*"]);
+        let release = SecretKey::generate().unwrap();
+        let apps = ["com.example.app.*".to_owned()];
+        let leaked = Keys {
+            root: keys.root.clone(),
+            cert: certify(&keys.root, &release.public(), &apps, 0, u64::MAX),
+            release,
+        };
+        let build = |keys: &Keys, build| {
+            keys.extension(Ext {
+                build,
+                ..Ext::default()
+            })
+        };
+        let data = temp("ext-shipped-revoked");
+        let shipped = data.join("shipped");
+        std::fs::create_dir_all(&shipped).unwrap();
+        put(&shipped, "tools.nshpkg", &build(&keys, 2));
+        let roots = [keys.root.public().to_base64()];
+        let config = serde_json::json!({
+            "id": ID, "version": "1.0.0", "github": "o/r", "build": 1,
+            "extensions": { "api": "1.4", "roots": roots },
+        });
+        let start = || {
+            let mut bundle = Bundle::source("1".into()).with_app_id(Some(ID));
+            bundle.updater_config = Some(config.to_string().into_bytes().into());
+            extensions_to_run(&mut bundle, Some(&shipped), Some(&data), &any_host());
+            bundle
+        };
+        let builds = |bundle: &Bundle| -> Vec<(u64, bool)> {
+            let extensions = bundle.extensions.iter();
+            extensions.map(|e| (e.build, e.trial.is_some())).collect()
+        };
+        assert_eq!(builds(&start()), [(2, false)]);
+        let updates = updates_dir(&data, ID);
+        let dir = updates.join(EXTENSIONS).join(EXT);
+        put(&dir, NEXT, &build(&leaked, 7));
+        let update = start();
+        assert_eq!(builds(&update), [(7, true)]);
+        update.trial.unwrap().healthy();
+        assert_eq!(builds(&start()), [(7, false)]);
+
+        let list = nsh_package::revoke(&keys.root, 1, &[leaked.release.public().id()], &[]);
+        update_revocations(&updates, &roots, true, &[list]);
+        assert_eq!(builds(&start()), [(2, false)]);
+        let trust = open_trust(&updates, &[keys.root.public()], Of::Extensions);
+        assert_eq!(trust.unwrap().accepted_build(EXT), Some(2));
+
+        // Revoked by its hash, an update still counts for rollback
+        // protection: nothing runs until a higher build comes.
+        let update = build(&keys, 8);
+        put(&dir, NEXT, &update);
+        start().trial.unwrap().healthy();
+        let identity = nsh_package::identity(&update).unwrap();
+        let list = nsh_package::revoke(&keys.root, 2, &[], &[identity]);
+        update_revocations(&updates, &roots, true, &[list]);
+        assert_eq!(builds(&start()), []);
+        put(&dir, NEXT, &build(&keys, 9));
+        assert_eq!(builds(&start()), [(9, true)]);
     }
 
     #[test]

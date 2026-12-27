@@ -135,7 +135,7 @@ limits what else they can do:
   The built-in transport follows redirects to the same origin, HTTPS, or loopback HTTP for local testing.
 - A package whose build is not newer than the code the app runs is never offered, and the app refuses builds older
   than one it already accepted ([Rollback protection](#rollback-protection)). Replaying an old, validly signed
-  manifest offers nothing.
+  manifest offers nothing older. It does keep newer builds and newer [revocation lists](#retire-a-key) from the app.
 - A feed URL with a user name or password is refused. NSH adds no credentials to update requests.
 
 `allowHttp` applies only to runtime feeds. `"url"`, `"github"` and `"channels"` stay HTTPS.
@@ -452,7 +452,8 @@ fix: apps run it from the start after they downloaded it.
 
 To stop apps from running what a release key signed, for example one that leaked, revoke it: sign a
 [revocation list](./signed-packages.md#revoke-keys-and-packages) with the root, and publish the list in the update
-manifest.
+manifest. The list reaches only installs whose code checks for updates. If a package you did not sign may already be
+installed, also [ship a new app build](#replace-the-root).
 
 ```sh
 nsh revoke --root keys/root.secret --sequence 1 --key 3428d7136788c9ee -o revocations.json
@@ -470,15 +471,30 @@ needs a `build` higher than the good ones only.
   own lists revoke.
 - Pass the newest list with every later release: an app that has not checked since, or was installed since, takes it
   from there. An app keeps the list it took.
+- Keep one list for each root, extend it with `nsh revoke --extend`, and pass the same file everywhere: apps ignore a
+  list whose sequence number is not higher than that of the one they took.
+- For a leaked key, revoke the key (`--key`), not its packages (`--package`): the build of a package revoked by its hash
+  still counts for rollback protection.
 - The app's manifest revokes for the app's packages only. When the key also signed [extensions](./extensions.md), pass
   the list to `nsh update-manifest` for each extension too.
-- An app only learns of the list when it can fetch the new manifest. Apps built with an NSH that does not read lists
-  ignore it: update them as below.
+- Apps built with an NSH that does not read lists ignore them: ship those a new app build.
 
-Which roots an app trusts is fixed when it is built. When a root leaked, make a new root, certify a new release key with
-it, and ship a new app build with only the new root in `"packages": { "roots" }`. That build runs none of the packages
-certified by the old root, those already installed included. Apps in the field trust the old root until they are updated
-to it. While apps with either root are in use, `--revocations` can be given once for each root's list.
+### Replace the root
+
+Which roots an app trusts is fixed when it is built. When a root leaked, or when a package you did not sign may already
+be installed, ship a new app build that trusts a new root:
+
+1. Make a new root and certify a new release key with it. Do not certify the old release key again: a list of the old
+   root that an app took still refuses it.
+2. Sign a revocation list that names the old release key with the new root, and pass it to `nsh update-manifest` with
+   every release from then on. Apps that ran a package of the old key with a very high `build` need it: without it,
+   rollback protection refuses your next packages. An app that ran such a package on an NSH that does not read lists has
+   no record of its key: it takes only packages with a `build` at least as high, and new app builds.
+3. Ship the app build with only the new root in `"packages": { "roots" }`. It runs none of the packages certified by the
+   old root, those already installed included.
+
+Apps in the field trust the old root until they are updated to that build. While apps with either root are in use,
+`--revocations` can be given once for each root's list.
 
 ## Troubleshooting
 
@@ -508,6 +524,7 @@ The error starts with `package refused:` and says why:
 | `the signature does not verify` | The package changed after it was signed |
 | `the release key's certificate does not cover this package: …` | The certificate expired or covers other app ids: certify the key again |
 | ``app `…` build 13 is older than build 14, which was accepted before`` | Rollback protection: publish a higher build |
+| ``revoked: release key …`` or ``revoked: package …`` | A [revocation list](#retire-a-key) the app took names it: sign a higher build with another release key |
 | `its build 13 is not newer than the app's 13` | Raise `build` |
 | `it is com.example.other, the app is com.example.notes` | The package is another app's |
 | `the package needs runtime 0.5.0 or newer; this runtime is 0.4.0` | Publish for the older runtime, or ship a new app |

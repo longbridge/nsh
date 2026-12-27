@@ -862,7 +862,8 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
 
 /// `--revocations`: the lists, each checked against the app's roots. Warns
 /// of what would leave apps without a list they should have: one of a root
-/// this build does not trust, or none where the manifest replaced has one.
+/// this build does not trust, or none, or not a newer one, of a root the
+/// manifest replaced has a list of.
 fn revocations(
     options: &ManifestOptions<'_>,
     runtime: &Config,
@@ -892,13 +893,38 @@ fn revocations(
     let replaced = fs::read(options.out.join(MANIFEST))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok());
-    if lists.is_empty() && replaced.is_some_and(|old| !old.revocations.is_empty()) {
-        ui::warn(
-            "the manifest this replaces has a revocation list, the new one has none: apps that \
-             never took it will not know what it revokes. Pass --revocations",
-        );
+    for old in replaced.iter().flat_map(|old| &old.revocations) {
+        if let Some(warning) = outdates(old, &lists) {
+            ui::warn(warning);
+        }
     }
     Ok(lists)
+}
+
+/// What is wrong with `lists` replacing `old`, a list of the manifest
+/// published before: apps take a list of a root only when it is newer.
+fn outdates(old: &Revocations, lists: &[Revocations]) -> Option<String> {
+    let root = old.root_id();
+    let (had, ..) = old.contents().ok()?;
+    let newest = lists
+        .iter()
+        .filter(|list| list.root_id() == root)
+        .filter_map(|list| Some((list.contents().ok()?.0, list)))
+        .max_by_key(|(sequence, _)| *sequence);
+    match newest {
+        None => Some(format!(
+            "the manifest this replaces has a revocation list of the root {root}, the new one \
+             has none: apps that never took it will not know what it revokes. Pass --revocations"
+        )),
+        Some((sequence, list)) if sequence < had || sequence == had && list != old => {
+            Some(format!(
+                "--revocations: list {sequence} of the root {root} is not newer than list {had} in \
+                 the manifest this replaces: apps that took that one ignore it. Pass that one, or \
+                 one nsh revoke --extend made from it"
+            ))
+        }
+        Some(_) => None,
+    }
 }
 
 /// A trust store of `roots` (base64), in memory.
@@ -934,6 +960,13 @@ fn package_asset(
             runtime.id
         );
     }
+    // Whichever root signed the list: an app that took it refuses the
+    // package, and keeps the list when it trusts other roots later.
+    for list in revocations {
+        if list.names(&bytes)? {
+            bail!("{file}: --revocations revokes it or its release key");
+        }
+    }
     let roots = runtime.package_roots();
     if roots.is_empty() && header.extension().is_some() {
         // Its hosts verify it with their `extensions.roots`, which its own
@@ -948,12 +981,7 @@ fn package_asset(
              ones will",
         );
     } else {
-        let mut trust = trust_of(roots)?;
-        for list in revocations {
-            // Those of other roots are for other builds of the app.
-            let _ = trust.update_revocations(list.clone());
-        }
-        trust.verify(&bytes, "").with_context(|| {
+        trust_of(roots)?.verify(&bytes, "").with_context(|| {
             format!("{file}: the app's roots (updater.packages.roots) refuse it")
         })?;
     }
@@ -1312,16 +1340,57 @@ mod tests {
         write(&[]).unwrap();
         assert!(written().revocations.is_empty());
 
-        let refused = list("refused.json", &root, &[identity]);
-        let error = format!("{:#}", write(&[refused]).unwrap_err());
-        assert!(error.contains("revoked"), "{error}");
+        for signer in [&root, &retired] {
+            let refused = list("refused.json", signer, std::slice::from_ref(&identity));
+            let error = write(&[refused]).unwrap_err();
+            assert!(error.to_string().contains("revokes it"), "{error}");
+        }
         let damaged = fs::read_to_string(&ours).unwrap().replace("ab", "ac");
         let mut json: serde_json::Value = serde_json::from_str(&damaged).unwrap();
         json["signer"] = root.public().id().into();
         json["signature"] = "AAAA".into();
         fs::write(&ours, json.to_string()).unwrap();
         assert!(write(&[ours]).is_err());
+
+        // Without roots a list's signature cannot be checked, what it names
+        // can: the package, or the key that signed it.
+        let text = r#"{ "id": "com.example.app", "version": "1.2.1",
+            "updater": { "github": "owner/repo" } }"#;
+        fs::write(dir.join("nsh.json"), text).unwrap();
+        write(&[list("other.json", &root, &["ab".repeat(32)])]).unwrap();
+        let error = write(&[list("named.json", &root, &[identity])]).unwrap_err();
+        assert!(error.to_string().contains("revokes it"), "{error}");
+        let mut trust = nsh_package::TrustStore::new();
+        trust.add_root(root.public());
+        let key = trust
+            .verify(&fs::read(&package).unwrap(), "")
+            .unwrap()
+            .key_id;
+        let by_key = dir.join("by-key.json");
+        fs::write(
+            &by_key,
+            nsh_package::revoke(&root, 1, &[key], &[]).to_json(),
+        )
+        .unwrap();
+        assert!(write(&[by_key]).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Replacing a published list needs a newer one of the same root.
+    #[test]
+    fn a_list_that_apps_would_ignore_is_noticed() {
+        let [ours, theirs] = [(); 2].map(|()| nsh_package::SecretKey::generate().unwrap());
+        let list = |root, sequence, package: &str| {
+            nsh_package::revoke(root, sequence, &[], &[package.repeat(32)])
+        };
+        let old = list(&ours, 5, "ab");
+        let warns = |lists: &[Revocations]| outdates(&old, lists).is_some();
+        assert!(!warns(std::slice::from_ref(&old)));
+        assert!(!warns(&[list(&theirs, 1, "ab"), list(&ours, 6, "cd")]));
+        assert!(warns(&[]));
+        assert!(warns(&[list(&theirs, 9, "ab")]));
+        assert!(warns(&[list(&ours, 4, "ab")]));
+        assert!(warns(&[list(&ours, 5, "cd")]));
     }
 
     /// The package says which id its manifests carry only when it has

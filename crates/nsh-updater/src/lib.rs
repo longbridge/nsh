@@ -609,6 +609,7 @@ impl Config {
     /// [`Config::check`], [`Config::check_package`] or
     /// [`Config::check_extension`]. Fails as those do. The manifest does not
     /// vouch for them: the store takes a list only from a root it trusts.
+    #[doc(hidden)]
     pub fn revocations(
         &self,
         extension: Option<&str>,

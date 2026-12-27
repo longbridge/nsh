@@ -152,6 +152,23 @@ impl Revocations {
             body.packages.into_iter().collect(),
         ))
     }
+
+    /// The id of the root it says signed it, without checking the signature.
+    #[doc(hidden)]
+    pub fn root_id(&self) -> &str {
+        &self.0.signer
+    }
+
+    /// Whether it names the package `bytes` or the release key that signed
+    /// it, without checking the list's signature or the key's certificate:
+    /// for a publisher, who knows whose list it is.
+    #[doc(hidden)]
+    pub fn names(&self, bytes: &[u8]) -> Result<bool, Error> {
+        let body: RevocationsBody = self.0.unchecked()?;
+        let header = crate::verify_signature(bytes)?;
+        Ok(body.keys.contains(&header.certificate.claimed_key()?.id())
+            || body.packages.contains(&crate::identity(bytes)?))
+    }
 }
 
 /// A revocation list from `root`: `keys` (release key ids) and `packages`

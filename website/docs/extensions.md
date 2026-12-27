@@ -186,6 +186,14 @@ To stop an extension signed by a leaked release key, pass a revocation list sign
 `--revocations`, as [for the app's packages](./ota-updates.md#retire-a-key). The app takes it at the next
 `checkForExtension()` of that extension, and applies it to all its extensions. The app's own lists do not apply to them.
 
+At the next start a revoked extension is deleted. If the app [ships a build](#ship-it-with-the-app) of it signed
+by another key, that one runs again. The extension is gone until you publish a build the app accepts when:
+
+- the revoked key signed the shipped build too: sign the next one with another key;
+- a newer build than the shipped one, signed by a key still in use, ran before, or the list names the update by its
+  `--package` hash: the next one needs a `build` higher than those
+  ([Rollback protection](./ota-updates.md#rollback-protection)).
+
 In the app, [`nsh/updater`](../modules/nsh-updater.md) checks and downloads it, and `nsh/extensions` can activate it
 immediately without restarting:
 

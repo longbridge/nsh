@@ -230,7 +230,7 @@ pub struct Header {
     /// Unix seconds when it was signed.
     created_at: u64,
     /// The release key's certificate.
-    certificate: Certificate,
+    pub(crate) certificate: Certificate,
     files: Vec<FileEntry>,
     /// Set for an extension package (see [`Extension`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]

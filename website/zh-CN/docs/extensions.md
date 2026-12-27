@@ -157,6 +157,11 @@ nsh update-manifest --package .nsh/out/com.example.notes.tools-2.nshpkg --key ke
 
 如果发布密钥泄露，要停用它签名的扩展，请像[应用的包](./ota-updates.md#停用密钥)那样，用 `--revocations` 传入由扩展根签名的吊销列表。应用在下一次对这个扩展调用 `checkForExtension()` 时收下它，并对所有扩展生效。应用自己的列表对扩展不起作用。
 
+下次启动时，被吊销的扩展会被删除。如果应用[自带的那个构建](#随应用分发)由其他密钥签名，就重新运行它。下面两种情况下，这个扩展不再运行，直到你发布应用接受的构建：
+
+- 自带的构建也由被吊销的密钥签名：下一个构建要用其他密钥签名；
+- 之前运行过比自带构建更新、由仍在使用的密钥签名的构建，或者列表是用 `--package` 哈希点名那次更新的：下一个包的 `build` 要高于它们（[回滚保护](./ota-updates.md#回滚保护)）。
+
 在应用里，用 [`nsh/updater`](../modules/nsh-updater.md) 检查和下载，也可以直接通过 `nsh/extensions` 在不重启应用的情况下立即激活：
 
 ```tsx

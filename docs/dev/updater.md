@@ -269,7 +269,8 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   client gets revoked keys with the metadata it fetches anyway: no further request, and with `publicKey` a list left
   out breaks the signature. The manifest does not vouch for them; the store takes a list only from a package root.
   Every check (`take_revocations`, then `UpdaterHost::update_revocations`) hands them on before it looks for a newer
-  build. A list that cannot be read or taken is logged and never fails the check, which may bring the fix. The app's lists
+  build. A list that cannot be read or taken is logged and never fails the check, which may bring the fix. An extension whose
+  installed build is refused at a start goes back to the one the app ships in the same start (`run_extensions`). The app's lists
   and its extensions' are separate in the state (`TrustStore::for_extensions`), since their roots may belong to others.
 - **Public records** (`Config`, `Manifest`, `Asset`, `Available`, `Packages`, `PackageAsset`, `AvailablePackage`) are non-exhaustive and implement `Default`, so later
   fields do not require applications to change exhaustive struct literals.

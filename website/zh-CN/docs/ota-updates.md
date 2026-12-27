@@ -101,7 +101,7 @@ if (await checkForPackage({ url })) {
 更新源必须是 HTTPS。内网服务器没有 TLS 时，在 `"source"` 旁边加上 `"allowHttp": true`。明文 HTTP 下签名校验照常进行，但网络上的人能看到更新流量，也能拦下它。NSH 限制了他们还能做的事：
 
 - 通过明文 HTTP 提供的签名、多语言说明和包必须与清单同源（协议、主机和端口相同）。内置下载客户端允许重定向到同源、HTTPS 或用于本地测试的回环 HTTP 地址。
-- 构建号不比当前运行代码新的包永远不会提供；已经接受过的构建之前的旧构建，应用也会拒绝（[回滚保护](#回滚保护)）。重放一份旧的、签名有效的清单，什么也拿不到。
+- 构建号不比当前运行代码新的包永远不会提供；已经接受过的构建之前的旧构建，应用也会拒绝（[回滚保护](#回滚保护)）。重放一份旧的、签名有效的清单，拿不到更旧的构建，但会让应用收不到更新的构建和更新的[吊销列表](#停用密钥)。
 - 带用户名或密码的更新源 URL 会被拒绝。NSH 不给更新请求加任何凭据。
 
 `allowHttp` 只对运行时指定的更新源生效；`"url"`、`"github"` 和 `"channels"` 仍然只能是 HTTPS。
@@ -372,7 +372,7 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 
 ### 停用密钥
 
-要让应用不再运行某个发布密钥签名的包（例如它泄露了），请吊销它：用根密钥签发[吊销列表](./signed-packages.md#吊销密钥和包)，再放进更新清单发布。
+要让应用不再运行某个发布密钥签名的包（例如它泄露了），请吊销它：用根密钥签发[吊销列表](./signed-packages.md#吊销密钥和包)，再放进更新清单发布。列表只能到达代码会检查更新的安装。如果不是你签名的包可能已经装上，还要[发布新的应用构建](#更换根密钥)。
 
 ```sh
 nsh revoke --root keys/root.secret --sequence 1 --key 3428d7136788c9ee -o revocations.json
@@ -384,10 +384,20 @@ nsh update-manifest --package dist/com.example.notes-14.nshpkg --revocations rev
 
 - 认证一个新的发布密钥，用它签这次发布的包。`nsh update-manifest` 会拒绝被自己的列表吊销的包。
 - 之后每次发布都带上最新的列表：此后一直没有检查更新的应用，以及新安装的应用，都从那里收到它。应用会保留已经收下的列表。
+- 每个根密钥只维护一份列表，用 `nsh revoke --extend` 续写，并在所有地方传入同一个文件：序号不高于应用已收下的那份时，应用会忽略它。
+- 密钥泄露时吊销密钥（`--key`），不要只吊销它签的包（`--package`）：按哈希吊销的包，其构建号仍计入回滚保护。
 - 应用的清单只为应用自己的包吊销。如果这个密钥也签过[扩展](./extensions.md)，给每个扩展运行 `nsh update-manifest` 时也要传入列表。
-- 应用只有能取到新的清单，才会知道这份列表。用不支持列表的 NSH 构建的应用会忽略它，请按下面的做法更新应用。
+- 用不支持列表的 NSH 构建的应用会忽略它：请为它们发布新的应用构建。
 
-应用信任哪些根密钥，在构建时就确定了。如果泄露的是根密钥，请新建一个根密钥，用它认证新的发布密钥，再发布一个 `"packages": { "roots" }` 里只有新根密钥的应用构建。这个构建不会运行旧根密钥认证的任何包，包括已经安装的。用户手上的应用在更新到这个构建之前，仍然信任旧的根密钥。两种应用同时在用时，`--revocations` 可以给多次，每个根密钥一份列表。
+### 更换根密钥
+
+应用信任哪些根密钥，在构建时就确定了。如果泄露的是根密钥，或者不是你签名的包可能已经装上，请发布一个信任新根密钥的应用构建：
+
+1. 新建一个根密钥，用它认证新的发布密钥。不要再认证旧的发布密钥：应用收下过的旧根密钥列表仍会拒绝它。
+2. 用新的根密钥签发一份点名旧发布密钥的吊销列表，此后每次发布都传给 `nsh update-manifest`。运行过旧密钥签名、`build` 很大的包的应用需要它：没有它，回滚保护会拒绝你之后的包。如果应用是在不支持列表的 NSH 上运行过这样的包，就没有记录签名的密钥：它只接受 `build` 不低于那个包的包，以及新的应用构建。
+3. 发布 `"packages": { "roots" }` 里只有新根密钥的应用构建。它不会运行旧根密钥认证的任何包，包括已经安装的。
+
+用户手上的应用在更新到这个构建之前，仍然信任旧的根密钥。两种应用同时在用时，`--revocations` 可以给多次，每个根密钥一份列表。
 
 ## 问题排查
 
@@ -413,6 +423,7 @@ nsh update-manifest --package dist/com.example.notes-14.nshpkg --revocations rev
 | `the signature does not verify` | 包在签名后被改过 |
 | `the release key's certificate does not cover this package: …` | 证书已过期或覆盖的是其他应用 id：重新认证密钥 |
 | ``app `…` build 13 is older than build 14, which was accepted before`` | 回滚保护：发布更高的构建号 |
+| ``revoked: release key …`` 或 ``revoked: package …`` | 应用收下的[吊销列表](#停用密钥)点名了它：用其他发布密钥签名更高的构建号 |
 | `its build 13 is not newer than the app's 13` | 调高 `build` |
 | `it is com.example.other, the app is com.example.notes` | 这是其他应用的包 |
 | `the package needs runtime 0.5.0 or newer; this runtime is 0.4.0` | 为旧运行时发布，或发布新应用 |
