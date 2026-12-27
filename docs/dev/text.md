@@ -402,7 +402,11 @@
 - **Inline attachments**: any other element inside a `<Text>` (also inside its spans) is an attachment: laid out as its own
   layout root in the text's content width (`update_attachments`, `attachment_space`), as CSS lays out an `inline-block`
   in its containing block: its percentages are of that width, it shrinks to fit it (its own max-content width when
-  narrower, its min-content width at least) and takes its content's height. The width is that of the text's last final
+  narrower, its min-content width at least) and takes its content's height. Views that only hold the place of one the
+  app made are as wide as that one: a render's placeholder and JS's holder in it, and a component's own box marked
+  `Element::__holds_place` (the view that takes the press on `TextView`'s images). There the app's view counts
+  (`Core::attachment_content`): its percentages are of the text's width (`LayoutTree::fix_percentages`), and its
+  `verticalAlign` and `copyText` are the attachment's. The width is that of the text's last final
   layout (`TextContext::attachment_width`), max-content before it has one: `flush_text` lays the attachments out again
   when the text's content box has another width (`fit_attachments`), and when one of them changes size it skips that
   final layout, builds the text again and lays it out in another round of the commit (`attachments_resized`), so the

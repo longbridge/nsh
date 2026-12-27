@@ -1536,12 +1536,9 @@ impl<C> LayoutTree<C> {
     ) where
         M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
     {
-        let n = &mut self.nodes[key(root)];
-        let mut style = Style::clone(&n.style);
+        let mut style = Style::clone(&self.nodes[key(root)].style);
         style.size.width = taffy::Dimension::length(width);
-        let reads = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
-        let own = std::mem::replace(&mut n.style, Rc::new(style));
-        n.clear_cache();
+        let own = self.lay_out_as(root, style);
         let mut view = View {
             tree: self,
             measure,
@@ -1549,16 +1546,77 @@ impl<C> LayoutTree<C> {
             nest: 0,
         };
         compute_root_layout(&mut view, root, available);
-        let n = &mut self.nodes[key(root)];
-        n.reads_parent = reads;
-        n.style = own;
-        // Keep `cache.laid_out` so `dirty(root)` stays false, while dropping
-        // the synthetic-width answers so later passes under `own` cannot hit
+        self.restore_style(root, own);
+    }
+
+    /// Lays the box of `node` out with its percentages of a width being of
+    /// `width`, whatever is around it, until [`Self::restore_style`] is given
+    /// the node and the style this returns: `None` where it has none. For a
+    /// view in boxes that take their width from it, which leaves a percentage
+    /// of theirs nothing to be of.
+    pub(crate) fn fix_percentages(
+        &mut self,
+        node: NodeId,
+        width: f32,
+    ) -> Option<(NodeId, Rc<Style>)> {
+        let node = self.laid_out(node);
+        let style = with_percentages_of(&self.nodes[key(node)].style, width)?;
+        let own = self.lay_out_as(node, style);
+        // Laid out around it in another width before, or in none.
+        let mut around = self.nodes[key(node)].parent.get();
+        while let Some(node) = around {
+            let n = &mut self.nodes[key(node)];
+            n.clear_cache();
+            around = n.parent.get();
+        }
+        Some((node, own))
+    }
+
+    /// Lays `node` out as styled `style` until [`Self::restore_style`] is
+    /// given its own style, which this returns.
+    fn lay_out_as(&mut self, node: NodeId, style: Style) -> Rc<Style> {
+        let n = &mut self.nodes[key(node)];
+        n.reads_parent = reads_parent(&style);
+        n.clear_cache();
+        std::mem::replace(&mut n.style, Rc::new(style))
+    }
+
+    /// Gives `node` the style back that it was not laid out with.
+    pub(crate) fn restore_style(&mut self, node: NodeId, style: Rc<Style>) {
+        let n = &mut self.nodes[key(node)];
+        n.reads_parent = reads_parent(&style);
+        n.style = style;
+        // Keep `cache.laid_out` so `dirty(node)` stays false, while dropping
+        // the other style's answers so later passes under this one cannot hit
         // them.
         n.last = None;
         n.measured = None;
         n.cache.clear_measures();
     }
+}
+
+/// `style` with its percentages of a width as lengths, of `width`: `None`
+/// where it has none.
+fn with_percentages_of(style: &Style, width: f32) -> Option<Style> {
+    let none = |_, _| 0.0;
+    let size = |v: Dimension| v.maybe_resolve(width, none).map_or(v, Dimension::length);
+    let side = |v: LengthPercentage| {
+        v.maybe_resolve(width, none)
+            .map_or(v, LengthPercentage::length)
+    };
+    let auto = |v: LengthPercentageAuto| {
+        v.maybe_resolve(width, none)
+            .map_or(v, LengthPercentageAuto::length)
+    };
+    let mut fixed = style.clone();
+    fixed.size.width = size(style.size.width);
+    fixed.min_size.width = auto(style.min_size.width);
+    fixed.max_size.width = auto(style.max_size.width);
+    fixed.padding = style.padding.map(side);
+    fixed.margin = style.margin.map(auto);
+    fixed.inset.left = auto(style.inset.left);
+    fixed.inset.right = auto(style.inset.right);
+    (fixed != *style).then_some(fixed)
 }
 
 /// Taffy's flexbox, with a container's main size as CSS's shrink-to-fit

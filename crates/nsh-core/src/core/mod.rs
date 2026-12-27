@@ -1126,8 +1126,10 @@ struct Rare {
     /// native parent it is inserted into differs (`sync_key_parents`).
     key_parent: Option<NodeId>,
     /// `copyText`: what a copy of its text gives in its place as an
-    /// attachment (or as the content of a render placed there).
+    /// attachment (or as what is shown in one, `Core::attachment_content`).
     copy_text: Option<Arc<str>>,
+    /// It only holds the place of its one child ([`Prop::HoldsPlace`]).
+    holds_place: bool,
     /// It stands clear of the software keyboard: `env(keyboard-inset-height)`
     /// reads 0 in it and in its subtree (`Prop::ClearsKeyboard`).
     clears_keyboard: bool,
@@ -1217,6 +1219,7 @@ impl Default for Rare {
             object_fit: None,
             key_parent: None,
             copy_text: None,
+            holds_place: false,
             clears_keyboard: false,
             gestures: GestureValues::default(),
             overflow: None,

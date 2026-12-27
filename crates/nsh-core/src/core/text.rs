@@ -766,55 +766,81 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Where attachment `key` sits in its line (`verticalAlign`). A
-    /// placeholder of a render (`renderCustom`, ...) that sets none takes
-    /// what its content sets: the placeholder and JS's holder around the
-    /// content are not the app's views, so the app styles only the content
+    /// Where attachment `key` sits in its line (`verticalAlign`): what it
+    /// sets itself, or else what the view it shows does
+    /// ([`Self::attachment_content`]). That is the one an app styles
     /// (`<View style={{ verticalAlign: "middle" }}>` in `renderCustom`).
     pub(super) fn attachment_align(&self, key: Key) -> crate::style::VerticalAlign {
         use crate::style::VerticalAlign;
-        let node = &self.nodes[key as usize];
-        let align = node.rare().vertical_align;
-        if align != VerticalAlign::Baseline || !self.components.renders.is_place(node.id) {
-            return align;
+        let align = |key: Key| self.nodes[key as usize].rare().vertical_align;
+        match align(key) {
+            VerticalAlign::Baseline => self
+                .attachment_content(key)
+                .map_or(VerticalAlign::Baseline, align),
+            own => own,
         }
-        self.render_content(key)
-            .map_or(VerticalAlign::Baseline, |content| {
-                self.nodes[content as usize].rare().vertical_align
-            })
     }
 
-    /// What a copy gives in place of attachment `key` (`copyText`): its
-    /// own, or for a placeholder of a render (`renderCustom`, ...) that
-    /// sets none its content's, as [`Self::attachment_align`] reads the
-    /// content's alignment. An empty one copies as nothing, as unset.
+    /// What a copy gives in place of attachment `key` (`copyText`): what it
+    /// sets itself, or else what the view it shows does
+    /// ([`Self::attachment_content`]). An empty one copies as nothing, as
+    /// unset.
     pub(super) fn attachment_copy_text(&self, key: Key) -> Option<&Arc<str>> {
-        let node = &self.nodes[key as usize];
-        let copy = match &node.rare().copy_text {
-            Some(copy) => Some(copy),
-            None if self.components.renders.is_place(node.id) => self
-                .render_content(key)
-                .and_then(|content| self.nodes[content as usize].rare().copy_text.as_ref()),
-            None => None,
-        };
-        copy.filter(|c| !c.is_empty())
+        let copy = |key: Key| self.nodes[key as usize].rare().copy_text.as_ref();
+        copy(key)
+            .or_else(|| self.attachment_content(key).and_then(copy))
+            .filter(|c| !c.is_empty())
     }
 
-    /// The content of render placeholder `key`: the placeholder's only
-    /// child is the holder; the holder's, the content.
-    pub(super) fn render_content(&self, key: Key) -> Option<Key> {
-        let mut key = key;
-        for _ in 0..2 {
-            let mut children = self.nodes[key as usize]
+    /// The view attachment `key` shows, where `key` only holds the place of
+    /// one the app renders for a component (`renderImage`, `renderCustom`,
+    /// ...). `None` for any other attachment, and while there is no such view
+    /// yet, or more than one.
+    #[inline]
+    pub(super) fn attachment_content(&self, key: Key) -> Option<Key> {
+        // Each attachment is asked several times, and most are views of the
+        // app's own: no call for those.
+        if self.holds_place(key) {
+            self.content_held(key)
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::attachment_content`] of a `key` that holds a place.
+    fn content_held(&self, key: Key) -> Option<Key> {
+        let mut content = key;
+        loop {
+            let mut children = self.nodes[content as usize]
                 .children
                 .iter()
                 .filter(|&&c| !self.nodes[c as usize].is_overlay());
             match (children.next(), children.next()) {
-                (Some(&only), None) => key = only,
+                (Some(&only), None) => content = only,
                 _ => return None,
             }
+            if !self.is_around_content(content) {
+                return Some(content);
+            }
         }
-        Some(key)
+    }
+
+    /// Whether `key` only holds the place of its one child: a view of a
+    /// component's that says so ([`Prop::HoldsPlace`]), or the placeholder of
+    /// a render.
+    ///
+    /// [`Prop::HoldsPlace`]: crate::ops::Prop::HoldsPlace
+    #[inline]
+    fn holds_place(&self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        node.rare().holds_place || self.components.renders.is_place(node.id)
+    }
+
+    /// Whether `key` stands around the view an attachment shows: it holds the
+    /// view's place, or it is JS's holder, which is in a render's placeholder
+    /// and so never the attachment itself.
+    fn is_around_content(&self, key: Key) -> bool {
+        self.holds_place(key) || self.is_render_holder(self.nodes[key as usize].id)
     }
 
     /// The attachments of text block `key` that stand on the baseline by
@@ -879,15 +905,17 @@ impl<M: TextEngine> Core<M> {
             .map(|inner| Points(top) + inner)
     }
 
-    /// The render placeholder in a text that view `key` is the content of
-    /// (see [`Core::attachment_align`]), if it is one.
+    /// The attachment that shows view `key` in its own place
+    /// ([`Core::attachment_content`]), if one does.
     pub(super) fn placed_in_text(&self, key: Key) -> Option<Key> {
-        let holder = self.nodes[key as usize].parent;
-        if holder == NO_KEY || !self.is_render_holder(self.nodes[holder as usize].id) {
-            return None;
+        let mut place = self.nodes[key as usize].parent;
+        while place != NO_KEY && self.is_around_content(place) {
+            if self.nodes[place as usize].inline {
+                return Some(place);
+            }
+            place = self.nodes[place as usize].parent;
         }
-        let place = self.nodes[holder as usize].parent;
-        (place != NO_KEY && self.nodes[place as usize].inline).then_some(place)
+        None
     }
 
     /// The attachments of text block `key` (views and images inside it,
@@ -959,7 +987,7 @@ impl<M: TextEngine> Core<M> {
             let layout = self.nodes[a as usize].layout.expect("attachment layout");
             let dirty = self.layout.dirty(layout);
             if dirty {
-                self.layout_attachment(layout, width);
+                self.layout_attachment(a, width);
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
@@ -1024,7 +1052,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let before = self.rounded_layout(layout).size;
-            self.layout_attachment(layout, Some(width));
+            self.layout_attachment(a, Some(width));
             if self.rounded_layout(layout).size == before {
                 // The same size lays its content out as before.
                 continue;
@@ -1042,12 +1070,29 @@ impl<M: TextEngine> Core<M> {
         resized
     }
 
-    /// Lays out attachment `layout` in its text's content width `width`
+    /// Lays out attachment `key` in its text's content width `width`, which
+    /// the percentages of the view it shows are of
+    /// ([`Self::attachment_content`]): boxes that only hold its place are as
+    /// wide as it is, so of their width a percentage would be nothing.
+    fn layout_attachment(&mut self, key: Key, width: Option<f32>) {
+        let layout = self.nodes[key as usize].layout.expect("attachment layout");
+        let own = width.and_then(|width| {
+            let shown = self.attachment_content(key)?;
+            let shown = self.nodes[shown as usize].layout?;
+            self.layout.fix_percentages(shown, width)
+        });
+        self.layout_attachment_box(layout, width);
+        if let Some((shown, style)) = own {
+            self.layout.restore_style(shown, style);
+        }
+    }
+
+    /// Lays out the box of an attachment in its text's content width
     /// ([`attachment_space`]). One whose own width is auto shrinks to fit,
     /// as an `inline-block` does: its max-content width when that fits in
     /// `width`, else `width` (its content wraps). A layout root with an auto
     /// width would otherwise fill all of `width`.
-    pub(super) fn layout_attachment(&mut self, layout: LayoutId, width: Option<f32>) {
+    fn layout_attachment_box(&mut self, layout: LayoutId, width: Option<f32>) {
         use taffy::{MaybeResolve, ResolveOrZero};
 
         let style = self.layout.style(layout);

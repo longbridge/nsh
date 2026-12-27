@@ -4647,6 +4647,11 @@ pub enum Prop {
     /// its children: a node that only wraps its content. Set by
     /// components (`Element::__pass_position`), never by JS.
     PassPosition(bool),
+    /// The view only holds the place of its one child, which the app made: in
+    /// a text it is aligned and copied as the child is, and the child's
+    /// percentages are of the text's width. Set by components
+    /// (`Element::__holds_place`), never by JS.
+    HoldsPlace(bool),
     /// The view's `onContextMenu` is a fallback: a secondary click on it
     /// goes to the nearest view around it that listens, when one does,
     /// as an app's menu around a component with a built-in one (a rich

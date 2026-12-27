@@ -250,6 +250,9 @@ pub(crate) struct RareAttrs {
     /// Its children take its position among its siblings
     /// (`Element::__pass_position`).
     pub(crate) pass_position: bool,
+    /// It only holds the place of its one child, which the app made
+    /// (`Element::__holds_place`).
+    pub(crate) holds_place: bool,
     /// Its `onContextMenu` yields to one around it
     /// (`Element::__context_menu_fallback`).
     pub(crate) context_menu_fallback: bool,
@@ -293,6 +296,7 @@ impl RareAttrs {
             && self.selection_document.is_none()
             && self.document_line.is_none()
             && !self.pass_position
+            && !self.holds_place
             && !self.context_menu_fallback
             && self.projected_states == 0
             && self.projected_data.is_empty()
@@ -491,6 +495,9 @@ impl Attrs {
             }
             if sr.pass_position != or.pass_position {
                 out.push(Prop::PassPosition(sr.pass_position));
+            }
+            if sr.holds_place != or.holds_place {
+                out.push(Prop::HoldsPlace(sr.holds_place));
             }
             if sr.context_menu_fallback != or.context_menu_fallback {
                 out.push(Prop::ContextMenuFallback(sr.context_menu_fallback));
@@ -1304,6 +1311,19 @@ pub trait Element: IntoElement + Sized {
                 a.rare_mut().pass_position = pass;
             }
         });
+        self
+    }
+
+    /// Says that the view only holds the place of its one child, which the
+    /// app made: a box of the component's own around what the app renders,
+    /// such as the one that takes the press on an image. In a text the child
+    /// then counts as the view in it: its `vertical_align` places the box in
+    /// the line, its `copy_text` is what a copy has, and its percentages are
+    /// of the text's width. Internal: only the base components (`TextView`)
+    /// use it; not part of the public API.
+    #[doc(hidden)]
+    fn __holds_place(mut self) -> Self {
+        self.node().attrs.rare_mut().holds_place = true;
         self
     }
 

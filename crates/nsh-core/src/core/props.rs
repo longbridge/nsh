@@ -2229,11 +2229,12 @@ impl<M: TextEngine> Core<M> {
             Prop::CopyText(value) => {
                 if node.rare().copy_text != value {
                     node.set_rare(value, |r| &mut r.copy_text);
-                    // Its block's text holds it; a render's content's is
-                    // its placeholder's (`Core::attachment_copy_text`).
+                    // Its block's text holds it, also of a view shown in an
+                    // attachment (`Core::attachment_copy_text`).
                     copy_text_changed = true;
                 }
             }
+            Prop::HoldsPlace(value) => node.set_rare(value, |r| &mut r.holds_place),
             Prop::WebElement(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.web_element != value {
