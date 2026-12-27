@@ -454,7 +454,14 @@ pub(crate) fn end_focus(surface: &Surface, view: &NshView) -> Option<NshView> {
             set_state(surface, &focused, FOCUSED, false);
             Some(focused)
         }
-        None => crate::text_input::taken_out(&window),
+        None => match crate::native::page_host(&responder) {
+            // A web view's page: its node's view has the focus.
+            Some((_, host)) => {
+                set_state(surface, &host, FOCUSED, false);
+                Some(host)
+            }
+            None => crate::text_input::taken_out(&window),
+        },
     };
     crate::popup::make_first_responder(&window, None);
     // Then the root, as when the view hides or is blurred (the page's body
@@ -1835,7 +1842,7 @@ pub(crate) fn focusing_in_place() -> bool {
 }
 
 fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
-    if !is_key_stop(view) || has_key_focus(view) || crate::native::holds_focus(view) {
+    if !is_key_stop(view) || has_key_focus(view) || crate::native::holds_focus(surface, view) {
         return;
     }
     let Some(window) = view.key_window() else {
@@ -1876,24 +1883,15 @@ pub(crate) fn focus_page(
     if crate::window::is_blocked(surface, Some(&root_in(surface, &window))) {
         return;
     }
-    let stop = is_key_stop(view);
-    if crate::native::focused_web(surface, &window) == Some(view.id())
-        && (!stop || crate::native::holds_focus(view))
-    {
+    if crate::native::holds_focus(surface, view) {
         return;
     }
-    if stop {
+    if is_key_stop(view) {
         // A `focusable` web view is a stop of its own: it has NSH's focus
-        // (`focus:`, `onFocus`) while its page has the keyboard. AppKit may
-        // have moved that on by itself (a click into another page): the
-        // blur of a focus it had before comes first.
-        let now = crate::popup::focus_window(&window)
-            .firstResponder()
-            .and_then(|r| r.downcast::<objc2_app_kit::NSView>().ok());
-        crate::native::focus_moved(now.as_deref());
+        // (`focus:`, `onFocus`) while its page has the keyboard.
         focus_control_with(surface, view, reveal);
         if has_key_focus(view) {
-            crate::native::hand_to_page(surface, view, &window, page);
+            crate::native::hand_to_page(view, &window, page);
         }
         return;
     }
@@ -1909,9 +1907,7 @@ pub(crate) fn focus_page(
 /// ([`release_focus`]).
 pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
     if let Some(window) = view.key_window()
-        && (has_key_focus(view)
-            || crate::native::holds_focus(view)
-            || crate::native::focused_web(surface, &window) == Some(view.id()))
+        && (has_key_focus(view) || crate::native::holds_focus(surface, view))
     {
         release_focus(surface, &window);
     }
