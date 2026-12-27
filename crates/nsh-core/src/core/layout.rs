@@ -116,22 +116,15 @@ impl<M: TextEngine> Core<M> {
     }
 
     pub(super) fn layout_origin(&self, layout: LayoutId) -> taffy::Point<f32> {
-        let mut above = Vec::new();
-        let mut at = self.positioning_parent(layout);
-        while let Some(node) = at {
-            above.push(node);
-            at = self.positioning_parent(node);
+        let Some(around) = self.positioning_parent(layout) else {
+            return taffy::Point::ZERO;
+        };
+        let origin = self.layout_origin(around);
+        let l = self.layout.unrounded_layout(around);
+        taffy::Point {
+            x: origin.x + l.location.x,
+            y: origin.y + l.location.y,
         }
-        above
-            .iter()
-            .rev()
-            .fold(taffy::Point::ZERO, |origin, &node| {
-                let l = self.layout.unrounded_layout(node);
-                taffy::Point {
-                    x: origin.x + l.location.x,
-                    y: origin.y + l.location.y,
-                }
-            })
     }
 
     /// `layout`'s layout, rounded to the surface's device pixels as Taffy's
@@ -332,8 +325,18 @@ impl<M: TextEngine> Core<M> {
     /// less how far down `key` starts. A page without a header passes on what
     /// covers its own stack.
     pub(super) fn top_overlap(&self, key: Key) -> f32 {
-        let ratio = self.frame_ratio();
-        let top = |layout| (self.box_origin(layout).lead(ratio).y / f64::from(ratio.height)) as f32;
+        // Where a box starts in its layout root, on the pixel its frame is.
+        // Every page asks for it in every layout, and most stacks are at the
+        // very top of theirs: only what is not is added up and rounded.
+        let ratio = self.frame_ratio().height;
+        let top = |layout| {
+            if self.layout.starts_at_top(layout) {
+                return 0.0;
+            }
+            let l = self.layout.unrounded_layout(layout);
+            let y = self.layout_origin(layout).y + l.location.y;
+            (edges(y, l.size.height, ratio).0 / f64::from(ratio)) as f32
+        };
         let mut y = 0.0;
         let mut k = key;
         loop {
@@ -394,8 +397,18 @@ impl<M: TextEngine> Core<M> {
         let parent = self.nodes[key as usize].parent;
         let p = self.nodes.get(parent as usize)?;
         let stack_layout = p.layout.filter(|_| p.kind == Kind::Stack)?;
-        let s = self.rounded_layout(stack_layout).size;
-        Some(size_pt(s.width, s.height))
+        // [`rounded`]'s size alone: every page asks for it in every layout.
+        let l = self.layout.unrounded_layout(stack_layout);
+        let origin = self.layout_origin(stack_layout);
+        let ratio = self.frame_ratio();
+        let length = |start: f32, len: f32, ratio: f32| {
+            let (from, to) = edges(start, len, ratio);
+            ((to - from) / f64::from(ratio)) as f32
+        };
+        Some(size_pt(
+            length(origin.x + l.location.x, l.size.width, ratio.width),
+            length(origin.y + l.location.y, l.size.height, ratio.height),
+        ))
     }
 
     /// The `header` slot item of screen `key`, once created.

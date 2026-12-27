@@ -643,6 +643,36 @@ fn a_header_in_a_page_does_not_count_the_pages_margin() {
     assert_eq!(header_height(&batch, 6), Some(px(64.0)));
 }
 
+/// A page is as large as its stack on the screen, and its header reaches up
+/// from the pixel the stack starts on, where its edges are between two.
+#[test]
+fn a_page_takes_the_pixels_of_its_stack() {
+    for ratio in [1.0, 1.5, 2.625] {
+        for (top, height) in [(0.0, 100.3), (3.3, 100.3), (4.5, 99.5), (-2.7, 90.2)] {
+            let mut c = under_a_status_bar(&[(2, Tag::Stack, ROOT_ID), (3, Tag::Screen, 2)]);
+            at_ratio(&mut c, ratio);
+            let place = [
+                ("marginTop", top),
+                ("height", height),
+                ("marginLeft", top),
+                ("width", height),
+            ];
+            let place = place.map(|(key, value)| (key, StyleValue::Number(value)));
+            apply(&mut c, vec![style_op(2, &place)]);
+            let batch = c.commit().unwrap();
+            let stack = frame_of(&batch, 2).unwrap();
+            let page = frame_of(&batch, 3).unwrap();
+            assert_eq!(page.size, stack.size, "{top}, {height} at {ratio}");
+            let covered = (20.0 - stack.origin.y.0).max(0.0);
+            assert_eq!(
+                header_height(&batch, 3),
+                Some(px(44.0 + covered)),
+                "{top}, {height} at {ratio}"
+            );
+        }
+    }
+}
+
 /// A stack in a list's row, 40pt down in the window: the status bar does not
 /// reach it.
 #[test]
