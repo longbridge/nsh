@@ -123,6 +123,12 @@ impl<M: TextEngine> Core<M> {
         source: crate::element::ScrollbarSource,
     ) {
         let node = &self.nodes[key as usize];
+        if node.kind == Kind::Input {
+            // The bar it had may still be listed after it, released: the
+            // new one goes before the sibling that is there.
+            self.flush_detached_node(node.parent);
+        }
+        let node = &self.nodes[key as usize];
         let target = node.id;
         let horizontal = node.scroll.as_ref().is_some_and(|s| s.horizontal);
         // Where it goes: last in the view, or just after the input.
