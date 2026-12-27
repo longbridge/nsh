@@ -16,7 +16,9 @@ The web view and the video player embed the platform's own web engine and media 
 
 The frameworks behind them (WebKit, AVFoundation) are loaded the first time an app uses one, so apps that never show a web page or a video do not pay for them at launch.
 
-A video a page plays plays inside the web view on every target, an iPhone included, where WebKit otherwise hands the first frame to the system's full-screen player (`playsinline` on the page does not stop it). A page whose own control asks for the whole screen still gets it: on the Apple web views and on Android `element.requestFullscreen()` takes the display, as it does in the browser. On Android the system bars hide while the page has the screen, and Back leaves it, as the page's own exit does.
+A video a page plays plays inside the web view on every target, an iPhone included, where WebKit otherwise hands the first frame to the system's full-screen player (`playsinline` on the page does not stop it). A page whose own control asks for the whole screen still gets it: on the Apple web views and on Android `element.requestFullscreen()` takes the display, as it does in the browser. On Android the system bars hide while the page has the screen, and Back leaves it, as the page's own exit does. On the web the page fills the screen where the browser lets a page do so (Safari on an iPhone does not).
+
+On the web, a page's own "Copy" button works: `navigator.clipboard.writeText()` writes the clipboard after the user's click in the page, if the page has a secure context (HTTPS). NSH gives the page no right to read the clipboard. An app that itself runs in an `iframe` can pass on only what its host page allows it: `allow="fullscreen; clipboard-write"` on that frame.
 
 On [macOS](./macos.md) the web view has no scroll view of its own: with `scrollable={false}` the mouse wheel and the
 trackpad scroll the app's scroll views around it instead of the page, which still scrolls with its keyboard and its
