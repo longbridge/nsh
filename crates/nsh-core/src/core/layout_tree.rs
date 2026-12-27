@@ -1553,12 +1553,13 @@ impl<C> LayoutTree<C> {
     /// what the boxes it is in leave of `width`, the one around them all,
     /// until [`Self::restore_style`]. These boxes take their width from
     /// `node`, which leaves its percentages nothing to be of. `None` where
-    /// `node` has none, or where one of the boxes has a width of its own.
+    /// `node` has none of them ([`has_shares`]), or they are of another width
+    /// (`node` is out of the flow, or one of the boxes has a width of its
+    /// own).
     pub(crate) fn fix_percentages(&mut self, node: NodeId, width: f32) -> Option<Restyled> {
         let node = self.laid_out(node);
         let n = &self.nodes[key(node)];
-        let Rect { left, right, .. } = n.style.inset;
-        if !n.reads_parent.width && ![left, right].iter().any(|v| is_percent(v.into_raw())) {
+        if !has_shares(&n.style) || n.style.position.is_out_of_flow() {
             return None;
         }
         let room = self.room_in(n.parent.get()?, width)?;
@@ -1578,11 +1579,21 @@ impl<C> LayoutTree<C> {
         self.nodes[key(node)].reads_parent.width
     }
 
+    /// Whether the maximum width of the box of `node` is a percentage.
+    pub(crate) fn has_percent_maximum(&self, node: NodeId) -> bool {
+        let n = &self.nodes[key(self.laid_out(node))];
+        is_percent(n.style.max_size.width.into_raw())
+    }
+
     /// What `node` and the boxes it is in leave of `width`, the one around
     /// them all, to what is in `node`. `None` where one of them has a width
-    /// or a minimum of its own, which its `aspectRatio` makes of a height too.
+    /// or a minimum of its own, which its `aspectRatio` makes of a height too,
+    /// or is a grid, whose columns have theirs.
     fn room_in(&self, node: NodeId, width: f32) -> Option<f32> {
         let n = &self.nodes[key(node)];
+        if n.style.display == Display::Grid {
+            return None;
+        }
         let width = match n.parent.get() {
             Some(parent) => self.room_in(parent, width)?,
             None => width,
@@ -1655,6 +1666,26 @@ pub(crate) struct Restyled {
     node: NodeId,
     style: Rc<Style>,
     reads_parent: Size<bool>,
+}
+
+/// Whether `style` has percentages of a width that boxes which take theirs
+/// from it leave nothing to be of. A maximum of all the width, or of more, is
+/// not one: it is kept to where these boxes are, which costs a layout only
+/// where they are wider than what is around them.
+fn has_shares(style: &Style) -> bool {
+    let sides = |r: Rect<CompactLength>| {
+        [r.left, r.right, r.top, r.bottom]
+            .into_iter()
+            .any(is_percent)
+    };
+    let max = style.max_size.width.into_raw();
+    is_percent(max) && max.value() < 1.0
+        || is_percent(style.size.width.into_raw())
+        || is_percent(style.min_size.width.into_raw())
+        || is_percent(style.inset.left.into_raw())
+        || is_percent(style.inset.right.into_raw())
+        || sides(style.padding.map(|v| v.into_raw()))
+        || sides(style.margin.map(|v| v.into_raw()))
 }
 
 /// Makes the percentages of a width in `style` lengths, of `width`.

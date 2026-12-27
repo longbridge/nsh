@@ -607,10 +607,17 @@ pub(super) struct TextAttachments<'a> {
     pub(super) alignments: crate::AttachmentAlignments,
     /// The empty attachments standing for spans' horizontal padding.
     pub(super) spacers: Vec<u32>,
-    /// The baselines of their own the views holding text stand by
-    /// ([`Core::attachment_baselines`]).
-    pub(super) baselines: &'a [(Key, Points)],
-    /// The first of `baselines` not met yet: they are in the attachments'
-    /// order ([`Core::attachments_of`]).
-    pub(super) next_baseline: usize,
+    /// How those not met yet stand in their line, in the order they are met
+    /// ([`Core::attachments_of`]).
+    pub(super) in_line: std::slice::Iter<'a, InLine>,
+}
+
+/// How an attachment stands in its line ([`Core::attachments_in_line`]).
+pub(super) struct InLine {
+    pub(super) key: Key,
+    /// The view it shows, if it only wraps one
+    /// ([`Core::attachment_content`]).
+    pub(super) content: Option<Key>,
+    /// The baseline of its own it stands by.
+    pub(super) baseline: Option<Points>,
 }

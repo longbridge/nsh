@@ -508,8 +508,20 @@ fn ShapedMention(props: MentionProps) -> impl IntoElement {
     }))
 }
 
-/// Where a box around a render's content has a width, a limit or a padding
-/// of its own, the content's percentages are of what that leaves.
+/// A [`Mention`] in a column of a width of its own.
+#[component]
+fn GridMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(dynamic(move || -> Option<Rendered> {
+        let render = props.render_item.get();
+        render.map(|r| {
+            let place = r.render("a", "Ann".to_owned());
+            place.grid().grid_template_columns("100px")
+        })
+    }))
+}
+
+/// Where a box around a render's content has a width, a limit, a padding or
+/// a column of its own, the content's percentages are of what that leaves.
 #[test]
 fn a_render_in_a_paragraph_takes_its_share_of_a_sized_box_around_it() {
     fn check<C: crate::element::Component<Props = MentionProps>>(room: f32) {
@@ -529,22 +541,81 @@ fn a_render_in_a_paragraph_takes_its_share_of_a_sized_box_around_it() {
     check::<SizedMention>(100.0);
     check::<ShapedMention>(100.0);
     check::<LimitedMention>(100.0);
+    check::<GridMention>(100.0);
     // 320 points of text less 20.
     check::<PaddedMention>(300.0);
+    // Out of the flow, of the box it is placed in: 20 points of padding.
+    let (_, batch) = core_with_mention::<PaddedMention>(&[
+        ("position", StyleValue::Str("absolute")),
+        ("width", StyleValue::Str("50%")),
+        ("height", StyleValue::Number(20.0)),
+    ]);
+    assert_eq!(frame_of(&batch, 12).unwrap().size.width.0, 10.0);
 }
 
-/// A view in a paragraph whose padding is a share of the paragraph's width
-/// holds its content elsewhere in another width, though its size stays.
+/// A maximum that is a share of the paragraph's width narrows a render's
+/// content only where the content is wider. One of all the width costs no
+/// layout elsewhere, also in a paragraph that was narrower before.
 #[test]
-fn a_view_in_a_paragraph_moves_its_content_with_its_padding() {
-    let chip = [
-        ("width", StyleValue::Number(100.0)),
-        ("height", StyleValue::Number(20.0)),
-        ("paddingLeft", StyleValue::Str("10%")),
-    ];
-    let mut in_text = core();
+fn a_render_in_a_paragraph_is_narrowed_only_where_it_is_wider_than_its_maximum() {
+    fn run<C: crate::element::Component<Props = MentionProps>>(
+        chip: &[(&str, StyleValue<'_>)],
+    ) -> ([Option<f32>; 4], u64) {
+        let mut c = core_with_mention::<C>(chip).0;
+        let bar = [
+            ("width", StyleValue::Number(40.0)),
+            ("height", StyleValue::Number(10.0)),
+        ];
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 13,
+                    tag: Tag::View,
+                },
+                style_op(13, &bar),
+                Op::Insert {
+                    parent: 12,
+                    child: 13,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let seen = [30.0, 300.0, 280.0, 30.0].map(|width| {
+            c.set_viewport(size_pt(width, 480.0));
+            c.layout.computed = 0;
+            let batch = c.commit().unwrap();
+            let view = frame_of(&batch, 12).map(|f| f.size.width.0);
+            (view, c.layout.computed)
+        });
+        // The view's widths, and the layouts from one width with room for it
+        // to another.
+        (seen.map(|(view, _)| view), seen[2].1)
+    }
+    fn check<C: crate::element::Component<Props = MentionProps>>() {
+        let own = ("width", StyleValue::Number(40.0));
+        let all = ("maxWidth", StyleValue::Str("100%"));
+        let half = ("maxWidth", StyleValue::Str("50%"));
+        let (_, layouts) = run::<C>(&[own]);
+        for chip in [&[own, all][..], &[all]] {
+            let widths = [Some(30.0), Some(40.0), None, Some(30.0)];
+            assert_eq!(run::<C>(chip), (widths, layouts));
+        }
+        for chip in [&[own, half][..], &[half]] {
+            let widths = [Some(15.0), Some(40.0), None, Some(15.0)];
+            assert_eq!(run::<C>(chip).0, widths);
+        }
+    }
+    check::<Mention>();
+    check::<FramedMention>();
+}
+
+/// A view (12) styled `chip` straight in a text (2).
+fn core_with_view_in_text(chip: &[(&str, StyleValue<'_>)]) -> Core<FakeEngine> {
+    let mut c = core();
     apply(
-        &mut in_text,
+        &mut c,
         vec![
             Op::Create {
                 id: 2,
@@ -554,7 +625,7 @@ fn a_view_in_a_paragraph_moves_its_content_with_its_padding() {
                 id: 12,
                 tag: Tag::View,
             },
-            style_op(12, &chip),
+            style_op(12, chip),
             Op::Insert {
                 parent: 2,
                 child: 12,
@@ -567,6 +638,43 @@ fn a_view_in_a_paragraph_moves_its_content_with_its_padding() {
             },
         ],
     );
+    c
+}
+
+/// A view in a paragraph is as wide as it is rounded to where its margin
+/// puts it, which another width of the paragraph changes: so is its room in
+/// the text.
+#[test]
+fn a_view_in_a_paragraph_is_rounded_where_its_margin_puts_it() {
+    let mut c = core_with_view_in_text(&[
+        ("width", StyleValue::Number(100.4)),
+        ("height", StyleValue::Number(20.0)),
+        ("marginLeft", StyleValue::Str("10%")),
+    ]);
+    let mut widths = Vec::new();
+    for width in [320.0, 324.0] {
+        c.set_viewport(size_pt(width, 480.0));
+        let batch = c.commit().unwrap();
+        let frame = frame_of(&batch, 12).expect("the view's frame");
+        let room = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { text, .. } => text.attachments.first(),
+            _ => None,
+        });
+        widths.push((frame.size.width.0, room.map(|r| r.width.0)));
+    }
+    assert_eq!(widths, [(100.0, Some(100.0)), (101.0, Some(101.0))]);
+}
+
+/// A view in a paragraph whose padding is a share of the paragraph's width
+/// holds its content elsewhere in another width, though its size stays.
+#[test]
+fn a_view_in_a_paragraph_moves_its_content_with_its_padding() {
+    let chip = [
+        ("width", StyleValue::Number(100.0)),
+        ("height", StyleValue::Number(20.0)),
+        ("paddingLeft", StyleValue::Str("10%")),
+    ];
+    let in_text = core_with_view_in_text(&chip);
     let rendered = core_with_mention::<Mention>(&chip).0;
     let framed = core_with_mention::<FramedMention>(&chip).0;
     for (name, mut c) in [
