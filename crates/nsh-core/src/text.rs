@@ -2406,7 +2406,7 @@ impl TextEngine for ApproxTextEngine {
                 width: size.width,
                 height: line + above + below,
                 ascender: baseline + above,
-                descender: (line - baseline).max(Points::ZERO) + below,
+                descender: (line - baseline + below).max(Points::ZERO),
                 x_height: font * 0.5,
                 ..TextLine::default()
             },
@@ -4261,6 +4261,29 @@ mod tests {
         assert_eq!(
             lay_out("abcdef", VerticalAlign::Baseline, 1),
             (px(24.0), None, Some(px(18.0)), px(24.0))
+        );
+        // The baseline of a line shorter than its font is past its bottom,
+        // 10 down in 8 here. The view makes the line reach it, and nothing
+        // is below it.
+        let short = ResolvedTextStyle {
+            line_height: px(8.0),
+            ..style
+        };
+        let mut t = AttributedText::default();
+        t.push("ab", short);
+        let mut alignments = AttachmentAlignments::default();
+        alignments.push(
+            &mut t,
+            size(px(8.0), px(20.0)),
+            VerticalAlign::Baseline,
+            short,
+        );
+        let prepared = engine.prepare_aligned(&t, &alignments);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let line = &engine.lines(&layout)[0];
+        assert_eq!(
+            (line.height, line.ascender, line.descender),
+            (px(20.0), px(20.0), px(0.0))
         );
     }
 
