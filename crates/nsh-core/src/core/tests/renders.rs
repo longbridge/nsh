@@ -496,6 +496,18 @@ fn PaddedMention(props: MentionProps) -> impl IntoElement {
     }))
 }
 
+/// A [`Mention`] as wide as its height and proportions make it.
+#[component]
+fn ShapedMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(dynamic(move || -> Option<Rendered> {
+        let render = props.render_item.get();
+        render.map(|r| {
+            let place = r.render("a", "Ann".to_owned());
+            place.h(px(50.0)).aspect_ratio(2.0)
+        })
+    }))
+}
+
 /// Where a box around a render's content has a width, a limit or a padding
 /// of its own, the content's percentages are of what that leaves.
 #[test]
@@ -515,6 +527,7 @@ fn a_render_in_a_paragraph_takes_its_share_of_a_sized_box_around_it() {
         assert_eq!(width([wide, held]), room, "{name}");
     }
     check::<SizedMention>(100.0);
+    check::<ShapedMention>(100.0);
     check::<LimitedMention>(100.0);
     // 320 points of text less 20.
     check::<PaddedMention>(300.0);

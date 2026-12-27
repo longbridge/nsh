@@ -586,6 +586,11 @@ impl AttachmentAlignments {
             .map(|i| Points(f32::from_bits(self.baselines[i].1)))
     }
 
+    /// The attachments' own baselines, in text order.
+    pub(crate) fn baselines(&self) -> impl Iterator<Item = Points> {
+        self.baselines.iter().map(|b| Points(f32::from_bits(b.1)))
+    }
+
     /// Sets or clears the attachment's own baseline
     /// ([`Self::baseline`]).
     pub fn set_baseline(&mut self, index: u32, baseline: Option<Points>) {

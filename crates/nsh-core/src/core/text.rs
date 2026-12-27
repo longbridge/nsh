@@ -1002,10 +1002,10 @@ impl<M: TextEngine> Core<M> {
 
     /// Lays out the attachments of text block `key` again in `width`, its
     /// content box's in its final layout, if they were laid out in another
-    /// (or none yet). Returns true if one of them changed size: the block
-    /// is built again and makes its final layout with them, in another
-    /// round of this commit. Kept out of `flush_text`, which all texts go
-    /// through: few have views in them.
+    /// (or none yet). Returns true if one of them changed size or the baseline
+    /// it stands on the line by: the block is built again and makes its final
+    /// layout with them, in another round of this commit. Kept out of
+    /// `flush_text`, which all texts go through: few have views in them.
     #[inline(never)]
     pub(super) fn fit_attachments(&mut self, key: Key, width: f32) -> bool {
         let Some(l) = self.nodes[key as usize].layout else {
@@ -1032,26 +1032,31 @@ impl<M: TextEngine> Core<M> {
             .as_deref_mut()
             .map(|r| std::mem::take(&mut r.attached))
             .unwrap_or_default();
-        let mut resized = false;
+        let ratio = self.frame_ratio();
+        let size = |l: &taffy::Layout| rounded(l, Origin::default(), ratio).size;
+        let (mut resized, mut moved) = (false, false);
         for &id in &attached {
             let Ok(a) = self.key(id) else { continue };
             let Some(layout) = self.nodes[a as usize].layout else {
                 continue;
             };
-            let before = self.rounded_layout(layout).size;
-            self.layout_attachment(a, layout, Some(width));
-            if !self.layout.stale(layout) {
-                // Laid out as before.
+            let before = *self.layout.unrounded_layout(layout);
+            let shares = self.layout_attachment(a, layout, Some(width));
+            let now = self.layout.unrounded_layout(layout);
+            if now.size != before.size && size(now) != size(&before) {
+                resized = true;
+            } else if shares && self.layout.stale(layout) {
+                moved = true;
+            } else {
+                // The same size lays its content out as before.
                 continue;
             }
-            // One can keep its size and move its content: with a padding that
-            // is a share of the width.
-            resized |= self.rounded_layout(layout).size != before;
             if self.nodes[a as usize].created {
                 self.emit_attachment_frames(a, false);
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
+        resized = resized || moved && self.baselines_moved(key, l);
         if resized {
             self.mark(key, dirty::TEXT_BUILD);
             self.attachments_resized = true;
@@ -1059,11 +1064,23 @@ impl<M: TextEngine> Core<M> {
         resized
     }
 
+    /// Whether an attachment of text block `key` stands on the line by another
+    /// baseline of its own than the block was built with.
+    #[inline(never)]
+    fn baselines_moved(&mut self, key: Key, layout: LayoutId) -> bool {
+        let now = self.attachment_baselines(key);
+        let built = self.text_cx(layout).alignments.baselines();
+        !now.into_iter().map(|(_, baseline)| baseline).eq(built)
+    }
+
     /// Lays out attachment `key` in its text's content width `width`, which
     /// the percentages of the view it shows are of
     /// ([`Self::attachment_content`]): boxes that only wrap that one are as
     /// wide as it is, so of their width a percentage would be nothing.
-    fn layout_attachment(&mut self, key: Key, layout: LayoutId, width: Option<f32>) {
+    /// Returns whether there are such percentages, of its own or of that view:
+    /// it can then keep its size in another width and still move its content,
+    /// as with a padding that is one.
+    fn layout_attachment(&mut self, key: Key, layout: LayoutId, width: Option<f32>) -> bool {
         let restyled = match width {
             Some(width) if self.nodes[key as usize].wraps_content() => self
                 .attachment_content(key)
@@ -1072,8 +1089,12 @@ impl<M: TextEngine> Core<M> {
             _ => None,
         };
         self.layout_attachment_box(layout, width);
-        if let Some(restyled) = restyled {
-            self.layout.restore_style(restyled);
+        match restyled {
+            Some(restyled) => {
+                self.layout.restore_style(restyled);
+                true
+            }
+            None => self.layout.reads_width(layout),
         }
     }
 

@@ -1536,9 +1536,9 @@ impl<C> LayoutTree<C> {
     ) where
         M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
     {
-        let mut style = Style::clone(&self.nodes[key(root)].style);
-        style.size.width = taffy::Dimension::length(width);
-        let restyled = self.lay_out_as(root, style);
+        let restyled = self.restyle(root, |style| {
+            style.size.width = Dimension::length(width);
+        });
         let mut view = View {
             tree: self,
             measure,
@@ -1562,8 +1562,7 @@ impl<C> LayoutTree<C> {
             return None;
         }
         let room = self.room_in(n.parent.get()?, width)?;
-        let style = with_percentages_of(&n.style, room);
-        let restyled = self.lay_out_as(node, style);
+        let restyled = self.restyle(node, |style| resolve_percentages(style, room));
         // Laid out around it in another width before, or in none.
         let mut around = self.nodes[key(node)].parent.get();
         while let Some(node) = around {
@@ -1574,9 +1573,14 @@ impl<C> LayoutTree<C> {
         Some(restyled)
     }
 
+    /// Whether the box of `node` has percentages of the width around it.
+    pub(crate) fn reads_width(&self, node: NodeId) -> bool {
+        self.nodes[key(node)].reads_parent.width
+    }
+
     /// What `node` and the boxes it is in leave of `width`, the one around
     /// them all, to what is in `node`. `None` where one of them has a width
-    /// or a minimum of its own.
+    /// or a minimum of its own, which its `aspectRatio` makes of a height too.
     fn room_in(&self, node: NodeId, width: f32) -> Option<f32> {
         let n = &self.nodes[key(node)];
         let width = match n.parent.get() {
@@ -1585,8 +1589,16 @@ impl<C> LayoutTree<C> {
         };
         let style = &n.style;
         let none = |_, _| 0.0;
-        let min = style.min_size.width.maybe_resolve(width, none);
-        if !style.size.width.is_auto() || min.is_some_and(|min| min > 0.0) {
+        let around = Size {
+            width: Some(width),
+            height: None,
+        };
+        let shaped =
+            |size: Size<Option<f32>>| size.maybe_apply_aspect_ratio(style.aspect_ratio).width;
+        let own = shaped(style.size.maybe_resolve(around, none));
+        let min = shaped(style.min_size.maybe_resolve(around, none));
+        let max = shaped(style.max_size.maybe_resolve(around, none));
+        if !style.size.width.is_auto() || own.is_some() || min.is_some_and(|min| min > 0.0) {
             return None;
         }
         let margin = style.margin.resolve_or_zero(Some(width), none);
@@ -1594,7 +1606,6 @@ impl<C> LayoutTree<C> {
             + style.border.resolve_or_zero(Some(width), none);
         let insets = insets.horizontal_axis_sum();
         let room = width - margin.horizontal_axis_sum() - insets;
-        let max = style.max_size.width.maybe_resolve(width, none);
         let max = max.map(|max| match style.box_sizing {
             BoxSizing::BorderBox => max - insets,
             BoxSizing::ContentBox => max,
@@ -1602,9 +1613,12 @@ impl<C> LayoutTree<C> {
         Some(max.map_or(room, |max| room.min(max)).max(0.0))
     }
 
-    /// Lays `node` out as styled `style` until [`Self::restore_style`].
-    fn lay_out_as(&mut self, node: NodeId, style: Style) -> Restyled {
+    /// Lays `node` out with what `change` makes of its style until
+    /// [`Self::restore_style`].
+    fn restyle(&mut self, node: NodeId, change: impl FnOnce(&mut Style)) -> Restyled {
         let n = &mut self.nodes[key(node)];
+        let mut style = Style::clone(&n.style);
+        change(&mut style);
         let reads_parent = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
         let style = std::mem::replace(&mut n.style, Rc::new(style));
         n.clear_cache();
@@ -1643,27 +1657,26 @@ pub(crate) struct Restyled {
     reads_parent: Size<bool>,
 }
 
-/// `style` with its percentages of a width as lengths, of `width`.
-fn with_percentages_of(style: &Style, width: f32) -> Style {
+/// Makes the percentages of a width in `style` lengths, of `width`.
+fn resolve_percentages(style: &mut Style, width: f32) {
     let none = |_, _| 0.0;
-    let size = |v: Dimension| v.maybe_resolve(width, none).map_or(v, Dimension::length);
-    let side = |v: LengthPercentage| {
-        v.maybe_resolve(width, none)
-            .map_or(v, LengthPercentage::length)
-    };
     let auto = |v: LengthPercentageAuto| {
         v.maybe_resolve(width, none)
             .map_or(v, LengthPercentageAuto::length)
     };
-    let mut fixed = style.clone();
-    fixed.size.width = size(style.size.width);
-    fixed.min_size.width = auto(style.min_size.width);
-    fixed.max_size.width = auto(style.max_size.width);
-    fixed.padding = style.padding.map(side);
-    fixed.margin = style.margin.map(auto);
-    fixed.inset.left = auto(style.inset.left);
-    fixed.inset.right = auto(style.inset.right);
-    fixed
+    let size = style.size.width;
+    style.size.width = size
+        .maybe_resolve(width, none)
+        .map_or(size, Dimension::length);
+    style.min_size.width = auto(style.min_size.width);
+    style.max_size.width = auto(style.max_size.width);
+    style.padding = style.padding.map(|v| {
+        v.maybe_resolve(width, none)
+            .map_or(v, LengthPercentage::length)
+    });
+    style.margin = style.margin.map(auto);
+    style.inset.left = auto(style.inset.left);
+    style.inset.right = auto(style.inset.right);
 }
 
 /// Taffy's flexbox, with a container's main size as CSS's shrink-to-fit
