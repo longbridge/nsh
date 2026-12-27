@@ -280,14 +280,17 @@ fn Mention(props: MentionProps) -> impl IntoElement {
 /// image's, which takes its press).
 #[component]
 fn FramedMention(props: MentionProps) -> impl IntoElement {
-    text("Hi ").child(view().max_w(relative(1.0)).__holds_place().child(dynamic(
-        move || -> Option<Rendered> {
-            props
-                .render_item
-                .get()
-                .map(|r| r.render("a", "Ann".to_owned()))
-        },
-    )))
+    text("Hi ").child(
+        view()
+            .max_w(relative(1.0))
+            .__pass_position(true)
+            .child(dynamic(move || -> Option<Rendered> {
+                props
+                    .render_item
+                    .get()
+                    .map(|r| r.render("a", "Ann".to_owned()))
+            })),
+    )
 }
 
 /// Component `C` with JS's answer to its render: a holder (10) of the
@@ -470,23 +473,37 @@ fn a_render_in_a_paragraph_takes_its_share_of_the_paragraphs_width() {
 #[component]
 fn SizedMention(props: MentionProps) -> impl IntoElement {
     text("Hi ").child(dynamic(move || -> Option<Rendered> {
-        props
-            .render_item
-            .get()
-            .map(|r| r.render("a", "Ann".to_owned()).w(px(100.0)))
+        let render = props.render_item.get();
+        render.map(|r| r.render("a", "Ann".to_owned()).w(px(100.0)))
     }))
 }
 
-/// Where a box around a render's content has a width of its own, the
-/// content's percentages are of that one.
+/// A [`Mention`] with a limit of its own.
+#[component]
+fn LimitedMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(dynamic(move || -> Option<Rendered> {
+        let render = props.render_item.get();
+        render.map(|r| r.render("a", "Ann".to_owned()).max_w(px(100.0)))
+    }))
+}
+
+/// Where a box around a render's content has a width or a limit of its own,
+/// the content's percentages are of that one.
 #[test]
 fn a_render_in_a_paragraph_takes_its_share_of_a_sized_box_around_it() {
-    let (_, batch) = core_with_mention::<SizedMention>(&[
-        ("width", StyleValue::Str("50%")),
-        ("height", StyleValue::Number(20.0)),
-    ]);
-    let chip = frame_of(&batch, 12).expect("the content's frame");
-    assert_eq!(chip.size, size_pt(50.0, 20.0));
+    let width = |batch: MountBatch| {
+        let chip = frame_of(&batch, 12).expect("the content's frame");
+        chip.size.width.0
+    };
+    let height = ("height", StyleValue::Number(20.0));
+    let half = [("width", StyleValue::Str("50%")), height];
+    assert_eq!(width(core_with_mention::<SizedMention>(&half).1), 50.0);
+    let all = [
+        ("width", StyleValue::Number(400.0)),
+        ("maxWidth", StyleValue::Str("100%")),
+        height,
+    ];
+    assert_eq!(width(core_with_mention::<LimitedMention>(&all).1), 100.0);
 }
 
 /// A view in a paragraph whose padding is a share of the paragraph's width

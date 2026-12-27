@@ -2876,7 +2876,7 @@ impl Cx {
                             display: false,
                         },
                     )
-                    .__holds_place()
+                    .__pass_position(true)
                     .into_element(),
                 // A terminal reads the formula as text (`16.7 ms`), not
                 // its source.
@@ -3012,7 +3012,7 @@ impl Cx {
         if let Some(render) = &self.render_image {
             let el = render
                 .render(format!("image:{key}"), InContext(image.clone(), context))
-                .__holds_place();
+                .__pass_position(true);
             let wrapper = if is_link {
                 view()
                     .role(role)
@@ -3032,7 +3032,7 @@ impl Cx {
                     // alignment and percentages count there.
                     let wrapper = match flow {
                         ImageFlow::Block => wrapper.w_full(),
-                        ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)).__holds_place(),
+                        ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)).__pass_position(true),
                     };
                     wrapper
                         .on_press(press)

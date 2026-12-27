@@ -463,8 +463,8 @@ module, which has everything.
 - Images default to their natural size (one `image_size` read each), at most the width of the text. An app's
   `renderImage` element on its own (a paragraph or a cell of images) sits in a view as wide as the text, so its own
   `w-full` fills the text's width and its `max-w-full` holds it there. In a line of text the view that takes its press
-  only holds its place (`Element::__holds_place`), so it is the app's element that counts there: it keeps the size it
-  asks for, its percentages are of the text's width and its `verticalAlign` places it (`text.md` "Inline attachments").
+  only wraps it (`Element::__pass_position`), so it is the app's element that counts there: it keeps the size it asks
+  for, its percentages are of the text's width and its `verticalAlign` places it (`text.md` "Inline attachments").
 
 ## From gpui-kit
 

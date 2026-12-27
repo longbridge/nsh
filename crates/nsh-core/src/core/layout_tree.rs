@@ -1538,7 +1538,7 @@ impl<C> LayoutTree<C> {
     {
         let mut style = Style::clone(&self.nodes[key(root)].style);
         style.size.width = taffy::Dimension::length(width);
-        let own = self.lay_out_as(root, style);
+        let restyled = self.lay_out_as(root, style);
         let mut view = View {
             tree: self,
             measure,
@@ -1546,31 +1546,27 @@ impl<C> LayoutTree<C> {
             nest: 0,
         };
         compute_root_layout(&mut view, root, available);
-        self.restore_style(root, own);
+        self.restore_style(restyled);
     }
 
     /// Lays the box of `node` out with its percentages of a width being of
     /// `width`, the one around all the boxes `node` is in, until
-    /// [`Self::restore_style`] is given the node and the style this returns.
-    /// These boxes take their width from `node`, which leaves a percentage of
-    /// theirs nothing to be of. `None` where `node` has none, or where one of
-    /// them has a width of its own: they are of that one.
-    pub(crate) fn fix_percentages(
-        &mut self,
-        node: NodeId,
-        width: f32,
-    ) -> Option<(NodeId, Rc<Style>)> {
+    /// [`Self::restore_style`]. These boxes take their width from `node`,
+    /// which leaves its percentages nothing to be of. `None` where `node` has
+    /// none, or where one of the boxes has a say in the width itself
+    /// ([`only_wraps`]): they are of what that one leaves.
+    pub(crate) fn fix_percentages(&mut self, node: NodeId, width: f32) -> Option<Restyled> {
         let node = self.laid_out(node);
         let style = with_percentages_of(&self.nodes[key(node)].style, width)?;
         let mut around = self.nodes[key(node)].parent.get();
         while let Some(node) = around {
             let n = &self.nodes[key(node)];
-            if !n.style.size.width.is_auto() {
+            if !only_wraps(&n.style, width) {
                 return None;
             }
             around = n.parent.get();
         }
-        let own = self.lay_out_as(node, style);
+        let restyled = self.lay_out_as(node, style);
         // Laid out around it in another width before, or in none.
         let mut around = self.nodes[key(node)].parent.get();
         while let Some(node) = around {
@@ -1578,22 +1574,31 @@ impl<C> LayoutTree<C> {
             n.clear_cache();
             around = n.parent.get();
         }
-        Some((node, own))
+        Some(restyled)
     }
 
-    /// Lays `node` out as styled `style` until [`Self::restore_style`] is
-    /// given its own style, which this returns.
-    fn lay_out_as(&mut self, node: NodeId, style: Style) -> Rc<Style> {
+    /// Lays `node` out as styled `style` until [`Self::restore_style`].
+    fn lay_out_as(&mut self, node: NodeId, style: Style) -> Restyled {
         let n = &mut self.nodes[key(node)];
-        n.reads_parent = reads_parent(&style);
+        let reads_parent = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
+        let style = std::mem::replace(&mut n.style, Rc::new(style));
         n.clear_cache();
-        std::mem::replace(&mut n.style, Rc::new(style))
+        Restyled {
+            node,
+            style,
+            reads_parent,
+        }
     }
 
-    /// Gives `node` the style back that it was not laid out with.
-    pub(crate) fn restore_style(&mut self, node: NodeId, style: Rc<Style>) {
+    /// Gives a node its own style back once it is laid out.
+    pub(crate) fn restore_style(&mut self, own: Restyled) {
+        let Restyled {
+            node,
+            style,
+            reads_parent,
+        } = own;
         let n = &mut self.nodes[key(node)];
-        n.reads_parent = reads_parent(&style);
+        n.reads_parent = reads_parent;
         n.style = style;
         // Keep `cache.laid_out` so `dirty(node)` stays false, while dropping
         // the other style's answers so later passes under this one cannot hit
@@ -1602,6 +1607,33 @@ impl<C> LayoutTree<C> {
         n.measured = None;
         n.cache.clear_measures();
     }
+}
+
+/// A node that is laid out with another style than its own, which is kept
+/// here ([`LayoutTree::restore_style`]).
+#[must_use]
+pub(crate) struct Restyled {
+    node: NodeId,
+    style: Rc<Style>,
+    reads_parent: Size<bool>,
+}
+
+/// Whether a box styled `style` leaves what is in it all of the `width` it
+/// is in: it has no width, limit or insets of its own.
+fn only_wraps(style: &Style, width: f32) -> bool {
+    let none = |_, _| 0.0;
+    let min = style.min_size.width.maybe_resolve(width, none);
+    let max = style.max_size.width.maybe_resolve(width, none);
+    style.size.width.is_auto()
+        && min.is_none_or(|min| min <= 0.0)
+        && max.is_none_or(|max| max >= width)
+        && [
+            style.margin.resolve_or_zero(Some(width), none),
+            style.padding.resolve_or_zero(Some(width), none),
+            style.border.resolve_or_zero(Some(width), none),
+        ]
+        .iter()
+        .all(|sides| sides.left == 0.0 && sides.right == 0.0)
 }
 
 /// `style` with its percentages of a width as lengths, of `width`: `None`

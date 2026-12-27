@@ -2234,7 +2234,6 @@ impl<M: TextEngine> Core<M> {
                     copy_text_changed = true;
                 }
             }
-            Prop::HoldsPlace(value) => node.set_rare(value, |r| &mut r.holds_place),
             Prop::WebElement(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.web_element != value {

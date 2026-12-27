@@ -826,8 +826,8 @@ impl<T: SharedDefault> PartialEq<T> for Sparse<T> {
 }
 
 /// A node's flags about its children's positions among them (`first:`,
-/// `odd:`…) and its own spacing among its siblings, kept in a byte: the
-/// core keeps one record per node.
+/// `odd:`…), its own spacing among its siblings and whether it only wraps
+/// its content, kept in a byte: the core keeps one record per node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Positional(u8);
 
@@ -850,6 +850,11 @@ impl Positional {
     /// and those under it are resolved again on the next insert
     /// (`Core::container_moved`), not on detach.
     const LEFT_CONTAINER: Self = Self(32);
+    /// It is a render's placeholder (`renders.rs`).
+    const RENDER_PLACE: Self = Self(64);
+    /// It only wraps its content: a view that passes its position on, or a
+    /// render's placeholder.
+    const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -1128,8 +1133,6 @@ struct Rare {
     /// `copyText`: what a copy of its text gives in its place as an
     /// attachment (or as what is shown in one, `Core::attachment_content`).
     copy_text: Option<Arc<str>>,
-    /// It only holds the place of its one child ([`Prop::HoldsPlace`]).
-    holds_place: bool,
     /// It stands clear of the software keyboard: `env(keyboard-inset-height)`
     /// reads 0 in it and in its subtree (`Prop::ClearsKeyboard`).
     clears_keyboard: bool,
@@ -1219,7 +1222,6 @@ impl Default for Rare {
             object_fit: None,
             key_parent: None,
             copy_text: None,
-            holds_place: false,
             clears_keyboard: false,
             gestures: GestureValues::default(),
             overflow: None,
@@ -1293,6 +1295,14 @@ impl Node {
 
     fn is_layout_root(&self) -> bool {
         self.kind.is_root() || self.fixed_view || self.decoration
+    }
+
+    /// Whether it only wraps its content: a view of a component's that says
+    /// so ([`Prop::PassPosition`]), or the placeholder of a render.
+    ///
+    /// [`Prop::PassPosition`]: crate::ops::Prop::PassPosition
+    fn wraps_content(&self) -> bool {
+        self.positional.has(Positional::WRAPS)
     }
 
     pub(super) fn has_ranked_children(&self) -> bool {
