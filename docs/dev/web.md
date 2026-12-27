@@ -1443,7 +1443,9 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   the focus leaves the frame, so the page puts its caret back in its window's `focus` event
   (`crates/nsh-platform-web/tests/web-focus`, `--target web` only). A page still loading hears no focus the frame
   has already, so the frame gives it up and takes it again as the page loads (`webLoaded`): after a `focus()` that
-  came first, and when a new source or `reload` replaces the page that had the keyboard.
+  came first, and when a new source or `reload` replaces the page that had the keyboard. The frame has
+  `allowfullscreen` and `allow="clipboard-write *"`, without which the browser refuses a page's full-screen control and
+  "Copy" button (`click-browser.test.mjs`). Both need the user's press in the page; reading the clipboard is not given.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source

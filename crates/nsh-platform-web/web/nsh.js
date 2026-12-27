@@ -4829,6 +4829,12 @@ class Player {
       el = document.createElement("div");
       const frame = document.createElement("iframe");
       frame.className = "nsh-fill";
+      // A browser keeps both from a frame unless the page around it gives
+      // them. Either still needs the user's press in the page, and reading
+      // the clipboard stays refused. `*`: a site that redirects to another
+      // origin, or links to one, keeps the right.
+      frame.allowFullscreen = true;
+      frame.allow = "clipboard-write *";
       el.append(frame);
       el._frameEl = frame;
       frame.addEventListener("load", () => this.webLoaded(el));
