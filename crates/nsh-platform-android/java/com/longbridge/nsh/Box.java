@@ -217,6 +217,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         return true;
     }
 
+    /** Not where an element around it says it ({@link Mounter#saidAround}). */
+    @Override
+    public boolean isImportantForAccessibility() {
+        return super.isImportantForAccessibility() && !mounter.saidAround(this);
+    }
+
     /** An animated frame's report goes no further ({@link Mounter#animating}). */
     @Override
     public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) {
@@ -242,6 +248,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * a scroll view to its end before it goes on to what is beside it, so it reached none but the last rows.
      */
     boolean rowsLayer;
+
+    /** {@link A11y#saysSteps} of its properties: services hear what is in it from it ({@link Mounter#saidAround}). */
+    boolean saysSteps;
 
     /** It is dragged sideways where the system would go back (a slider's thumb at the edge of the screen). */
     private boolean keepsEdgeSwipe;

@@ -74,7 +74,8 @@ holding a JS function (`HostInput::callback`) asked once per drag with `Callback
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
 sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
-also steps the scroll view or list near whose edge the pointer is.
+also steps the scroll view or list near whose edge the pointer is. While a drag goes on, the core binds Escape in its
+window with every combination of modifiers, over the app's, the views' and the overlays' bindings.
 
 ## WebView downloads
 
@@ -242,12 +243,19 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   when no scroll view (nor a multiline field on Windows / GPUI, nor a hosted widget scrolling itself on Linux / macOS)
   is nearer or is the listener itself, and, when its `panActivation` names one axis (`PanActivation::axis`), the
   wheel goes along that axis or Ctrl is held (`input::wheel_along`); otherwise the scroll views around it take it. A listening scroll view, or a listener around one, only observes. One scroll
-  stays where it went, as a scroll view's does (`input::WheelLatch`, every backend's `wheel_event`): a view that took
-  it keeps the rest of it wherever the pointer goes, a trackpad gesture from its first move through the system's
-  momentum (macOS, GPUI), steps while they keep coming (`WHEEL_LATCH`; mouse notches along their axis, a touchpad's
-  whichever way they turn; Linux until the touchpad scroll stops); and a scroll a scroll view has started is not
-  taken over by a listener that comes under the pointer meanwhile, which only observes it. There is no
-  `preventDefault`: events reach JS after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
+  stays where it went, as a scroll view's does (`input::WheelLatch`, every backend's `wheel_event`): the view that
+  hears its first move, whether it takes the scroll or observes it, hears the rest of it whatever moves under the
+  pointer (rows of the list it scrolls), a trackpad gesture through the system's momentum (macOS, GPUI), steps while
+  they keep coming (`WHEEL_LATCH`; mouse notches along their axis, a touchpad's whichever way they turn; Linux until
+  the touchpad scroll stops). On macOS, Windows and Linux, and within a GPUI surface, a mouse notch at least 10 points
+  from the first starts a new scroll under the pointer. Call `WheelLatch::retarget` before routing the notch and
+  release the scroll view latch too. Smaller movements keep the target. Touchpad gestures including momentum and
+  precise steps keep it wherever the pointer goes, as do consecutive notches on the web. A scroll a scroll view has
+  started is not taken over by a listener that comes under the pointer meanwhile, which observes it only if no view
+  heard it before. Steps nothing scrolls by go to the listener under the pointer, one by one, until one takes them. A
+  view that leaves the tree hears no more of the scroll, though a removal animation still shows it
+  (`WheelLatch::removed`), and the next one found observes the rest. There is no `preventDefault`: events reach JS
+  after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
   `scroll_event`, macOS `scroll_event` (momentum included; a gesture going on still ends), Windows `input::wheel`
   (`WM_MOUSEWHEEL` notches as lines of 16 points), GPUI `events.rs` (GPUI's `ScrollDelta` unit), the web `nsh.js`
   `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height), Android `Mounter.wheel` (a mouse's `ACTION_SCROLL`
