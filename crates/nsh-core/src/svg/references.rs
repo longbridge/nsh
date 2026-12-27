@@ -270,6 +270,8 @@ pub(super) struct References<'a, 'input> {
     ids: Vec<Id<'a>>,
     /// The ids by name, once a reference needs them.
     names: HashMap<&'a str, Named>,
+    /// Whether an id was looked up that no element has.
+    missed: bool,
     /// The resources that have an id, in document order.
     pub(super) resources: Vec<Resource<'a, 'input>>,
     has_markers: bool,
@@ -304,6 +306,7 @@ impl<'a, 'input> References<'a, 'input> {
             doc,
             ids: Vec::new(),
             names: HashMap::new(),
+            missed: false,
             resources: Vec::new(),
             has_markers: false,
             has_styles: false,
@@ -387,12 +390,14 @@ impl<'a, 'input> References<'a, 'input> {
 
     #[inline(never)]
     fn look_up(&mut self, id: &str) -> Named {
-        // A small document takes less time without the table.
-        if self.ids.len() <= 8 {
+        // A small document takes less time without the table, unless it looks
+        // for missing ids, which are not in `latest`: each is compared with all.
+        if self.ids.len() <= 8 && !self.missed {
             let mut named = Named::default();
             for (of, place) in self.ids.iter().zip(1..).filter(|(of, _)| of.id == id) {
                 named.add(of, place);
             }
+            self.missed = named.first.max(named.last) == 0;
             return named;
         }
         if self.names.is_empty() {
@@ -914,11 +919,11 @@ mod tests {
     fn svg_references_read_ids_as_usvg_does() {
         // A `<use>` takes the first element with the `id`, whatever it is, and
         // does not read an `xml:id`; a property takes the last one of either.
-        // With more ids, they are found in a table.
-        for others in [0, 20] {
+        // With more ids, or after a missing one, they are found in a table.
+        for (others, missing) in [(0, ""), (0, r##"<use href="#none"/>"##), (20, "")] {
             let others: String = (0..others).map(|n| format!(r#"<g id="o{n}"/>"#)).collect();
             let body = format!(
-                r##"<mask id="a" xml:id="b"/><g xml:id="a"/>{others}<use href="#a"/><use href="#b"/><path mask="url(#a)"/>"##
+                r##"<mask id="a" xml:id="b"/><g xml:id="a"/>{others}{missing}<use href="#a"/><use href="#b"/><path mask="url(#a)"/>"##
             );
             read(&body, |references| {
                 let doc = references.doc;
@@ -934,7 +939,8 @@ mod tests {
                         _ => None,
                     }
                 });
-                assert_eq!(names.collect::<Vec<_>>(), [Some("mask"), None]);
+                let names: Vec<_> = names.collect();
+                assert!(names.ends_with(&[Some("mask"), None]), "{names:?}");
                 assert!(references.links.is_empty());
             });
         }
