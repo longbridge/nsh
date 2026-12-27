@@ -66,6 +66,9 @@ struct Mouse {
     spent: Cell<Option<Instant>>,
     /// The rows Shift + wheel scrolls once the list says where it is.
     ahead: Cell<f32>,
+    /// The row Shift + wheel last scrolled to the top, and when: the list
+    /// says it is there only later.
+    aim: Cell<Option<(f32, Instant)>>,
     /// The pointer is a mouse's (or a pen's), not a finger.
     present: Signal<bool>,
     shift: Signal<bool>,
@@ -74,6 +77,9 @@ struct Mouse {
 /// The rows a notch scrolls where the event counts notches, not the lines
 /// the user set for one (Windows).
 const NOTCH_ROWS: f32 = 3.0;
+
+/// How long a list may take to say that it scrolled.
+const SCROLL_LAG: Duration = Duration::from_millis(100);
 
 /// How long the wheel rests between two gestures.
 const WHEEL_REST: Duration = Duration::from_millis(150);
@@ -244,6 +250,11 @@ impl Mouse {
         // macOS turns the notch before the event says so.
         let by = if l.y == 0.0 { l.x } else { l.y };
         let rows = by * if os() == Os::Windows { 1.0 } else { NOTCH_ROWS };
+        if let Some((aim, at)) = self.aim.get()
+            && now().saturating_duration_since(at) < SCROLL_LAG
+        {
+            return self.scroll_to_row(aim + rows);
+        }
         let waiting = self.ahead.replace(self.ahead.get() + rows);
         if waiting != 0.0 {
             return;
@@ -253,19 +264,25 @@ impl Mouse {
             let at = at.await;
             let rows = mouse.ahead.take();
             if let Some(at) = at {
-                // By row: a row on the screen is not `lh` high to the last
-                // fraction of a pixel.
-                let to = (at.index as f32 + rows).max(0.0);
-                let last = mouse.term.emu.borrow().line_count().saturating_sub(1);
-                let into = at.offset + mouse.lh.get_untracked() * to.fract();
-                mouse.term.list.scroll_to_index(
-                    (to as u32).min(last as u32),
-                    Percentage(0.0),
-                    -into,
-                    false,
-                );
+                let into = at.offset.0 / mouse.lh.get_untracked().0;
+                mouse.scroll_to_row(at.index as f32 + into + rows);
             }
         });
+    }
+
+    /// Puts row `row` at the top, or the view at its end. By row: one on
+    /// the screen is not `lh` high to the last fraction of a pixel.
+    fn scroll_to_row(&self, row: f32) {
+        let (lh, list) = (self.lh.get_untracked(), self.term.list);
+        let shown = self.term.rows_frame.get_untracked().size.height.0 / lh.0;
+        let end = (self.term.emu.borrow().line_count() as f32 - shown).max(0.0);
+        let row = row.clamp(0.0, end);
+        self.aim.set(Some((row, now())));
+        if row == end {
+            list.scroll_to_end(false);
+        } else {
+            list.scroll_to_index(row as u32, Percentage(0.0), -(lh * row.fract()), false);
+        }
     }
 
     /// At most one report for an event, whatever a platform counts for a
@@ -320,6 +337,7 @@ pub(super) fn layer(term: Term, cell_width: Memo<Points>, lh: Memo<Points>) -> i
         rest: Cell::default(),
         spent: Cell::default(),
         ahead: Cell::default(),
+        aim: Cell::default(),
         present,
         shift,
     });
