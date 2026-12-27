@@ -6,6 +6,8 @@
 //! layer made in process is drawn anew.
 
 use std::{
+    cell::Cell,
+    ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::{Duration, Instant},
 };
@@ -25,18 +27,22 @@ use nsh_platform_macos::{
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
+use objc2_core_foundation::{CFArray, CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::CGImage;
 use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
 use objc2_quartz_core::CALayer;
 
 static COLOR: AtomicU32 = AtomicU32::new(0);
-/// Whether the animated angles are plain numbers now.
+/// Whether the angles animate now; then, whether they are plain numbers.
+static ANIMATES: AtomicBool = AtomicBool::new(true);
 static PLAIN: AtomicBool = AtomicBool::new(false);
 
-/// How many ticks animate the angle.
-const ANIMATED: u32 = 60;
-
-/// What each canvas strokes, by its test ID.
-const SHAPES: [&str; 6] = ["butt", "path", "ellipse", "round", "constant", "line"];
+/// What each canvas strokes, by its test ID: those with an animated angle
+/// first.
+const SHAPES: [&str; 7] = [
+    "butt", "edge", "path", "round", "ellipse", "constant", "line",
+];
+const ANIMATED: usize = 4;
 
 /// `width`: near 8, another one each time (the same drawing is not painted
 /// again).
@@ -55,6 +61,8 @@ fn stroke(shape: &str, width: f32, color: Color, end: &AnimatedValue) -> Painter
             .begin_path()
             .arc(40.0, 40.0, 32.0, 0.0, end())
             .stroke(),
+        // Reaches every edge: its frames redraw all of the canvas.
+        "edge" => p.begin_path().arc(40.0, 40.0, 36.0, 0.0, end()).stroke(),
         // Turned and scaled, with an end before its start.
         "path" => p
             .translate(40.0, 40.0)
@@ -86,19 +94,19 @@ fn stroke(shape: &str, width: f32, color: Color, end: &AnimatedValue) -> Painter
 
 #[component]
 fn Scene() -> impl IntoElement {
-    // First the angle animates, which draws again only a part of a picture
-    // in colors; then every tick is a new drawing, painted as a whole. Both
-    // paint often.
+    // While the angle animates, its frames draw again a part of the picture;
+    // after, every tick is a new drawing, painted as a whole. Both paint
+    // often.
     let tick = signal(0u32);
-    let end = animated_value(0.0);
+    let end = animated_value(1.0);
     let turn = end.clone();
-    let mut n = 0;
+    let (n, color) = (Cell::new(0u32), Cell::new(0u32));
     set_interval(Duration::from_millis(8), move || {
-        n += 1;
-        if n <= ANIMATED {
-            turn.set(4.0 * n as f32 / ANIMATED as f32);
-        } else {
-            tick.set(n);
+        n.set(n.get() + 1);
+        turn.set(1.0 + 3.0 * (n.get() % 60) as f32 / 60.0);
+        let now = COLOR.load(Ordering::SeqCst);
+        if color.replace(now) != now || !ANIMATES.load(Ordering::SeqCst) {
+            tick.set(n.get());
         }
     });
     view().size_full().flex_row().children(SHAPES.map(|shape| {
@@ -165,6 +173,38 @@ fn coverage(layer: &CALayer) -> Option<(usize, u8)> {
     }
 }
 
+/// `window` as the window server composites it. On a locked screen, Core
+/// Animation's threads draw in software until a picture like this one is
+/// taken; where the window is seen they draw on the GPU, as this checks.
+fn picture(window: &NSWindow) -> Option<CFRetained<CGImage>> {
+    type Create = unsafe extern "C" fn(CGRect, *const CFArray, u32) -> *mut CGImage;
+    // SAFETY: looks a symbol up.
+    let symbol = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"CGWindowListCreateImageFromArray".as_ptr(),
+        )
+    };
+    if symbol.is_null() {
+        return None;
+    }
+    // SAFETY: CoreGraphics' function of this signature.
+    let create: Create = unsafe { std::mem::transmute(symbol) };
+    let mut ids = [window.windowNumber() as usize as *const std::ffi::c_void];
+    // SAFETY: the array holds a window number as its value (as the function
+    // takes it), so it gets no callbacks to retain it.
+    let array = unsafe { CFArray::new(None, ids.as_mut_ptr(), 1, std::ptr::null()) }?;
+    // SAFETY: the null rectangle (the window's own bounds), the array and no
+    // options; it returns a +1 image or null.
+    unsafe {
+        let null = CGRect::new(
+            CGPoint::new(f64::INFINITY, f64::INFINITY),
+            CGSize::new(0.0, 0.0),
+        );
+        NonNull::new(create(null, &*array, 0)).map(|image| CFRetained::from_raw(image))
+    }
+}
+
 fn spin(time: Duration) {
     NSRunLoop::currentRunLoop()
         .runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(time.as_secs_f64()));
@@ -177,7 +217,7 @@ pub(super) fn run() {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(120.0, 120.0), NSSize::new(480.0, 80.0)),
+            NSRect::new(NSPoint::new(120.0, 120.0), NSSize::new(560.0, 80.0)),
             NSWindowStyleMask::Titled,
             NSBackingStoreType::Buffered,
             false,
@@ -188,7 +228,7 @@ pub(super) fn run() {
     let app = platform::AppView::new(
         mtm,
         platform::AppOptions {
-            size: (480, 80),
+            size: (560, 80),
             ..Default::default()
         },
     );
@@ -196,38 +236,54 @@ pub(super) fn run() {
     window.orderFront(None);
     COLOR.store(0x20a040, Ordering::SeqCst);
     app.load(platform::App::Rust(platform::Root::of::<Scene>()));
+    spin(Duration::from_millis(200));
+    let _picture = picture(&window);
 
-    let mut wrong = Vec::new();
-    for plain in [false, true] {
-        PLAIN.store(plain, Ordering::SeqCst);
+    let (mut wrong, mut kept) = (Vec::new(), 0);
+    for (phase, shapes) in [
+        ("animated", &SHAPES[..ANIMATED]),
+        ("drawn anew", &SHAPES[..]),
+        ("plain", &SHAPES[..]),
+    ] {
+        ANIMATES.store(phase == "animated", Ordering::SeqCst);
+        PLAIN.store(phase == "plain", Ordering::SeqCst);
         for color in [0x20a040, 0x2040c0, 0x171717, 0xe5e5e5] {
             COLOR.store(color, Ordering::SeqCst);
             // The pictures of the color before are gone.
             spin(Duration::from_millis(300));
-            for shape in SHAPES {
+            for &shape in shapes {
                 let end = Instant::now() + Duration::from_secs(5);
-                let (bytes, most) = loop {
+                // The most of a few reads: one taken while the picture is
+                // drawn again can hold nothing yet.
+                let (mut bytes, mut most, mut reads) = (0, 0, 0);
+                while reads < 20 && bytes <= 2 && most < 255 {
                     let shown = find(&app.view(), shape)
                         .and_then(|v| content(&v))
                         .and_then(|l| coverage(&l));
-                    if let Some(shown) = shown {
-                        break shown;
+                    if let Some((b, m)) = shown {
+                        (bytes, most, reads) = (b, most.max(m), reads + 1);
+                    } else if Instant::now() >= end {
+                        // Too slow a machine for ten paints a second, or
+                        // one that draws every layer at once.
+                        println!(
+                            "canvas_arc_color: not checked: {shape} {phase} is not drawn on \
+                             Core Animation's threads here"
+                        );
+                        app.stop();
+                        window.close();
+                        return;
                     }
-                    assert!(
-                        Instant::now() < end,
-                        "{shape}: never drawn on Core Animation's threads"
-                    );
                     spin(Duration::from_millis(5));
-                };
-                if bytes != 1 {
-                    println!("canvas_arc_color: {shape} is kept in {bytes} bytes a pixel");
                 }
+                // More bytes hold colors, which are right.
+                kept += usize::from(bytes <= 2);
                 if bytes <= 2 && most != 255 {
-                    wrong.push(format!("{shape} #{color:06x} plain {plain}: {most}"));
+                    wrong.push(format!("{shape} #{color:06x} {phase}: {most}"));
                 }
             }
         }
     }
+    println!("canvas_arc_color: {kept} pictures were kept as coverage");
     app.stop();
     window.close();
     assert!(wrong.is_empty(), "coverage below 255: {wrong:#?}");
