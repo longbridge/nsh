@@ -4064,6 +4064,8 @@ mod canvas_draw;
 
 mod drag;
 
+mod drag_escape;
+
 mod ui_scale;
 
 // Structural variants share positions without changing immediate restyling.
