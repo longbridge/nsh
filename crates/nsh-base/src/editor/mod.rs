@@ -824,16 +824,10 @@ impl EditorApi {
     }
 
     /// Answers inline completion request `id` with `text`, shown at the
-    /// caret. Tab inserts the remaining text. A move or an edit clears
-    /// the suggestion. Stale answers are dropped.
+    /// caret. Mod+Right inserts one word, Tab the rest. Escape, a move
+    /// or an edit clears the suggestion. Stale answers are dropped.
     pub fn present_inline_completion(&self, id: u32, text: String) {
         self.ed().present_inline_completion(id, text);
-    }
-
-    /// Inserts the next word of the inline completion as one undo step
-    /// and leaves the rest visible. Does nothing when none is shown.
-    pub fn accept_inline_completion_word(&self) {
-        self.ed().accept_inline_completion(true);
     }
 
     /// Clears the inline completion.

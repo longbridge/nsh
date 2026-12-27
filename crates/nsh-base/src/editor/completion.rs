@@ -31,9 +31,9 @@
 //! and Escape or an edit outside them ends the walk. Other items go in as
 //! their text is.
 //!
-//! Tab takes the whole inline completion. `acceptInlineCompletionWord`
-//! takes one word by the editor's word movement rules, leaving the rest
-//! at the new caret without another request.
+//! Tab takes the whole inline completion. Mod+Right takes one word by
+//! the editor's word movement rules, leaving the rest at the new caret
+//! without another request.
 
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
@@ -815,6 +815,10 @@ impl Ed {
             }
             let e = ed.clone();
             on_key_with("tab", always(), move |_| e.accept_inline_completion(false));
+            let e = ed.clone();
+            on_key_with("mod+right", always(), move |_| {
+                e.accept_inline_completion(true)
+            });
             let e = ed.clone();
             on_key_with("escape", always(), move |_| e.hide_inline_completion());
         });
@@ -1676,8 +1680,8 @@ impl Ed {
         }
     }
 
-    /// Inserts one word or, on Tab, the whole remaining suggestion.
-    pub(crate) fn accept_inline_completion(&self, word: bool) {
+    /// Mod+Right inserts one word, Tab the whole remaining suggestion.
+    fn accept_inline_completion(&self, word: bool) {
         if self.read_only() {
             self.hide_inline_completion();
             self.end_snippet();

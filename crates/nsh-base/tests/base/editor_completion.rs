@@ -2,7 +2,7 @@
 //! as a list that filters as typing goes on; the keys move in it, accept
 //! and close it; a trigger character asks with an empty query; stale
 //! answers are dropped; and a pause in typing asks for an inline
-//! completion, which Tab inserts.
+//! completion, which Tab inserts in full or Mod+Right one word at a time.
 
 use std::{
     sync::{
@@ -317,10 +317,6 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         a.present_inline_completion(last_inline_id.get_untracked(), String::new())
                     }),
                 ))
-                .child(button(
-                    "accept-word",
-                    Box::new(EditorApi::accept_inline_completion_word),
-                ))
                 .child(
                     view()
                         .test_id("ro-answer")
@@ -359,7 +355,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
 
 /// The harness of `props` on a Linux desktop's headless surface, shown.
 fn start(props: HarnessProps) -> Headless {
-    start_on(props, nsh_engine::Clock::system())
+    start_on(props, Os::Linux, nsh_engine::Clock::system())
 }
 
 /// Like [`start`], on a paused manual clock so typing-pause timers advance only
@@ -367,13 +363,14 @@ fn start(props: HarnessProps) -> Headless {
 fn start_paused(props: HarnessProps) -> Headless {
     let mut app = start_on(
         props,
+        Os::Linux,
         nsh_engine::Clock::manual(std::time::SystemTime::now()),
     );
     app.pause_clock().unwrap();
     app
 }
 
-fn start_on(props: HarnessProps, clock: nsh_engine::Clock) -> Headless {
+fn start_on(props: HarnessProps, os: Os, clock: nsh_engine::Clock) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
         clock,
@@ -381,7 +378,7 @@ fn start_on(props: HarnessProps, clock: nsh_engine::Clock) -> Headless {
             props.clone()
         }))
     };
-    config.environment.os = Os::Linux;
+    config.environment.os = os;
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("text:Requests 0").unwrap();
@@ -1077,14 +1074,14 @@ fn inline_words_stay_at_the_caret_until_tab_and_undo_separately() {
     });
     typed(&mut app, "x");
     app.run_for(Duration::from_millis(100)).unwrap();
-    app.press("id:accept-word").unwrap();
+    app.press_key("ctrl+right").unwrap();
     see(&mut app, &value("x 你好"));
     see(&mut app, "Selected 0:4");
     see(&mut app, ".cafe\u{301}.name");
     // Late answers for the old caret neither replace nor clear the rest.
     app.press("id:answer-inline").unwrap();
     app.press("id:answer-empty-inline").unwrap();
-    app.press("id:accept-word").unwrap();
+    app.press_key("ctrl+right").unwrap();
     see(&mut app, &value("x 你好.cafe\u{301}"));
     see(&mut app, "Selected 0:10");
     see(&mut app, ".name");
@@ -1107,33 +1104,47 @@ fn inline_words_follow_word_movement_over_a_line_break_and_an_emoji() {
     });
     typed(&mut app, "x");
     see(&mut app, "👍🏽 tail");
-    app.press("id:accept-word").unwrap();
+    app.press_key("ctrl+right").unwrap();
     see(&mut app, &value("x\n  👍🏽"));
     see(&mut app, "Selected 1:6");
-    app.press("id:accept-word").unwrap();
+    app.press_key("ctrl+right").unwrap();
     see(&mut app, &value("x\n  👍🏽 tail"));
     gone(&mut app, "tail");
 }
 
 #[test]
-fn accepting_a_word_acts_only_on_a_visible_inline_completion() {
-    let mut app = start(HarnessProps {
-        answer: false,
-        ..props("")
-    });
-    typed(&mut app, "p");
-    see(&mut app, "Inline 1 at 1");
-    app.press("id:accept-word").unwrap();
-    app.press("id:answer-inline").unwrap();
-    see(&mut app, "ln!()");
-    app.press("id:accept-word").unwrap();
-    see(&mut app, "!()");
-    app.press_key("escape").unwrap();
-    gone(&mut app, "!()");
-    app.press("id:accept-word").unwrap();
-    typed(&mut app, "x");
-    // The old list request must not swallow the next word's request.
-    see(&mut app, "Request 2 [plnx] typing at 4 from 0");
+fn mod_right_takes_a_word_only_while_an_inline_completion_is_visible() {
+    for (os, key, after_move) in [
+        (Os::Linux, "ctrl+right", "Selected 0:4"),
+        (Os::Windows, "ctrl+right", "Selected 0:4"),
+        (Os::MacOs, "cmd+right", "Selected 0:6"),
+    ] {
+        let mut app = start_on(
+            HarnessProps {
+                answer: false,
+                ..props("")
+            },
+            os,
+            nsh_engine::Clock::system(),
+        );
+        typed(&mut app, "p");
+        see(&mut app, "Inline 1 at 1");
+        app.press("id:answer-inline").unwrap();
+        see(&mut app, "ln!()");
+        app.press_key(key).unwrap();
+        see(&mut app, &value("pln"));
+        see(&mut app, "!()");
+        app.press_key("escape").unwrap();
+        gone(&mut app, "!()");
+        typed(&mut app, "x");
+        // The old list request must not swallow the next word's request.
+        see(&mut app, "Request 2 [plnx] typing at 4 from 0");
+        typed(&mut app, " y");
+        app.press_key("home").unwrap();
+        // With no suggestion, move to the word's end or, on macOS, the line's end.
+        app.press_key(key).unwrap();
+        see(&mut app, after_move);
+    }
 }
 
 #[test]

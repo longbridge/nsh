@@ -4963,7 +4963,7 @@ type label:Complete (
 expect Inlined: 1
 expect value.name
 # Only the first word enters the document. The rest stays at the caret.
-tap id:accept-word
+key mod+right
 expect Completed: use io; println.private(value)
 expect .name
 # The escaped comma and pipe are part of the first snippet choice.

@@ -205,6 +205,7 @@ elsewhere (`keymap`'s keystrokes).
 |---|---|---|
 | Arrows, with Shift to select | Arrows, with Shift to select | Move by character and row |
 | `alt+left` / `alt+right` | `ctrl+left` / `ctrl+right` | Move by word |
+| `cmd+right` | `ctrl+right` | Accept the next word while an inline suggestion is visible |
 | `cmd+left` / `cmd+right`, `home` / `end`, `ctrl+a` / `ctrl+e` | `home` / `end` | The line's first non-blank character (then its start) / the line's end |
 | `cmd+up` / `cmd+down` | `ctrl+home` / `ctrl+end` | The start / end of the text |
 | `pageup` / `pagedown` | `pageup` / `pagedown` | Up / down a page |
@@ -711,12 +712,12 @@ it near the bottom of the window):
 
 A pause in typing (`inlineCompletionDelay`, 300 ms by default) with no list showing asks for an inline completion:
 `onInlineCompletionRequest({ id, offset, position })`. `presentInlineCompletion(id, text)` shows `text` at the caret in
-a muted color. Tab inserts the suggestion. Escape, editing the text or moving the caret clears it.
+a muted color. While the suggestion is visible, press Ctrl+Right (Cmd+Right on macOS) to insert the next word,
+Tab to insert the whole suggestion or Escape to dismiss it. Editing the text or moving the caret also clears it.
 
-To accept one word at a time, [bind a shortcut](../modules/nsh.md#keymap) to `editor.acceptInlineCompletionWord()`. It uses the
-same word boundaries as `moveWordRight`, including any leading spaces. For `request.user.name`, two calls insert
-`request` and then `.user`. The editor still shows `.name` at the caret. Press Tab to insert it or Escape to
-dismiss it. Each insertion is one undo step.
+For example, with `request.user.name`, pressing the word shortcut twice inserts `request` and then `.user`.
+The editor still shows `.name` at the caret. Each press is one undo step. The editor uses the same word
+boundaries as `moveWordRight` and includes any leading spaces.
 
 ```tsx
 let editor!: EditorRef;
@@ -927,7 +928,6 @@ last one called wins, and `setScrollOffset` drops a waiting one.
 | `presentCompletions(id, items, incomplete?)` | Answers completion request `id`: the list shows `items`, filtered by what has been typed since; with `incomplete`, typing on asks again. No items close the list. |
 | `hideCompletions()` | Closes the completion list. |
 | `presentInlineCompletion(id, text)`, `hideInlineCompletion()` | Answers inline completion request `id` with `text`, shown at the caret; clears it. |
-| `acceptInlineCompletionWord()` | Inserts the next word of the inline completion and keeps the rest visible. Does nothing if no suggestion is showing. |
 | `presentDefinitionLink(id, range)`, `hideDefinitionLink()` | Answers definition request `id` (trigger `"hover"`): `range` is underlined as a link ([Go to definition](#go-to-definition-and-code-actions)); hides it. |
 
 ```tsx
