@@ -61,7 +61,10 @@ use nsh_core::{
         loader::{Context, Get, Priority, Ticket, Transport, loader},
     },
 };
-use nsh_platform_apple::image_source::{self, source_size};
+use nsh_platform_apple::{
+    http_store,
+    image_source::{self, source_size},
+};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
     rc::{Retained, Weak},
@@ -77,9 +80,9 @@ use objc2_core_graphics::{
     CGImageComponentInfo, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{
-    NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSObject, NSObjectProtocol, NSString,
-    NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
-    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSCachedURLResponse, NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSObject,
+    NSObjectProtocol, NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse,
+    NSURLSession, NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use objc2_image_io::{
@@ -250,6 +253,17 @@ define_class!(
     }
 
     unsafe impl NSURLSessionDataDelegate for ImageDownload {
+        #[unsafe(method(URLSession:dataTask:willCacheResponse:completionHandler:))]
+        fn will_cache_response(
+            &self,
+            session: &NSURLSession,
+            task: &NSURLSessionDataTask,
+            proposed: &NSCachedURLResponse,
+            completion: &block2::DynBlock<dyn Fn(*mut NSCachedURLResponse)>,
+        ) {
+            http_store::store_image(session, task, proposed, completion);
+        }
+
         #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
         fn did_receive_response(
             &self,

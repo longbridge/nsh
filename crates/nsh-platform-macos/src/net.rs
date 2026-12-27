@@ -157,7 +157,7 @@ impl Sessions {
     fn new(app: Option<&EmbeddedApp>) -> Self {
         static SESSIONS: AtomicU32 = AtomicU32::new(0);
         let configuration = http_store::configuration(app);
-        let memory_only = Arc::new(MemoryOnly::new(&configuration));
+        let memory_only = MemoryOnly::of(app, &configuration);
         let session = |follow| {
             let number = SESSIONS.fetch_add(1, Ordering::Relaxed);
             let delegate = Delegate::new(number, follow, memory_only.clone());
@@ -719,7 +719,7 @@ mod tests {
     /// What a response is known to be allowed when its head arrives.
     #[test]
     fn credentials_settle_how_much_of_a_response_is_stored() {
-        let stores = MemoryOnly::new(&http_store::configuration(None));
+        let stores = MemoryOnly::of(None, &http_store::configuration(None));
         let header = |name: &str| [(name.to_owned(), "x".to_owned())];
         let url = NSURL::URLWithString(&NSString::from_str("https://settle.example/")).unwrap();
         let task = NSURLSession::sharedSession().dataTaskWithURL(&url);
@@ -815,15 +815,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The memory of a cache takes the responses that are not to be on the
-    /// disk: large ones, and many.
+    /// Images of the process's own app download in the system's shared
+    /// session, whose cache its `fetch` uses.
+    #[test]
+    fn an_image_does_not_put_an_answer_to_a_signed_in_user_on_the_disk() {
+        let server = Server::start();
+        let app = network();
+        let token: &[_] = &[("Authorization", "Bearer secret-token")];
+        let images = crate::image::transport(NSURLSession::sharedSession);
+        let image = |path: &str| {
+            let image = images.get(Get {
+                url: &format!("{}{path}", server.url),
+                headers: &[],
+                cached: false,
+                access: &nsh_engine::Access::all(),
+                cancelled: &AtomicBool::new(false),
+                progress: &mut |_, _| {},
+            });
+            image.unwrap().body
+        };
+        let own = format!("/cached/size/3000/image-{}", std::process::id());
+        let body = server.get(&*app, &own, token, true);
+        std::thread::sleep(Duration::from_millis(500));
+        let sent = server.count();
+        assert_eq!(&image(&own)[..], body.as_bytes());
+        assert_eq!(server.count(), sent, "sent again");
+        let public = format!("/cached/size/3000/public-{}", std::process::id());
+        image(&public);
+        let caches = std::env::home_dir().unwrap().join("Library/Caches");
+        let cache = caches.join(std::env::current_exe().unwrap().file_name().unwrap());
+        written(&cache, &public);
+        assert!(!on_disk(&cache, &own), "on the disk");
+    }
+
+    /// The memory of a cache takes the responses that are not to be in its
+    /// files: large ones, and many.
     #[test]
     fn large_responses_to_a_signed_in_user_are_cached_too() {
         let server = Server::start();
         let dir = std::env::temp_dir().join(format!("nsh-http-large-{}", std::process::id()));
         let app = embedded("com.example.large", CacheLocation::Dir(dir.clone()));
         let token: &[_] = &[("Authorization", "Bearer secret-token")];
-        let many = (0..40).map(|n| format!("/cached/size/20000/{n}"));
+        let many = (0..40).map(|n| format!("/cached/size/300000/{n}"));
         let paths: Vec<_> = many.chain(["/cached/size/900000/0".to_owned()]).collect();
         for path in &paths {
             server.get(&*app, path, token, true);
@@ -837,9 +870,9 @@ mod tests {
         assert_eq!(server.count(), sent, "sent again");
         // By the time the last one is written, the others would be.
         let cache = dir.join("com.example.large/http");
-        server.get(&*app, "/cached/last", &[], true);
-        written(&cache, "/cached/last");
-        assert!(!on_disk(&cache, "/cached/size/"), "on the disk");
+        server.get(&*app, "/cached/size/2000/last", &[], true);
+        written(&cache, "/cached/size/2000/last");
+        assert!(!on_disk(&cache, "/cached/size/300000/"), "on the disk");
         // A larger answer takes the place of the one before.
         let path = &paths[0];
         let old = server.get(&*app, path, token, true).len();
@@ -852,5 +885,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(server.get(&*app, path, token, true).len(), new);
         let _ = std::fs::remove_dir_all(dir);
+        // An app that caches nothing on the disk has them, too.
+        let app = embedded("com.example.no-disk", CacheLocation::Off);
+        server.grow.store(0, Ordering::Relaxed);
+        server.get(&*app, path, token, true);
+        std::thread::sleep(Duration::from_millis(500));
+        let sent = server.count();
+        assert_eq!(server.get(&*app, path, token, true).len(), old);
+        assert_eq!(server.count(), sent, "sent again");
     }
 }

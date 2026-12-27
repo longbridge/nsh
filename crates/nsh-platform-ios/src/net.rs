@@ -158,7 +158,7 @@ impl Sessions {
     fn new(app: Option<&EmbeddedApp>) -> Self {
         static SESSIONS: AtomicU32 = AtomicU32::new(0);
         let configuration = http_store::configuration(app);
-        let memory_only = Arc::new(MemoryOnly::new(&configuration));
+        let memory_only = MemoryOnly::of(app, &configuration);
         let session = |follow| {
             let number = SESSIONS.fetch_add(1, Ordering::Relaxed);
             let delegate = Delegate::new(number, follow, memory_only.clone());

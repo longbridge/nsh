@@ -590,7 +590,8 @@ NSH draws (`src/layers.rs`).
   `<root>/<app id>/http` (in memory only with `CacheLocation::Off`). An embedded Rust root is the host's own code and
   uses the host's. The app's images download in its session, too (`Network::image_transport` on macOS,
   `ImageLoader::download_with` on iOS). `MemoryOnly` keeps what `fetch` gets with credentials, or with
-  a cookie, off the disk in both; NSH's own image cache follows the server's caching headers alone. Hosts that want one
+  a cookie, out of the cache's files in both: its body is in a mapped file without a name (`unnamed_files.rs`), which
+  goes with the process; NSH's own image cache follows the server's caching headers alone. Hosts that want one
   login pass a token over `nsh/host`.
 - **Caches.** An app's caches (the images it downloads, `nsh_core::image::DiskCache`, and the above) live in
   `<root>/<app id>/<kind>`, which the engine opens from `EngineConfig::cache` (`nsh_engine::CacheOptions`: a
