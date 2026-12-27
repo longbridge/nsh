@@ -1643,12 +1643,12 @@ where
         // A column laid out without a width (a root) also settles it first
         // where an item takes its width from the height it is flexed to: the
         // column is as wide as the item is before flexing
-        // (`View::ratio_cross_size`).
+        // (`View::ratio_size`).
         let follows = vertical
             && inputs.run_mode == RunMode::PerformLayout
             && view
                 .child_ids(node)
-                .any(|child| view.ratio_container(child).is_some());
+                .any(|child| view.ratio_side(child) == Some(RequestedAxis::Horizontal));
         let settles = image || follows;
         if reads_width || settles || (vertical && space.is_some()) {
             let width = LayoutInput {
@@ -2355,7 +2355,7 @@ where
             {
                 reads = true;
                 if n.context.as_deref().is_some_and(self.tree.replaced)
-                    || row && self.ratio_container(child).is_some()
+                    || row && self.ratio_side(child) == Some(RequestedAxis::Vertical)
                 {
                     return (true, true);
                 }
@@ -2364,9 +2364,11 @@ where
         (reads, false)
     }
 
-    /// The flex container `node` is an item of, where the item's
-    /// `aspectRatio` gives its cross size: `width` and `height` do not.
-    fn ratio_container(&self, node: NodeId) -> Option<&Style> {
+    /// The side of `node`, a flex item, that its `aspectRatio` gives from
+    /// the other, where its container asks the item for it
+    /// ([`Self::ratio_size`]): the cross size, when `width` and `height` do
+    /// not give it, or the main size ([`ratio_follows`]).
+    fn ratio_side(&self, node: NodeId) -> Option<RequestedAxis> {
         let style = &self.node(node).style;
         style.aspect_ratio.filter(|r| *r > 0.0)?;
         if style.display == Display::None
@@ -2376,29 +2378,45 @@ where
             return None;
         }
         let parent = &self.node(self.tree.layout_parent(node)?).style;
-        let cross = if is_row(parent.flex_direction) {
+        if parent.display != Display::Flex {
+            return None;
+        }
+        let row = is_row(parent.flex_direction);
+        let cross = if row {
             style.size.height
         } else {
             style.size.width
         };
-        (parent.display == Display::Flex && cross.is_auto() && flexing_sets_ratio(style, parent))
-            .then_some(parent)
+        let height = if cross.is_auto() {
+            flexing_sets_ratio(style, parent).then_some(row)?
+        } else {
+            ratio_follows(style, parent).then_some(!row)?
+        };
+        Some(if height {
+            RequestedAxis::Vertical
+        } else {
+            RequestedAxis::Horizontal
+        })
     }
 
-    /// The cross size a flex container asks of `node`, its item, when the
-    /// item's `aspectRatio` gives it: from the main size flexing gave the
-    /// item (`flex: 1` in a row is as tall as it grew wide), as CSS does.
-    /// Taffy asks for the size of the content there, so a box without any
-    /// had no height. With it, the input to measure the content with where
-    /// that may make it larger ([`Self::content_enlarges`]).
+    /// The size a flex container asks of `node`, its item, when the item's
+    /// `aspectRatio` gives it ([`Self::ratio_side`]), as CSS does: the cross
+    /// size from the main size flexing gave the item (`flex: 1` in a row is
+    /// as tall as it grew wide), or the main size from the cross size its
+    /// minimum and maximum leave (`width: 640, maxWidth: "100%"` in a column
+    /// is as tall as it is wide there). Taffy asks for the size of the
+    /// content, so a box without any had no height. With it, the input to
+    /// measure the content with where that may make it larger
+    /// ([`Self::content_enlarges`]).
     ///
     /// A column whose own width comes from its items is measured first, and
     /// CSS measures them as they are before flexing: by the ratio of the
-    /// `height` in their style, or else by their content.
+    /// `height` in their style (in a row, the one asked about), or else by
+    /// their content.
     ///
     /// Asked again each time and not cached: it depends on the direction of
     /// the container, which the inputs do not tell.
-    fn ratio_cross_size(
+    fn ratio_size(
         &self,
         node: NodeId,
         inputs: &LayoutInput,
@@ -2409,27 +2427,38 @@ where
         {
             return None;
         }
-        let row = match (inputs.known_dimensions, inputs.axis) {
+        match (inputs.known_dimensions, inputs.axis) {
             (
                 Size {
                     width: Some(_),
                     height: None,
                 },
                 RequestedAxis::Vertical,
-            ) => true,
-            (
+            )
+            | (
                 Size {
                     width: None,
                     height: Some(_),
                 },
                 RequestedAxis::Horizontal,
-            ) => false,
+            ) => {}
             _ => return None,
-        };
-        if is_row(self.ratio_container(node)?.flex_direction) != row {
+        }
+        if self.ratio_side(node)? != inputs.axis {
             return None;
         }
         let parent = inputs.parent_size;
+        let tall = inputs.axis == RequestedAxis::Vertical;
+        // Of a percentage that has nothing to be of yet, the ratio gives
+        // nothing either.
+        let (given, of) = if tall {
+            (style.size.width, parent.width)
+        } else {
+            (style.size.height, parent.height)
+        };
+        if of.is_none() && is_percent(given.into_raw()) {
+            return None;
+        }
         let none = |_, _| 0.0;
         let insets = (style.padding.resolve_or_zero(parent.width, none)
             + style.border.resolve_or_zero(parent.width, none))
@@ -2439,7 +2468,7 @@ where
             BoxSizing::BorderBox => Size::ZERO,
             BoxSizing::ContentBox => insets,
         };
-        let enlarged = self.content_enlarges(node, row).then_some(*inputs);
+        let enlarged = self.content_enlarges(node, tall).then_some(*inputs);
         if let Some(width) = inputs.known_dimensions.width {
             let height = (width - edges.width).max(0.0) / ratio + edges.height;
             return Some((Size { width, height }, enlarged));
@@ -2465,17 +2494,17 @@ where
         Some((wide(insets.height), Some(content)))
     }
 
-    /// Whether content larger than the cross size `node`'s `aspectRatio`
-    /// gives makes it larger, in a row or a column: CSS's automatic minimum
-    /// size, where `minHeight` (in a row) is written `auto`. An image and a
-    /// box that clips have none. Nor is there one to measure where a child
-    /// takes its size from the one the ratio gives: a percentage of it, or
-    /// a share (`flex: 1`).
-    fn content_enlarges(&self, node: NodeId, row: bool) -> bool {
+    /// Whether content larger than the `height` (or else the width)
+    /// `node`'s `aspectRatio` gives makes it larger: CSS's automatic minimum
+    /// size, where `minHeight` is written `auto`. An image and a box that
+    /// clips have none. Nor is there one to measure where a child takes its
+    /// size from the one the ratio gives: a percentage of it, or a share
+    /// (`flex: 1`).
+    fn content_enlarges(&self, node: NodeId, height: bool) -> bool {
         let replaced = |n: &LayoutNode<C>| n.context.as_deref().is_some_and(self.tree.replaced);
         let percent = |v: Dimension| v.into_raw().tag() == CompactLength::PERCENT_TAG;
         let n = self.node(node);
-        let min = if row {
+        let min = if height {
             n.style.min_size.height
         } else {
             n.style.min_size.width
@@ -2488,7 +2517,7 @@ where
             && !self.child_ids(node).any(|child| {
                 let child = self.node(child);
                 !child.style.position.is_out_of_flow()
-                    && if row {
+                    && if height {
                         percent(child.style.size.height)
                             || (column
                                 && !child.style.flex_basis.is_auto()
@@ -2501,17 +2530,15 @@ where
             })
     }
 
-    /// The final layout of an item as tall as its `aspectRatio` makes it in
-    /// a row: percentage heights in it are of that height, as in CSS. Taffy
-    /// takes a height it asked the item for as one its content gave, which
+    /// The final layout of an item as tall as its `aspectRatio` makes it:
+    /// percentage heights in it are of that height, as in CSS. Taffy takes a
+    /// height it asked the item for as one its content gave, which
     /// percentages have nothing to be of. (A width is always one they are
     /// of.)
     fn ratio_definite(&self, node: NodeId, mut inputs: LayoutInput) -> LayoutInput {
         if inputs.run_mode == RunMode::PerformLayout
             && !inputs.known_dimensions_are_definite.height
-            && self
-                .ratio_container(node)
-                .is_some_and(|parent| is_row(parent.flex_direction))
+            && self.ratio_side(node) == Some(RequestedAxis::Vertical)
         {
             inputs.known_dimensions_are_definite.height = true;
         }
@@ -2533,7 +2560,7 @@ where
         }
         let inputs = self.fit_image(node, inputs);
         let inputs = self.ratio_definite(node, inputs);
-        let ratio = self.ratio_cross_size(node, &inputs);
+        let ratio = self.ratio_size(node, &inputs);
         let inputs = match ratio {
             Some((size, None)) => return LayoutOutput::from_outer_size(size),
             Some((_, Some(content))) => content,
@@ -2881,13 +2908,18 @@ fn flexing_sets_ratio(item: &Style, container: &Style) -> bool {
     is_row(container.flex_direction) || (!stretched && sized)
 }
 
-/// Whether the cross size of a flex item is its main size by its
-/// `aspectRatio` and nothing else: it is to follow the size the item is
-/// flexed to ([`View::ratio_cross_size`]), where Taffy would take it from
-/// the `width` (in a row) its style asks for. With a minimum or maximum
-/// across, which the ratio carries over to the main size, or a percentage
-/// that may have nothing to be of, it is left to Taffy.
-fn ratio_follows_flexing(style: &Style, container: &Style) -> bool {
+/// Whether Taffy's flexbox is not to see the `aspectRatio` of a flex item. It
+/// would apply the ratio to the size the style asks for, and
+/// [`View::ratio_size`] applies it to the one the item gets, where the ratio
+/// alone gives
+/// - the cross size, from the main size the item is flexed to (with a minimum
+///   or a maximum across, which the ratio carries over to the main size, it
+///   is left to Taffy);
+/// - the main size, from the cross size, where that has a minimum or a
+///   maximum.
+///
+/// A percentage that may have nothing to be of is left to Taffy as well.
+fn ratio_follows(style: &Style, container: &Style) -> bool {
     let row = is_row(container.flex_direction);
     let (main, cross, min, max, of) = if row {
         (
@@ -2906,18 +2938,20 @@ fn ratio_follows_flexing(style: &Style, container: &Style) -> bool {
             container.size.height,
         )
     };
-    let length = |v: Dimension| v.into_raw().tag() == CompactLength::LENGTH_TAG;
-    let percent = main.into_raw().tag() == CompactLength::PERCENT_TAG;
-    let unset = |v: LengthPercentageAuto| v.is_auto() || v == LengthPercentageAuto::length(0.0);
-    (length(main) || (percent && length(of)))
-        && flexing_sets_ratio(style, container)
-        && cross.is_auto()
-        && unset(min)
-        && max.is_auto()
+    let held = || !max.is_auto() || !(min.is_auto() || min == LengthPercentageAuto::length(0.0));
+    if main.is_auto() {
+        let of = !row || is_length(container.size.height.into_raw());
+        is_definite_dim(cross.into_raw(), of) && held()
+    } else {
+        cross.is_auto()
+            && is_definite_dim(main.into_raw(), is_length(of.into_raw()))
+            && !held()
+            && flexing_sets_ratio(style, container)
+    }
 }
 
-/// A flex item's style as Taffy's flexbox reads it: without the
-/// `aspectRatio` that [`ratio_follows_flexing`] applies later.
+/// A flex item's style as Taffy's flexbox reads it: without an `aspectRatio`
+/// that [`ratio_follows`] keeps from it.
 struct FlexItemStyle<'a> {
     style: &'a Style,
     aspect_ratio: Option<f32>,
@@ -3024,7 +3058,8 @@ where
             aspect_ratio: style.aspect_ratio.filter(|_| {
                 self.tree.grid().is_some()
                     || self.tree.layout_parent(child).is_none_or(|parent| {
-                        !ratio_follows_flexing(style, &self.node(parent).style)
+                        let parent = &self.node(parent).style;
+                        !ratio_follows(style, parent)
                     })
             }),
         }
