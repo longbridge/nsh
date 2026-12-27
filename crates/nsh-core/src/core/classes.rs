@@ -548,7 +548,11 @@ impl<M: TextEngine> Core<M> {
         // reported before the platform took the focus off it: no new focus.
         let blurred = self.blur_told == Some(id) && self.out_of_window(key);
         let node = &mut self.nodes[key as usize];
-        let mut new = node.states & !REPORTED | states & REPORTED;
+        // Only what it tracks: a platform still to apply `TrackStates` may
+        // report a state the core forgot (`update_tracking`), then drops it
+        // without a word, and it would show once the classes read it again.
+        let reported = states & (node.tracked | ALWAYS_REPORTED);
+        let mut new = node.states & !REPORTED | reported & REPORTED;
         if blurred {
             new &= !state::FOCUSED;
         }

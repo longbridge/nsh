@@ -5988,9 +5988,11 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     el._tracked = states;
-    // The focus is reported whatever is tracked (the core works out
-    // `focus-within` from it): it stays; the rest is forgotten.
-    el._states = (el._states || 0) & FOCUSED;
+    // The core keeps the states still tracked and forgets the rest
+    // (`Core::update_tracking`): so do we, or the end of a hover tracked
+    // throughout would never reach it. The focus is reported whatever is
+    // tracked (the core works out `focus-within` from it): it stays.
+    el._states = (el._states || 0) & (states | FOCUSED);
     if (states & HOVERED && !el._hoverListeners) this.installHover(el);
   }
 
