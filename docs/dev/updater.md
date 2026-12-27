@@ -31,8 +31,8 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    source or a runtime feed (`Config::open`). Manifests without these fields, from an earlier `nsh`, pass as before when
    they carry the app's id; runtimes older than the fields ignore them.
 4. `downloadUpdate` streams the asset into `<data dir>/updates/download-<sha256>.part` (resuming an existing partial
-   with HTTP `Range`), checks its size and SHA-256 (and ZIP/APK structure on Android via `nsh_updater::apk::validate_apk`),
-   and renames it to `download-<sha256>`. When `Available::delta`
+   with HTTP `Range`), checks its size (at most 4 GiB when the manifest says none) and SHA-256 (and
+   ZIP/APK structure on Android via `nsh_updater::apk::validate_apk`), and renames it to `download-<sha256>`. When `Available::delta`
    offers a patch from the running version on desktop it goes first: the installed app written as the patch's reference
    (`delta::base`: entries sorted, no modes, owners or times, so publisher and app write the same bytes) must hash to
    `base`, the patch downloads resumably as `delta-<result>.patch`, and what it makes, a `.tar` of the new app, must
@@ -41,8 +41,9 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    (`updater/abort.rs`) rejects at once with `AbortError` and lets the blocking transfer stop at its next chunk, retry
    wait or stall timeout, deleting its `.part` files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
-   - On desktop, unpacks next to the app, checks the new app, swaps it in (or, on Windows when Restart Manager confirms
-     that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
+   - On desktop, unpacks next to the app (at most 8 GiB, and 1,000,000 parts in the paths of its entries and 64 in one, `install::LIMITS`; permissions kept, but no
+     set-user-ID, set-group-ID or sticky bit), checks the new app, swaps it in (or, on Windows when Restart
+     Manager confirms that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
      once the app's windows and media engines have closed; locks held by another process or of unknown ownership reject
      immediately with the holding process names when known), then restarts the app as
      `Application.restart()` does (`DesktopCommand::Restart`): this run quits, and the new version starts once it has
