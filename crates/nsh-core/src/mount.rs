@@ -11,6 +11,7 @@ use crate::{
         PasteBehavior, ResizeMode, ReturnKeyType, ScreenAnimation, SnapAlignment, SubmitBehavior,
         WebSource,
     },
+    platform::Os,
     props::{EdgeInsets, GestureValues, LayoutAnimation, ViewProps},
     style::{Color, TextAlign, ViewStyle},
     text::{AttributedText, ResolvedTextStyle, TextLayout},
@@ -766,9 +767,13 @@ pub struct InputConfig {
     pub return_key: ReturnKeyType,
     /// Automatic capitalization.
     pub auto_capitalize: AutoCapitalize,
-    /// The system's corrections: spelling, smart quotes and dashes, text
-    /// replacement.
+    /// The system's automatic replacements and, on iOS and macOS, smart
+    /// quotes, dashes and text replacement.
     pub auto_correct: bool,
+    /// Whether misspelled words are underlined, with the system's
+    /// suggestions: `None` when the app left `spellCheck` unset
+    /// ([`InputConfig::checks_spelling`]).
+    pub spell_check: Option<bool>,
     /// Several lines (return inserts a line break).
     pub multiline: bool,
     /// The most characters the user's edits leave (`maxLength`), counted
@@ -838,13 +843,32 @@ impl InputConfig {
     /// ([`InputConfig::auto_fill`] `current-password` or `new-password`)
     /// but is not `secure`, as after a "show password" toggle. Platforms
     /// type it as it is: Android's visible password keyboard, iOS's ASCII
-    /// keyboard, never capitalized, suggested or corrected.
+    /// keyboard, never capitalized, suggested, corrected or spelling-checked.
     pub fn visible_password(&self) -> bool {
         !self.secure
             && matches!(
                 self.auto_fill,
                 crate::ops::AutoFill::Password | crate::ops::AutoFill::NewPassword
             )
+    }
+
+    /// Whether the config checks spelling for this field on `os`, for the
+    /// platform crates that consume it (macOS, iOS, web, Android and Windows):
+    /// `spellCheck` when set, else `autoCorrect`, except iOS, where unset is
+    /// true and the backend leaves the choice to UIKit. Linux has no caller:
+    /// GTK ignores `spellCheck` and draws no underline. Passwords and Windows
+    /// fields that cannot be edited never check. macOS single-line fields use
+    /// this result only when `spellCheck` is set or the field is a password;
+    /// otherwise they keep AppKit's own field-editor state.
+    #[doc(hidden)]
+    pub fn checks_spelling(&self, os: Os) -> bool {
+        if self.secure || self.visible_password() || (os == Os::Windows && !self.editable) {
+            return false;
+        }
+        match os {
+            Os::Ios => self.spell_check.unwrap_or(true),
+            _ => self.spell_check.unwrap_or(self.auto_correct),
+        }
     }
 }
 
@@ -861,6 +885,7 @@ impl Default for InputConfig {
             return_key: ReturnKeyType::Default,
             auto_capitalize: AutoCapitalize::Sentences,
             auto_correct: true,
+            spell_check: None,
             multiline: false,
             max_length: None,
             editable: true,
@@ -1496,5 +1521,61 @@ mod tests {
             ScrollBehavior::default().snap_target(px(10.0), px(10.0), 1.0, px(300.0), px(2000.0)),
             None
         );
+    }
+
+    #[test]
+    fn checks_spelling_resolves_unset_explicit_and_passwords() {
+        use crate::ops::AutoFill;
+        let cases = [
+            ("plain", false, AutoFill::Default),
+            ("masked", true, AutoFill::Default),
+            ("shown password", false, AutoFill::Password),
+            ("shown new password", false, AutoFill::NewPassword),
+        ];
+        for (name, secure, auto_fill) in cases {
+            let password =
+                secure || matches!(auto_fill, AutoFill::Password | AutoFill::NewPassword);
+            for auto_correct in [false, true] {
+                for spell_check in [None, Some(false), Some(true)] {
+                    let config = InputConfig {
+                        auto_correct,
+                        secure,
+                        auto_fill,
+                        spell_check,
+                        ..InputConfig::default()
+                    };
+                    let expected = if password {
+                        false
+                    } else {
+                        spell_check.unwrap_or(auto_correct)
+                    };
+                    for os in [Os::MacOs, Os::Windows, Os::Android, Os::Web] {
+                        assert_eq!(
+                            config.checks_spelling(os),
+                            expected,
+                            "{name}: {os:?}, autoCorrect={auto_correct}, spellCheck={spell_check:?}"
+                        );
+                    }
+                    let ios = if password {
+                        false
+                    } else {
+                        spell_check.unwrap_or(true)
+                    };
+                    assert_eq!(
+                        config.checks_spelling(Os::Ios),
+                        ios,
+                        "{name}: iOS, autoCorrect={auto_correct}, spellCheck={spell_check:?}"
+                    );
+                }
+            }
+        }
+        for spell_check in [None, Some(true)] {
+            let readonly = InputConfig {
+                editable: false,
+                spell_check,
+                ..InputConfig::default()
+            };
+            assert!(!readonly.checks_spelling(Os::Windows));
+        }
     }
 }

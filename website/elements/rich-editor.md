@@ -146,6 +146,12 @@ When the editor's box gets shorter — the software keyboard lifted over the pag
 in view, the editor scrolls to keep the caret in view, as a multiline `Input` does. A caret out of view (the reader
 scrolled elsewhere) is not brought back by a resize.
 
+### Mouse selection
+
+On desktop, double-click a word and drag without releasing the second click to select whole words.
+Triple-click and drag to select whole paragraphs. If you drag back past the starting word or paragraph,
+it stays selected.
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the
@@ -315,6 +321,10 @@ Bold and italic can start together and end at different points. After you export
 
 When you export Markdown, leading and trailing Unicode spaces move outside bold, italic and strikethrough marks.
 For example, `**&#160;Plan**` becomes a nonbreaking space followed by `**Plan**`.
+
+Bold, italic and strikethrough can start or end at a soft break.
+If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
+The first line stays bold when you import the Markdown again.
 
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
 The link points to `/guide` and has the title `Guide`.

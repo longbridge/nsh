@@ -51,6 +51,7 @@ use crate::{
 };
 
 mod compress;
+mod extensions;
 mod prune;
 mod split;
 
@@ -91,7 +92,7 @@ pub(crate) fn package(
     config: &AppConfig,
     name: &str,
     id: &str,
-    built: &Built,
+    mut built: Built,
 ) -> anyhow::Result<()> {
     // Before the runtime is built and the previous package removed.
     let base = page_base(config.web.base.as_deref())?;
@@ -113,6 +114,15 @@ pub(crate) fn package(
     // and the app's own UI sets it does not use are left out.
     let linkable =
         fs::read(&runtime.wasm).with_context(|| format!("read {}", runtime.wasm.display()))?;
+    let exports = prune::exports(&linkable)?;
+    let extensions = extensions::add(
+        &crate::package::config_dir(options.entry),
+        config,
+        id,
+        &exports,
+        &mut built,
+    )?;
+    let built = &built;
     // A runtime whose crates call JS through wasm-bindgen: it runs on the
     // main module once it is split ([`link`]).
     let bindgen = crate::bindgen::needs(&linkable)
@@ -149,8 +159,12 @@ pub(crate) fn package(
     let chunk_sides;
     let js = fs::read_to_string(&runtime.js)
         .with_context(|| format!("read {}", runtime.js.display()))?;
-    let browser_path =
-        publish_browser_host(&site, runtime.js.parent().context("runtime has no parent")?)?;
+    let uses_extensions = imports_extensions(built.native_use.as_ref());
+    let browser_path = publish_browser_host(
+        &site,
+        runtime.js.parent().context("runtime has no parent")?,
+        uses_extensions,
+    )?;
     let js = js.replace(
         "./browser/runtime.js",
         &format!("./{browser_path}/runtime.js"),
@@ -172,18 +186,18 @@ pub(crate) fn package(
     // An app with Rust components of its own has a runtime built for it,
     // linkable as nsh's own, with a gate per UI set (`nsh_ui_set_*`).
     let (linked, glue, has_math, has_emoji) = {
-        let plan = if shared {
+        let mut plan = if shared {
             GatePlan::of_shared(built)
         } else {
             GatePlan::of(built)
         };
+        plan.place_woff_files(built, &extensions.woff, true);
         if let Some(whole) = &plan.whole {
             ui::warn(whole);
         }
         for warning in plan.warnings() {
             ui::warn(warning);
         }
-        let exports = prune::exports(&linkable)?;
         // `EmojiPicker`'s emoji, fetched by the first picker, wherever it is.
         let has_emoji = exports.iter().any(|e| e == EMOJI_GATE)
             && (plan.main.iter().any(|g| g == EMOJI_GATE) || plan.lazy().contains(&EMOJI_GATE));
@@ -246,10 +260,21 @@ pub(crate) fn package(
     // mounts its root. Chunk id -> URL: the page hands the map to the
     // runtime, which fetches lazy chunks on demand. Static entry
     // dependencies are staged before startup.
+    let extension_module = if uses_extensions {
+        Some(publish_extensions(&site, &browser_path, &extensions.list)?)
+    } else {
+        None
+    };
     let modules = if built.rust_root {
         AppModules::default()
     } else {
-        publish_modules(&site, &built.code, &built.chunks, built.native_use.as_ref())?
+        publish_modules(
+            &site,
+            &built.code,
+            &built.chunks,
+            built.native_use.as_ref(),
+            extension_module.as_deref(),
+        )?
     };
     let AppModules {
         code,
@@ -258,13 +283,20 @@ pub(crate) fn package(
     } = modules;
     let mut assets = serde_json::Map::new();
     let mut fonts = Vec::new();
+    let mut publish_asset = |path: String, bytes: &[u8]| -> anyhow::Result<()> {
+        let url = site.add(&format!("assets/{path}"), bytes)?;
+        if is_font(&path) {
+            fonts.push(path.clone());
+        }
+        assets.insert(path, url.into());
+        Ok(())
+    };
     for asset in built.assets_for(Some(nsh_core::platform::Os::Web)) {
         let bytes = fs::read(&asset.source).with_context(|| format!("read {}", asset.path))?;
-        let url = site.add(&format!("assets/{}", asset.path), &bytes)?;
-        if is_font(&asset.path) {
-            fonts.push(asset.path.clone());
-        }
-        assets.insert(asset.path.clone(), url.into());
+        publish_asset(asset.path.clone(), &bytes)?;
+    }
+    for (path, bytes) in extensions.assets {
+        publish_asset(path, &bytes)?;
     }
     // The page imports it as it is: one module, its imports absolute URLs.
     let host = match &config.web.host {
@@ -303,6 +335,9 @@ pub(crate) fn package(
         "entryChunks": built.entry_imports,
         "host": host.map(|host| site.module(&host)),
     });
+    if !linked && let Some(path) = extension_module {
+        app["imports"] = serde_json::json!({(EXTENSIONS): site.url(&path)});
+    }
     if let Some(glue) = &glue {
         app["glue"] = glue.as_str().into();
     }
@@ -885,6 +920,27 @@ fn is_gate(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
+const EXTENSIONS: &str = "nsh/extensions";
+
+fn imports_extensions(uses: Option<&nsh_bundler::NativeUse>) -> bool {
+    uses.is_some_and(|u| u.computed_import || u.imports.contains_key(EXTENSIONS))
+}
+
+/// An ordinary ES module in the app's realm, so neither the extension
+/// catalog nor its loader runs before the first import of `nsh/extensions`.
+fn publish_extensions(
+    site: &Site,
+    browser: &str,
+    list: &[serde_json::Value],
+) -> anyhow::Result<String> {
+    let list = serde_json::to_string(list)?;
+    let code = format!(
+        r#"import {{createExtensions}} from "../{browser}/extensions.js";
+export const Extensions=createExtensions({list},globalThis.__nsh_import);"#
+    );
+    site.put("facades/nsh-extensions.js", code.as_bytes())
+}
+
 /// What the app imports by name from each native module: the browser host
 /// declares these names at start (`nativeExports`), so a chunk importing a
 /// name a side module registers later still links. More than the app
@@ -897,7 +953,9 @@ fn native_exports(uses: Option<&nsh_bundler::NativeUse>) -> serde_json::Value {
         return out.into();
     }
     for (module, imported) in uses.map(|u| &u.imports).into_iter().flatten() {
-        if let nsh_bundler::Imported::Names(names) = imported
+        // A real ES module, not a native namespace made by the runtime.
+        if module != EXTENSIONS
+            && let nsh_bundler::Imported::Names(names) = imported
             && !names.is_empty()
         {
             out.insert(module.clone(), names.iter().cloned().collect());
@@ -933,6 +991,7 @@ fn publish_modules(
     code: &str,
     chunks: &[crate::build::BuiltChunk],
     uses: Option<&nsh_bundler::NativeUse>,
+    extension_module: Option<&str>,
 ) -> anyhow::Result<AppModules> {
     const ENTRY: &str = "bundle.js";
     // Each native module the app imports by name, by its facade's path.
@@ -947,6 +1006,15 @@ fn publish_modules(
         Some(uses) => {
             let mut facades = BTreeMap::new();
             for (specifier, imported) in &uses.imports {
+                if specifier == EXTENSIONS {
+                    facades.insert(
+                        specifier.clone(),
+                        extension_module
+                            .context("missing extension module")?
+                            .to_owned(),
+                    );
+                    continue;
+                }
                 let nsh_bundler::Imported::Names(names) = imported else {
                     continue;
                 };
@@ -1513,7 +1581,15 @@ impl GatePlan {
             .filter(|asset| is_font(&asset.path) && is_woff_file(&asset.source))
             .map(|asset| asset.path.clone())
             .collect();
-        let (eager, by_chunk) = font_loads(&woff, &built.code, &built.chunks);
+        self.place_woff_files(built, &woff, per_chunk);
+        self.woff_later = built.rust_root || uses.iter().any(|u| registers_fonts(u, app_sets));
+    }
+
+    fn place_woff_files(&mut self, built: &Built, woff: &[String], per_chunk: bool) {
+        if woff.is_empty() || self.main.iter().any(|g| g == WOFF_GATE) {
+            return;
+        }
+        let (eager, by_chunk) = font_loads(woff, &built.code, &built.chunks);
         let at_start = !eager.is_empty()
             || by_chunk
                 .keys()
@@ -1528,7 +1604,6 @@ impl GatePlan {
                 gates.push(WOFF_GATE.to_owned());
             }
         }
-        self.woff_later = built.rust_root || uses.iter().any(|u| registers_fonts(u, app_sets));
     }
 
     /// Every gate some chunk loads later, each once, sorted.
@@ -2156,7 +2231,7 @@ fn minify_browser_host(name: &str, source: &str) -> anyhow::Result<String> {
 
 /// Version the complete facade directory together so relative ES imports
 /// remain valid, and every public file keeps immutable cache semantics.
-fn publish_browser_host(site: &Site, root: &Path) -> anyhow::Result<String> {
+fn publish_browser_host(site: &Site, root: &Path, extensions: bool) -> anyhow::Result<String> {
     let mut files = Vec::new();
     let mut content = Vec::new();
     for path in browser_host_paths(root)? {
@@ -2165,6 +2240,9 @@ fn publish_browser_host(site: &Site, root: &Path) -> anyhow::Result<String> {
             .context("host file has no name")?
             .to_string_lossy()
             .into_owned();
+        if name == "extensions.js" && !extensions {
+            continue;
+        }
         let code = fs::read_to_string(&path)?;
         let code = if name.ends_with(".js") {
             minify_browser_host(&name, &code)?
@@ -3662,7 +3740,7 @@ mod tests {
         let source = "\"use strict\"; globalThis.bootstrapThis = function () { return this; };";
         fs::write(root.join("browser/bootstrap.js"), source).unwrap();
         let site = Site::new(&dir.join("site"), None).unwrap();
-        let published = publish_browser_host(&site, &root).unwrap();
+        let published = publish_browser_host(&site, &root, false).unwrap();
         let code = fs::read_to_string(site.dir.join(published).join("bootstrap.js")).unwrap();
         let host = nsh_js::Host::new().unwrap();
         host.eval_script("bootstrap.js", &code).unwrap();
@@ -3814,6 +3892,46 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn only_apps_importing_extensions_ship_the_loader() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-web-extension-module-{}", std::process::id()));
+        let root = dir.join("host");
+        fs::create_dir_all(root.join("browser")).unwrap();
+        fs::write(
+            root.join("browser/extensions.js"),
+            "export function createExtensions() {}",
+        )
+        .unwrap();
+        let site = Site::new(&dir.join("site"), None).unwrap();
+        let plain = uses(&[("nsh", Some(&["Text"]))]);
+        let browser = publish_browser_host(&site, &root, imports_extensions(Some(&plain))).unwrap();
+        assert!(!site.dir.join(browser).join("extensions.js").exists());
+
+        let named = uses(&[(EXTENSIONS, Some(&["Extensions"]))]);
+        let browser = publish_browser_host(&site, &root, imports_extensions(Some(&named))).unwrap();
+        let path = publish_extensions(&site, &browser, &[]).unwrap();
+        let entry = r#"import { Extensions } from "nsh/extensions"; Extensions.list();"#;
+        let linked = publish_modules(&site, entry, &[], Some(&named), Some(&path)).unwrap();
+        assert_eq!(
+            linked_imports(&site.dir, &linked.code),
+            std::slice::from_ref(&path)
+        );
+        let loader = format!("{browser}/extensions.js");
+        assert_eq!(
+            linked_imports(&site.dir, &path),
+            std::slice::from_ref(&loader)
+        );
+        assert!(site.dir.join(loader).is_file());
+
+        // A startup facade would replace the real module in the import map.
+        assert_eq!(native_exports(Some(&named)), serde_json::json!({}));
+        let mut computed = plain;
+        computed.computed_import = true;
+        assert!(imports_extensions(Some(&computed)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A strict `script-src` runs an app whose native imports are all by
     /// name: its modules import one another and the facades of the native
     /// modules, files too, by their URLs, so the realm needs no import map
@@ -3845,7 +3963,7 @@ mod tests {
             ("nsh", Some(&["View", "default"])),
             ("nsh/effects", Some(&[])),
         ]);
-        let published = publish_modules(&site, entry, &chunks(later), Some(&app)).unwrap();
+        let published = publish_modules(&site, entry, &chunks(later), Some(&app), None).unwrap();
         assert!(published.linked);
         let code = published.code.clone();
         assert!(code.starts_with("app.") && code.ends_with(".js"), "{code}");
@@ -3893,25 +4011,25 @@ mod tests {
         );
         // The same app, the same names; a module changed renames only the
         // modules that reach it (`Later.js` is loaded, not imported).
-        let again = publish_modules(&site, entry, &chunks(later), Some(&app)).unwrap();
+        let again = publish_modules(&site, entry, &chunks(later), Some(&app), None).unwrap();
         assert_eq!(
             (&again.code, &again.chunks),
             (&published.code, &published.chunks)
         );
         let changed =
-            publish_modules(&site, entry, &chunks("export default 2;"), Some(&app)).unwrap();
+            publish_modules(&site, entry, &chunks("export default 2;"), Some(&app), None).unwrap();
         assert_eq!(changed.code, published.code);
         assert_eq!(changed.chunks["shared.js"], published.chunks["shared.js"]);
         assert_ne!(changed.chunks["Later.js"], published.chunks["Later.js"]);
         // Files of another origin (`--asset-url`) are named by their URLs
         // and import one another relatively.
         let cdn = Site::new(&dir, Some("https://cdn.example.com/a/".into())).unwrap();
-        let on_cdn = publish_modules(&cdn, entry, &chunks(later), Some(&app)).unwrap();
+        let on_cdn = publish_modules(&cdn, entry, &chunks(later), Some(&app), None).unwrap();
         assert_eq!(on_cdn.code, format!("https://cdn.example.com/a/{code}"));
         // A module imported whole: the runtime makes the map.
         app.imports
             .insert("nsh/base".into(), nsh_bundler::Imported::All);
-        let whole = publish_modules(&site, entry, &chunks(later), Some(&app)).unwrap();
+        let whole = publish_modules(&site, entry, &chunks(later), Some(&app), None).unwrap();
         assert!(!whole.linked);
         assert_eq!(
             fs::read_to_string(dir.join(&whole.code)).unwrap(),
@@ -3921,7 +4039,7 @@ mod tests {
         app.imports.remove("nsh/base");
         app.computed_import = true;
         assert!(
-            !publish_modules(&site, entry, &chunks(later), Some(&app))
+            !publish_modules(&site, entry, &chunks(later), Some(&app), None)
                 .unwrap()
                 .linked
         );

@@ -555,7 +555,7 @@ pub(crate) fn settled_outside(window: &gtk::Window, view: &NshView) -> bool {
 }
 
 /// Shows `menu`, which gives the focus back as it closes.
-pub(crate) fn popup_menu(surface: &Surface, menu: &gtk::PopoverMenu) {
+pub(crate) fn popup_menu(surface: &Rc<Surface>, menu: &gtk::PopoverMenu) {
     let previous = glib::WeakRef::new();
     previous.set(menu.root().and_then(|root| root.focus()).as_ref());
     // Not once the menu is taken down (from an idle callback): GTK moves the
