@@ -4,8 +4,9 @@
 //!
 //! - What is logged: `RUST_LOG` when it is set, in `env_logger`'s syntax
 //!   (`info`, `my_app=debug,js=info`, `warn,nsh_engine::updates=info`); else
-//!   the runners' rule, warnings, errors and the app's `js` lines
-//!   (`console.*`), and every line from info up when run by `nsh run`.
+//!   the runners' rule ([`logged_by_default`]), warnings, errors and the
+//!   app's `js` lines (`console.*`), and every line from info up when run by
+//!   `nsh run`.
 //! - Where: a rolling file, `app.log` in the directory `nsh.json`
 //!   `"logDir"` names, else `logs` in the app's data directory
 //!   ([`log_directory`], [`log_dir`]), whose path apps read (`nsh_core::element::log_file`, TS
@@ -254,10 +255,28 @@ impl Log for Logger {
     fn flush(&self) {}
 }
 
+/// The runners' rule, which holds without `RUST_LOG`: every line from info
+/// up in `development`, else warnings, errors and `js` lines from info up.
+/// Of html5ever, which reads the HTML an app shows, only errors then: it
+/// warns of each misplaced piece of a table, so a document would fill the
+/// app's log with lines that say nothing about the app. For the platform
+/// crates.
+#[doc(hidden)]
+pub fn logged_by_default(metadata: &Metadata<'_>, development: bool) -> bool {
+    let target = metadata.target();
+    let up_to = if development || target == "js" {
+        Level::Info
+    } else if target.starts_with("html5ever") {
+        Level::Error
+    } else {
+        Level::Warn
+    };
+    metadata.level() <= up_to
+}
+
 /// Which records are logged.
 enum Filter {
-    /// Warnings, errors and `js` lines from info up; every line from info
-    /// up in development.
+    /// [`logged_by_default`].
     Default { development: bool },
     /// `RUST_LOG`'s.
     Env(env_filter::Filter),
@@ -286,11 +305,7 @@ impl Filter {
 
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         match self {
-            Filter::Default { development } => {
-                metadata.level() <= Level::Warn
-                    || (metadata.level() <= Level::Info
-                        && (*development || metadata.target() == "js"))
-            }
+            Filter::Default { development } => logged_by_default(metadata, *development),
             Filter::Env(filter) => filter.enabled(metadata),
         }
     }
@@ -481,6 +496,11 @@ mod tests {
         let (development, _) = Filter::new(Some("  "), true);
         assert!(development.enabled(&metadata(Level::Info, "my_app")));
         assert!(!development.enabled(&metadata(Level::Debug, "my_app")));
+        // What the HTML parser says of the documents an app shows.
+        let warning = metadata(Level::Warn, "html5ever::tree_builder");
+        assert!(!filter.enabled(&warning));
+        assert!(filter.enabled(&metadata(Level::Error, "html5ever::tree_builder")));
+        assert!(development.enabled(&warning));
     }
 
     #[test]

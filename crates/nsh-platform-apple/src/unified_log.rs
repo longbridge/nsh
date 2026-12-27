@@ -16,10 +16,11 @@
 //!   log shows it as it is. The log stores about 1 KB of an entry, so a
 //!   longer message takes several entries, split between its lines where it
 //!   can be; a NUL in it is written `\0`.
-//! - What is logged is the runners' rule: warnings, errors and the app's `js`
-//!   lines, everything from info up in development; under another logger
-//!   that filters ([`logger`], the macOS runner's `nsh_engine::logging`),
-//!   every line it passes on.
+//! - What is logged is the runners' rule
+//!   (`nsh_engine::logging::logged_by_default`): warnings, errors and the
+//!   app's `js` lines, everything from info up in development; under another
+//!   logger that filters ([`logger`], the macOS runner's
+//!   `nsh_engine::logging`), every line it passes on.
 //! - Lines also go to stderr wherever it goes but `/dev/null`: always when
 //!   run by `nsh run`, and otherwise to a terminal, a file or a pipe
 //!   (`2> app.log`, `open --stderr`, launchd's `StandardErrorPath`) unless a
@@ -125,10 +126,7 @@ impl Logger {
 
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.filtered
-            || metadata.level() <= Level::Warn
-            || metadata.target() == "js"
-            || self.everything
+        self.filtered || nsh_engine::logging::logged_by_default(metadata, self.everything)
     }
 
     fn log(&self, record: &Record<'_>) {

@@ -1031,8 +1031,9 @@ record's target, with each category's `os_log_t` made once. Errors are `OS_LOG_T
 after `WARN`) and info are `OS_LOG_TYPE_DEFAULT`, which the log stores and Console shows without "Include Info
 Messages"; debug and trace are `OS_LOG_TYPE_DEBUG`. The text is logged `%{public}s`, a NUL in it written `\0`, in
 entries of at most 960 bytes split between lines (the store keeps about 1 KB of an entry). What is logged is the
-runners' rule: warnings, errors and target `js`, everything from info in development (`NSH_APP_DIR`, iOS's
-`NSH_DEVELOPMENT`). Lines also go to stderr in development, and wherever else stderr goes but `/dev/null` (`fstat`
+runners' rule (`nsh_engine::logging::logged_by_default`): everything from info in development (`NSH_APP_DIR`, iOS's
+`NSH_DEVELOPMENT`), else warnings, errors and target `js`, but only errors of html5ever, which warns of the documents
+an app shows. Lines also go to stderr in development, and wherever else stderr goes but `/dev/null` (`fstat`
 against `/dev/null`'s device: a terminal, a file, a pipe, launchd's `StandardErrorPath`) unless Xcode's console shows
 the log already (`IDE_DISABLED_OS_ACTIVITY_DT_MODE`, `OS_ACTIVITY_DT_MODE`); a scheme with `OS_ACTIVITY_MODE=disable`
 turns the process's log off, so they go to stderr under Xcode then. `os_log_with_type` is a C
