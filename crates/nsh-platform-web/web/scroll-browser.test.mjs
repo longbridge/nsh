@@ -52,6 +52,54 @@ test('entering a sticky track cancels the content-coordinate layout animation', 
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
+test('a cell keeps the focus as it sticks and as it no longer does', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-sticky-focus-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        const make=(id,kind,parent)=>{ const el=document.createElement('div'); el.className='nsh-v'; el._id=id; el._kind=kind; parent.append(el); return el; };
+        // As a browser with moveBefore moves a view, and as one without it does.
+        for (const atomic of [true,false]) {
+          if (!atomic) delete Element.prototype.moveBefore;
+          const list=make(1,'scroll',document.body); list.classList.add('nsh-scroll');
+          list.style.cssText='left:0;top:0;width:300px;height:200px;'; list._content=[300,2000];
+          const cells=[2,3,4].map((id)=>make(id,'view',list)), field=document.createElement('input');
+          cells[0].tabIndex=0; cells[1].append(field);
+          const player=Object.create(Player.prototype); player.views=new Map([list,...cells].map((el)=>[el._id,el]));
+          cells.forEach((cell,i)=>player.op_f(['f',cell._id,0,40*i,300,40]));
+          for (const [cell,stop] of [[cells[0],cells[0]],[cells[1],field]]) {
+            stop.focus();
+            const heard=[]; for (const type of ['focus','blur']) stop.addEventListener(type,()=>heard.push(type));
+            const check=(what,sticks)=>{
+              const where=(atomic?'':'without moveBefore, ')+what+' '+stop.localName;
+              if (document.activeElement!==stop) throw Error(where+' lost the focus');
+              if (cell.parentNode.classList.contains('nsh-track')!==sticks) throw Error(where+' is in the wrong place');
+              if (heard.length) throw Error(where+' heard '+heard);
+              if ([...list.querySelectorAll('.nsh-v')].map((el)=>el._id).join()!=='2,3,4') throw Error(where+' moved among the cells');
+            };
+            for (const range of [[0,1000],[0,-40]]) {
+              player.op_sticky(['sticky',1,[[cell._id,...range]]]); check('a stuck',true);
+              player.op_sticky(['sticky',1,[]]); check('an unstuck',false);
+            }
+          }
+          list.remove();
+        }
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
 test('a scroll view\'s content takes the reading order it has on screen', { skip: !chromium }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-reading-browser-'));
   try {

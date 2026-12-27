@@ -4930,13 +4930,14 @@ class Player {
   }
 
   /// Puts `child` before `ref` in `host`. Moving an already-connected view
-  /// (a `zIndex` / `sharedElement` restack, or `sharedBounds` reparenting its
-  /// fading view) uses atomic `moveBefore` when available so iframes do not
-  /// reload and focus, scroll offsets, and animations stay intact. Without
-  /// `moveBefore`, a same-parent restack preserves focus first (never moving
-  /// whichever side holds `document.activeElement`), and otherwise spares an
-  /// iframe inside `child` by moving its siblings when none of them hold
-  /// focus or an iframe.
+  /// (a `zIndex` / `sharedElement` restack, a cell that sticks or no longer
+  /// does, or `sharedBounds` reparenting its fading view) uses atomic
+  /// `moveBefore` when available so iframes do not reload and focus, scroll
+  /// offsets, and animations stay intact. Without `moveBefore`, a same-parent
+  /// restack preserves focus first (never moving whichever side holds
+  /// `document.activeElement`), and otherwise spares an iframe inside `child`
+  /// by moving its siblings when none of them hold focus or an iframe; the
+  /// focus goes back in a view moved to another parent.
   placeChild(host, child, ref) {
     ref ??= null;
     if (child.parentNode === host && (child === ref || child.nextSibling === ref)) return;
@@ -4950,7 +4951,21 @@ class Player {
       return;
     }
     if (child.parentNode !== host) {
-      host.insertBefore(child, ref);
+      const focus = child.isConnected ? document.activeElement : null;
+      if (!focus || !child.contains(focus)) {
+        host.insertBefore(child, ref);
+        return;
+      }
+      // Neither the app nor the player hears that it left and came back.
+      const quiet = (e) => e.stopImmediatePropagation();
+      const events = ["blur", "focusout", "focus", "focusin"];
+      for (const type of events) window.addEventListener(type, quiet, true);
+      try {
+        host.insertBefore(child, ref);
+        if (document.activeElement !== focus) focus.focus({ preventScroll: true });
+      } finally {
+        for (const type of events) window.removeEventListener(type, quiet, true);
+      }
       return;
     }
     const active = typeof document !== "undefined" ? document.activeElement : null;
@@ -9104,7 +9119,9 @@ class Player {
           track._page = host !== own;
           if (track._page) host.classList.add("nsh-sticky");
           host.insertBefore(track, cell.parentNode === host ? cell : null);
-          track.append(cell);
+          // `placeChild` keeps the focus in it, and costs more.
+          if (cell.contains(document.activeElement)) this.placeChild(track, cell);
+          else track.appendChild(cell);
         }
         cell._track = track;
         this.readingChanged(track.parentNode);
@@ -9137,7 +9154,12 @@ class Player {
         track.remove();
       }
     } else if (cell.parentNode === track) {
-      track.replaceWith(cell);
+      if (cell.contains(document.activeElement)) {
+        this.placeChild(track.parentNode, cell, track);
+        track.remove();
+      } else {
+        track.parentNode?.replaceChild(cell, track);
+      }
     } else {
       track.remove();
     }
@@ -15606,10 +15628,15 @@ class Player {
       if (!near) return false;
       const passed = overlays.filter((el) => !el.inert && !el.contains(stop));
       // And the stops before it in the tree a `zIndex` put after it in the
-      // DOM (#6276).
+      // DOM (#6276), each as the outermost scroll view around it: with no
+      // stop left in it, a browser stops at the scroll view itself.
       if (this.restacked) {
+        let last = null;
         for (const el of back ? order.slice(at + 1) : order.slice(0, at)) {
-          if (!el.inert && !el.contains(stop)) passed.push(el);
+          if (last?.contains(el) || el.inert || el.contains(stop)) continue;
+          last = el;
+          for (let up = el; (up = up.parentElement?.closest(".nsh-scroll")) && !up.contains(stop); ) last = up;
+          passed.push(last);
         }
       }
       for (const el of passed) el.inert = true;
