@@ -756,6 +756,13 @@ fn look<E: Element>(mut el: E, look: Look) -> E {
     el
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SeparatorItem {
+    row: usize,
+    key: (Option<SharedString>, usize, usize),
+    sep: DiffSeparator,
+}
+
 /// The separators in view, across the view.
 fn separators(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
     let lh = line_height(&dv);
@@ -764,6 +771,8 @@ fn separators(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
         computed(move || {
             dv.rev.get();
             let st = dv.st.borrow();
+            let mut seen: rustc_hash::FxHashMap<(Option<SharedString>, usize), usize> =
+                rustc_hash::FxHashMap::default();
             rows.get()
                 .into_iter()
                 .filter_map(|row| match st.rows.get(row)? {
@@ -773,16 +782,26 @@ fn separators(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
                         first,
                         last,
                         header,
-                    } => Some((
-                        row,
-                        DiffSeparator {
-                            gap: *gap as u32,
-                            lines: *lines as u32,
-                            first: *first,
-                            last: *last,
-                            header: header.clone().map(SharedString::from),
-                        },
-                    )),
+                    } => {
+                        let base_key = match st.files.separator_key(*gap) {
+                            Some((path, local_gap)) => (Some(path), local_gap),
+                            None => (None, *gap),
+                        };
+                        let occ = seen.entry(base_key.clone()).or_default();
+                        let occurrence = *occ;
+                        *occ += 1;
+                        Some(SeparatorItem {
+                            row,
+                            key: (base_key.0, base_key.1, occurrence),
+                            sep: DiffSeparator {
+                                gap: *gap as u32,
+                                lines: *lines as u32,
+                                first: *first,
+                                last: *last,
+                                header: header.clone().map(SharedString::from),
+                            },
+                        })
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -790,18 +809,14 @@ fn separators(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
     };
     each(
         list,
-        |(row, sep): &(usize, DiffSeparator)| (*row, sep.clone()),
-        move |item, _| {
-            let (row, sep) = item.get_untracked();
-            separator(dv.clone(), row, sep, lh.clone())
-        },
+        |item: &SeparatorItem| item.key.clone(),
+        move |item, _| separator(dv.clone(), item, lh.clone()),
     )
 }
 
 fn separator(
     dv: Dv,
-    row: usize,
-    sep: DiffSeparator,
+    item: ReadSignal<SeparatorItem>,
     lh: impl Fn() -> Points + Clone + 'static,
 ) -> impl IntoElement {
     let props = dv.props;
@@ -810,20 +825,24 @@ fn separator(
         el.absolute()
             .left_0()
             .right_0()
-            .top(move || Length::from(top.row_top(row)))
+            .top(move || Length::from(top.row_top(item.with(|s| s.row))))
             .h(move || Length::from(lh()))
     };
     if let Some(render) = props.render_separator.get_untracked() {
+        let sep = computed(move || item.with(|s| s.sep.clone()));
         return place(view())
-            .child(render.render(format!("gap:{}", sep.gap), sep).flex_1())
+            .child(dynamic(move || {
+                let sep = sep.get();
+                render.render(format!("gap:{}", sep.gap), sep).flex_1()
+            }))
             .into_element();
     }
-    let label = match &sep.header {
-        Some(header) => header.to_string(),
-        None => format!("⋯ {}", sep.lines),
-    };
-    let gap = sep.gap as usize;
-    let expandable = sep.header.is_none();
+    let label = computed(move || {
+        item.with(|s| match &s.sep.header {
+            Some(header) => header.clone(),
+            None => SharedString::from(format!("⋯ {}", s.sep.lines)),
+        })
+    });
     part(
         place(view())
             .flex_row()
@@ -831,11 +850,13 @@ fn separator(
             .px(px(PAD))
             .bg(move || theme().muted)
             .text_color(move || theme().muted_foreground)
-            .child(text(label)),
+            .child(text(move || label.get())),
         props,
         DiffViewPart::Separator,
     )
     .on_press(move || {
+        let (gap, expandable) =
+            item.with_untracked(|s| (s.sep.gap as usize, s.sep.header.is_none()));
         if expandable {
             dv.expand(gap, DiffExpand::All, 0);
         }
