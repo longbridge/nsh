@@ -1234,7 +1234,7 @@ impl PangoTextEngine {
         // A bitmap font (color emoji) describes its strike's size; it is
         // scaled to the size asked for.
         desc.set_absolute_size(f64::from(size) * f64::from(pango::SCALE));
-        let metrics = font.metrics(None);
+        let metrics = font.metrics(Some(&pango::Language::default()));
         let mut desc = desc.to_str().to_string();
         if let Some(file) = font_file_of(font) {
             desc.push('\n');
@@ -2433,9 +2433,111 @@ impl TextEngine for PangoTextEngine {
 /// [`set_font_files`] still applies (#2504).
 fn measure_font_map() -> pango::FontMap {
     use glib::translate::FromGlibPtrFull;
+    keep_missing_glyphs_wide();
     let map = unsafe { fontconfig::pango_ft2_font_map_new() };
     unsafe { fontconfig::pango_ft2_font_map_set_resolution(map, 96.0, 96.0) };
     unsafe { pango::FontMap::from_glib_full(map.cast::<pango::ffi::PangoFontMap>()) }
+}
+
+type GetMetrics = unsafe extern "C" fn(
+    *mut pango::ffi::PangoFont,
+    *mut pango::ffi::PangoLanguage,
+) -> *mut pango::ffi::PangoFontMetrics;
+
+/// `pango_fc_font_get_metrics`, which [`get_metrics`] calls.
+static PANGO_GET_METRICS: OnceLock<Option<GetMetrics>> = OnceLock::new();
+
+/// Makes characters no font has as wide in every engine.
+///
+/// PangoFT2 gives them their font's average character width, which
+/// `pango_fc_font_get_metrics` leaves out where it would recurse. It tells
+/// by a flag that all threads share: with several engines (views) in the
+/// process, a font whose metrics are first read while another thread reads
+/// some kept a width of 0, and those characters had no room and no
+/// background. [`get_metrics`] adds the width that is missing.
+///
+/// PangoFT2's fonts, which only the engines use, take the method from
+/// `PangoFcFont`; pangocairo's, the main thread's, have their own.
+fn keep_missing_glyphs_wide() {
+    PANGO_GET_METRICS.get_or_init(|| {
+        // SAFETY: `PangoFcFont` is a static type, whose class stays once
+        // made (it is never unreferenced here), and starts with the
+        // `PangoFontClass` of its parent. The class of PangoFT2's fonts
+        // copies it when the first of them is made, in NSH after this:
+        // only `measure_font_map` makes their font maps.
+        unsafe {
+            let class = glib::gobject_ffi::g_type_class_ref(fontconfig::pango_fc_font_get_type());
+            let class = class.cast::<pango::ffi::PangoFontClass>().as_mut()?;
+            class.get_metrics.replace(get_metrics)
+        }
+    });
+}
+
+/// `PangoFontClass::get_metrics` of the engines' fonts, see
+/// [`keep_missing_glyphs_wide`].
+unsafe extern "C" fn get_metrics(
+    font: *mut pango::ffi::PangoFont,
+    language: *mut pango::ffi::PangoLanguage,
+) -> *mut pango::ffi::PangoFontMetrics {
+    let Some(Some(pango)) = PANGO_GET_METRICS.get() else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the arguments are the caller's.
+    let metrics = unsafe { pango(font, language) };
+    // Without a language: asked for a missing glyph's width.
+    if language.is_null() {
+        // SAFETY: the metrics are the ones the font keeps, and an engine's
+        // fonts are used on its thread alone. No reference to them is held
+        // while the width is measured, which reads them again.
+        unsafe {
+            if !metrics.is_null()
+                && (*metrics).approximate_char_width == 0
+                && let Some(width) = average_char_width(&glib::translate::from_glib_none(font))
+            {
+                (*metrics).approximate_char_width = width;
+            }
+        }
+    }
+    metrics
+}
+
+/// The average character width of `font` as `pango_fc_font_get_metrics`
+/// measures it, over the sample text of the user's language. `None` while
+/// this thread measures one: a sample may have missing glyphs itself.
+#[cold]
+fn average_char_width(font: &pango::Font) -> Option<i32> {
+    thread_local! {
+        static MEASURING: Cell<bool> = const { Cell::new(false) };
+    }
+    let map = font.font_map()?;
+    if MEASURING.replace(true) {
+        return None;
+    }
+    let layout = pango::Layout::new(&map.create_context());
+    layout.set_font_description(Some(&font.describe_with_absolute_size()));
+    let sample = pango::Language::default().sample_string();
+    layout.set_text(&sample);
+    let columns: i32 = sample
+        .chars()
+        .map(|c| {
+            // SAFETY: plain functions of a character.
+            let (none, wide) = unsafe {
+                (
+                    glib::ffi::g_unichar_iszerowidth(c as u32),
+                    glib::ffi::g_unichar_iswide(c as u32),
+                )
+            };
+            if none != 0 {
+                0
+            } else {
+                1 + i32::from(wide != 0)
+            }
+        })
+        .sum();
+    let width = layout.extents().1.width() / columns.max(1);
+    MEASURING.set(false);
+    // Not 0, which would be measured again for every such character.
+    Some(width.max(1))
 }
 
 mod fontconfig {
@@ -6468,6 +6570,36 @@ mod tests {
         // Right to left: the right edge is the start.
         assert_eq!(l.hit_test(size.width.0 + 5.0, 2.0).offset, 0);
         assert_eq!(l.hit_test(-5.0, 2.0).offset, 9);
+    }
+
+    /// A character no font has is as wide in every engine, also in those
+    /// that start at once ([`keep_missing_glyphs_wide`]).
+    #[test]
+    fn engines_starting_at_once_measure_missing_glyphs() {
+        // A private use character: drawn as a box with its code.
+        let missing = "\u{10fffd}";
+        let widths = |_| {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            // Every size is a font of its own, with metrics to read.
+            (10..40)
+                .map(|size| {
+                    let style = ResolvedTextStyle {
+                        font_size: Points(size as f32),
+                        ..Default::default()
+                    };
+                    let prepared = engine.prepare(&text(&[(missing, style)]));
+                    engine.measure(&prepared, None).width.0
+                })
+                .collect::<Vec<_>>()
+        };
+        let all: Vec<_> = std::thread::scope(|scope| {
+            let engines: Vec<_> = (0..4).map(|n| scope.spawn(move || widths(n))).collect();
+            engines.into_iter().map(|e| e.join().unwrap()).collect()
+        });
+        for engine in &all {
+            assert!(engine.iter().all(|&w| w > 0.0), "{engine:?}");
+            assert_eq!(engine, &all[0]);
+        }
     }
 
     /// `verticalAlign` on a span (`baseline_shift`): its glyphs, background
