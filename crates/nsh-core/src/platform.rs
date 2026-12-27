@@ -469,11 +469,12 @@ pub struct Environment {
     /// environment stay the platform's ([`Self::at_ui_scale`] converts
     /// them).
     pub ui_scale: f32,
-    /// The user's language is written right to left.
+    /// The surface runs right to left: the user's language is written so.
     pub rtl: bool,
-    /// The direction the surface is laid out in whatever language the app
-    /// shows: a page's own (`<html dir>`). `Inherit` follows the language.
-    pub direction: crate::element::LayoutDirection,
+    /// [`Self::rtl`] is the surface's own direction (a page's `<html dir>`),
+    /// which stands whatever language the app shows. The user's language
+    /// gives way to the one of the app's text.
+    pub explicit_direction: bool,
     /// The user asked for less motion (iOS Reduce Motion, Android's
     /// animator duration scale at 0).
     pub reduce_motion: bool,
@@ -698,7 +699,7 @@ impl Default for Environment {
             font_scale: 1.0,
             ui_scale: 1.0,
             rtl: false,
-            direction: crate::element::LayoutDirection::Inherit,
+            explicit_direction: false,
             reduce_motion: false,
             pixel_ratio: 1.0,
             screen_reader: false,

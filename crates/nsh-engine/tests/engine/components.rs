@@ -4381,7 +4381,7 @@ fn a_js_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
     }
     // A page's own direction stays, also where it is that of the user's
     // Arabic.
-    environment.direction = nsh_core::element::LayoutDirection::Rtl;
+    environment.explicit_direction = true;
     let (_engine, rx) = start_in(&LANGUAGE_PACK.replace("CHANGE", "{}"), environment);
     assert_eq!(shown(&rx, "Hello").0, Some(true));
 }

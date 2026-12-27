@@ -4241,6 +4241,7 @@ class Player {
     const languages = navigator.languages?.length ? navigator.languages : [navigator.language];
     const locale = languages.find(Boolean) ?? Intl.DateTimeFormat().resolvedOptions().locale;
     const dir = document.documentElement.getAttribute("dir");
+    const directed = dir === "rtl" || dir === "ltr";
     // The root's font size is the browser's default text size unless the
     // page sets one: 16px at 100%.
     const fontSize = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
@@ -4251,8 +4252,9 @@ class Player {
       // first; `languagechange` tells their changes.
       languages: [...new Set([locale, ...languages.filter(Boolean)])],
       regional: regional(locale),
-      rtl: rightToLeft(locale),
-      direction: dir === "rtl" || dir === "ltr" ? dir : null,
+      rtl: directed ? dir === "rtl" : rightToLeft(locale),
+      // The page's own, which stands whatever language the app shows.
+      explicitDirection: directed,
       reduceMotion: this.reducedMotion.matches,
       // Pages hear of no change of it; it is read again with the rest.
       accentColor: webAccent(),

@@ -2294,23 +2294,20 @@ impl<M: TextEngine> Core<M> {
     /// `env`: as the language its text shows in is written. The platform's
     /// `rtl` is that of the user's first language, which an app may have no
     /// translations for: on an Arabic device, one in English and Chinese
-    /// shows its English, left to right. A page's own `direction` stands
-    /// whatever the language. Where `rtl` is not that of the user's first
-    /// language (the system's beside an embedding app's language, a test's),
-    /// it was decided apart from it, and an app without translations says
-    /// nothing of its language: `rtl` stays.
+    /// shows its English, left to right. A page's own direction stands
+    /// whatever the language. So does an `rtl` that is not that of the
+    /// user's first language (the system's beside an embedding app's
+    /// language, a test's), and that of an app without translations, which
+    /// says nothing of its language.
     #[doc(hidden)]
     pub fn lays_out_rtl(&self, env: &crate::platform::Environment) -> bool {
-        use crate::element::LayoutDirection;
-        match env.direction {
-            LayoutDirection::Ltr => return false,
-            LayoutDirection::Rtl => return true,
-            LayoutDirection::Inherit => {}
+        let languages = env.locale_settings.languages;
+        if env.explicit_direction || languages.first().right_to_left() != env.rtl {
+            return env.rtl;
         }
         let _entered = self.components.runtime.enter();
         let translations = crate::element::global::<crate::i18n::Translations>().get_untracked();
-        let languages = env.locale_settings.languages;
-        if translations.locales().is_empty() || languages.first().right_to_left() != env.rtl {
+        if translations.locales().is_empty() {
             return env.rtl;
         }
         crate::i18n::text_locale(&translations, env.locale, languages).right_to_left()
