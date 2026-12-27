@@ -656,6 +656,94 @@ fn a_held_download_from_a_host_the_grant_does_not_allow_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[component]
+fn NarrowedDownloads() -> impl IntoElement {
+    web_view("https://example.com/")
+        .allow_navigation(["example.com"])
+        .on_download_pending(|pending: &WebDownloadPending| {
+            PENDING.with(|slot| *slot.borrow_mut() = Some(pending.clone()));
+        })
+        .on_download(|download: &WebDownload| {
+            DOWNLOADS.with(|list| list.borrow_mut().push(download.clone()));
+        })
+        .into_element()
+}
+
+/// The web view's own `allowNavigation` narrows its downloads as it does its
+/// pages, also when the app's grant allows every host or none is declared.
+#[test]
+fn a_download_stays_within_the_web_views_allow_navigation() {
+    for access in [None, Some(webview_hosts(&["*"]))] {
+        reset();
+        let mut c = core();
+        if let Some(access) = access {
+            c.set_access(access);
+        }
+        c.mount_root(&crate::element::Root::new::<NarrowedDownloads>(|| ()));
+        let batch = c.commit().unwrap();
+        let web = web_node(&batch);
+
+        let outside = "https://files.example.org/secret.bin";
+        assert!(c.component_event(web, EventKind::DownloadOffer, &offer_at("n1", outside)));
+        let (_, request, operation) = wait_request(&mut c);
+        assert!(
+            matches!(
+                operation,
+                crate::webview::WebViewOperation::CancelDownload { ref id } if id == "n1"
+            ),
+            "the refused transfer is released: {operation:?}"
+        );
+        assert!(pending().is_none(), "a refused download is never offered");
+        let events = downloads();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].code.as_deref(),
+            Some(crate::element::codes::ACCESS_DENIED)
+        );
+        reply_ok(&mut c, web, request);
+
+        for (id, url) in [
+            ("n2", "https://example.com/report.bin"),
+            ("n3", "data:text/plain,own"),
+        ] {
+            assert!(c.component_event(web, EventKind::DownloadOffer, &offer_at(id, url)));
+            pump(&mut c);
+            assert_eq!(pending().expect("offered").url, url);
+        }
+    }
+}
+
+#[component]
+fn OriginDownloads() -> impl IntoElement {
+    web_view("http://127.0.0.1:18732/")
+        .allow_origin("http://127.0.0.1:18732")
+        .on_download_pending(|pending: &WebDownloadPending| {
+            PENDING.with(|slot| *slot.borrow_mut() = Some(pending.clone()));
+        })
+        .into_element()
+}
+
+/// A page shown through `allowOrigin` may download from that origin.
+#[test]
+fn a_download_from_the_web_views_allow_origin_is_offered() {
+    reset();
+    let mut c = core();
+    c.set_access(Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(
+            &serde_json::json!({ "webview": { "hosts": [], "runtimeOrigin": true } }),
+        )
+        .unwrap(),
+        granted: None,
+    }));
+    c.mount_root(&crate::element::Root::new::<OriginDownloads>(|| ()));
+    let batch = c.commit().unwrap();
+    let web = web_node(&batch);
+    let own = "http://127.0.0.1:18732/report.bin";
+    assert!(c.component_event(web, EventKind::DownloadOffer, &offer_at("o1", own)));
+    pump(&mut c);
+    assert_eq!(pending().expect("offered").url, own);
+}
+
 /// An automatic download takes the same grant: a refused one stages
 /// nothing in the app's data directory.
 #[test]

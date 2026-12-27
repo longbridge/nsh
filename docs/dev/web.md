@@ -110,7 +110,8 @@ identities, repeated start/stop, startup failures, cancellation/replacement duri
 await, facade-loading failures, and cleanup errors with a reentrant reset. A fetched bootstrap with a syntax
 error, a thrown exception or no initialization callback must reject startup, release its realm and allow a
 replacement to start. A second HTTP origin serves the runtime with CORS headers to check CDN bootstrap
-loading, execution errors and recovery. Each case has a fresh browser context and page; repeated
+loading, execution errors and recovery, and the same page in a sandboxed frame (an opaque origin), where `runSource`
+runs the app in the page's own document. Each case has a fresh browser context and page; repeated
 runs within a case reuse its Player. Request gates and explicit fixture events coordinate cancellation rather
 than fixed delays. Assertions cover public promise outcomes, cleanup and a usable replacement, independently
 of garbage-collection timing or whether a detached realm resumes its JavaScript continuation.
@@ -216,7 +217,7 @@ build to the same file) and takes `nsh.js` from the crate.
   (`appId`: the `nsh.json` id, the page's `app.id`; a Rust app's root carries its own), without `limits`: a published
   app runs on its own, with none (`sandbox.md`); an app whose capabilities restrict `network`
   gets a CSP `connect-src` meta with `'self'` and explicit HTTP / WebSocket scheme, host and port sources
-  (`web::connect_src`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
+  (`web::connect_src`, joined in one meta with the `frame-src` of the web views' hosts, `web::page_policy`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
   `host:*`), as the browser follows redirects before NSH could check them. Relative URLs resolve against the page
   (`document.baseURI`, `nsh_set_base_url`) as it starts: the page's script resolves its `app` URLs (and the head's
   requests are keyed the same way), the `Player` its `assets`, `data` and `assetBase` and the app's relative
@@ -282,7 +283,19 @@ Rust toolchain or a linker; how is in the module docs of `crates/nsh-cli/src/web
 through wasm-bindgen (`crates/nsh-cli/src/bindgen.rs`) is split the same way, before wasm-bindgen runs
 (`web::link`): wasm-bindgen rewrites the module it reads, and its output could not be split, so it runs on the main
 module alone. What wasm-bindgen reads or rewrites stays in the main module, and the CLI checks that its output still
-has what the side modules import from it. A Rust app's runtime, with wasm-bindgen or without, splits off the gates
+has what the side modules import from it. A side module can call a JS import or generic shim through a forwarding
+function in the main module: wasm-bindgen can change the import's signature without changing the one the
+side calls. Descriptors, generic import shims and references to their table slots stay in the main module.
+
+A GPU view's first canvas (`op_gpu`) loads `nsh_feature_gpu` on browsers with WebGPU. The app registers
+its renderers as usual; props, size and visibility can change while the WebGPU device and drawing code
+load. When the device is ready it attaches only the views still mounted, with their current state.
+A failed download reports `onError` once to each waiting renderer. A new renderer can retry the download.
+If WebGPU is absent or the device request fails, the runtime also reports the failure to later renderers
+without trying again. Unlike the native shader feature, the browser's GLSL translator is not needed by
+`gpuView` alone.
+
+A Rust app's runtime, with wasm-bindgen or without, splits off the gates
 of the `nsh/base` parts and of shaders (`web::rust_on_demand`), and those of the parts of its own UI sets
 (`web::rust_on_demand_parts`, below), which the page loads the first time the app makes a component of the part by
 name or shows a shader, not before it starts. A part of its own sets whose component the app also makes by type
@@ -520,10 +533,12 @@ a crate's own extern blocks, and wasm-bindgen intrinsics (`JsValue::as_string`, 
 (`__wbg___wbindgen_throw_…` or `__wbindgen_throw`) and `__wbindgen_externref_xform__` imports alone do not
 trigger processing: linking wasm-bindgen can retain these even without calling JS (chrono's default
 `wasmbind` without `Utc::now`). Such a module is copied and served as before, without the CLI.
-Otherwise `bindgen::process` runs the `wasm-bindgen` CLI
-(`NSH_WASM_BINDGEN`, else `PATH`) of the version the module records (the first record of its
-`__wasm_bindgen_unstable` section, `{"schema_version":…,"version":"0.2.129"}`; `bindgen::check_cli` stops the build
-with both versions and the install command when the CLI's differs) with `--target web --no-typescript
+Otherwise `bindgen::process` runs the CLI of the version the module records in its first
+`__wasm_bindgen_unstable` record. An explicit `NSH_WASM_BINDGEN` must match. Without it, a matching CLI on
+`PATH` wins. For `KNOWN` only, `bindgen/tool.rs` pins the SHA-256 of each supported host's release archive and
+executable. It checks the executable in `check::cache()` before reuse and the archive before extracting just
+that file. For other hosts and versions `check_cli` gives the install command.
+The CLI runs with `--target web --no-typescript
 --omit-default-module-path` (the page hands the module over: the glue names no `<module>_bg.wasm`). It writes into
 `<module>-bindgen.tmp/`, which replaces `<module>-bindgen/` once the glue is adapted, and then renames
 wasm-bindgen's module over the built one (`nsh-dev.wasm`, a Rust app's `nsh-rust-dev.wasm`, or the published main
@@ -561,8 +576,8 @@ as a module key, matching the Wasm binary. Publication keeps those keys unchange
 separate `inline_js` blocks keep their own modules.
 `cargo test -p nsh-cli bindgen -- --ignored` runs the CLI on a real module
 (`wasm_bindgen_runs_on_a_real_module`: a crate built for `wasm32-unknown-unknown` with the CLI's wasm-bindgen; it
-needs the target, the CLI, the crates and Node.js). It instantiates the development and minified, relocated glue
-with the processed Wasm and calls both direct numeric imports and string-converting imports.
+needs the target, a local or downloadable CLI, the crates and Node.js). It instantiates the development and
+minified, relocated glue with the processed Wasm and calls both direct numeric imports and string-converting imports.
 
 The browser calls the glue's closures outside any `nsh_*` call (a WebSocket message), so a task they wake must make
 the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `request_pump` import, which
@@ -605,7 +620,7 @@ cryptographic entropy comes from the browser's `crypto.getRandomValues`. The `pa
 
 `filesystem.rs` implements `FileSystem` through the player's Origin Private File System bridge. Rust checks the app's file grants, normalizes paths relative to its configured data directory and enforces quotas before sending an operation. OPFS persists files in an app-specific namespace within the page's origin and requires a secure context. File modification time comes from browser metadata; unknown access/birth times and modes are zero. `rename` uses the browser handle's atomic `move` operation, reporting `ENOTSUP` when that operation is unavailable. OPFS entries are files and directories; `readlink` reports `EINVAL`.
 
-`websocket.rs` implements the shared `WebSocketTransport` with browser WebSocket. Both the global constructor and the `websocket` module's `connect` use it, with HTTP capability checks, Rust queue/message/connection limits, deadlines and cancellation. The browser's WebSocket API has no flow control, so while the module's unread queue is full the task is paused (`WebSocketTask::pause`, `websocket_pause`) and `web/nsh.js` holds the socket's events in the page, in order, delivering them again as the app reads; the browser's `error` event carries no reason and rejects with `ERR_SOCKET_CLOSED`. Custom handshake headers report an explicit unsupported-option error. NSH checks the initial normalized URL; browser policy controls WebSocket redirects, mixed content and connection access. Native WebSocket handshakes reject redirects. Raw TCP and subprocess calls return typed platform errors; their modules and metadata exports still load.
+`websocket.rs` implements the shared `WebSocketTransport` with browser WebSocket. Both the global constructor and the `websocket` module's `connect` use it, with HTTP capability checks, Rust queue/message/connection limits, deadlines and cancellation. The browser's WebSocket API has no flow control, so while the module's unread queue is full the task is paused (`WebSocketTask::pause`, `websocket_pause`) and `web/nsh.js` holds the socket's events in the page, in order, delivering them again as the app reads. What a peer sends meanwhile is bounded there (`WEBSOCKET_HELD`, 64 MiB, a message counting 256 bytes more than its data): past it the page closes the socket, and the app reads what was held, then the error and a close with code 1008; the browser's `error` event carries no reason and rejects with `ERR_SOCKET_CLOSED`. Custom handshake headers report an explicit unsupported-option error. NSH checks the initial normalized URL; browser policy controls WebSocket redirects, mixed content and connection access. Native WebSocket handshakes reject redirects. Raw TCP and subprocess calls return typed platform errors; their modules and metadata exports still load.
 
 A granted `process.exit(code?)` follows the engine's `ExitApp` command to the player. The player queues `Player.reset()` in a microtask after the current mount batch returns, stopping the app and clearing its surface while retaining the host page. Deferring disposal avoids reentering and freeing the VM during its batch callback; the queued action checks the app identity so it cannot reset a replacement app.
 
@@ -1275,7 +1290,8 @@ browsers' touches into what phones report:
 - **File and link drops** (`installFileDrop`, `nsh_file_drop`, `event::file_drop`): drags whose `DataTransfer.types`
   include `Files` or `text/uri-list` (never plain text alone) are accepted with `dropEffect = "copy"` over the nearest
   `onFileDrop` destination. Because browsers hide drag data until the drop, hover acceptance of `text/uri-list` is
-  provisional and `onFileDragEnter` reports only file item MIME types and no links. A drop carrying `Files` takes the
+  provisional and `onFileDragEnter` reports only file item MIME types and no links. `onFileDragOver` sends `dragover`'s
+  `mouseEvent` when it differs from the last one sent. A drop carrying `Files` takes the
   file path and delivers files only (no links), because `DataTransfer` ties no URL to a file (an image dragged out of a
   page can offer both its `File` and URL); a drop without `Files` forwards non-comment lines of `text/uri-list` to
   Rust, where `event::file_drop` classifies them with `nsh_core::platform::web_link`. When a `text/uri-list` drop
@@ -1422,8 +1438,20 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   message. The injected scripts are `<script>`s at the start and end (after a doctype). A URL loads as it is, keeping
   its origin unless it is the player's own (which must not reach it either); the browser hides what such a page
   does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
-  the frame again. Navigations inside a frame are not checked against the `webview` capability (the core checks the
-  source it is given).
+  the frame again. The core checks the source it is given against the `webview` capability; the
+  published page's CSP `frame-src` (`web::frame_src`) holds navigations inside the frame to the same hosts. HTML
+  inherits that policy as every `srcdoc` does, so the frames nested in it are held to them too. No `frame-src` without
+  a declaration, with `"*"` or with `runtimeOrigin` (a static page cannot list an origin known at run time, and a later
+  policy can only narrow), nor on the development page or in a page that calls `createPlayer`. `allowNavigation` does
+  nothing here: a policy is the page's, not one frame's.
+  `web-view-hosts-browser.test.mjs` checks the packaged app `tests/web/web-view-hosts` in Chrome.
+  `focus()` on a web view that is no stop of Tab focuses the `<iframe>` (`focusPressable`): a page of another origin cannot take the keyboard from the app on its own, and Chrome drops the page's focused element as
+  the focus leaves the frame, so the page puts its caret back in its window's `focus` event
+  (`crates/nsh-platform-web/tests/web-focus`, `--target web` only). A page still loading hears no focus the frame
+  has already, so the frame gives it up and takes it again as the page loads (`webLoaded`): after a `focus()` that
+  came first, and when a new source or `reload` replaces the page that had the keyboard. The frame has
+  `allowfullscreen` and `allow="clipboard-write *"`, without which the browser refuses a page's full-screen control and
+  "Copy" button (`click-browser.test.mjs`). Both need the user's press in the page; reading the clipboard is not given.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source

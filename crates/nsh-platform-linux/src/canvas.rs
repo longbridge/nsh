@@ -1379,7 +1379,7 @@ impl TextCache {
         layout.set_font_description(Some(&crate::text::main_font_description(
             &font.text_style(),
         )));
-        layout.set_text(text);
+        layout.set_text(&crate::text::sanitize_nul(text));
         // `fontVariantNumeric` (tabular figures in charts...), as the text
         // engine sets OpenType features.
         if font.variant.0 != 0 {
@@ -3202,6 +3202,15 @@ mod tests {
             assert!(card.state().clips());
             assert!(in_sight(&near), "a canvas scaled into the bounds shows");
             assert!(!in_sight(&far), "a canvas scaled below the bounds does not");
+        });
+    }
+
+    #[test]
+    fn text_cache_handles_interior_nul() {
+        crate::gtk_test::run(|| {
+            let mut cache = TextCache::default();
+            let layout = cache.layout(&Arc::from("a\0b"), &CanvasFont::default());
+            assert_eq!(layout.text().as_str(), "a\u{fffd}b");
         });
     }
 }

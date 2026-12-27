@@ -312,6 +312,11 @@ impl Host {
         }
     }
 
+    /// Whether the stop flag ([`Host::set_stop_flag`]) cut a script off.
+    pub fn cut_off(&self) -> bool {
+        self.budget.cut_off()
+    }
+
     /// Why the VM was stopped, if it was: it ran out of memory, or the app
     /// went over a quota. No JS runs after that; the views stay as they are.
     pub fn fatal(&self) -> Option<String> {
@@ -1318,7 +1323,10 @@ impl Host {
             for rejection in rejections {
                 let mut text = String::new();
                 if let Ok(reason) = rejection.reason(&cx) {
-                    console::format_value(&reason, &mut text);
+                    // Stopped by the VM: what there is of it is reported.
+                    if console::format_value(&reason, &mut text).is_err() {
+                        cx.catch();
+                    }
                 }
                 // An error without a stack ends with its empty line.
                 text.truncate(text.trim_end().len());
@@ -1975,9 +1983,18 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             // Contents come only where there are no paths (the Web, macOS file promises).
             obj.set("files", rquickjs::Array::new(cx.clone())?)?;
             obj.set("links", rquickjs::Array::new(cx.clone())?)?;
-            if let EventPayload::FileDropAt { page_position, .. } = payload {
-                obj.set("pagePosition", point_object(cx, *page_position)?)?;
-            }
+            let modifiers = match payload {
+                EventPayload::FileDropAt {
+                    page_position,
+                    modifiers,
+                    ..
+                } => {
+                    obj.set("pagePosition", point_object(cx, *page_position)?)?;
+                    *modifiers
+                }
+                _ => Default::default(),
+            };
+            obj.set("modifiers", modifiers_object(cx, &modifiers)?)?;
         }
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
@@ -2030,6 +2047,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             if let Some(at) = drop.page_position {
                 obj.set("pagePosition", point_object(cx, at)?)?;
             }
+            obj.set("modifiers", modifiers_object(cx, &drop.modifiers)?)?;
         }
         EventPayload::TextDrop(drop) => {
             obj.set("text", drop.text.as_str())?;
@@ -3330,6 +3348,61 @@ const report = (v) => text(String(v));
     }
 
     #[test]
+    fn gpu_view_keeps_a_renderers_own_error_events_and_props() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { gpuView } from "nsh";
+            globalThis.seen = [];
+            globalThis.views = [
+                gpuView("scene", { props: [] })({ onError: e => seen.push(e.message) }),
+                ...["error", "Error"].map(name =>
+                    gpuView("scene", { props: [], events: [name] })({ onError: e => seen.push(e.code) })
+                ),
+                gpuView("scene", { props: ["onError"] })({ onError: "retry" })
+            ];"#,
+        )
+        .unwrap();
+        let ops = ops(&host);
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp { prop: nsh_core::Prop::ComponentProp(name, Some(value)), .. }
+                if &**name == "onError" && value == "retry"
+        )));
+        let views: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::GpuView,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(views.len(), 4);
+        for &id in &views {
+            host.dispatch_event(
+                id,
+                EventKind::Error,
+                &EventPayload::Error {
+                    message: "GPU unavailable".into(),
+                },
+            );
+        }
+        for (&id, name) in views[1..3].iter().zip(["error", "Error"]) {
+            host.dispatch_event(
+                id,
+                EventKind::NativeEvent,
+                &EventPayload::Native {
+                    name: name.into(),
+                    data: serde_json::json!({ "code": name }),
+                },
+            );
+        }
+        let seen: Vec<String> = host.cx.with(|cx| cx.globals().get("seen").unwrap());
+        assert_eq!(seen, ["GPU unavailable", "error", "Error"]);
+    }
+
+    #[test]
     fn a_pointerless_press_has_no_clicks() {
         // A keyboard or assistive technology activation (#2506) must not
         // read as a click at the origin: `clickCount` 0, as the DOM's
@@ -3618,6 +3691,44 @@ const report = (v) => text(String(v));
             assert_eq!(actual, uris);
             let types: Vec<String> = value.as_object().unwrap().get("mimeTypes").unwrap();
             assert_eq!(types, ["text/plain", ""]);
+        });
+    }
+
+    #[test]
+    fn file_drops_say_the_modifier_keys_held_as_they_were_let_go() {
+        let host = Host::new().unwrap();
+        let alt = nsh_core::keymap::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let uris = vec!["file:///tmp/a.txt".to_owned()];
+        let page_position = nsh_core::geometry::point(nsh_core::Points(3.0), nsh_core::Points(4.0));
+        let contents = nsh_core::FileContents::new(Vec::new(), Vec::new(), Some(page_position))
+            .with_uris(uris.clone());
+        let payloads = [
+            (EventPayload::FileDrop(uris.clone()), false),
+            (
+                EventPayload::FileDropAt {
+                    uris,
+                    page_position,
+                    modifiers: alt,
+                },
+                true,
+            ),
+            (
+                EventPayload::FileContents(Box::new(contents.clone().with_modifiers(alt))),
+                true,
+            ),
+            (EventPayload::FileContents(Box::new(contents)), false),
+        ];
+        host.cx.with(|cx| {
+            for (payload, expected) in payloads {
+                let value = payload_object(&cx, &payload).unwrap();
+                let held: rquickjs::Object<'_> =
+                    value.as_object().unwrap().get("modifiers").unwrap();
+                assert_eq!(held.get::<_, bool>("alt").unwrap(), expected, "{payload:?}");
+                assert!(!held.get::<_, bool>("control").unwrap());
+            }
         });
     }
 
@@ -4558,6 +4669,29 @@ const report = (v) => text(String(v));
         assert_eq!(
             reported(&host),
             ["05:30 GMT+05:30", "05:30 GMT+05:30", "05:30 GMT+5:30",]
+        );
+    }
+
+    /// UTC's offset is written as another zone's at that offset is, and its
+    /// other names stay `UTC`.
+    #[test]
+    fn utcs_offset_is_written_as_an_offset() {
+        let host = host_with_zones(&["America/New_York"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const zone of ["UTC", "Etc/GMT", "+00:00"])
+                report(["shortOffset", "longOffset", "short", "long"]
+                    .map(style => time(zone, style).format(0)).join());
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "00:00 GMT,00:00 GMT,00:00 UTC,00:00 UTC",
+                "00:00 GMT,00:00 GMT,00:00 UTC,00:00 UTC",
+                "00:00 GMT,00:00 GMT,00:00 GMT,00:00 GMT",
+            ]
         );
     }
 
@@ -5675,6 +5809,29 @@ source.set(2);"#,
         host.collect_garbage();
         assert!(logs::take().is_empty());
         assert_eq!(host.pending_rejections(), 0);
+    }
+
+    /// Describing a value that is not JSON throws inside the VM: left pending,
+    /// the exception was the result of the next `import()`.
+    #[test]
+    fn what_a_log_throws_does_not_reach_the_next_import() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"const loop = {};
+            loop.self = loop;
+            console.error(loop);
+            import("os").then(() => { globalThis.loaded = true; });"#,
+        )
+        .unwrap();
+        assert!(host.eval_script("t", "loaded").unwrap());
+        assert_eq!(logs::take(), ["[object Object]"]);
+
+        host.eval_source("const loop = {}; loop.self = loop; Promise.reject(loop);")
+            .unwrap();
+        assert_eq!(logs::take(), ["unhandled rejection: [object Object]"]);
+        assert!(!host.has_exception());
+        host.eval_source(r#"import "zlib";"#).unwrap();
     }
 
     #[test]

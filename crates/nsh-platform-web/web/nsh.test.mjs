@@ -762,6 +762,43 @@ test("a view that only highlights files dragged over it hears the drag leave whe
   assert.deepEqual(heard, [[97, "onFileDragEnter"], [97, "onFileDrop"]]);
 });
 
+test("a file drag tells its moves and key changes, once each while it rests", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, f) => listeners.set(type, f) };
+  const target = { _id: 98, _events: new Set(["onFileDragEnter", "onFileDragOver", "onFileDrop"]), parentNode: root };
+  const quiet = { _id: 99, _events: new Set(["onFileDrop"]), parentNode: root };
+  player.mousePoint = (el, e) => [e.clientX - 10, e.clientY - 20];
+  player.point = (e) => [e.clientX, e.clientY];
+  const heard = [];
+  player.fileDrop = (el, kind, info) => heard.push([el._id, kind ? "drop" : "enter", info.modifiers]);
+  player.event = (id, name, e) => heard.push([id, name, e.position, e.pagePosition, e.modifiers.control, e.pressedButton]);
+  player.installFileDrop(root);
+  const fire = (type, on, clientX, ctrlKey) => listeners.get(type)({
+    target: on, clientX, clientY: 34, ctrlKey, buttons: type === "drop" ? 0 : 1,
+    dataTransfer: { types: ["Files"], items: [] }, preventDefault() {},
+  });
+  const over = (x, control) => [98, "onFileDragOver", { x: x - 10, y: 14 }, { x, y: 34 }, control, "left"];
+  fire("dragenter", target, 12, false);
+  fire("dragover", target, 12, false);
+  fire("dragover", target, 12, true);
+  fire("dragover", target, 12, true);
+  fire("dragover", target, 15, true);
+  fire("dragover", quiet, 15, true);
+  fire("dragover", target, 15, true);
+  fire("drop", target, 15, true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(heard, [
+    [98, "enter", undefined],
+    over(12, false),
+    over(12, true),
+    over(15, true),
+    [98, "enter", undefined],
+    over(15, true),
+    [98, "drop", { control: true, alt: false, shift: false, platform: false }],
+  ]);
+});
+
 test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
   const { player } = fakePlayer();
   const listeners = new Map();
@@ -786,7 +823,7 @@ test("a directory-only file drop keeps the async microtask and current-app guard
   listeners.get("drop")(dirDrop());
   assert.equal(calls.length, 0);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, files: [] }, parts: [] }]);
+  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, modifiers: { control: false, alt: false, shift: false, platform: false }, files: [] }, parts: [] }]);
 
   calls.length = 0;
   listeners.get("drop")(dirDrop());
@@ -946,7 +983,7 @@ test("input autofill hints are set, changed and cleared on both field kinds", ()
   }
 });
 
-test("input autoCorrect sets spellcheck and the autocorrect attribute on both field kinds", () => {
+test("input spellCheck controls spellcheck while autoCorrect controls the autocorrect attribute on both field kinds", () => {
   const { player } = fakePlayer();
   const attrs = new Map();
   const field = {
@@ -960,12 +997,18 @@ test("input autoCorrect sets spellcheck and the autocorrect attribute on both fi
   for (const multiline of [false, true]) {
     field.tagName = multiline ? "TEXTAREA" : "INPUT";
     for (const autoCorrect of [true, false, true]) {
-      player.op_in(["in", 1, { multiline, autoCorrect }, null]);
+      player.op_in(["in", 1, { multiline, autoCorrect, spellCheck: autoCorrect }, null]);
       assert.equal(field.spellcheck, autoCorrect);
       assert.equal(attrs.get("autocorrect"), autoCorrect ? "on" : "off");
     }
+    player.op_in(["in", 1, { multiline, autoCorrect: false, spellCheck: true }, null]);
+    assert.equal(field.spellcheck, true);
+    assert.equal(attrs.get("autocorrect"), "off");
+    player.op_in(["in", 1, { multiline, autoCorrect: true, spellCheck: false }, null]);
+    assert.equal(field.spellcheck, false);
+    assert.equal(attrs.get("autocorrect"), "on");
     // A password shown as plain text is never corrected, whatever autoCorrect says.
-    player.op_in(["in", 1, { multiline, autoCorrect: true, autoComplete: "current-password" }, null]);
+    player.op_in(["in", 1, { multiline, autoCorrect: true, spellCheck: false, autoComplete: "current-password" }, null]);
     assert.equal(field.spellcheck, false);
     assert.equal(attrs.get("autocorrect"), "off");
   }
@@ -1676,7 +1719,10 @@ test("stopping a player releases GPU canvases and ignores queued observer callba
   const { player } = fakePlayer();
   const el = { _id: 2, insertBefore() {} };
   player.views = new Map([[2, el]]);
+  let requests = 0;
+  player.wasm.nsh_feature_gpu = () => { requests++; };
   player.op_gpu(["gpu", 2, true]);
+  assert.equal(requests, 1);
   player.stop();
   player.stop();
   assert.equal(removed, 1);
@@ -4723,6 +4769,48 @@ test("a paused WebSocket holds its events, in order, until the engine resumes it
   }
 });
 
+test("a WebSocket whose peer keeps sending while the app does not read is closed", async () => {
+  const { player } = fakePlayer();
+  let socket;
+  const saved = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    protocol = "";
+    closed = 0;
+    constructor() { socket = this; }
+    close() { this.closed++; }
+  };
+  const kinds = [];
+  player.wasm.nsh_websocket_event = (id, kind, p, l, code) => {
+    kinds.push(kind === 4 ? `4:${code}` : `${kind}`);
+    if (kinds.length === 1) player.websocketPause(id, true);
+    return -1;
+  };
+  try {
+    player.wasm.nsh_alloc = () => 0;
+    player.wasm.memory.buffer = new ArrayBuffer(16 * 1024 * 1024);
+    for (const [data, count] of [[new ArrayBuffer(8 * 1024 * 1024), 8], ["a".repeat(4 * 1024 * 1024), 8], ["", 262145]]) {
+      kinds.length = 0;
+      player.websocketStart(1, { url: "ws://example.test/", protocols: [] });
+      socket.onopen();
+      let held = 0;
+      while (socket.onmessage && held <= count) { socket.onmessage({ data }); held++; }
+      assert.equal(held, count, "messages until the socket closed");
+      assert.equal(socket.closed, 1);
+      assert.equal(player.websockets.get(1).nshHold.events.length, count + 1);
+      // The app reads again: what came first, then the error and the end.
+      player.websocketPause(1, false);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(player.websockets.get(1).nshHold.events.length, 0);
+      assert.deepEqual(kinds.slice(-3), [typeof data === "string" ? "1" : "2", "3", "4:1008"]);
+      assert.equal(kinds.length, count + 2);
+      player.websocketCancel(1);
+    }
+  } finally {
+    clearTimeout(player.timer);
+    globalThis.WebSocket = saved;
+  }
+});
+
 test("an AudioPlayer the user resumes outside the app reports playing", async (t) => {
   const original = globalThis.Audio;
   t.after(() => { globalThis.Audio = original; });
@@ -4875,6 +4963,31 @@ function withCanvases(f) {
     globalThis.document = document;
   }
 }
+
+test("one failed GPU load notifies the runtime once and a replacement renderer can retry", async (t) => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { gpu: {} } });
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, "navigator", saved);
+    else delete globalThis.navigator;
+  });
+  t.mock.method(console, "warn", () => {});
+  const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
+  player.options = { sides: { nsh_feature_gpu: { url: "gpu.wasm", gate: "g" } } };
+  let failures = 0;
+  player.wasm = { nsh_gpu_load_failed() { failures++; } };
+  const canvas = {};
+  player.views = new Map([[2, { _gpuCanvas: canvas }], [3, { _gpuCanvas: {} }]]);
+  player.op_gpu(["gpu", 2, true]);
+  player.op_gpu(["gpu", 3, true]);
+  await assert.rejects(player.sideLoads.get("nsh_feature_gpu"), /HTTP 503/);
+  assert.equal(failures, 1);
+  player.op_gpu(["gpu", 2, true]);
+  await player.sideLoads.get("nsh_feature_gpu");
+  assert.deepEqual(compiled, ["gpu.wasm", "gpu.wasm"]);
+  assert.deepEqual(gates, ["g"]);
+  assert.equal(player.view(2)._gpuCanvas, canvas);
+});
 
 test("two players can mount GPU canvases with the same view id", (t) => {
   const { document, ResizeObserver } = globalThis;
@@ -5148,6 +5261,16 @@ test("going back with animation \"none\" and no shader that runs leaves at once"
   player.goBack(top);
   assert.equal(top.style.visibility, "hidden");
   assert.ok(sent.some(([name]) => name === "onDismiss"), "dismissed at once");
+});
+
+test("a page going back lets go of the scroll a view in it hears", () => {
+  const { player, stack } = stackPlayer(false);
+  screenOf(stack, 2, "default");
+  const row = {};
+  const top = Object.assign(screenOf(stack, 4, "none"), { contains: (el) => el === row });
+  player.wheelHeard = { el: row, takes: false, t: 0 };
+  player.goBack(top);
+  assert.equal(player.wheelHeard, null);
 });
 
 test("a page the browser went back from with its own motion leaves at once", (t) => {
@@ -11527,6 +11650,42 @@ test("links and addresses resolve against the site's base where the page names i
   }
 });
 
+test("a link to code has no address in the page", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => fakeElement(tag), activeElement: null, baseURI: "https://a.test/" };
+  try {
+    for (const siteBase of [null, "https://a.test/apps/notes/"]) {
+      const { player } = fakePlayer();
+      Object.assign(player, { views: new Map(), mouseTracked: new Set(), wheelTracked: new Set(), siteBase });
+      player.updateAria = () => {};
+      player.updateTouchAction = () => {};
+      const link = (href) => {
+        const el = fakeElement("div", { class: "nsh-v" });
+        Object.assign(el, { _id: 6, _kind: "view", _events: new Set(["onPress"]), _frame: null });
+        player.views.set(6, el);
+        player.op_vp([, 6, { role: "link", href: "/notes" }]);
+        assert.equal(player.view(6).localName, "a");
+        player.op_vp([, 6, { role: "link", href }]);
+        return player.view(6);
+      };
+      // As the URL parser reads the scheme.
+      for (const href of ["javascript:alert(1)", "JavaScript:alert(1)", " \u0001javascript:alert(1)", "java\nscr\tipt\r:alert(1)"]) {
+        const el = link(href);
+        assert.equal(new URL(href, "https://a.test/").protocol, "javascript:");
+        assert.equal(el.localName, "div", href);
+        assert.equal(el.getAttribute("href"), null, href);
+      }
+      for (const href of ["/javascript:x", "notes?u=javascript:x", "myapp://open", "https://b.test/x", "mailto:a@b.test", "#top"]) {
+        const el = link(href);
+        assert.equal(el.localName, "a", href);
+        assert.equal(el.getAttribute("href"), siteBase ? new URL(href, siteBase).href : href);
+      }
+    }
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 /** An element whose DOM state, as a real one's, is not among its own
  * enumerable keys (`retag` copies those), listeners included; a `style`
  * attribute set as text applies nothing, as under a strict `style-src`;
@@ -12049,6 +12208,60 @@ test("focus() on a link of text focuses its stop", () => {
   assert.equal(player.linkFocusCall, false);
 });
 
+test("focus() on a web view focuses its page, unless it is kept out or disabled", () => {
+  const { player } = fakePlayer();
+  const focused = [];
+  const web = (id, props = null, parentElement = null) => ({
+    _id: id,
+    _props: props,
+    tabIndex: -1,
+    parentElement,
+    _frameEl: { focus(options) { focused.push([id, options]); } },
+  });
+  const later = Object.assign(web(5), { isConnected: false });
+  const all = [web(2), web(3, { focusable: false }), web(4, null, { _props: { disabled: true } }), later];
+  player.root = {};
+  player.views = new Map(all.map((el) => [el._id, el]));
+  for (const { _id } of all) player.op_cmd(["cmd", _id, "focus"]);
+  assert.deepEqual(focused, [[2, { preventScroll: true }]]);
+  assert.equal(player.pressFocus, all[0]._frameEl);
+  // One not in the page yet takes it once the batch has put it there.
+  assert.deepEqual([...player.focusing], [later]);
+});
+
+test("a web view's page takes the focus its frame got before it loaded, once, and only while the frame has it", () => {
+  const { player } = fakePlayer();
+  const savedDocument = globalThis.document;
+  const calls = [];
+  const frame = {
+    getAttribute: () => "https://b.test/",
+    hasAttribute: () => false,
+    focus() { calls.push("focus"); globalThis.document.activeElement = frame; },
+    blur() { calls.push("blur"); globalThis.document.activeElement = null; },
+  };
+  globalThis.document = { activeElement: null };
+  try {
+    const el = { _id: 2, _events: new Set(), tabIndex: -1, _frameEl: frame };
+    player.focusPressable(el);
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), ["focus", "blur", "focus"]);
+    // A navigation of the page's own keeps what the page focused.
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), []);
+    // Another page replaces the one with the keyboard.
+    player.webLoading(el);
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), ["blur", "focus"]);
+    // The app took the focus back while the page loaded.
+    player.webLoading(el);
+    globalThis.document.activeElement = null;
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), []);
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 test("a link of text is an a for web pages, paths of the site, mail and phone", () => {
   const savedDocument = globalThis.document;
   globalThis.document = { baseURI: "https://page.test/app/n/1" };
@@ -12214,8 +12427,10 @@ test("Shift+F10 and the Menu key on a focused link inside a ContextMenu's trigge
 
 test("a web view's relative URL is the site's where the page names its base", () => {
   const savedLocation = globalThis.location;
+  const savedDocument = globalThis.document;
   // Opened at one of the app's routes, below the site's base.
   globalThis.location = { href: "https://a.test/apps/x/a/b", origin: "https://a.test" };
+  globalThis.document = { baseURI: "https://a.test/apps/x/a/b" };
   try {
     const { player } = fakePlayer();
     const frame = fakeElement("iframe");
@@ -12233,9 +12448,20 @@ test("a web view's relative URL is the site's where the page names its base", ()
     player.siteBase = null;
     assert.equal(load("help/index.html"), "help/index.html");
     assert.equal(el._webUrl, "help/index.html");
+    // Web pages of other sites keep their origin; what has the player's origin, or would take it, does not.
+    const keepsOrigin = (url) => { load(url); return frame.getAttribute("sandbox").includes("allow-same-origin"); };
+    for (const base of [null, "https://a.test/apps/x/"]) {
+      player.siteBase = base;
+      assert.equal(keepsOrigin("https://b.test/doc"), true);
+      assert.equal(keepsOrigin("http://a.test/doc"), true);
+      for (const url of ["https://a.test/doc", "/doc", "doc", "about:blank", "about:srcdoc", "data:text/html,a", "blob:https://a.test/1"]) {
+        assert.equal(keepsOrigin(url), false, url);
+      }
+    }
   } finally {
     if (savedLocation === undefined) delete globalThis.location;
     else globalThis.location = savedLocation;
+    globalThis.document = savedDocument;
   }
 });
 

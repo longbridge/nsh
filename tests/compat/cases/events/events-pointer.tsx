@@ -48,9 +48,10 @@ function App() {
         onFileDragEnter={(e) =>
           drop.set(`enter ${e.uris.length}: ${e.uris.join(" ")} [${e.mimeTypes.join(" ")}]${linked(e.links)}`)
         }
+        onFileDragOver={() => drop.set(drop() + " over")}
         onFileDragLeave={() => drop.set(drop() + " leave")}
         onFileDrop={(e) =>
-          drop.set(`dropped ${e.uris.length}: ${e.uris.join(" ")} [${e.mimeTypes.join(" ")}]${linked(e.links)}`)
+          drop.set(`dropped ${e.uris.length}: ${e.uris.join(" ")} [${e.mimeTypes.join(" ")}]${linked(e.links)}${e.modifiers?.control ? " ctrl" : ""}`)
         }
       />
       <Text>Drop: {drop()}</Text>

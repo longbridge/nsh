@@ -64,7 +64,7 @@ fn config_in(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     if std::fs::write(&path, &pointed).is_ok() {
         return Ok(Some(path));
     }
-    let temp = std::env::temp_dir().join(format!("nsh-vendor-{}.toml", std::process::id()));
+    let temp = crate::temp::dir("vendor")?.join("config.toml");
     std::fs::write(&temp, &pointed).with_context(|| format!("write {}", temp.display()))?;
     Ok(Some(temp))
 }

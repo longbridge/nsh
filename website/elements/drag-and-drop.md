@@ -107,8 +107,9 @@ scroll views around stop taking the gesture.
 
 The innermost destination under the pointer that takes the value is the one the drag is over. Releasing over it drops
 there (the destination's `onDrop`). Releasing anywhere else,
-pressing Escape, or the system taking the touch away cancels the drag, and nothing is dropped. A disabled view starts
-no drag and takes no drop.
+pressing Escape (with Ctrl, Shift or another modifier held too), or the system taking the touch away cancels the drag,
+and nothing is dropped. During a drag, that Escape comes before the app's shortcuts, an open popup and `captureKeys`.
+A disabled view starts no drag and takes no drop.
 
 ## canDrop
 
