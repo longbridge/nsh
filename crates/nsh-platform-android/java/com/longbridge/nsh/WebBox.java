@@ -43,7 +43,7 @@ import org.json.JSONTokener;
 
 /**
  * `<webview>`: an {@code android.webkit.WebView}. Pages reach the app through
- * {@code window.nsh.postMessage};
+ * {@code window.nsh.postMessage} ({@link #bridge}), their frames do not;
  * the app's messages arrive as {@code message} events on {@code window}.
  *
  * <p>{@code incognito}: Android's WebView keeps cookies and DOM storage in
@@ -113,6 +113,11 @@ final class WebBox extends WidgetBox {
     private boolean deferDownloads;
     /** The downloads of this view's pages ({@code onDownload}). */
     private final WebDownloads downloads;
+    /**
+     * The page's {@code window.nsh} itself, and its frames', of a web view whose first page loaded without
+     * {@code onMessage}. {@link #listen} gives it a token; kept, as the page's script holds it weakly.
+     */
+    private Bridge openBridge;
     /** Deleted while its page still shows leaving ({@link #freeze}): the still shown in place of the web view. */
     private Frozen frozen;
     /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
@@ -175,7 +180,6 @@ final class WebBox extends WidgetBox {
         // Match WKWebView and desktop engines: media the page starts from a native message (WebRTC audio)
         // must play without a tap inside the page.
         web.getSettings().setMediaPlaybackRequiresUserGesture(false);
-        web.addJavascriptInterface(new Bridge(), "nsh");
         web.setWebViewClient(new Client());
         web.setWebChromeClient(new Chrome());
         web.setDownloadListener(downloads);
@@ -333,13 +337,87 @@ final class WebBox extends WidgetBox {
         return new WebBox(context, mounter, id, web);
     }
 
-    /** Called from the page on a binder thread. */
+    /** The {@link Bridge} in every frame of a page, of a web view whose app hears {@code onMessage}. */
+    private static final String BRIDGE = "__nshBridge";
+
+    /** Before the first page of a WebView loads. */
+    private void addBridge() {
+        openBridge = null;
+        if (mounter.wants(id, Native.MESSAGE) && guard()) return;
+        // Nothing hears it, so the page's own calls need no token ({@link #listen}).
+        openBridge = new Bridge(null);
+        web.addJavascriptInterface(openBridge, "nsh");
+    }
+
+    /** {@code onMessage} hears the pages loaded from now on, not their frames; false where this WebView cannot. */
+    private boolean guard() {
+        String token = token();
+        if (WebStartScript.add(web, bridge(BRIDGE, token)) == null) return false;
+        web.addJavascriptInterface(new Bridge(token), BRIDGE);
+        return true;
+    }
+
+    /** Random, 122 bits: no frame can guess it. */
+    private static String token() {
+        return java.util.UUID.randomUUID().toString();
+    }
+
+    /**
+     * The app's listeners changed. {@code onMessage} added to a page already shown hears that page at once too: its
+     * {@code window.nsh} is set again, in the page alone, with a token its {@link Bridge} takes from now on. The page
+     * could read this one, which is of no use to it: no other page has that bridge.
+     */
+    void listen() {
+        if (disposed || processGone || openBridge == null || openBridge.token != null
+                || !mounter.wants(id, Native.MESSAGE) || !guard()) return;
+        web.removeJavascriptInterface("nsh");
+        openBridge.token = token();
+        web.evaluateJavascript(bridge("nsh", openBridge.token), null);
+    }
+
+    /**
+     * Lets pages talk to the app: {@code window.nsh.postMessage(data)}. A WebView gives its {@link Bridge} to every
+     * frame of a page and does not name the one that calls it, so the page's calls carry {@code token}. Only this script
+     * knows it: it runs in the page alone, and keeps the functions it hands the token to, which a page could otherwise
+     * replace to read it and use it later from a frame of another page. For the same reason it runs once in a window: a
+     * WebView runs it again when the page calls {@code document.open()}, with what the page replaced by then.
+     *
+     * <p>It has to run before the page's first script: a WebView without {@link WebStartScript} has the {@link Bridge}
+     * itself as {@code window.nsh}, for its frames too.
+     */
+    private static String bridge(String name, String token) {
+        return "(function () { 'use strict'; if ('__nshBridged' in window) return;"
+                + " Object.defineProperty(window, '__nshBridged', { value: true });"
+                + " const bridge = window." + name + ", post = bridge.postMessage,"
+                + " apply = Reflect.apply, string = String, token = '" + token + "';"
+                + " window.nsh = { postMessage: function (data) { apply(post, bridge, [token, string(data)]); } }; })();";
+    }
+
+    /** Called from the page, or a frame of it, on a binder thread. */
     private final class Bridge {
+        /** What the page's calls carry; null where they carry nothing. */
+        private volatile String token;
+
+        Bridge(String token) {
+            this.token = token;
+        }
+
         @JavascriptInterface
         public void postMessage(String data) {
+            if (token == null) heard(null, data);
+        }
+
+        @JavascriptInterface
+        public void postMessage(String token, String data) {
+            if (this.token != null && this.token.equals(token)) heard(token, data);
+        }
+
+        private void heard(String token, String data) {
             post(() -> {
-                // A page that may not be shown can post before its start is told.
-                if (!disposed && !processGone && !leaving && !(posting && strayed())) {
+                // A frame's call from before {@link #listen} is not heard after it, and a page that may not be shown can
+                // post before its start is told.
+                if (!disposed && !processGone && Objects.equals(token, this.token) && !leaving
+                        && !(posting && strayed())) {
                     mounter.eventMap(id, Native.MESSAGE, new String[] {"data"}, new Object[] {data});
                 }
             });
@@ -519,6 +597,33 @@ final class WebBox extends WidgetBox {
         }
     }
 
+    /**
+     * Whether a document at {@code origin} may capture, once the app is granted the camera or the microphone: one of
+     * an origin the web view may show, or of the page's own. A WebView names the frame that asks, not the page.
+     * {@code allowNavigation} does not hold for {@code html} with a base URL outside it, so not for that page here.
+     */
+    private boolean mayCapture(String origin) {
+        if (disposed || processGone) return false;
+        if (mounter.allowsWebview(origin, allowOrigin, allowNavigation)) return true;
+        // The app's `html` is `about:blank` here, whatever its base URL.
+        String url = web.getUrl();
+        if ("about:blank".equals(url) && source != null && (int) source[0] == 2) url = (String) source[2];
+        String page = origin(url);
+        return page != null && page.equals(origin(origin))
+                && (!page.startsWith("http") || mounter.allowsWebview(origin, allowOrigin, null));
+    }
+
+    /** {@code scheme://host[:port]} of {@code url}; null when it has none ({@code about:blank}, {@code data:}). */
+    private static String origin(String url) {
+        if (url == null) return null;
+        Uri uri = Uri.parse(url);
+        if (uri.getScheme() == null || uri.getAuthority() == null) return null;
+        String scheme = uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+        int port = uri.getPort();
+        if (port == -1) port = scheme.equals("https") ? 443 : scheme.equals("http") ? 80 : -1;
+        return scheme + "://" + String.valueOf(uri.getHost()).toLowerCase(java.util.Locale.ROOT) + ":" + port;
+    }
+
     /** Media capture ({@code getUserMedia}): what the app's {@code webview.media} grants. */
     private final class Chrome extends WebChromeClient {
         /** The page asks for the screen: {@code view} shows its full-screen element. */
@@ -555,6 +660,12 @@ final class WebBox extends WidgetBox {
 
         @Override
         public void onPermissionRequest(PermissionRequest request) {
+            if (!mayCapture(request.getOrigin().toString())) {
+                android.util.Log.w("nsh", "web view media capture is refused for a frame of " + request.getOrigin()
+                        + ", which the web view may not show");
+                request.deny();
+                return;
+            }
             List<String> granted = new ArrayList<>();
             List<String> system = new ArrayList<>();
             for (String resource : request.getResources()) {
@@ -721,6 +832,7 @@ final class WebBox extends WidgetBox {
             settings.setSaveFormData(false);
         }
         if (this.source == null && zoomable) zoom(web.getSettings());
+        if (this.source == null) addBridge();
         // Before the source loads: a new origin applies to the next navigation.
         if (!Objects.equals(allowOrigin, this.allowOrigin) || !Objects.equals(allowNavigation, this.allowNavigation)) {
             granted = null;
@@ -851,6 +963,7 @@ final class WebBox extends WidgetBox {
         if (userAgent != null) settings.setUserAgentString(userAgent);
         // The former one went with the WebView it was added to.
         startScript = null;
+        addBridge();
         setStartScript();
         fresh.setVerticalScrollBarEnabled(scrollable);
         fresh.setHorizontalScrollBarEnabled(scrollable);

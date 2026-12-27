@@ -668,6 +668,7 @@ final class Mounter {
                     events.put(id, mask);
                     View v = views.get(id);
                     if (v != null) updateHover(id, v);
+                    if (v instanceof WebBox) ((WebBox) v).listen();
                     if (v instanceof Box) {
                         ((Box) v).events = mask;
                         v.setClickable((mask & (1L << Native.PRESS)) != 0);
