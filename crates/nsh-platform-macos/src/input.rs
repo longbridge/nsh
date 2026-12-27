@@ -1853,7 +1853,7 @@ pub(crate) fn focusing_in_place() -> bool {
 }
 
 fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
-    if !is_key_stop(view) || has_key_focus(view) || crate::native::holds_focus(surface, view) {
+    if !is_key_stop(view) || is_focused(view) || crate::native::holds_focus(surface, view) {
         return;
     }
     let Some(window) = view.key_window() else {
@@ -1864,14 +1864,15 @@ fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
     IN_PLACE.set(before);
 }
 
-/// Makes `to` the first responder of `window`. A field that edits keeps the
-/// focus while a click is handled (the view refuses it then): the window
-/// takes it first, as `blur()` does.
+/// Makes `to` the first responder of `window`, for itself and not for a link
+/// of its text ([`crate::links`]). A field that edits keeps the focus while a
+/// click is handled (the view refuses it then): the window takes it first, as
+/// `blur()` does.
 fn hand_focus(surface: &Surface, window: &objc2_app_kit::NSWindow, to: &objc2_app_kit::NSView) {
     if crate::text_input::editing_in(&root_in(surface, window)) {
         crate::popup::make_first_responder(window, None);
     }
-    crate::popup::make_first_responder(window, Some(to));
+    crate::links::move_to(window, to, crate::links::Stop::View);
 }
 
 /// `focus()` on a web view: its page (`page`, the `WKWebView` in `view`)
@@ -1918,7 +1919,7 @@ pub(crate) fn focus_page(
 /// ([`release_focus`]).
 pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
     if let Some(window) = view.key_window()
-        && (has_key_focus(view) || crate::native::holds_focus(surface, view))
+        && (is_focused(view) || crate::native::holds_focus(surface, view))
     {
         release_focus(surface, &window);
     }
@@ -1941,7 +1942,13 @@ pub(crate) fn release_focus(surface: &Surface, window: &objc2_app_kit::NSWindow)
     }
 }
 
-/// Whether `view` itself is its window's first responder.
+/// Whether `view` has the keyboard focus, and not a link of its text.
+fn is_focused(view: &NshView) -> bool {
+    has_key_focus(view) && view.focused_link().is_none()
+}
+
+/// Whether `view` itself is its window's first responder: for itself, or
+/// for a link of its text ([`crate::links`]).
 pub(crate) fn has_key_focus(view: &NshView) -> bool {
     view.key_window()
         .and_then(|window| crate::popup::focus_window(&window).firstResponder())

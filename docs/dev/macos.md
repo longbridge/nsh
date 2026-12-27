@@ -189,7 +189,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   with a rule stays a box. Styles come after their `Insert` in a batch: `Mounter::begin_batch` reads them first, so
   that a view or text a leaf's layer cannot show goes in as a view at once. A text that only hears the mouse coming and
   going (`leaf_events`), as every text that can be cut does, stays a leaf until its hint is made, and one with links for
-  Tab to stop at until Tab is pressed (`links::settle`). A deleted text that
+  Tab to stop at until Tab comes to it (`links::settle`). A deleted text that
   never was more than a leaf is reset and kept for the next text created (`NshView::recycle`, up to 1024 a surface): freeing an `NSView`
   costs more than all else its release does. Native, web and video holders keep mask
   translation on so Auto Layout can size their hosted views from the holder's frame (#7199).
@@ -1073,11 +1073,15 @@ after the text itself and in text order. A link has no view: its text view is
 the first responder for it and knows which one it is (`NshView::focused_link`).
 The keys, the accessibility focus and what gives the focus back go by that. A
 text that is only a layer is not in AppKit's loop and cannot be a first
-responder, so Tab first makes views of the texts with links to stop at
-(`links::settle`). It moves within a text before it goes on along the loop: a
-view in the text comes after its links, as in the TUI. The ring is a layer of
-the text's (`links::sync_ring`), around the characters as high as their fonts,
-on every line the link is on, and inside the text's box where the text clips.
+responder. As Tab goes along the loop, it makes views of the leaves with links
+to stop at of each view it comes to (`links::settle`), a box before the texts
+in it, and reads the loop again, so a page full of links does not become views
+all at once. A text whose link has the focus stays a view, also as it moves to
+another parent (`leaf_eligible`). Tab moves within a text before it goes on
+along the loop: a view in the text comes after its links, as in the TUI. The
+ring is a layer of the text's (`links::sync_ring`), around the characters as
+high as their fonts, on every line the link is on, and inside the text's box
+where the text clips.
 
 A modal remembers the input or Tab stop that had the focus when it was
 presented (`ModalNav::focus_before`, held weakly) and gives it back when it

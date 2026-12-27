@@ -1408,9 +1408,6 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
     let Some(window) = from.window() else {
         return false;
     };
-    let scope = crate::navigation::focus_scope(surface);
-    crate::links::settle(surface);
-    let order = KeyLoop::new(surface, &window);
     // An editor whose pad is raised above transformed views (`place_pad`)
     // sits in the loop beside the highest of them, away from its input:
     // the loop is walked from the input's place, and a raised editor is
@@ -1430,12 +1427,25 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
     {
         return crate::links::move_to(&window, &start, stop);
     }
+    let scope = crate::navigation::focus_scope(surface);
+    // Whether the focus can go to a view there.
+    let within = |view: &NSView| {
+        crate::view::is_descendant(view, &scope) && !(leave && view.isDescendantOf(from))
+    };
+    crate::links::settle(surface, &start, None, within);
+    let mut order = KeyLoop::new(surface, &window);
     let mut at = start.clone();
     // Bounded: a loop always comes back, but a broken one must not hang.
     for _ in 0..1 << 16 {
         let Some(next) = order.next(&at, backward) else {
             return false;
         };
+        // Texts there that were only layers are in the loop now, and one of
+        // them can come before `next`.
+        if crate::links::settle(surface, &next, Some(&at), within) {
+            order = KeyLoop::new(surface, &window);
+            continue;
+        }
         // A raised field can come between its input and the end of the
         // panel. Pass over it until we return to the input's own place.
         if next == start {
@@ -1471,8 +1481,7 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
                     && !start.isDescendantOf(&next))
         };
         if let Some(stop) = stop.filter(takes)
-            && crate::view::is_descendant(&next, &scope)
-            && !(leave && next.isDescendantOf(from))
+            && within(&next)
         {
             let direction = if backward {
                 nsh_core::FocusDirection::Backward

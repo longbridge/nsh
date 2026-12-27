@@ -1337,7 +1337,7 @@ define_class!(
                 // (AppKit's key view loop moved it here).
                 crate::native::focus_moved(Some(self));
                 if let Some(link) = view.focused_link() {
-                    crate::links::focused(&surface, &view, link);
+                    crate::links::focused(&surface, &view, crate::links::Stop::Link(link));
                 } else {
                     crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
                     // The stops Tab reaches report it, as inputs do.
@@ -5542,8 +5542,9 @@ impl NshView {
 
     /// Makes this box leaf a child view of its parent, in its place among its
     /// siblings (#2066); for a view nested inside a box leaf, materializes the
-    /// enclosing box first. When the parent holds non-Cell box leaves, all of
-    /// its leaves materialize together so z-order with the new view stays exact.
+    /// enclosing box first. When the parent holds non-Cell box leaves, or this
+    /// is a text ([`crate::links`]), all of its leaves materialize together so
+    /// z-order with the new view stays exact.
     pub(crate) fn materialize_cell(&self) {
         // The box itself, when this is a view in one: a view in its box
         // cannot be a child view of a view in no hierarchy.
@@ -5883,13 +5884,15 @@ impl NshView {
     /// hosted views or children: nothing needs it to be an `NSView` in the
     /// hierarchy, so only its layer is (#2066). Its own view still answers
     /// for it: picking, accessibility and selection reach it through its
-    /// parent's leaves.
+    /// parent's leaves. One whose link has the keyboard focus is the first
+    /// responder, which has to be in the window's hierarchy.
     fn leaf_eligible(&self) -> bool {
         if self.kind() == ViewKind::View {
             return self.cell_leaf_eligible();
         }
         if self.kind() != ViewKind::Text
             || VIEW_IDS.with_borrow(|ids| ids.contains(&self.id()))
+            || self.focused_link().is_some()
             || self.has_leaves()
             || self.container().subviews().count() != 0
         {
@@ -6069,21 +6072,6 @@ impl NshView {
         }
     }
 
-    /// Makes it (and its sibling leaves) views again, though it can be a
-    /// leaf: only a view takes the keyboard focus ([`crate::links`]).
-    pub(crate) fn materialize(&self) {
-        if !self.is_leaf_layer() {
-            return;
-        }
-        let Some(parent) = self.parent_view() else {
-            return;
-        };
-        if parent.is_cell_leaf() {
-            parent.materialize_cell();
-        }
-        parent.materialize_leaves();
-    }
-
     /// Makes it (and its sibling leaves) views again once something needs
     /// it to be one: a listener, props or tracked states.
     pub(crate) fn settle_leaf(&self) {
@@ -6112,7 +6100,10 @@ impl NshView {
             if self.kind() == ViewKind::View {
                 return self.materialize_cell();
             }
-            self.materialize();
+            if parent.is_cell_leaf() {
+                parent.materialize_cell();
+            }
+            parent.materialize_leaves();
         }
     }
 

@@ -7,14 +7,17 @@
 //! keeps its own. Most texts are only a layer in their parent's
 //! ([`NshView::is_leaf_layer`]), which AppKit's key view loop does not have
 //! and which cannot be a first responder: one with such links becomes a
-//! view when Tab is pressed, not before, so that a page of links nobody
-//! tabs through costs nothing more.
+//! view as Tab comes to it ([`settle`]), not before, so that a page full of
+//! links costs nothing until then and never all of them at once.
+
+use std::rc::Rc;
 
 use block2::StackBlock;
 use nsh_core::{
     CornerRadii, EventKind, EventMask, EventPayload, NodeId, Points, TextLink,
     tailwind::state::FOCUSED,
 };
+use objc2::rc::Retained;
 use objc2_app_kit::{NSAppearanceCustomization, NSColor, NSView, NSWindow};
 use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::{CGMutablePath, CGPath};
@@ -134,19 +137,64 @@ pub(crate) fn focused_events(view: &NshView) -> Option<EventMask> {
         .map(|link| link.events)
 }
 
-/// Has every text of `surface` with a link to stop at be a view, for
-/// AppKit's key view loop to have it.
-pub(crate) fn settle(surface: &Surface) {
-    let texts: Vec<NshView> = match surface.mounter.try_borrow() {
-        Ok(mounter) => mounter
-            .views
-            .values()
-            .filter(|view| view.is_leaf_layer() && !links(view).is_empty())
-            .cloned()
-            .collect(),
-        Err(_) => return,
-    };
-    crate::surface::quiet(|| texts.iter().for_each(NshView::materialize));
+/// As Tab comes to `view` from `from`: makes views of the leaves of `view`
+/// with links to stop at. Whether it made any: AppKit's key view loop has
+/// them once it is made again.
+///
+/// Also among the leaves of the views around `view`, up to one that `from`
+/// is in too, where it was done before: a table's row can have leaves beside
+/// its views ([`NshView::mixed_children`]). With no `from`, where Tab
+/// starts, of all the views around it. Only where the focus can go (`within`)
+/// and where Tab stops then: each view made here has the loop read again.
+pub(crate) fn settle(
+    surface: &Surface,
+    view: &NSView,
+    from: Option<&NSView>,
+    within: impl Fn(&NSView) -> bool,
+) -> bool {
+    // A batch being applied puts the leaves in their places itself.
+    if surface.mounter.try_borrow().is_err() {
+        return false;
+    }
+    let mut made = false;
+    let mut at = Some(Retained::from(view));
+    while let Some(host) = at.filter(|host| from.is_none_or(|from| !from.isDescendantOf(host))) {
+        // A leaf is in no hidden view, though its parent can be (a screen
+        // under another).
+        if let Some(leaves) = NshView::from_ns(&host).filter(NshView::has_leaves)
+            && within(&host)
+            && !host.isHiddenOrHasHiddenAncestor()
+        {
+            made |= settle_leaves(&leaves);
+        }
+        at = crate::view::superview(&host);
+    }
+    made
+}
+
+/// [`settle`] among the leaves of `host`. Of a box (a row, a table's cell) it
+/// makes a view of the box alone: Tab comes to it next, and then to its own
+/// leaves. A list of rows, all of which become views with the first, has the
+/// text of one row made and not of all.
+fn settle_leaves(host: &NshView) -> bool {
+    let mut made = false;
+    for leaf in host.leaf_children() {
+        // Its sibling leaves can have become views with one before.
+        if leaf.is_leaf_layer() && has_links(&leaf) {
+            crate::surface::quiet(|| leaf.materialize_cell());
+            made = true;
+        }
+    }
+    made
+}
+
+/// Whether Tab stops at a link of `leaf`, or of a leaf in its box.
+fn has_links(leaf: &NshView) -> bool {
+    if leaf.has_leaves() {
+        leaf.leaf_children().iter().any(has_links)
+    } else {
+        !links(leaf).is_empty()
+    }
 }
 
 /// Moves the keyboard focus of `window` to `stop` of `view`; whether it did.
@@ -175,10 +223,7 @@ pub(crate) fn move_to(window: &NSWindow, view: &NSView, stop: Stop) -> bool {
     };
     report(&surface, &text, focused_stop(&text), false);
     text.focus_link(link);
-    match link {
-        Some(link) => focused(&surface, &text, link),
-        None => report(&surface, &text, Stop::View, true),
-    }
+    focused(&surface, &text, stop);
     crate::access::text_spans::focus_moved(&text);
     true
 }
@@ -204,14 +249,16 @@ fn report(surface: &Surface, view: &NshView, stop: Stop, on: bool) {
     surface.event(node, kind, EventPayload::None);
 }
 
-/// `link` of `view` took the keyboard focus: it scrolls into view, as a
-/// view that takes it does.
-pub(crate) fn focused(surface: &std::rc::Rc<Surface>, view: &NshView, link: NodeId) {
-    report(surface, view, Stop::Link(link), true);
-    if !crate::view::pressing(surface.mtm)
-        && !crate::input::focusing_in_place()
-        && let Some(ring) = ring(view)
-    {
+/// `stop` of `view` took the keyboard focus, for a link or from one: it
+/// scrolls into view, as a view that takes it does.
+pub(crate) fn focused(surface: &Rc<Surface>, view: &NshView, stop: Stop) {
+    report(surface, view, stop, true);
+    if crate::view::pressing(surface.mtm) || crate::input::focusing_in_place() {
+        return;
+    }
+    if stop == Stop::View {
+        crate::scroll::reveal(surface, view);
+    } else if let Some(ring) = ring(view) {
         let around = crate::decor::inset(CGPath::bounding_box(Some(&ring)), -RING / 2.0);
         crate::scroll::reveal_rect(surface, view, around);
     }

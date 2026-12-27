@@ -1,14 +1,15 @@
 //! The links in a text are stops of Tab, as in the headless driver, the TUI
 //! and a browser: after their text, in text order, one stop for a link over
 //! two lines, none for one that is not `focusable`, disabled or cut away.
-//! Return and Space press the link with the focus, a text drawn again keeps
-//! it, a dialog and an alert give it back, and a link that goes leaves it to
-//! the window's root. The texts are layers of their parents' until Tab comes.
-//! Read from the page's own events in a real `AppView`, keys sent as AppKit
-//! sends them.
+//! Return and Space press the link with the focus, a text drawn again or
+//! moved to another parent keeps it, a dialog and an alert give it back, and
+//! a link that goes leaves it to the window's root. The texts are layers of
+//! their parents' until Tab comes to them, one after the other. Read from the
+//! page's own events in a real `AppView`, keys sent as AppKit sends them.
 //!
 //! `NSH_LINK_TAB_STOPS_CHECK_ONLY=1` runs this check alone.
 use std::{
+    rc::Rc,
     sync::{
         Mutex,
         atomic::{AtomicU8, Ordering},
@@ -16,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_base::alert_dialog;
+use nsh_base::{alert_dialog, nav_page, nav_stack};
 use nsh_core::{ModalAnimation, element::modal, prelude::*};
 use nsh_platform_macos::{
     self as platform,
@@ -28,6 +29,11 @@ use nsh_platform_macos::{
         NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString},
+};
+#[cfg(feature = "js")]
+use {
+    nsh_platform_macos::objc2_foundation::NSContainsRect, objc2_core_graphics::CGPath,
+    objc2_quartz_core::CAShapeLayer,
 };
 
 /// What the page does next: one of the constants below.
@@ -47,6 +53,9 @@ const OPEN_DIALOG: u8 = 9;
 const CLOSE_DIALOG: u8 = 10;
 const SHOW_ALERT: u8 = 11;
 const FOCUS_BEFORE: u8 = 12;
+const FOCUS_WHOLE: u8 = 13;
+const BLUR_WHOLE: u8 = 14;
+const FOCUS_BUTTON: u8 = 15;
 
 /// What the page's stops heard since the last [`heard`]: `+id` as `id` takes
 /// the focus, `-id` as it loses it, `id` as it is pressed.
@@ -75,6 +84,10 @@ fn link(id: &'static str, words: &'static str) -> Text {
     noted(text(words), id)
 }
 
+fn row(id: &'static str) -> View {
+    view().child(text("See ").child(link(id, id)))
+}
+
 #[component]
 fn Page() -> impl IntoElement {
     let words = signal("Read the ");
@@ -84,6 +97,7 @@ fn Page() -> impl IntoElement {
     let rest = signal(true);
     let dialog = signal(false);
     let before = element_ref();
+    let whole = element_ref();
     set_interval(Duration::from_millis(5), move || {
         match ACTION.swap(0, Ordering::SeqCst) {
             REWRITE => words.set("Before you come to us, read the "),
@@ -98,6 +112,8 @@ fn Page() -> impl IntoElement {
             CLOSE_DIALOG => dialog.set(false),
             SHOW_ALERT => drop(alert_dialog().title("Sure?").action("ok", "OK").show()),
             FOCUS_BEFORE => before.focus(),
+            FOCUS_WHOLE => whole.focus(),
+            BLUR_WHOLE => whole.blur(),
             _ => {}
         }
     });
@@ -125,7 +141,7 @@ fn Page() -> impl IntoElement {
         )
         .child(when(
             move || rest.get(),
-            || {
+            move || {
                 view()
                     .gap(px(6.0))
                     .child(
@@ -134,7 +150,11 @@ fn Page() -> impl IntoElement {
                             .number_of_lines(1u32)
                             .child(link("cut", "link at its end")),
                     )
-                    .child(noted(text("All of it, or "), "whole").child(link("inner", "a part")))
+                    .child(
+                        noted(text("All of it, or "), "whole")
+                            .element_ref(&whole)
+                            .child(link("inner", "a part")),
+                    )
                     .child(
                         text("Next to ")
                             .child(link("near", "a link"))
@@ -153,6 +173,106 @@ fn Page() -> impl IntoElement {
             },
         ))
 }
+
+/// A link in a card that is a stop itself, in a row, in the cells on both sides
+/// of a button, and in a row after them.
+#[component]
+fn Rows() -> impl IntoElement {
+    let dialog = signal(false);
+    let button = element_ref();
+    set_interval(Duration::from_millis(5), move || {
+        match ACTION.swap(0, Ordering::SeqCst) {
+            OPEN_DIALOG => dialog.set(true),
+            FOCUS_BUTTON => button.focus(),
+            _ => {}
+        }
+    });
+    let cell = |id| row(id).role(AccessibilityRole::Cell);
+    view()
+        .size_full()
+        .p(px(12.0))
+        .gap(px(6.0))
+        .child(noted(view(), "card").child(text("See ").child(link("inside", "inside"))))
+        .child(row("one"))
+        .child(
+            view()
+                .flex_row()
+                .gap(px(6.0))
+                .child(cell("left"))
+                .child(stop("button").element_ref(&button))
+                .child(cell("right")),
+        )
+        .child(row("two"))
+        .child(when(
+            move || dialog.get(),
+            || {
+                modal()
+                    .animation(ModalAnimation::None)
+                    .child(stop("answer"))
+            },
+        ))
+}
+
+/// Rows with a link each in one view, where the rows are only layers too.
+#[component]
+fn List() -> impl IntoElement {
+    let rows = ["first", "second", "third", "fourth"];
+    view()
+        .size_full()
+        .p(px(12.0))
+        .gap(px(6.0))
+        .child(stop("button"))
+        .child(view().gap(px(6.0)).children(rows.map(row)))
+}
+
+/// A link on a screen, and one on the screen under it.
+#[component]
+fn Screens() -> impl IntoElement {
+    view().size_full().child(
+        nav_stack()
+            .flex_1()
+            .child(nav_page().key("under").child(row("under")))
+            .child(
+                nav_page()
+                    .key("top")
+                    .child(row("top"))
+                    .child(stop("button")),
+            ),
+    )
+}
+
+/// A text with a link that moves between two slots, one of them with a text
+/// of its own. Only JS keeps an element as it moves.
+#[cfg(feature = "js")]
+const MOVES: &str = r#"
+    import { host, mount } from "nsh";
+    import { append, element, prop } from "nsh:rt";
+    mount(() => {
+        const root = element("view");
+        prop(root, "style", { flex: 1, padding: 12, gap: 12 });
+        const text = element("text");
+        const slots = ["a", "b"].map((id) => {
+            const slot = element("view");
+            prop(slot, "testID", id);
+            prop(slot, "style", { height: 60, padding: 8 });
+            append(root, slot);
+            host.on(id, () => append(slot, text));
+            return slot;
+        });
+        const other = element("text");
+        append(other, "Other words");
+        append(slots[1], other);
+        const link = element("text");
+        for (const [event, note] of [["onFocus", "+guide"], ["onBlur", "-guide"], ["onPress", "guide"]]) {
+            prop(link, event, () => host.post("heard", note));
+        }
+        append(link, "guide");
+        append(text, "Read the ");
+        append(text, link);
+        append(slots[0], text);
+        return root;
+    });
+"#;
 
 fn find(view: &NSView, id: &str) -> Option<Retained<NSView>> {
     if view
@@ -214,61 +334,106 @@ fn focused_role(window: &NSWindow) -> Option<String> {
     role.map(|role| role.to_string())
 }
 
+/// An app in a window of its own.
+struct Shown {
+    window: Retained<NSWindow>,
+    root: Retained<NSView>,
+    app: Rc<platform::AppView>,
+}
+
+impl Shown {
+    /// `app` once its view `id` is there.
+    fn new(
+        mtm: MainThreadMarker,
+        options: platform::AppOptions,
+        app: platform::App,
+        id: &str,
+    ) -> Self {
+        // SAFETY: a plain titled window, released by its owner.
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(320.0, 320.0)),
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        // SAFETY: the retained window owns its lifetime after close.
+        unsafe { window.setReleasedWhenClosed(false) };
+        let view = platform::AppView::new(
+            mtm,
+            platform::AppOptions {
+                size: (320, 320),
+                ..options
+            },
+        );
+        let root = view.view();
+        window.setContentView(Some(&root));
+        view.load(app);
+        window.makeKeyAndOrderFront(None);
+        until("the page mounts", || find(&root, id).is_some());
+        pump(100);
+        Self {
+            window,
+            root,
+            app: view,
+        }
+    }
+
+    fn tab(&self, times: usize) -> String {
+        for _ in 0..times {
+            key(&self.window, 48, "\t", NSEventModifierFlags::empty());
+            pump(30);
+        }
+        heard()
+    }
+
+    fn back(&self, times: usize) -> String {
+        for _ in 0..times {
+            key(&self.window, 48, "\u{19}", NSEventModifierFlags::Shift);
+            pump(30);
+        }
+        heard()
+    }
+
+    fn press(&self, code: u16, chars: &str) -> String {
+        key(&self.window, code, chars, NSEventModifierFlags::empty());
+        pump(30);
+        heard()
+    }
+
+    fn close(self) {
+        self.app.stop();
+        self.window.close();
+    }
+}
+
+fn act(action: u8) -> String {
+    ACTION.store(action, Ordering::SeqCst);
+    pump(100);
+    heard()
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.finishLaunching();
-    // SAFETY: a plain titled window, released by its owner.
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(320.0, 320.0)),
-            NSWindowStyleMask::Titled,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    // SAFETY: the retained window owns its lifetime after close.
-    unsafe { window.setReleasedWhenClosed(false) };
-    let view = platform::AppView::new(
-        mtm,
-        platform::AppOptions {
-            size: (320, 320),
-            ..Default::default()
-        },
-    );
-    let root = view.view();
-    window.setContentView(Some(&root));
-    view.load(platform::App::Rust(platform::Root::of::<Page>()));
-    window.makeKeyAndOrderFront(None);
-    until("the page mounts", || find(&root, "after").is_some());
-    pump(100);
-    let without_tab = views(&root);
+    every_kind(mtm);
+    one_after_the_other(mtm);
+    #[cfg(feature = "js")]
+    moved(mtm);
+    println!("link tab stops: ok");
+}
 
-    let act = |action: u8| {
-        ACTION.store(action, Ordering::SeqCst);
-        pump(100);
-        heard()
-    };
-    let tab = |times: usize| {
-        for _ in 0..times {
-            key(&window, 48, "\t", NSEventModifierFlags::empty());
-            pump(30);
-        }
-        heard()
-    };
-    let back = |times: usize| {
-        for _ in 0..times {
-            key(&window, 48, "\u{19}", NSEventModifierFlags::Shift);
-            pump(30);
-        }
-        heard()
-    };
-    let press = |code: u16, chars: &str| {
-        key(&window, code, chars, NSEventModifierFlags::empty());
-        pump(30);
-        heard()
-    };
+/// The links of `Page`.
+fn every_kind(mtm: MainThreadMarker) {
+    let page = platform::App::Rust(platform::Root::of::<Page>());
+    let shown = Shown::new(mtm, Default::default(), page, "after");
+    let window = &shown.window;
+    let tab = |times| shown.tab(times);
+    let back = |times| shown.back(times);
+    let press = |code, chars| shown.press(code, chars);
 
     // Through all of them, and back.
     assert_eq!(
@@ -276,22 +441,30 @@ pub(super) fn run() {
         "+before -before +guide -guide +list -list +whole -whole +inner -inner +near -near \
          +chip -chip +after"
     );
-    assert!(
-        views(&root) > without_tab,
-        "a text with links is a layer until Tab comes for them"
-    );
     assert_eq!(
         back(7),
         "-after +chip -chip +near -near +inner -inner +whole -whole +list -list +guide -guide \
          +before"
     );
 
+    // The app moves the focus from a link to its text, and takes off the
+    // text only its own.
+    assert_eq!(
+        tab(4),
+        "-before +guide -guide +list -list +whole -whole +inner"
+    );
+    assert_eq!(act(BLUR_WHOLE), "");
+    assert_eq!(act(FOCUS_WHOLE), "-inner +whole");
+    assert_eq!(press(36, "\r"), "whole");
+    assert_eq!(act(BLUR_WHOLE), "-whole");
+    assert_eq!(tab(1), "+before");
+
     // Return, the keypad's Enter and Space press it.
     assert_eq!(tab(1), "-before +guide");
     assert_eq!(press(36, "\r"), "guide");
     assert_eq!(press(76, "\u{3}"), "guide");
     assert_eq!(press(49, " "), "guide");
-    assert_eq!(focused_role(&window).as_deref(), Some("AXLink"));
+    assert_eq!(focused_role(window).as_deref(), Some("AXLink"));
 
     // The text laid out anew keeps the focus where it is.
     assert_eq!(act(REWRITE), "");
@@ -338,7 +511,131 @@ pub(super) fn run() {
     assert_eq!(act(DROP_GUIDE), "");
     assert_eq!(tab(1), "", "the only stop keeps the focus");
     assert_eq!(press(36, "\r"), "list");
+    shown.close();
+}
 
-    window.close();
-    println!("link tab stops: ok");
+/// Tab makes views only of the texts it comes to, wherever it comes from.
+fn one_after_the_other(mtm: MainThreadMarker) {
+    let show = |page| {
+        let shown = Shown::new(mtm, Default::default(), platform::App::Rust(page), "button");
+        let at_first = views(&shown.root);
+        (shown, at_first)
+    };
+    let rows = || show(platform::Root::of::<Rows>());
+
+    let (shown, at_first) = rows();
+    assert_eq!(shown.tab(2), "+card -card +inside");
+    assert_eq!(views(&shown.root), at_first + 1, "one text");
+    assert_eq!(shown.tab(1), "-inside +one");
+    assert_eq!(views(&shown.root), at_first + 2, "one text more");
+    assert_eq!(
+        shown.tab(5),
+        "-one +left -left +button -button +right -right +two -two +card"
+    );
+    shown.close();
+
+    let (shown, at_first) = rows();
+    assert_eq!(shown.back(1), "+two");
+    assert_eq!(views(&shown.root), at_first + 1, "one text, from the end");
+    assert_eq!(
+        shown.back(5),
+        "-two +right -right +button -button +left -left +one -one +inside"
+    );
+    shown.close();
+
+    // Rows that become views together, but not their texts.
+    let list = || show(platform::Root::of::<List>());
+    let (shown, at_first) = list();
+    assert_eq!(shown.tab(2), "+button -button +first");
+    assert_eq!(views(&shown.root), at_first + 5, "four rows and a text");
+    assert_eq!(shown.tab(1), "-first +second");
+    assert_eq!(views(&shown.root), at_first + 6, "one text more");
+    assert_eq!(
+        shown.tab(3),
+        "-second +third -third +fourth -fourth +button"
+    );
+    shown.close();
+    let (shown, at_first) = list();
+    assert_eq!(shown.back(1), "+fourth");
+    assert_eq!(views(&shown.root), at_first + 5, "a text, from the end");
+    assert_eq!(shown.back(2), "-fourth +third -third +second");
+    shown.close();
+
+    // From between the cells of a row.
+    for (backward, reached) in [(false, "-button +right"), (true, "-button +left")] {
+        let (shown, _) = rows();
+        assert_eq!(act(FOCUS_BUTTON), "+button");
+        let heard = if backward {
+            shown.back(1)
+        } else {
+            shown.tab(1)
+        };
+        assert_eq!(heard, reached);
+        shown.close();
+    }
+
+    // None under a dialog, nor on a screen under another.
+    let (shown, _) = rows();
+    assert_eq!(act(OPEN_DIALOG), "+answer");
+    let at_first = views(&shown.root);
+    assert_eq!(shown.tab(1), "");
+    assert_eq!(views(&shown.root), at_first, "no text under the dialog");
+    shown.close();
+    let (shown, at_first) = show(platform::Root::of::<Screens>());
+    assert_eq!(shown.tab(3), "+top -top +button -button +top");
+    assert_eq!(
+        views(&shown.root),
+        at_first + 1,
+        "the text of the top screen"
+    );
+    shown.close();
+}
+
+/// The text with the focused link keeps it, and its ring, as it moves.
+#[cfg(feature = "js")]
+fn moved(mtm: MainThreadMarker) {
+    let channel = nsh_engine::HostChannel::new();
+    channel.handle("heard", |mut call| {
+        if let Some(event) = call.take_data().as_str() {
+            note(event.to_owned());
+        }
+    });
+    let mut bundle = nsh_engine::Bundle::source(MOVES.to_owned());
+    bundle.policy.declared = Some(
+        nsh_core::access::Capabilities::from_json(&serde_json::json!({ "host": true })).unwrap(),
+    );
+    let options = platform::AppOptions {
+        host: channel.clone(),
+        ..Default::default()
+    };
+    let shown = Shown::new(mtm, options, platform::App::Js(bundle), "b");
+    assert_eq!(shown.tab(1), "+guide");
+    for slot in ["b", "a", "b"] {
+        channel.send(slot, serde_json::Value::Null).unwrap();
+        pump(100);
+        assert_eq!(heard(), "", "the link has the focus in {slot}");
+        let there = find(&shown.root, slot).expect("the slot");
+        let there = there.convertRect_toView(there.bounds(), None);
+        let ring = ring(&shown.window).expect("the ring");
+        assert!(
+            NSContainsRect(there, ring),
+            "the ring {ring:?} is over the text in {slot}: {there:?}"
+        );
+        assert_eq!(shown.press(36, "\r"), "guide");
+    }
+    shown.close();
+}
+
+/// The box of the ring a text draws around the link it has the focus for, in
+/// `window`.
+#[cfg(feature = "js")]
+fn ring(window: &NSWindow) -> Option<NSRect> {
+    let text = window.firstResponder()?.downcast::<NSView>().ok()?;
+    // SAFETY: a main-thread read of the layer's sublayers.
+    let layers = unsafe { text.layer()?.sublayers() }?;
+    let ring = layers
+        .iter()
+        .find_map(|layer| layer.downcast::<CAShapeLayer>().ok())?;
+    let around = CGPath::bounding_box(Some(&*ring.path()?));
+    Some(text.convertRect_toView(around, None))
 }

@@ -3385,6 +3385,22 @@ impl<'a> LineBox<'a> {
         self.bottom - self.top + self.leading
     }
 
+    /// `from..to` (x) without the whitespace the line ends with, such as the
+    /// space it wraps at. The line's last caret is on the far side of it: the
+    /// right, or the left in a right-to-left paragraph.
+    fn trimmed(&self, (from, to): (CGFloat, CGFloat)) -> (CGFloat, CGFloat) {
+        // SAFETY: a valid line.
+        let hanging = unsafe { self.line.trailing_whitespace_width() };
+        let end = self.x_of(self.end);
+        if hanging <= 0.0 {
+            (from, to)
+        } else if end - self.x < self.width / 2.0 {
+            (from.max(end + hanging), to)
+        } else {
+            (from, to.min(end - hanging))
+        }
+    }
+
     /// The x of the caret before character `index`.
     fn x_of(&self, index: CFIndex) -> CGFloat {
         // SAFETY: a valid line; no secondary offset wanted.
@@ -3783,8 +3799,8 @@ pub(crate) fn range_rects(state: &crate::view::ViewState, start: u32, end: u32) 
 
 /// The boxes (view coordinates) around those of the characters `start..end`
 /// that show, on each line they are on: as high as their fonts, not the line
-/// height, as a browser outlines a link. None where `numberOfLines` cut them
-/// away.
+/// height, and without the space a line wraps at, as a browser outlines a
+/// link. None where `numberOfLines` cut them away.
 pub(crate) fn drawn_boxes(state: &crate::view::ViewState, start: u32, end: u32) -> Vec<CGRect> {
     let Some(drawn) = state.text.as_ref() else {
         return Vec::new();
@@ -3803,14 +3819,19 @@ pub(crate) fn drawn_boxes(state: &crate::view::ViewState, start: u32, end: u32) 
                 continue;
             }
             line.spans(a, b, &mut spans);
-            let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+            let (Some(&(from, _)), Some(&(_, to))) = (spans.first(), spans.last()) else {
                 continue;
             };
+            let (left, right) = line.trimmed((from, to));
+            // Nothing there but the space the line wraps at.
+            if from < to && right - left < 0.01 {
+                continue;
+            }
             let (up, down) = line.reach(a, b);
             let baseline = y + layout.height - laid.origin.y;
             boxes.push(CGRect::new(
-                CGPoint::new(x + first.0, baseline - up),
-                CGSize::new(last.1 - first.0, up + down),
+                CGPoint::new(x + left, baseline - up),
+                CGSize::new(right - left, up + down),
             ));
         }
     }
@@ -10368,7 +10389,7 @@ mod selection_layer_tests {
     };
     use objc2_quartz_core::CALayer;
 
-    use super::{CoreTextEngine, UNIT_RECT, is_below_in_host, raster, set_area_range};
+    use super::{CoreTextEngine, UNIT_RECT, drawn_boxes, is_below_in_host, raster, set_area_range};
 
     fn lock_detached() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
@@ -10688,6 +10709,79 @@ mod selection_layer_tests {
             blue,
             "selection tint must paint over inline span background"
         );
+    }
+
+    /// The ring around a link goes around its words: not the space a line
+    /// wraps at, on the right or, in a right-to-left paragraph, on the left.
+    #[test]
+    fn drawn_boxes_leave_out_the_space_a_line_wraps_at() {
+        let _lock = lock_detached();
+        let engine = CoreTextEngine::default();
+        let laid = |words: &str, width: Option<Points>| {
+            let mut text = AttributedText::default();
+            text.push(
+                words,
+                ResolvedTextStyle {
+                    font_size: Points(40.0),
+                    ..ResolvedTextStyle::default()
+                },
+            );
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, width);
+            (Arc::new(text), engine.layout(&prepared, size), size)
+        };
+        for (first, second) in [("open the", "list"), ("שלום עולם", "שלום")] {
+            let (_, _, alone) = laid(first, None);
+            let (text, layout, size) = laid(
+                &format!("{first} {second}"),
+                Some(alone.width + Points(1.0)),
+            );
+            let surface = mounted_surface(400.0, 200.0);
+            let batch = MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 21,
+                        kind: ViewKind::Text,
+                    },
+                    frame_item(21, 0.0, 0.0, size.width.0, size.height.0),
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 21,
+                        before: None,
+                    },
+                    MountItem::Text {
+                        id: 21,
+                        text,
+                        layout,
+                        content: Bounds::new(Point::default(), size),
+                    },
+                ],
+            };
+            submit(&surface, &batch, &mut raster::State::default());
+            let view = surface.mounter.borrow().views.get(&21).unwrap().clone();
+            let state = view.state();
+            let units = |s: &str| s.encode_utf16().count() as u32;
+            let space = units(first);
+
+            let boxes = drawn_boxes(&state, 0, space + 1 + units(second));
+            assert_eq!(boxes.len(), 2, "{first:?} wraps: {boxes:?}");
+            // A space is about 10 points wide at this size.
+            let (left, width) = (boxes[0].origin.x, boxes[0].size.width);
+            let alone = f64::from(alone.width.0);
+            assert!(
+                (width - alone).abs() < 2.0,
+                "{first:?}, {alone} wide, has a box {width} wide"
+            );
+            assert!(
+                left > -2.0 && left + width < f64::from(size.width.0) + 2.0,
+                "{first:?} is in the text's box: {boxes:?}"
+            );
+            assert!(drawn_boxes(&state, space, space + 1).is_empty());
+            // Within the line a space is part of the link.
+            let word = units(first.split(' ').next().unwrap());
+            let width = |end| drawn_boxes(&state, 0, end)[0].size.width;
+            assert!(width(word + 1) > width(word) + 5.0);
+        }
     }
 
     /// Selecting a wrapped line's hanging trailing space (#6110) must extend
