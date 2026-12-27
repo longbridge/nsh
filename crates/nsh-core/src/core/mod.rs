@@ -229,6 +229,19 @@ mod dirty {
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
 }
 
+/// What a node's props say in a bit each (`Node::prop_bits`).
+mod prop_bit {
+    /// `panEnabled={false}`: its pan listeners and values are kept while
+    /// their native gesture is disabled.
+    pub(super) const PAN_DISABLED: u8 = 1;
+    /// A scroll view sets its own `smoothWheel`, which its behavior has;
+    /// without the bit the behavior has its window's
+    /// ([`super::Core::follow_smooth_wheel`]). Kept in the node, which
+    /// setting any prop writes: in [`super::ScrollState`] it would be one
+    /// more cache line.
+    pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
+}
+
 /// A layout root other than the surface's: screens, modals and header
 /// items are laid out on their own, at a size their container gives them.
 #[derive(Debug, Default)]
@@ -979,8 +992,8 @@ struct Node {
     root: Option<Box<RootState>>,
     /// Recycling slot (or role) of a list cell.
     slot: Option<CellSlot>,
-    /// Keeps pan listeners and values while their native gesture is disabled.
-    pan_enabled: bool,
+    /// What its props say in a bit each ([`prop_bit`]).
+    prop_bits: u8,
     /// A drag source (`dragValue`): it listens to touches (`drag.rs`).
     drag_source: bool,
     /// The native view exists.
@@ -1341,7 +1354,7 @@ impl Node {
     /// on it goes on to the nearest enabled listener around it.
     fn mounted_events(&self) -> EventMask {
         let mut events = self.events;
-        if !self.pan_enabled {
+        if self.prop_bits & prop_bit::PAN_DISABLED != 0 {
             events.set(EventKind::PanStart, false);
             events.set(EventKind::PanEnd, false);
         }
@@ -1567,7 +1580,7 @@ impl Node {
             input: matches!(kind, Kind::Input).then(Box::default),
             root: kind.is_root().then(Box::default),
             slot: None,
-            pan_enabled: true,
+            prop_bits: 0,
             drag_source: false,
             created: false,
             culled: false,
@@ -2431,6 +2444,12 @@ pub struct Core<M: TextEngine> {
     /// the shown overlays' `key_parent` overrides are found again
     /// ([`Core::sync_key_parents`]).
     key_ancestry_dirty: bool,
+    /// A window has had `smoothWheel` on: until one has, no scroll view
+    /// looks for its window's.
+    smooth_windows: bool,
+    /// Scroll views may have another window's `smoothWheel`, or their
+    /// window's from before it changed ([`Core::sync_smooth_wheel`]).
+    smooth_stale: bool,
     /// Mount the states nodes show as parts of a control
     /// ([`MountItem::ProjectStates`]).
     mount_projected: bool,
