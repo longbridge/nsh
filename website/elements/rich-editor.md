@@ -326,6 +326,10 @@ Bold, italic and strikethrough can start or end at a soft break.
 If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
 The first line stays bold when you import the Markdown again.
 
+Bold, italic and strikethrough keep the punctuation you select. For example, if you make
+`(file)` bold in `open(file)now`, both parentheses stay bold when you export and reimport Markdown.
+`open` and `now` stay plain.
+
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
 The link points to `/guide` and has the title `Guide`.
 URLs such as `https://example.org/file_name` stay intact in link text and image alt text

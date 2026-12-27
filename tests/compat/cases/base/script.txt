@@ -5612,6 +5612,7 @@ expect References: [Guide](/guide)
 expect Nested emphasis: Note[bold,italic]: save[bold]
 expect Unicode spaces: true Plan bold
 expect Soft break: true bold true
+expect Marked punctuation: 点击[]“保存”[bold]继续[]
 expect Link label: https://example.org /guide Guide
 expect URL labels: true /doc true /map.png
 expect Destinations: docs\#intro My Docs\#1.png
