@@ -402,9 +402,9 @@ pub(crate) fn new_array(cx: Ctx, items: Vec<V>) -> R<V> {
     })
 }
 
-/// As many items go through [`Items`] (4 KiB). More would hold a long array
+/// As many items go through [`Items`] (8 KiB). More would hold a long array
 /// twice.
-const ITEMS: usize = 256;
+const ITEMS: usize = 512;
 
 /// A buffer for [`Items::new`].
 pub(crate) const ITEM_BUFFER: [MaybeUninit<Raw>; ITEMS] = [const { MaybeUninit::uninit() }; ITEMS];
