@@ -273,6 +273,9 @@ its groups as `$1` and `${name}`.
 To add a suffix one line at a time, search for `$` with `regex: true`. Once the caret is at a line end,
 `replace("!")` appends `!` and moves the caret to the end of the next line.
 
+To trim trailing spaces too, search for `[ ]*$` and select the first match. Each call to `replace("!")`
+replaces the spaces with `!` or appends `!` if there are none. It then selects the next line's match.
+
 `inSelection` finds only inside what was selected when it turned on (the carets' lines when nothing was): the scope
 stays while it stays on, through edits, as the selection moves from match to match. `findWithSelection` (`cmd+e` on
 macOS) reports the selected text, or the word at the caret, with `onFindWithSelection`, for the find bar to take as
