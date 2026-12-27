@@ -1,8 +1,14 @@
 //! GTK file-list drops, routed through the surface's existing hit testing.
-use std::{cell::RefCell, rc::Rc, sync::Once};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Once,
+};
 
 use gtk4::{self as gtk, gdk, glib, prelude::*};
-use nsh_core::{EventKind, EventPayload, FileContents, NodeId};
+use nsh_core::{
+    EventKind, EventPayload, FileContents, MouseButton, MouseEvent, NodeId, keymap::Modifiers,
+};
 
 use crate::{input, surface::Surface, view::NshView};
 
@@ -96,6 +102,11 @@ fn is_file_url(url: &str) -> bool {
 pub(crate) struct State {
     target: RefCell<Option<NshView>>,
     position: RefCell<Option<(glib::WeakRef<NshView>, f64, f64)>>,
+    /// Where `target` last heard the drag is (`onFileDragOver`).
+    over: Cell<Option<MouseEvent>>,
+    /// The keyboard watched for modifier keys while a drag is over a view
+    /// that hears them: a drag that rests moves nothing.
+    keys: RefCell<Option<(gdk::Device, glib::SignalHandlerId)>>,
     dropped: RefCell<Option<Dropped>>,
     controllers: RefCell<Vec<(glib::WeakRef<NshView>, gtk::DropTarget)>>,
     destinations: RefCell<Destinations>,
@@ -126,18 +137,20 @@ impl Dropped {
         }
     }
 
-    fn drop_payload(self, x: f32, y: f32) -> EventPayload {
+    fn drop_payload(self, x: f32, y: f32, modifiers: Modifiers) -> EventPayload {
         let page_position = nsh_core::prelude::point(nsh_core::Points(x), nsh_core::Points(y));
         if self.links.is_empty() {
             EventPayload::FileDropAt {
                 uris: self.uris,
                 page_position,
+                modifiers,
             }
         } else {
             EventPayload::FileContents(Box::new(
                 FileContents::new(Vec::new(), Vec::new(), Some(page_position))
                     .with_uris(self.uris)
-                    .with_links(self.links),
+                    .with_links(self.links)
+                    .with_modifiers(modifiers),
             ))
         }
     }
@@ -280,7 +293,8 @@ fn attach_to(surface: &Rc<Surface>, root: &NshView) {
             return false;
         };
         let dropped = split_value(value);
-        drop_in(&surface, &root, x as f32, y as f32, dropped)
+        let modifiers = held(&root);
+        drop_in(&surface, &root, x as f32, y as f32, modifiers, dropped)
     });
     root.add_controller(controller.clone());
     controllers.push((root.downgrade(), controller));
@@ -289,7 +303,7 @@ fn attach_to(surface: &Rc<Surface>, root: &NshView) {
 /// Moves the drag to `x`, `y` in `root`: whether a view there takes drops.
 /// Negotiation accepts while the list is loading and refuses once a preloaded
 /// list has neither local files nor web links; entry always carries items.
-fn update(surface: &Surface, root: &NshView, x: f64, y: f64) -> bool {
+fn update(surface: &Rc<Surface>, root: &NshView, x: f64, y: f64) -> bool {
     *surface.file_drop.position.borrow_mut() = Some((root.downgrade(), x, y));
     let target = input::file_drop_target_in(root, x as f32, y as f32);
     let (accepts, ready) = match surface.file_drop.dropped.borrow().as_ref() {
@@ -300,7 +314,93 @@ fn update(surface: &Surface, root: &NshView, x: f64, y: f64) -> bool {
         }
     };
     set_target(surface, if ready { target } else { None });
+    if hears_over(surface) {
+        watch_keys(surface, root);
+        over(surface, root, x as f32, y as f32, held(root));
+    }
     accepts
+}
+
+/// The keyboard whose modifier keys a drag over `root` is held with. A drag
+/// event carries none.
+fn keyboard(root: &NshView) -> Option<gdk::Device> {
+    root.display().default_seat()?.keyboard()
+}
+
+/// The modifier keys held now, as far as GDK knows: on Wayland a client
+/// without the keyboard focus hears none, and GDK keeps the ones it last
+/// heard (Super held to move the focus to the file manager, say), so without
+/// the focus there are none.
+fn held(root: &NshView) -> Modifiers {
+    let display = root.display();
+    if display.type_().name() == "GdkWaylandDisplay" && !has_keyboard_focus() {
+        return Modifiers::default();
+    }
+    keyboard(root).map_or_else(Modifiers::default, |keyboard| {
+        input::modifiers(keyboard.modifier_state())
+    })
+}
+
+/// Whether a window of this process has the keyboard focus.
+fn has_keyboard_focus() -> bool {
+    gtk::Window::list_toplevels().iter().any(|w| {
+        w.downcast_ref::<gtk::Window>()
+            .is_some_and(|w| w.is_active())
+    })
+}
+
+fn hears_over(surface: &Surface) -> bool {
+    surface
+        .file_drop
+        .target
+        .borrow()
+        .as_ref()
+        .is_some_and(|view| view.state().events.contains(EventKind::FileDragOver))
+}
+
+/// Tells the drag's target of the modifier keys as they change, until the
+/// drag is over ([`clear`]).
+fn watch_keys(surface: &Rc<Surface>, root: &NshView) {
+    let mut keys = surface.file_drop.keys.borrow_mut();
+    if keys.is_some() {
+        return;
+    }
+    let Some(keyboard) = keyboard(root) else {
+        return;
+    };
+    let weak = Rc::downgrade(surface);
+    let handler = keyboard.connect_modifier_state_notify(move |_| {
+        let Some(surface) = weak.upgrade() else {
+            return;
+        };
+        let at = surface.file_drop.position.borrow().clone();
+        if let Some((root, x, y)) = at
+            && let Some(root) = root.upgrade()
+        {
+            over(&surface, &root, x as f32, y as f32, held(&root));
+        }
+    });
+    *keys = Some((keyboard, handler));
+}
+
+/// `onFileDragOver` of the drag's target, if it listens, with the drag at
+/// `(x, y)` in `root`: when it moved in the view or a modifier key
+/// changed since the last one.
+fn over(surface: &Surface, root: &NshView, x: f32, y: f32, modifiers: Modifiers) {
+    let target = surface.file_drop.target.borrow().clone();
+    let Some(view) = target.filter(|v| v.state().events.contains(EventKind::FileDragOver)) else {
+        return;
+    };
+    // GDK does not say which button holds a drag: a drag is the primary's.
+    let event = input::mouse_at(root, &view, (x, y), modifiers, Some(MouseButton::Left));
+    if nsh_core::input::file_drag_moved(&surface.file_drop.over, event) {
+        emit(
+            surface,
+            view.id(),
+            EventKind::FileDragOver,
+            EventPayload::Mouse(event),
+        );
+    }
 }
 
 fn offered(controller: &gtk::DropTarget) -> gdk::DragAction {
@@ -339,6 +439,7 @@ fn set_target(surface: &Surface, target: Option<NshView>) {
     if current.as_ref().map(NshView::id) == target.as_ref().map(NshView::id) {
         return;
     }
+    surface.file_drop.over.set(None);
     if let Some(previous) = current.take()
         && previous.state().events.contains(EventKind::FileDragLeave)
     {
@@ -364,7 +465,7 @@ fn set_target(surface: &Surface, target: Option<NshView>) {
     *current = target;
 }
 
-fn preloaded(surface: &Surface, controller: &gtk::DropTarget, value: Option<gtk::glib::Value>) {
+fn preloaded(surface: &Rc<Surface>, controller: &gtk::DropTarget, value: Option<gtk::glib::Value>) {
     let active = surface
         .file_drop
         .controllers
@@ -410,6 +511,9 @@ fn classify_file_entry(uri: String, has_absolute_path: bool, dropped: &mut Dropp
 }
 
 fn clear(surface: &Surface) {
+    if let Some((keyboard, handler)) = surface.file_drop.keys.take() {
+        keyboard.disconnect(handler);
+    }
     *surface.file_drop.position.borrow_mut() = None;
     *surface.file_drop.dropped.borrow_mut() = None;
     set_target(surface, None);
@@ -438,7 +542,8 @@ pub(crate) fn drop_uris(
     uris: Vec<String>,
 ) -> Result<(), String> {
     let dropped = split_dropped(uris)?;
-    if drop_in(surface, &input::event_root(surface), x, y, dropped) {
+    let root = input::event_root(surface);
+    if drop_in(surface, &root, x, y, Modifiers::default(), dropped) {
         Ok(())
     } else {
         Err("no view there listens to `onFileDrop`".into())
@@ -451,7 +556,14 @@ fn split_dropped(uris: Vec<String>) -> Result<Dropped, String> {
     Ok(Dropped { uris, links })
 }
 
-fn drop_in(surface: &Surface, root: &NshView, x: f32, y: f32, dropped: Dropped) -> bool {
+fn drop_in(
+    surface: &Surface,
+    root: &NshView,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    dropped: Dropped,
+) -> bool {
     let Some(destination) = input::file_drop_target_in(root, x, y) else {
         clear(surface);
         return false;
@@ -466,7 +578,7 @@ fn drop_in(surface: &Surface, root: &NshView, x: f32, y: f32, dropped: Dropped) 
         surface,
         destination.id(),
         EventKind::FileDrop,
-        dropped.drop_payload(x, y),
+        dropped.drop_payload(x, y, modifiers),
     );
     clear(surface);
     true
@@ -493,6 +605,98 @@ mod tests {
         install(&surface);
         let controller = surface.file_drop.controllers.borrow()[0].1.clone();
         (surface, controller)
+    }
+
+    #[test]
+    fn a_resting_drag_tells_only_its_key_changes() {
+        gtk_test::run(|| {
+            let (surface, controller) = listening_surface();
+            surface
+                .root
+                .state_mut()
+                .events
+                .set(EventKind::FileDragOver, true);
+            let files =
+                gdk::FileList::from_array(&[gtk::gio::File::for_path("/tmp/a.txt")]).to_value();
+            // Nothing before the files are known: entry comes first.
+            assert!(update(&surface, &surface.root, 10.0, 20.0));
+            assert!(surface.file_drop.sent.borrow().is_empty());
+            preloaded(&surface, &controller, Some(files.clone()));
+            assert!(update(&surface, &surface.root, 10.0, 20.0));
+            assert!(surface.file_drop.keys.borrow().is_some());
+            let ctrl = Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            };
+            over(&surface, &surface.root, 10.0, 20.0, ctrl);
+            over(&surface, &surface.root, 10.0, 20.0, ctrl);
+            over(&surface, &surface.root, 11.0, 20.0, ctrl);
+            assert!(drop_in(
+                &surface,
+                &surface.root,
+                11.0,
+                20.0,
+                ctrl,
+                split_value(&files),
+            ));
+            assert!(surface.file_drop.keys.borrow().is_none());
+            let heard: Vec<_> = surface
+                .file_drop
+                .sent
+                .take()
+                .into_iter()
+                .map(|(_, kind, payload)| match payload {
+                    EventPayload::Mouse(e) => (kind, Some((e.page_position.x.0, e.modifiers.ctrl))),
+                    EventPayload::FileDropAt {
+                        page_position,
+                        modifiers,
+                        ..
+                    } => (kind, Some((page_position.x.0, modifiers.ctrl))),
+                    _ => (kind, None),
+                })
+                .collect();
+            assert_eq!(
+                heard,
+                [
+                    (EventKind::FileDragEnter, None),
+                    (EventKind::FileDragOver, Some((10.0, false))),
+                    (EventKind::FileDragOver, Some((10.0, true))),
+                    (EventKind::FileDragOver, Some((11.0, true))),
+                    (EventKind::FileDrop, Some((11.0, true))),
+                ]
+            );
+            reset(&surface);
+        });
+    }
+
+    /// Keys held as the focus left stay in GDK's state on Wayland, where
+    /// their release goes to another client.
+    #[test]
+    #[ignore = "requires sway and wtype"]
+    fn keys_of_a_lost_focus_are_not_held_on_wayland() {
+        const NAME: &str = "file_drop::tests::keys_of_a_lost_focus_are_not_held_on_wayland";
+        if let Some(log) = gtk_test::in_sway(NAME) {
+            assert!(log.contains("[checked]"), "{log}");
+            return;
+        }
+        gtk::init().expect("a Wayland display");
+        let surface = gtk_test::surface();
+        let window = gtk_test::show(&surface);
+        // The seat has a keyboard, and so a focus, while wtype runs.
+        let mut keys = std::process::Command::new("wtype")
+            .args(["-M", "ctrl", "-s", "3000", "-m", "ctrl"])
+            .spawn()
+            .expect("wtype runs");
+        assert!(gtk_test::wait_until(|| held(&surface.root).ctrl));
+        assert!(window.is_active());
+        let left = std::process::Command::new("swaymsg")
+            .args(["workspace", "elsewhere"])
+            .status();
+        assert!(left.is_ok_and(|s| s.success()));
+        assert!(gtk_test::wait_until(|| !window.is_active()));
+        assert_eq!(held(&surface.root), Modifiers::default());
+        let _ = keys.wait();
+        eprintln!("[checked]");
     }
 
     #[test]
@@ -579,6 +783,7 @@ mod tests {
                 &surface.root,
                 20.0,
                 30.0,
+                Modifiers::default(),
                 split_value(&files),
             ));
             assert_eq!(
@@ -657,6 +862,7 @@ mod tests {
                 &surface.root,
                 12.0,
                 34.0,
+                Modifiers::default(),
                 split_value(&files),
             ));
             assert_eq!(
@@ -712,6 +918,7 @@ mod tests {
                 &surface.root,
                 10.0,
                 10.0,
+                Modifiers::default(),
                 split_value(&files),
             ));
             assert!(surface.file_drop.sent.borrow().is_empty());
@@ -820,6 +1027,7 @@ mod tests {
                 &surface.root,
                 14.0,
                 28.0,
+                Modifiers::default(),
                 split_value(&valid),
             ));
             assert_eq!(
@@ -861,6 +1069,7 @@ mod tests {
                 &surface.root,
                 14.0,
                 28.0,
+                Modifiers::default(),
                 split_value(&rejected),
             ));
             assert!(surface.file_drop.sent.borrow().is_empty());
@@ -1032,6 +1241,7 @@ mod tests {
                                 nsh_core::Points(5.0),
                                 nsh_core::Points(6.0),
                             ),
+                            modifiers: Modifiers::default(),
                         },
                     ),
                 ]
@@ -1133,6 +1343,7 @@ mod tests {
                 &window_root,
                 10.0,
                 10.0,
+                Modifiers::default(),
                 Dropped {
                     uris: vec!["file:///tmp/doc.txt".into()],
                     links: Vec::new(),
@@ -1155,6 +1366,7 @@ mod tests {
                                 nsh_core::Points(10.0),
                                 nsh_core::Points(10.0),
                             ),
+                            modifiers: Modifiers::default(),
                         },
                     ),
                 ]

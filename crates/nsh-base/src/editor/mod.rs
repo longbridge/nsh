@@ -824,8 +824,8 @@ impl EditorApi {
     }
 
     /// Answers inline completion request `id` with `text`, shown at the
-    /// caret until Tab inserts it or an edit or a move clears it; dropped
-    /// when stale (the caret or the text changed since).
+    /// caret. Mod+Right inserts one word, Tab the rest. Escape, a move
+    /// or an edit clears the suggestion. Stale answers are dropped.
     pub fn present_inline_completion(&self, id: u32, text: String) {
         self.ed().present_inline_completion(id, text);
     }

@@ -296,6 +296,7 @@ events! {
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
     TextInput = "onTextInput": "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly (payload: `text`). Text inputs report edits as `onChangeText` instead. Raised only while the view holds the focus; nothing while it composes.",
+    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops and the Web).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -1432,6 +1433,9 @@ pub struct FileContents {
     /// The `http:` and `https:` links the drag offers, in its order
     /// ([`crate::platform::web_link`] passed each).
     pub links: Vec<String>,
+    /// The modifier keys held as the files were let go, from backends that
+    /// know them.
+    pub modifiers: crate::keymap::Modifiers,
 }
 
 impl FileContents {
@@ -1458,6 +1462,12 @@ impl FileContents {
     /// These contents with the web `links` the drag offers.
     pub fn with_links(mut self, links: Vec<String>) -> Self {
         self.links = links;
+        self
+    }
+
+    /// These contents let go with `modifiers` held.
+    pub fn with_modifiers(mut self, modifiers: crate::keymap::Modifiers) -> Self {
+        self.modifiers = modifiers;
         self
     }
 }
@@ -1550,6 +1560,9 @@ pub enum EventPayload {
         uris: Vec<String>,
         /// The drop point in the window's coordinates.
         page_position: Point<Points>,
+        /// The modifier keys held as they were let go; none from backends
+        /// that do not know them.
+        modifiers: crate::keymap::Modifiers,
     },
     /// Files a drag offers or drops where the platform hands over their
     /// contents rather than local paths (the Web), or a drag that carries
@@ -2361,13 +2374,14 @@ pub enum ScrollProp {
     ScrollsToTop(bool),
     /// `smoothWheel`: a mouse wheel's notches glide to where they point,
     /// eased in and out over 100–200 ms as Chromium's do, a run of notches
-    /// one motion (default false: the platform's own, which lands at once
-    /// on macOS and Linux and glides briefly on Windows). The desktops
+    /// one motion; false is the platform's own, which lands at once on
+    /// macOS and glides on Windows and Linux. Unset, the view
+    /// follows its window's `smoothWheel` (default false). The desktops
     /// (macOS, Windows, Linux, GPUI); iOS and Android scroll with the
     /// system's views, the web with the browser's (both ignore it), as
     /// they do when the system reduces motion.
     #[prop(js = "smoothWheel", on = SCROLLING)]
-    SmoothWheel(bool),
+    SmoothWheel(Option<bool>),
     /// `wheelMomentum`: a mouse wheel scrolls with momentum: a notch moves
     /// at once and eases to rest, a fast run goes farther by the notch and
     /// coasts on a little once it stops, and turning back stops it (default

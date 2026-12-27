@@ -36,6 +36,7 @@ import BaseEditorViewState from "./base-editor-view-state";
 import BaseEditorProps from "./base-editor-props";
 import BaseEditorOffset from "./base-editor-offset";
 import BaseEditorEdits from "./base-editor-edits";
+import BaseEditorValueSelection from "./base-editor-value-selection";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
 import BaseHostProps from "./base-host-props";
@@ -158,6 +159,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor-props": BaseEditorProps,
   "base-editor-offset": BaseEditorOffset,
   "base-editor-edits": BaseEditorEdits,
+  "base-editor-value-selection": BaseEditorValueSelection,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
   "base-host-props": BaseHostProps,

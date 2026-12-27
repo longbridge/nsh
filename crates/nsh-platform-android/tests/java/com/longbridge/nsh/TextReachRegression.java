@@ -10,6 +10,7 @@ import android.os.SystemClock;
 import android.text.Spanned;
 import android.text.style.ClickableSpan;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -38,6 +39,7 @@ import java.util.function.BooleanSupplier;
  * A text that changes tells services, once each time in a live region.
  * The links in a text are its spans, and open one by one.
  * A long press is at the view that takes it.
+ * What an element that steps says for the texts in it, a plot for its axes' labels, is no stop beside it (#8483).
  */
 public final class TextReachRegression extends Instrumentation {
     private static final int TEXT = 9301, BUTTON = 9302, MODAL = 9303, MODAL_TEXT = 9304;
@@ -123,7 +125,8 @@ public final class TextReachRegression extends Instrumentation {
             opensLinks(automation);
             readsInlineViews(automation);
             longPressesAtTheView(automation);
-            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes, links, inline views, long press)\n");
+            speaksForItsTexts(automation);
+            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes, links, inline views, long press, steppers)\n");
         } catch (Throwable error) {
             result.putString("stream", "TextReachRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -223,6 +226,56 @@ public final class TextReachRegression extends Instrumentation {
         AccessibilityNodeInfo hold = find(automation, "Hold");
         require(hold.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK), "the view took no long press");
         find(automation, "Held at 0, 24, page 0, 24, clicks 0");
+    }
+
+    /**
+     * TalkBack takes an element that steps for a scroll view, by its actions, and stops on each child of it that has a
+     * text in it: one that says them keeps only what can be acted on, announces its changes or has a name.
+     */
+    private void speaksForItsTexts(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo plot = find(automation, "Counts");
+        requireStop(plot, "the plot");
+        await(() -> shows(host.app, "left 3") && shows(host.app, "bottom 1"), "the plot's axes show no labels");
+        require(plot.getChildCount() == 0, "a service finds " + plot.getChildCount() + " views in the plot");
+        find(automation, "At row none");
+        require(plot.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), "the plot took no step");
+        find(automation, "At row 0");
+        require(plot.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), "the plot took no second step");
+        find(automation, "At row 1");
+        require(plot.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD), "the plot took no step back");
+        find(automation, "At row 0");
+        require(find(automation, "Counts").getChildCount() == 0, "a service finds the plot's hover");
+
+        AccessibilityNodeInfo quantity = find(automation, "Quantity");
+        require(node(automation, "5 pieces") == null, "a text is read beside the element that says it");
+        require(quantity.getChildCount() == 3, "the element has " + quantity.getChildCount()
+                + " views, not its live text, its named view and its button");
+        find(automation, "In stock");
+        require(find(automation, "Empty").getParent().isClickable(), "the button in the element lost its name");
+        find(automation, "So far");
+        List<String> live = liveTexts(automation);
+        require(quantity.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), "the element took no step");
+        find(automation, "6 to pay");
+        SystemClock.sleep(300);
+        automation.setOnAccessibilityEventListener(null);
+        require(live.contains("6 to pay"), "the live text in the element is sent as " + live);
+        require(live.size() == 2, "the live region around an element that steps is not told of its text: " + live);
+        // Without a value, its texts are all a service has to say.
+        find(automation, "6 without a value");
+        // A name alone changes on its own path; without it, the text was all there was to say.
+        find(automation, "Named later");
+        require(node(automation, "So far") == null, "a text is read beside the element whose new name says it");
+    }
+
+    /** Whether a text {@code text} is mounted at or under {@code view}, whatever services see. */
+    private static boolean shows(View view, String text) {
+        android.text.Layout layout = view instanceof TextBox ? ((TextBox) view).layout() : null;
+        if (layout != null && text.contentEquals(layout.getText())) return true;
+        if (!(view instanceof ViewGroup)) return false;
+        for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) {
+            if (shows(((ViewGroup) view).getChildAt(i), text)) return true;
+        }
+        return false;
     }
 
     /** A text is read with the words of the views in it, as they are now, and its links are where they are after them. */

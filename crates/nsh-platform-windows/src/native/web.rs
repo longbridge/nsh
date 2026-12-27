@@ -37,9 +37,10 @@
 //! InPrivate controllers open at the same time). Props and
 //! commands that come before the controller is ready wait for it
 //! ([`WebItem::ready`]). With MSVC the WebView2 loader is linked
-//! statically (`WebView2LoaderStatic.lib`), so apps do not ship
-//! `WebView2Loader.dll` (`create_environment`); the WebView2 runtime itself comes with Windows 11 (and Edge's installer
-//! on Windows 10). Without it, a web view draws a neutral placeholder, as
+//! statically (`WebView2LoaderStatic.lib`); other runners load the
+//! `WebView2Loader.dll` next to them (`create_environment`). The WebView2
+//! runtime itself comes with Windows 11 (and Edge's installer on Windows
+//! 10). Without it, a web view draws a neutral placeholder, as
 //! on Linux.
 //!
 //! Pages talk to the app through `window.nsh`: the bridge script
@@ -306,7 +307,9 @@ fn plan_history(
 // ship `WebView2Loader.dll`. Other toolchains (`windows-gnu`) cannot link
 // that MSVC library: there the loader DLL is loaded when the first web view
 // starts, so an app that never shows one needs neither, and a missing DLL
-// draws the placeholder as a missing runtime does.
+// draws the placeholder as a missing runtime does. nsh's prebuilt x86_64
+// runner is one of them: `nsh package` ships the DLL next to it, which it
+// knows by the entry point's name below (`loads_webview2_loader`).
 #[cfg(target_env = "msvc")]
 #[link(name = "WebView2LoaderStatic", kind = "static")]
 unsafe extern "system" {
