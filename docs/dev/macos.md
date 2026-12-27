@@ -1236,6 +1236,10 @@ URLs and MIME types from entry through target changes and sends them with
 `onFileDragEnter`. Finder file references are resolved with `filePathURL` so apps can
 preview filenames. Drop uses the same classifier and converts `draggingLocation` to
 the event root for `pagePosition`, as mouse events convert `locationInWindow`.
+`onFileDragOver` follows `draggingUpdated:`, which AppKit repeats while a drag rests,
+with the keys of `NSEvent.modifierFlags`. AppKit narrows the operations a source offers
+by those keys: Control leaves only a link, which a drop never makes, so a Finder drag
+held with Control leaves its destination.
 
 A drag carrying links uses `FileContents` for both entry and drop, with local file
 URLs in `uris` and normalized web URLs in `links`. Each pasteboard item contributes

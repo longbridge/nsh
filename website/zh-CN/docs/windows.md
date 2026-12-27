@@ -74,6 +74,7 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
   nsh\bundle.nshc         编译后的 TSX 应用
   nsh\assets\…           应用导入的资源（也包括 Rust crate 的 `assets!()`）
   nsh\app.json           窗口标题、应用 id、版本、外观和 nsh.json 中的窗口设置
+  WebView2Loader.dll     启动 WebView2；使用 nsh 的 x86_64 发布版运行器且应用可能显示 Web 视图时才有，许可证放在旁边
 .nsh\out\<Name>.zip
 .nsh\out\<Name>.iss        安装程序的 Inno Setup 脚本
 .nsh\out\<Name>-setup.exe  安装程序，装有 Inno Setup 6 时生成

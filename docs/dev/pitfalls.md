@@ -721,6 +721,12 @@ Things that were found the hard way. Read the section of the area you change bef
   they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
   Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
   must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
+- **Android, elements that step and TalkBack**: `increment` and `decrement` are a scroll view's actions there, so
+  TalkBack takes the element for a list and stops on each child of it that has a text in it, though the element is a
+  stop itself: a plot's axes were silent stops over the whole plot, as their labels lie outside its bounds (#8483).
+  What is in one that has a name, and a value or the role of an image, is not important for accessibility
+  (`Mounter.saidAround`), but for what can be acted on, has a name or a value, or is a live region. In any other its
+  texts are all there is to say, and stay stops. `tests/text-reach/run.py` checks it on a device or emulator.
 - **Android, an input and its field**: services go to the `EditText`, which has the focus and the text, not to the
   `InputBox` around it, so an input's `A11y` is on the field (`A11y.element`) and the box is not important for
   accessibility. TalkBack reads a field as its text and then its hint text, and passes over its content description:
@@ -1098,6 +1104,8 @@ Things that were found the hard way. Read the section of the area you change bef
   `startScroll` and duration), and any command stops the glide in flight.
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
+  A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is
+  measured at the nearest place inside it (`WindowGaps`), where a page comes to rest, not where it is.
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK allows cleartext
   only to `127.0.0.1` via `android:networkSecurityConfig` (`res/xml/nsh_dev_network_security.xml`) unless `nsh.json` sets
   `android.usesCleartextTraffic` to `true`, which emits `android:usesCleartextTraffic="true"` instead; `nsh-dev.aar` sets
@@ -1147,6 +1155,9 @@ Things that were found the hard way. Read the section of the area you change bef
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+- **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
+  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
+  its canvas itself.
 - **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
   `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
   (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script use a secret no page can read (`bridge`: the
