@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.Region;
@@ -67,6 +68,7 @@ public final class ClipCornersRegression extends Instrumentation {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             host = (HostActivity) startActivitySync(intent);
             waitForIdleSync();
+            onMain(this::styledLabel);
             onMain(this::textInk);
             onMain(() -> styles(0, false));
             Thread.sleep(500);
@@ -82,6 +84,67 @@ public final class ClipCornersRegression extends Instrumentation {
             if (host != null) onMain(host::finish);
         }
         finish(status, result);
+    }
+
+    /** Updating the tick beside a price should not damage the list just because the price has two colors. */
+    private void styledLabel() {
+        if (android.os.Build.VERSION.SDK_INT < 29) return;
+        Mounter m = host.owner.mounter();
+        Box window = new Box(host, m, 10), list = new Box(host, m, 11), row = new Box(host, m, 12);
+        TextBox price = new TextBox(host, m, 13);
+        Box tick = new Box(host, m, 14);
+        window.layout(0, 0, 480, 800);
+        list.layout(0, 0, 400, 600);
+        row.layout(0, 0, 360, 80);
+        price.layout(0, 0, 280, 80);
+        tick.layout(300, 20, 320, 40);
+        row.addView(price);
+        row.addView(tick);
+        list.addView(row);
+        window.addView(list);
+        for (Layout label : new Layout[] {price(0), price(4), price(-4)}) {
+            price.setLayout(label, 8, 8, 260, 64);
+            tick.setTranslationX(tick.getTranslationX() + 1);
+            require(price.drawsInside() && row.getClipChildren() && list.getClipChildren() && window.getClipChildren(),
+                    "a styled price lost clipping: row=" + row.getClipChildren() + ", list=" + list.getClipChildren()
+                            + ", window=" + window.getClipChildren());
+            // Shift one pixel of actual ink past each edge. A tight advance alone misses overhangs.
+            Bitmap image = Bitmap.createBitmap(280, 80, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(image);
+            canvas.translate(8, 8);
+            TextLayouts.drawLayout(label).draw(canvas);
+            int first = image.getWidth(), last = -1;
+            for (int y = 0; y < image.getHeight(); y++) {
+                for (int x = 0; x < image.getWidth(); x++) {
+                    if (image.getPixel(x, y) == 0) continue;
+                    first = Math.min(first, x);
+                    last = Math.max(last, x);
+                }
+            }
+            require(first < last, "no price drawn");
+            for (int shift : new int[] {-first - 1, price.getWidth() - last}) {
+                price.setLayout(label, 8 + shift, 8, 260, 64);
+                require(!price.drawsInside() && !row.getClipChildren() && !list.getClipChildren() && !window.getClipChildren(),
+                        "the price would clip at offset " + shift);
+            }
+        }
+    }
+
+    private static Layout price(float spacing) {
+        String text = "189.84 +1.25%";
+        int[] ends = spacing == 0 ? new int[] {7, text.length()} : new int[] {3, 7, text.length()};
+        int[] runs = new int[12 * ends.length];
+        float[] metrics = new float[9 * ends.length];
+        for (int i = 0; i < ends.length; i++) {
+            int[] run = {i == 0 ? 0 : ends[i - 1], ends[i], 400, 0, i == 0 ? 0xff222222 : 0xff008844,
+                    0, -1, -1, 0, 0, 0, -1};
+            System.arraycopy(run, 0, runs, i * 12, 12);
+            metrics[i * 9] = spacing != 0 && i == 1 ? 24 : 18;
+        }
+        metrics[2] = spacing;
+        Object prepared = TextLayouts.prepare(text, runs, metrics, new String[0], TextLayouts.ALIGN_LEFT,
+                0, 0, 1, 0, 0, 0, 0, 0, new float[0], null, 400, false, 18, 0);
+        return (Layout) TextLayouts.layout(prepared, 260, 64);
     }
 
     /** A cheap ink check can let a parent clip its children. It must not remeasure a styled line for every run. */
@@ -110,7 +173,7 @@ public final class ClipCornersRegression extends Instrumentation {
         require(text.drawsInside(), "a short label should still allow clipping");
         text.setLayout(line, 0, 0, 2048, 100);
         require(queries[0] <= 1, "a single line asked for " + queries[0] + " horizontal positions");
-        require(!text.drawsInside(), "unmeasured ink must not keep the previous label's clipping");
+        require(text.drawsInside(), "a long styled line that fits should allow clipping");
         text.setLayout(plain, -50, 0, 2048, 100);
         require(!text.drawsInside(), "a shifted label must not clip its overhang");
     }

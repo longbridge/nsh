@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.text.Layout;
+import android.text.PrecomputedText;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.ClickableSpan;
@@ -690,16 +691,15 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /**
      * Where its glyphs reach, in this view's pixels (left, top, right, bottom), measured as the layout is set; null
      * when it is not measured (before API 29, a right-to-left run, a tab, an ellipsis, justified text, a text shadow,
-     * decorations, span backgrounds or a line with more than one metric run). Then it is not known to draw inside
-     * ({@link #drawsInside}).
+     * decorations or span backgrounds). Then it is not known to draw inside ({@link #drawsInside}).
      */
     private float[] ink;
     private static final android.graphics.Rect INK = new android.graphics.Rect();
     private static final android.text.TextPaint RUN = new android.text.TextPaint();
 
     /**
-     * The glyphs' reach over the first {@code shown} lines, each measured with one paint (its metric spans applied)
-     * by {@code Paint.getTextBounds} at the line's origin.
+     * The glyphs' reach over the first {@code shown} lines. Ask for each line's origin only once: Android walks
+     * the line's spans again for every {@code getPrimaryHorizontal}, enough to stall input on a long styled line.
      */
     private float[] measureInk(int shown) {
         if (android.os.Build.VERSION.SDK_INT < 29) return null;
@@ -716,6 +716,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
         // Its lines spread past their runs' advances, to positions not measured here.
         if (TextLayouts.justified(layout)) return null;
         android.text.TextPaint tp = RUN;
+        Layout drawing = drawn();
+        CharSequence chars = drawing.getText();
         float left = Float.MAX_VALUE, top = Float.MAX_VALUE, right = -Float.MAX_VALUE, bottom = -Float.MAX_VALUE;
         for (int line = 0; line < shown; line++) {
             if (layout.getParagraphDirection(line) != Layout.DIR_LEFT_TO_RIGHT || layout.getLineContainsTab(line)
@@ -725,26 +727,46 @@ final class TextBox extends android.view.ViewGroup implements Node {
             int start = layout.getLineStart(line), end = layout.getLineVisibleEnd(line);
             if (start == end) continue;
             if (rightToLeft(text, start, end)) return null;
-            tp.set(base);
-            if (spanned != null) {
-                // Each getPrimaryHorizontal inside a line makes Android's TextLine walk its spans again. For
-                // clipping alone, leave the bounds unknown rather than do that for every run on the UI thread.
-                if (spanned.nextSpanTransition(start, end, android.text.style.MetricAffectingSpan.class) < end) {
-                    return null;
+            int baseline = layout.getLineBaseline(line);
+            float x = drawing.getPrimaryHorizontal(start);
+            float edge = 0;
+            for (int at = start; at < end; ) {
+                int next = spanned == null ? end
+                        : spanned.nextSpanTransition(at, end, android.text.style.MetricAffectingSpan.class);
+                tp.set(base);
+                if (spanned != null) {
+                    for (android.text.style.MetricAffectingSpan span
+                            : spanned.getSpans(at, next, android.text.style.MetricAffectingSpan.class)) {
+                        span.updateMeasureState(tp);
+                    }
                 }
-                for (android.text.style.MetricAffectingSpan span
-                        : spanned.getSpans(start, end, android.text.style.MetricAffectingSpan.class)) {
-                    span.updateMeasureState(tp);
+                // On Android 15+ SameLines draws without the outer half-spacings. getTextBounds measures
+                // a run in isolation. Allow for either sign of that shift, including at the next run's origin.
+                if (android.os.Build.VERSION.SDK_INT >= 35 && !(chars instanceof PrecomputedText)) {
+                    edge = Math.max(edge, (float) Math.ceil(Math.abs(tp.getLetterSpacing() * tp.getTextSize()) / 2));
                 }
+                tp.getTextBounds(text, at, next, INK);
+                if (!INK.isEmpty()) {
+                    float y = baseline + tp.baselineShift;
+                    left = Math.min(left, x + INK.left - edge);
+                    right = Math.max(right, x + INK.right + edge);
+                    top = Math.min(top, y + INK.top);
+                    bottom = Math.max(bottom, y + INK.bottom);
+                }
+                // Advance even across whitespace. Match TextLine: cached widths for PrecomputedText,
+                // otherwise shape in this metric run's context, with the left edge on the first run only.
+                if (next < end) {
+                    if (chars instanceof PrecomputedText) {
+                        x += ((PrecomputedText) chars).getWidth(at, next);
+                    } else {
+                        if (android.os.Build.VERSION.SDK_INT >= 35 && at == start) {
+                            tp.setFlags(tp.getFlags() | android.graphics.Paint.TEXT_RUN_FLAG_LEFT_EDGE);
+                        }
+                        x += tp.getRunAdvance(chars, at, next, at, next, false, next);
+                    }
+                }
+                at = next;
             }
-            tp.getTextBounds(text, start, end, INK);
-            if (INK.isEmpty()) continue;
-            float x = drawn().getPrimaryHorizontal(start);
-            float y = layout.getLineBaseline(line) + tp.baselineShift;
-            left = Math.min(left, x + INK.left);
-            right = Math.max(right, x + INK.right);
-            top = Math.min(top, y + INK.top);
-            bottom = Math.max(bottom, y + INK.bottom);
         }
         if (left > right) return new float[] {0, 0, 0, 0};
         return new float[] {contentX + left, contentY + top, contentX + right, contentY + bottom};
