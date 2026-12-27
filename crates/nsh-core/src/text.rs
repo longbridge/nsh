@@ -2382,16 +2382,16 @@ impl TextEngine for ApproxTextEngine {
     /// The first line's baseline from the top of the box (natural ascent plus
     /// half-leading, and what inline views reach past it).
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
-        Some(prepared.baseline() + prepared.views_in(width).past_first.0)
+        Some(prepared.baseline() + prepared.views_in(width, false).past_first.0)
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
-        prepared.flow(max_width).size
+        prepared.flow(max_width, false).size
     }
 
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
         // Each character as wide as the others, reported as one line.
-        let flow = prepared.views_in(size.width);
+        let flow = prepared.views_in(size.width, true);
         let (above, below) = flow.past_first;
         let line = prepared.line;
         let font = prepared.font;
@@ -2474,7 +2474,8 @@ impl TextEngine for ApproxTextEngine {
 #[derive(Default)]
 struct ApproxFlow {
     size: Size<Points>,
-    /// Where each inline view is; `None` on a line past the limit.
+    /// Where each inline view is, for a layout; `None` on a line past the
+    /// limit.
     views: Vec<Option<Point<Points>>>,
     /// How far those on the first line reach past its top and its bottom.
     past_first: (Points, Points),
@@ -2488,17 +2489,17 @@ impl ApproxPrepared {
     }
 
     /// Its inline views in a box `width` wide, which most texts have none of.
-    fn views_in(&self, width: Points) -> ApproxFlow {
+    fn views_in(&self, width: Points, place: bool) -> ApproxFlow {
         if self.attachments.is_empty() {
             return ApproxFlow::default();
         }
-        self.flow(Some(width))
+        self.flow(Some(width), place)
     }
 
-    // Measure and place with the same advances. A run of text flows across
-    // the available width; an inline view wraps as one box, and makes its line
-    // taller by what it reaches past it.
-    fn flow(&self, width: Option<Points>) -> ApproxFlow {
+    // Measure and place (`place`) with the same advances. A run of text flows
+    // across the available width; an inline view wraps as one box, and makes
+    // its line taller by what it reaches past it.
+    fn flow(&self, width: Option<Points>, place: bool) -> ApproxFlow {
         let limit = width
             .filter(|w| *w > Points::ZERO)
             .unwrap_or(Points(f32::INFINITY));
@@ -2513,8 +2514,16 @@ impl ApproxPrepared {
             .iter()
             .map(|(k, a)| (*k as usize - self.joiners.partition_point(|j| j < k), a))
             .peekable();
-        // The line of each view, and how far in it is.
-        let mut placed = Vec::with_capacity(self.attachments.len());
+        let mut flow = ApproxFlow::default();
+        if place {
+            flow.views.reserve(self.attachments.len());
+        }
+        let baseline = self.baseline();
+        // The line of the last view, the first of `flow.views` on it, how far
+        // those on it reach past it, and how much taller the lines before are.
+        let (mut line, mut first) = (0., 0);
+        let mut past = (Points::ZERO, Points::ZERO);
+        let mut taller = Points::ZERO;
         let mut widest = Points::ZERO;
         let mut row = 0.;
         let mut start = 0;
@@ -2537,7 +2546,30 @@ impl ApproxPrepared {
                     row += 1.;
                     x = Points::ZERO;
                 }
-                placed.push((row, x, a));
+                let shown = self.max_lines == 0 || row < self.max_lines as f32;
+                if shown {
+                    if row != line {
+                        taller += past.0 + past.1;
+                        past = (Points::ZERO, Points::ZERO);
+                        (line, first) = (row, flow.views.len());
+                    }
+                    let above = a.ascent - baseline;
+                    if above > past.0 {
+                        // Those before it go down with the baseline.
+                        for view in flow.views[first..].iter_mut().flatten() {
+                            view.y += above - past.0;
+                        }
+                        past.0 = above;
+                    }
+                    past.1 = past.1.max(a.descent - (self.line - baseline));
+                    if row == 0. {
+                        flow.past_first = past;
+                    }
+                }
+                if place {
+                    let y = self.line * row + (taller + past.0 + (baseline - a.ascent));
+                    flow.views.push(shown.then(|| point(x, y)));
+                }
                 x += a.width.min(limit);
                 start = k + 1;
             }
@@ -2548,38 +2580,8 @@ impl ApproxPrepared {
         if self.max_lines > 0 {
             row = row.min(self.max_lines as f32);
         }
-        let baseline = self.baseline();
-        let mut views = Vec::with_capacity(placed.len());
-        let mut past_first = (Points::ZERO, Points::ZERO);
-        // How much taller the views make the lines so far.
-        let mut taller = Points::ZERO;
-        for line in placed.chunk_by(|a, b| a.0 == b.0) {
-            let at = line[0].0;
-            if at >= row {
-                views.extend(line.iter().map(|_| None));
-                continue;
-            }
-            let none = (Points::ZERO, Points::ZERO);
-            let (above, below) = line.iter().fold(none, |(above, below), (_, _, a)| {
-                (
-                    above.max(a.ascent - baseline),
-                    below.max(a.descent - (self.line - baseline)),
-                )
-            });
-            views.extend(line.iter().map(|&(_, x, a)| {
-                let y = self.line * at + (taller + above + (baseline - a.ascent));
-                Some(point(x, y))
-            }));
-            taller += above + below;
-            if at == 0. {
-                past_first = (above, below);
-            }
-        }
-        ApproxFlow {
-            size: size(widest, self.line * row + taller),
-            views,
-            past_first,
-        }
+        flow.size = size(widest, self.line * row + (taller + past.0 + past.1));
+        flow
     }
 }
 
