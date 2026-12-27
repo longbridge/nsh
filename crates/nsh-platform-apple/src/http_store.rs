@@ -50,6 +50,10 @@ const SMALL: usize = 1024;
 /// ([`MemoryOnly::later`]), and how many bytes do at most.
 const TOGETHER: Duration = Duration::from_millis(100);
 const MAX_WAITING: usize = 250_000;
+/// A few large ones may be more: each move is in the way of the requests that
+/// are made meanwhile, and it is many small ones that leave the heap larger.
+const FEW: usize = 8;
+const MAX_WAITING_FEW: usize = 1_000_000;
 /// With more a busy device does not get to them.
 const TOO_MANY: usize = 4_000_000;
 /// The share of its memory an `NSURLCache` gives one response at most: one
@@ -523,9 +527,9 @@ impl MemoryOnly {
         let mut waiting = lock(&self.waiting);
         waiting.length += moving.length;
         waiting.bodies.push(moving);
-        let when = match waiting.length {
-            0..=MAX_WAITING => When::Later,
-            length if length > TOO_MANY => When::Now,
+        let when = match (waiting.length, waiting.bodies.len()) {
+            (0..=MAX_WAITING, _) | (0..=MAX_WAITING_FEW, 0..FEW) => When::Later,
+            (length, _) if length > TOO_MANY => When::Now,
             _ => When::Soon,
         };
         if waiting.when.is_some_and(|before| before >= when) {
