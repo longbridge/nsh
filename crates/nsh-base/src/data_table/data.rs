@@ -42,9 +42,13 @@ pub(crate) enum Cell {
 /// unchanged, and equal rows always hash alike.
 impl PartialEq for Cell {
     fn eq(&self, other: &Self) -> bool {
+        // Numeric columns can compare the bits without dispatching on
+        // the other payloads at each place.
+        if let Cell::Number(b) = other {
+            return matches!(self, Cell::Number(a) if a.to_bits() == b.to_bits());
+        }
         match (self, other) {
             (Cell::Empty, Cell::Empty) => true,
-            (Cell::Number(a), Cell::Number(b)) => a.to_bits() == b.to_bits(),
             (Cell::Bool(a), Cell::Bool(b)) => a == b,
             (Cell::Text(a), Cell::Text(b)) => a == b,
             _ => false,
@@ -167,7 +171,7 @@ impl Column {
 
     /// Reaching a high array position creates headers for the positions
     /// in between. Allocate the cells only when the first value arrives.
-    #[cold]
+    #[inline(never)]
     fn put_new_or_sparse(&mut self, index: usize, row: usize, cell: Cell, rows: usize) {
         if Self::fits(index, rows) {
             self.cells = vec![Cell::Empty; rows];
@@ -407,7 +411,7 @@ impl DataTableRows {
 
     /// Rust builders can add more fields at any time. They use the map
     /// order directly, as do tables with sparse columns.
-    #[cold]
+    #[inline(never)]
     fn row_hash_by_field(&self, row: usize) -> u64 {
         let mut h = FxHasher::default();
         for (key, &c) in &self.names {
