@@ -45,6 +45,7 @@ on:
       - "tests/web/by-name/**"
       - "tests/web/set-shader/**"
       - "tests/web/tree/**"
+      - "tests/web/web-view-hosts/**"
       - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -257,6 +258,11 @@ jobs:
           ./target/debug/nsh package tests/web/set-shader --target web -o target/set-shader-web
           CHROME=google-chrome NSH_SET_SHADER_SITE="target/set-shader-web/Set Shader Web" \
             node --test crates/nsh-platform-web/web/set-shader-browser.test.mjs
+      - name: Publish an app whose web views stay on the hosts nsh.json lists
+        run: |
+          ./target/debug/nsh package tests/web/web-view-hosts --target web -o target/web-view-hosts-web
+          CHROME=google-chrome NSH_WEB_VIEW_HOSTS_SITE="target/web-view-hosts-web/Web View Hosts" \
+            node --test crates/nsh-platform-web/web/web-view-hosts-browser.test.mjs
       - name: Test the Rust app and check that it builds no JS engine, bundler or WebKitGTK
         run: |
           # `nsh` describes the app's crates with the generated `describe`

@@ -117,8 +117,8 @@ impl Out {
         self.first
     }
 
-    /// Whether a plain Escape cancels an open overlay, as that changes:
-    /// `["oe", closes]`.
+    /// Whether a plain Escape cancels an open overlay or a drag, as that
+    /// changes: `["oe", closes]`.
     pub(crate) fn overlay_escape(&mut self, closes: bool) {
         self.item("oe").bool(closes).end();
     }

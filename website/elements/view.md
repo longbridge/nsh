@@ -181,8 +181,9 @@ view()
 | `onAuxClick` | `.on_aux_click` | `AuxClickEvent` | A non-primary mouse button was pressed and released within 10 points without an existing action taking either transition: `button` (with `nativeButton` when `"other"`), `position`, `pagePosition` and `modifiers`; dispatched after `onMouseUp` from the nearest live shared ancestor ([auxiliary clicks](./index.md#auxiliary-clicks)). Desktops, the terminal and the web, never iOS or Android. |
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | A context menu was asked for over the view: the secondary button, the keyboard in the browser or a screen reader on macOS and Windows ([context menus](./index.md#context-menus)). |
 | `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }` (`FileDragEvent`) | A drag of local files or web links entered the active destination with its offered files, types and links. |
+| `onFileDragOver` | `.on_file_drag_over` | `MouseEvent` | The drag moved over the active destination, or a modifier key changed while it rests there, at most once per frame (macOS, Windows, Linux and the Web). |
 | `onFileDragLeave` | `.on_file_drag_leave` | none | A drag of local files or web links left the active destination. |
-| `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition? }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
+| `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition?, modifiers }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
 | `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`; `onDragOver`: `{ value, x, y, width, height }` (`DragEvent`) | A drag the destination takes came over it / moved over it, with the pointer in it / left it. |
 | `onDrop` | `.on_drop` | `{ value, x, y, width, height }` (`DragEvent`) | A drag inside the app was let go over the view; listening makes it a drop destination. |
 | `onLayout` | `.on_layout` | `{ bounds }` (`Bounds<Points>`) | The frame relative to the parent changed. |
@@ -266,6 +267,22 @@ Android and the GPUI backend for now). On Win32, local `file:` links dragged fro
 arrives as its link; on Windows, an image offered only as promised file contents arrives as its link. On
 the Web and Windows, a drag carrying files delivers files only. Browsers also withhold drag data until the drop, so
 `onFileDragEnter` reports an empty `links` array on the Web.
+
+`onFileDragOver` tells where the drag is in the destination (`position`) and which modifier keys are held
+(`modifiers`), as it comes, moves, or a key goes down or up while it rests. `onFileDrop` has the keys held at the
+release in its own `modifiers`, so what the drop does agrees with what the hint said:
+
+```tsx
+<View
+  onFileDragOver={({ modifiers }) => copying.set(modifiers.control)}
+  onFileDrop={({ uris, modifiers }) => receive(uris, modifiers.control ? "copy" : "move")}
+/>
+```
+
+Both are for macOS, Windows, Linux and the Web; elsewhere `onFileDrop` reports no keys. The app moves or copies the
+files itself: the source is always told of a copy, and the cursor shows one. On macOS a drag held with Control offers
+only a link, so it leaves the destination: use Option or Command there. On Wayland the compositor can keep the keys of
+another app's drag to itself, and `modifiers` holds none then.
 
 ```tsx tabs
 const hint = signal("");

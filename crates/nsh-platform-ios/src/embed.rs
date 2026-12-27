@@ -155,7 +155,9 @@ pub unsafe extern "C" fn nsh_app_load_bundle(app: *mut NshApp, path: *const c_ch
         let dir = path.parent().unwrap_or(Path::new(""));
         // What lies next to a link into the app's bundle is not the app's.
         let shipped = trusted && crate::in_app_bundle(dir);
-        let (bundle, assets) = launch(bundle, dir, shipped, app.view.support_dir().as_deref());
+        let support_dir = app.view.support_dir();
+        let stop = || app.view.stop();
+        let (bundle, assets) = launch(bundle, dir, shipped, support_dir.as_deref(), stop);
         app.view.set_asset_base(Some(AssetBase::Directory(assets)));
         app.view.load(bundle);
         Ok(())
@@ -168,11 +170,14 @@ pub unsafe extern "C" fn nsh_app_load_bundle(app: *mut NshApp, path: *const c_ch
 /// (`nsh_engine::updates::launch`: next, trying, current, on trial until it
 /// proves healthy); otherwise the bundle and `dir/assets`, as before. Only a
 /// `shipped` bundle (inside the app's own) has such a configuration.
+/// The running app stops before the launcher picks (`stop`,
+/// [`AppView::stop`]).
 fn launch(
     mut bundle: Bundle,
     dir: &Path,
     shipped: bool,
     support_dir: Option<&Path>,
+    stop: impl FnOnce(),
 ) -> (Bundle, std::path::PathBuf) {
     let assets = dir.join("assets");
     if !shipped {
@@ -182,6 +187,7 @@ fn launch(
     if !assets.join("nsh-updater.json").is_file() {
         return (bundle, assets);
     }
+    stop();
     let launch = nsh_engine::updates::launch(bundle, dir, support_dir, &crate::host_profile());
     (launch.bundle, launch.assets)
 }
@@ -2066,6 +2072,7 @@ mod tests {
             &dir,
             true,
             Some(&dir.join("support")),
+            || panic!("load replaces the running app"),
         );
         assert_eq!(assets, dir.join("assets"));
         assert!(bundle.updater_config.is_none());
@@ -2081,20 +2088,25 @@ mod tests {
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         let config = br#"{"id":"com.example.embedded","version":"1.0.0","build":1}"#;
         std::fs::write(dir.join("assets/nsh-updater.json"), config).unwrap();
+        let stopped = std::cell::Cell::new(false);
         let (bundle, assets) = super::launch(
             nsh_engine::Bundle::source("1".into()),
             &dir,
             true,
             Some(&dir.join("support")),
+            || stopped.set(true),
         );
         assert_eq!(assets, dir.join("assets"));
         assert_eq!(bundle.updater_config.as_deref(), Some(&config[..]));
+        // The app running until then stops before the launcher picks.
+        assert!(stopped.get());
         // From outside the app's own bundle: as it is, with no configuration.
         let (bundle, assets) = super::launch(
             nsh_engine::Bundle::source("1".into()),
             &dir,
             false,
             Some(&dir.join("support")),
+            || panic!("no launcher picks"),
         );
         assert_eq!(assets, dir.join("assets"));
         assert_eq!(bundle.updater_config.as_deref(), Some(&b""[..]));

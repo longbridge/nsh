@@ -2037,7 +2037,7 @@ pub unsafe extern "C" fn nsh_paste(
 }
 
 /// A file or web-link drag over view `id` (`kind` 0: `onFileDragEnter`, 1:
-/// `onFileDrop`): JSON `{ mimeTypes, x, y, files: [{ name, type, size,
+/// `onFileDrop`): JSON `{ mimeTypes, x, y, modifiers, files: [{ name, type, size,
 /// read, lastModified }], links?, entered? }`, and the read files' bytes, in
 /// order, each in memory of its own taken over ([`owned_files`]).
 /// The Web hands over contents and web links, never local paths: `uris` stays
@@ -2371,7 +2371,7 @@ fn key_of(code: u32) -> Option<Key> {
 /// key goes on). JS reports a firing binding with [`nsh_key_command`].
 ///
 /// `f64` keeps every `u32` binding ID positive in JS, including Rust
-/// shortcuts (`1 << 31` and up) and overlay Escape (`u32::MAX`), while
+/// shortcuts (`1 << 31` and up) and the core's Escape (up to `u32::MAX`), while
 /// leaving the negative sentinels distinct.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_key(key: u32, modifiers: u32, focus: u32, repeat: u32) -> f64 {
@@ -2815,8 +2815,8 @@ pub extern "C" fn nsh_press_on_native(id: u32, x: f32, y: f32) -> f64 {
     })
 }
 
-/// The binding a plain Escape fires when it cancels an open overlay, else
-/// -1. An app's own `escape` binding does not count: a web view's page keeps
+/// The binding a plain Escape fires when it cancels an open overlay or a
+/// drag and drop, else -1. An app's own `escape` binding does not count: a web view's page keeps
 /// the key unless something open closes on it.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_overlay_escape() -> f64 {
@@ -2830,7 +2830,7 @@ pub extern "C" fn nsh_overlay_escape() -> f64 {
         })
     });
     match found {
-        KeyMatch::Fire(OVERLAY_ESCAPE) => OVERLAY_ESCAPE as f64,
+        KeyMatch::Fire(id @ OVERLAY_ESCAPE..) => id as f64,
         _ => -1.0,
     }
 }

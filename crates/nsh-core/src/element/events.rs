@@ -42,6 +42,9 @@ pub struct FileDropEvent {
     /// An item the drag offers as a file too (a promised file, picture
     /// data) arrives as that file only.
     pub links: Vec<String>,
+    /// The modifier keys held as the files were let go: on AppKit, GTK,
+    /// Win32 and the Web; none elsewhere.
+    pub modifiers: crate::keymap::Modifiers,
 }
 
 /// Local files or directories, or web links, a drag offers to an element
@@ -945,19 +948,18 @@ pub(crate) fn file_drop(p: &EventPayload) -> Option<Cow<'_, FileDropEvent>> {
         EventPayload::FileDrop(uris) => Some(Cow::Owned(FileDropEvent {
             uris: uris.clone(),
             mime_types: mime_types(uris),
-            page_position: None,
-            files: Vec::new(),
-            links: Vec::new(),
+            ..FileDropEvent::default()
         })),
         EventPayload::FileDropAt {
             uris,
             page_position,
+            modifiers,
         } => Some(Cow::Owned(FileDropEvent {
             uris: uris.clone(),
             mime_types: mime_types(uris),
             page_position: Some(*page_position),
-            files: Vec::new(),
-            links: Vec::new(),
+            modifiers: *modifiers,
+            ..FileDropEvent::default()
         })),
         EventPayload::FileContents(c) => Some(Cow::Owned(FileDropEvent {
             uris: c.uris.clone(),
@@ -965,6 +967,7 @@ pub(crate) fn file_drop(p: &EventPayload) -> Option<Cow<'_, FileDropEvent>> {
             page_position: c.page_position,
             files: c.files.clone(),
             links: c.links.clone(),
+            modifiers: c.modifiers,
         })),
         _ => None,
     }
@@ -1037,8 +1040,13 @@ mod tests {
         let at = EventPayload::FileDropAt {
             uris: uris.clone(),
             page_position: point(Points(3.0), Points(4.0)),
+            modifiers: crate::keymap::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
         };
         let drop = super::file_drop(&at).unwrap();
+        assert!(drop.modifiers.shift);
         assert_eq!(drop.mime_types, types);
         assert_eq!(drop.page_position, Some(point(Points(3.0), Points(4.0))));
         assert!(super::file_drag(&EventPayload::None).is_none());

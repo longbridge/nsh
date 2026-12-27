@@ -109,6 +109,11 @@ Rust API compiles as before; an app that writes `nsh-base = { …, default-featu
 A Windows package ships `dxcompiler.dll` when its runner has `shader`. A Rust app has no bundle to tell, so `nsh package`
 asks Cargo what its runner was built with (`windows_runner_links_shaders`), whichever of the above kept the feature.
 
+It ships `WebView2Loader.dll` when the runner loads it, which `nsh package` tells by the entry point's name in the
+executable (`loads_webview2_loader`): a runner built without MSVC, such as the prebuilt x86_64 one (gnullvm), cannot link
+the loader's MSVC library. With the prebuilt runner the app must also be one that may show a web view (its bundle,
+`"features"` or its capabilities say so); an app's own runner has web views only then.
+
 A Rust app's runners register `nsh/base`'s core part alone (`rust_app.rs` `rust_sets`), since the app makes each
 component by type, in development as in a package. The Linux, macOS and Windows runners add `text_view` when the app's
 code spells `prompt_for_update` (`rust_code_use`): that part's setup installs the prompt's window, and without it the

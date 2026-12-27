@@ -657,8 +657,8 @@ pub(crate) fn released(surface: &Surface) {
         return;
     }
     // X11 / Wayland: what is selected is the primary selection.
-    if let Some((area, text)) = selected_text(surface, drag.area) {
-        area.primary_clipboard().set_text(&text);
+    if let Some(area) = view_of(surface, drag.area) {
+        set_primary(surface, &area);
     }
     if let Some(area) = view_of(surface, drag.area) {
         let texts = collect(&area);
@@ -784,30 +784,61 @@ fn key_in(surface: &Rc<Surface>, id: NodeId, key: gdk::Key, modifiers: gdk::Modi
     true
 }
 
-/// The selected text of area `id`, as a copy gives it.
-fn selected_text(surface: &Surface, id: NodeId) -> Option<(NshView, String)> {
-    selected(surface, id, false).map(|(area, text, _)| (area, text))
+/// Puts what is selected in `area` in the primary selection: the texts
+/// with a view at once, for the release does not wait for the engine, and
+/// those without one when it hands them over.
+fn set_primary(surface: &Surface, area: &NshView) {
+    let id = area.id();
+    let areas = surface.selection.areas.borrow();
+    let Some(model) = areas.get(&id).map(|a| &a.model) else {
+        return;
+    };
+    let text = model.text(&collect(area));
+    if text.is_empty() {
+        return;
+    }
+    area.primary_clipboard().set_text(&text);
+    let (key, reach) = (surface.key(), model.reach());
+    surface.control(|c| {
+        c.selection_texts(id, model, move |texts| {
+            let Some(texts) = texts else { return };
+            glib::MainContext::default().invoke(move || {
+                let Some(surface) = Surface::by_key(key) else {
+                    return;
+                };
+                let areas = surface.selection.areas.borrow();
+                // Nothing else was selected since, here or in another app.
+                if let Some(a) = areas.get(&id).filter(|a| a.model.reach() == reach)
+                    && let Some(clipboard) = a.view.upgrade().map(|v| v.primary_clipboard())
+                    && clipboard.is_local()
+                    && let Some((text, _)) = a.model.copy_in(&texts)
+                {
+                    clipboard.set_text(&text);
+                }
+            });
+        });
+    });
 }
 
-/// The selected text of area `id` and, with `html`, its HTML
-/// (`SelectionModel::html`: with bold, italic or links).
-fn selected(
-    surface: &Surface,
-    id: NodeId,
-    html: bool,
-) -> Option<(NshView, String, Option<String>)> {
+/// What a copy of area `id`'s selection takes, as text and HTML
+/// (`SelectionModel::html`: with bold, italic or links). The engine makes
+/// it when some of the area's texts have no view
+/// (`EngineControl::selection_copy`).
+fn selected(surface: &Surface, id: NodeId) -> Option<(NshView, String, Option<String>)> {
     let area = view_of(surface, id)?;
-    let texts = collect(&area);
     let (text, html) = {
         let areas = surface.selection.areas.borrow();
         let model = &areas.get(&id)?.model;
         if model.is_empty() {
             return None;
         }
-        (
-            model.text(&texts),
-            html.then(|| model.html(&texts)).flatten(),
-        )
+        let mounted = || {
+            let texts = collect(&area);
+            (model.text(&texts), model.html(&texts))
+        };
+        let mut copy = None;
+        surface.control(|c| copy = Some(c.selection_copy(id, model, mounted)));
+        copy.unwrap_or_else(mounted)
     };
     // A selection of hidden characters only copies nothing.
     if text.is_empty() {
@@ -818,12 +849,16 @@ fn selected(
 
 /// Whether selectable view `area` has a selection to copy.
 pub(crate) fn has_selection(surface: &Surface, area: &NshView) -> bool {
-    selected_text(surface, area.state().id).is_some()
+    // Of the mounted texts: asked on every menu and focus change.
+    let areas = surface.selection.areas.borrow();
+    areas
+        .get(&area.state().id)
+        .is_some_and(|a| !a.model.is_empty() && !a.model.text(&collect(area)).is_empty())
 }
 
 /// Copies area `id`'s selection to the clipboard.
 fn copy(surface: &Rc<Surface>, id: NodeId) {
-    match selected(surface, id, true) {
+    match selected(surface, id) {
         // Bold, italic and links are kept in a rich text editor.
         Some((_, text, Some(html))) => crate::system::set_clipboard_html(&text, &html),
         Some((area, text, None)) => area.clipboard().set_text(&text),
@@ -1232,15 +1267,15 @@ mod tests {
             };
             select();
             responder_granted(&surface, &surface.root);
-            assert!(selected_text(&surface, area.id()).is_some());
+            assert!(selected(&surface, area.id()).is_some());
             released(&surface);
 
             select();
             responder_granted(&surface, &four);
-            assert!(selected_text(&surface, area.id()).is_none());
+            assert!(selected(&surface, area.id()).is_none());
             assert!(!dragged(&surface, from.0, from.1));
             released(&surface);
-            assert!(selected_text(&surface, area.id()).is_none());
+            assert!(selected(&surface, area.id()).is_none());
         });
     }
 
@@ -1404,7 +1439,7 @@ The allow list is saved with one click. The Worker checks every address before i
             );
             assert!(dragged(&surface, to.0, to.1));
             released(&surface);
-            let (_, selected) = selected_text(&surface, area.id()).expect("a selection");
+            let (_, selected, _) = selected(&surface, area.id()).expect("a selection");
             assert_eq!(selected, "Worke");
         });
     }
@@ -1470,7 +1505,7 @@ The allow list is saved with one click. The Worker checks every address before i
             );
             assert!(dragged(&surface, to.0, to.1));
             released(&surface);
-            let (_, selected) = selected_text(&surface, area.id()).expect("a selection");
+            let (_, selected, _) = selected(&surface, area.id()).expect("a selection");
             assert_eq!(selected, "Worke");
         });
     }
@@ -1527,7 +1562,7 @@ The allow list is saved with one click. The Worker checks every address before i
             let row = find("row 3").unwrap();
             let area = area_of(&row).expect("the code is a selectable view");
             select_all(&surface, area.id());
-            let (_, copied) = selected_text(&surface, area.id()).expect("a selection");
+            let (_, copied, _) = selected(&surface, area.id()).expect("a selection");
             assert!(copied.starts_with("row 1\n") && copied.ends_with("row 399\nlast"));
             assert!(lit() > 1);
             assert!(find("last").is_none(), "the last row is not mounted");
@@ -1546,7 +1581,7 @@ The allow list is saved with one click. The Worker checks every address before i
                 EventPayload::Press(Default::default()),
             );
             assert!(wait_until(|| lit() == 0), "the highlight goes");
-            assert!(selected_text(&surface, area.id()).is_none());
+            assert!(selected(&surface, area.id()).is_none());
             assert_eq!(find("row 3").as_ref(), Some(&row), "its rows stay mounted");
         });
     }

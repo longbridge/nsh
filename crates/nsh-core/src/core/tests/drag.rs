@@ -57,7 +57,7 @@ const DESTINATION: [EventKind; 4] = [
 /// A source (2, 0 to 40) above a destination that takes everything (4, 40
 /// to 140) holding one that takes only "bot" (8, its top half), and one
 /// that refuses everything (6, 140 to 240).
-fn board() -> Core<FakeEngine> {
+pub(super) fn board() -> Core<FakeEngine> {
     use StyleValue::Number;
     let mut c = core();
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
@@ -89,7 +89,7 @@ fn board() -> Core<FakeEngine> {
 }
 
 /// The drag events JS got since the last call: `(view, event, y)`.
-fn drag_events(c: &mut Core<FakeEngine>) -> Vec<(NodeId, EventKind, f32)> {
+pub(super) fn drag_events(c: &mut Core<FakeEngine>) -> Vec<(NodeId, EventKind, f32)> {
     js_events(c)
         .into_iter()
         .filter_map(|(id, kind, payload)| match payload {
@@ -99,7 +99,7 @@ fn drag_events(c: &mut Core<FakeEngine>) -> Vec<(NodeId, EventKind, f32)> {
         .collect()
 }
 
-fn send(c: &mut Core<FakeEngine>, phase: TouchPhase, pointer: PointerType, y: f32) {
+pub(super) fn send(c: &mut Core<FakeEngine>, phase: TouchPhase, pointer: PointerType, y: f32) {
     c.component_event(
         ROOT_ID,
         EventKind::Touch,
@@ -107,7 +107,7 @@ fn send(c: &mut Core<FakeEngine>, phase: TouchPhase, pointer: PointerType, y: f3
     );
 }
 
-fn data(c: &Core<FakeEngine>, id: NodeId) -> Vec<&'static str> {
+pub(super) fn data(c: &Core<FakeEngine>, id: NodeId) -> Vec<&'static str> {
     let key = c.key(id).unwrap();
     c.nodes[key as usize].rare().data.to_vec()
 }
@@ -245,12 +245,16 @@ fn escape_cancels_the_drag_and_a_cancelled_touch_too() {
         MountItem::Keymap(k) => Some(k.clone()),
         _ => None,
     });
-    assert!(keymap.is_some_and(|k| k.bindings().iter().any(|b| b.id == overlay::ESCAPE_BINDING)));
+    assert!(keymap.is_some_and(|k| {
+        k.bindings()
+            .iter()
+            .any(|b| b.id == overlay::DRAG_ESCAPE_BINDING)
+    }));
     drag_events(&mut c);
     c.component_event(
         ROOT_ID,
         EventKind::KeyCommand,
-        &EventPayload::Value(PayloadValue::Number(overlay::ESCAPE_BINDING as f64)),
+        &EventPayload::Value(PayloadValue::Number(overlay::DRAG_ESCAPE_BINDING as f64)),
     );
     assert_eq!(drag_events(&mut c), [(8, EventKind::DragLeave, 0.0),]);
     // The rest of the gesture moves nothing.
