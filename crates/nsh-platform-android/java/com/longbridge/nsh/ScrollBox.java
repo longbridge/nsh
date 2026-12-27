@@ -734,6 +734,7 @@ final class ScrollBox extends FrameLayout implements Node {
     /** Whether a drag by ({@code dx}, {@code dy}) px along this view's axis has content to move. */
     boolean scrolls(float dx, float dy) {
         if (scroller == null || !enabled) return false;
+        if (scroller instanceof ZScroll) return ((ZScroll) scroller).pans(dx, dy);
         if (horizontal) return Math.abs(dx) > Math.abs(dy) && scroller.canScrollHorizontally(dx < 0 ? 1 : -1);
         return Math.abs(dy) > Math.abs(dx) && scroller.canScrollVertically(dy < 0 ? 1 : -1);
     }
@@ -1196,6 +1197,11 @@ final class ScrollBox extends FrameLayout implements Node {
                 if (claiming) parent.requestDisallowInterceptTouchEvent(true);
                 break;
             case MotionEvent.ACTION_MOVE:
+                if (jsBlocked || gateBlocked) {
+                    claiming = false;
+                    owning = false;
+                    break;
+                }
                 boolean sharesSheet = vertical != null && vertical.sheet != null && vertical.sheet.sharesSheetScroll();
                 if (owning) {
                     // Holding the drag: at the edge it moves towards, the rest of the drag goes to
@@ -2194,9 +2200,9 @@ final class ScrollBox extends FrameLayout implements Node {
         }
 
         /** Whether a finger's drag by ({@code dx}, {@code dy}) has content to move along its main axis. */
-        private boolean pans(float dx, float dy) {
-            if (Math.abs(dx) >= Math.abs(dy)) return dx < 0 ? getScrollX() < maxX() : getScrollX() > 0;
-            return dy < 0 ? getScrollY() < maxY() : getScrollY() > 0;
+        boolean pans(float dx, float dy) {
+            if (Math.abs(dx) >= Math.abs(dy)) return dx < 0 ? getScrollX() < maxX() : dx > 0 && getScrollX() > 0;
+            return dy < 0 ? getScrollY() < maxY() : dy > 0 && getScrollY() > 0;
         }
 
         /** Whether a horizontal scroll by {@code mx} goes back into the content. */

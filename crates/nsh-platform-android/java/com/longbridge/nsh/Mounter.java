@@ -288,7 +288,7 @@ final class Mounter {
     };
     private final SparseArray<Dynamic> statics = new SparseArray<>();
     /** The events each view listens to: kinds below 64 here, ... */
-    private final SparseLongArray events = new SparseLongArray();
+    final SparseLongArray events = new SparseLongArray();
     /** ... and kinds 64 and up (`kind - 64`) here. */
     private final SparseLongArray eventsHigh = new SparseLongArray();
     /** Views listening to touches: the touch trackers run while there are any. */
@@ -5936,7 +5936,7 @@ final class Mounter {
     }
 
     /** `panActivation`s, by view. */
-    private final android.util.SparseArray<float[]> panActivations = new android.util.SparseArray<>();
+    final android.util.SparseArray<float[]> panActivations = new android.util.SparseArray<>();
     /** Scroll views an activated pan gate blocks. */
     private final java.util.ArrayList<ScrollBox> gatedScrolls = new java.util.ArrayList<>();
     private View activeGate;
@@ -5978,11 +5978,12 @@ final class Mounter {
                 gatedScrolls.add((ScrollBox) p);
             }
         }
-        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
         // And the scroll views inside it that the touch went through: the pan has the drag now, as on the other
         // platforms. In the move that activates it, the finger can pass their touch slop too (a mostly sideways
         // diagonal on a sideways pan around a vertical list): unblocked, the list scrolled along with the pan.
+        // Clearing their disallow request lets v's own pan intercept this move while keeping views above v held.
         blockInside(v);
+        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
     }
 
     /** {@link #gateBlock}'s scroll views under the touch inside {@code v}. */
@@ -5992,8 +5993,11 @@ final class Mounter {
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
             if (child instanceof ScrollBox && ((ScrollBox) child).touching) {
-                ((ScrollBox) child).gateBlocked = true;
-                gatedScrolls.add((ScrollBox) child);
+                ScrollBox scroll = (ScrollBox) child;
+                scroll.gateBlocked = true;
+                gatedScrolls.add(scroll);
+                scroll.scroller().requestDisallowInterceptTouchEvent(false);
+                scroll.requestDisallowInterceptTouchEvent(false);
             }
             blockInside(child);
         }

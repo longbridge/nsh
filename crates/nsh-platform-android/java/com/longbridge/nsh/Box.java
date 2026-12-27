@@ -324,7 +324,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * its frame is the outer box's, so every touch it would take is the
      * outer box's to take.
      */
-    private boolean contentWrapper;
+    boolean contentWrapper;
     private Path clipPath;
 
     private Path clipPath() {
@@ -2509,18 +2509,19 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * down moves the sheet). A scroll view under a button that took the touch does not count. iOS shares the touch
      * the same way, with the scroll views between the touched view and the pan (`pan_touch`, `pan_scroll_handoff`).
      */
-    private static boolean scrollTakes(View v, long downTime, float dx, float dy) {
+    static boolean scrollTakes(View v, long downTime, float dx, float dy) {
         if (!(v instanceof ViewGroup)) return false;
         ViewGroup g = (ViewGroup) v;
         for (int i = g.getChildCount() - 1; i >= 0; i--) {
             View c = g.getChildAt(i);
             if (c.getVisibility() != VISIBLE) continue;
+            float cx = c.getScaleX() < 0 ? -dx : dx;
             if (c instanceof ScrollBox) {
                 // A scroll view the touch did not go to: nor did it go to anything inside.
                 if (!((ScrollBox) c).took(downTime)) continue;
-                if (((ScrollBox) c).scrolls(dx, dy)) return true;
+                if (((ScrollBox) c).scrolls(cx, dy)) return true;
             }
-            if (scrollTakes(c, downTime, dx, dy)) return true;
+            if (scrollTakes(c, downTime, cx, dy)) return true;
         }
         return false;
     }

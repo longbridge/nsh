@@ -523,9 +523,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   are at an edge in an accepted direction—yielding early past `PanActivation::MIN_DISTANCE` or at activation when
   the drag moves toward remaining scroll room, and failing at touchdown on a text `SelectionHandle`) wait too: UIScrollView's pan begins after its slop along the
   finger's path, so it would take a 1.5:1 diagonal before the gate saw 10 points sideways. Android: the root's
-  `TouchTracker` decides on each move before the views below see it and, on activation, blocks the `ScrollBox`es
-  around (`gateBlocked`) and disallows their
-  interception; a scroll view that intercepts first (past its touch slop) wins as before. The gated `Box` takes the
+  `TouchTracker` decides on each move before the views below see it, yields when a `ScrollBox` inside the gate that
+  took the down can scroll in the drag's direction (`Box.scrollTakes`), and on activation blocks the `ScrollBox`es
+  around and under the touch (`gateBlocked`) and disallows interception above it; a scroll view that intercepts first
+  (past its touch slop) wins as before. The gated `Box` takes the
   touches that go down on it, so a scroll view it lies over (a sibling under it) never gets them, and hands a tap
   (no activation, within the touch slop) to the nearest pressable `Box` around it. Web: `nsh.js` defers its
   drag scrolling while the gate is undecided. The activation travels with the touches (`TouchEvent::activated`; the

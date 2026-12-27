@@ -79,6 +79,7 @@ final class TouchTracker {
             case MotionEvent.ACTION_POINTER_DOWN: {
                 if (action == MotionEvent.ACTION_DOWN) {
                     tracked.clear();
+                    endGate();
                     mounter.touchDown(e.getRawX(), e.getRawY());
                 }
                 if (mounter.touchListeners == 0) return observing;
@@ -241,7 +242,8 @@ final class TouchTracker {
     private void findGate(Tracked t, float x, float y, float rawX, float rawY) {
         endGate();
         for (View v = t.view; v != null; ) {
-            if (v instanceof Node) {
+            if (v instanceof Node && !(v instanceof ScrollBox.Content)
+                    && !(v instanceof Box && ((Box) v).contentWrapper)) {
                 float[] offsets = mounter.panActivation(((Node) v).nodeId());
                 if (offsets != null && startsAt(offsets, v, rawX, rawY, mounter.density)) {
                     gate = v;
@@ -262,16 +264,19 @@ final class TouchTracker {
 
     /**
      * Whether the gate's pan activates with this move (`PanActivation::decide`
-     * in the core): its node id, else -1.
+     * in the core): its node id, else -1. A scroll view inside the gate that
+     * took the touch and can scroll in the drag's direction keeps it, as
+     * {@link Box#onInterceptTouchEvent} leaves it to one.
      */
     private int decideGate(MotionEvent e) {
         if (gateState != 0) return -1;
         int i = e.findPointerIndex(gatePointer);
         if (i < 0) return -1;
+        float dx = e.getX(i) - gateX, dy = e.getY(i) - gateY;
         float d = mounter.density;
-        Boolean decision = decideActivation(gateOffsets, (e.getX(i) - gateX) / d, (e.getY(i) - gateY) / d);
+        Boolean decision = decideActivation(gateOffsets, dx / d, dy / d);
         if (decision == null) return -1;
-        if (!decision) {
+        if (!decision || Box.scrollTakes(gate, e.getDownTime(), dx, dy)) {
             gateState = 2;
             return -1;
         }

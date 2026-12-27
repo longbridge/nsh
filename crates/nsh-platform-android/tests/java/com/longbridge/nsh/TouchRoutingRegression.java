@@ -73,8 +73,9 @@ public final class TouchRoutingRegression extends Instrumentation {
             }
             if (android.os.Build.VERSION.SDK_INT >= 33) glass(dp);
             interceptReset(dp);
+            nestedScrollGate(dp);
             selectionTap();
-            result.putString("stream", "TouchRoutingRegression: PASS (covered siblings, text, image, stack, none, box-none, transparent, glass, disallow reset)\n");
+            result.putString("stream", "TouchRoutingRegression: PASS (covered siblings, text, image, stack, none, box-none, transparent, glass, disallow reset, nested scroll gate)\n");
         } catch (Throwable error) {
             result.putString("stream", "TouchRoutingRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -171,6 +172,204 @@ public final class TouchRoutingRegression extends Instrumentation {
             group.dispatchTouchEvent(e);
             e.recycle();
         });
+    }
+
+    /**
+     * A `panActivation` gate yields a quick swipe (jumping past both the touch
+     * slop and the active offset in one move) to an inner scroll view that can
+     * move in the swipe's direction, and activates when the scroll view is at
+     * its edge or scrolls across the swipe's axis (#8513, #6917).
+     */
+    private void nestedScrollGate(float dp) {
+        onMain(() -> {
+            Mounter mounter = host.owner.mounter();
+            int w = Math.round(240 * dp), h = Math.round(120 * dp);
+            TouchTracker[] tracker = new TouchTracker[1];
+            FrameLayout stage = new FrameLayout(host) {
+                private final TouchTracker touches = new TouchTracker(mounter, this);
+                { tracker[0] = touches; }
+
+                @Override public boolean dispatchTouchEvent(MotionEvent e) {
+                    boolean tracking = touches.onTouch(e);
+                    return super.dispatchTouchEvent(e) || tracking;
+                }
+            };
+            stage.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+            stage.layout(0, 0, w, h);
+            int oldListeners = mounter.touchListeners;
+            mounter.touchListeners = oldListeners + 1;
+            mounter.touchTrackers.add(tracker[0]);
+            int gateId = 30, hscrollId = 31, chipId = 32, vscrollId = 33, zscrollId = 34;
+            try {
+                long gateMask = (1L << Native.TOUCH) | (1L << Native.PAN_START);
+                Box gate = new Box(host, mounter, gateId);
+                gate.events = gateMask;
+                mounter.events.put(gateId, gateMask);
+                mounter.panActivations.put(gateId, new float[] {12, Float.NaN, Float.NaN, 12, -1, -1});
+                stage.addView(gate);
+                Box.Frame f = Box.frame(gate);
+                f.right = w;
+                f.bottom = h;
+                Box.place(gate);
+
+                // 1. Horizontal ScrollBox inside horizontal panActivation.
+                ScrollBox hscroll = new ScrollBox(host, mounter, hscrollId);
+                hscroll.configure(true, false, 0);
+                f = Box.frame(hscroll);
+                f.right = w;
+                f.bottom = h;
+                gate.addView(hscroll);
+                Box.place(hscroll);
+                int wide = Math.round(800 * dp);
+                hscroll.setContentSize(wide, h);
+
+                // Single-move quick swipe left with room to scroll: inner scroll wins.
+                long down = SystemClock.uptimeMillis();
+                sendMotion(stage, down, down, MotionEvent.ACTION_DOWN, 180 * dp, 60 * dp);
+                sendMotion(stage, down, down + 16, MotionEvent.ACTION_MOVE, 100 * dp, 60 * dp);
+                require(!hscroll.gateBlocked && mounter.activeGate() == null && !gate.panning(),
+                        "quick swipe along scrollable HScroll must not activate the outer pan gate");
+                require(hscroll.scroller().getScrollX() > 0,
+                        "single-move quick swipe left did not scroll inner HScroll");
+                sendMotion(stage, down, down + 32, MotionEvent.ACTION_UP, 100 * dp, 60 * dp);
+
+                // Pressable child inside HScroll: quick two-move swipe left intercepts child and scrolls.
+                Box chip = new Box(host, mounter, chipId);
+                chip.events = 1L << Native.PRESS;
+                mounter.events.put(chipId, 1L << Native.PRESS);
+                chip.setClickable(true);
+                f = Box.frame(chip);
+                f.right = wide;
+                f.bottom = h;
+                hscroll.content.addView(chip);
+                Box.place(chip);
+                hscroll.scroller().scrollTo(0, 0);
+                down += 100;
+                sendMotion(stage, down, down, MotionEvent.ACTION_DOWN, 180 * dp, 60 * dp);
+                sendMotion(stage, down, down + 16, MotionEvent.ACTION_MOVE, 120 * dp, 60 * dp);
+                sendMotion(stage, down, down + 32, MotionEvent.ACTION_MOVE, 60 * dp, 60 * dp);
+                require(!hscroll.gateBlocked && !gate.panning() && hscroll.scroller().getScrollX() > 0,
+                        "quick swipe left over a pressable child did not scroll inner HScroll");
+                sendMotion(stage, down, down + 48, MotionEvent.ACTION_UP, 60 * dp, 60 * dp);
+
+                // At start boundary (scrollX == 0), quick swipe right activates outer pan on the first move.
+                hscroll.scroller().scrollTo(0, 0);
+                down += 100;
+                sendMotion(stage, down, down, MotionEvent.ACTION_DOWN, 60 * dp, 60 * dp);
+                sendMotion(stage, down, down + 16, MotionEvent.ACTION_MOVE, 140 * dp, 60 * dp);
+                require(hscroll.gateBlocked && mounter.activeGate() == gate && gate.panning(),
+                        "quick swipe right at HScroll start edge did not activate outer pan");
+                require(hscroll.scroller().getScrollX() == 0,
+                        "HScroll at start edge scrolled on a rightward swipe");
+                sendMotion(stage, down, down + 32, MotionEvent.ACTION_UP, 140 * dp, 60 * dp);
+
+                // At end boundary (scrollX == max), quick swipe left activates outer pan.
+                int maxScrollX = wide - w;
+                hscroll.scroller().scrollTo(maxScrollX, 0);
+                down += 100;
+                sendMotion(stage, down, down, MotionEvent.ACTION_DOWN, 180 * dp, 60 * dp);
+                sendMotion(stage, down, down + 16, MotionEvent.ACTION_MOVE, 100 * dp, 60 * dp);
+                require(hscroll.gateBlocked && mounter.activeGate() == gate && gate.panning(),
+                        "quick swipe left at HScroll end edge did not activate outer pan");
+                require(hscroll.scroller().getScrollX() == maxScrollX,
+                        "HScroll at end edge moved on a leftward swipe");
+                sendMotion(stage, down, down + 32, MotionEvent.ACTION_UP, 100 * dp, 60 * dp);
+                gate.removeView(hscroll);
+
+                // 2. Vertical ScrollBox: cross-axis (#6917) and same-axis vertical panActivation.
+                ScrollBox vscroll = new ScrollBox(host, mounter, vscrollId);
+                f = Box.frame(vscroll);
+                f.right = w;
+                f.bottom = h;
+                gate.addView(vscroll);
+                Box.place(vscroll);
+                vscroll.setContentSize(w, Math.round(600 * dp));
+
+                // Cross-axis (#6917): mostly sideways diagonal on horizontal gate blocks vertical scroll.
+                mounter.panActivations.put(gateId, new float[] {10, Float.NaN, Float.NaN, 10, -1, -1});
+                down += 100;
+                sendMotion(stage, down, down, MotionEvent.ACTION_DOWN, 180 * dp, 80 * dp);
+                sendMotion(stage, down, down + 16, MotionEvent.ACTION_MOVE, 140 * dp, 71 * dp);
+                require(vscroll.gateBlocked && mounter.activeGate() == gate && gate.panning(),
+                        "mostly sideways diagonal on horizontal gate did not block inner VScroll");
+                require(vscroll.scroller().getScrollY() == 0,
+                        "inner VScroll scrolled along with activated sideways pan");
+                sendMotion(stage, down, down + 32, MotionEvent.ACTION_UP, 140 * dp, 71 * dp);
+
+                // Same-axis vertical panActivation: quick swipe up scrolls VScroll; quick swipe down at top pans gate.
+                mounter.panActivations.put(gateId, new float[] {Float.NaN, 12, 12, Float.NaN, -1, -1});
+                down += 100;
+                sendMotion(stage, down, down, MotionEvent.ACTION_DOWN, 120 * dp, 90 * dp);
+                sendMotion(stage, down, down + 16, MotionEvent.ACTION_MOVE, 120 * dp, 30 * dp);
+                require(!vscroll.gateBlocked && !gate.panning() && vscroll.scroller().getScrollY() > 0,
+                        "quick swipe up did not scroll inner VScroll inside vertical gate");
+                sendMotion(stage, down, down + 32, MotionEvent.ACTION_UP, 120 * dp, 30 * dp);
+
+                vscroll.scroller().scrollTo(0, 0);
+                down += 100;
+                sendMotion(stage, down, down, MotionEvent.ACTION_DOWN, 120 * dp, 30 * dp);
+                sendMotion(stage, down, down + 16, MotionEvent.ACTION_MOVE, 120 * dp, 90 * dp);
+                require(vscroll.gateBlocked && gate.panning() && vscroll.scroller().getScrollY() == 0,
+                        "quick swipe down at VScroll top did not activate outer vertical pan");
+                sendMotion(stage, down, down + 32, MotionEvent.ACTION_UP, 120 * dp, 90 * dp);
+                gate.removeView(vscroll);
+
+                // 3. Zoomable ZScroll inside horizontal panActivation.
+                mounter.panActivations.put(gateId, new float[] {12, Float.NaN, Float.NaN, 12, -1, -1});
+                ScrollBox zscroll = new ScrollBox(host, mounter, zscrollId);
+                zscroll.setZoom(true, 1f, 3f, true, true, false);
+                f = Box.frame(zscroll);
+                f.right = w;
+                f.bottom = h;
+                gate.addView(zscroll);
+                Box.place(zscroll);
+                zscroll.setContentSize(w, h);
+
+                // Unzoomed (scale 1, no overflow): outer pan takes quick swipe.
+                down += 100;
+                sendMotion(stage, down, down, MotionEvent.ACTION_DOWN, 180 * dp, 60 * dp);
+                sendMotion(stage, down, down + 16, MotionEvent.ACTION_MOVE, 100 * dp, 60 * dp);
+                require(zscroll.gateBlocked && gate.panning(),
+                        "unzoomed ZScroll without room blocked outer pan gate");
+                sendMotion(stage, down, down + 32, MotionEvent.ACTION_UP, 100 * dp, 60 * dp);
+
+                // Zoomed in (scale 2) with room in the middle: ZScroll takes quick swipe.
+                zscroll.zoomTo(2f, false, 0, 0, false);
+                int midX = Math.round(60 * dp);
+                zscroll.scroller().scrollTo(midX, 0);
+                down += 100;
+                sendMotion(stage, down, down, MotionEvent.ACTION_DOWN, 180 * dp, 60 * dp);
+                sendMotion(stage, down, down + 16, MotionEvent.ACTION_MOVE, 100 * dp, 60 * dp);
+                sendMotion(stage, down, down + 32, MotionEvent.ACTION_MOVE, 60 * dp, 60 * dp);
+                require(!zscroll.gateBlocked && !gate.panning() && zscroll.scroller().getScrollX() > midX,
+                        "zoomed ZScroll with room did not take quick swipe");
+                sendMotion(stage, down, down + 48, MotionEvent.ACTION_UP, 60 * dp, 60 * dp);
+
+                // Zoomed in at left edge (scrollX == 0): quick swipe right activates outer pan.
+                zscroll.scroller().scrollTo(0, 0);
+                down += 100;
+                sendMotion(stage, down, down, MotionEvent.ACTION_DOWN, 60 * dp, 60 * dp);
+                sendMotion(stage, down, down + 16, MotionEvent.ACTION_MOVE, 140 * dp, 60 * dp);
+                require(zscroll.gateBlocked && gate.panning() && zscroll.scroller().getScrollX() == 0,
+                        "zoomed ZScroll at left edge did not yield rightward quick swipe to outer pan");
+                sendMotion(stage, down, down + 32, MotionEvent.ACTION_UP, 140 * dp, 60 * dp);
+            } finally {
+                mounter.touchTrackers.remove(tracker[0]);
+                mounter.touchListeners = oldListeners;
+                for (int id : new int[] {gateId, hscrollId, chipId, vscrollId, zscrollId}) {
+                    mounter.events.delete(id);
+                    mounter.panActivations.remove(id);
+                }
+            }
+        });
+    }
+
+    private static void sendMotion(View root, long down, long time, int action, float x, float y) {
+        MotionEvent e = MotionEvent.obtain(down, time, action, x, y, 0);
+        e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        root.dispatchTouchEvent(e);
+        e.recycle();
     }
 
     /**
