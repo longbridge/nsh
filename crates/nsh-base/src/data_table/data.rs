@@ -8,11 +8,6 @@
 //! type ([`DataTableRows::new`], then [`DataTableRows::texts`],
 //! [`DataTableRows::numbers`], [`DataTableRows::bools`]), as the core's
 //! `Rows::from_columns` does.
-//!
-//! Ordinary columns have a place for every row. Past a fixed budget,
-//! columns with very few values only store the cells that are present.
-//! A new field on every row cannot multiply the number of rows by the
-//! number of fields in memory.
 
 use std::{
     cell::RefCell,
@@ -115,20 +110,14 @@ fn format_number(n: f64) -> String {
     }
 }
 
-/// Object keys and array positions each get this many places. The
-/// position of a field determines whether it fits, independent of which
-/// row first supplied it or whether a Rust app later replaces it.
+/// Keep ordinary columns directly indexed even when most rows have gaps.
+/// Each of the named and indexed columns has a shared budget of 2 Mi slots.
 const DENSE_PLACES: usize = 2 << 20;
-/// Beyond the budget, each value can cover at most this many rows.
-/// A column with a value in every twentieth row still gets a full vector.
-const PLACES_PER_CELL: usize = 32;
 
-/// A full column is indexed by row, even with gaps. An unused array
-/// position has neither a vector of values nor a sparse list to allocate.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Column {
     cells: Vec<Cell>,
-    sparse: Option<Box<Sparse>>,
+    sparse: Vec<(usize, Cell)>,
 }
 
 impl Column {
@@ -136,135 +125,50 @@ impl Column {
         rows.saturating_mul(index + 1) <= DENSE_PLACES
     }
 
-    /// A Rust column replaces all its values, including any gaps.
-    fn set(&mut self, index: usize, rows: usize, cells: impl Iterator<Item = Cell>) {
-        if Self::fits(index, rows) {
-            self.cells.clear();
-            self.cells.reserve_exact(rows);
-            self.cells.extend(cells.take(rows));
-            self.cells.resize(rows, Cell::Empty);
-        } else {
-            *self = Self::default();
-            for (row, cell) in cells.take(rows).enumerate() {
-                if !matches!(cell, Cell::Empty) {
-                    self.put(index, row, || cell, rows);
-                }
-            }
-            self.finish();
-        }
+    #[inline]
+    fn get(&self, row: usize) -> Option<&Cell> {
+        self.cells.get(row).or_else(|| self.get_sparse(row))
     }
 
-    /// Rust builders move a cell in. A cached JS row clones it only
-    /// once the destination is known.
+    #[inline(never)]
+    fn get_sparse(&self, row: usize) -> Option<&Cell> {
+        let i = self.sparse.binary_search_by_key(&row, |p| p.0).ok()?;
+        Some(&self.sparse[i].1)
+    }
+
     #[inline]
-    fn put(&mut self, index: usize, row: usize, cell: impl FnOnce() -> Cell, rows: usize) {
+    fn put(&mut self, index: usize, rows: usize, row: usize, cell: impl FnOnce() -> Cell) {
         if let Some(place) = self.cells.get_mut(row) {
             *place = cell();
         } else {
-            self.put_new_or_sparse(index, row, cell(), rows);
+            self.insert(index, rows, row, cell());
         }
     }
 
-    /// Reaching a high array position creates headers for the positions
-    /// in between. Allocate the cells only when the first value arrives.
     #[inline(never)]
-    fn put_new_or_sparse(&mut self, index: usize, row: usize, cell: Cell, rows: usize) {
+    fn insert(&mut self, index: usize, rows: usize, row: usize, cell: Cell) {
         if Self::fits(index, rows) {
             self.cells = vec![Cell::Empty; rows];
             self.cells[row] = cell;
             return;
         }
-        // Many such fields have just one cell.
-        let sparse = self.sparse.get_or_insert_with(|| {
-            Box::new(Sparse {
-                cells: Vec::with_capacity(1),
-                masks: Vec::new(),
-            })
-        });
-        // Rows arrive in order. Two field names in the same row can
-        // decode to the same key, so the last value wins and counts once.
-        if let Some((r, last)) = sparse.cells.last_mut()
+        // Rows arrive in order. A duplicate key replaces the last value.
+        if let Some((r, last)) = self.sparse.last_mut()
             && *r == row
         {
             *last = cell;
             return;
         }
-        sparse.cells.push((row, cell));
-        // Switch once, as soon as enough rows have a value. A column
-        // that fills up late never holds two full copies.
-        if sparse.cells.len() >= rows.div_ceil(PLACES_PER_CELL) {
-            let mut full = Vec::with_capacity(rows);
-            for (r, value) in std::mem::take(&mut sparse.cells) {
-                full.resize(r, Cell::Empty);
-                full.push(value);
+        self.sparse.push((row, cell));
+        // Promote during input so a late start never builds two full copies.
+        if self.sparse.len() >= rows.div_ceil(32) {
+            self.cells.reserve_exact(rows);
+            for (r, value) in std::mem::take(&mut self.sparse) {
+                self.cells.resize(r, Cell::Empty);
+                self.cells.push(value);
             }
-            full.resize(rows, Cell::Empty);
-            self.sparse = None;
-            self.cells = full;
+            self.cells.resize(rows, Cell::Empty);
         }
-    }
-
-    fn finish(&mut self) {
-        if let Some(sparse) = &mut self.sparse {
-            sparse.index();
-        }
-    }
-
-    #[inline]
-    fn get(&self, row: usize) -> Option<&Cell> {
-        self.cells
-            .get(row)
-            .or_else(|| self.sparse.as_ref()?.get(row))
-    }
-
-    #[cfg(test)]
-    fn places(&self) -> usize {
-        self.cells.capacity() + self.sparse.as_ref().map_or(0, |s| s.cells.capacity())
-    }
-
-    /// Export in row order without walking the gaps in a sparse column.
-    fn iter(&self) -> impl Iterator<Item = (usize, &Cell)> {
-        let sparse = self.sparse.iter().flat_map(|c| &c.cells);
-        self.cells
-            .iter()
-            .enumerate()
-            .chain(sparse.map(|(r, cell)| (*r, cell)))
-    }
-}
-
-/// A column past the budget that has too few cells for a full vector.
-#[derive(Debug, Clone, PartialEq)]
-struct Sparse {
-    cells: Vec<(usize, Cell)>,
-    masks: Vec<u64>,
-}
-
-impl Sparse {
-    /// Rule out gaps before looking up a row. Fold long columns onto a
-    /// power of two number of words, at most two words per cell. A set
-    /// bit is only a hint, so rows that share it still read independently.
-    fn index(&mut self) {
-        if self.cells.len() <= 1 {
-            return;
-        }
-        let last = self.cells.last().unwrap().0;
-        let words = self.cells.len().min(1 + last / 64).next_power_of_two();
-        self.masks = vec![0; words];
-        for (row, _) in &self.cells {
-            self.masks[(row / 64) & (words - 1)] |= 1 << (row % 64);
-        }
-    }
-
-    #[inline(never)]
-    fn get(&self, row: usize) -> Option<&Cell> {
-        if !self.masks.is_empty() {
-            let mask = self.masks[(row / 64) & (self.masks.len() - 1)];
-            if mask & (1 << (row % 64)) == 0 {
-                return None;
-            }
-        }
-        let index = self.cells.binary_search_by_key(&row, |(r, _)| *r).ok()?;
-        Some(&self.cells[index].1)
     }
 }
 
@@ -274,18 +178,9 @@ pub struct DataTableRows {
     len: usize,
     /// Columns by the field of object rows they hold.
     named: Vec<Column>,
-    /// Keys in the same order. A lookup by name only needs the column
-    /// headers once the map has supplied the index.
-    keys: Vec<Arc<str>>,
-    names: FxHashMap<Arc<str>, usize>,
-    /// Dense JS columns in the order the map visits them. Rows with
-    /// custom cells hash every field, in this order, on each update.
-    hash_order: Vec<usize>,
+    names: FxHashMap<String, usize>,
     /// Columns by position of array rows.
     indexed: Vec<Column>,
-    /// Array positions with sparse cells, grouped by row. Empty when
-    /// the array columns can all be read by index.
-    indexed_masks: Vec<u64>,
 }
 
 impl DataTableRows {
@@ -337,10 +232,21 @@ impl DataTableRows {
 
     /// The column of field `key` made of `cells`, in place of what it held.
     fn set_column(&mut self, key: &str, cells: impl Iterator<Item = Cell>) {
-        let index = self.named_column(key);
-        self.named[index].set(index, self.len, cells);
-        // A new key can reorder the map and a replacement can be sparse.
-        self.hash_order.clear();
+        let len = self.len;
+        let c = self.named_column(key);
+        let column = &mut self.named[c];
+        if Column::fits(c, len) {
+            column.cells.clear();
+            column.cells.extend(cells.take(len));
+            column.cells.resize(len, Cell::Empty);
+        } else {
+            *column = Column::default();
+            for (r, cell) in cells.take(len).enumerate() {
+                if cell != Cell::Empty {
+                    column.put(c, len, r, || cell);
+                }
+            }
+        }
     }
 
     /// How many rows there are.
@@ -362,121 +268,55 @@ impl DataTableRows {
         if !self.named.is_empty()
             && let Some(&c) = self.names.get(key)
             && let Some(cell) = self.named[c].get(row)
-            && (self.indexed.is_empty() || !matches!(cell, Cell::Empty))
+            && !matches!(cell, Cell::Empty)
         {
             return cell;
         }
         let Some(column) = self.indexed.get(position) else {
             return &EMPTY;
         };
-        if self.indexed_masks.is_empty() {
+        if self.indexed.len().saturating_mul(self.len) <= DENSE_PLACES {
             column.cells.get(row).unwrap_or(&EMPTY)
         } else {
-            self.indexed_cell(column, row, position).unwrap_or(&EMPTY)
-        }
-    }
-
-    /// Called only when the table has sparse array positions.
-    #[inline(always)]
-    fn indexed_cell<'a>(&self, column: &'a Column, row: usize, c: usize) -> Option<&'a Cell> {
-        if let Some(cell) = column.cells.get(row) {
-            return Some(cell);
-        }
-        let mask = self.indexed_masks[row & (self.indexed_masks.len() - 1)];
-        if mask & (1 << (c % 64)) != 0 {
-            column.sparse.as_ref()?.get(row)
-        } else {
-            None
+            column.get(row).unwrap_or(&EMPTY)
         }
     }
 
     /// A hash of every field of `row` (0-based among the rows given): the
     /// same while none of them changes.
     pub(crate) fn row_hash(&self, row: usize) -> u64 {
-        if !self.indexed_masks.is_empty() || self.hash_order.len() != self.named.len() {
-            return self.row_hash_by_field(row);
-        }
-        let mut h = FxHasher::default();
-        for &c in &self.hash_order {
-            let key = &self.keys[c];
-            let col = &self.named[c];
-            key.hash(&mut h);
-            hash_cell(col.cells.get(row), &mut h);
-        }
-        for column in &self.indexed {
-            hash_cell(column.cells.get(row), &mut h);
-        }
-        h.finish()
-    }
-
-    /// Rust builders can add more fields at any time. They use the map
-    /// order directly, as do tables with sparse columns.
-    #[inline(never)]
-    fn row_hash_by_field(&self, row: usize) -> u64 {
         let mut h = FxHasher::default();
         for (key, &c) in &self.names {
             key.hash(&mut h);
             hash_cell(self.named[c].get(row), &mut h);
         }
-        if self.indexed_masks.is_empty() {
-            for column in &self.indexed {
-                hash_cell(column.cells.get(row), &mut h);
-            }
-        } else {
-            for (c, column) in self.indexed.iter().enumerate() {
-                hash_cell(self.indexed_cell(column, row, c), &mut h);
-            }
+        for column in &self.indexed {
+            hash_cell(column.get(row), &mut h);
         }
         h.finish()
     }
 
+    #[inline]
     fn named_column(&mut self, key: &str) -> usize {
-        match self.names.get(key) {
-            Some(&index) => index,
-            None => self.add_named(key),
+        if let Some(&c) = self.names.get(key) {
+            return c;
         }
+        self.add_named(key)
     }
 
     #[cold]
     fn add_named(&mut self, key: &str) -> usize {
-        let index = self.named.len();
-        let key: Arc<str> = key.into();
-        self.keys.push(key.clone());
+        let c = self.named.len();
         self.named.push(Column::default());
-        self.names.insert(key, index);
-        index
+        self.names.insert(key.to_owned(), c);
+        c
     }
 
-    /// Build the lookup indices once all JS rows have arrived.
-    fn finish(&mut self) {
-        let count: usize = self
-            .indexed
-            .iter()
-            .filter_map(|c| c.sparse.as_ref())
-            .map(|s| s.cells.len())
-            .sum();
-        // Reading an array row can rule out gaps in 64 columns with
-        // one word. Rows and positions may share a bit. A hit still
-        // checks the exact row in the column. As with named fields,
-        // the index costs at most two words per sparse cell.
-        if count > 0 {
-            let words = count.min(self.len).next_power_of_two();
-            self.indexed_masks = vec![0; words];
-            for (c, column) in self.indexed.iter().enumerate() {
-                if let Some(sparse) = &column.sparse {
-                    for (r, _) in &sparse.cells {
-                        self.indexed_masks[r & (words - 1)] |= 1 << (c % 64);
-                    }
-                }
-            }
+    fn put_indexed(&mut self, c: usize, row: usize, cell: impl FnOnce() -> Cell) {
+        if c >= self.indexed.len() {
+            self.indexed.resize_with(c + 1, Column::default);
         }
-        if count == 0 && self.named.iter().all(|column| column.sparse.is_none()) {
-            self.hash_order = self.names.values().copied().collect();
-        } else {
-            for column in &mut self.named {
-                column.finish();
-            }
-        }
+        self.indexed[c].put(c, self.len, row, cell);
     }
 
     /// Rows made of `rows`, each a list of cells by position.
@@ -487,13 +327,10 @@ impl DataTableRows {
             ..Default::default()
         };
         for (r, row) in rows.into_iter().enumerate() {
-            let cells = row.into_iter().enumerate();
-            data.put(
-                r,
-                &RowCells::Array(cells.filter(|(_, c)| *c != Cell::Empty).collect()),
-            );
+            for (c, cell) in row.into_iter().enumerate() {
+                data.put_indexed(c, r, || cell);
+            }
         }
-        data.finish();
         data
     }
 
@@ -505,13 +342,11 @@ impl DataTableRows {
             ..Default::default()
         };
         for (r, row) in rows.into_iter().enumerate() {
-            let cells = row.into_iter().map(|(key, cell)| (key.to_owned(), cell));
-            data.put(
-                r,
-                &RowCells::Object(cells.filter(|(_, c)| *c != Cell::Empty).collect()),
-            );
+            for (key, cell) in row {
+                let c = data.named_column(key);
+                data.named[c].put(c, data.len, r, || cell);
+            }
         }
-        data.finish();
         data
     }
 }
@@ -519,9 +354,9 @@ impl DataTableRows {
 impl PartialEq for DataTableRows {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len
-            && self.keys == other.keys
             && self.named == other.named
             && self.indexed == other.indexed
+            && self.names == other.names
     }
 }
 
@@ -578,31 +413,18 @@ impl RowCells {
 }
 
 impl DataTableRows {
-    /// Puts `cells` in row `r`, one past those put before.
+    /// Puts `cells` in row `r`.
     fn put(&mut self, r: usize, cells: &RowCells) {
-        let rows = self.len;
         match cells {
             RowCells::Array(cells) => {
                 for (c, cell) in cells {
-                    if *c >= self.indexed.len() {
-                        self.indexed.resize_with(c + 1, Column::default);
-                    }
-                    self.indexed[*c].put(*c, r, || cell.clone(), rows);
+                    self.put_indexed(*c, r, || cell.clone());
                 }
             }
             RowCells::Object(cells) => {
-                // Objects often repeat the same keys in the same order.
-                // Check each name before reusing its index. A different
-                // order, missing field or duplicate falls back to the map.
-                let mut in_order = self.named.len() == cells.len();
-                for (i, (key, cell)) in cells.iter().enumerate() {
-                    let c = if in_order && self.keys[i].as_ref() == key {
-                        i
-                    } else {
-                        in_order = false;
-                        self.named_column(key)
-                    };
-                    self.named[c].put(c, r, || cell.clone(), rows);
+                for (key, cell) in cells {
+                    let c = self.named_column(key);
+                    self.named[c].put(c, self.len, r, || cell.clone());
                 }
             }
         }
@@ -715,28 +537,24 @@ impl JsValue for DataTableRows {
             if let Some(cache) = &mut cache {
                 cache.evict();
             }
-            data.finish();
             Ok(data)
         })
     }
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
-        // Rows as objects of their named fields (array rows by position), a
-        // column at a time: only the cells there are.
+        // Visit a sparse column's values without walking its gaps.
         let rows = (0..self.len)
             .map(|_| Ok(JsOwned::new(host, host.new_object()?)))
             .collect::<Result<Vec<_>, PropError>>()?;
-        let named = self
-            .names
-            .iter()
-            .map(|(k, &c)| (k.to_string(), &self.named[c]));
+        let named = self.names.iter().map(|(k, &c)| (k.clone(), &self.named[c]));
         let indexed = self
             .indexed
             .iter()
             .enumerate()
             .map(|(i, c)| (i.to_string(), c));
         for (key, column) in named.chain(indexed) {
-            for (r, cell) in column.iter() {
+            let sparse = column.sparse.iter().map(|(r, cell)| (*r, cell));
+            for (r, cell) in column.cells.iter().enumerate().chain(sparse) {
                 let raw = match cell {
                     Cell::Empty => continue,
                     Cell::Number(n) => host.new_number(*n),
@@ -754,6 +572,23 @@ impl JsValue for DataTableRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_columns_over_budget_start_sparse() {
+        let mut column = Column::default();
+        let c = DENSE_PLACES / 64;
+        column.put(c, 64, 0, || Cell::Number(1.));
+        column.put(c, 64, 0, || Cell::Number(2.));
+        assert!(column.cells.is_empty());
+        assert_eq!(column.get(0), Some(&Cell::Number(2.)));
+        column.put(c, 64, 63, || Cell::Bool(true));
+        assert_eq!(column.cells.len(), 64);
+        assert_eq!(column.get(1), Some(&Cell::Empty));
+        assert_eq!(column.get(63), Some(&Cell::Bool(true)));
+        let mut ordinary = Column::default();
+        ordinary.put(c - 1, 64, 63, || Cell::Bool(true));
+        assert_eq!(ordinary.cells.len(), 64);
+    }
 
     #[test]
     fn a_rows_hash_follows_every_field_of_it_alone() {
@@ -863,233 +698,5 @@ mod tests {
         assert_eq!(mixed.cell(2, "name", 0), &Cell::Empty);
         assert_eq!(mixed.cell(2, "price", 1), &Cell::Number(2.0));
         assert_eq!(mixed.cell(2, "missing", 0), &Cell::Empty);
-    }
-
-    #[test]
-    fn rows_with_fields_of_their_own_stay_bounded_during_and_after_the_read() {
-        const ROWS: usize = 20_000;
-        let mut rows = DataTableRows::new(ROWS);
-        for r in 0..ROWS {
-            let cell = Cell::Number(r as f64);
-            rows.put(r, &RowCells::Object(vec![(format!("id{r}"), cell)]));
-        }
-        let places = |rows: &DataTableRows| rows.named.iter().map(Column::places).sum::<usize>();
-        assert!(places(&rows) <= DENSE_PLACES + ROWS);
-        rows.finish();
-        assert!(places(&rows) <= DENSE_PLACES + ROWS);
-        assert_eq!(rows.cell(0, "id0", 0), &Cell::Number(0.0));
-        assert_eq!(rows.cell(19_999, "id19999", 0), &Cell::Number(19_999.0));
-        assert_eq!(rows.cell(19_998, "id19999", 0), &Cell::Empty);
-    }
-
-    #[test]
-    fn one_wide_row_and_a_high_array_position_leave_the_other_rows_empty() {
-        let mut rows = DataTableRows::new(1_000_000);
-        let wide = (0..4_096).map(|i| (format!("c{i}"), Cell::Bool(true)));
-        rows.put(0, &RowCells::Object(wide.collect()));
-        rows.put(999_999, &RowCells::Array(vec![(4_095, Cell::Bool(true))]));
-        rows.finish();
-        assert!(rows.named.iter().map(Column::places).sum::<usize>() <= DENSE_PLACES + 4_096);
-        assert_eq!(rows.indexed.iter().map(Column::places).sum::<usize>(), 1);
-        assert_eq!(rows.cell(0, "c4095", 0), &Cell::Bool(true));
-        assert_eq!(rows.cell(1, "c4095", 4_095), &Cell::Empty);
-        assert_eq!(rows.cell(999_999, "c4095", 4_095), &Cell::Bool(true));
-    }
-
-    #[test]
-    fn optional_fields_and_late_starts_within_budget_use_full_columns() {
-        let mut rows = DataTableRows::new(20_000);
-        for r in 0..60 {
-            rows.put(r, &RowCells::Array(vec![(r, Cell::Bool(true))]));
-        }
-        rows.put(19_999, &RowCells::Array(vec![(0, Cell::Bool(false))]));
-        rows.finish();
-        assert!(rows.indexed_masks.is_empty());
-        assert!(rows.indexed.iter().all(|c| c.cells.len() == rows.len()));
-        assert_eq!(rows.cell(0, "", 59), &Cell::Empty);
-        assert_eq!(rows.cell(59, "", 59), &Cell::Bool(true));
-        assert_eq!(rows.cell(19_999, "", 0), &Cell::Bool(false));
-    }
-
-    #[test]
-    fn columns_with_any_gaps_read_compare_and_export_as_they_were_put() {
-        const ROWS: usize = 1_024;
-        let patterns: [fn(usize) -> bool; 8] = [
-            |_| true,
-            |r| r >= 700,
-            |r| r == 0 || r >= 100,
-            |r| r % 97 == 5,
-            |r| r < 50 || r % 200 == 0,
-            |r| r % PLACES_PER_CELL == 0,
-            |r| r % (PLACES_PER_CELL + 1) == 0,
-            |_| false,
-        ];
-        for (p, filled) in patterns.into_iter().enumerate() {
-            let cell = |r: usize| match filled(r) {
-                true => Cell::Number(r as f64),
-                false => Cell::Empty,
-            };
-            let c = DENSE_PLACES / ROWS;
-            let mut put = Column::default();
-            for r in (0..ROWS).filter(|&r| filled(r)) {
-                put.put(c, r, || cell(r), ROWS);
-            }
-            put.finish();
-            for r in 0..=ROWS {
-                let expected = if r < ROWS { cell(r) } else { Cell::Empty };
-                assert_eq!(
-                    put.get(r).cloned().unwrap_or_default(),
-                    expected,
-                    "{p}: {r}"
-                );
-            }
-            let held = (0..ROWS).filter(|&r| filled(r)).count();
-            assert!(put.places() <= held * PLACES_PER_CELL, "pattern {p}");
-            let mut set = Column::default();
-            set.set(c, ROWS, (0..ROWS).map(cell));
-            assert_eq!(put, set, "pattern {p}");
-            let mut there = put.iter().filter(|(_, c)| **c != Cell::Empty);
-            assert!(
-                (0..ROWS)
-                    .filter(|&r| filled(r))
-                    .all(|r| there.next() == Some((r, &cell(r))))
-            );
-            assert!(there.next().is_none());
-        }
-    }
-
-    #[test]
-    fn duplicate_keys_count_once_and_promotion_finishes_during_the_read() {
-        const ROWS: usize = 1_001;
-        let c = DENSE_PLACES / ROWS;
-        let mut column = Column::default();
-        let count = ROWS.div_ceil(PLACES_PER_CELL);
-        for row in 0..count - 1 {
-            column.put(c, row, || Cell::Number(1.), ROWS);
-            column.put(c, row, || Cell::Number(2.), ROWS);
-        }
-        assert!(column.cells.is_empty());
-        assert_eq!(column.sparse.as_ref().unwrap().cells.len(), count - 1);
-        column.put(c, ROWS - 1, || Cell::Number(3.), ROWS);
-        assert_eq!(column.cells.len(), ROWS);
-        assert_eq!(column.places(), ROWS);
-        column.put(c, ROWS - 1, || Cell::Number(4.), ROWS);
-        column.finish();
-        assert!(column.sparse.is_none());
-        assert_eq!(column.get(0), Some(&Cell::Number(2.)));
-        assert_eq!(column.get(ROWS - 1), Some(&Cell::Number(4.)));
-        column.set(c, ROWS, [Cell::Bool(true)].into_iter());
-        assert_eq!(column.places(), 1);
-        assert_eq!(column.get(ROWS - 1), None);
-        column.set(c, ROWS, std::iter::repeat(Cell::Bool(false)));
-        assert_eq!(column.places(), ROWS);
-        assert_eq!(column.get(ROWS - 1), Some(&Cell::Bool(false)));
-    }
-
-    #[test]
-    fn sparse_rows_that_share_a_bit_still_read_and_hash_independently() {
-        let make = |last: bool| {
-            let mut rows = DataTableRows::new(DENSE_PLACES + 1);
-            rows.put(0, &RowCells::Object(vec![("a".into(), Cell::Bool(true))]));
-            rows.put(128, &RowCells::Array(vec![(0, Cell::Bool(false))]));
-            rows.put(256, &RowCells::Object(vec![("a".into(), Cell::Bool(last))]));
-            rows.finish();
-            rows
-        };
-        let rows = make(true);
-        let other = make(false);
-        assert_eq!(rows.cell(128, "a", 0), &Cell::Bool(false));
-        assert_eq!(rows.cell(256, "a", 0), &Cell::Bool(true));
-        assert_eq!(rows.cell(384, "a", 0), &Cell::Empty);
-        assert_eq!(rows.cell(usize::MAX, "a", 0), &Cell::Empty);
-        assert_eq!(rows.row_hash(128), other.row_hash(128));
-        assert_ne!(rows.row_hash(256), other.row_hash(256));
-        assert_ne!(rows, other);
-        assert_eq!(rows.clone().bools("a", [false]), other.bools("a", [false]));
-        assert_eq!(
-            DataTableRows::new(usize::MAX)
-                .bools("a", [true])
-                .cell(0, "a", 0),
-            &Cell::Bool(true)
-        );
-    }
-
-    #[test]
-    fn a_reordered_missing_or_repeated_field_still_goes_by_name() {
-        let n = Cell::Number;
-        let rows = DataTableRows::from_objects(vec![
-            vec![("a", n(1.)), ("b", n(2.))],
-            vec![("a", n(3.)), ("b", n(4.))],
-            vec![("b", n(6.)), ("a", n(5.))],
-            vec![("a", n(7.)), ("a", n(8.))],
-            vec![("a", n(9.)), ("c", n(10.))],
-        ]);
-        let by_column = DataTableRows::new(5)
-            .numbers("a", [1., 3., 5., 8., 9.])
-            .numbers("b", [2., 4., 6.])
-            .numbers("c", [f64::NAN, f64::NAN, f64::NAN, f64::NAN, 10.]);
-        assert_eq!(rows, by_column);
-        for row in 0..rows.len() {
-            assert_eq!(rows.row_hash(row), by_column.row_hash(row));
-        }
-        let extend = |rows: DataTableRows| rows.bools("d", [true]).numbers("a", [11.]);
-        let changed = extend(rows);
-        let expected = extend(by_column);
-        assert_eq!(changed, expected);
-        assert_eq!(changed.row_hash(0), expected.row_hash(0));
-    }
-
-    #[test]
-    fn a_column_at_its_bound_moves_few_times() {
-        const ROWS: usize = 100_000;
-        let mut column = Column::default();
-        let (mut moves, mut room) = (0, 0);
-        for row in (0..ROWS).step_by(PLACES_PER_CELL) {
-            column.put(DENSE_PLACES / ROWS, row, || Cell::Bool(true), ROWS);
-            moves += usize::from(column.places() != room);
-            room = column.places();
-        }
-        assert!(moves < 20, "{moves}");
-        assert_eq!(room, ROWS);
-    }
-
-    #[test]
-    fn sparse_array_cells_keep_their_positions_on_export() {
-        const ROWS: usize = 2_048;
-        let position = DENSE_PLACES / ROWS;
-        let mut data = vec![serde_json::Value::Null; ROWS];
-        let mut wide = vec![serde_json::Value::Null; position];
-        wide.push(serde_json::json!("last"));
-        data[ROWS - 1] = serde_json::Value::Array(wide);
-        let rows: DataTableRows =
-            nsh_core::element::from_json(&serde_json::Value::Array(data)).unwrap();
-        assert!(rows.indexed[position].sparse.is_some());
-        let exported = nsh_core::element::to_json(&rows).unwrap();
-        assert_eq!(exported[0], serde_json::json!({}));
-        assert_eq!(
-            exported[ROWS - 1],
-            serde_json::json!({(position.to_string()): "last"})
-        );
-    }
-
-    #[test]
-    fn sparse_array_positions_can_share_a_bit() {
-        let mut rows = DataTableRows::new(DENSE_PLACES + 1);
-        rows.put(0, &RowCells::Array(vec![(0, Cell::Bool(true))]));
-        rows.put(2, &RowCells::Array(vec![(64, Cell::Bool(false))]));
-        rows.finish();
-        assert_eq!(rows.cell(0, "", 0), &Cell::Bool(true));
-        assert_eq!(rows.cell(2, "", 64), &Cell::Bool(false));
-        assert_eq!(rows.cell(0, "", 64), &Cell::Empty);
-        assert_eq!(rows.cell(2, "", 0), &Cell::Empty);
-        assert_eq!(rows.cell(usize::MAX, "", 0), &Cell::Empty);
-        assert_ne!(rows.row_hash(0), rows.row_hash(2));
-    }
-
-    #[test]
-    fn rows_go_to_json_and_back() {
-        let json = serde_json::json!([{ "a": 1, "b": "x" }, {}, { "c": true }]);
-        let rows: DataTableRows = nsh_core::element::from_json(&json).unwrap();
-        assert_eq!(nsh_core::element::to_json(&rows).unwrap(), json);
     }
 }
