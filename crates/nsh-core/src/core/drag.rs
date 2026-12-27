@@ -30,9 +30,11 @@
 //! nothing. That answer is a snapshot for the drag; everything else is
 //! looked at again on every move and every tick, from the last layout:
 //! whether it still listens to `onDrop`, is enabled, is in the drag's root
-//! view and where it is. So a destination that moved, scrolled or went
-//! away is never hit at a stale place, and the release drops on what is
-//! under the pointer then. The innermost destination under the pointer that
+//! view, where it is and whether the views around it clip it under the
+//! pointer ([`Core::shows_at`]). So a destination that moved, scrolled or
+//! went away is never hit at a stale place, one partly clipped takes a drag
+//! only where it shows, and the release drops on what is under the pointer
+//! then. The innermost destination under the pointer that
 //! takes the value gets the drag (of two unrelated ones, the smaller).
 //!
 //! The destination's `onDragOver` and `onDrop` give the pointer in it
@@ -51,9 +53,10 @@
 //! or list of the drag's root view under the pointer that can move toward
 //! the edge the pointer is near takes a step
 //! ([`crate::scroll::edge_speed`]), and the destination under the pointer
-//! is looked at again. The scroll views are listed once per drag and again
-//! only when nodes come or go, so a tick costs the scroll views and the
-//! destinations, not the tree ([`Core::drag_tick`]). An inverted list is
+//! is looked at again. A scroll view clipped under the pointer by the views
+//! around it is not under it. The scroll views are listed once per drag and
+//! again only when nodes come or go, so a tick costs the scroll views and
+//! the destinations, not the tree ([`Core::drag_tick`]). An inverted list is
 //! left alone.
 //!
 //! # The preview
@@ -491,9 +494,9 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Destination `id`'s frame in root view `root`, when `at` is in it and
-    /// it still is a destination: it listens to `onDrop`, is enabled and
-    /// laid out in that root view.
+    /// Destination `id`'s frame in root view `root`, whole however much of
+    /// it is clipped, when it shows at `at` and still is a destination: it
+    /// listens to `onDrop`, is enabled and laid out in that root view.
     fn drop_hit(&self, id: NodeId, root: Key, at: Point<Points>) -> Option<(Key, Bounds<Points>)> {
         let key = self.enabled_view(id)?;
         if !self.nodes[key as usize].events.contains(EventKind::Drop) {
@@ -504,7 +507,8 @@ impl<M: TextEngine> Core<M> {
             origin: m.page,
             size: m.frame.size,
         };
-        (bounds.contains(&at) && self.root_view_of(key) == root).then_some((key, bounds))
+        (bounds.contains(&at) && self.root_view_of(key) == root && self.shows_at(key, at))
+            .then_some((key, bounds))
     }
 
     /// [`Self::drop_hit`]'s frame, wherever the pointer is.
@@ -649,7 +653,7 @@ impl<M: TextEngine> Core<M> {
     /// view under the pointer that can move toward the edge the pointer is
     /// near: a `ScrollTo` from where it is headed. None away from the
     /// edges.
-    fn auto_scroll(&mut self) -> Option<(NodeId, Command)> {
+    pub(super) fn auto_scroll(&mut self) -> Option<(NodeId, Command)> {
         use crate::scroll::{AUTOSCROLL_INNER_ZONE, edge_speed};
         let count = self.nodes.len();
         let drag = self.drag.active.as_deref()?;
@@ -685,8 +689,9 @@ impl<M: TextEngine> Core<M> {
                 let size = n.frame.size;
                 (inside(at.x, m.page.x, size.width)
                     && inside(at.y, m.page.y, size.height)
-                    && self.root_view_of(key) == root)
-                    .then(|| (key, id, m.page, self.tree_depth(key)))
+                    && self.root_view_of(key) == root
+                    && self.shows_at(key, at))
+                .then(|| (key, id, m.page, self.tree_depth(key)))
             })
             .collect();
         under.sort_unstable_by_key(|&(_, id, _, depth)| (std::cmp::Reverse(depth), id));
