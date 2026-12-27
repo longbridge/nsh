@@ -2297,6 +2297,7 @@ impl<M: TextEngine> Core<M> {
                 if props.selection_document != document {
                     props.selection_document = document;
                     flags |= dirty::VIEW_PROPS;
+                    self.selected_texts_changed(key);
                 }
             }
             Prop::DocumentLine(line) => {
@@ -2311,6 +2312,7 @@ impl<M: TextEngine> Core<M> {
                 if props.continues_text != value {
                     props.continues_text = value;
                     flags |= dirty::VIEW_PROPS;
+                    self.selected_texts_changed(key);
                 }
             }
             Prop::Accessibility(prop) => {

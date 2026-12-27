@@ -83,6 +83,8 @@ impl<M: TextEngine> Core<M> {
             cull_reclaim_order: Vec::new(),
             overlay_scratch: Vec::new(),
             cull_epoch: 0,
+            whole_selection: None,
+            child_orders: Default::default(),
             reclaim_epoch: 0,
             cull_settled: Default::default(),
             cull_settled_epoch: u64::MAX,
