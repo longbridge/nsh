@@ -5963,13 +5963,24 @@ covers [nsh/base] RichDecorationViewProps
 tap id:case-base-rich-editor-conceal
 expect See 🌙 tonight
 absent See **🌙** tonight
-tap text:InsertBeforeSyntax
-expect Plan: See 🌙 tonight
+# Insert before the decorated text. From there the fifth Right crosses
+# the opening ** and the emoji, so the next letter stays visible.
+type label:Syntax
+key ctrl+home
+type label:Syntax >
+expect >See 🌙 tonight
+key right
+key right
+key right
+key right
+key right
+type label:Syntax !
+expect >See 🌙! tonight
 tap text:RevealSyntax
-expect Plan: See **🌙** tonight
+expect >See **🌙!** tonight
 tap text:UndoInsert
-expect See **🌙** tonight
-absent Plan: See **🌙** tonight
+expect >See **🌙** tonight
+absent >See **🌙!** tonight
 covers [nsh/base] RichEditorPlugin
 
 # base-rich-editor-paste-hooks

@@ -2370,6 +2370,21 @@ impl Rv {
         }
     }
 
+    /// Step from the far edge of any hidden text at the caret. For a
+    /// deletion this leaves the hidden text out of the deleted range.
+    fn past_concealed(&self, pos: usize, dir: i32) -> usize {
+        if self.decorations.borrow().is_empty() {
+            return pos;
+        }
+        self.geo.borrow().past_concealed(pos, dir)
+    }
+
+    fn visible_start(&self, sel: &Selection, dir: i32) -> Option<Selection> {
+        sel.as_text()?;
+        let pos = self.past_concealed(sel.head(), dir);
+        (pos != sel.head()).then(|| TextSelection::create(sel.resolved_head().doc(), pos, None))
+    }
+
     /// Backspace and Delete in a textblock's text, which the keymaps leave
     /// to the platform's editing (ProseMirror leaves them to the
     /// browser's): the grapheme before or after the caret, the word with
@@ -2388,6 +2403,8 @@ impl Rv {
         if !sel.empty() || sel.as_node().is_some() {
             return false;
         }
+        let visible = self.visible_start(sel, dir);
+        let sel = visible.as_ref().unwrap_or(sel);
         let doc = state.doc().clone();
         let head = sel.head();
         let Ok(at) = doc.resolve(head) else {
@@ -2488,7 +2505,7 @@ impl Rv {
         if !vertical {
             self.goal_x.set(None);
         }
-        let (sel, m) = match self.visual_move(&doc, &sel, m) {
+        let (mut sel, m) = match self.visual_move(&doc, &sel, m) {
             None => (sel, m),
             Some(VisualMove::Step { from, dir }) => (from, Move { dir, ..m }),
             Some(VisualMove::Select(next)) => return self.set_selection(next, true),
@@ -2504,6 +2521,12 @@ impl Rv {
                 return self.set_selection(next, true);
             }
         };
+        if matches!(m.unit, Unit::Char | Unit::Word)
+            && (sel.empty() || m.extend)
+            && let Some(visible) = self.visible_start(&sel, m.dir)
+        {
+            sel = visible;
+        }
         if !m.extend
             && matches!(m.unit, Unit::Char | Unit::Line)
             && let Some(gap) = self.gap_step(&doc, &sel, m)
@@ -2641,16 +2664,25 @@ impl Rv {
         let visual = if sel.as_node().is_some() && !m.extend {
             VisualStart::Chip(sel.from())
         } else if sel.as_text().is_some() && (m.extend || sel.empty()) {
-            VisualStart::Caret(head.pos, sel.affinity())
+            VisualStart::Caret(geo.past_concealed(head.pos, 1), sel.affinity())
         } else {
             // Without Shift a range collapses to its start or end, as in
             // `GtkTextView`.
             return None;
         };
         let start = head.start(head.depth);
+        // As in InlineMap::to_doc, keep just the last position at a
+        // concealed run. Equal x coordinates can also be a ligature.
+        let mut hidden = geo.concealed(head.pos).peekable();
         let stops: Vec<usize> = boundaries(&inline_text(head.parent()))
             .into_iter()
             .map(|b| start + b)
+            .filter(|pos| {
+                while hidden.peek().is_some_and(|r| r.end <= *pos) {
+                    hidden.next();
+                }
+                !hidden.peek().is_some_and(|r| r.contains(pos))
+            })
             .collect();
         // What Left and Right select on their way, as `inline_node_beside`
         // does in the stored order.
@@ -2778,7 +2810,7 @@ impl Rv {
                 prev_boundary(&text, off)
             };
             if let Some(next) = next {
-                let at = doc.resolve(start + next).ok()?;
+                let at = doc.resolve(self.past_concealed(start + next, -dir)).ok()?;
                 return Some(TextSelection::new(at.clone(), at).into());
             }
             if p.depth == 0 {
@@ -2811,7 +2843,7 @@ impl Rv {
             words.iter().rev().map(|w| w.0).find(|s| *s < off)
         };
         match found {
-            Some(o) => Some(start + o),
+            Some(o) => Some(self.past_concealed(start + o, -dir)),
             None => self
                 .char_step(doc, &TextSelection::new(p.clone(), p).into(), dir)
                 .map(|s| s.head()),

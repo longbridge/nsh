@@ -1853,6 +1853,12 @@ fn inline_of(
             if is_boundary(a) && is_boundary(b) {
                 conceals.push((a, b));
                 cuts.extend([a, b]);
+            } else {
+                log::warn!(
+                    "ignoring a conceal range at {}..{} that splits a UTF-16 surrogate pair",
+                    start + a,
+                    start + b
+                );
             }
         }
         for &(pos, ch) in &raw_glyphs {

@@ -763,7 +763,12 @@ impl RichDecoration {
                 })
             }
             RichDecorationKind::Node => Decoration::node(self.from, to, attrs),
-            RichDecorationKind::Conceal => Decoration::conceal(self.from, to),
+            RichDecorationKind::Conceal => {
+                if to <= self.from {
+                    log::warn!("a `conceal` decoration needs a `to` greater than `from`");
+                }
+                Decoration::conceal(self.from, to)
+            }
         };
         Ok(match attrs_of(&self.spec)? {
             Some(spec) => decoration.with_spec(spec),

@@ -669,6 +669,11 @@ The first paragraph's text starts at position 1. Each range starts at `from` and
 Count UTF-16 code units and keep both ends on character boundaries.
 Call `editor.setDecorations("syntax", [])` to show the delimiters again.
 
+Left and Right skip the hidden characters. In this example, pressing Right at the start moves past `P`.
+Typing at either edge of a hidden range keeps the new text visible. With no selection, Backspace and Delete
+skip the delimiters and remove the visible character in that direction. At the start, Delete removes `P`,
+leaving `**lan**` in the document. Backspace just before `P` leaves both asterisks in place.
+
 #### Components in the text
 
 A decoration of `kind: "view"` draws a component in the line at `from`: a reference count after a heading, a run button

@@ -1838,6 +1838,73 @@ fn replacement_decorations_conceal_and_substitute_rendered_text() {
     assert_eq!(doc_text(session.state().doc()), "- **hi**!");
 }
 
+#[test]
+fn keys_skip_concealed_delimiters_and_edit_the_visible_text() {
+    use nsh_base::rich_editor::state::{DecorationSet, PluginSpec, PluginState, Transaction};
+
+    struct Delimiters;
+
+    impl PluginSpec for Delimiters {
+        fn init_state(&self, _: &EditorStateConfig, state: &EditorState) -> Option<PluginState> {
+            Some(Arc::new(DecorationSet::create(
+                state.doc(),
+                vec![Decoration::conceal(1, 3), Decoration::conceal(7, 9)],
+            )))
+        }
+
+        fn apply_state(
+            &self,
+            tr: &Transaction,
+            value: &PluginState,
+            _: &EditorState,
+            new: &EditorState,
+        ) -> PluginState {
+            let set = value.downcast_ref::<DecorationSet>().unwrap();
+            Arc::new(set.map(&tr.mapping, new.doc()))
+        }
+
+        fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
+            self.key()
+                .get_state::<DecorationSet>(state)
+                .map(|set| (*set).clone())
+        }
+    }
+
+    for os in [Os::Linux, Os::MacOs, Os::Windows] {
+        let schema = starter::schema();
+        let doc = schema.node_from_json(&paragraphs(&["**Plan**"])).unwrap();
+        let state = EditorState::create(
+            EditorStateConfig::new(schema)
+                .doc(doc)
+                .plugins(vec![Arc::new(Delimiters)]),
+        )
+        .unwrap();
+        let session = EditorSession::new(state, NodeViews::new());
+        let held = session.clone();
+        let mut app = start_session(move || held.clone(), os, os == Os::MacOs, Idiom::Desktop);
+        app.type_text("id:editor", "").unwrap();
+        keys(&mut app, &["ctrl+home", "right"]);
+        assert_eq!(session.state().selection().head(), 4, "{os:?}");
+        app.type_text("id:editor", "x").unwrap();
+        see(&mut app, "Pxlan");
+        keys(&mut app, &["ctrl+end", "left"]);
+        assert_eq!(session.state().selection().head(), 7, "{os:?}");
+        app.type_text("id:editor", "y").unwrap();
+        see(&mut app, "Pxlayn");
+        keys(&mut app, &["ctrl+home", "delete", "ctrl+end", "backspace"]);
+        see(&mut app, "xlay");
+        assert_eq!(doc_text(session.state().doc()), "**xlay**");
+        // Facing a delimiter with no visible character beyond it.
+        keys(
+            &mut app,
+            &["delete", "ctrl+home", "right", "left", "backspace"],
+        );
+        assert_eq!(doc_text(session.state().doc()), "**xlay**");
+        app.type_text("id:editor", "z").unwrap();
+        see(&mut app, "zxlay");
+    }
+}
+
 /// A decoration's `style` applies as its `class` does, on inline content and
 /// on a node, and over the class where both set a property. A style that
 /// changes is drawn again.

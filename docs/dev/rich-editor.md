@@ -134,7 +134,9 @@ created. Its hooks:
 - `decorations`: inline, replacement, view and node decorations change how the view draws the document.
   `editor.setDecorations` takes `{ kind: "conceal", from, to }` for Rust's `Decoration::conceal(from, to)`.
   Both the native transaction and its JSON form carry the range and its `spec`. The view maps the hidden text's
-  positions to one drawn offset in each textblock.
+  positions to one drawn offset in each textblock. The keyboard uses the inline map's zero-width text runs:
+  arrow keys step from the far edge in the direction of travel, and Backspace and Delete leave the skipped
+  delimiters in the document. Linux visual movement keeps one caret stop per hidden range.
 - `view_created` / `view_updated` / `view_destroyed`: the plugin's part of a view's life.
 
 Asynchronous work (a link preview, a spell check, a server's answer) never edits a stored state: when the result comes
