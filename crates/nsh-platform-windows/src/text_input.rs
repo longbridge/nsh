@@ -331,6 +331,9 @@ pub(crate) struct InputState {
     /// The composition as last reported (`onCompositionChange`): its text
     /// while one is in progress.
     composed: RefCell<Option<String>>,
+    /// NSH is telling the IME to finish or drop the composition
+    /// ([`notify_composition`]): only what comes of it is reported.
+    ending: Cell<bool>,
     /// A value from JS (text, count) that arrived while the IME composed,
     /// applied when the composition ends: replacing the text under a
     /// composition would drop it without the IME knowing.
@@ -503,6 +506,7 @@ impl InputState {
                 reported_caret: Cell::new(Bounds::default()),
                 composing: Cell::new(None),
                 composed: RefCell::new(None),
+                ending: Cell::new(false),
                 pending: RefCell::new(None),
                 programmatic: Cell::new(false),
                 undone_spelling: RefCell::new(None),
@@ -3089,6 +3093,13 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
     if hwnd.is_invalid() {
         return;
     }
+    // The IME can change the text once more as it finishes (Microsoft Pinyin
+    // makes "nihao" of "ni'hao", then commits it). Reported, that reads as a
+    // composition the user goes on with, or starts after the app's change.
+    let input = input_of(view);
+    if let Some(input) = &input {
+        input.ending.set(true);
+    }
     let dispatch_end = notify_ime_hwnd(hwnd, action);
     #[cfg(test)]
     if dispatch_end && let Some(surface_rc) = Surface::by_key(surface.key()) {
@@ -3103,6 +3114,13 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
         );
     }
     let _ = dispatch_end;
+    if let Some(input) = &input {
+        input.ending.set(false);
+        if input.is_composing() {
+            // It goes on.
+            report_composition(surface, view, input);
+        }
+    }
 }
 
 /// Ends the composition the test agent opened in the focused field, as the
@@ -3580,6 +3598,9 @@ fn caret_bounds(view: &NshView, input: &InputState) -> Bounds<Points> {
 /// reported (and JS listens).
 fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
     let now = input.composed_text();
+    if now.is_some() && input.ending.get() {
+        return;
+    }
     if *input.composed.borrow() != now {
         input.composed.replace(now.clone());
         // The core measures what the input shows meanwhile (RichEdit's text
@@ -6227,6 +6248,39 @@ mod tests {
             )]
         );
         assert_eq!(input.count.get(), 2);
+
+        // Told to finish, the IME changes the text once more (Microsoft
+        // Pinyin, "ni'hao" to "nihao"): only the commit is reported.
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "i'a");
+        process(&surface, &view, &input);
+        surface.take_events();
+        input.ending.set(true);
+        input.send(EM_SETSEL, 2, 5);
+        replace_selection(&input, "ia");
+        process(&surface, &view, &input);
+        assert_eq!(surface.take_events(), vec![]);
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        input.ending.set(false);
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (
+                    id,
+                    EventKind::ChangeText,
+                    EventPayload::Text {
+                        text: "a你ia".into(),
+                        count: 3,
+                    },
+                ),
+                (
+                    id,
+                    EventKind::CompositionChange,
+                    composition_payload(false, "")
+                ),
+            ]
+        );
     }
 
     #[test]
