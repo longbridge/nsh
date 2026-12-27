@@ -2630,6 +2630,11 @@ pub(crate) fn set_activation_policy(policy: objc2_app_kit::NSApplicationActivati
     RUN_IN_BACKGROUND.set(background);
 }
 
+/// Whether `window` is a `panel`, `popup` or `overlay` window of the app's.
+pub(crate) fn is_nsh_panel(window: &NSWindow) -> bool {
+    window.downcast_ref::<NshPanel>().is_some()
+}
+
 /// Whether `window` takes the keyboard when it is shown, focused or pressed
 /// (`focusable`); in an app run in the background, whether it would.
 fn takes_keyboard(window: &NSWindow) -> bool {
@@ -2645,7 +2650,7 @@ fn background_key() -> Option<Retained<NSWindow>> {
 
 /// The app's window that has the keyboard: AppKit's key window, or the one
 /// that would be in a background app.
-fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+pub(crate) fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
     NSApplication::sharedApplication(mtm)
         .keyWindow()
         // An overlay's panel holds the keyboard for its window.
