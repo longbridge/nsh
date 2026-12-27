@@ -90,14 +90,15 @@ use objc2_app_kit::{
     NSTextFieldCell, NSTextFieldDelegate, NSTextInputClient, NSTextLayoutFragment,
     NSTextLayoutManager, NSTextLayoutManagerDelegate, NSTextLocation, NSTextStorage,
     NSTextStorageDelegate, NSTextStorageEditActions, NSTextView, NSTextViewDelegate,
-    NSValidatedUserInterfaceItem, NSView, NSWritingDirection,
+    NSUnderlineColorAttributeName, NSUnderlineStyleAttributeName, NSValidatedUserInterfaceItem,
+    NSView, NSWritingDirection,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGPath};
 use objc2_foundation::{
     NSAlignmentOptions, NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary,
-    NSMutableDictionary, NSNotification, NSNotificationCenter, NSNumber, NSObject,
-    NSObjectProtocol, NSPoint, NSRange, NSRect, NSString, NSUndoManager,
+    NSMutableAttributedString, NSMutableDictionary, NSNotification, NSNotificationCenter, NSNumber,
+    NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSString, NSUndoManager,
     NSUndoManagerDidRedoChangeNotification, NSUndoManagerDidUndoChangeNotification, NSValue,
 };
 use objc2_quartz_core::{CALayer, CAShapeLayer};
@@ -2398,8 +2399,10 @@ define_text_view!(
             }
             let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
             set_marked(input.as_deref(), || {
+                let marked = marked_for_input(self, string);
+                let string = marked.as_deref().map_or(string, |s| s.as_ref());
                 // SAFETY: NSTextView's own method (NSTextInputClient), with
-                // the arguments it was given.
+                // the same text and ranges.
                 let _: () = unsafe {
                     msg_send![super(self), setMarkedText: string, selectedRange: selected, replacementRange: replacement]
                 };
@@ -2988,8 +2991,10 @@ define_text_view!(
         fn set_marked_text(&self, string: &AnyObject, selected: NSRange, replacement: NSRange) {
             let input = field_ctx(self).and_then(|cx| cx.input.upgrade());
             set_marked(input.as_deref(), || {
+                let marked = marked_for_input(self, string);
+                let string = marked.as_deref().map_or(string, |s| s.as_ref());
                 // SAFETY: NSTextView's own method (NSTextInputClient), with
-                // the arguments it was given.
+                // the same text and ranges.
                 let _: () = unsafe {
                     msg_send![super(self), setMarkedText: string, selectedRange: selected, replacementRange: replacement]
                 };
@@ -6403,6 +6408,38 @@ fn set_marked(input: Option<&InputState>, set: impl FnOnce()) {
     input.marking.set(was);
 }
 
+/// An input method can supply black text even on a dark background.
+/// Let the editor supply the foreground, except where the input method
+/// supplies the background too or AppKit shows an inline completion.
+fn marked_for_input(
+    view: &NSTextView,
+    string: &AnyObject,
+) -> Option<Retained<NSMutableAttributedString>> {
+    let styled = string.downcast_ref::<NSAttributedString>()?;
+    let text = NSMutableAttributedString::from_attributed_nsstring(styled);
+    let color = view.textColor().unwrap_or_else(NSColor::textColor);
+    let completion = NSString::from_str("NSTextCompletion");
+    let mut at = 0;
+    while at < styled.length() {
+        let mut run = NSRange::new(at, 0);
+        // SAFETY: `at` is in the original string and `run` outlives the call.
+        let attributes = unsafe { styled.attributesAtIndex_effectiveRange(at, &mut run) };
+        let has = |key: &NSAttributedStringKey| attributes.objectForKey(key).is_some();
+        // SAFETY: AppKit attribute names and a color value over a run of
+        // the copy, which has the same characters as the original.
+        unsafe {
+            if !has(objc2_app_kit::NSBackgroundColorAttributeName) && !has(&completion) {
+                text.removeAttribute_range(NSForegroundColorAttributeName, run);
+                if has(NSUnderlineStyleAttributeName) && !has(NSUnderlineColorAttributeName) {
+                    text.addAttribute_value_range(NSUnderlineColorAttributeName, &color, run);
+                }
+            }
+        }
+        at = run.location + run.length;
+    }
+    Some(text)
+}
+
 /// Commits what an input method composes in `view` (its marked text) as
 /// the editor loses the focus, as a browser's blur does: the input method
 /// drops its session and the composed text is inserted as its commit
@@ -6939,6 +6976,100 @@ fn input_text(string: &NSString, range: NSRange) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn styled(
+        text: &str,
+        attributes: &[(&NSAttributedStringKey, &AnyObject)],
+    ) -> Retained<NSMutableAttributedString> {
+        let text = NSMutableAttributedString::from_nsstring(&NSString::from_str(text));
+        let all = NSRange::new(0, text.length());
+        for (key, value) in attributes {
+            // SAFETY: the callers pass each attribute a value of its type.
+            unsafe { text.addAttribute_value_range(key, value, all) };
+        }
+        text
+    }
+
+    /// `view` with no input context: with one, the system's text input makes
+    /// a window that follows the insertion point as soon as text is marked,
+    /// and only the main thread may make windows.
+    fn without_input_context(view: &objc2::runtime::AnyObject, name: &std::ffi::CStr) {
+        use objc2::runtime::{AnyObject, ClassBuilder, Sel};
+
+        extern "C-unwind" fn none(_this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
+            std::ptr::null_mut()
+        }
+        let mut class = ClassBuilder::new(name, view.class()).unwrap();
+        // SAFETY: the subclass adds no instance variables and overrides one
+        // property, which may be nil.
+        unsafe {
+            class.add_method(
+                objc2::sel!(inputContext),
+                none as extern "C-unwind" fn(_, _) -> _,
+            );
+            AnyObject::set_class(view, class.register());
+        }
+    }
+
+    #[test]
+    fn marked_text_uses_the_color_of_a_dark_input() {
+        // SAFETY: detached views with no window, used on this thread only.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
+        // SAFETY: NSTextView's initializer, for the app's two editors and the system's own.
+        let (area, line, system): (
+            Retained<TextArea>,
+            Retained<FieldEditor>,
+            Retained<NSTextView>,
+        ) = unsafe {
+            (
+                msg_send![super(TextArea::alloc(mtm).set_ivars(OnceCell::new())), initWithFrame: frame],
+                msg_send![super(FieldEditor::alloc(mtm).set_ivars(Cell::default())), initWithFrame: frame],
+                msg_send![NSTextView::alloc(mtm), initWithFrame: frame],
+            )
+        };
+        without_input_context(&area, c"TextAreaWithoutInputContext");
+        without_input_context(&line, c"FieldEditorWithoutInputContext");
+        without_input_context(&system, c"TextViewWithoutInputContext");
+        // White glyphs have red near 1. Black glyphs and the blue underline have none.
+        let brightest = |view: &NSTextView| {
+            view.setRichText(false);
+            view.setDrawsBackground(true);
+            view.setBackgroundColor(&NSColor::blackColor());
+            view.setFont(Some(&NSFont::systemFontOfSize(15.0)));
+            view.setTextColor(Some(&NSColor::whiteColor()));
+            // SAFETY: AppKit's constant attribute names, NSTextInputClient's
+            // method with a range inside the string.
+            unsafe {
+                let marked = styled(
+                    "Test",
+                    &[
+                        (NSForegroundColorAttributeName, &NSColor::blackColor()),
+                        (NSUnderlineStyleAttributeName, &NSNumber::new_isize(2)),
+                        (NSUnderlineColorAttributeName, &NSColor::blueColor()),
+                    ],
+                );
+                let none = NSRange::new(objc2_foundation::NSNotFound as usize, 0);
+                let _: () = msg_send![view, setMarkedText: &*marked, selectedRange: NSRange::new(4, 0), replacementRange: none];
+            }
+            assert!(view.hasMarkedText());
+            let bounds = view.bounds();
+            let image = view.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
+            view.cacheDisplayInRect_toBitmapImageRep(bounds, &image);
+            let (wide, high) = (image.pixelsWide(), image.pixelsHigh());
+            (0..high)
+                .flat_map(|y| (0..wide).map(move |x| (x, y)))
+                .filter_map(|(x, y)| image.colorAtX_y(x, y))
+                .map(|color| color.redComponent() * color.alphaComponent())
+                .fold(0.0, f64::max)
+        };
+        assert!(
+            brightest(&system) < 0.3,
+            "AppKit draws the supplied black text"
+        );
+        assert!(brightest(&area) > 0.8, "multiline input");
+        assert!(brightest(&line) > 0.8, "single-line input");
+    }
 
     #[test]
     fn single_line_spelling_overrides_only_explicit_and_passwords() {
