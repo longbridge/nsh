@@ -1233,6 +1233,19 @@ impl Prepared {
         self.line_height > 0.0 && self.max_line_height <= self.line_height
     }
 
+    /// A cut text with natural lines already has CoreText's rounded
+    /// height. Extra room can make it try to break one more line.
+    fn layout_height(&self, height: CGFloat) -> CGFloat {
+        if height > 0.0
+            && (self.max_lines == 0
+                || (self.fixed_height() && height < self.max_lines as CGFloat * self.line_height))
+        {
+            height + self.pixel
+        } else {
+            height
+        }
+    }
+
     /// [`Self::frame_size`] of a text with a line limit that is so short
     /// for its box that it likely fits one line (a cell of a table), when
     /// all of it is within the limit: its frame tells that itself, where
@@ -2227,12 +2240,8 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     let reused = measured.is_some();
     let mut frame_height = if reused {
         MEASURE_HEIGHT
-    } else if height > 0.0 && (prepared.max_lines != 1 || prepared.line_height > 0.0) {
-        // A single natural line cut by numberOfLines already has CoreText's
-        // rounded height. Extra room makes it try to break another line.
-        height + prepared.pixel
     } else {
-        height
+        prepared.layout_height(height)
     };
     let mut frame: CFRetained<CTFrame> = measured.unwrap_or_else(|| {
         let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, frame_height));
@@ -9367,6 +9376,32 @@ mod frame_measure {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_cut_text_needs_no_extra_pixel_at_its_measured_height() {
+        let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
+        for (max_lines, line_height) in [(1, 20.0), (2, 20.0), (2, 0.0), (2, 18.75)] {
+            let mut text = AttributedText {
+                max_lines,
+                ..Default::default()
+            };
+            text.push(
+                "first\nsecond\nthird",
+                ResolvedTextStyle {
+                    font_size: Points(13.0),
+                    line_height: Points(line_height),
+                    ..Default::default()
+                },
+            );
+            let p = engine.prepare(&text);
+            let size = engine.measure(&p, Some(Points(240.0)));
+            let height = size.height.0 as CGFloat;
+            assert_eq!(p.layout_height(height), height);
+            if line_height > 0.0 {
+                assert_eq!(p.layout_height(height - 0.25), height + 0.25);
+            }
+        }
     }
 
     #[test]

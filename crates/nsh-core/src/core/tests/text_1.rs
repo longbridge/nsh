@@ -2884,6 +2884,53 @@ impl TextEngine for SpacedEngine {
     }
 }
 
+#[test]
+fn fitted_labels_keep_their_font_when_the_box_snaps_down() {
+    for ratio in [2.0, 1.0] {
+        for leading in ["leading-[17px]", "", "leading-[18.75px]"] {
+            let mut c = Core::new(crate::text::ApproxTextEngine, size_pt(320.0, 480.0));
+            at_ratio(&mut c, ratio);
+            for id in [2, 4, 6, 8] {
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Create { id, tag: Tag::Text },
+                        class_op(id, &format!("text-[14px] line-clamp-1 {leading}")),
+                        Op::SetProp {
+                            id,
+                            prop: Prop::AdjustsFontSizeToFit(true),
+                        },
+                        Op::CreateText {
+                            id: id + 1,
+                            text: "Title".into(),
+                        },
+                        Op::Insert {
+                            parent: id,
+                            child: id + 1,
+                            before: None,
+                        },
+                        Op::Insert {
+                            parent: ROOT_ID,
+                            child: id,
+                            before: None,
+                        },
+                    ],
+                );
+            }
+            let batch = c.commit().unwrap();
+            let sizes: Vec<_> = batch
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MountItem::Text { text, .. } => Some(text.spans[0].style.font_size.0),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sizes, [14.0; 4], "{ratio}x {leading}");
+        }
+    }
+}
+
 /// A core with one text fitted to its box, committed: the scale its font is
 /// drawn at, and the texts prepared for it.
 fn fitted_scale(words: &str, class: &str, min: f32) -> (f32, u64) {
@@ -3013,7 +3060,9 @@ fn fitted_as_bisected(engine: SpacedEngine) {
                         let fits = |scale: f32| {
                             let all = measure(scale, 0);
                             let shown = measure(scale, lines).height;
-                            all.height <= room.min(shown) + px(0.5)
+                            // The core is at 1x: a box may be a pixel short.
+                            all.height <= room + px(1.0)
+                                && all.height <= shown + px(0.5)
                                 && all.width <= px(width as f32 + 0.5)
                         };
                         let (mut low, mut high) = (min, 1.0);
