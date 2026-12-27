@@ -2292,8 +2292,14 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
         {
             let (paragraph, rtl) = prepared.paragraph(range.location);
             let flush = flush_factor(prepared.align, prepared.rtl, rtl);
-            // SAFETY: a valid line.
-            let flushed = unsafe { truncated.pen_offset_for_flush(flush, width) };
+            // A line that fits starts at 0 then, and a wider one does not use
+            // it.
+            let flushed = if flush == 0.0 {
+                0.0
+            } else {
+                // SAFETY: a valid line.
+                unsafe { truncated.pen_offset_for_flush(flush, width) }
+            };
             let start = paragraph_start_x(&truncated, paragraph, rtl);
             last.origin.x = cut_line_x(flushed, line_width, start, width, rtl);
             let mut moved = 0.0;

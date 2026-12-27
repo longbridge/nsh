@@ -1114,10 +1114,15 @@ pub fn trimmed_line_width(line: &CTLine) -> CGFloat {
     line_width(line) - unsafe { line.trailing_whitespace_width() }
 }
 
-/// How many UTF-16 units of whitespace `text` ends with.
+/// How many UTF-16 units of whitespace `text` ends with, or 0 where they are
+/// all line breaks: those have no width for a cut line to be wider by.
 pub fn trailing_whitespace(text: &str) -> CFIndex {
+    let end = &text[text.trim_end().len()..];
+    if end.chars().all(|c| matches!(c, '\n' | '\r')) {
+        return 0;
+    }
     // Every whitespace character is one unit.
-    text[text.trim_end().len()..].chars().count() as CFIndex
+    end.chars().count() as CFIndex
 }
 
 /// A line as cut to a box, and its typographic width with its trailing
@@ -1419,12 +1424,7 @@ pub unsafe fn truncated_line_x(
 ) -> CGFloat {
     let flush = flush_factor(align, layout_rtl, paragraph_rtl);
     // SAFETY: caller guarantees `line` is valid.
-    let (x, right_flush) = unsafe {
-        (
-            line.pen_offset_for_flush(flush, width),
-            line.pen_offset_for_flush(1.0, width),
-        )
-    };
+    let right_flush = unsafe { line.pen_offset_for_flush(1.0, width) };
     if right_flush < 0.0 {
         // A clipped line wider than the box starts at its inline start edge and
         // overflows its inline end edge (the right edge for RTL paragraphs /
@@ -1434,8 +1434,11 @@ pub unsafe fn truncated_line_x(
             _ => paragraph_rtl,
         };
         if rtl_start { right_flush } else { 0.0 }
+    } else if flush == 0.0 {
+        0.0
     } else {
-        x
+        // SAFETY: caller guarantees `line` is valid.
+        unsafe { line.pen_offset_for_flush(flush, width) }
     }
 }
 
@@ -2880,9 +2883,9 @@ mod tests {
         );
     }
 
-    /// A line cut after a fullwidth mark, or of a text that ends in spaces,
-    /// is not drawn past its width, and still shows every character that
-    /// fits.
+    /// A line cut after a fullwidth mark, or of a text that ends in
+    /// whitespace, is not drawn past its width, and still shows every
+    /// character that fits.
     #[test]
     fn a_line_cut_after_a_fullwidth_mark_fits_its_width() {
         use objc2_core_text::{CTLineTruncationType, CTTypesetter, kCTLanguageAttributeName};
@@ -2931,7 +2934,7 @@ mod tests {
         // SAFETY: valid line.
         let glyphs = |line: &CTLine| unsafe { line.glyph_count() };
         let text = "收到，谢谢。你的帮助：我们明天见！";
-        let lines = ["", " ", "  "].map(|spaces| rest(&format!("{text}{spaces}")));
+        let lines = ["", " ", "  ", "\n"].map(|end| rest(&format!("{text}{end}")));
         for kind in [
             CTLineTruncationType::End,
             CTLineTruncationType::Start,
@@ -2944,10 +2947,10 @@ mod tests {
                     let drawn = trimmed_line_width(shown);
                     assert!(drawn <= width + 0.01, "{kind:?}: {drawn}pt in {width}pt");
                 }
-                let [plain, one, two] = shown.map(|line| line.map(|l| glyphs(&l)));
+                let [plain, ended @ ..] = shown.map(|line| line.map(|l| glyphs(&l)));
                 if kind == CTLineTruncationType::End && plain != Some(glyphs(&lines[0].1)) {
-                    // The spaces change nothing of the cut.
-                    assert_eq!([one, two], [plain; 2], "{width}pt");
+                    // What ends the text changes nothing of the cut.
+                    assert_eq!(ended, [plain; 3], "{width}pt");
                 }
             }
         }
