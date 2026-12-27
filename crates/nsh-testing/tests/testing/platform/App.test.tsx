@@ -62,6 +62,19 @@ test("the clipboard holds what was copied", async () => {
   expect(app.clipboard()).toBe("copied text");
 });
 
+test("the clipboard holds an image that was copied", async () => {
+  const app = await open("./App.tsx", { clipboard: "seed" });
+  await app.press("Paste image");
+  await app.waitFor("Pasted: no image");
+  await app.press("Copy image");
+  expect(app.clipboard()).toBe(null);
+  expect(app.clipboardImage()?.size).toEqual({ width: 1, height: 1 });
+  await app.press("Paste image");
+  await app.waitFor("Pasted: 1x1");
+  await app.press("Copy");
+  expect(app.clipboardImage()).toBe(null);
+});
+
 test("native animations run to their end", async () => {
   const app = await open("./App.tsx");
   await app.press("Move");

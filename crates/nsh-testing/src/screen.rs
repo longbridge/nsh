@@ -14,10 +14,10 @@ use std::{
 
 use nsh_core::{
     AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EdgeInsets,
-    EventKind, EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation,
-    MountBatch, MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size,
-    StickyCell, ViewKind,
-    element::{ClipboardItem, PropEnum},
+    EventKind, EventMask, EventPayload, GestureValues, InputConfig, KeyCapture, ModalConfig,
+    ModalPresentation, MountBatch, MountItem, NodeId, PanActivation, PayloadValue, Point,
+    PointerEvents, Points, SheetDetent, Size, StickyCell, ViewKind,
+    element::{ClipboardImage, ClipboardItem, PropEnum},
     input::{HitArea, ScrollShare, hit_area},
     keymap::Keystroke,
     platform::Os,
@@ -222,9 +222,11 @@ pub struct Screen {
     /// The item on the clipboard: its text, and the HTML written with it
     /// (`Clipboard.write`).
     clipboard: Option<ClipboardItem>,
-    /// Clipboard reads to answer: the request, and whether it asks only if
-    /// the clipboard holds text.
-    clipboard_reads: Vec<(u32, bool)>,
+    /// The image on the clipboard in place of an item
+    /// (`Clipboard.writeImage`).
+    clipboard_image: Option<ClipboardImage>,
+    /// What the clipboard held as it was read, to tell the app.
+    clipboard_answers: Vec<EventPayload>,
     /// The `Image.getSize` / `Image.prefetch` requests to answer.
     image_infos: Vec<u32>,
     /// The source each image view is loading, until a test fails it
@@ -1241,14 +1243,34 @@ impl Screen {
                 self.closed_dialogs.insert(*dialog);
             }
             Command::SetClipboard(text) => self.set_clipboard(Some(text.clone())),
-            Command::SetClipboardItem(item) => self.clipboard = Some(item.clone()),
-            // An image replaces the text.
-            Command::SetClipboardImage(_) => {
-                self.clipboard = None;
+            Command::SetClipboardItem(item) => {
+                self.clipboard = Some(item.clone());
+                self.clipboard_image = None;
             }
-            Command::ReadClipboard { id, has_only } => self.clipboard_reads.push((*id, *has_only)),
-            Command::ReadClipboardImage { .. } => {
-                self.unsupported.push("reading an image from the clipboard");
+            Command::SetClipboardImage(uri) => {
+                if let Some(image) = nsh_core::platform::clipboard::kept_image(uri) {
+                    self.clipboard = None;
+                    self.clipboard_image = Some(image);
+                }
+            }
+            Command::ReadClipboard { id, has_only } => {
+                let text = self.clipboard();
+                let mut fields = vec![
+                    ("id", PayloadValue::Number(f64::from(*id))),
+                    ("has", PayloadValue::Bool(text.is_some())),
+                ];
+                if let Some(text) = text.filter(|_| !has_only) {
+                    fields.push(("text", PayloadValue::Str(text.to_owned())));
+                }
+                self.clipboard_answers.push(EventPayload::Map(fields));
+            }
+            Command::ReadClipboardImage { id, has_only } => {
+                self.clipboard_answers
+                    .push(nsh_core::platform::clipboard::kept_image_answer(
+                        *id,
+                        self.clipboard_image.as_ref(),
+                        *has_only,
+                    ));
             }
             Command::ReadClipboardFiles { .. } => {
                 self.unsupported.push("reading files from the clipboard");
@@ -2645,17 +2667,23 @@ impl Screen {
         self.clipboard.as_ref()
     }
 
+    /// The image on the clipboard (`Clipboard.writeImage`).
+    pub fn clipboard_image(&self) -> Option<&ClipboardImage> {
+        self.clipboard_image.as_ref()
+    }
+
     pub(crate) fn set_clipboard(&mut self, text: Option<String>) {
         self.clipboard = text.map(|text| {
             let mut item = ClipboardItem::default();
             item.text = text;
             item
         });
+        self.clipboard_image = None;
     }
 
-    /// The clipboard reads asked since the last call.
-    pub(crate) fn take_clipboard_reads(&mut self) -> Vec<(u32, bool)> {
-        std::mem::take(&mut self.clipboard_reads)
+    /// The answers to the clipboard reads asked since the last call.
+    pub(crate) fn take_clipboard_answers(&mut self) -> Vec<EventPayload> {
+        std::mem::take(&mut self.clipboard_answers)
     }
 
     /// What the app asked that only a real platform answers, since the

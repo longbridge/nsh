@@ -523,6 +523,7 @@ If a selector matches several views, the step fails and the error says how to na
 | `app.workCounts()` | The work the app did since it opened: `ops` (operations the app's code sent), `commits` and their `mountItems`, `layouts` (views laid out anew) and `textMeasures` (texts measured anew). Each only grows, and the app and the steps alone decide them; see [Holding the work to numbers](#holding-the-work-to-numbers). Headless runs only. |
 | `app.clipboard()` | The text on the clipboard now, `null` when it holds none. |
 | `app.clipboardItem()` | The item on the clipboard now, `{ text, html? }` (`Clipboard.write`; text alone has no `html`), `null` when it holds none. |
+| `app.clipboardImage()` | The image on the clipboard now, `{ url, size }` as [`Clipboard.readImage`](../modules/nsh.md#clipboardreadimage) gives it (`url` is the `data:` URL the app copied it with), `null` when it holds none. |
 | `app.requests()` | The requests the app made, in order: `method`, `url`, `headers`, `body`. |
 | `await app.host.send(name, data?)` | Sends an event of the host app's to the app (`host.on`), then waits until it is quiet. See [Playing the host app](#playing-the-host-app). |
 | `app.host.calls()`, `app.host.posts()` | The app's calls and posts that `open`'s `host.handlers` got, in order: `name`, `data`. |
@@ -653,7 +654,8 @@ that only a real platform can do:
 - **Going back** pops screens and closes modals as a platform does (`app.back()`).
 - **Dialogs are answered**: by the test's `onDialog`, else by their cancel button, else they are closed when they can
   be; a dialog that only its other buttons answer fails the step that showed it until the test says which to press.
-- **The clipboard holds text**: what the app copies, read back when it pastes (`clipboard` to start with some).
+- **The clipboard holds text or an image**: what the app copies, read back when it pastes (`clipboard` to start with
+  some text).
 - **The page's host answers `host`** when the app's `nsh.json` names one in `web.host` ([The page's
   host](#the-pages-host)).
 - **The app runs under its capabilities**: what its `nsh.json` declares in `capabilities` is enforced as on a device,
@@ -668,7 +670,7 @@ that only a real platform can do:
 - **Sound plays to a fake speaker**: sounds decode as WAV (their length from the header; other bytes fail with `decode`), players play a minute of their source at once and end at `endAudio()`.
 - **Modals show at once**: `onShow` comes when one is presented.
 - **Images are not loaded**: no `onLoad` comes, nor `onError` unless the test fails the image (`app.failImages`), and `Image.getSize` and `Image.prefetch` reject, in the app and in the test file alike. A `blob:` URL's size is read from its bytes, so `Image.getSize` of one resolves.
-- **What only a real platform answers fails the step**: an image or files on the clipboard.
+- **What only a real platform answers fails the step**: files on the clipboard.
 
 ### The page's host
 
@@ -780,7 +782,7 @@ a request no route matches fails, and `"live"` lets them through to the host's n
 all. Sockets and WebSockets connect on the host's network with `"live"`, and are refused as headless otherwise. `storage` is in the app's storage when it starts, and `app.storage()` reads it from the app. `locale`,
 the locale settings `localeSettings` names, `reducedMotion` and `safeArea`, when `open` gives them (a default value included), `fontScale` (1 unless it gives one) and `uiScale` hold whatever the platform reports,
 and a `colorScheme` it gives switches the system's appearance (`"light"` too); what it leaves out is the platform's, and the app's clipboard calls are served from the
-test's own clipboard (`clipboard` is its text at first, `app.clipboard()` and `app.clipboardItem()` read it), so the machine's clipboard stays
+test's own clipboard (`clipboard` is its text at first, `app.clipboard()`, `app.clipboardItem()` and `app.clipboardImage()` read it), so the machine's clipboard stays
 as it was; a text input's own copy and paste use the system's. `host.params` reaches the app, `app.host.send` sends
 events, and the URLs the app opens are recorded for `app.openedUrls()` instead of being opened. `host.handlers` runs
 headless, where the test answers the app's calls. `open` checks its options against the target: `width` and

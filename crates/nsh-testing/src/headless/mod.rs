@@ -1694,16 +1694,8 @@ impl Headless {
         for modal in self.screen.take_presented() {
             self.send(modal, EventKind::Show, EventPayload::None);
         }
-        for (id, has_only) in self.screen.take_clipboard_reads() {
-            let text = self.screen.clipboard().map(str::to_owned);
-            let mut fields = vec![
-                ("id", PayloadValue::Number(f64::from(id))),
-                ("has", PayloadValue::Bool(text.is_some())),
-            ];
-            if let Some(text) = text.filter(|_| !has_only) {
-                fields.push(("text", PayloadValue::Str(text)));
-            }
-            control.dispatch_event(ROOT_ID, EventKind::Clipboard, EventPayload::Map(fields));
+        for answer in self.screen.take_clipboard_answers() {
+            control.dispatch_event(ROOT_ID, EventKind::Clipboard, answer);
         }
         for id in self.screen.take_image_infos() {
             let fields = vec![
@@ -4193,6 +4185,50 @@ mod tests {
                 .and_then(|item| item.html.as_deref()),
             None
         );
+    }
+
+    /// A 3×2 PNG's signature and header.
+    const COPIED: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAAA=";
+
+    /// Copies an image, and shows the size of the clipboard's.
+    #[component]
+    fn ImageCopier() -> impl IntoElement {
+        let pasted = signal(String::new());
+        let paste = move || {
+            spawn(async move {
+                let size = clipboard_image().await.map(|i| i.size.map(|side| side.0));
+                pasted.set(size.map_or("no image".into(), |s| format!("{}x{}", s.width, s.height)));
+            });
+        };
+        view()
+            .child(
+                view()
+                    .on_press(|| set_clipboard_image(COPIED))
+                    .child(text("Copy")),
+            )
+            .child(view().on_press(paste).child(text("Paste")))
+            .child(text(move || format!("Pasted {}", pasted.get())))
+    }
+
+    #[test]
+    fn the_clipboard_keeps_the_image_an_app_copies() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<ImageCopier>())).unwrap();
+        app.first_render().unwrap();
+        app.set_clipboard(Some("hello".into()));
+        app.press("Paste").unwrap();
+        app.wait_for("Pasted no image").unwrap();
+        app.press("Copy").unwrap();
+        assert_eq!(app.screen().clipboard(), None);
+        assert_eq!(
+            app.screen().clipboard_image().map(|i| i.url.as_str()),
+            Some(COPIED)
+        );
+        app.press("Paste").unwrap();
+        app.wait_for("Pasted 3x2").unwrap();
+        // The user copies a text.
+        app.set_clipboard(Some("hello".into()));
+        assert!(app.screen().clipboard_image().is_none());
     }
 
     /// A pad under a 10-point strip. A press reports where it was in the

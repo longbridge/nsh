@@ -683,7 +683,11 @@ impl<M: TextEngine> Core<M> {
                             clipboard.set_item(Some(item.clone()));
                             self.answer_clipboard_write(crate::element::ClipboardWrite::Written);
                         }
-                        Command::SetClipboardImage(_) => clipboard.set_item(None),
+                        Command::SetClipboardImage(uri) => {
+                            if let Some(image) = crate::platform::clipboard::kept_image(uri) {
+                                clipboard.set_image(image);
+                            }
+                        }
                         Command::ReadClipboard {
                             id: request,
                             has_only,
@@ -696,8 +700,20 @@ impl<M: TextEngine> Core<M> {
                             };
                             self.answer_clipboard(*request, answer);
                         }
-                        Command::ReadClipboardImage { id: request, .. }
-                        | Command::ReadClipboardFiles { id: request } => {
+                        Command::ReadClipboardImage {
+                            id: request,
+                            has_only,
+                        } => {
+                            let image = clipboard.image();
+                            let answer = crate::platform::clipboard::kept_image_answer(
+                                *request,
+                                image.as_ref(),
+                                *has_only,
+                            );
+                            let answer = components::ClipboardAnswer::from_payload(&answer);
+                            self.answer_clipboard(*request, answer);
+                        }
+                        Command::ReadClipboardFiles { id: request } => {
                             self.answer_clipboard(*request, components::ClipboardAnswer::default());
                         }
                         _ => {}
