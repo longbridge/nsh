@@ -702,8 +702,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, plain lines that are cut**: where a plain line does not fit, `Plain.cut` finds the cut from the characters'
   advances as `StaticLayout` does, with the ellipsis measured in the size asked for and drawn in the whole one. A change
   to how `Prepared.build` cuts needs the same there. The layout's text is then the cut one, filled up with U+FEFF to the
-  length of the whole, as `StaticLayout`'s. Measure a `Layout` before the UI thread has it: `getLineWidth` writes to the
-  paint that `draw` uses.
+  length of the whole, as `StaticLayout`'s. Its size is taken before the UI thread has it, as `getLineWidth` writes to the
+  paint that `draw` uses (`lines`, for `onTextLayout`, still asks any final layout for it).
 - **Android, text hit testing**: `Layout.getOffsetForHorizontal` stops before the last cluster of a wrapped (non-last)
   line, so a hit past its end is snapped to the line's end (`TextLayouts.hitTest`, upstream); `getSelectionPath` adds
   margin rectangles when a range ends at a wrapped line's end, so range boxes come from the run's carets

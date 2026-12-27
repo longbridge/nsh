@@ -827,6 +827,8 @@ final class TextLayouts {
                           float shadowDx, float shadowDy, float shadowRadius, float[] attachments,
                           String strutFamily, int strutWeight, boolean strutItalic, float strutSize,
                           float strutLineHeight) {
+        // A text without a limit of one line may fit on one, but its box is not known yet: where it does not fit, its runs
+        // would be prepared after all, on the engine thread alone and not on the text workers.
         if (maxLines != 1 || ellipsize != 0 || !cuts(text) || !plain(text, ints, floats, align, indent, attachments)) {
             return prepareRuns(text, ints, floats, strings, align, maxLines, ellipsize, density, indent, shadowColor,
                     shadowDx, shadowDy, shadowRadius, attachments, strutFamily, strutWeight, strutItalic, strutSize,
@@ -885,9 +887,7 @@ final class TextLayouts {
     /**
      * Whether a text on one line that is cut at its end ({@link #cuts}) can be a {@link PlainLine}: one run of a style
      * a paint holds, left to right without looking (Android's own test, {@code TextUtils.couldAffectRtl}, which takes
-     * surrogates for right to left), and nothing that breaks or moves its line. A text without that limit is none,
-     * though it may fit on one line: its box is not known yet, and where it does not fit its runs would be prepared
-     * after all, on the engine thread alone and not on the text workers.
+     * surrogates for right to left), and nothing that breaks or moves its line.
      */
     private static boolean plain(String text, int[] ints, float[] floats, int align, float indent,
                                  float[] attachments) {

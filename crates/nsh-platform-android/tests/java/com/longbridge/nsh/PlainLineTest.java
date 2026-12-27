@@ -282,6 +282,12 @@ public final class PlainLineTest extends android.app.Instrumentation {
                     return t + ": laid out again in " + w + " px";
                 }
                 if (TextLayouts.measure(plain, box) != size) return t + ": measures otherwise the second time in " + w + " px";
+                // It fits again in a wide box, and is cut in the same place after that.
+                if (w < natural && w % 16 == 0) {
+                    Layout wide = (Layout) TextLayouts.layout(plain, 2000, 100);
+                    if (!wide.getText().toString().equals(text) || wide.getEllipsisCount(0) != 0) return t + ": is cut in a wide box after " + w + " px";
+                    if (TextLayouts.layout(plain, box, 100) != a) return t + ": laid out again after a wide box in " + w + " px";
+                }
                 int start = a.getEllipsisStart(0), count = a.getEllipsisCount(0);
                 if (start != b.getEllipsisStart(0) || count != b.getEllipsisCount(0)) {
                     return t + ": cut at " + start + " (" + count + ") in " + w + " px, not at " + b.getEllipsisStart(0) + " ("
