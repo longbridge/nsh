@@ -73,7 +73,7 @@ of more than 20,000 characters show without the built-in highlighting.
 
 - **Controlled**: pass `value` and set it again in `onChange`, which reports the whole new text. A `value` the app
   changes (a file loaded, a formatter's output) replaces the text as one edit undo takes back, and the carets and
-  folds away from what changed stay where they are.
+  folds away from what changed stay with their text.
 - **Uncontrolled**: pass `defaultValue` and read the text from `onChange` or the ref's `value()`.
 
 An app that keeps its own copy of the text, such as a syntax tree or a language server's document, updates it from

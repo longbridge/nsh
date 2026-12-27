@@ -1628,7 +1628,7 @@ fn programmatic_text_replacement_dismisses_completion_menu() {
     assert_eq!(app.screen().input_field_text("id:editor"), Ok(Some("")));
 
     app.press_key("enter").unwrap();
-    see(&mut app, &value("ot\nher"));
+    see(&mut app, &value("other\n"));
     assert!(app.shows("Accepted -"));
 
     // 2. Controlled `value` prop replacement (via key binding, without pressing
@@ -1648,7 +1648,7 @@ fn programmatic_text_replacement_dismisses_completion_menu() {
     assert_eq!(app.screen().input_field_text("id:editor"), Ok(Some("")));
 
     app.press_key("tab").unwrap();
-    see(&mut app, &value("ot  her"));
+    see(&mut app, &value("other   "));
     assert!(app.shows("Accepted -"));
 }
 

@@ -5802,3 +5802,66 @@ fn changes_report_their_separate_edits() {
     app.type_text("id:editor", "x").unwrap();
     see(&mut app, r#"Edits 0:5-0:5 "x""#);
 }
+
+/// An editor whose `value` the app replaces while text is selected.
+#[component]
+fn ReplacedValue() -> impl IntoElement {
+    let value = signal(String::from("abcd"));
+    let selected = signal(String::new());
+    let button = move |id: &str, text: &'static str| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || value.set(text.into()))
+    };
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
+                editor()
+                    .value(move || SharedString::from(value.get()))
+                    .on_change(move |e: &EditorChange| value.set(e.value.to_string()))
+                    .on_selection_change(move |all: &Vec<EditorSelection>| {
+                        selected.set(selections_text(all));
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(button("wide", "a中a"))
+        .child(button("above", "new\nabcd"))
+        .child(text(move || format!("Selected {}", selected.get())))
+}
+
+fn replacing_value() -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ReplacedValue>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    focus(&mut app);
+    keys(&mut app, &["ctrl+home", "shift+right", "shift+right"]);
+    see(&mut app, "Selected 0:0-0:2");
+    app
+}
+
+#[test]
+fn a_value_with_wider_characters_keeps_the_selection_on_a_boundary() {
+    let mut app = replacing_value();
+    app.press("id:wide").unwrap();
+    see(&mut app, "a中a");
+    see(&mut app, "Selected 0:0-0:1");
+    focus(&mut app);
+    // Reads the selected text: an offset inside `中` stopped the engine.
+    keys(&mut app, &["mod+d"]);
+    see(&mut app, "Selected 0:0-0:1 0:2-0:3");
+}
+
+#[test]
+fn a_value_with_a_line_added_above_keeps_the_selection_on_its_text() {
+    let mut app = replacing_value();
+    app.press("id:above").unwrap();
+    see(&mut app, "Selected 1:0-1:2");
+}
