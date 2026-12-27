@@ -2387,14 +2387,23 @@ pub(super) fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
     result
 }
 
+/// Whether the lock of the generated `workspace` is still the one
+/// [`seed_lock`] copied: Cargo adds the workspace's own packages to it the
+/// first time it resolves it.
+pub(super) fn lock_is_the_apps(workspace: &Path) -> bool {
+    fs::read_to_string(workspace.join("Cargo.lock"))
+        .is_ok_and(|lock| !lock.contains("name = \"nsh-app-"))
+}
+
 /// Resolve `workspace` without its lock when Cargo cannot with it, for a
 /// lock [`seed_lock`] copied from the app's: one of nsh's crates asks for
 /// another version of a crate than the app pins. The build then takes the
-/// versions it would without the app's lock, and says so.
+/// versions it would without the app's lock, and says so. `true` when it
+/// dropped the lock.
 ///
 /// The lock stays when Cargo cannot resolve the workspace without it either
 /// (no network, a wrong manifest): the build reports the reason.
-pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<()> {
+pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<bool> {
     let resolve = || {
         cargo_command()
             .args(["update", "--workspace", "--dry-run", "--manifest-path"])
@@ -2406,7 +2415,7 @@ pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<()> {
     };
     let output = resolve()?;
     if output.status.success() {
-        return Ok(());
+        return Ok(false);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     ui::debug(stderr.trim());
@@ -2415,7 +2424,7 @@ pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<()> {
     fs::remove_file(&lock)?;
     if !resolve()?.status.success() {
         fs::write(&lock, copy)?;
-        return Ok(());
+        return Ok(false);
     }
     let reason = stderr
         .lines()
@@ -2424,5 +2433,5 @@ pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<()> {
     ui::warn(format_args!(
         "the versions in the Cargo.lock of the app's crates do not go with nsh's crates, so this build does not start from them: {reason} Run `cargo update` for those crates to move them.",
     ));
-    Ok(())
+    Ok(true)
 }
