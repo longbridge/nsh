@@ -5029,9 +5029,9 @@ final class Mounter {
 
     // --- Mouse wheels --------------------------------------------------------
 
-    /** The view that took the last wheel as {@code onWheel}, and its id then (views are reused). */
-    private View wheelTaker;
-    private int wheelTakerId;
+    /** The view that heard the last wheel as {@code onWheel}, and its id then (views are reused). */
+    private View wheelListener;
+    private int wheelListenerId;
     /** When a native view last scrolled by the wheel (ms), and along which axis. */
     private long wheelScrolled = -1;
     private boolean wheelScrolledHorizontal;
@@ -5068,9 +5068,11 @@ final class Mounter {
             }
             i++;
         }
-        boolean alive = wheelTaker != null && wheelTaker.isShown() && wheelTaker.getRootView() == root.getRootView()
-                && ((Node) wheelTaker).nodeId() == wheelTakerId && wants(wheelTakerId, Native.WHEEL);
-        if (!alive) wheelTaker = null;
+        boolean alive = wheelListener != null && wheelListener.isShown()
+                && wheelListener.getRootView() == root.getRootView()
+                && ((Node) wheelListener).nodeId() == wheelListenerId && wants(wheelListenerId, Native.WHEEL)
+                && leavingWith(wheelListener) == null;
+        if (!alive) wheelListener = null;
         // Nobody listens: the scroll views' alone.
         if (!listener && !alive) return false;
         boolean horizontal = wheelHorizontal(e);
@@ -5080,11 +5082,11 @@ final class Mounter {
         if (to < 0) return false;
         int id = (int) to;
         boolean takes = (to & Native.WHEEL_TAKEN) != 0;
-        View v = alive && wheelTakerId == id ? wheelTaker : null;
+        View v = alive && wheelListenerId == id ? wheelListener : null;
         for (int j = 0; j < count && v == null; j++) if (ids[j] == id) v = views[j];
         if (v == null) return false;
-        wheelTaker = takes ? v : null;
-        wheelTakerId = id;
+        wheelListener = v;
+        wheelListenerId = id;
         // As a hover's: in the view, and in the surface or the window of the modal the view is in.
         View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
         int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];

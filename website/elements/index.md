@@ -375,11 +375,13 @@ pinches natively, so a canvas inside a page can zoom on Control + wheel and pan 
 `panActivation` names one axis (`{ activeOffsetX, failOffsetY }`, Rust `PanActivation::horizontal(..)`) takes only the wheels along that
 axis, and Control + wheel: the others reach the scroll views around it, as a horizontal scroll view lets vertical
 wheels scroll the page. A timeline in a vertical page hears horizontal wheels while vertical ones scroll the page. A scroll view that listens,
-or a view around one, only observes: the scroll view still scrolls. On macOS, Windows and Linux, and within a GPUI
-surface, a mouse wheel notch at least 10 points from the first notch starts a new scroll under the pointer.
-Smaller movements keep the original target. A touchpad gesture and its momentum stay with the original target
-even when the pointer leaves it. On the web, consecutive notches also stay with that target. A listener that comes
-under the pointer during the same scroll only observes it. JS never cancels a native scroll after the fact
+or a view around one, only observes: the scroll view still scrolls. One scroll stays where it went, as a scroll
+view's does: the view that hears its start, whether it takes it or observes it, hears the rest of it, even when a list
+scrolls other rows under the pointer. A touchpad gesture and its momentum stay with that view wherever the pointer
+goes, as do consecutive notches on the web. On macOS, Windows and Linux, and within a GPUI surface, a mouse wheel
+notch at least 10 points from the first notch starts a new scroll under the pointer. Smaller movements keep the
+original target. A scroll a scroll view has started is never taken over halfway by a listener that comes under the
+pointer: it observes the rest when no other view heard the start. JS never cancels a native scroll after the fact
 (the main thread does not wait for it), so whether a view takes the wheel is decided by what is mounted, as with
 `onContextMenu`.
 

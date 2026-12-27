@@ -5264,6 +5264,16 @@ test("going back with animation \"none\" and no shader that runs leaves at once"
   assert.ok(sent.some(([name]) => name === "onDismiss"), "dismissed at once");
 });
 
+test("a page going back lets go of the scroll a view in it hears", () => {
+  const { player, stack } = stackPlayer(false);
+  screenOf(stack, 2, "default");
+  const row = {};
+  const top = Object.assign(screenOf(stack, 4, "none"), { contains: (el) => el === row });
+  player.wheelHeard = { el: row, takes: false, t: 0 };
+  player.goBack(top);
+  assert.equal(player.wheelHeard, null);
+});
+
 test("a page the browser went back from with its own motion leaves at once", (t) => {
   const { player, sent, stack, calls } = stackPlayer(true);
   const clock = { now: 1000 };
