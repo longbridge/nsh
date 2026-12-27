@@ -1149,6 +1149,7 @@ pub(crate) fn finish_implicit(cx: *mut JsContext, implicit: Implicit, mount_owne
         );
     });
     bump(cx);
+    crate::keymap::first_window_opened(cx, implicit.id);
     free(cx, implicit.node);
 }
 
@@ -1857,6 +1858,21 @@ pub(crate) fn focus_window(cx: *mut JsContext, view: Option<NodeId>) -> Option<N
     dom::closest(cx, view, |id| {
         id == ROOT_ID || list.iter().any(|w| w.id == id)
     })
+}
+
+/// The implicit first window while the calling code renders in it, before it
+/// opens. It never does where the app declares windows of its own.
+pub(crate) fn rendering_first_window(cx: *mut JsContext) -> Option<NodeId> {
+    let id = windows(cx).pending.borrow().as_ref().map(|(id, ..)| *id)?;
+    if !reactive::has_owner(cx) {
+        return None;
+    }
+    let handle = reactive::lookup(cx, context_key(cx))?;
+    let implicit = get(cx, handle, c"implicit");
+    let rendering = truthy(cx, implicit);
+    free(cx, implicit);
+    free(cx, handle);
+    rendering.then_some(id)
 }
 
 /// The node of the window `windowState()` and `titleBar()` read: the window
@@ -2735,16 +2751,19 @@ mod tests {
                 return tile;
             };
         "#;
-        let run = |host: &Host, mount: &str| {
-            host.eval_source(&format!("{TILE}{EFFECT}{mount}")).unwrap();
-            let ops = host.take_ops().ops;
-            let window = ops.iter().find_map(|op| match op {
+        let opened = |ops: &[Op]| {
+            ops.iter().find_map(|op| match op {
                 Op::Command {
                     id,
                     command: Command::Desktop(command),
                 } if matches!(**command, DesktopCommand::OpenWindow(_)) => Some(*id),
                 _ => None,
-            });
+            })
+        };
+        let run = |host: &Host, mount: &str| {
+            host.eval_source(&format!("{TILE}{EFFECT}{mount}")).unwrap();
+            let ops = host.take_ops().ops;
+            let window = opened(&ops);
             let tile = ops
                 .iter()
                 .rev()
@@ -2773,6 +2792,37 @@ mod tests {
             assert!(window.is_some(), "{mount}");
             assert_eq!(bound, [window], "{mount}");
         }
+
+        // Bound while the implicit window renders, before it opens: by an
+        // effect's first run, or as the component is made.
+        const KEYS: &str = r#"
+            const Keys = () => {
+                keymap.bind("backspace", () => {}, { forFocus: true });
+                keymap.bind("f7", () => {});
+                keymap.bind("f8", () => {}, { forFocus: true, scope: "app" });
+            };
+        "#;
+        for mount in [
+            "mount(() => { effect(Keys); return Tile(); });",
+            "mount(() => { Keys(); return Tile(); });",
+        ] {
+            let host = desktop_host();
+            host.eval_source(&format!("{TILE}{KEYS}{mount}")).unwrap();
+            let ops = host.take_ops().ops;
+            let window = opened(&ops);
+            assert!(window.is_some(), "{mount}");
+            assert_eq!(bound_windows(&ops), [window, None, None], "{mount}");
+        }
+        // Beside windows the app declares, there is no such window.
+        let host = desktop_host();
+        host.eval_source(&format!(
+            r#"{TILE}{KEYS}
+            mount(() => {{ Keys(); return Window({{ id: "main", get children() {{ return Tile(); }} }}); }});"#
+        ))
+        .unwrap();
+        let ops = host.take_ops().ops;
+        assert!(opened(&ops).is_some());
+        assert_eq!(bound_windows(&ops), [None, None, None]);
 
         // One surface: an Android dialog matches its keys by its own id.
         let phone = Host::new().unwrap();
