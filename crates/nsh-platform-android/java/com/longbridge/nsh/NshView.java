@@ -1133,6 +1133,14 @@ public class NshView extends FrameLayout {
      * otherwise.
      */
     private int activityLifecycle;
+    /** The videos, which hear when the activity stops and starts again ({@link VideoBox#stoppedChanged}). */
+    final java.util.ArrayList<VideoBox> videos = new java.util.ArrayList<>();
+
+    /** Whether the activity is stopped: the app is in the background, or another activity covers this one. */
+    boolean stopped() {
+        return activityLifecycle == 2;
+    }
+
     /** The app's windows gained or lost the focus. */
     private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
@@ -1376,7 +1384,11 @@ public class NshView extends FrameLayout {
     /** The view's activity reported `state` (`lifecycle()`'s values). */
     private void activityState(Activity activity, int state) {
         if (activity != activity(getContext())) return;
+        boolean wasStopped = stopped();
         activityLifecycle = state;
+        if (stopped() != wasStopped) {
+            for (VideoBox video : new java.util.ArrayList<>(videos)) video.stoppedChanged();
+        }
         if (state != 2 && jsFrameHeld) {
             jsFrameHeld = false;
             Choreographer.getInstance().postFrameCallback(jsFrame);

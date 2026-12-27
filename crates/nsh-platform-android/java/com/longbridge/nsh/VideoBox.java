@@ -43,6 +43,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     private boolean paused, muted, repeat;
     /** It played to its end and stopped there, though the app has not paused it: until it plays again. */
     private boolean ended;
+    /** Its activity stopped as it played, or before it could: it plays once the activity is back ({@link #waits}). */
+    private boolean waiting;
     /** Deleted, still drawn while its page leaves ({@link #silence}): it tells the app nothing more. */
     private boolean silenced;
     /** The `paused` prop last configured (the controller plays and pauses without it). */
@@ -66,6 +68,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         super(context, mounter, id, new TextureView(context));
         this.host = host;
         noisy = new NoisyAudio(context, this::pause);
+        host.videos.add(this);
         texture = (TextureView) widget;
         // The system draws an opaque one without blending, so where a view around it hands its opacity to what is in
         // it (`Box.hasOverlappingRendering`: an outer shadow, an outline), the video fades to black, not to what is behind.
@@ -175,7 +178,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             mounter.event(id, Native.END);
             if (repeat) {
                 if (seekable(mp)) mp.seekTo(0);
-                mp.start();
+                if (waits()) waiting = true;
+                else mp.start();
             } else {
                 // It stopped: the other apps' audio may play again.
                 playingChanged();
@@ -223,7 +227,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         float v = muted ? 0 : Math.max(0, Math.min(1, volume));
         p.setVolume(v, v);
         if (toggled) {
-            if (paused) {
+            waiting = !paused && waits();
+            if (paused || waiting) {
                 if (p.isPlaying()) p.pause();
             } else if (!p.isPlaying()) {
                 p.start();
@@ -232,8 +237,34 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         }
         applySpeed(p);
         removeCallbacks(progress);
-        if (!paused && !ended) postDelayed(progress, (long) progressInterval);
+        if (!paused && !ended && !waiting) postDelayed(progress, (long) progressInterval);
         playingChanged();
+    }
+
+    /**
+     * Whether a prepared video does not play now though the app has not paused it: nobody sees its picture, as its
+     * activity is stopped, and its session is not one whose sound goes on without it. As AVPlayer has it on iOS: there
+     * {@code playback} and {@code mixWithOthers} alone let a video play on in the background, and a source without a
+     * picture is not paused for want of one.
+     */
+    private boolean waits() {
+        return audioSession == 0 && host.stopped() && player.getVideoWidth() > 0;
+    }
+
+    /** The activity stopped or started again ({@link NshView#stopped}). */
+    void stoppedChanged() {
+        if (player == null || !prepared) return;
+        if (waits()) {
+            if (!player.isPlaying()) return;
+            player.pause();
+            waiting = true;
+            removeCallbacks(progress);
+            playingChanged();
+        } else if (waiting) {
+            // Not where the user or the app paused it meanwhile.
+            waiting = false;
+            if (!paused) start();
+        }
     }
 
     /** Sets `rate` on a player that plays: setting a speed starts playback. */
@@ -359,6 +390,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         removeCallbacks(progress);
         prepared = false;
         ended = false;
+        waiting = false;
         if (player != null) {
             player.release();
             player = null;
@@ -480,6 +512,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     }
 
     void destroy() {
+        host.videos.remove(this);
         if (controller != null) controller.hide();
         release();
         abandonFocus();
@@ -526,6 +559,11 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     @Override
     public void start() {
         if (player != null && prepared) {
+            if (waits()) {
+                paused = false;
+                waiting = true;
+                return;
+            }
             player.start();
             ended = false;
             applySpeed(player);
