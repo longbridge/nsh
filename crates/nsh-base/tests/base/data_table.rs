@@ -257,6 +257,87 @@ fn android_reads_the_rows_in_the_scroll_view_over_them() {
     }
 }
 
+/// [`Quotes`] with a view in each cell that sets `pointerEvents`.
+#[component]
+fn QuotesWithPointerEvents() -> impl IntoElement {
+    quotes_table().render_cell(|cell: &DataTableCell| {
+        view()
+            .flex_row()
+            .child(text(cell.text.clone()))
+            .child(view().size(px(10.0)).pointer_events(PointerEvents::Auto))
+    })
+}
+
+/// A view in a cell that sets `pointerEvents` has the rows' layer mount
+/// `box-none`, and the views under it values of their own, so Android keeps
+/// each of them as a view: a screen reader finds nothing in one without an
+/// area.
+#[test]
+fn android_reads_the_rows_beside_a_view_with_pointer_events_in_a_cell() {
+    #[derive(Default)]
+    struct Seen {
+        parents: HashMap<NodeId, NodeId>,
+        areas: HashMap<NodeId, bool>,
+        rows: Vec<NodeId>,
+        group: Option<(NodeId, PointerEvents)>,
+    }
+    let viewport = Size::new(px(600.0), px(300.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            window: viewport,
+            os: Os::Android,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<QuotesWithPointerEvents>())
+    })
+    .unwrap();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let into = seen.clone();
+    app.observe(move |_, batch| {
+        let mut seen = into.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Insert { parent, child, .. } => {
+                    seen.parents.insert(*child, *parent);
+                }
+                MountItem::Frame { id, frame, .. } => {
+                    let area = frame.size.width.0 > 0.0 && frame.size.height.0 > 0.0;
+                    seen.areas.insert(*id, area);
+                }
+                MountItem::ViewProps { id, props } => match props.accessibility.role {
+                    AccessibilityRole::Row => seen.rows.push(*id),
+                    AccessibilityRole::RowGroup => seen.group = Some((*id, props.pointer_events)),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("AAPL").unwrap();
+    let seen = seen.lock().unwrap();
+    let (group, pointer_events) = seen.group.expect("the rows' layer");
+    assert_eq!(pointer_events, PointerEvents::BoxNone);
+    let mut in_group = 0;
+    for row in &seen.rows {
+        let mut above = Vec::new();
+        let mut view = *row;
+        while let Some(&parent) = seen.parents.get(&view) {
+            above.push(parent);
+            view = parent;
+        }
+        let Some(end) = above.iter().position(|view| *view == group) else {
+            continue;
+        };
+        in_group += 1;
+        for view in &above[..end] {
+            assert_ne!(seen.areas.get(view), Some(&false), "above row {row}");
+        }
+    }
+    assert!(in_group >= 2, "the body rows: {in_group}");
+}
+
 #[test]
 fn a_hidden_column_shows_no_title_or_cells() {
     let mut app = start::<HiddenQuote>();

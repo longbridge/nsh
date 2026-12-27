@@ -2851,8 +2851,7 @@ final class Mounter {
         else slops.remove(id);
         if (v instanceof Box) {
             Box box = (Box) v;
-            box.pointerEvents = pointerEvents;
-            box.rowsLayer = pointerEvents == 1 && a.role == A11y.ROLE_ROW_GROUP;
+            box.setPointerEvents(pointerEvents, a.role);
             box.sheetScrollHandoff = sheetScrollHandoff;
             box.setKeepsEdgeSwipe(keepsEdgeSwipe);
         }

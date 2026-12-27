@@ -956,9 +956,12 @@ Things that were found the hard way. Read the section of the area you change bef
   view that takes the presses (`docs/dev/data-table.md` "Layers"). TalkBack scrolls a scroll view to its end before it
   goes on to what is beside it, so it reached the last rows only, and its touch exploration, which is hovers, stopped at
   the box over them, a button without a name. The body is therefore a `rowgroup` there, and `Box.rowsLayer` (a row
-  group with `pointerEvents` none) makes its rows the content of the vertical scroll view beside it for services
-  (`getParentForAccessibility` and `addChildrenForAccessibility`, which must agree) and lets a finger's hovers through
+  group with `pointerEvents` none or box-none) makes its rows the content of the vertical scroll view beside it for
+  services (`getParentForAccessibility` and `addChildrenForAccessibility`, which must agree) and lets a finger's hovers through
   to them; a mouse's go to the layer that takes the presses, as before. Any other inert box stays closed to both.
+  A view in a cell that sets `pointerEvents` (or a styled bar of a `Scroll`) has the core mount the body `box-none` and
+  the views beside that one `none`: a finger's hovers pass those too (`Box.exploresRows`), and the views the rows are
+  placed from, which are flattened otherwise, are then views of their own that need an area (`rows_read_in_scroll`).
   `tests/table-rows/run.py` checks it on a device or emulator. `adb shell input` does not reach touch exploration on
   Android 17: a virtual touch screen (`adb shell uinput -`) does.
 - **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
