@@ -1086,6 +1086,23 @@ fn is_arc(op: &PathOp) -> bool {
     matches!(op, PathOp::Arc { .. } | PathOp::Ellipse { .. })
 }
 
+/// Whether a path of `ops` surely has something to paint: more than a point.
+fn has_segment<'a>(ops: impl IntoIterator<Item = &'a PathOp>) -> bool {
+    let positive = |r: &Num| matches!(r, Num::Const(r) if *r > 0.0);
+    let mut begun = false;
+    ops.into_iter().any(|op| match op {
+        PathOp::Rect(_) | PathOp::RoundRect(..) => true,
+        PathOp::Arc { radius, .. } => positive(radius),
+        PathOp::Ellipse { geometry, .. } => geometry[2..4].iter().all(positive),
+        PathOp::Close => false,
+        PathOp::MoveTo(..) => {
+            begun = true;
+            false
+        }
+        _ => std::mem::replace(&mut begun, true),
+    })
+}
+
 /// Whether Core Animation may keep `ops` as coverage and one color, or as
 /// grays: `false` once two of them surely paint in two colors that are not
 /// both gray (it counts what a clip or the canvas's edge hides, and not what
@@ -1099,9 +1116,15 @@ fn one_color(ops: &[CanvasOp]) -> bool {
     let mut first = None;
     let (mut fill, mut stroke) = (Some(Color::BLACK.0), Some(Color::BLACK.0));
     let mut stack = Vec::new();
-    // Whether the current path has anything to paint.
-    let mut path = false;
-    for op in ops {
+    // Where the current path begins in `ops`.
+    let mut path = 0;
+    for (i, op) in ops.iter().enumerate() {
+        let current = || {
+            has_segment(ops[path..i].iter().filter_map(|op| match op {
+                CanvasOp::Path(p) => Some(p),
+                _ => None,
+            }))
+        };
         let color = match op {
             CanvasOp::Save => {
                 stack.push((fill, stroke));
@@ -1112,11 +1135,7 @@ fn one_color(ops: &[CanvasOp]) -> bool {
                 continue;
             }
             CanvasOp::BeginPath => {
-                path = false;
-                continue;
-            }
-            CanvasOp::Path(_) => {
-                path = true;
+                path = i;
                 continue;
             }
             CanvasOp::FillStyle(paint) => {
@@ -1127,8 +1146,12 @@ fn one_color(ops: &[CanvasOp]) -> bool {
                 stroke = solid(paint);
                 continue;
             }
-            CanvasOp::Fill(p, _) if p.as_ref().map_or(path, |p| !p.is_empty()) => fill,
-            CanvasOp::Stroke(p) if p.as_ref().map_or(path, |p| !p.is_empty()) => stroke,
+            CanvasOp::Fill(p, _) if p.as_ref().map_or_else(current, |p| has_segment(&p[..])) => {
+                fill
+            }
+            CanvasOp::Stroke(p) if p.as_ref().map_or_else(current, |p| has_segment(&p[..])) => {
+                stroke
+            }
             CanvasOp::FillRect(_) => fill,
             CanvasOp::StrokeRect(_) => stroke,
             // Under these a paint may leave nothing.
@@ -1692,7 +1715,8 @@ impl<'a> Replay<'a> {
                         // dark arc nearly vanished (#8597). A move after the
                         // arc, which draws nothing, has it drawn as other
                         // paths are, which costs a little more: only where
-                        // the red is not the coverage already.
+                        // the red (in sRGB, whatever the screen's color
+                        // space) is not the coverage already.
                         if lone_arc
                             && s.cap == LineCap::Butt
                             && color.0 >> 24 != 0xff
@@ -2232,6 +2256,21 @@ mod tests {
             &[CanvasOp::GlobalAlpha(c(0.0))],
             &red,
             &[rect()]
+        ]));
+        let close = [CanvasOp::BeginPath, CanvasOp::Path(PathOp::Close)];
+        assert!(one(&[
+            &blue,
+            &line(),
+            &red,
+            &close,
+            &[CanvasOp::Stroke(None)]
+        ]));
+        assert!(one(&[
+            &blue,
+            &line(),
+            &red,
+            &line()[..2],
+            &[CanvasOp::Stroke(None)]
         ]));
         // `restore` brings the color back.
         assert!(one(&[

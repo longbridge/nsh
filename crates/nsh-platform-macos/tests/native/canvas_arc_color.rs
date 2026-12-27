@@ -39,9 +39,9 @@ static PLAIN: AtomicBool = AtomicBool::new(false);
 
 /// What each canvas strokes, by its test ID: those with an animated angle
 /// first.
-const SHAPES: [&str; 11] = [
+const SHAPES: [&str; 14] = [
     "butt", "edge", "path", "round", "ellipse", "constant", "line", "gray", "hidden", "cleared",
-    "clipped",
+    "clipped", "closed", "led", "empty",
 ];
 const ANIMATED: usize = 4;
 
@@ -64,6 +64,16 @@ fn stroke(shape: &str, width: f32, color: Color, end: &AnimatedValue) -> Painter
             .stroke(),
         // Reaches every edge: its frames redraw all of the canvas.
         "edge" => p.begin_path().arc(40.0, 40.0, 36.0, 0.0, end()).stroke(),
+        "closed" => p
+            .begin_path()
+            .arc(40.0, 40.0, 32.0, 0.0, end())
+            .close_path()
+            .stroke(),
+        "led" => p
+            .begin_path()
+            .move_to(72.0, 40.0)
+            .arc(40.0, 40.0, 32.0, 0.0, end())
+            .stroke(),
         // Turned and scaled, with an end before its start.
         "path" => p
             .translate(40.0, 40.0)
@@ -100,6 +110,7 @@ fn stroke(shape: &str, width: f32, color: Color, end: &AnimatedValue) -> Painter
                     .begin_path()
                     .arc(40.0, 40.0, 20.0, 0.0, 4.0)
                     .stroke(),
+                "empty" => p.fill_color(red).begin_path().close_path().fill(),
                 "hidden" => p
                     .fill_color(rgba(0xe0402000))
                     .fill_rect(30.0, 30.0, 10.0, 10.0)
@@ -127,7 +138,7 @@ fn Scene() -> impl IntoElement {
     // often.
     let tick = signal(0u32);
     let end = animated_value(1.0);
-    let turn = end.clone();
+    let turn = end;
     let (n, color) = (Cell::new(0u32), Cell::new(0u32));
     set_interval(Duration::from_millis(8), move || {
         n.set(n.get() + 1);
@@ -138,7 +149,6 @@ fn Scene() -> impl IntoElement {
         }
     });
     view().size_full().flex_row().children(SHAPES.map(|shape| {
-        let end = end.clone();
         canvas(move || {
             let width = 8.0 + (tick.get() % 2) as f32 * 0.01;
             stroke(shape, width, rgb(COLOR.load(Ordering::SeqCst)).into(), &end)
@@ -245,7 +255,7 @@ pub(super) fn run() {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(120.0, 120.0), NSSize::new(880.0, 80.0)),
+            NSRect::new(NSPoint::new(120.0, 120.0), NSSize::new(1120.0, 80.0)),
             NSWindowStyleMask::Titled,
             NSBackingStoreType::Buffered,
             false,
@@ -256,7 +266,7 @@ pub(super) fn run() {
     let app = platform::AppView::new(
         mtm,
         platform::AppOptions {
-            size: (880, 80),
+            size: (1120, 80),
             ..Default::default()
         },
     );
@@ -315,5 +325,9 @@ pub(super) fn run() {
     app.stop();
     window.close();
     assert!(wrong.is_empty(), "coverage below 255: {wrong:#?}");
+    if kept == 0 {
+        println!("canvas_arc_color: not checked: every picture is kept in colors here");
+        return;
+    }
     println!("canvas_arc_color: arcs keep their coverage in every color");
 }
