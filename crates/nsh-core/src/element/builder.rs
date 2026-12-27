@@ -398,10 +398,10 @@ impl Attrs {
     }
 
     /// Its refs alone, without the props.
-    pub(crate) fn into_refs(mut self) -> Self {
+    pub(crate) fn refs(&self) -> Self {
         let mut refs = Self::default();
-        refs.set_element_ref(self.take_element_ref());
-        refs.set_component_ref(self.take_component_ref());
+        refs.set_element_ref(self.element_ref().cloned());
+        refs.set_component_ref(self.component_ref().cloned());
         refs
     }
 

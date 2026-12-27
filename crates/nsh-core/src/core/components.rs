@@ -961,11 +961,6 @@ pub(super) struct Expanded {
     pub(super) children: Vec<Expanded>,
 }
 
-/// What an [`Expanded`] keeps of the `attrs` applied to its node.
-fn applied_attrs(attrs: Attrs, is_bound: bool) -> Attrs {
-    if is_bound { attrs.into_refs() } else { attrs }
-}
-
 impl Expanded {
     /// A node of JS's in the view (`id` 0: the place of the children).
     pub(super) fn js(id: NodeId, part: Part) -> Self {
@@ -4803,12 +4798,11 @@ impl<M: TextEngine> Core<M> {
             user,
         );
         let text = self.reconcile_text(host, host, el.text.take(), old_text);
-        let is_bound = bound.is_some();
         if let Some(value) = bound {
             Self::keep_bound(
                 inst,
                 host,
-                &el.attrs,
+                &mut el.attrs,
                 &el.style,
                 classes.clone(),
                 text.clone(),
@@ -4843,7 +4837,7 @@ impl<M: TextEngine> Core<M> {
             tag: el.tag,
             key: None,
             text,
-            attrs: applied_attrs(el.attrs, is_bound),
+            attrs: el.attrs,
             style: self.components.kept_style(el.style),
             classes,
             events,
@@ -6987,10 +6981,9 @@ impl<M: TextEngine> Core<M> {
             el.attrs.class.as_ref(),
             None,
         );
-        let is_bound = bound.is_some();
         if let Some(value) = bound {
             let classes = classes.clone();
-            Self::keep_bound(inst, node, &el.attrs, &el.style, classes, None, value);
+            Self::keep_bound(inst, node, &mut el.attrs, &el.style, classes, None, value);
         }
         // Its events are the component's first (`component_event` finds it
         // by its host); the node stays JS's or the placing view's.
@@ -7000,7 +6993,7 @@ impl<M: TextEngine> Core<M> {
             tag: Tag::View,
             key: None,
             text: None,
-            attrs: applied_attrs(el.attrs, is_bound),
+            attrs: el.attrs,
             style: self.components.kept_style(el.style),
             classes,
             events,
@@ -7293,12 +7286,11 @@ impl<M: TextEngine> Core<M> {
             None,
         );
         let text = self.reconcile_text(id, host, el.text.take(), old_text);
-        let is_bound = bound.is_some();
         if let Some(value) = bound {
             Self::keep_bound(
                 inst,
                 id,
-                &el.attrs,
+                &mut el.attrs,
                 &el.style,
                 classes.clone(),
                 text.clone(),
@@ -7326,7 +7318,7 @@ impl<M: TextEngine> Core<M> {
             tag: el.tag,
             key: el.key,
             text,
-            attrs: applied_attrs(el.attrs, is_bound),
+            attrs: el.attrs,
             style: self.components.kept_style(el.style),
             classes,
             events,
