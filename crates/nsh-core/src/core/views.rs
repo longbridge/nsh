@@ -1409,23 +1409,25 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Releases the regions owned by a host's view (the host goes).
-    pub(super) fn release_regions(&mut self, regions: rustc_hash::FxHashSet<u32>) {
+    /// `deleted`: its node is deleted next.
+    pub(super) fn release_regions(&mut self, regions: rustc_hash::FxHashSet<u32>, deleted: bool) {
         // Their nodes go too (a region inside another is released with it).
         for region in regions {
             #[cfg(test)]
             self.components
                 .region_release_work
                 .set(self.components.region_release_work.get() + 1);
-            self.release_region(region);
+            self.release_region(region, deleted);
         }
     }
 
-    /// Releases region `region`'s nodes (its placeholder goes).
-    pub(super) fn release_region(&mut self, region: u32) {
+    /// Releases region `region`'s nodes (its placeholder goes). `deleted`:
+    /// the view they are in is deleted next.
+    pub(super) fn release_region(&mut self, region: u32, deleted: bool) {
         if let Some(state) = self.components.regions.remove(&region) {
             self.components.record_released_region(state.host, region);
             for e in state.children {
-                self.release_expanded(e);
+                self.release_expanded_in(e, deleted);
             }
         }
     }

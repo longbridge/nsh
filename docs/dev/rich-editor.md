@@ -58,11 +58,12 @@ marks and keeps schema order for ties. Closing both and reopening bold would wri
 literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
 internal space or tab inside the reopened emphasis.
 
-The Markdown writer moves leading and trailing Unicode spaces outside emphasis and strikethrough
-delimiters, as it does for spaces and tabs. The delimiters then touch the text, and adjacent words
-stay searchable in the Markdown source. If a delimiter would touch a soft break, a character
-reference keeps the space next to the break inside the mark. A link whose label consists of
-Unicode spaces moves with its label when the enclosing mark has to close before it.
+The Markdown writer moves leading and trailing spaces, tabs, Unicode spaces and soft breaks outside
+emphasis and strikethrough delimiters. A mark that spans both lines stays open across the break.
+The delimiters touch the text, and adjacent words stay searchable in the Markdown source.
+If moving a space would leave a delimiter against a soft break, a character reference keeps
+that space inside the mark. A link whose label consists of Unicode spaces moves with its label
+when the enclosing mark has to close before it.
 
 ## Steps and transactions
 
@@ -373,7 +374,9 @@ view's box is the range box the text engine placed its attachment at);
 a caret the pointer places at the caret's own position (a press or tap on it) keeps the stored marks, as in
 prosemirror-view, which dispatches no equal selection (`updateSelection`); the position decides, since such a press
 may change the caret's affinity;
-a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step;
+a drag extends through `create_selection_between`. After a double or triple press, `DragOrigin` keeps both ends of
+the pressed word or textblock. As in a long press's sweep, dragging back past it anchors at its end.
+Past the viewport's top or bottom the drag scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step;
 a drag from a press that selected a node keeps the node selected, and moves nothing, until the pointer gets past the
 node (`at_pressed_node`), so a click whose pointer wobbles is still a click. Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries

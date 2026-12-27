@@ -90,6 +90,9 @@ pub(crate) struct State {
     pub(crate) columns: Columns,
     pub(crate) defs: Vec<DataTableColumn>,
     pub(crate) selection: Selection,
+    /// The app's `selection`, until the selection is changed otherwise: it
+    /// applies once its row and column are there.
+    given: Selection,
     /// The row and column a context menu was asked for.
     pub(crate) active: Option<(Option<usize>, Option<usize>)>,
     /// The width of a digit in the font, for the row header's width.
@@ -298,6 +301,7 @@ impl Dt {
                 columns: Columns::default(),
                 defs: Vec::new(),
                 selection: Selection::None,
+                given: Selection::None,
                 active: None,
                 digit: None,
                 pending_fits: Vec::new(),
@@ -431,7 +435,7 @@ impl Dt {
                         old.get(c)
                             .and_then(|d| defs.iter().position(|n| n.key == d.key))
                     };
-                    st.selection = match st.selection {
+                    let moved = |selection| match selection {
                         Selection::Column(c) => kept(c).map_or(Selection::None, Selection::Column),
                         Selection::Cell(r, c) => {
                             kept(c).map_or(Selection::None, |c| Selection::Cell(r, c))
@@ -452,6 +456,12 @@ impl Dt {
                         }
                         other => other,
                     };
+                    // One not showing yet keeps the places the app gave, and
+                    // so does any while the table has no columns.
+                    if st.given == st.selection && !defs.is_empty() {
+                        st.given = moved(st.given);
+                    }
+                    st.selection = moved(st.selection);
                     // Keep a column context-menu mark on its column while it stays visible.
                     st.active = match st.active {
                         Some((row, Some(c))) => kept(c)
@@ -579,6 +589,7 @@ impl Dt {
                     let mut st = dt.st.borrow_mut();
                     changed = st.selection != next;
                     st.selection = next;
+                    st.given = next;
                 }
                 if !dt.clamp_selection_quiet(allowed) && changed {
                     dt.bump_data();
@@ -670,10 +681,17 @@ impl Dt {
             let mut st = self.st.borrow_mut();
             // A definition index, not a place: hidden columns keep theirs.
             let columns = st.defs.len();
-            let mut next = selection::clamp(st.selection, allowed, rows, columns);
-            if shows_hidden_column(next, &st.columns) {
-                next = Selection::None;
-            }
+            let kept = |selection| {
+                let selection = selection::clamp(selection, allowed, rows, columns);
+                match shows_hidden_column(selection, &st.columns) {
+                    true => Selection::None,
+                    false => selection,
+                }
+            };
+            let next = match kept(st.selection) {
+                Selection::None => kept(st.given),
+                selection => selection,
+            };
             let changed = next != st.selection;
             st.selection = next;
             changed
@@ -1064,6 +1082,9 @@ impl Dt {
             let mut st = self.st.borrow_mut();
             let changed = st.selection != next;
             st.selection = next;
+            if st.given != next {
+                st.given = Selection::None;
+            }
             changed
         };
         if changed {

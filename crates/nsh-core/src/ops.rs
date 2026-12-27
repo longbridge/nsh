@@ -2338,7 +2338,8 @@ pub enum ScrollProp {
     /// `snapToInterval`: stops at multiples of this length (0: off).
     #[prop(js = "snapToInterval", on = SCROLLING)]
     SnapInterval(Points),
-    /// `snapToOffsets`: stops at these offsets.
+    /// `snapToOffsets`: stops at these offsets. A fling past the last or first
+    /// one goes on to that end of the content, except on the web.
     #[prop(js = "snapToOffsets", on = SCROLLING)]
     SnapOffsets(Vec<Points>),
     /// `snapToAlignment`: which point of an item aligns with the viewport with
@@ -4248,9 +4249,23 @@ pub enum Prop {
     /// `autoCapitalize`: automatic capitalization (default `"sentences"`).
     #[prop(js = "autoCapitalize", on = INPUT)]
     AutoCapitalize(AutoCapitalize),
-    /// `autoCorrect`: the system's corrections (default true).
+    /// `autoCorrect`: the system's autocorrection and, on iOS and macOS, smart
+    /// quotes, dashes and text replacement (default true), separate from
+    /// `spellCheck`.
     #[prop(js = "autoCorrect", default = true, on = INPUT)]
     AutoCorrect(bool),
+    /// `spellCheck`: whether misspelled words are underlined, with the
+    /// system's suggestions. Unset follows `autoCorrect` on Android, Windows,
+    /// the web and macOS multiline fields, leaves the choice to the system on
+    /// iOS (which underlines nothing while `autoCorrect` is off), and keeps
+    /// AppKit's own state on macOS single-line fields. Linux ignores it
+    /// and draws no underline. Passwords and read-only Windows fields never
+    /// check. On Android, spelling off asks the keyboard for no suggestions and
+    /// `autoCorrect` off does not ask it for autocorrection; the keyboard
+    /// decides, and Gboard may correct words in either case. On Windows,
+    /// spelling off also stops autocorrection.
+    #[prop(js = "spellCheck", on = INPUT)]
+    SpellCheck(Option<bool>),
     /// `multiline`: several lines; return inserts a line break.
     #[prop(js = "multiline", on = INPUT)]
     Multiline(bool),
@@ -4730,10 +4745,11 @@ pub enum NativeProp {
     /// navigate to, narrower than `webview.hosts`: the same host patterns
     /// (`*`, `*.example.com`, a host name), and an empty list refuses every
     /// web page ([`crate::access::WebHosts`]). The platform refuses any
-    /// other `http` or `https` page before its request is made and reports
-    /// `onError` with `ERR_ACCESS_DENIED` and the `url`. It never widens
-    /// the app's grant. A list with a pattern that does not read is refused
-    /// with a message and the web view is not narrowed.
+    /// other `http` or `https` page before its request is made (on Windows
+    /// its `GET` may still be sent) and reports `onError` with
+    /// `ERR_ACCESS_DENIED` and the `url`. It never widens the app's grant. A
+    /// list with a pattern that does not read is refused with a message and
+    /// the web view is not narrowed.
     #[prop(js = "allowNavigation", on = WEBVIEW)]
     AllowNavigation(Option<Vec<Arc<str>>>),
     /// `injectedJavaScript` (web views): runs after each page loads.

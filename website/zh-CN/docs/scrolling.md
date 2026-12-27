@@ -128,7 +128,7 @@ scroll().horizontal().scrollbar(false).child(
 |---|---|---|---|
 | `pagingEnabled` | `.paging(true)` | `boolean` | 停在视口尺寸的整数倍处。 |
 | `snapToInterval` | `.snap_interval(px(..))` | `number` | 停在该长度的整数倍处（0 为关闭）。 |
-| `snapToOffsets` | `.snap_offsets(vec![..])` | `number[]` | 停在这些偏移处。 |
+| `snapToOffsets` | `.snap_offsets(vec![..])` | `number[]` | 停在这些偏移处。快速滑动越过最后一个或第一个时，会一直滑到内容的那一端（Web 除外）。 |
 | `snapToAlignment` | `.snap_alignment(SnapAlignment::Center)` | `"start" \| "center" \| "end"` | 配合 `snapToInterval`：条目的哪个位置与视口对齐。 |
 | `disableIntervalMomentum` | `.disable_interval_momentum(true)` | `boolean` | 一次快速滑动最多移动一个停靠点。 |
 

@@ -128,7 +128,7 @@ Snapping is decided natively when the finger lifts, from the release offset, the
 |---|---|---|---|
 | `pagingEnabled` | `.paging(true)` | `boolean` | Stops at multiples of the viewport's size. |
 | `snapToInterval` | `.snap_interval(px(..))` | `number` | Stops at multiples of this length (0: off). |
-| `snapToOffsets` | `.snap_offsets(vec![..])` | `number[]` | Stops at these offsets. |
+| `snapToOffsets` | `.snap_offsets(vec![..])` | `number[]` | Stops at these offsets. A fling past the last or first one goes on to that end of the content, except on the web. |
 | `snapToAlignment` | `.snap_alignment(SnapAlignment::Center)` | `"start" \| "center" \| "end"` | With `snapToInterval`: which point of an item aligns with the viewport. |
 | `disableIntervalMomentum` | `.disable_interval_momentum(true)` | `boolean` | A fling moves one stop at most. |
 
