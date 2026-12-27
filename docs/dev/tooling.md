@@ -387,7 +387,7 @@ hook in place, with its backtrace under `RUST_BACKTRACE`. A panic in the app's o
 catches it and the app keeps running.
 
 Text is laid out with `ApproxTextEngine` (every character `0.55 ×` the font size wide, wrapped at the box's width,
-an inline view or image on the line its character wraps to) unless the test starts the app
+an inline view or image on the line its character wraps to, which is as tall as it needs) unless the test starts the app
 with `Headless::start_with_text_engine`, which takes a function that makes a platform's engine on the engine's thread
 (`CoreTextEngine` on macOS, `DWriteTextEngine` on Windows) so text measures as it does on screen. `Screen::layout_nodes`
 returns the views that are on screen in tree order as layout placed them (`LayoutNode`: kind, `testID`, parent,

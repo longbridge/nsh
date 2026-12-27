@@ -1522,7 +1522,7 @@ mod streaming {
         // every token rendered every item again.
         let (short, short_work, short_images) = run_steps_measured_with_caret(snapshots(60), true);
         let (long, long_work, long_images) = run_steps_measured_with_caret(snapshots(200), true);
-        assert_eq!(short, vec![2, 2, 2, 26, 34]);
+        assert_eq!(short, vec![2, 2, 2, 31, 34]);
         assert_eq!(short, long);
         assert_eq!(short_images, 0);
         assert_eq!(short_images, long_images);
@@ -1556,7 +1556,7 @@ mod streaming {
         // the image count proves settled rows are not rendered again.
         let (short, _, short_images) = run_steps_measured_with_caret(snapshots(40), true);
         let (long, _, long_images) = run_steps_measured_with_caret(snapshots(200), true);
-        assert_eq!(short, vec![2, 2, 2, 30, 13, 20]);
+        assert_eq!(short, vec![2, 2, 2, 34, 13, 24]);
         assert_eq!(short, long);
         assert_eq!(short_images, 0);
         assert_eq!(short_images, long_images);
