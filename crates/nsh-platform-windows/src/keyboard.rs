@@ -126,15 +126,14 @@ pub(crate) fn reset(surface: &Surface) {
 /// `focusable`, it has an area and the pointer could reach it. A text field
 /// is a stop of its own ([`crate::text_input`]) and not one of these.
 pub(crate) fn is_stop(view: &NshView) -> bool {
-    {
-        let state = view.state();
-        let default_stop =
-            state.kind == ViewKind::WebView || state.events.contains(EventKind::Press);
-        if state.kind == ViewKind::Input || !state.props.focus_stop(default_stop) {
-            return false;
-        }
-    }
-    has_area(view) && targetable(view)
+    takes_focus(&view.state()) && has_area(view) && targetable(view)
+}
+
+/// Whether a view in `state` is a stop of Tab where it has an area and the
+/// pointer reaches it ([`is_stop`]).
+pub(crate) fn takes_focus(state: &crate::view::ViewState) -> bool {
+    let default_stop = state.kind == ViewKind::WebView || state.events.contains(EventKind::Press);
+    state.kind != ViewKind::Input && state.props.focus_stop(default_stop)
 }
 
 /// Whether inline links inside `view` can take keyboard focus: `view` is an

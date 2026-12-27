@@ -2351,8 +2351,7 @@ pub(crate) fn tab_from(surface: &Rc<Surface>, from: Option<&NshView>, back: bool
 /// `from`, when it is shown, is among them where it is in the order (a
 /// component that is no stop hands the focus on from its place).
 fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<TabStop>) {
-    let skipped = |view: &NshView| {
-        let s = view.state();
+    let skip = |s: &crate::view::ViewState| {
         // A disabled view takes everything in it out of the order, as a
         // browser's disabled `fieldset` does (#4612). `pointerEvents:
         // "none"` keeps a text field in it, as in CSS: a RichEditor's
@@ -2362,6 +2361,7 @@ fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<TabStop>)
             || (s.props.pointer_events == PointerEvents::None && s.kind != ViewKind::Input)
             || s.props.accessibility.state.disabled
     };
+    let skipped = |view: &NshView| skip(&view.state());
     let order = input::tab_order(
         view.clone(),
         |view| {
@@ -2373,27 +2373,40 @@ fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<TabStop>)
         NshView::id,
         |view| view.state().props.tab_after,
     );
+    let mut links = Vec::new();
     for view in order {
-        if skipped(&view) {
-            continue;
-        }
-        let kind = view.state().kind;
-        let field = kind == ViewKind::Input;
+        let (field, control, link_stops) = {
+            let s = view.state();
+            if skip(&s) {
+                continue;
+            }
+            (
+                s.kind == ViewKind::Input,
+                crate::keyboard::takes_focus(&s),
+                s.text.as_ref().is_some_and(|text| text.link_stops),
+            )
+        };
         // A field in a `display: none` view has no area, as a custom stop
         // there has none (`keyboard::has_area`).
-        if from == Some(&view)
+        let stop = from == Some(&view)
             || (field && crate::keyboard::has_area(&view))
-            || crate::keyboard::is_stop(&view)
-        {
+            || (control && crate::keyboard::is_stop(&view));
+        if !link_stops {
+            if stop {
+                out.push(TabStop::View(view));
+            }
+            continue;
+        }
+        if stop {
             out.push(TabStop::View(view.clone()));
         }
-        if kind == ViewKind::Text && crate::keyboard::has_area(&view) {
-            let links = crate::text::visible_link_stops(&view.state());
-            if !links.is_empty() && crate::keyboard::can_focus_links(&view) {
-                for node in links {
-                    out.push(TabStop::Link(view.clone(), node));
-                }
-            }
+        if crate::keyboard::can_focus_links(&view) {
+            crate::text::visible_link_stops(&view.state(), &mut links);
+            out.extend(
+                links
+                    .drain(..)
+                    .map(|node| TabStop::Link(view.clone(), node)),
+            );
         }
     }
 }

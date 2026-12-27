@@ -5230,6 +5230,8 @@ pub(crate) struct DrawnText {
     /// focus, if any: updated when keyboard focus enters or leaves a link so
     /// drawing needs no per-view table lookup.
     focused_link: Cell<Option<NodeId>>,
+    /// Whether any link of the text is a stop of Tab (`TextLink::focus_stop`).
+    pub(crate) link_stops: bool,
     /// The text shadow's effect, cached for the recording's settings.
     shadow: RefCell<Option<CachedShadow>>,
     /// Cached `paint_overflow` keyed by
@@ -5285,6 +5287,7 @@ pub(crate) fn set(
         selection,
         area_range: Cell::new(area_range),
         focused_link: Cell::new(focused_link),
+        link_stops: text.links.iter().any(|l| l.focus_stop && l.start < l.end),
         shadow: RefCell::new(None),
         overflow: Cell::new(None),
         decoration_reach: Cell::new(None),
@@ -5326,71 +5329,53 @@ fn link_visible(text: &AttributedText, layout: &WinLayout, link: &TextLink) -> b
 /// Eligible inline link Tab stops in `state`'s text in document order
 /// `(start, Reverse(end))` (nested inner links after outer links, deduplicated
 /// by node id), excluding links completely hidden or truncated away by
-/// `numberOfLines`. Pure-Rust O(lines) with no DirectWrite calls.
-pub(crate) fn visible_link_stops(state: &ViewState) -> Vec<NodeId> {
-    let Some(drawn) = &state.text else {
-        return Vec::new();
+/// `numberOfLines`, into `out` (cleared first). Pure-Rust O(lines) with no
+/// DirectWrite calls.
+pub(crate) fn visible_link_stops(state: &ViewState, out: &mut Vec<NodeId>) {
+    out.clear();
+    let Some(drawn) = state.text.as_ref().filter(|drawn| drawn.link_stops) else {
+        return;
+    };
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return;
     };
     let links = &drawn.text.links;
-    if links.is_empty() || !links.iter().any(|l| l.focus_stop && l.start < l.end) {
-        return Vec::new();
-    }
-    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
-        return Vec::new();
+    let shown = |link: &TextLink| {
+        link.focus_stop && link.start < link.end && link_visible(&drawn.text, layout, link)
     };
-    if layout.lines.is_empty() {
-        return Vec::new();
+    if let [link] = links.as_slice() {
+        if shown(link) {
+            out.push(link.node);
+        }
+        return;
     }
-    if links.len() == 1 {
-        let link = &links[0];
-        return if link.focus_stop
-            && link.start < link.end
-            && link_visible(&drawn.text, layout, link)
-        {
-            vec![link.node]
-        } else {
-            Vec::new()
-        };
-    }
-    let mut eligible: Vec<(
-        u32,
-        std::cmp::Reverse<u32>,
-        std::cmp::Reverse<usize>,
-        NodeId,
-    )> = Vec::new();
-    for (idx, link) in links.iter().enumerate() {
-        if link.focus_stop && link.start < link.end && link_visible(&drawn.text, layout, link) {
-            eligible.push((
+    let mut eligible: Vec<_> = links
+        .iter()
+        .enumerate()
+        .filter(|(_, link)| shown(link))
+        .map(|(i, link)| {
+            (
                 link.start,
                 std::cmp::Reverse(link.end),
-                std::cmp::Reverse(idx),
+                std::cmp::Reverse(i),
                 link.node,
-            ));
-        }
-    }
-    eligible.sort_unstable_by_key(|&(start, rev_end, rev_idx, _)| (start, rev_end, rev_idx));
-    let mut out = Vec::with_capacity(eligible.len());
-    if eligible.len() <= 16 {
-        for (.., node) in eligible {
-            if !out.contains(&node) {
-                out.push(node);
-            }
-        }
-    } else {
-        let mut seen = FxHashSet::default();
-        for (.., node) in eligible {
-            if seen.insert(node) {
-                out.push(node);
-            }
-        }
-    }
-    out
+            )
+        })
+        .collect();
+    eligible.sort_unstable();
+    let mut seen = FxHashSet::default();
+    out.extend(
+        eligible
+            .into_iter()
+            .map(|(.., node)| node)
+            .filter(|node| seen.insert(*node)),
+    );
 }
 
 /// Whether `node` is currently an eligible visible inline link Tab stop in
 /// `state`'s text (zero allocations when no spans are hidden).
 pub(crate) fn is_visible_link_stop(state: &ViewState, node: NodeId) -> bool {
-    let Some(drawn) = &state.text else {
+    let Some(drawn) = state.text.as_ref().filter(|drawn| drawn.link_stops) else {
         return false;
     };
     let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
@@ -13352,6 +13337,12 @@ mod tests {
         check("attachments", &attached, Some(110.0), None);
     }
 
+    fn link_stops(view: &NshView) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        visible_link_stops(&view.state(), &mut out);
+        out
+    }
+
     #[test]
     fn visible_link_stops_orders_nested_dedupes_and_excludes_truncated_or_hidden() {
         let eng = engine();
@@ -13437,7 +13428,7 @@ mod tests {
         // Outer (5..21) first, then same-start narrower inner (5..10), then
         // later inner (11..16); node 10 deduplicated; node 30 (`focus_stop:
         // false`) and node 40 (hidden span) excluded.
-        assert_eq!(visible_link_stops(&view.state()), vec![10, 15, 20]);
+        assert_eq!(link_stops(&view), vec![10, 15, 20]);
         assert!(is_visible_link_stop(&view.state(), 10));
         assert!(is_visible_link_stop(&view.state(), 15));
         assert!(is_visible_link_stop(&view.state(), 20));
@@ -13469,7 +13460,7 @@ mod tests {
             },
         ];
         let trunc_view = mount(trunc, 140.0);
-        assert_eq!(visible_link_stops(&trunc_view.state()), vec![101]);
+        assert_eq!(link_stops(&trunc_view), vec![101]);
         assert!(is_visible_link_stop(&trunc_view.state(), 101));
         assert!(!is_visible_link_stop(&trunc_view.state(), 102));
 
@@ -13505,7 +13496,7 @@ mod tests {
             },
         ];
         let middle_view = mount(middle, 130.0);
-        assert_eq!(visible_link_stops(&middle_view.state()), vec![201, 203]);
+        assert_eq!(link_stops(&middle_view), vec![201, 203]);
         assert!(!is_visible_link_stop(&middle_view.state(), 202));
     }
 
