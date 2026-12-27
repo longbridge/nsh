@@ -13,7 +13,8 @@
 //! The runtime is installed into the core ([`nsh_core::gpu::web::install`])
 //! the first time the app makes a renderer source, so an app without GPU
 //! renderers links none of this. Browsers without WebGPU keep the views'
-//! own background and children and say so once.
+//! own background and children. Log the device failure once per page and
+//! report it once to each renderer, even one mounted later.
 
 use std::{
     cell::{Cell, RefCell},
@@ -26,7 +27,7 @@ use nsh_core::{
     animation::AnimatedPropValue,
     gpu::{
         GpuSource,
-        web::{EventSink, WebGpuViews},
+        web::{ErrorSink, EventSink, WebGpuViews},
     },
     time::Instant,
 };
@@ -42,6 +43,7 @@ struct Runtime {
     views: RefCell<HashMap<NodeId, View>>,
     gpu: RefCell<Device>,
     sink: RefCell<Option<EventSink>>,
+    error_sink: RefCell<Option<ErrorSink>>,
     /// Views a [`GpuWaker`] woke since the last frame, with the generation
     /// of the renderer that woke them.
     woken: RefCell<Vec<(NodeId, u64)>>,
@@ -61,7 +63,15 @@ enum Device {
     Unavailable,
 }
 
+/// Changes that need the WebGPU backend once its device is ready.
+enum Update {
+    Attach(NodeId),
+    Resize(NodeId),
+    Frame,
+}
+
 struct Gpu {
+    update: fn(&'static Runtime, Update),
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -70,6 +80,8 @@ struct Gpu {
 
 struct View {
     renderer: Option<Box<dyn GpuRenderer>>,
+    /// A permanent setup error was already reported for this renderer.
+    failed: bool,
     generation: u64,
     prepared: bool,
     surface: Option<wgpu::Surface<'static>>,
@@ -94,6 +106,7 @@ thread_local! {
         views: RefCell::default(),
         gpu: RefCell::new(Device::Unrequested),
         sink: RefCell::default(),
+        error_sink: RefCell::default(),
         woken: RefCell::default(),
         frame_requested: Cell::new(false),
         on_frame: RefCell::default(),
@@ -115,6 +128,28 @@ fn canvas(id: NodeId) -> Option<web_sys::HtmlCanvasElement> {
     map.get(&(id as f64).into()).dyn_into().ok()
 }
 
+/// The page calls this gate when it gives the first GPU view its canvas.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_feature_gpu() {
+    RUNTIME.with(|rt| rt.request_device());
+}
+
+const NO_WEBGPU: &str = "this browser has no WebGPU (navigator.gpu)";
+const NO_DEVICE: &str = "No GPU device is available";
+
+/// The page can rule out WebGPU without downloading the drawing backend.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_gpu_unavailable() {
+    RUNTIME.with(|rt| rt.unavailable(NO_WEBGPU));
+}
+
+/// Only the renderers waiting for this download failed. A new renderer
+/// can try again, so leave the device unrequested.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_gpu_load_failed() {
+    RUNTIME.with(|rt| rt.fail_views("Could not load the WebGPU module"));
+}
+
 impl Runtime {
     /// Requests the device once, for the first view.
     fn request_device(&'static self) {
@@ -126,14 +161,10 @@ impl Runtime {
             *gpu = Device::Pending;
         }
         wasm_bindgen_futures::spawn_local(async move {
-            let ready = open().await;
-            *self.gpu.borrow_mut() = match ready {
-                Ok(gpu) => Device::Ready(Arc::new(gpu)),
-                Err(why) => {
-                    log::warn!("GPU views draw nothing on this page: {why}");
-                    Device::Unavailable
-                }
-            };
+            match open().await {
+                Ok(gpu) => *self.gpu.borrow_mut() = Device::Ready(Arc::new(gpu)),
+                Err(why) => return self.unavailable(&why),
+            }
             let ids: Vec<NodeId> = self.views.borrow().keys().copied().collect();
             for id in ids {
                 self.attach(id);
@@ -149,17 +180,73 @@ impl Runtime {
         }
     }
 
+    /// Registration, props, size and visibility stay live while the side
+    /// module loads. The device's first frame uses that current state.
+    fn update(&'static self, change: Update) {
+        if let Some(gpu) = self.ready() {
+            (gpu.update)(self, change);
+        }
+    }
+
+    fn draw(&'static self, change: Update) {
+        match change {
+            Update::Attach(id) => self.attach(id),
+            Update::Resize(id) => {
+                self.attach(id);
+                self.render_now(id);
+            }
+            Update::Frame => {}
+        }
+        self.request_frame();
+    }
+
+    fn unavailable(&'static self, why: &str) {
+        log::warn!("GPU views draw nothing on this page: {why}");
+        *self.gpu.borrow_mut() = Device::Unavailable;
+        self.fail_views(NO_DEVICE);
+    }
+
+    fn fail_views(&'static self, message: &'static str) {
+        for (&id, view) in self.views.borrow_mut().iter_mut() {
+            if !view.failed {
+                self.fail(id, view, message);
+            }
+        }
+    }
+
+    /// Mounting may still hold the engine. Deliver after this turn, and
+    /// only to the renderer that failed: a handler can replace other views.
+    fn fail(&'static self, id: NodeId, view: &mut View, message: &'static str) {
+        view.failed = true;
+        let generation = view.generation;
+        wasm_bindgen_futures::spawn_local(async move {
+            let current = self
+                .views
+                .borrow()
+                .get(&id)
+                .is_some_and(|v| v.generation == generation);
+            if current && let Some(sink) = &*self.error_sink.borrow() {
+                sink(id, message.into());
+            }
+        });
+    }
+
     /// Prepares view `id`'s renderer and makes its surface, once the device
     /// is ready and the page made its canvas.
     fn attach(&'static self, id: NodeId) {
-        let Some(gpu) = self.ready() else { return };
         let mut views = self.views.borrow_mut();
         let Some(view) = views.get_mut(&id) else {
             return;
         };
-        if !view.prepared
-            && let Some(renderer) = view.renderer.as_mut()
-        {
+        if view.failed {
+            return;
+        }
+        let Some(renderer) = view.renderer.as_mut() else {
+            self.fail(id, view, "Could not create the GPU renderer");
+            return;
+        };
+        let Some(gpu) = self.ready() else { return };
+        if !view.prepared {
             let generation = view.generation;
             let waker = GpuWaker::new(move || wake(id, generation));
             let cx = GpuContext::new(&gpu.device, &gpu.queue)
@@ -179,7 +266,11 @@ impl Runtime {
                     view.surface = Some(surface);
                     view.configured = false;
                 }
-                Err(e) => log::warn!("GPU view {id}: no WebGPU context on its canvas ({e})"),
+                Err(e) => {
+                    log::warn!("GPU view {id}: no WebGPU context on the canvas ({e})");
+                    self.fail(id, view, "Could not create a WebGPU context on the canvas");
+                    return;
+                }
             }
         }
         if let Some(surface) = &view.surface
@@ -191,6 +282,7 @@ impl Runtime {
             let Some(mut config) =
                 surface.get_default_config(&gpu.adapter, view.size.0, view.size.1)
             else {
+                self.fail(id, view, "No compatible WebGPU canvas configuration");
                 return;
             };
             // The canvas's preferred format comes first; the frame is 8-bit
@@ -328,7 +420,7 @@ impl Runtime {
 /// and limits.
 async fn open() -> Result<Gpu, String> {
     if !wgpu::util::is_browser_webgpu_supported().await {
-        return Err("this browser has no WebGPU (navigator.gpu)".into());
+        return Err(NO_WEBGPU.into());
     }
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::BROWSER_WEBGPU,
@@ -354,6 +446,8 @@ async fn open() -> Result<Gpu, String> {
         log::warn!("GPU views: {e}");
     }));
     Ok(Gpu {
+        // Keep the drawing path behind the gate even with LTO.
+        update: std::hint::black_box(Runtime::draw as fn(&'static Runtime, Update)),
         instance,
         adapter,
         device,
@@ -434,6 +528,7 @@ impl WebGpuViews for Runtime {
             let mut views = this.views.borrow_mut();
             let view = views.entry(id).or_insert_with(|| View {
                 renderer: None,
+                failed: false,
                 generation,
                 prepared: false,
                 surface: None,
@@ -446,14 +541,18 @@ impl WebGpuViews for Runtime {
                 made: Instant::now(),
             });
             view.renderer = renderer;
+            view.failed = false;
             view.generation = generation;
             view.prepared = false;
             view.made = Instant::now();
             view.dirty = true;
+            // A failed device will never reach the drawing backend again.
+            if matches!(*this.gpu.borrow(), Device::Unavailable) {
+                this.fail(id, view, NO_DEVICE);
+                return;
+            }
         }
-        this.request_device();
-        this.attach(id);
-        this.request_frame();
+        this.update(Update::Attach(id));
     }
 
     fn set_props(&self, id: NodeId, props: &[(Arc<str>, Option<JsonValue>)]) {
@@ -468,7 +567,7 @@ impl WebGpuViews for Runtime {
         } else {
             return;
         }
-        this.request_frame();
+        this.update(Update::Frame);
     }
 
     fn set_animated(&self, id: NodeId, name: &str, value: AnimatedPropValue) {
@@ -488,7 +587,7 @@ impl WebGpuViews for Runtime {
         } else {
             return;
         }
-        this.request_frame();
+        this.update(Update::Frame);
     }
 
     fn set_size(&self, id: NodeId, width: u32, height: u32, scale: f32) {
@@ -503,9 +602,7 @@ impl WebGpuViews for Runtime {
         } else {
             return;
         }
-        this.attach(id);
-        this.render_now(id);
-        this.request_frame();
+        this.update(Update::Resize(id));
     }
 
     fn set_hidden(&self, id: NodeId, hidden: bool) {
@@ -514,11 +611,15 @@ impl WebGpuViews for Runtime {
             view.hidden = hidden;
         }
         if !hidden {
-            this.request_frame();
+            this.update(Update::Frame);
         }
     }
 
     fn set_event_sink(&self, sink: EventSink) {
         *self.sink.borrow_mut() = Some(sink);
+    }
+
+    fn set_error_sink(&self, sink: ErrorSink) {
+        *self.error_sink.borrow_mut() = Some(sink);
     }
 }

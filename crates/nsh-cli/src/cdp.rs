@@ -132,14 +132,7 @@ pub(crate) struct Browser {
 impl Browser {
     /// Starts `exe` headless on a fresh profile and connects to it.
     pub(crate) fn launch(exe: &Path) -> Result<Browser, String> {
-        let profile = std::env::temp_dir().join(format!(
-            "nsh-test-browser-{}-{}",
-            std::process::id(),
-            NEXT_PROFILE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&profile);
-        std::fs::create_dir_all(&profile)
-            .map_err(|e| format!("cannot make {}: {e}", profile.display()))?;
+        let profile = crate::temp::dir("test-browser").map_err(|e| e.to_string())?;
         let mut command = Command::new(exe);
         command
             .arg("--headless")
@@ -365,9 +358,6 @@ impl Drop for Browser {
         self.close();
     }
 }
-
-/// The profiles started so far: each browser gets one of its own.
-static NEXT_PROFILE: AtomicU64 = AtomicU64::new(0);
 
 /// A page of the browser, in a browser context of its own: closing it
 /// (or dropping it) removes the context and what the page kept.

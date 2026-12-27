@@ -323,8 +323,9 @@
   `EngineContext::default().with(MyLink { .. })`, at most one value per type, `Send + Sync`. The set's Rust code
   reads the context of the engine running it with `engine_context::<MyLink>()` (`Option<Arc<MyLink>>`): plain
   functions in the call, `cx` functions as ops, `async` ones in their task, after awaits too, and components. The
-  engine makes its context its thread's for its whole run (`EngineContext::enter`, as its clock); work sent to other
-  threads (`background`) reads it first and moves the value there. The engine's `host_modules` tests and the GPUI
+  engine makes its context its thread's for its whole run (`EngineContext::enter`, as its clock), and
+  `blocking` takes it to the thread its work runs on; work on other threads (`background`, or one the app starts)
+  reads it first and moves the value there. The engine's `host_modules` tests and the GPUI
   backend's window tests run two engines reading their own.
 - **The host's own picker** (`nsh_core::picker::PickerBackend`): an embedding app that has a picker of its own answers
   the apps' `Picker.pickImages` with it: `EngineConfig::picker` (GPUI: `AppView::set_picker`, from the next load) gets

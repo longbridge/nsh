@@ -457,7 +457,7 @@ final class Native {
      * Press event {@code kind} ({@code onPress}, {@code onLongPress}, {@code onPressDown},
      * {@code onPressUp}) of node {@code id}: the touch at ({@code x}, {@code y}) in the pressed
      * view and at ({@code pageX}, {@code pageY}) in its root view (dp); {@code modifiers} as
-     * {@link #mouse}'s; {@code clicks}: the click count.
+     * {@link #mouse}'s; {@code clicks}: the click count, 0 without a touch.
      */
     static native void press(long handle, int id, int kind, float x, float y, float pageX, float pageY,
             int modifiers, int clicks);

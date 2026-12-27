@@ -121,6 +121,19 @@ pub(crate) fn read(
         .collect()
 }
 
+/// Fails unless `id`, the identifier of the extension at `at`, has only the
+/// characters of one (Apple's letters, digits, `-` and `.`, and the `_` macOS
+/// takes): the name of its entitlements file is made from it.
+fn check_identifier(at: &str, id: &str) -> anyhow::Result<()> {
+    if id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return Ok(());
+    }
+    bail!("{at}: its identifier {id:?} may have only letters, digits, `-`, `.` and `_`")
+}
+
 /// An extension copied into a package, to sign.
 #[derive(Debug)]
 pub(crate) struct Embedded {
@@ -204,6 +217,7 @@ pub(crate) fn embed(
         {
             bail!("{at}: its identifier {id} does not start with the app's, `{app_id}.`");
         }
+        check_identifier(&at, &id)?;
         let executable = extension_info
             .get("CFBundleExecutable")
             .and_then(plist::Value::as_string)
@@ -308,6 +322,7 @@ pub(crate) fn embed_macos(
         {
             bail!("{at}: its identifier {id} does not start with the app's, `{app_id}.`");
         }
+        check_identifier(&at, &id)?;
         let executable = extension_info
             .get("CFBundleExecutable")
             .and_then(plist::Value::as_string)
@@ -975,6 +990,27 @@ mod tests {
             fs::remove_dir_all(&bundle).unwrap();
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_extensions_identifier_is_no_path() {
+        for id in ["com.example.app.Widget", "com.example.app.share_2-b"] {
+            check_identifier("at", id).unwrap();
+        }
+        for id in [
+            "com.example.app.x/../../../tmp/file",
+            "com.example.app.x\\..\\file",
+            "com.example.app.a b",
+            "com.example.app.x\n",
+        ] {
+            let error = check_identifier("nsh.json macos.extensions[0].path", id)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("nsh.json macos.extensions[0].path: its identifier "),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

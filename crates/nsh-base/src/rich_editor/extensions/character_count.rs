@@ -446,6 +446,26 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_trimmed_inside_an_emoji_keeps_what_fits() {
+        let state = state_with("", limited(2));
+        let schema = state.schema().clone();
+        let block = |text: &str| {
+            let text = Fragment::from(vec![schema.text(text, vec![])]);
+            schema.node("paragraph", None, text, vec![]).unwrap()
+        };
+        let slice = Slice::new(Fragment::from(vec![block("a"), block("😀")]), 1, 1);
+        let slice = state
+            .plugins()
+            .iter()
+            .fold(slice, |s, p| p.transform_pasted(&state, s));
+        let mut tr = state.tr();
+        tr.replace_selection(slice);
+        let state = state.apply(tr).unwrap();
+        assert_eq!(state.doc().text_content(), "a");
+        assert!(state.doc().check().is_ok());
+    }
+
+    #[test]
     fn a_paste_over_the_whole_document_is_kept() {
         let state = state_with("hello", limited(4000));
         let mut tr = state.tr();

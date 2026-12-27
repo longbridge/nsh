@@ -470,8 +470,8 @@ impl<M: TextEngine> Core<M> {
         }
         // Only colors or hidden runs changed, and the platform draws them
         // from the text: its typesetting, measurements and final layout all
-        // stand; the new text is mounted with the layout drawn (a fitted
-        // text has a layout of its own text, made again).
+        // stand; the new text is mounted with the layout drawn (a text
+        // shrunk to fit has a layout of its own text, made again).
         if !inserted
             && cx.alignments == alignments
             && cx.options == options

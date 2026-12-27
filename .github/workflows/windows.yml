@@ -103,8 +103,9 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
           targets: x86_64-pc-windows-gnullvm
 
@@ -189,6 +190,7 @@ jobs:
           for file in context-menu hover keymap-defaults navigation storage; do
             run "examples/gallery/tests/$file.test.tsx"
           done
+          run crates/nsh-platform-windows/tests/host-input/Launch.test.tsx
 
       # The steps below build NSH's crates twice more. A pull request that
       # changes the lockfile also builds dependencies next to the ones it

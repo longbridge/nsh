@@ -138,7 +138,7 @@ interface ViewabilityConfig {
 | `wheelLineHeight` | `number` | `0` | 鼠标滚轮每行滚动多少点；0 为平台默认（桌面平台）。 |
 | `pagingEnabled` | `boolean` | `false` | 按视口长度的整数倍停靠。 |
 | `snapToInterval` | `number` | `0` | 按该长度的整数倍停靠（0：关闭）。 |
-| `snapToOffsets` | `number[]` | | 停靠在这些偏移位置。 |
+| `snapToOffsets` | `number[]` | | 停靠在这些偏移位置。快速滑动越过最后一个或第一个时，会一直滑到内容的那一端（Web 除外）。 |
 | `snapToAlignment` | `"start" \| "center" \| "end"` | `"start"` | 使用 `snapToInterval` 时条目的哪个位置与视口对齐。 |
 | `disableIntervalMomentum` | `boolean` | `false` | 一次快速滑动最多移动一个停靠点。 |
 | `decelerationRate` | `"normal" \| "fast" \| number` | 平台默认 | 快速滑动的减速快慢（`0.998` / `0.99`，或每毫秒保留的速度比例）。 |

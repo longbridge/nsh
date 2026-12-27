@@ -1,8 +1,8 @@
 // The smoke set a pull request runs on a real platform (`nsh test --target
 // macos|web`, `.github/workflows/macos.yml`, `rust-app.yml`): typing, the
-// focus a press gives, the keymap's shortcuts. Each case is a regression a
-// platform once had while headless runs passed. Keep it small: it runs on
-// every pull request that touches a platform.
+// focus a press gives, the keymap's shortcuts, inputs under an effect. Each
+// case is a regression a platform once had while headless runs passed. Keep it
+// small: it runs on every pull request that touches a platform.
 import { expect, open, test } from "nsh/test";
 
 const desktop = { platform: "macos", width: 500, height: 220 } as const;
@@ -32,4 +32,36 @@ test("a press outside the input takes the keys from it", async () => {
   await app.keyboard.press("k");
   await app.waitFor("text:/shortcut: 1/");
   expect(app.value("id:field")).toBe("a");
+});
+
+const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((byte, i) => byte === b[i]);
+
+test("an effect shows what is typed in its inputs", async () => {
+  const app = await open("./fixtures/smoke-effect-input.tsx", { ...desktop, height: 260 });
+  // A page's effects draw no form fields.
+  if (app.count("id:web")) return;
+  // Headless nothing is drawn, and a screenshot rejects.
+  let before = await app.screenshot().catch((error) => {
+    if (String(error).includes("needs a real platform")) return null;
+    throw error;
+  });
+  if (!before) return;
+  const shows = async (step: string) => {
+    const typed = await app.screenshot();
+    expect({ step, changed: !same(typed, before!) }).toEqual({ step, changed: true });
+    // The picture taken again once the platform drew everything is the same.
+    await app.keyboard.press("mod+j");
+    expect({ step, complete: same(typed, await app.screenshot()) }).toEqual({ step, complete: true });
+    before = typed;
+  };
+  await app.type("id:line", "Ada");
+  await shows("a line typed");
+  await app.keyboard.press("mod+a");
+  await shows("the line selected");
+  await app.type("id:area", "one");
+  await shows("a paragraph typed");
+  for (const n of [1, 2]) {
+    await app.keyboard.press("mod+k");
+    await shows(`a paragraph the app added: ${n}`);
+  }
 });

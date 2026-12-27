@@ -234,11 +234,13 @@ impl Branch {
             }
         }
         let overflow = event_count.saturating_sub(options.depth);
+        // Every state keeps its own copy: no room to grow.
+        old_items.reserve_exact(new_items.len());
+        old_items.extend(new_items);
         if overflow > DEPTH_OVERFLOW {
-            old_items = cut_off_events(&old_items, overflow);
+            cut_off_events(&mut old_items, overflow);
             event_count -= overflow;
         }
-        old_items.extend(new_items);
         Branch {
             items: old_items,
             event_count,
@@ -382,19 +384,12 @@ impl Branch {
     }
 }
 
-// The items from the `n`th event on.
-fn cut_off_events(items: &[Arc<Item>], mut n: usize) -> Vec<Arc<Item>> {
-    let mut cut = 0;
-    for (i, item) in items.iter().enumerate() {
-        if item.selection.is_some() {
-            if n == 0 {
-                cut = i;
-                break;
-            }
-            n -= 1;
-        }
-    }
-    items[cut..].to_vec()
+// Drops the first `n` events: the items before the event after them, or all
+// of them when there is none.
+fn cut_off_events(items: &mut Vec<Arc<Item>>, n: usize) {
+    let mut starts = (0..items.len()).filter(|&i| items[i].selection.is_some());
+    let cut = starts.nth(n).unwrap_or(items.len());
+    items.drain(..cut);
 }
 
 /// The history plugin's state: the done and undone branches and what
@@ -716,10 +711,35 @@ mod tests {
     }
 
     fn new_state() -> EditorState {
-        let schema = starter::schema();
-        let config =
-            EditorStateConfig::new(schema).plugins(vec![history(HistoryOptions::default())]);
+        state_with_depth(HistoryOptions::default().depth)
+    }
+
+    fn state_with_depth(depth: usize) -> EditorState {
+        let options = HistoryOptions {
+            depth,
+            ..Default::default()
+        };
+        let config = EditorStateConfig::new(starter::schema()).plugins(vec![history(options)]);
         EditorState::create(config).unwrap()
+    }
+
+    // Types `count` letters, each far enough from the last to be an event:
+    // the states from `state` on.
+    fn type_events(state: &EditorState, count: usize) -> Vec<EditorState> {
+        let mut states = vec![state.clone()];
+        for i in 0..count {
+            let letter = char::from(b'a' + (i % 26) as u8).to_string();
+            let next = type_at(&states[i], &letter, 1000 * (i as u64 + 1));
+            states.push(next);
+        }
+        states
+    }
+
+    // How many events the items of the done branch hold.
+    fn done_events(state: &EditorState) -> usize {
+        let history = history_state(state).unwrap();
+        let items = &history.done.items;
+        items.iter().filter(|item| item.selection.is_some()).count()
     }
 
     #[test]
@@ -767,5 +787,54 @@ mod tests {
         let undone = run(&remote, undo);
         assert_eq!(undone.doc().text_content(), "X");
         let _ = TextSelection::create(undone.doc(), 1, None);
+    }
+
+    #[test]
+    fn pruning_drops_the_events_it_no_longer_counts() {
+        for depth in [0, 1, 2, 100] {
+            let states = type_events(&state_with_depth(depth), depth + 2 * DEPTH_OVERFLOW + 5);
+            let mut pruned = false;
+            for pair in states.windows(2) {
+                pruned |= undo_depth(&pair[1]) < undo_depth(&pair[0]);
+                assert_eq!(done_events(&pair[1]), undo_depth(&pair[1]), "depth {depth}");
+                assert!(undo_depth(&pair[1]) <= depth + DEPTH_OVERFLOW);
+            }
+            assert!(pruned, "depth {depth} is never pruned");
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_work_after_pruning() {
+        for depth in [1, 2, 100] {
+            // The last event is the one that prunes.
+            let states = type_events(&state_with_depth(depth), depth + DEPTH_OVERFLOW + 1);
+            let last = states.len() - 1;
+            let mut state = states[last].clone();
+            assert_eq!(undo_depth(&state), depth);
+            for i in 1..=depth {
+                state = run(&state, undo);
+                assert!(state.doc().eq(states[last - i].doc()));
+            }
+            assert_eq!((undo_depth(&state), redo_depth(&state)), (0, depth));
+            assert!(!undo(&state, None), "the pruned events are gone");
+            for i in (0..depth).rev() {
+                state = run(&state, redo);
+                assert!(state.doc().eq(states[last - i].doc()));
+            }
+            assert_eq!((undo_depth(&state), redo_depth(&state)), (depth, 0));
+        }
+    }
+
+    #[test]
+    fn a_rebase_of_more_steps_than_are_kept_does_not_miscount() {
+        let states = type_events(&state_with_depth(1), DEPTH_OVERFLOW + 2);
+        let state = states.last().unwrap();
+        assert_eq!(undo_depth(state), 1);
+        let mut tr = state.tr();
+        tr.insert_text("X", Some(1), None);
+        tr.set_add_to_history(false);
+        tr.set_meta("rebased", Value::from(2));
+        // Neither step was rebased, so neither can be undone.
+        assert_eq!(undo_depth(&apply(state, tr)), 0);
     }
 }
