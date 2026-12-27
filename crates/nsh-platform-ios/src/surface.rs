@@ -199,8 +199,8 @@ pub(crate) struct RootViewIvars {
     /// guide: from iOS 26 on, once a keyboard has shown
     /// ([`RootView::track_keyboard_guide`]).
     keyboard_guide_tracked: Cell<bool>,
-    /// What moves together with the keyboard
-    /// ([`RootView::mark_keyboard`]), once one has shown.
+    /// What moves together with the keyboard ([`mark_keyboard`]), once one
+    /// has shown.
     keyboard_marker: OnceCell<Retained<UIView>>,
     /// Whether the app is in use where the surface shows, as the
     /// notifications of its window's scene said last (the application's
@@ -1173,33 +1173,13 @@ impl RootView {
                 curve,
                 duration,
                 start,
-                marker: Some(self.mark_keyboard()),
+                marker: Some(mark_keyboard(
+                    self,
+                    &self.ivars().keyboard_marker,
+                    self.mtm(),
+                )),
             },
         );
-    }
-
-    /// Has UIKit move a hidden view as it moves the keyboard, for what makes
-    /// room to take its spring and start from ([`KeyboardMotion::aligned`]).
-    ///
-    /// UIKit posts the keyboard's notification inside the animation that
-    /// moves it, so a view changed here moves on the same spring, from the
-    /// same moment. Outside of one (a keyboard that does not animate) the
-    /// view just moves, and has no animation to read.
-    ///
-    /// [`KeyboardMotion::aligned`]: crate::mount::KeyboardMotion::aligned
-    fn mark_keyboard(&self) -> Retained<UIView> {
-        let marker = self.ivars().keyboard_marker.get_or_init(|| {
-            let marker = UIView::new(self.mtm());
-            marker.setHidden(true);
-            self.addSubview(&marker);
-            marker
-        });
-        // Only the animation of the keyboard's last change is of interest.
-        marker.layer().removeAllAnimations();
-        // Any change will do.
-        let y = if marker.center().y == 0.0 { 1.0 } else { 0.0 };
-        marker.setCenter(CGPoint::new(0.0, y));
-        marker.clone()
     }
 
     /// Reads the docked keyboard from UIKit's layout guide from now on.
@@ -1503,6 +1483,37 @@ impl RootView {
             view.removeFromSuperview();
         }
     }
+}
+
+/// Has UIKit move a hidden view in `root` as it moves the keyboard, for what
+/// makes room to take its spring and start from ([`KeyboardMotion::aligned`]).
+/// `kept` holds the view from the first time on.
+///
+/// UIKit posts the keyboard's notification inside the animation that moves
+/// it, so a view changed here moves on the same spring, from the same moment.
+/// Outside of one (a keyboard that does not animate) the view just moves, and
+/// has no animation to read.
+///
+/// [`KeyboardMotion::aligned`]: crate::mount::KeyboardMotion::aligned
+fn mark_keyboard(
+    root: &UIView,
+    kept: &OnceCell<Retained<UIView>>,
+    mtm: MainThreadMarker,
+) -> Retained<UIView> {
+    let marker = kept.get_or_init(|| {
+        let marker = UIView::new(mtm);
+        marker.setHidden(true);
+        marker
+    });
+    // Not there yet, or removed with the views of the app before.
+    if marker.superview().is_none() {
+        root.addSubview(marker);
+    }
+    // Only the animation of the keyboard's last change is of interest.
+    marker.layer().removeAllAnimations();
+    // Any change will do.
+    marker.setCenter(CGPoint::new(0.0, 1.0 - marker.center().y));
+    marker.clone()
 }
 
 /// The navigation bar's heights, measured on the main thread when the engine
@@ -2237,6 +2248,22 @@ mod tests {
                 .inset(),
             192.0
         );
+    }
+
+    /// A surface that loads another app removes the views it showed, the
+    /// marker too. Out of the tree the marker would lose its animation before
+    /// the app's batch comes to read it.
+    #[test]
+    fn the_keyboards_marker_is_back_for_the_next_app() {
+        // SAFETY: the views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (root, kept) = (UIView::new(mtm), OnceCell::new());
+        for _ in 0..2 {
+            let marker = mark_keyboard(&root, &kept, mtm);
+            assert_eq!(marker.superview().as_deref(), Some(&*root));
+            assert_eq!(root.subviews().len(), 1);
+            marker.removeFromSuperview();
+        }
     }
 
     #[test]

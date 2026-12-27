@@ -403,9 +403,9 @@ pub(crate) struct KeyboardMotion {
     /// When the keyboard's notification came (`CACurrentMediaTime`).
     pub(crate) start: f64,
     /// A view UIKit moves together with the keyboard
-    /// ([`crate::surface::RootView::mark_keyboard`]). From iOS 26 on the
-    /// curve no longer says how the keyboard moves: UIKit still answers 7
-    /// with the spring of earlier versions.
+    /// ([`crate::surface::mark_keyboard`]). From iOS 26 on the curve no longer
+    /// says how the keyboard moves: UIKit still answers 7 with the spring of
+    /// earlier versions.
     pub(crate) marker: Option<Retained<UIView>>,
 }
 
