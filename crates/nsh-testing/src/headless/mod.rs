@@ -1694,7 +1694,20 @@ impl Headless {
         for modal in self.screen.take_presented() {
             self.send(modal, EventKind::Show, EventPayload::None);
         }
-        for answer in self.screen.take_clipboard_answers() {
+        for (id, has_only) in self.screen.take_clipboard_reads() {
+            let text = self.screen.clipboard().map(str::to_owned);
+            let mut fields = vec![
+                ("id", PayloadValue::Number(f64::from(id))),
+                ("has", PayloadValue::Bool(text.is_some())),
+            ];
+            if let Some(text) = text.filter(|_| !has_only) {
+                fields.push(("text", PayloadValue::Str(text)));
+            }
+            control.dispatch_event(ROOT_ID, EventKind::Clipboard, EventPayload::Map(fields));
+        }
+        for (id, has_only) in self.screen.take_clipboard_image_reads() {
+            let image = self.screen.clipboard_image();
+            let answer = nsh_core::platform::clipboard::kept_image_answer(id, image, has_only);
             control.dispatch_event(ROOT_ID, EventKind::Clipboard, answer);
         }
         for id in self.screen.take_image_infos() {
