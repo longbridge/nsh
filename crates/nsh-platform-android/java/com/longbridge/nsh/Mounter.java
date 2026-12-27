@@ -5970,6 +5970,11 @@ final class Mounter {
         return panActivations.get(id);
     }
 
+    /** Whether any view has a `panActivation`. */
+    boolean hasPanActivations() {
+        return panActivations.size() > 0;
+    }
+
     /** The pan gate of {@code v} activated: the scroll views around it stop taking the touches. */
     void gateBlock(View v) {
         gateRelease();

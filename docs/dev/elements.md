@@ -534,9 +534,13 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   around (`gateBlocked`) and disallows their
   interception; a scroll view that intercepts first (past its touch slop) wins as before, and one inside a non-edge
   pan that can still move for the drag along the pan's axis (`TouchTracker.innerScrollTakes`) wins too when one quick
-  move passes its slop and the pan's offset together: the gate fails. A scroll view inside that the activation
-  blocks also gives up the touch it claimed on the down (`ScrollBox.letGo`), or the gated `Box` could not intercept
-  the drag for its own pan. The gated `Box` takes the
+  move passes its slop and the pan's offset together: the gate fails. An edge pan goes before the scroll views inside:
+  from a finger down at its edge until the gate decides, those that scroll along its axis wait (`ScrollBox.gateWaits`),
+  then scroll the whole drag if it fails, and come to rest if it activates (a page caught turning); a second finger ends
+  the wait. The tracker decides an edge pan also when nothing on the finger's path listens to touches (a drawer with
+  only `onPanStart`); without an edge, such a view's pan is left to `Box.panStarts`, after the scroll views inside. A
+  scroll view inside that the activation blocks also gives up the touch it claimed on the down (`ScrollBox.letGo`), or
+  the gated `Box` could not intercept the drag for its own pan. The gated `Box` takes the
   touches that go down on it, so a scroll view it lies over (a sibling under it) never gets them, and hands a tap
   (no activation, within the touch slop) to the nearest pressable `Box` around it. Web: `nsh.js` defers its
   drag scrolling while the gate is undecided. The activation travels with the touches (`TouchEvent::activated`; the

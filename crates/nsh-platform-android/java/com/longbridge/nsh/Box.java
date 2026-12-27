@@ -324,7 +324,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * its frame is the outer box's, so every touch it would take is the
      * outer box's to take.
      */
-    private boolean contentWrapper;
+    boolean contentWrapper;
     private Path clipPath;
 
     private Path clipPath() {
@@ -2036,6 +2036,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         boolean handled = dispatchTouch(e);
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
             tookDown = handled ? e.getDownTime() : -1;
+        } else if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+            tookDown = -1;
         }
         // Interactive glass follows the touches this view or a view inside it took.
         if (decor.glass != null) decor.glass.touch(e, handled);
@@ -2044,7 +2046,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     /**
      * Whether this view, or a view inside it, took the DOWN of a touch: the views on the touch's path, which a
-     * scroll view around asks about to find the pan the touch went to.
+     * scroll view around asks about to find the pan the touch went to. Not once a view around took the touch over.
      *
      * @param downTime the down time of the touch
      * @return whether the touch's DOWN went to this view or into it
