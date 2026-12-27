@@ -120,6 +120,19 @@ pub(crate) fn sink_composition(payload: &EventPayload) -> Option<(bool, &str, Op
     Some((composing?, text.unwrap_or(""), start))
 }
 
+/// Where a composition that starts puts its text in the text the input
+/// holds without it (UTF-16), from a platform that reports the two apart
+/// (GTK, RichEdit, GPUI).
+pub(crate) fn composed_at(payload: &EventPayload) -> Option<usize> {
+    let EventPayload::Map(fields) = payload else {
+        return None;
+    };
+    fields.iter().find_map(|(key, value)| match (*key, value) {
+        ("at", PayloadValue::Number(n)) if *n >= 0.0 => Some(*n as usize),
+        _ => None,
+    })
+}
+
 /// What a change of the sink's text does at the editor's caret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SinkEdit {

@@ -109,6 +109,19 @@ impl Editor {
         }
     }
 
+    /// Where the selection starts, in UTF-16.
+    fn selection_start(&self) -> u32 {
+        let start = self.selection().0.max(0);
+        match self {
+            Editor::Line(t) => char_to_utf16(&t.text(), start as usize),
+            Editor::Area { view, .. } => {
+                let b = view.buffer();
+                let before = b.text(&b.start_iter(), &b.iter_at_offset(start), false);
+                before.encode_utf16().count() as u32
+            }
+        }
+    }
+
     /// The caret's bounds in `target`'s coordinates (`onCaretMove`'s
     /// `bounds`): where the editor draws it, its scrolling applied.
     fn caret_bounds(&self, target: &gtk::Widget) -> Option<Bounds<Points>> {
@@ -553,12 +566,13 @@ impl Ctx {
         if input.composition.borrow().as_deref() == Some(text) {
             return;
         }
+        let starts = input.composition.borrow().is_none();
         *input.composition.borrow_mut() = Some(text.to_owned());
         input.set_composing(true);
         // What the input method committed before it composes on (a Korean
         // syllable, then the next) is reported first.
         self.flush_change();
-        self.send_composition(true, text);
+        self.send_composition(true, text, starts);
     }
 
     /// Cancels an active input-method composition, returning whether one was
@@ -598,7 +612,7 @@ impl Ctx {
                 return;
             }
             c.flush_change();
-            c.send_composition(false, "");
+            c.send_composition(false, "", false);
             let held = input.held.borrow_mut().take();
             if let Some((text, count)) = held {
                 value(&view, &text, count);
@@ -606,12 +620,19 @@ impl Ctx {
         });
     }
 
-    fn send_composition(&self, composing: bool, text: &str) {
+    /// One that `starts` says where in the text it does: the rich editor's
+    /// sink can still hold an older text than it set.
+    fn send_composition(&self, composing: bool, text: &str, starts: bool) {
         self.send(EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
+            let mut fields = vec![
                 ("composing", PayloadValue::Bool(composing)),
                 ("text", PayloadValue::Str(text.to_owned())),
-            ])
+            ];
+            if starts && let Some(input) = self.input.upgrade() {
+                let at = input.editor.borrow().selection_start();
+                fields.push(("at", PayloadValue::Number(f64::from(at))));
+            }
+            EventPayload::Map(fields)
         });
     }
 

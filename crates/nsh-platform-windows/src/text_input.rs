@@ -3610,10 +3610,16 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
         let id = view.id();
         surface.control(|c| c.input_composing(id, shown));
         send(surface, view, EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
+            let mut fields = vec![
                 ("composing", PayloadValue::Bool(now.is_some())),
                 ("text", PayloadValue::Str(now.unwrap_or_default())),
-            ])
+            ];
+            // Where in the text reported without it (`report_text`): the
+            // rich editor's sink can still hold an older one than it set.
+            if let Some((before, _)) = input.composing.get() {
+                fields.push(("at", PayloadValue::Number(f64::from(before))));
+            }
+            EventPayload::Map(fields)
         });
     }
 }
@@ -6086,6 +6092,15 @@ mod tests {
         ])
     }
 
+    /// `text` composed `at` this place of the text reported without it.
+    fn composed_payload(text: &str, at: u32) -> EventPayload {
+        let EventPayload::Map(mut fields) = composition_payload(true, text) else {
+            unreachable!()
+        };
+        fields.push(("at", PayloadValue::Number(f64::from(at))));
+        EventPayload::Map(fields)
+    }
+
     #[test]
     fn an_input_asks_richedit_for_notes_while_composing() {
         let surface = Surface::new(Default::default());
@@ -6137,11 +6152,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "n")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("n", 0))]
         );
         assert_eq!(input.count.get(), 0);
 
@@ -6149,11 +6160,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "ni")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("ni", 0))]
         );
         assert_eq!(input.count.get(), 0);
 
@@ -6191,11 +6198,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "n")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("n", 1))]
         );
         assert_eq!(input.count.get(), 1);
 
@@ -6228,11 +6231,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "x")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("x", 2))]
         );
 
         input.send(EM_SETSEL, 2, 3);
@@ -6329,11 +6328,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "n")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("n", 1))]
         );
 
         // One coalesced batch: commit "你", end the first composition, start
@@ -6362,11 +6357,7 @@ mod tests {
                     EventKind::CompositionChange,
                     composition_payload(false, "")
                 ),
-                (
-                    id,
-                    EventKind::CompositionChange,
-                    composition_payload(true, "h")
-                ),
+                (id, EventKind::CompositionChange, composed_payload("h", 2)),
             ]
         );
 
@@ -11910,7 +11901,7 @@ mod tests {
                 Some(&(
                     id,
                     EventKind::CompositionChange,
-                    composition_payload(true, "nihao"),
+                    composed_payload("nihao", 0),
                 )),
                 "multiline={multiline}"
             );
@@ -12210,11 +12201,7 @@ mod tests {
                     EventKind::CompositionChange,
                     composition_payload(false, ""),
                 ),
-                (
-                    id,
-                    EventKind::CompositionChange,
-                    composition_payload(true, "h"),
-                ),
+                (id, EventKind::CompositionChange, composed_payload("h", 2)),
             ]
         );
 

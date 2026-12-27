@@ -1139,3 +1139,91 @@ fn screen_readers_read_the_text_once_the_composition_ends() {
         assert_eq!(read(&app), "Tesla now", "{os:?}");
     }
 }
+
+/// A composition starts at `at` (UTF-16) of the text the platform's input
+/// holds, as GTK and RichEdit report it.
+fn compose_at(app: &mut Headless, text: &str, at: u32) {
+    for id in 1..4096 {
+        let fields = vec![
+            ("composing", PayloadValue::Bool(true)),
+            ("text", PayloadValue::Str(text.to_owned())),
+            ("at", PayloadValue::Number(f64::from(at))),
+        ];
+        let control = app.engine().control();
+        control.dispatch_event(id, EventKind::CompositionChange, EventPayload::Map(fields));
+    }
+    app.settle();
+}
+
+/// The app was busy as the caret moved: the platform composes on in the text
+/// the move emptied its input of, and the commit comes with that text.
+#[test]
+fn a_composition_in_the_text_the_input_held_before_goes_in_at_the_caret() {
+    for os in [Os::Linux, Os::Windows] {
+        // Committed, or cancelled first: then the input is empty.
+        for cancelled in [false, true] {
+            let (mut app, editor) = composing_on(os, "");
+            compose_at(&mut app, "ni'hao", 0);
+            commit_at_once(&mut app, "你好", "");
+            reads(&mut app, &editor, "你好");
+            keys(&mut app, &["left"]);
+            see(&mut app, "Sel 2-2");
+            compose_at(&mut app, "shi'jie", 2);
+            reads(&mut app, &editor, "你shi'jie好");
+            let mut held = "你好";
+            if cancelled {
+                compose(&mut app, false, "");
+                reads(&mut app, &editor, "你好");
+                compose_at(&mut app, "shi'jie", 0);
+                reads(&mut app, &editor, "你shi'jie好");
+                held = "";
+            }
+            commit_at_once(&mut app, &format!("{held}世界"), "");
+            reads(&mut app, &editor, "你世界好");
+            see(&mut app, "Sel 4-4");
+            // And what is typed next.
+            sink_text(&mut app, &format!("{held}世界a"));
+            reads(&mut app, &editor, "你世界a好");
+        }
+    }
+}
+
+/// Cancelled there, the platform's input takes the empty value: its caret
+/// at the start and a letter that begins the text before are no move and no
+/// deletion.
+#[test]
+fn a_letter_after_a_composition_cancelled_in_the_text_held_before_is_typed() {
+    for os in [Os::Linux, Os::Windows] {
+        let (mut app, editor) = composing_on(os, "");
+        sink_text(&mut app, "ab");
+        reads(&mut app, &editor, "ab");
+        // Left and back: the input is emptied and the caret after "ab".
+        keys(&mut app, &["left", "right"]);
+        see(&mut app, "Sel 3-3");
+        compose_at(&mut app, "n", 2);
+        reads(&mut app, &editor, "abn");
+        compose(&mut app, false, "");
+        sink_caret(&mut app, 0);
+        reads(&mut app, &editor, "ab");
+        app.wait(Duration::from_millis(80)).unwrap();
+        see(&mut app, "Sel 3-3");
+        sink_text(&mut app, "a");
+        reads(&mut app, &editor, "aba");
+    }
+}
+
+/// The platform took the empty value: a commit that begins as the text
+/// before it is all new.
+#[test]
+fn a_commit_that_begins_as_the_last_one_is_typed_whole() {
+    for os in [Os::Linux, Os::Windows] {
+        let (mut app, editor) = composing_on(os, "");
+        compose_at(&mut app, "ni", 0);
+        commit_at_once(&mut app, "你", "");
+        keys(&mut app, &["enter"]);
+        reads(&mut app, &editor, "你|");
+        compose_at(&mut app, "ni'hao", 0);
+        commit_at_once(&mut app, "你好", "");
+        reads(&mut app, &editor, "你|你好");
+    }
+}

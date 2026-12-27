@@ -3388,7 +3388,8 @@ fn sink(rv: Rv) -> impl IntoElement {
         })
         .on(EventKind::CompositionChange, move |p: &EventPayload| {
             if let Some((composing, text, start)) = crate::sink_text::sink_composition(p) {
-                composition.composition_changed(composing, text, start);
+                let at = crate::sink_text::composed_at(p);
+                composition.composition_changed(composing, text, start, at);
             }
         })
         // With where the edit goes, when the platform says (iOS).

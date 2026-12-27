@@ -404,6 +404,10 @@ struct Composition {
     /// The platform's text as last reported or set. It holds the composed
     /// text or not (`apart`).
     platform: String,
+    /// The value the sink was set to, where the platform composes in a text
+    /// it held before (`start_composition`): it takes the value once the
+    /// composition ends without a commit.
+    set: Option<String>,
     /// The text of the sink after the composition.
     after: String,
     /// The platform reports the composed text apart from the input's text,
@@ -1809,6 +1813,7 @@ impl Rv {
             sink.replacement = None;
             sink.composition.as_mut().and_then(|composition| {
                 composition.platform = text.to_owned();
+                composition.set = None;
                 composition.start = composition.marked_at;
                 composition.ahead = false;
                 composition.waiting = composition.apart;
@@ -2684,7 +2689,13 @@ impl Rv {
     /// An input method's composition started, changed or ended. Its text
     /// goes into the document as it changes ([`Self::compose`]); an end
     /// without a commit takes it out again.
-    pub(crate) fn composition_changed(&self, composing: bool, text: &str, start: Option<usize>) {
+    pub(crate) fn composition_changed(
+        &self,
+        composing: bool,
+        text: &str,
+        start: Option<usize>,
+        at: Option<usize>,
+    ) {
         if let Some(wait) = self.composed.commit_wait.borrow_mut().take() {
             wait.cancel();
         }
@@ -2706,7 +2717,7 @@ impl Rv {
         }
         if composing {
             if !was {
-                self.start_composition(text, start);
+                self.start_composition(text, start, at);
             }
             if let Some(composition) = &mut self.sink.borrow_mut().composition {
                 text.clone_into(&mut composition.composed);
@@ -2753,8 +2764,9 @@ impl Rv {
     }
 
     /// A composition starts in the sink, at `start` (UTF-16) of its text
-    /// where the platform says so (AppKit).
-    fn start_composition(&self, composed: &str, start: Option<usize>) {
+    /// where the platform says so (AppKit), or `at` this place of the text
+    /// it reports apart ([`composed_at`](crate::sink_text::composed_at)).
+    fn start_composition(&self, composed: &str, start: Option<usize>, at: Option<usize>) {
         let state = self.session.state();
         let id = self.composed.next.get();
         self.composed.next.set(id + 1);
@@ -2778,11 +2790,25 @@ impl Rv {
                 sink.caret = None;
             }
         }
+        // The platform composes in a text it held before the value set (the
+        // app was busy as the caret moved): what it commits comes with that
+        // text.
+        let mut set = None;
+        if let Some(at) = at
+            && utf16_len(sink.before_caret()) != at
+            && let Some(old) = sink.emptied.iter().rfind(|old| utf16_len(old) == at)
+        {
+            let old = old.clone();
+            set = Some(std::mem::replace(&mut sink.text, old));
+            sink.caret = None;
+            sink.emptied.clear();
+        }
         let after = sink.text[sink.before_caret().len()..].to_owned();
         sink.composition = Some(Composition {
             id,
             composed: String::new(),
             platform: sink.text.clone(),
+            set,
             after,
             apart: start.is_none() && !matches!(os(), Os::Ios | Os::Android | Os::Web),
             waiting: false,
@@ -2843,6 +2869,13 @@ impl Rv {
                 // platform dropped.
                 sink.text = platform;
                 sink.caret = None;
+            }
+            let set = sink.composition.as_mut().and_then(|c| c.set.take());
+            if let Some(set) = set {
+                let held = std::mem::replace(&mut sink.text, set);
+                sink.caret = None;
+                sink.reported = None;
+                sink.record_emptied(held);
             }
             drop(sink);
             self.refill_sink(astray);
