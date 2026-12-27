@@ -136,7 +136,8 @@ pub(crate) fn lazy(raw: js::Ctx, index: usize, assigned: Option<js::V>) -> js::R
 /// otherwise closed `globalThis`), the accessors stay to be assigned, and the
 /// values replace those that can go. What the app made of a name (its own
 /// property, or none) makes room for the installation, then is put back. One
-/// that is not configurable cannot: the installation's assignment throws.
+/// that is not configurable cannot: the installation's assignment throws, at
+/// every use.
 fn install_lazy(
     cx: &Ctx<'_>,
     group: usize,
@@ -188,10 +189,16 @@ fn install_lazy(
         Ok(())
     };
     let made = make();
-    // What the app made of them, also after an error.
+    let failed = made.is_err();
+    if failed {
+        // Every use reports the error, not only the first.
+        groups.set(groups.get() & !bit);
+        web(raw).standard_globals[first..first + names.len()].fill_with(js::V::undefined);
+    }
+    // What the app made of them; after an error, the accessors too.
     were.into_iter()
         .flatten()
-        .filter(|(_, lazy)| !lazy)
+        .filter(|(_, lazy)| failed || !lazy)
         .map(|(property, _)| property.restore())
         .fold(made, Result::and)
 }
@@ -462,6 +469,53 @@ mod tests {
                     ))
                     .unwrap_or_else(|e| panic!("harden: {harden}, {close} {first}: {e:?}"));
                 }
+            }
+        }
+    }
+
+    /// What the app closed for good refuses the installation: every use says
+    /// so, where a later one gave undefined.
+    #[test]
+    fn a_refused_installation_throws_at_every_use() {
+        for harden in [false, true] {
+            for (setup, uses) in [
+                (
+                    "const { get } = Object.getOwnPropertyDescriptor(globalThis, 'process');
+                     Object.defineProperty(globalThis, 'process', { get: () => get.call(globalThis), set: undefined });
+                     Object.freeze(globalThis);",
+                    ["process", "process.nextTick"],
+                ),
+                (
+                    "Object.defineProperty(globalThis, 'Crypto', { value: 'mine' });
+                     Object.freeze(globalThis);",
+                    ["CryptoKey", "crypto"],
+                ),
+                (
+                    "Object.defineProperty(globalThis, 'Crypto', { value: 'mine', configurable: false });",
+                    ["CryptoKey", "crypto"],
+                ),
+                (
+                    "delete globalThis.Crypto;
+                     Object.preventExtensions(globalThis);",
+                    ["crypto.randomUUID()", "SubtleCrypto"],
+                ),
+            ] {
+                let host = Host::with_options(HostOptions {
+                    harden,
+                    ..HostOptions::default()
+                })
+                .unwrap();
+                host.eval_source(setup).unwrap();
+                for expression in [uses[0], uses[1], uses[0]] {
+                    host.eval_source(&format!(
+                        "let error; try {{ {expression} }} catch (e) {{ error = e; }}
+                         if (!(error instanceof TypeError)) throw Error(String(error));"
+                    ))
+                    .unwrap_or_else(|e| panic!("harden: {harden}, {setup} {expression}: {e:?}"));
+                }
+                // The rest of the VM is as before.
+                host.eval_source("if (new URL('https://nsh.dev').host !== 'nsh.dev') throw Error();")
+                    .unwrap();
             }
         }
     }

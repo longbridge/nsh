@@ -26,12 +26,13 @@ pub(crate) fn install(cx: &Ctx<'_>) -> Result<()> {
         return Err(Error::Exception);
     }
     // SAFETY: the global object takes the owned value.
-    unsafe {
+    let r = unsafe {
         let global = qjs::JS_GetGlobalObject(raw);
-        qjs::JS_SetPropertyStr(raw, global, c"process".as_ptr(), object);
+        let r = qjs::JS_SetPropertyStr(raw, global, c"process".as_ptr(), object);
         qjs::JS_FreeValue(raw, global);
-    }
-    Ok(())
+        r
+    };
+    if r < 0 { Err(Error::Exception) } else { Ok(()) }
 }
 
 /// `process.nextTick(callback, ...args)`: `callback(...args)` as a JS job,
