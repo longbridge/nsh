@@ -6069,6 +6069,8 @@ tap id:read
 expect Typed [red lide]
 tap id:reset
 absent second
+tap id:write-icon
+expect Typed [icon and space preserved]
 covers [nsh/base] Terminal
 covers [props] accessibilityLabel
 covers [events] Terminal.onData

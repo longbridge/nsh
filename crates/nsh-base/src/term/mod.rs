@@ -8,6 +8,10 @@
 //! one (a pseudo-terminal, a WebSocket, an SSH channel) with `write` and
 //! `onData`.
 //!
+//! Where the text engine reports ink bounds, overhanging single-cell
+//! private-use glyphs may paint into one blank cell on their right. This
+//! leaves the emulator's grid and the row's selectable text intact.
+//!
 //! The emulator is NSH's own ([`VtEmulator`], on `vte`) unless a Rust app
 //! gives the terminals below a [`TerminalEmulatorFactory`] with
 //! `provide_context`, to use libghostty, `alacritty_terminal` or any other
@@ -28,7 +32,7 @@ use std::{
 };
 
 use nsh_core::{
-    element::{Os, Style, measure_text},
+    element::{Os, Style, measure_text, pixel_ratio, text_ink_bounds},
     prelude::*,
     time::{Instant, now},
 };
@@ -669,9 +673,16 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             term.emu.borrow().line_count()
         }
     };
+    let cols = {
+        let term = term.clone();
+        computed(move || {
+            term.rev.get();
+            usize::from(term.screen_size(term.emu.borrow().as_ref()).cols)
+        })
+    };
     let row_term = term.clone();
     let rows = list(count, move |at| {
-        row(row_term.clone(), props, font, cell_width, lh, at)
+        row(row_term.clone(), props, font, cell_width, lh, cols, at)
     })
     .element_ref(&term.list)
     .alignment(ListAlignment::Bottom)
@@ -724,6 +735,7 @@ fn row(
     font: Memo<String>,
     cell_width: Memo<Points>,
     lh: Memo<Points>,
+    cols: Memo<usize>,
     at: Position,
 ) -> impl IntoElement {
     let line = {
@@ -790,7 +802,13 @@ fn row(
             props.palette.with(|palette| {
                 let palette = palette.as_ref().unwrap_or(&DEFAULT_PALETTE);
                 let mut cells = backgrounds(&line, cw, palette);
-                let parts = segments(&line, cw, |g| advance(&font, g));
+                let parts = segments(
+                    &line,
+                    cw,
+                    || cols.get(),
+                    |g| advance(&font, g),
+                    |g, style| glyph_ink(&font, g, style),
+                );
                 if parts.is_empty() {
                     // An empty line keeps its empty text: a blank line stays in
                     // a copy.
@@ -798,15 +816,22 @@ fn row(
                     return cells;
                 }
                 cells.extend(parts.into_iter().enumerate().map(|(i, part)| {
-                    let (x, spacing) = (part.x, part.spacing);
-                    segment_view(part.runs, palette)
+                    let mut text = segment_view(part.runs, palette)
                         .select_text()
                         .whitespace_nowrap()
                         .when(i > 0, |t| t.continues_text(true))
                         .absolute()
-                        .left(px(x))
-                        .when(spacing != 0.0, |t| t.letter_spacing(px(spacing)))
-                        .into_element()
+                        .left(px(part.x));
+                    if let Some(fit) = part.fit {
+                        text = text
+                            .text_left()
+                            .w(px(fit.width))
+                            .when(fit.indent > 0.0, |t| t.text_indent(px(fit.indent)))
+                            .when(fit.scale < 1.0, |t| t.origin_left().scale_x(fit.scale));
+                    } else if part.spacing != 0.0 {
+                        text = text.letter_spacing(px(part.spacing));
+                    }
+                    text.into_element()
                 }));
                 cells
             })
@@ -896,8 +921,52 @@ struct Segment {
     /// Letter spacing that makes each of its characters as wide as its
     /// cells (wide characters), else none.
     spacing: f32,
+    fit: Option<GlyphFit>,
     /// Its runs, in the line's styles.
     runs: Vec<TerminalRun>,
+}
+
+#[derive(Debug, PartialEq)]
+struct GlyphFit {
+    width: f32,
+    indent: f32,
+    scale: f32,
+}
+
+impl GlyphFit {
+    fn new(left: f32, right: f32, cell: f32, room: f32) -> Option<Self> {
+        if left >= 0.0 && right <= cell || right <= left {
+            return None;
+        }
+        // The view clips to its box, so give negative bearings an inset
+        // before scaling. Fit ink, not advance: a glyph may advance one cell
+        // but paint well past it.
+        let indent = (-left).max(0.0);
+        let width = right + indent;
+        let scale = (room / width).min(1.0);
+        Some(Self {
+            width: width.max(cell / scale),
+            indent,
+            scale,
+        })
+    }
+}
+
+fn private_use(c: char) -> bool {
+    matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
+}
+
+fn run_cells(text: &str) -> impl Iterator<Item = &str> {
+    use unicode_width::UnicodeWidthChar;
+    text.char_indices()
+        .skip(1)
+        .filter_map(|(i, c)| (c.width().unwrap_or(0) > 0).then_some(i))
+        .chain(Some(text.len()).filter(|&end| end > 0))
+        .scan(0, |start, end| {
+            let text = &text[*start..end];
+            *start = end;
+            Some(text)
+        })
 }
 
 /// `line` as segments placed by cell, `cell` points wide. A cell's text
@@ -912,8 +981,15 @@ struct Segment {
 /// off the grid. ASCII is taken to be a cell wide, unmeasured. A cell
 /// ending in a zero-width joiner ends its segment, so characters the font
 /// would join into one glyph keep the cells the emulator gave them.
-fn segments(line: &TerminalLine, cell: f32, mut advance: impl FnMut(&str) -> f32) -> Vec<Segment> {
-    use unicode_width::UnicodeWidthChar;
+/// An overhanging private-use glyph is isolated, using up to one blank
+/// to its right without advancing an extra column.
+fn segments(
+    line: &TerminalLine,
+    cell: f32,
+    cols: impl Fn() -> usize,
+    mut advance: impl FnMut(&str) -> f32,
+    mut ink: impl FnMut(&str, TerminalStyle) -> Option<(f32, f32)>,
+) -> Vec<Segment> {
     // A segment's kind: a cell wide as drawn, or `cells` wide drawn at
     // one advance (in hundredths of a point, so equal advances compare
     // equal).
@@ -924,62 +1000,83 @@ fn segments(line: &TerminalLine, cell: f32, mut advance: impl FnMut(&str) -> f32
     }
     let mut out: Vec<(Kind, bool, Segment)> = Vec::new();
     let mut col = 0usize;
-    for run in &line.runs {
-        // The run's cells: each character with a width, and the zero-width
-        // ones after it.
-        let mut cells: Vec<&str> = Vec::new();
-        let mut start = 0;
-        for (i, c) in run.text.char_indices() {
-            if i > start && c.width().unwrap_or(0) > 0 {
-                cells.push(&run.text[start..i]);
-                start = i;
-            }
-        }
-        if start < run.text.len() {
-            cells.push(&run.text[start..]);
-        }
-        for g in cells {
-            let width = text_width(g);
-            let kind = if width < 2 && g.is_ascii() {
-                Kind::Narrow
+    let mut cells = line
+        .runs
+        .iter()
+        .flat_map(|run| run_cells(&run.text).map(|g| (g, run.style)))
+        .peekable();
+    while let Some((g, style)) = cells.next() {
+        let width = text_width(g);
+        let ascii = g.is_ascii();
+        if !ascii
+            && width == 1
+            && !style.hidden
+            && g.chars().next().is_some_and(private_use)
+            && let Some((left, right)) = ink(g, style)
+        {
+            let right_blank = cells.peek().is_none_or(|&(next, s)| {
+                next == " " && (s.hidden || !s.underline && !s.strikethrough)
+            });
+            let room = if right_blank && col + 1 < cols() {
+                2.0 * cell
             } else {
-                let drawn = advance(g);
-                if width < 2 && (drawn - cell).abs() <= cell * 0.01 {
-                    Kind::Narrow
-                } else {
-                    Kind::Fitted {
-                        advance: (drawn * 100.0).round() as i32,
-                        cells: width.max(1),
-                    }
-                }
+                cell
             };
-            let open = matches!(out.last(), Some((k, closed, _)) if *k == kind && !closed);
-            if !open {
-                let (x, spacing) = match kind {
-                    Kind::Narrow => (cell * col as f32, 0.0),
-                    Kind::Fitted { advance, cells } => {
-                        let spacing = cells as f32 * cell - advance as f32 / 100.0;
-                        (cell * col as f32 + spacing / 2.0, spacing)
-                    }
-                };
+            if let Some(fit) = GlyphFit::new(left, right, cell, room) {
                 out.push((
-                    kind,
-                    false,
+                    Kind::Narrow,
+                    true,
                     Segment {
-                        x,
-                        spacing,
-                        runs: Vec::new(),
+                        x: cell * col as f32,
+                        spacing: 0.0,
+                        fit: Some(fit),
+                        runs: vec![TerminalRun::new(g, style)],
                     },
                 ));
+                col += 1;
+                continue;
             }
-            let (_, closed, segment) = out.last_mut().expect("a segment");
-            match segment.runs.last_mut() {
-                Some(last) if last.style == run.style => last.text.push_str(g),
-                _ => segment.runs.push(TerminalRun::new(g, run.style)),
-            }
-            *closed = kind != Kind::Narrow && g.ends_with('\u{200D}');
-            col += width;
         }
+        let kind = if width < 2 && ascii {
+            Kind::Narrow
+        } else {
+            let drawn = advance(g);
+            if width < 2 && (drawn - cell).abs() <= cell * 0.01 {
+                Kind::Narrow
+            } else {
+                Kind::Fitted {
+                    advance: (drawn * 100.0).round() as i32,
+                    cells: width.max(1),
+                }
+            }
+        };
+        let open = matches!(out.last(), Some((k, closed, _)) if *k == kind && !closed);
+        if !open {
+            let (x, spacing) = match kind {
+                Kind::Narrow => (cell * col as f32, 0.0),
+                Kind::Fitted { advance, cells } => {
+                    let spacing = cells as f32 * cell - advance as f32 / 100.0;
+                    (cell * col as f32 + spacing / 2.0, spacing)
+                }
+            };
+            out.push((
+                kind,
+                false,
+                Segment {
+                    x,
+                    spacing,
+                    fit: None,
+                    runs: Vec::new(),
+                },
+            ));
+        }
+        let (_, closed, segment) = out.last_mut().expect("a segment");
+        match segment.runs.last_mut() {
+            Some(last) if last.style == style => last.text.push_str(g),
+            _ => segment.runs.push(TerminalRun::new(g, style)),
+        }
+        *closed = kind != Kind::Narrow && g.ends_with('\u{200D}');
+        col += width;
     }
     out.into_iter().map(|(_, _, segment)| segment).collect()
 }
@@ -999,6 +1096,35 @@ fn advance(font: &str, grapheme: &str) -> f32 {
     let width = measure_text(font, grapheme).0;
     ADVANCES.with_borrow_mut(|a| a.insert(key, width));
     width
+}
+
+type GlyphInkCache = HashMap<(String, String, bool, bool, u32), Option<(f32, f32)>>;
+
+nsh_core::pooled_thread_local! {
+    static GLYPH_INK: RefCell<GlyphInkCache> = RefCell::new(HashMap::new());
+}
+
+fn glyph_ink(font: &str, glyph: &str, style: TerminalStyle) -> Option<(f32, f32)> {
+    let key = (
+        font.to_owned(),
+        glyph.to_owned(),
+        style.bold,
+        style.italic,
+        pixel_ratio().to_bits(),
+    );
+    if let Some(ink) = GLYPH_INK.with_borrow(|cache| cache.get(&key).copied()) {
+        return ink;
+    }
+    let ink = if style.bold || style.italic {
+        let weight = if style.bold { "bold " } else { "" };
+        let slant = if style.italic { "italic " } else { "" };
+        text_ink_bounds(&format!("{slant}{weight}{font}"), glyph)
+    } else {
+        text_ink_bounds(font, glyph)
+    }
+    .map(|(left, right)| (left.0, right.0));
+    GLYPH_INK.with_borrow_mut(|cache| cache.insert(key, ink));
+    ink
 }
 
 /// How many cells `text` takes (a wide character two).
@@ -1277,7 +1403,7 @@ mod tests {
             TerminalRun::new("中文d|", plain),
         ]);
         // Cells 8 wide; the font draws a CJK character 13 wide.
-        let segments = segments(&line, 8.0, |_| 13.0);
+        let segments = segments(&line, 8.0, || 80, |_| 13.0, |_, _| None);
         assert_eq!(
             texts(&segments),
             [
@@ -1298,7 +1424,10 @@ mod tests {
             plain,
         )]);
         let advance = |g: &str| if g == "中" { 13.0 } else { 15.0 };
-        let at: Vec<f32> = segments(&line, 8.0, advance).iter().map(|s| s.x).collect();
+        let at: Vec<f32> = segments(&line, 8.0, || 80, advance, |_, _| None)
+            .iter()
+            .map(|s| s.x)
+            .collect();
         // 中 at 0; the thumb (another advance) at 2, the man and his joiner
         // with it; the woman, after the joiner, at 6.
         assert_eq!(at, [1.5, 16.5, 48.5]);
@@ -1320,7 +1449,7 @@ mod tests {
             _ => 8.0,
         };
         assert_eq!(
-            texts(&segments(&line, 8.0, advance)),
+            texts(&segments(&line, 8.0, || 80, advance, |_, _| None)),
             [
                 (0.0, 0.0, " ".into()),
                 // Columns 1 to 3, each block 1.5 narrower spaced, half of
@@ -1333,8 +1462,82 @@ mod tests {
     }
 
     #[test]
+    fn private_use_ink_borrows_a_blank_without_moving_the_other_cells() {
+        let plain = TerminalStyle::default();
+        let icon_style = red();
+        let blue = TerminalStyle {
+            bg: Some(TerminalColor::Indexed(4)),
+            ..plain
+        };
+        for (next, style, cols, room) in [
+            (" X", blue, 4, 16.0),
+            ("X", plain, 3, 8.0),
+            ("中X", plain, 5, 8.0),
+            (" \u{0301}X", plain, 4, 8.0),
+            (
+                " X",
+                TerminalStyle {
+                    underline: true,
+                    ..plain
+                },
+                4,
+                8.0,
+            ),
+            ("", plain, 3, 16.0),
+            ("", plain, 2, 8.0),
+        ] {
+            let line = TerminalLine::new(vec![
+                TerminalRun::new("0", plain),
+                TerminalRun::new("\u{F07C}", icon_style),
+                TerminalRun::new("", plain),
+                TerminalRun::new(next, style),
+            ]);
+            let parts = segments(
+                &line,
+                8.0,
+                || cols,
+                |_| 8.0,
+                |glyph, style| {
+                    assert_eq!((glyph, style), ("\u{F07C}", icon_style));
+                    Some((-1.0, 14.0))
+                },
+            );
+            let icon = &parts[1];
+            let fit = icon.fit.as_ref().unwrap();
+            assert_eq!(icon.x, 8.0);
+            assert_eq!(fit.indent, 1.0);
+            assert_eq!(fit.scale, (room / 15.0f32).min(1.0));
+            assert!(fit.width * fit.scale <= room);
+            if !next.is_empty() {
+                assert_eq!(parts[2].x, if next.starts_with('中') { 20.0 } else { 16.0 });
+            }
+            assert_eq!(
+                parts
+                    .iter()
+                    .flat_map(|s| &s.runs)
+                    .map(|r| r.text.as_str())
+                    .collect::<String>(),
+                line.text()
+            );
+        }
+    }
+
+    #[test]
+    fn icons_that_fit_keep_the_normal_text_segment() {
+        let line = TerminalLine::new(vec![TerminalRun::new(
+            "0\u{F0001} X",
+            TerminalStyle::default(),
+        )]);
+        for ink in [None, Some((0.0, 8.0))] {
+            let parts = segments(&line, 8.0, || 4, |_| 8.0, |_, _| ink);
+            assert_eq!(texts(&parts), [(0.0, 0.0, line.text())]);
+            assert!(parts[0].fit.is_none());
+        }
+    }
+
+    #[test]
     fn an_empty_line_has_no_segments() {
-        assert!(segments(&TerminalLine::default(), 8.0, |_| 13.0).is_empty());
+        assert!(segments(&TerminalLine::default(), 8.0, || 80, |_| 13.0, |_, _| None).is_empty());
     }
 
     /// An event of the hidden input.

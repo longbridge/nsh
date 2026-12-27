@@ -82,6 +82,12 @@
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no
   `onTextLayout`.
+- **Terminal glyphs**: `nsh-base` places selectable text segments on the emulator's column grid. On GTK,
+  it asks Pango for the horizontal ink edges of one-cell private-use glyphs separately from their advance.
+  An overhanging glyph gets its own text segment, with an inset for negative bearings and horizontal scaling
+  if needed. A blank to its right (including an omitted default blank inside the grid) gives it up to two cells
+  of drawing space; otherwise it fits in one. The glyph still advances one emulator column. Backgrounds and
+  the following segment stay at their original columns; the view's regular clipping and text selection still apply.
 - **Shared and batched preparation**: a block's typesetting state (`TextEngine::Prepared`) is an `Rc` that blocks with the
   same text share for the rest of the commit (`SharedPrepared` in `MeasureCache`, keyed by the block's layout hash and
   checked against the text: equal, or equal but for colors when the engine draws them from the text). The states go when

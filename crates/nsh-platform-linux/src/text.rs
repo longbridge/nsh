@@ -2069,6 +2069,14 @@ impl TextEngine for PangoTextEngine {
         Size::new(Points(width), Points(from_pango(bottom)))
     }
 
+    fn first_line_ink(&self, prepared: &Prepared) -> Option<(Points, Points)> {
+        let (ink, _) = prepared.layout.line_readonly(0)?.extents();
+        Some((
+            Points(from_pango(ink.x())),
+            Points(from_pango(ink.x() + ink.width())),
+        ))
+    }
+
     fn draws_colors_from_text(&self) -> bool {
         // Colors and decorations are read from the drawn text's spans.
         true

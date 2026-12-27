@@ -64,6 +64,10 @@ fn shell() -> impl IntoElement {
 `Terminal` comes from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust (feature `term`, on by
 default).
 
+On Linux, an overhanging single-cell private-use glyph (such as a Nerd Font icon) can paint into one blank cell
+on its right. If the next cell has text or the icon is at the right edge, the glyph fits inside its own cell instead.
+This does not change the number of columns or the text you copy.
+
 ## Props
 
 | Prop | Type | Default | Description |

@@ -201,6 +201,11 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
         }
     }
 
+    fn first_line_ink(&self, prepared: &Self::Prepared) -> Option<(Points, Points)> {
+        let (left, right) = self.inner.first_line_ink(prepared)?;
+        Some((left / self.scale.get(), right / self.scale.get()))
+    }
+
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
         match self.scaled() {
             Some(s) => self

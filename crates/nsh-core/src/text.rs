@@ -1768,6 +1768,14 @@ pub trait TextEngine {
         self.measure(prepared, None).width
     }
 
+    /// The first line's left and right ink edges, relative to its origin.
+    /// Not all engines report ink separately from the layout advance.
+    #[doc(hidden)]
+    fn first_line_ink(&self, prepared: &Self::Prepared) -> Option<(Points, Points)> {
+        let _ = prepared;
+        None
+    }
+
     /// How far below the text's top its first line's baseline is, laid out
     /// `width` wide: a flex container aligning by baseline
     /// (`align-items: baseline`) lines its items up by it, as CSS does. An
@@ -1974,6 +1982,10 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
         (**self).measure_advance(prepared)
+    }
+
+    fn first_line_ink(&self, prepared: &Self::Prepared) -> Option<(Points, Points)> {
+        (**self).first_line_ink(prepared)
     }
 
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {

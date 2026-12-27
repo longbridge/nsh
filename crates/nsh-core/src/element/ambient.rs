@@ -38,6 +38,7 @@ use crate::{
 
 /// How text is measured on one line, in a canvas font.
 pub(crate) type MeasureFn = Rc<dyn Fn(&CanvasFont, &str) -> crate::canvas::TextMetrics>;
+pub(crate) type MeasureInkFn = Rc<dyn Fn(&CanvasFont, &str) -> Option<(Points, Points)>>;
 
 /// What the core gives components that run once.
 #[derive(Default)]
@@ -49,6 +50,7 @@ pub(crate) struct Ambient {
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
     measure: Option<MeasureFn>,
+    measure_ink: Option<MeasureInkFn>,
     /// The app's key-value storage (`nsh/storage`).
     storage: Option<crate::storage::Store>,
     /// The app's own data directory ([`data_dir`]).
@@ -229,6 +231,11 @@ impl super::Runtime {
     pub(crate) fn set_measure(&self, measure: MeasureFn) {
         let _entered = self.enter();
         with_data(|d| d.ambient.measure = Some(measure));
+    }
+
+    pub(crate) fn set_measure_ink(&self, measure: MeasureInkFn) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.measure_ink = Some(measure));
     }
 
     /// The environment now: what read a part that changed runs again.
@@ -674,6 +681,13 @@ pub fn text_metrics(font: &str, text: &str) -> crate::canvas::TextMetrics {
     let font = CanvasFont::parse(font).unwrap_or_default();
     let measure = with_data(|d| d.ambient.measure.clone()).expect("the core sets the text engine");
     measure(&font, text)
+}
+
+/// The painted left and right edges of one line in a CSS font, when known.
+#[doc(hidden)]
+pub fn text_ink_bounds(font: &str, text: &str) -> Option<(Points, Points)> {
+    let measure = with_data(|d| d.ambient.measure_ink.clone())?;
+    measure(&CanvasFont::parse(font).unwrap_or_default(), text)
 }
 
 /// The surface's `G`: one signal per type, made with `Default` the first

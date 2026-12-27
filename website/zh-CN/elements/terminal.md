@@ -56,6 +56,8 @@ fn shell() -> impl IntoElement {
 
 `Terminal` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate（feature `term`，默认开启）。
 
+在 Linux 上，单列的私用区字形（如 Nerd Font 图标）如果画得比一格宽，可以借用右边的一格空白。右边有文字或图标已在网格最右列时，字形会缩放到自己的一格内。终端列数和复制出来的文本不变。
+
 ## 属性
 
 | 属性 | 类型 | 默认值 | 说明 |

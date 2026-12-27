@@ -2759,11 +2759,20 @@ impl<M: TextEngine + 'static> Core<M> {
         core.geometry_engine = Some(core.text_engine.clone());
         // Components that run once measure text with it.
         let engine = core.text_engine.clone();
-        core.components
-            .runtime
-            .set_measure(Rc::new(move |font, text| {
-                crate::canvas::line_metrics(&*engine, font, text)
-            }));
+        let runtime = &core.components.runtime;
+        runtime.set_measure(Rc::new(move |font, text| {
+            crate::canvas::line_metrics(&*engine, font, text)
+        }));
+        let engine = core.text_engine.clone();
+        runtime.set_measure_ink(Rc::new(move |font, text| {
+            let mut attributed = crate::text::AttributedText {
+                no_wrap: true,
+                max_lines: 1,
+                ..Default::default()
+            };
+            attributed.push(text, font.text_style());
+            engine.first_line_ink(&engine.prepare(&attributed))
+        }));
         core
     }
 }
