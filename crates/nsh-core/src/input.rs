@@ -1301,7 +1301,7 @@ pub struct CrossStep<V> {
     pub joins: bool,
     /// The scroll is not the first view's after all, but this one's from now
     /// on: the first one's ends here, and `own` moves this one, by all the
-    /// fingers moved its way so far.
+    /// fingers moved its way so far and the first one did not.
     pub turned: Option<V>,
 }
 
@@ -1375,21 +1375,23 @@ impl<V: Clone> CrossScroll<V> {
                 let rests = self.alone || self.rests();
                 return CrossStep::own(if rests { Point::default() } else { own });
             }
-            // The event that ends the slop brings what came before it too.
-            let moved = self.moved;
-            let (first, other) = self.split(moved);
+            // The event that ends the slop brings what came before it too,
+            // less what the first view moved by meanwhile.
+            let (first, other) = self.split(self.moved);
+            let alone = self.alone;
+            if alone {
+                own = first;
+            }
             let length = |p: Point<Points>| p.x.0.abs() + p.y.0.abs();
             let turns = length(other) > length(first);
             if turns && let Some(view) = self.turn(other, &takes) {
                 return CrossStep {
                     turned: Some(view),
-                    ..CrossStep::own(self.split(moved).0)
+                    ..CrossStep::own(self.split(own + other).0)
                 };
             }
-            let alone = self.alone;
             if alone {
                 self.gated = turns;
-                own = first;
             }
             let shares = |share| share == ScrollShare::Axis && !alone;
             self.across.retain(|&(_, share)| shares(share));
@@ -2720,6 +2722,11 @@ mod tests {
         assert_eq!(
             scroll(&[picture, PAGER], &slanted),
             ("picture", (7.0, 20.0))
+        );
+        // Columns move with the first points, and it has the rest.
+        assert_eq!(
+            scroll(&[picture, COLUMNS], &slanted),
+            ("picture", (6.0, 20.0))
         );
     }
 
