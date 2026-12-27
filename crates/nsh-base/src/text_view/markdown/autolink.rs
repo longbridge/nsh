@@ -12,8 +12,6 @@
 //! angle brackets (`<https://…>`) or as a link's destination keeps
 //! every character.
 
-use std::borrow::Cow;
-
 use super::cjk::is_cjk;
 
 /// What is placed where a URL ends: NEL, whitespace to the parser and a
@@ -21,62 +19,46 @@ use super::cjk::is_cjk;
 /// ones placed.
 pub(super) const END: char = '\u{85}';
 
-/// `source` with [`END`] where its bare URLs meet CJK text; where each went
-/// (offsets in `source`, in order) is pushed to `at`.
-pub(super) fn end_urls<'s>(source: &'s str, at: &mut Vec<usize>) -> Cow<'s, str> {
-    if source.is_ascii() {
-        return Cow::Borrowed(source);
-    }
-    let bytes = source.as_bytes();
-    let first = at.len();
-    let mut i = 0;
-    while i < bytes.len() {
-        // A prefix starts with an ASCII letter, so `i` is at a character.
-        let prefix = match bytes[i] {
-            b'h' | b'H' | b'w' | b'W' => url_start(source, i),
-            _ => None,
+/// Where the URL that starts at byte `at` of `source` ends, and whether
+/// [`END`] goes there: a bare one that CJK text ends. `None` where none starts.
+pub(super) fn url_end(source: &str, at: usize) -> Option<(usize, bool)> {
+    let start = at + url_start(source, at)?;
+    let destination = is_destination(&source[..at]);
+    // Letters of any script belong to a path (`/wiki/中文`); before the path
+    // starts, a CJK letter is prose after the host.
+    let mut in_path = false;
+    // Whether a bracket is opened in it, so the next one closes no link.
+    let mut opened = false;
+    let mut chars = source[start..].char_indices().peekable();
+    while let Some((offset, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, c)| c);
+        let end = match c {
+            // Where the parser ends a literal itself.
+            '<' => true,
+            ']' => !opened && matches!(next, Some('(' | '[')),
+            // The end of the tag or the destination it is in, where it is no
+            // literal: what comes after it is not its own.
+            '"' | '\'' => matches!(next, Some('>' | '/')),
+            ')' | '>' => destination,
+            c => c.is_whitespace(),
         };
-        let Some(prefix) = prefix else {
-            i += 1;
-            continue;
-        };
-        i += prefix;
-        // To the whitespace (or `<`) that ends the literal anyway.
-        // Letters of any script belong to a path (`/wiki/中文`); before
-        // the path starts, a CJK letter is prose after the host.
-        let rest = &source[i..];
-        let mut in_path = false;
-        let mut end = rest.len();
-        let mut stopped = false;
-        for (j, c) in rest.char_indices() {
-            if c.is_whitespace() || c == '<' {
-                end = j;
-                break;
-            }
-            if stops_url(c, in_path) {
-                end = j;
-                stopped = true;
-                break;
-            }
-            in_path |= c == '/';
+        if end {
+            return Some((start + offset, false));
         }
-        if stopped {
-            at.push(i + end);
+        if !destination && stops_url(c, in_path) {
+            return Some((start + offset, true));
         }
-        i += end;
+        in_path |= c == '/';
+        opened |= c == '[';
     }
-    if at.len() == first {
-        return Cow::Borrowed(source);
-    }
-    let mut out = String::with_capacity(source.len() + (at.len() - first) * END.len_utf8());
-    let mut copied = 0;
-    for &end in &at[first..] {
-        out.push_str(&source[copied..end]);
-        out.push(END);
-        copied = end;
-    }
-    out.push_str(&source[copied..]);
-    Cow::Owned(out)
+    Some((source.len(), false))
+}
+
+/// Whether a URL after `before` is in angle brackets or the destination of a
+/// link or a definition.
+fn is_destination(before: &str) -> bool {
+    let written = before.trim_end_matches([' ', '\t']);
+    before.ends_with('<') || written.ends_with("](") || written.ends_with("]:")
 }
 
 /// Whether `c` ends a bare URL: CJK punctuation (full-width forms
@@ -105,63 +87,42 @@ fn is_cjk_punctuation(c: char) -> bool {
     )
 }
 
-/// The length of the prefix of a bare URL starting at byte `at` of
-/// `source` (`http://`, `https://`, `www.`), as the parser starts one: a
-/// protocol not after a letter, `www.` at the start of a word. `None` in
-/// angle brackets and in a link's or definition's destination.
+/// The length of the prefix of a URL starting at byte `at` of `source`
+/// (`http://`, `https://`, `www.`), as the parser starts a bare one: a
+/// protocol not after a letter, `www.` at the start of a word.
 fn url_start(source: &str, at: usize) -> Option<usize> {
-    let rest = &source.as_bytes()[at..];
-    let before = source[..at].bytes().next_back();
-    let prefix =
-        |p: &str| rest.len() >= p.len() && rest[..p.len()].eq_ignore_ascii_case(p.as_bytes());
-    let len = if prefix("https://") {
-        8
-    } else if prefix("http://") {
-        7
-    } else if prefix("www.") {
-        if !matches!(
-            before,
-            None | Some(b'\t' | b'\n' | b' ' | b'(' | b'*' | b'_' | b'[' | b']' | b'~')
-        ) {
-            return None;
-        }
-        4
-    } else {
+    let (before, rest) = source.as_bytes().split_at(at);
+    let before = before.last();
+    if before.is_some_and(u8::is_ascii_alphabetic) {
         return None;
+    }
+    let starts = |prefix: &str| {
+        rest.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
     };
-    if before.is_some_and(|b| b.is_ascii_alphabetic()) {
-        return None;
+    if starts("https://") {
+        Some(8)
+    } else if starts("http://") {
+        Some(7)
+    } else if starts("www.")
+        && matches!(
+            before,
+            None | Some(b'\t' | b'\n' | b'\r' | b' ' | b'(' | b'*' | b'_' | b'[' | b']' | b'~')
+        )
+    {
+        Some(4)
+    } else {
+        None
     }
-    let written = source[..at].trim_end_matches([' ', '\t']);
-    if before == Some(b'<') || written.ends_with("](") || written.ends_with("]:") {
-        return None;
-    }
-    Some(len)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{END, end_urls};
+    use super::{super::offsets::tests::check_inserted, END};
 
     #[track_caller]
     fn check(input: &str, expected: &str) {
-        let mut at = Vec::new();
-        let ended = end_urls(input, &mut at);
-        assert_eq!(
-            ended,
-            expected.replace('|', &END.to_string()),
-            "input: {input:?}"
-        );
-        let mut expected_at = Vec::new();
-        let mut offset = 0;
-        for c in expected.chars() {
-            if c == '|' {
-                expected_at.push(offset);
-            } else {
-                offset += c.len_utf8();
-            }
-        }
-        assert_eq!(at, expected_at, "input: {input:?}");
+        check_inserted(input, expected, END);
     }
 
     #[test]
@@ -216,6 +177,25 @@ mod tests {
         check(
             "https://zh.wikipedia.org/wiki/中文。下一句",
             "https://zh.wikipedia.org/wiki/中文|。下一句",
+        );
+    }
+
+    #[test]
+    fn urls_end_with_what_they_are_in() {
+        // What comes after the code, the link or the tag is not theirs.
+        for text in [
+            "`https://a.dev`**「重点」**",
+            "[https://a.dev](https://a.dev)**「重点」**",
+            "[**https://a.dev**](https://a.dev)**，请看**",
+            "[存档](https://b.dev/2020/https://a.dev)，请看",
+            "<a href='https://a.dev'>请看</a>",
+        ] {
+            check(text, text);
+        }
+        // A bracket of its own.
+        check(
+            "https://a.dev/a[0](b)，请看",
+            "https://a.dev/a[0](b)|，请看",
         );
     }
 

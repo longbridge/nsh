@@ -10,12 +10,12 @@
 //! letters and a CJK character beside punctuation as a word boundary.
 //! `markdown-rs` keeps CommonMark's reading, so a delimiter run of `*` or
 //! `~` that the amendment lets open or close where CommonMark does not gets
-//! [`MARK`] between it and the punctuation beside it before parsing; the
-//! parser takes the mark for a letter, and `offsets.rs` takes it out of the
-//! tree after parsing. `_` reads the same under both rules, and text
-//! without CJK characters is never changed.
+//! [`MARK`] between it and the punctuation beside it before parsing, unless
+//! it reads the same without ([`Runs`]); the parser takes the mark for a
+//! letter, and `offsets.rs` takes it out of the tree after parsing. `_` reads
+//! the same under both rules, and text without CJK characters is never changed.
 
-use std::{borrow::Cow, sync::OnceLock};
+use std::{ops::Range, sync::OnceLock};
 
 use regex::Regex;
 
@@ -24,59 +24,118 @@ use regex::Regex;
 /// letters. One in the source is removed with the ones placed.
 pub(super) const MARK: char = '\u{FDD0}';
 
-/// `source` with [`MARK`] beside the delimiter runs the CJK-friendly rule
-/// lets open or close where CommonMark does not; where each went (offsets
-/// in `source`, in order) is pushed to `at`.
-pub(super) fn mark<'s>(source: &'s str, marks: &mut Vec<usize>) -> Cow<'s, str> {
-    if source.is_ascii() || !source.contains(['*', '~']) {
-        return Cow::Borrowed(source);
-    }
-    let bytes = source.as_bytes();
-    let mut out: Option<String> = None;
-    let mut copied = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let marker = bytes[i];
-        if marker != b'*' && marker != b'~' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i] == marker {
-            i += 1;
-        }
-        // An escaped first marker is text: the run starts after it, beside
-        // a marker, which the parser lets open and close already.
-        if escaped(bytes, start) {
-            continue;
-        }
-        let before = source[..start].chars().next_back();
-        let after = source[i..].chars().next();
-        let at = match flank(&source[..start], before, after) {
-            Some(Side::Before) => start,
-            Some(Side::After) => i,
-            None => continue,
-        };
-        let out = out.get_or_insert_with(|| String::with_capacity(source.len() + 8));
-        out.push_str(&source[copied..at]);
-        out.push(MARK);
-        marks.push(at);
-        copied = at;
-    }
-    match out {
-        Some(mut out) => {
-            out.push_str(&source[copied..]);
-            Cow::Owned(out)
-        }
-        None => Cow::Borrowed(source),
-    }
+/// Places in a text where characters go, in order.
+pub(super) type Places = Vec<(usize, char)>;
+
+/// The delimiter runs of a text, taken in order, and which one is open. With
+/// a [`MARK`] on each run that the amendment lets do more than CommonMark, a
+/// text reads as the amendment says. Most of them read so without it: one that
+/// opens anyway where none is open, and one that closes the open one anyway.
+/// That is certain while a paragraph is only text and pairs of runs one after
+/// another. After anything else each run gets its mark, up to the next
+/// paragraph.
+#[derive(Debug, Default)]
+pub(super) enum Runs {
+    #[default]
+    Closed,
+    Open {
+        marker: u8,
+        len: usize,
+        /// Where the mark goes that it does without so far.
+        spared: Option<usize>,
+    },
+    Unknown,
 }
 
-/// Where a mark goes beside a run.
-#[derive(Debug, PartialEq, Eq)]
-enum Side {
-    Before,
-    After,
+impl Runs {
+    /// Takes the next run, `run` of `source`, whose mark goes to `out` if it
+    /// needs one.
+    pub(super) fn take(&mut self, source: &str, run: Range<usize>, out: &mut Places) {
+        let before = source[..run.start].chars().next_back();
+        let after = source[run.end..].chars().next();
+        // Beside another marker the parser already lets a run open and close,
+        // and a mark there would change how that marker reads. An escaped first
+        // marker is text, which the rest of the run is beside.
+        let delimiter = |c: Option<char>| matches!(c, Some('*' | '_' | '~'));
+        if delimiter(before) || delimiter(after) || escaped(source.as_bytes(), run.start) {
+            return self.lose(out);
+        }
+        let (left, right) = (class(before), class(after));
+        let opens = right == Class::Other || right == Class::Punctuation && left != Class::Other;
+        let closes = left == Class::Other || left == Class::Punctuation && right != Class::Other;
+        // On the side of the punctuation, when the amendment lets the run open
+        // or close and CommonMark does not. Then it lets it do both, which a
+        // letter on each side gives.
+        let mark = match (left, right) {
+            // Cannot open: punctuation after it, a letter before. The rule
+            // lets it when the punctuation is CJK or the letter is.
+            (Class::Other, Class::Punctuation)
+                if after.is_some_and(is_cjk)
+                    || before.is_some_and(|c| cjk_before(&source[..run.start], c)) =>
+            {
+                Some(run.end)
+            }
+            // Cannot close: punctuation before it, a letter after. The rule
+            // lets it when the punctuation is CJK or the letter is; not at the
+            // start of a quote's line, where the `>` is no text.
+            (Class::Punctuation, Class::Other)
+                if (before.is_some_and(is_cjk) || after.is_some_and(is_cjk))
+                    && !starts_line(&source[..run.start]) =>
+            {
+                Some(run.start)
+            }
+            _ => None,
+        };
+        let (this, this_len) = (source.as_bytes()[run.start], run.len());
+        let does_without = match *self {
+            Runs::Closed if opens || mark.is_some() => {
+                *self = Runs::Open {
+                    marker: this,
+                    len: this_len,
+                    spared: mark.filter(|_| opens),
+                };
+                opens
+            }
+            // Runs of the same length always make a pair.
+            Runs::Open { marker, len, .. }
+                if (marker, len) == (this, this_len) && (closes || mark.is_some()) =>
+            {
+                *self = Runs::Closed;
+                closes
+            }
+            Runs::Open { .. } if opens || closes => {
+                self.lose(out);
+                false
+            }
+            _ => false,
+        };
+        if !does_without {
+            out.extend(mark.map(|at| (at, MARK)));
+        }
+    }
+
+    /// Something else than text and pairs of runs comes: a run may be part of
+    /// it, or be paired inside it only.
+    pub(super) fn lose(&mut self, out: &mut Places) {
+        if let Runs::Open {
+            spared: Some(at), ..
+        } = *self
+        {
+            out.push((at, MARK));
+        }
+        *self = Runs::Unknown;
+    }
+
+    /// A line ends before `rest`, and the paragraph with it if the next one is
+    /// blank. Another one may be part of the paragraph or not.
+    pub(super) fn end_line(&mut self, rest: &[u8], out: &mut Places) {
+        let next = rest.iter().find(|b| !matches!(b, b' ' | b'\t'));
+        if next.is_none_or(|b| matches!(b, b'\n' | b'\r')) {
+            *self = Runs::Closed;
+        } else if !matches!(self, Runs::Closed) {
+            self.lose(out);
+        }
+    }
 }
 
 /// What `markdown-rs` classes a character beside a delimiter run as.
@@ -93,37 +152,6 @@ fn class(c: Option<char>) -> Class {
         Some(c) if c.is_whitespace() => Class::Whitespace,
         Some(c) if is_punctuation(c) => Class::Punctuation,
         Some(_) => Class::Other,
-    }
-}
-
-/// Which side of a run (`before` it, `after` it; `line` is the source up to
-/// it) takes a mark: the side of the punctuation, when the CJK-friendly rule
-/// lets the run open or close and CommonMark does not. Then the rule lets it
-/// do both, which a letter on each side gives.
-fn flank(line: &str, before: Option<char>, after: Option<char>) -> Option<Side> {
-    // Beside another marker the parser already lets a run open and close,
-    // and a mark there would change how that marker reads.
-    let delimiter = |c: Option<char>| matches!(c, Some('*' | '_' | '~'));
-    if delimiter(before) || delimiter(after) {
-        return None;
-    }
-    match (class(before), class(after)) {
-        // Cannot open: punctuation after it, a letter before. The rule lets
-        // it when the punctuation is CJK or the letter is.
-        (Class::Other, Class::Punctuation)
-            if after.is_some_and(is_cjk) || before.is_some_and(|c| cjk_before(line, c)) =>
-        {
-            Some(Side::After)
-        }
-        // Cannot close: punctuation before it, a letter after. The rule
-        // lets it when the punctuation is CJK or the letter is; not at the
-        // start of a quote's line, where the `>` is no text.
-        (Class::Punctuation, Class::Other)
-            if (before.is_some_and(is_cjk) || after.is_some_and(is_cjk)) && !starts_line(line) =>
-        {
-            Some(Side::Before)
-        }
-        _ => None,
     }
 }
 
@@ -145,14 +173,12 @@ fn cjk_before(line: &str, c: char) -> bool {
 /// Whether `line` (the source up to a run) is only the start of a line and
 /// quote markers.
 fn starts_line(line: &str) -> bool {
-    let start = line.rfind('\n').map_or(0, |i| i + 1);
-    line[start..]
-        .bytes()
-        .all(|b| matches!(b, b' ' | b'\t' | b'>'))
+    let line = line.trim_end_matches([' ', '\t', '>']);
+    line.is_empty() || line.ends_with(['\n', '\r'])
 }
 
 /// Whether the byte at `at` is escaped by a backslash.
-fn escaped(bytes: &[u8], at: usize) -> bool {
+pub(super) fn escaped(bytes: &[u8], at: usize) -> bool {
     bytes[..at]
         .iter()
         .rev()
@@ -165,9 +191,29 @@ fn escaped(bytes: &[u8], at: usize) -> bool {
 /// Unicode punctuation as CommonMark counts it: the general categories P
 /// (punctuation) and S (symbols).
 fn is_punctuation(c: char) -> bool {
-    if c.is_ascii() {
-        return c.is_ascii_punctuation();
+    match c {
+        '\0'..='\x7F' => c.is_ascii_punctuation(),
+        // Chinese characters, kana and Hangul, which most runs are beside.
+        '\u{4E00}'..='\u{9FFF}'
+        | '\u{3041}'..='\u{3096}'
+        | '\u{30A1}'..='\u{30FA}'
+        | '\u{AC00}'..='\u{D7A3}' => false,
+        // The usual marks beside CJK text and all letters and digits (of which
+        // some in a circle or a square are symbols) without the pattern, which
+        // costs as much to compile as reading some hundred bytes of Markdown.
+        '\u{2010}'..='\u{2027}'
+        | '\u{3001}'..='\u{3003}'
+        | '\u{3008}'..='\u{3020}'
+        | '\u{FF01}'..='\u{FF0F}'
+        | '\u{FF1A}'..='\u{FF20}'
+        | '\u{FF3B}'..='\u{FF40}'
+        | '\u{FF5B}'..='\u{FF65}' => true,
+        '\u{24B6}'..='\u{24E9}' | '\u{1F130}'..='\u{1F189}' => is_in_pattern(c),
+        _ => !c.is_alphanumeric() && is_in_pattern(c),
     }
+}
+
+fn is_in_pattern(c: char) -> bool {
     static PUNCTUATION: OnceLock<Regex> = OnceLock::new();
     let regex = PUNCTUATION.get_or_init(|| Regex::new(r"[\p{P}\p{S}]").expect("valid pattern"));
     regex.is_match(c.encode_utf8(&mut [0; 4]))
@@ -248,28 +294,17 @@ pub(super) fn is_cjk(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MARK, mark};
+    use super::{
+        super::{
+            github,
+            offsets::{beside_cjk_text, tests::check_inserted},
+        },
+        MARK, Places, Runs, is_in_pattern, is_punctuation,
+    };
 
     #[track_caller]
     fn check(input: &str, expected: &str) {
-        let mut marks = Vec::new();
-        let marked = mark(input, &mut marks);
-        assert_eq!(
-            marked,
-            expected.replace('|', &MARK.to_string()),
-            "input: {input:?}"
-        );
-        // Where each mark went, in the input.
-        let mut at = Vec::new();
-        let mut offset = 0;
-        for c in expected.chars() {
-            if c == '|' {
-                at.push(offset);
-            } else {
-                offset += c.len_utf8();
-            }
-        }
-        assert_eq!(marks, at, "input: {input:?}");
+        check_inserted(input, expected, MARK);
     }
 
     #[test]
@@ -290,12 +325,71 @@ mod tests {
         check("中**文**字", "中**文**字");
         // Not CJK: Latin letters beside non-CJK punctuation.
         check("naïve**“q”**x", "naïve**“q”**x");
-        // In code too (removed again from the tree).
-        check("`**涨幅：**5%`", "`|**涨幅：|**5%`");
+        check("`**涨幅：**5%`", "`**涨幅：**5%`");
         check("\\**涨幅：\\**5%", "\\**涨幅：\\**5%");
         check("> **中文**", "> **中文**");
         check(">**中文**", ">**中文**");
         check("**中**_", "**中**_");
         check("- 列表 * 项", "- 列表 * 项");
+    }
+
+    #[test]
+    fn runs_that_read_right_get_no_mark() {
+        // They open or close as they are.
+        check("（**注意**）请看。*这里*", "（**注意**）请看。*这里*");
+        check("**注意**：看 `**a：**b`。", "**注意**：看 `**a：**b`。");
+        // Not certain past a bracket or another run: the first one had none so
+        // far, and gets it after all.
+        check("（**注意 [看](u)**", "（|**注意 [看](u)**");
+        check("（**注意 *这里**", "（|**注意 *这里**");
+        check("（**注意\n\n（**注意**", "（**注意\n\n（**注意**");
+    }
+
+    #[test]
+    fn a_text_reads_as_with_every_mark() {
+        const PIECES: [&str; 16] = [
+            "中", "文", "。", "（", "a", "(", " ", "\n", "\n\n", "*", "**", "***", "~~", "`", "[",
+            "](u)",
+        ];
+        let read = |text: &str| {
+            let options = markdown::Options {
+                parse: github(),
+                ..markdown::Options::default()
+            };
+            let html = markdown::to_html_with_options(text, &options).unwrap();
+            html.replace(MARK, "")
+        };
+        // A small LCG: no random-number dependency.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut fewer = 0;
+        for _ in 0..4000 {
+            let mut text = String::new();
+            for _ in 0..12 {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                text.push_str(PIECES[(seed >> 33) as usize % PIECES.len()]);
+            }
+            let (mut every, mut places, mut end) = (text.clone(), Places::new(), 0);
+            while let Some(start) = text[end..].find(['*', '~']).map(|at| end + at) {
+                let marker = &text[start..=start];
+                end = start + text[start..].len() - text[start..].trim_start_matches(marker).len();
+                Runs::Unknown.take(&text, start..end, &mut places);
+            }
+            for &(at, mark) in places.iter().rev() {
+                every.insert(at, mark);
+            }
+            let (some, _) = beside_cjk_text(&text, false);
+            assert_eq!(read(&some), read(&every), "{text:?}");
+            fewer += usize::from(some.len() < every.len());
+        }
+        assert!(fewer > 100, "{fewer}");
+    }
+
+    #[test]
+    fn punctuation_is_what_the_pattern_says() {
+        for c in ('\0'..='\u{FFFF}').chain('\u{1F100}'..='\u{1F1FF}') {
+            assert_eq!(is_punctuation(c), is_in_pattern(c), "{c:?}");
+        }
     }
 }

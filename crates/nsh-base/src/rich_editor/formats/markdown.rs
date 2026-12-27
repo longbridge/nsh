@@ -2508,22 +2508,56 @@ mod tests {
     }
 
     #[test]
-    fn marks_beside_cjk_punctuation_are_read() {
-        for (md, text, mark) in [
-            ("**注意：**请看", "注意：", "bold"),
-            ("这是*「重点」*吗", "「重点」", "italic"),
-            ("~~删除：~~了", "删除：", "strike"),
+    fn marks_beside_cjk_punctuation_and_urls_are_read() {
+        for (md, mark, marked) in [
+            ("**注意：**请看", "bold", &["注意："][..]),
+            ("这是*「重点」*吗", "italic", &["「重点」"]),
+            ("~~删除：~~了", "strike", &["删除："]),
+            // Around a URL.
+            (
+                "见 **https://a.dev/文档**, ok",
+                "bold",
+                &["https://a.dev/文档"],
+            ),
+            (
+                "见 *https://a.dev/文档*, ok",
+                "italic",
+                &["https://a.dev/文档"],
+            ),
+            (
+                "见 ~~https://a.dev/文档~~, ok",
+                "strike",
+                &["https://a.dev/文档"],
+            ),
+            (
+                "[**https://a.dev/文档**](https://a.dev/文档)",
+                "bold",
+                &["https://a.dev/文档"],
+            ),
+            // After a URL in code or a link.
+            ("`https://a.dev`**重点**", "bold", &["重点"]),
+            ("`https://a.dev`**「重点」**", "bold", &["「重点」"]),
+            (
+                "[https://a.dev](https://a.dev)**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            (
+                "[**https://a.dev**](https://a.dev)**，请看**",
+                "bold",
+                &["https://a.dev", "，请看"],
+            ),
         ] {
             let (doc, _) = round_trip(md);
-            let marked: Vec<_> = doc
+            let texts: Vec<_> = doc
                 .child(0)
                 .content()
                 .children()
                 .iter()
-                .filter(|n| !n.marks().is_empty())
-                .map(|n| (n.text().unwrap(), n.marks()[0].ty.name()))
+                .filter(|n| n.marks().iter().any(|m| m.ty.name() == mark))
+                .map(|n| n.text().unwrap())
                 .collect();
-            assert_eq!(marked, [(text, mark)]);
+            assert_eq!(texts, marked, "{md}");
         }
     }
 
@@ -2541,6 +2575,20 @@ mod tests {
         let paragraph = doc.child(0).content();
         let texts: Vec<_> = paragraph.children().iter().map(Node::text).collect();
         assert_eq!(texts, ["见 ", "https://example.com", "。下一句"].map(Some));
+    }
+
+    #[test]
+    fn cjk_text_is_read_the_same_after_every_line_ending() {
+        for br in ["\n", "\r", "\r\n"] {
+            let (doc, _) = round_trip(&format!("**注意：**请看{br}www.a.dev很好"));
+            let paragraph = doc.child(0).content();
+            let texts: Vec<_> = paragraph.children().iter().map(Node::text).collect();
+            let between = format!("请看{br}");
+            assert_eq!(
+                texts,
+                ["注意：", between.as_str(), "www.a.dev", "很好"].map(Some)
+            );
+        }
     }
 
     #[test]

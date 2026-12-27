@@ -34,8 +34,8 @@ use markdown::{
     mdast::{self, AlignKind, AttributeContent, AttributeValue, Node},
 };
 
+use self::container::Segment;
 pub use self::incremental::MarkdownStream;
-use self::{container::Segment, offsets::Inserted};
 pub(crate) use self::{
     incremental::{Incremental, Parsed, SharedBlock},
     streaming::repair_streaming,
@@ -184,7 +184,7 @@ fn parse_trees<'s>(
 /// of the tree again (`offsets.rs`): its positions are offsets in `text`.
 fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     // MDX has no autolink literals.
-    let (mut source, mut inserted) = beside_cjk_text(text, !parser.options.mdx);
+    let (mut source, mut inserted) = offsets::beside_cjk_text(text, !parser.options.mdx);
     let strip = !inserted.is_empty();
     let mut root = Mdast(parse_tree(parser, &source, first));
     if parser.options.math {
@@ -240,36 +240,16 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     Tree { source: text, root }
 }
 
-/// Markdown `text` as the parser is given it, with what makes it read text
-/// beside CJK characters as this module says: marks beside emphasis
-/// (`cjk.rs`) and, with `urls`, the ends of bare URLs (`autolink.rs`).
-fn beside_cjk_text(text: &str, urls: bool) -> (Cow<'_, str>, Inserted) {
-    let mut inserted = Inserted::default();
-    let mut ends = Vec::new();
-    let ended = if urls {
-        autolink::end_urls(text, &mut ends)
-    } else {
-        Cow::Borrowed(text)
-    };
-    inserted.insert(&ends, autolink::END.len_utf8());
-    let mut marks = Vec::new();
-    let marked = match cjk::mark(&ended, &mut marks) {
-        Cow::Owned(marked) => Some(marked),
-        Cow::Borrowed(_) => None,
-    };
-    inserted.insert(&marks, cjk::MARK.len_utf8());
-    (marked.map_or(ended, Cow::Owned), inserted)
-}
-
 /// The syntax tree of Markdown `text`, for `RichEditor`: GitHub's Markdown
 /// with the readings of this module that need no option, so a text means the
-/// same in both.
+/// same in both. Its positions are not to be used: they are offsets in the text
+/// as parsed.
 #[cfg(feature = "rich-editor")]
 pub(crate) fn read_tree(text: &str) -> Result<Mdast, String> {
-    let (source, inserted) = beside_cjk_text(text, true);
+    let (source, inserted) = offsets::beside_cjk_text(text, true);
     let mut root = Mdast(to_mdast(&source, github())?);
     if !inserted.is_empty() {
-        offsets::restore(&mut root, &source, &inserted, true);
+        offsets::strip_tree(&mut root);
     }
     Ok(root)
 }
