@@ -942,10 +942,11 @@ impl<M: TextEngine> Core<M> {
         if !defer {
             self.queue_spacing(parent, NO_KEY, None);
         }
-        if self.pointer_none_classes > 0 && self.pointer_region(parent).is_some() {
+        if self.pointer_none_classes > 0
+            && let Some(top) = self.pointer_region(parent)
+        {
             // It no longer inherits the region's `none`.
-            self.pointer_pending.push(key);
-            self.pointer_events_moved(parent);
+            self.pointer_pending.extend([key, top]);
         }
         self.groups_changed(key, parent);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();

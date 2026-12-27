@@ -251,10 +251,12 @@
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
   target, `none` at the top of what it blocks, and nothing below that. A popup or dialog inherits none of it from the
-  view that opens it, which its native view is not in (`Node::takes_pointer_apart`) (`classes.rs` `update_pointer_events`, run over
-  a region when a style or a class, an insert or a removal changes it; the node
-  keeps what it mounts, `class_pointer`, so only changes are sent; `pointer_none_classes` counts the views with
-  `none`, so apps without one skip it).
+  view that opens it, which its native view is not in. The native view of a popup in a dialog is in the dialog's, so a
+  dialog that is `none` itself mounts `box-none` while a popup is in it; one that is `box-only` blocks it.
+  `classes.rs` `update_pointer_events` runs over a region when a style or a class, an insert or a removal changes it;
+  the node keeps what it mounts, `class_pointer`, so only changes are sent, and what its own classes say in
+  `pointer_bits`, which the walks and hit tests read of every view they pass. `pointer_none_classes` counts the views
+  with `none`, so apps without one skip it.
 - **`currentColor`**: a border, an outline or a ring whose classes set a width and no color (`border`, `outline-2`,
   `ring`; preflight's `border: 0 solid`) is drawn in the node's text color: its inline style's, its classes', else the one
   it inherits, else black (`CurrentColor`, `Decl::CurrentColor`; such classes depend on `deps::CURRENT_COLOR`). Each node

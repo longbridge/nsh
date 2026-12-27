@@ -824,6 +824,50 @@ fn pointer_events_none_around_a_popup_does_not_reach_into_it() {
     }
 }
 
+/// The native view of a popup opened in a dialog is in the dialog's, so a
+/// dialog that is `none` itself lets touches through while one is in it.
+#[test]
+fn a_dialog_that_takes_no_pointer_lets_it_through_to_its_popups() {
+    use crate::props::PointerEvents as P;
+    // 2 none { 4 dialog none { 6, 8 popup { 10 } } }
+    let mut c = core();
+    view_with_classes(&mut c, 2, "pointer-events-none");
+    let mut ops = Vec::new();
+    for (id, parent, tag, classes) in [
+        (4, 2, Tag::Modal, "pointer-events-none"),
+        (6, 4, Tag::View, "p-1"),
+        (8, 4, Tag::Overlay, "p-1"),
+        (10, 8, Tag::View, "p-1"),
+    ] {
+        ops.extend([
+            Op::Create { id, tag },
+            class_op(id, classes),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let mounted = |c: &Core<FakeEngine>| {
+        [2, 4, 6, 8, 10].map(|id| c.nodes[c.key(id).unwrap() as usize].class_pointer)
+    };
+    assert_eq!(
+        mounted(&c),
+        [P::None, P::BoxNone, P::None, P::Auto, P::Auto]
+    );
+    // Closed, it takes none again.
+    c.apply(Op::Remove {
+        parent: 4,
+        child: 8,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    assert_eq!(mounted(&c)[..3], [P::None, P::None, P::Auto]);
+}
+
 #[test]
 fn a_part_projected_focused_follows_a_press_moving_the_focus() {
     use crate::{
@@ -934,7 +978,7 @@ fn presses_outside_a_clip_path_pass_through() {
 /// value of its own (#8598), and one in it still does.
 #[test]
 fn presses_passed_on_count_the_pointer_events_inside_the_element() {
-    // 2 none { 4 row { 6, 8 .., 10 none { 12, 14 auto } } }, each 20 wide.
+    // 2 none { 4 row { 6, 8 .. { 16 }, 10 none { 12, 14 auto } } }, each 20 wide.
     for beside in ["", "none", "auto", "box-none", "box-only"] {
         let mut c = core();
         view_with_classes(&mut c, 2, "pointer-events-none");
@@ -944,7 +988,8 @@ fn presses_passed_on_count_the_pointer_events_inside_the_element() {
             (6, 4, "w-[20px] h-[20px]".to_owned()),
             (8, 4, {
                 let set = match beside {
-                    "" => String::new(),
+                    // `box-only` is a value of the style alone.
+                    "" | "box-only" => String::new(),
                     value => format!("pointer-events-{value}"),
                 };
                 format!("w-[20px] h-[20px] {set}")
@@ -952,6 +997,7 @@ fn presses_passed_on_count_the_pointer_events_inside_the_element() {
             (10, 4, "flex-row pointer-events-none".to_owned()),
             (12, 10, "w-[20px] h-[20px]".to_owned()),
             (14, 10, "w-[20px] h-[20px] pointer-events-auto".to_owned()),
+            (16, 8, "w-[20px] h-[20px]".to_owned()),
         ] {
             ops.extend([
                 Op::Create { id, tag: Tag::View },
@@ -970,6 +1016,12 @@ fn presses_passed_on_count_the_pointer_events_inside_the_element() {
                 });
             }
         }
+        if beside == "box-only" {
+            ops.push(style_op(
+                8,
+                &[("pointerEvents", StyleValue::Str("box-only"))],
+            ));
+        }
         apply(&mut c, ops);
         c.commit().unwrap();
         let pressed = |x| {
@@ -977,8 +1029,12 @@ fn presses_passed_on_count_the_pointer_events_inside_the_element() {
                 .map(PressTarget::node)
         };
         assert_eq!(pressed(10.0), Some(6), "beside {beside:?}");
-        let takes = !matches!(beside, "none" | "box-none");
-        assert_eq!(pressed(30.0), takes.then_some(8), "{beside:?} itself");
+        let takes = match beside {
+            "none" => None,
+            "box-only" => Some(8),
+            _ => Some(16),
+        };
+        assert_eq!(pressed(30.0), takes, "{beside:?} itself");
         assert_eq!(pressed(50.0), None, "in a `none` of the element's");
         assert_eq!(pressed(70.0), Some(14), "an `auto` in that");
     }

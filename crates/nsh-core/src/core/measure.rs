@@ -5,7 +5,9 @@
 
 use std::{cell::RefCell, cmp::Reverse, sync::Arc};
 
-use super::{Core, Key, Kind, NO_KEY, list::ListState, scroll_axis_range, scroll_end_offset};
+use super::{
+    Core, Key, Kind, NO_KEY, list::ListState, pointer_bit, scroll_axis_range, scroll_end_offset,
+};
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
     chunked_slab::Slab,
@@ -149,14 +151,27 @@ impl super::Node {
     }
 }
 
+/// What a view a passed-on pointer is looked for in takes of the
+/// `pointerEvents` around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Around {
+    /// No `none`.
+    Open = 0,
+    /// The `none` of a view inside the element the pointer is passed on
+    /// into.
+    None = 1,
+    /// It is that element: neither its own value nor those around it count.
+    Top = 2,
+}
+
 /// How a pointer meets a node ([`Core::pointer_hit`]).
-struct PointerHit {
+struct PointerHit<'a> {
+    node: &'a super::Node,
     /// The node itself is hit.
     own: bool,
-    /// Its children are looked into.
-    children: bool,
-    /// Its children inherit `none`.
-    none: bool,
+    /// What its children take of it; `None` when they are not looked into.
+    children: Option<Around>,
     /// The point in its content (its scroll offset and zoom undone).
     inner: Point<Points>,
 }
@@ -274,29 +289,22 @@ impl<M: TextEngine> Core<M> {
         self.press_target_in(
             key,
             point(page.x - origin.x, page.y - origin.y),
-            true,
-            false,
+            Around::Top,
         )
     }
 
-    fn press_target_in(
-        &self,
-        key: Key,
-        p: Point<Points>,
-        top: bool,
-        none: bool,
-    ) -> Option<PressTarget> {
-        let hit = self.pointer_hit(key, p, top, none)?;
-        if hit.children
-            && let Some(found) = self.find_hit_child(key, hit.inner, |child| {
+    fn press_target_in(&self, key: Key, p: Point<Points>, around: Around) -> Option<PressTarget> {
+        let hit = self.pointer_hit(key, p, around)?;
+        if let Some(around) = hit.children
+            && let Some(found) = self.find_hit_child(key, hit.node, hit.inner, |child| {
                 let origin = self.nodes[child as usize].frame.origin;
                 let at = point(hit.inner.x - origin.x, hit.inner.y - origin.y);
-                self.press_target_in(child, at, false, hit.none)
+                self.press_target_in(child, at, around)
             })
         {
             return Some(found);
         }
-        let node = &self.nodes[key as usize];
+        let node = hit.node;
         if !hit.own {
             return None;
         }
@@ -313,13 +321,43 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// How a pointer at `p` (`key`'s coordinates) meets `key`: `None` when
-    /// neither it nor anything in it can be hit there. `top`: `key`'s own
-    /// `pointerEvents` do not count, nor do those around it. `none`: it
-    /// inherits `none` from a view below that top. Not its `class_pointer`,
-    /// which counts a `none` above the top too (#8598).
-    fn pointer_hit(&self, key: Key, p: Point<Points>, top: bool, none: bool) -> Option<PointerHit> {
+    /// neither it nor anything in it can be hit there. The `pointerEvents`
+    /// above the element the pointer is passed on into do not count, though
+    /// `class_pointer` has them (#8598).
+    fn pointer_hit(&self, key: Key, p: Point<Points>, around: Around) -> Option<PointerHit<'_>> {
         use crate::props::PointerEvents;
         let node = &self.nodes[key as usize];
+        let bits = node.pointer_bits;
+        let set = node
+            .props
+            .as_deref()
+            .map_or(PointerEvents::Auto, |p| p.pointer_events);
+        // Whether it is hit itself, and what its children take of it.
+        let (mut own, mut children) = (true, Some(Around::Open));
+        // Most views say nothing of it, nor does one with `auto` that
+        // inherits no `none`.
+        let says = bits & (pointer_bit::NONE | pointer_bit::BOX_NONE | pointer_bit::BOX_ONLY);
+        if (says | around as u8 != 0 || set != PointerEvents::Auto) && around != Around::Top {
+            let none = bits & pointer_bit::OTHER == 0
+                && (bits & pointer_bit::NONE != 0 || around == Around::None);
+            let pointer = match set {
+                PointerEvents::Auto if !none => pointer_bit::other(bits),
+                PointerEvents::Auto if bits & pointer_bit::AUTO_INSIDE != 0 => {
+                    PointerEvents::BoxNone
+                }
+                PointerEvents::Auto => return None,
+                set => set,
+            };
+            if none {
+                children = Some(Around::None);
+            }
+            match pointer {
+                PointerEvents::None => return None,
+                PointerEvents::BoxNone => own = false,
+                PointerEvents::BoxOnly => children = None,
+                PointerEvents::Auto => {}
+            }
+        }
         if node.layout.is_none()
             || !valid(&node.frame)
             || node.view_style.hidden
@@ -327,30 +365,12 @@ impl<M: TextEngine> Core<M> {
         {
             return None;
         }
+        if node.children.is_empty() {
+            children = None;
+        }
         let size = node.frame.size;
         let inside = p.x.0 >= 0.0 && p.y.0 >= 0.0 && p.x < size.width && p.y < size.height;
-        // Most views tried are beside the pointer, with nothing in them.
-        if !inside && node.children.is_empty() {
-            return None;
-        }
-        let class = match node.class_props.as_ref().and_then(|c| c.pointer_events) {
-            _ if top => PointerEvents::Auto,
-            Some(own) => own,
-            None if none => PointerEvents::None,
-            None => PointerEvents::Auto,
-        };
-        let pointer = match node.props.as_deref().map(|p| p.pointer_events) {
-            _ if top => PointerEvents::Auto,
-            Some(PointerEvents::Auto) | None => match class {
-                PointerEvents::None if node.pointer_auto_inside => PointerEvents::BoxNone,
-                class => class,
-            },
-            Some(set) => set,
-        };
-        if pointer == PointerEvents::None {
-            return None;
-        }
-        if !inside && (node.clips_hits() || pointer == PointerEvents::BoxOnly) {
+        if !inside && (children.is_none() || node.clips_hits()) {
             return None;
         }
         // Outside its `clipPath`, neither the view nor anything in it.
@@ -372,14 +392,14 @@ impl<M: TextEngine> Core<M> {
             None => p,
         };
         Some(PointerHit {
-            own: inside && pointer != PointerEvents::BoxNone,
-            children: pointer != PointerEvents::BoxOnly,
-            none: class == PointerEvents::None,
+            node,
+            own: own && inside,
+            children,
             inner,
         })
     }
 
-    /// The first `Some` `f` gives for the children of `key` a pointer at
+    /// The first `Some` `f` gives for the children of `key` (`node`) a pointer at
     /// `inner` (`key`'s content coordinates) can hit, topmost first, as the
     /// platform stacks them: the last of the highest
     /// [`super::Node::stack_rank`] (a sticky view above plain siblings of its
@@ -387,10 +407,10 @@ impl<M: TextEngine> Core<M> {
     fn find_hit_child<T>(
         &self,
         key: Key,
+        node: &super::Node,
         inner: Point<Points>,
         mut f: impl FnMut(Key) -> Option<T>,
     ) -> Option<T> {
-        let node = &self.nodes[key as usize];
         let has_ranked = node.has_ranked_children();
         if node.children.len() < HIT_COLUMN_MIN {
             if !has_ranked {
@@ -762,27 +782,24 @@ impl<M: TextEngine> Core<M> {
     /// The views a pointer at `p` (`key`'s coordinates) is over in `key`,
     /// innermost first, each with the point in it, as a platform picks
     /// them: the innermost, topmost view hit and the views around it.
-    /// `top` and `none` as in [`Self::pointer_hit`].
     fn hover_path_in(
         &self,
         key: Key,
         p: Point<Points>,
-        top: bool,
-        none: bool,
+        around: Around,
         path: &mut Vec<(Key, Point<Points>)>,
     ) -> bool {
-        let Some(hit) = self.pointer_hit(key, p, top, none) else {
+        let Some(hit) = self.pointer_hit(key, p, around) else {
             return false;
         };
-        let inner = hit.children
-            && self
-                .find_hit_child(key, hit.inner, |child| {
-                    let origin = self.nodes[child as usize].frame.origin;
-                    let at = point(hit.inner.x - origin.x, hit.inner.y - origin.y);
-                    self.hover_path_in(child, at, false, hit.none, path)
-                        .then_some(())
-                })
-                .is_some();
+        let inner = hit.children.is_some_and(|around| {
+            self.find_hit_child(key, hit.node, hit.inner, |child| {
+                let origin = self.nodes[child as usize].frame.origin;
+                let at = point(hit.inner.x - origin.x, hit.inner.y - origin.y);
+                self.hover_path_in(child, at, around, path).then_some(())
+            })
+            .is_some()
+        });
         if inner || hit.own {
             path.push((key, p));
         }
@@ -807,7 +824,7 @@ impl<M: TextEngine> Core<M> {
                     mouse.page_position.x - origin.x,
                     mouse.page_position.y - origin.y,
                 );
-                self.hover_path_in(key, at, true, false, &mut path);
+                self.hover_path_in(key, at, Around::Top, &mut path);
             }
             // The cursor the innermost view under the pointer sets, as a
             // platform picks it (#4971); an input's own is the text cursor.
@@ -1487,7 +1504,7 @@ impl<M: TextEngine> Core<M> {
 
 #[cfg(test)]
 mod tests {
-    use super::Core;
+    use super::{Around, Core};
     use crate::{
         EventKind, StyleValue,
         geometry::{point, px, size_pt},
@@ -2010,14 +2027,14 @@ mod tests {
                 let p = point(px(x), px(y));
                 let got = c.press_target(2, p);
                 // Compute reference press target on `scroll_key` using `ref_order`.
-                let hit = c.pointer_hit(scroll_key, p, true, false).unwrap();
+                let hit = c.pointer_hit(scroll_key, p, Around::Top).unwrap();
                 let expected = ref_order
                     .iter()
                     .copied()
                     .find_map(|child| {
                         let origin = c.nodes[child as usize].frame.origin;
                         let at = point(hit.inner.x - origin.x, hit.inner.y - origin.y);
-                        c.press_target_in(child, at, false, false)
+                        c.press_target_in(child, at, Around::Open)
                     })
                     .or_else(|| {
                         let n = &c.nodes[scroll_key as usize];
@@ -2320,8 +2337,7 @@ mod tests {
                     let hit = black_box(&c).hover_path_in(
                         scroll_key,
                         point(px(100.0), px(y)),
-                        true,
-                        false,
+                        Around::Top,
                         &mut path,
                     );
                     black_box(hit);

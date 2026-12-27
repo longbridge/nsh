@@ -12,7 +12,7 @@
 //! group name and state bits that changed, and walks only the subtrees that
 //! hold such readers (`restyle_group_readers`).
 
-use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes};
+use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes, pointer_bit};
 use crate::{
     element::JsEvent,
     geometry::{Corners, Points, Size},
@@ -3168,24 +3168,38 @@ impl<M: TextEngine> Core<M> {
     /// The outermost of `key` and its ancestors whose classes say
     /// `pointer-events-none`, with no `pointer-events-auto` above it: the
     /// top of the region `key`'s class `pointer-events` depends on. A region
-    /// ends at a popup or dialog ([`super::Node::takes_pointer_apart`]).
+    /// ends at a popup or dialog ([`pointer_bit::APART`]).
+    ///
+    /// A call of its own: in the inserts and removals it is made from, the
+    /// loop would share their registers and cost more on every level.
+    #[inline(never)]
     pub(super) fn pointer_region(&self, key: Key) -> Option<Key> {
         let mut top = None;
         let mut k = key;
-        while k != NO_KEY {
-            let node = &self.nodes[k as usize];
-            match node.class_props.as_ref().and_then(|c| c.pointer_events) {
-                Some(PointerEvents::None) => top = Some(k),
+        loop {
+            // Most views say nothing of it.
+            let bits = loop {
+                if k == NO_KEY {
+                    return top;
+                }
+                let node = &self.nodes[k as usize];
+                let bits = node.pointer_bits & !pointer_bit::AUTO_INSIDE;
+                if bits != 0 {
+                    break bits;
+                }
+                k = node.parent;
+            };
+            if bits & pointer_bit::NONE != 0 {
+                top = Some(k);
+            } else if bits & pointer_bit::OTHER != 0 && top.is_some() {
                 // Above an `auto`, nothing reaches below it.
-                Some(_) if top.is_some() => return top,
-                _ => {}
+                return top;
             }
-            if node.takes_pointer_apart() {
-                break;
+            if bits & pointer_bit::APART != 0 {
+                return top;
             }
-            k = node.parent;
+            k = self.nodes[k as usize].parent;
         }
-        top
     }
 
     /// `parent` gained or lost a child: the region it is in follows, at
@@ -3228,99 +3242,76 @@ impl<M: TextEngine> Core<M> {
     /// it mounts `box-none` when a `pointer-events-auto` inside it is one,
     /// `none` when it holds none and the view above it lets touches
     /// through (the top of the region), and nothing more below a `none`.
-    /// A popup or dialog opened in it inherits none of this.
+    /// A popup or dialog opened in it inherits none of this, but a dialog
+    /// that is `none` mounts `box-none` for a popup in it, whose native view
+    /// is in the dialog's.
+    /// `top` is a region's ([`Self::pointer_region`]) or a view in none, so
+    /// it inherits no `none`.
     /// Only the views whose value changed are mounted again.
     pub(super) fn update_pointer_events(&mut self, top: Key) {
-        let inherited = {
-            let mut k = top;
-            let mut found = None;
-            while !self.nodes[k as usize].takes_pointer_apart() {
-                k = self.nodes[k as usize].parent;
-                if k == NO_KEY {
-                    break;
-                }
-                found = self.nodes[k as usize]
-                    .class_props
-                    .as_ref()
-                    .and_then(|c| c.pointer_events);
-                if found.is_some() {
-                    break;
-                }
-            }
-            found
-        };
-        self.mark_pointer_auto(top, inherited);
-        // `top` is the outermost `none` (or a view without one): nothing
-        // above it blocks touches natively.
-        let mut stack = vec![(top, inherited, false)];
-        while let Some((k, mut inherited, mut blocked)) = stack.pop() {
+        self.mark_pointer_auto(top, false);
+        let mut stack = Vec::new();
+        // The view, whether it inherits `none`, and whether a view above it
+        // already blocks it.
+        let mut next = Some((top, false, false));
+        while let Some((k, mut none, mut blocked)) = next {
             let node = &self.nodes[k as usize];
-            if node.takes_pointer_apart() {
-                (inherited, blocked) = (None, false);
+            let bits = node.pointer_bits;
+            if bits & pointer_bit::APART != 0 {
+                (none, blocked) = (false, false);
             }
-            let own = node.class_props.as_ref().and_then(|c| c.pointer_events);
-            let effective = own.or(inherited);
-            let mounted = match effective {
-                // React Native's: the view's own, natively; what is in it
-                // takes touches (`box-none`) or none (`box-only`).
-                Some(p @ (PointerEvents::BoxNone | PointerEvents::BoxOnly)) if own.is_some() => p,
-                Some(PointerEvents::None) if node.pointer_auto_inside => PointerEvents::BoxNone,
-                // A view above already blocks the subtree.
-                Some(PointerEvents::None) if blocked => PointerEvents::Auto,
-                Some(PointerEvents::None) => PointerEvents::None,
-                _ => PointerEvents::Auto,
+            let mounted = if bits & pointer_bit::OTHER != 0 {
+                // Not inherited: the views in a `box-none` take touches, and
+                // those in a `box-only` are blocked natively.
+                none = false;
+                pointer_bit::other(bits)
+            } else {
+                none |= bits & pointer_bit::NONE != 0;
+                match none {
+                    true if bits & pointer_bit::AUTO_INSIDE != 0 => PointerEvents::BoxNone,
+                    true if !blocked => PointerEvents::None,
+                    _ => PointerEvents::Auto,
+                }
             };
-            let blocked =
-                blocked || matches!(mounted, PointerEvents::None | PointerEvents::BoxOnly);
-            // Neither is inherited: the views in a `box-none` take touches,
-            // and those in a `box-only` are blocked natively.
-            let effective = match effective {
-                Some(PointerEvents::BoxNone | PointerEvents::BoxOnly) => Some(PointerEvents::Auto),
-                e => e,
-            };
+            blocked |= matches!(mounted, PointerEvents::None | PointerEvents::BoxOnly);
             for &c in &node.children {
-                stack.push((c, effective, blocked));
+                stack.push((c, none, blocked));
             }
             if node.class_pointer != mounted {
                 self.nodes[k as usize].class_pointer = mounted;
                 self.mark(k, dirty::VIEW_PROPS);
             }
+            next = stack.pop();
         }
     }
 
-    /// Sets `pointer_auto_inside` over `key`'s subtree (`inherited`: the
-    /// class value above it); returns whether a `pointer-events-auto` is in
-    /// it or it is one under a `none`.
-    fn mark_pointer_auto(&mut self, key: Key, mut inherited: Option<PointerEvents>) -> bool {
+    /// Sets [`pointer_bit::AUTO_INSIDE`] over `key`'s subtree (`none`: it
+    /// inherits `none`), and on a dialog with a popup in it; returns whether
+    /// a `pointer-events-auto` is in it or it is one under a `none`.
+    fn mark_pointer_auto(&mut self, key: Key, none: bool) -> bool {
         let node = &self.nodes[key as usize];
-        let apart = node.takes_pointer_apart();
-        if apart {
-            inherited = None;
-        }
-        let own = node.class_props.as_ref().and_then(|c| c.pointer_events);
-        let effective = match own.or(inherited) {
-            // Not inherited (`update_pointer_events`).
-            Some(PointerEvents::BoxNone | PointerEvents::BoxOnly) => Some(PointerEvents::Auto),
-            e => e,
-        };
-        let mut inside = false;
+        let bits = node.pointer_bits;
+        let apart = bits & pointer_bit::APART != 0;
+        // Any value of its own but `none` takes some touches under a `none`.
+        let other = bits & pointer_bit::OTHER != 0;
+        // The native view of a popup in a dialog is in the dialog's. (This
+        // counts `fixed` views and the popups of a dialog in it too: letting
+        // touches through for them changes no hit.)
+        let mut inside = apart && node.kind == Kind::Modal && node.subtree_overlays > 0;
         // Most views hold none: they are read only.
         if !node.children.is_empty() {
+            let inner = bits & pointer_bit::NONE != 0 || none && !apart && !other;
             let children = std::mem::take(&mut self.nodes[key as usize].children);
             for &c in &children {
-                inside |= self.mark_pointer_auto(c, effective);
+                inside |= self.mark_pointer_auto(c, inner);
             }
             self.nodes[key as usize].children = children;
         }
-        if self.nodes[key as usize].pointer_auto_inside != inside {
-            self.nodes[key as usize].pointer_auto_inside = inside;
+        if (bits & pointer_bit::AUTO_INSIDE != 0) != inside {
+            self.nodes[key as usize].pointer_bits ^= pointer_bit::AUTO_INSIDE;
         }
-        // Any value of its own but `none` takes some touches under a `none`.
         // Those in a popup need no way through the views that open it.
-        !apart
-            && (inside
-                || own.is_some_and(|o| o != PointerEvents::None)
-                    && inherited == Some(PointerEvents::None))
+        !apart && (inside || none && other)
     }
 
     /// Applies the node props classes and styles set.
@@ -3381,6 +3372,11 @@ impl<M: TextEngine> Core<M> {
             (false, true) => self.pointer_none_classes += 1,
             (true, false) => self.pointer_none_classes -= 1,
             _ => {}
+        }
+        if pointer {
+            let node = &mut self.nodes[key as usize];
+            node.pointer_bits &= !(pointer_bit::NONE | pointer_bit::OTHER);
+            node.pointer_bits |= pointer_bit::of_value(props.pointer_events);
         }
         let space = old.space != props.space;
         let input = old.placeholder_color != props.placeholder_color
