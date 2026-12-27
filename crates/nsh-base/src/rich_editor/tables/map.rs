@@ -6,7 +6,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use nsh_core::prelude::{Points, px};
 use rustc_hash::FxHashSet;
@@ -162,9 +162,8 @@ impl TableMap {
     pub fn compute(table: &Node) -> TableMap {
         #[cfg(test)]
         COMPUTED.with(|n| n.set(n.get() + 1));
-        let width = find_width(table);
         let height = table.child_count();
-        if !Self::fits(width, height) {
+        let Some(width) = find_width(table) else {
             return TableMap {
                 width: 0,
                 height: 0,
@@ -173,7 +172,7 @@ impl TableMap {
                 rects: Vec::new(),
                 col_widths: Vec::new(),
             };
-        }
+        };
         let mut map = vec![0usize; width * height];
         // Which slots are filled: a cell at relative position 0 is
         // impossible (the first row starts there), but the map keeps 0
@@ -544,35 +543,40 @@ pub enum Axis {
     Vertical,
 }
 
-// The table's width: the widest row, counting cells of earlier rows that
-// span into it (prosemirror-tables' `findWidth`).
-fn find_width(table: &Node) -> usize {
-    let mut width: Option<usize> = None;
-    let mut has_rowspan = false;
-    for row in 0..table.child_count() {
-        let row_node = table.child(row);
-        let mut row_width: usize = 0;
-        if has_rowspan {
-            for j in 0..row {
-                let prev = table.child(j);
-                for i in 0..prev.child_count() {
-                    let cell = prev.child(i);
-                    if j + rowspan(cell) > row {
-                        row_width = row_width.saturating_add(colspan(cell));
-                    }
+// The widest row including the columns carried from earlier rows
+// (prosemirror-tables' `findWidth`). None for a grid past the slot cap.
+fn find_width(table: &Node) -> Option<usize> {
+    let height = table.child_count();
+    let limit = TableMap::MAX_SLOTS / height.max(1);
+    let mut width = 0;
+    let mut carried = 0;
+    // Each entry counts the columns that stop spanning at the start of
+    // a future row. The queue stays empty for a table without rowspans.
+    let mut ending = VecDeque::<usize>::new();
+    for (i, row) in table.content().iter().enumerate() {
+        carried -= ending.pop_front().unwrap_or(0);
+        let mut row_width = carried;
+        for cell in row.content().iter() {
+            let cols = colspan(cell);
+            row_width += cols;
+            if row_width > limit {
+                return None;
+            }
+            let rows = rowspan(cell);
+            if rows == 1 {
+                continue;
+            }
+            carried += cols;
+            if rows < height - i {
+                if ending.len() < rows {
+                    ending.resize(rows, 0);
                 }
+                ending[rows - 1] += cols;
             }
         }
-        for i in 0..row_node.child_count() {
-            let cell = row_node.child(i);
-            row_width = row_width.saturating_add(colspan(cell));
-            if rowspan(cell) > 1 {
-                has_rowspan = true;
-            }
-        }
-        width = Some(width.map_or(row_width, |w| w.max(row_width)));
+        width = width.max(row_width);
     }
-    width.unwrap_or(0)
+    Some(width)
 }
 
 // HTML's bounds for `colspan` and `rowspan`: a larger value counts as
@@ -674,6 +678,28 @@ mod tests {
     }
 
     #[test]
+    fn rowspans_contribute_their_columns_until_their_last_row() {
+        // The rows cover 2, 4, 6 and 5 columns. The first two spans
+        // expire together just before the last row.
+        let t = table(vec![
+            tr(vec![tds("a", 2, 3)]),
+            tr(vec![tds("b", 2, 2)]),
+            tr(vec![tds("c", 2, 2)]),
+            tr(vec![tds("d", 3, 1)]),
+        ]);
+        let map = TableMap::compute(&t);
+        assert_eq!((map.width, map.height), (6, 4));
+        assert_eq!(
+            map.problems,
+            [
+                TableProblem::Missing { row: 0, n: 4 },
+                TableProblem::Missing { row: 1, n: 2 },
+                TableProblem::Missing { row: 3, n: 1 },
+            ]
+        );
+    }
+
+    #[test]
     fn a_grid_past_the_slot_cap_maps_empty() {
         // 1100 cells of 1000 columns each: 1.1 million slots.
         let wide = table(vec![tr((0..1100)
@@ -690,6 +716,13 @@ mod tests {
         let config = EditorStateConfig::new(schema()).doc(doc(vec![wide]));
         let state = EditorState::create(config).unwrap();
         assert!(super::super::fix_tables(&state, None).is_none());
+
+        // Neither row is too wide alone. Together they need 1025 columns.
+        let mut rows = vec![tr(vec![]); 1024];
+        rows[0] = tr(vec![tds("a", 1000, 2)]);
+        rows[1] = tr(vec![tds("b", 25, 1)]);
+        let map = TableMap::compute(&table(rows));
+        assert_eq!(map.problems, [TableProblem::TooLarge]);
     }
 
     #[test]
@@ -735,6 +768,30 @@ mod tests {
                 .any(|p| matches!(p, TableProblem::ColwidthMismatch { pos: 0, .. })),
             "{problems:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_table_map_rowspans() {
+        use std::{hint::black_box, time::Instant};
+
+        // One vertical merge near the top of an otherwise ordinary table.
+        for rows in [256, 512, 1024] {
+            let mut first = vec![td("x"); 8];
+            first[0] = tds("a", 1, 2);
+            let mut body = vec![tr(first), tr(vec![td("x"); 7])];
+            body.extend((2..rows).map(|_| tr((0..8).map(|_| td("x")).collect())));
+            let t = table(body);
+            assert!(TableMap::compute(&t).problems.is_empty());
+            let start = Instant::now();
+            for _ in 0..10 {
+                black_box(TableMap::compute(&t));
+            }
+            eprintln!(
+                "TableMap {rows}x8 with one rowspan: {:?} per map",
+                start.elapsed() / 10
+            );
+        }
     }
 
     #[test]

@@ -138,6 +138,15 @@ fn call0(
     unsafe { guarded_vtable!(what, entry, (this: *mut c_void = services) -> HRESULT) }
 }
 
+fn try_guarded_bstr(call: impl FnOnce(*mut *mut c_void) -> Option<HRESULT>) -> Option<Vec<u16>> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let hr = call(&mut raw);
+    // SAFETY: the called method wrote an out BSTR (or null), freed on drop.
+    let bstr = unsafe { windows::core::BSTR::from_raw(raw as *const u16) };
+    hr?.ok().ok()?;
+    Some(bstr.to_vec())
+}
+
 /// The text of `services` (`TxGetText`); `None` when the call failed or the services threw.
 fn try_get_text_raw(services: *mut c_void) -> Option<Vec<u16>> {
     // SAFETY: `services` is a live `ITextServices2`.
@@ -146,19 +155,13 @@ fn try_get_text_raw(services: *mut c_void) -> Option<Vec<u16>> {
             .base__
             .TxGetText
     };
-    let mut raw: *mut c_void = std::ptr::null_mut();
-    // SAFETY: live services with an out BSTR, ours once the call returns.
-    let hr = unsafe {
+    try_guarded_bstr(|out| unsafe {
         guarded_vtable!(
             "TxGetText",
             entry,
-            (this: *mut c_void = services, out: *mut *mut c_void = &mut raw) -> HRESULT,
+            (this: *mut c_void = services, out: *mut *mut c_void = out) -> HRESULT,
         )
-    };
-    // SAFETY: the BSTR the services allocated (or null), freed when dropped.
-    let bstr = unsafe { windows::core::BSTR::from_raw(raw as *const u16) };
-    hr?.ok().ok()?;
-    Some(bstr.to_vec())
+    })
 }
 
 /// `ITextDocument::Range` behind [`guarded`].
@@ -187,6 +190,58 @@ fn tom_range(
         .then(|| unsafe { windows::Win32::UI::Controls::RichEdit::ITextRange::from_raw(raw) })
 }
 
+/// The text of `range` and the story length, or `None` when either call fails.
+fn try_tom_range_text(
+    range: &windows::Win32::UI::Controls::RichEdit::ITextRange,
+) -> Option<(Vec<u16>, usize)> {
+    #[cfg(test)]
+    if FAIL_NEXT_TOM_TEXT.with(|f| f.replace(false)) {
+        return None;
+    }
+    let mut story_len = 0i32;
+    // SAFETY: live `ITextRange` with a local out value.
+    let hr = unsafe {
+        guarded_vtable!(
+            "ITextRange::GetStoryLength",
+            Interface::vtable(range).GetStoryLength,
+            (
+                this: *mut c_void = range.as_raw(),
+                out: *mut i32 = &mut story_len,
+            ) -> HRESULT,
+        )
+    }?;
+    hr.ok().ok()?;
+    let story_len = usize::try_from(story_len).ok()?;
+    let text = try_guarded_bstr(|out| unsafe {
+        guarded_vtable!(
+            "ITextRange::GetText",
+            Interface::vtable(range).GetText,
+            (
+                this: *mut c_void = range.as_raw(),
+                out: *mut *mut c_void = out,
+            ) -> HRESULT,
+        )
+    })?;
+    Some((text, story_len))
+}
+
+/// The selection of `services` as they keep it (`EM_EXGETSEL`).
+fn raw_selection_of(services: *mut c_void) -> (u32, u32) {
+    let mut range = CHARRANGE::default();
+    let handled = send_raw(
+        services,
+        EM_EXGETSEL,
+        WPARAM(0),
+        LPARAM(&mut range as *mut CHARRANGE as isize),
+    )
+    .is_some_and(|(hr, _)| hr == S_OK);
+    if handled {
+        (range.cpMin.max(0) as u32, range.cpMax.max(0) as u32)
+    } else {
+        (0, 0)
+    }
+}
+
 /// `EN_CHANGE`: the text changed.
 const EN_CHANGE: u32 = 0x0300;
 /// `EN_SELCHANGE`.
@@ -196,7 +251,7 @@ const EN_STARTCOMPOSITION: u32 = 0x0713;
 /// `EN_ENDCOMPOSITION` (RichEdit 8).
 const EN_ENDCOMPOSITION: u32 = 0x0714;
 /// `EM_EMPTYUNDOBUFFER`.
-const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
+pub(crate) const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
 
 /// What `msftedit.dll` gives: the factory and the interfaces' IIDs.
 struct Lib {
@@ -491,6 +546,9 @@ pub(crate) struct Notes {
     /// The text change came from `EM_UNDO` or `EM_REDO`, which must restore
     /// earlier text (including an over-length programmatic value) verbatim.
     pub(crate) from_undo_redo: bool,
+    /// The raw selection from before one of RichEdit's own timers changed the
+    /// text: its spelling service corrected a word after the edit was over.
+    pub(crate) changed_by_timer: Option<(u32, u32)>,
 }
 
 impl Notes {
@@ -503,6 +561,7 @@ impl Notes {
             && !self.composition_ended_unseen
             && self.composition_ended_span.is_none()
             && !self.from_undo_redo
+            && self.changed_by_timer.is_none()
     }
 }
 
@@ -534,6 +593,8 @@ struct Host {
     props: RefCell<Props>,
     caret: Cell<Caret>,
     notes: Cell<Notes>,
+    /// The field undoes corrections: only then a timer looks for one.
+    keeps_typed: Cell<bool>,
     /// Set synchronously on `EN_STARTCOMPOSITION` and cleared on
     /// `EN_ENDCOMPOSITION`, before the deferred `NOTES_LATER` timer reaches
     /// `InputState::process`.
@@ -607,6 +668,8 @@ thread_local! {
     static FAIL_NEXT_SET_TEXT: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static FAIL_NEXT_SET_SEL: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static FAIL_NEXT_TOM_TEXT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Causes the next [`Editor::try_set_text`] call on this thread to fail once.
@@ -619,6 +682,12 @@ pub(crate) fn fail_next_set_text() {
 #[cfg(test)]
 pub(crate) fn fail_next_set_selection() {
     FAIL_NEXT_SET_SEL.with(|f| f.set(true));
+}
+
+/// Causes the next TOM prefix read on this thread to fail once.
+#[cfg(test)]
+fn fail_next_tom_text() {
+    FAIL_NEXT_TOM_TEXT.with(|f| f.set(true));
 }
 
 /// While a field is drawn ([`Editor::drawing`]).
@@ -656,6 +725,7 @@ impl Editor {
             props: RefCell::new(props),
             caret: Cell::new(Caret::default()),
             notes: Cell::new(Notes::default()),
+            keeps_typed: Cell::new(false),
             en_composing: Cell::new(false),
             active_comp: Cell::new(None),
             ime_composing: Cell::new(false),
@@ -767,6 +837,24 @@ impl Editor {
     #[cfg(test)]
     pub(crate) fn client_transform(&self) -> ClientTransform {
         self.host().client_transform.get()
+    }
+
+    /// Whether the field keeps words as typed, so that a correction one of
+    /// RichEdit's own timers makes is noted ([`Notes::changed_by_timer`]).
+    pub(crate) fn set_keeps_typed(&self, on: bool) {
+        self.host().keeps_typed.set(on);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keeps_typed(&self) -> bool {
+        self.host().keeps_typed.get()
+    }
+
+    /// Starts a timer as the services do, too late to fire by itself.
+    #[cfg(test)]
+    pub(crate) fn start_timer(&self, services_id: u32) {
+        // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
+        let _ = unsafe { tx_set_timer(self.host.cast_mut().cast(), services_id, 60_000) };
     }
 
     #[cfg(test)]
@@ -1128,19 +1216,7 @@ impl Editor {
     /// Current RichEdit selection as raw UTF-16 offsets via `EM_EXGETSEL`,
     /// without reading the document text.
     pub(crate) fn raw_selection(&self) -> (u32, u32) {
-        let mut range = CHARRANGE::default();
-        let handled = send_raw(
-            self.services.as_raw(),
-            EM_EXGETSEL,
-            WPARAM(0),
-            LPARAM(&mut range as *mut CHARRANGE as isize),
-        )
-        .is_some_and(|(hr, _)| hr == S_OK);
-        if handled {
-            (range.cpMin.max(0) as u32, range.cpMax.max(0) as u32)
-        } else {
-            (0, 0)
-        }
+        raw_selection_of(self.services.as_raw())
     }
 
     /// Sends the services a message: its result, and whether they handled
@@ -1202,6 +1278,15 @@ impl Editor {
     /// Whether RichEdit has notifications waiting to be delivered (`NOTES_LATER`).
     pub(crate) fn has_notes(&self) -> bool {
         !self.host().notes.get().is_empty()
+    }
+
+    /// Notes that one of RichEdit's own timers made the changes noted so far,
+    /// with `selection` before it: in the tests it corrects no spelling.
+    #[cfg(test)]
+    pub(crate) fn note_timer_change(&self, selection: (u32, u32)) {
+        let mut notes = self.host().notes.get();
+        notes.changed_by_timer = Some(selection);
+        self.host().notes.set(notes);
     }
 
     /// Takes the notifications since the last time.
@@ -1326,6 +1411,28 @@ impl Editor {
     /// The text (plain, lines broken by `\r`, as the services keep it).
     pub(crate) fn text_units(&self) -> Vec<u16> {
         self.try_text_units().unwrap_or_default()
+    }
+
+    /// The prefix of up to `max_units` UTF-16 units, lines broken by `\r` as
+    /// the services keep them.
+    pub(crate) fn try_text_units_up_to(&self, max_units: usize) -> Option<Vec<u16>> {
+        if max_units == 0 {
+            return Some(Vec::new());
+        }
+        use windows::Win32::UI::Controls::RichEdit::ITextDocument;
+        let bits = self.host().props.borrow().bits;
+        if let Ok(doc) = self.services.cast::<ITextDocument>()
+            && let Some(range) = tom_range(&doc, 0, max_units.min(i32::MAX as usize) as i32)
+            && let Some((mut units, story_len)) = try_tom_range_text(&range)
+        {
+            let available =
+                story_len.saturating_sub(usize::from(has_implicit_paragraph_mark(bits)));
+            units.truncate(max_units.min(available));
+            return Some(units);
+        }
+        let mut units = self.try_text_units()?;
+        units.truncate(max_units);
+        Some(units)
     }
 
     /// Replaces the text (no undo, no notification but `EN_CHANGE`), returning
@@ -1631,18 +1738,15 @@ impl Editor {
         true
     }
 
-    /// Sets the selection to `start..end` via TOM while keeping a backward
-    /// selection's active start (`tomSelStartActive`) intact.
-    fn set_selection_preserving_active_end(&self, start: u32, end: u32) -> bool {
+    /// The selection through TOM, and whether its active end is its start: a
+    /// backward selection (`tomSelStartActive`).
+    fn tom_selection(
+        &self,
+    ) -> Option<(windows::Win32::UI::Controls::RichEdit::ITextSelection, bool)> {
         use windows::Win32::UI::Controls::RichEdit::{
             ITextDocument, ITextSelection, tomSelStartActive,
         };
-        if start == end {
-            return self.try_set_selection(start, end);
-        }
-        let Ok(doc) = self.services.cast::<ITextDocument>() else {
-            return false;
-        };
+        let doc = self.services.cast::<ITextDocument>().ok()?;
         let mut sel_raw: *mut c_void = std::ptr::null_mut();
         // SAFETY: live `ITextDocument` with a writable out-pointer.
         let hr = unsafe {
@@ -1653,7 +1757,7 @@ impl Editor {
             )
         };
         if !hr.is_some_and(|h| h.is_ok()) || sel_raw.is_null() {
-            return false;
+            return None;
         }
         // SAFETY: owned `ITextSelection` returned by `GetSelection`.
         let sel = unsafe { ITextSelection::from_raw(sel_raw) };
@@ -1667,7 +1771,36 @@ impl Editor {
             )
         }
         .is_some_and(|h| h.is_ok() && (flags & tomSelStartActive.0) != 0);
-        let (anchor, active) = if start_active {
+        Some((sel, start_active))
+    }
+
+    /// Whether a selection is backward: extending it moves its start.
+    pub(crate) fn selects_backward(&self) -> bool {
+        self.tom_selection()
+            .is_some_and(|(_, start_active)| start_active)
+    }
+
+    /// Sets the selection to `start..end` via TOM while keeping a backward
+    /// selection's active start (`tomSelStartActive`) intact.
+    fn set_selection_preserving_active_end(&self, start: u32, end: u32) -> bool {
+        self.set_selection_towards(start, end, None)
+    }
+
+    /// Sets the selection to `start..end`, its start the active end when
+    /// `backward`, or the end that is active now without one.
+    pub(crate) fn set_selection_towards(
+        &self,
+        start: u32,
+        end: u32,
+        backward: Option<bool>,
+    ) -> bool {
+        if start == end {
+            return self.try_set_selection(start, end);
+        }
+        let Some((sel, start_active)) = self.tom_selection() else {
+            return false;
+        };
+        let (anchor, active) = if backward.unwrap_or(start_active) {
             (end as i32, start as i32)
         } else {
             (start as i32, end as i32)
@@ -2447,11 +2580,17 @@ impl Drop for HostRef {
 
 #[cfg(test)]
 pub(crate) fn fire_notes_timer_for_host(host_ptr: usize) -> bool {
+    fire_timer_for_host(host_ptr, NOTES_LATER)
+}
+
+/// Fires the timer that `host_ptr`'s services keep as `services_id`, if any.
+#[cfg(test)]
+pub(crate) fn fire_timer_for_host(host_ptr: usize, services_id: u32) -> bool {
     let sys_id = TIMERS
         .try_with(|t| {
             t.borrow()
                 .iter()
-                .find(|&&(_, h, re)| h as usize == host_ptr && re == NOTES_LATER)
+                .find(|&&(_, h, re)| h as usize == host_ptr && re == services_id)
                 .map(|&(sys, _, _)| sys)
         })
         .ok()
@@ -2459,7 +2598,7 @@ pub(crate) fn fire_notes_timer_for_host(host_ptr: usize) -> bool {
     let Some(sys_id) = sys_id else {
         return false;
     };
-    // SAFETY: dispatches the real registered `NOTES_LATER` timer callback.
+    // SAFETY: dispatches the real registered timer callback.
     unsafe { timer_proc(HWND::default(), WM_TIMER, sys_id, 0) };
     true
 }
@@ -2503,15 +2642,37 @@ unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
             if services.is_null() {
                 return;
             }
+            // The field takes an edit it has not seen yet first, so what this
+            // timer changes is told apart from it.
+            let keeps_typed = host.keeps_typed.get();
+            let unseen = |notes: Notes| notes.changed || notes.composition_end;
+            if keeps_typed && unseen(host.notes.get()) {
+                (host.after_timer)();
+                // Taking it may have replaced the editor or killed the timer.
+                let live = TIMERS
+                    .try_with(|t| t.borrow().iter().any(|e| e.0 == id))
+                    .unwrap_or(false);
+                if !live || host.services.get() != services {
+                    return;
+                }
+            }
             let services_ref = ITextServices2::from_raw_borrowed(&services)
                 .expect("services")
                 .clone();
+            let selection = keeps_typed.then(|| raw_selection_of(services));
             send_raw(
                 services_ref.as_raw(),
                 WM_TIMER,
                 WPARAM(re_id as usize),
                 LPARAM(0),
             );
+            if selection.is_some() {
+                let mut notes = host.notes.get();
+                if notes.changed {
+                    notes.changed_by_timer = selection;
+                    host.notes.set(notes);
+                }
+            }
             (host.after_timer)();
         }
     }));
@@ -2760,12 +2921,18 @@ unsafe extern "system" fn tx_get_back_style(_: This, style: *mut TXTBACKSTYLE) -
     S_OK
 }
 
+/// Whether rich-text host bits imply RichEdit's final paragraph mark, which
+/// is not part of the field's text.
+fn has_implicit_paragraph_mark(bits: u32) -> bool {
+    bits & TXTBIT_RICHTEXT != 0
+}
+
 /// The text of `services`, whose host's property bits are `bits`: rich
 /// text always ends with a paragraph mark of its own, which is not the
 /// field's text and is left out. Returns `None` when `TxGetText` fails.
 fn try_text_of(services: *mut c_void, bits: u32) -> Option<Vec<u16>> {
     let mut units = try_get_text_raw(services)?;
-    if bits & TXTBIT_RICHTEXT != 0 && units.last() == Some(&u16::from(b'\r')) {
+    if has_implicit_paragraph_mark(bits) && units.last() == Some(&u16::from(b'\r')) {
         units.pop();
     }
     Some(units)
@@ -3669,6 +3836,64 @@ pub(crate) mod tests {
                 assert_eq!(e.try_selection(units.len()), Some(sel));
                 // Confirm the armed `fail_next_get_text` was NOT consumed by `try_selection`.
                 assert_eq!(e.try_text_units(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn text_units_up_to_reads_only_the_prefix() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            EM_SETTEXTMODE, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_PLAINTEXT, TM_RICHTEXT,
+            TXTBIT_MULTILINE,
+        };
+
+        for (bits, mode) in [
+            (
+                TXTBIT_RICHTEXT | TXTBIT_MULTILINE,
+                TM_RICHTEXT.0 | TM_MULTILEVELUNDO.0 | TM_MULTICODEPAGE.0,
+            ),
+            (
+                TXTBIT_MULTILINE,
+                TM_PLAINTEXT.0 | TM_MULTILEVELUNDO.0 | TM_MULTICODEPAGE.0,
+            ),
+        ] {
+            let e = Editor::new(
+                HWND::default(),
+                Props {
+                    bits,
+                    ..Props::default()
+                },
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+            .expect("RichEdit");
+            e.send(EM_SETTEXTMODE, mode as usize, 0);
+            for text in ["", "abc", "a\u{1F600}b\nc", "abc\n"] {
+                assert!(e.try_set_text(text));
+                let full = e.try_text_units().expect("full text");
+                for end in 0..=full.len() + 2 {
+                    assert_eq!(
+                        e.try_text_units_up_to(end),
+                        Some(full[..end.min(full.len())].to_vec()),
+                        "bits {bits:#x}, text {text:?}, end {end}"
+                    );
+                }
+                e.fail_next_get_text();
+                assert_eq!(
+                    e.try_text_units_up_to(2),
+                    Some(full[..2.min(full.len())].to_vec())
+                );
+                assert_eq!(
+                    e.try_text_units(),
+                    None,
+                    "the prefix read leaves TxGetText untried"
+                );
+                fail_next_tom_text();
+                assert_eq!(
+                    e.try_text_units_up_to(2),
+                    Some(full[..2.min(full.len())].to_vec()),
+                    "a failed TOM read falls back to a truncated TxGetText"
+                );
             }
         }
     }

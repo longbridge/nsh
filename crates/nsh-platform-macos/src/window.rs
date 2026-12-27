@@ -243,7 +243,8 @@ impl NshWindow {
 
 define_class!(
     /// A panel, popup or overlay of NSH's: an `NSPanel`, with its key status
-    /// set by `focusable` (a borderless panel cannot be key by default).
+    /// set by `focusable` (a borderless panel cannot be key by default). An
+    /// app run in the background never has it key ([`run_in_background`]).
     #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]
@@ -255,7 +256,7 @@ define_class!(
     impl NshPanel {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key(&self) -> bool {
-            self.ivars().focusable.get()
+            self.ivars().focusable.get() && !run_in_background()
         }
 
         #[unsafe(method(canBecomeMainWindow))]
@@ -1793,7 +1794,7 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
         return;
     }
     let (activate, focusable) = with_held(surface, id, |h| h.activate.get())
-        .map(|activate| (activate, window.canBecomeKeyWindow()))
+        .map(|activate| (activate, takes_keyboard(window)))
         .unwrap_or((true, true));
     // A window that does not activate (a panel) shows without taking the
     // keyboard, unless the app focuses it.
@@ -1824,7 +1825,7 @@ fn direct_restore(minimized: bool, key: bool, can_become_key: bool) -> bool {
 fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, focus: bool) {
     let app = NSApplication::sharedApplication(surface.mtm);
     let minimized = window.isMiniaturized();
-    let can_become_key = window.canBecomeKeyWindow();
+    let can_become_key = takes_keyboard(window);
     let direct = direct_restore(minimized, key, can_become_key);
     if focus && minimized && !direct {
         window.deminiaturize(None);
@@ -2262,7 +2263,7 @@ fn first_frame(surface: &Surface, id: NodeId) {
     };
     // A window that does not activate (a panel) shows without taking the
     // keyboard, unless the app focused it.
-    let key = focus || (window.canBecomeKeyWindow() && activate);
+    let key = focus || (takes_keyboard(&window) && activate);
     // The root has held the keyboard since the window was made (a field
     // the app focused meanwhile keeps it).
     order_front(surface, &window, activate, key, focus);
@@ -2505,6 +2506,9 @@ thread_local! {
     /// Whether the app runs in the background ([`in_background`]), once
     /// known: told by [`set_activation_policy`] or asked of AppKit once.
     static BACKGROUND: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Whether [`crate::run_app`] runs the app in the background
+    /// ([`run_in_background`]).
+    static RUN_IN_BACKGROUND: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the app runs in the background: it never activates, and AppKit
@@ -2604,14 +2608,35 @@ fn launched_by_launch_services() -> bool {
     unsafe { libc::getppid() == 1 }
 }
 
-/// The app was given an activation policy: it runs in the background when
-/// that is `Prohibited` ([`in_background`]).
+/// Whether [`crate::run_app`] runs the app in the background
+/// (`AppOptions::background`). AppKit gives the keyboard to one kind of
+/// window of such an app: a panel that does not activate it becomes key over
+/// the app in front as a field in it is pressed, and takes what the user
+/// types there. So NSH's panels ([`NshPanel`], an overlay's in `popup.rs`)
+/// say that they cannot become key.
+///
+/// Not for every app [`in_background`]: one that embeds NSH's views chose
+/// its policy itself, and may give its panels the keyboard.
+pub(crate) fn run_in_background() -> bool {
+    RUN_IN_BACKGROUND.get()
+}
+
+/// [`crate::run_app`] gave the app an activation policy: it runs in the
+/// background when that is `Prohibited` ([`in_background`],
+/// [`run_in_background`]).
 pub(crate) fn set_activation_policy(policy: objc2_app_kit::NSApplicationActivationPolicy) {
-    BACKGROUND.with(|b| {
-        b.set(Some(
-            policy == objc2_app_kit::NSApplicationActivationPolicy::Prohibited,
-        ))
-    });
+    let background = policy == objc2_app_kit::NSApplicationActivationPolicy::Prohibited;
+    BACKGROUND.set(Some(background));
+    RUN_IN_BACKGROUND.set(background);
+}
+
+/// Whether `window` takes the keyboard when it is shown, focused or pressed
+/// (`focusable`); in an app run in the background, whether it would.
+fn takes_keyboard(window: &NSWindow) -> bool {
+    match window.downcast_ref::<NshPanel>() {
+        Some(panel) => panel.ivars().focusable.get(),
+        None => window.canBecomeKeyWindow(),
+    }
 }
 
 fn background_key() -> Option<Retained<NSWindow>> {
@@ -2644,7 +2669,7 @@ pub(crate) fn is_key(window: &NSWindow) -> bool {
 pub(crate) fn became_key(surface: &Surface, window: &NSWindow) {
     // An overlay's panel holds the keyboard for its window.
     let window = &*crate::popup::key_window(objc2::Message::retain(window));
-    if !in_background(surface.mtm) || !window.canBecomeKeyWindow() {
+    if !in_background(surface.mtm) || !takes_keyboard(window) {
         return;
     }
     let old = background_key();

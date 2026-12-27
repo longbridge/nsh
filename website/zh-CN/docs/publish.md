@@ -402,7 +402,7 @@ Google Play 接收 Android App Bundle（`.aab`）。`nsh package --target androi
 | `name` | `android:label` | 图标下方显示的名称。商店中的名称在 Play Console 中设置。 |
 | `version` | `versionName` | 用户看到的版本号。 |
 | `build` | `versionCode` | 必须大于该应用在任何轨道上已上传的所有版本代码。 |
-| `icon` | 启动器图标 | 一张 PNG，或带单色图层（用于主题图标）的自适应图标（[图标](./packaging.md#icons)）。 |
+| `icon` | 启动器图标 | 一张 SVG 或 PNG，或带单色图层（用于主题图标）的自适应图标（[图标](./packaging.md#icons)）。 |
 | `android.targetSdk` | `targetSdkVersion` | 默认 35。Google Play 要求新应用和更新使用较新的级别（[目标 API 级别](./packaging.md#target-api-level)）。 |
 | `android.minSdk` | `minSdkVersion` | 默认 26。Google Play 不会向低于它的设备提供应用（[最低 API 级别](./packaging.md#最低-api-级别)）。 |
 | `android.permissions` | `<uses-permission>` | 声明的权限；其中一些需要在 Play Console 中填写声明（[权限](./packaging.md#permissions)）。 |

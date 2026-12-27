@@ -50,6 +50,11 @@ pub const MAX_DECODED_BYTES: u64 = 16 << 20;
 /// the oldest.
 pub const MAX_VOICES: usize = 32;
 
+/// What a play may take beyond its length to be heard to its end: opening
+/// the output and what the output buffers. Nothing reports the end of a
+/// voice, so a sound let go while it plays is freed this long after.
+pub(crate) const PLAY_LATENCY: Duration = Duration::from_secs(1);
+
 /// How often a player playing reports its position.
 pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 

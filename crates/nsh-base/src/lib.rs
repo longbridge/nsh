@@ -690,6 +690,18 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "editor")]
+    #[test]
+    fn editor_token_declares_bold_italic_and_operator() {
+        let declarations = nsh_core::element::declarations(&super::registry(), &[]);
+        assert!(
+            declarations.contains(
+                r#"export type EditorToken = "comment" | "keyword" | "string" | "number" | "title" | "attr" | "built" | "deletion" | "bold" | "italic" | "operator";"#
+            ),
+            "{declarations}"
+        );
+    }
+
     #[test]
     fn select_item_declares_keywords() {
         let declarations = nsh_core::element::declarations(&super::registry(), &[]);

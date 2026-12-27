@@ -499,16 +499,16 @@ impl Index {
             .enumerate()
             .map(|(i, e)| {
                 let app = by_emoji.get(&(i as u32));
-                let mut text = e.label.to_lowercase();
+                let mut text = crate::fold::fold(&e.label);
                 if let Some((label, _)) = app {
                     text.push('\n');
-                    text.push_str(&label.to_lowercase());
+                    crate::fold::push(&mut text, label);
                 }
                 names.push(text.len() as u32);
                 let app_words = app.into_iter().flat_map(|(_, keywords)| keywords);
                 for word in e.keywords.iter().chain(app_words) {
                     text.push('\n');
-                    text.push_str(&word.to_lowercase());
+                    crate::fold::push(&mut text, word);
                 }
                 text.into_boxed_str()
             })
@@ -955,7 +955,7 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
     });
     let query = computed(move || {
         if props.searchable.get() {
-            query_of(props.query, own_query).trim().to_lowercase()
+            crate::fold::fold(query_of(props.query, own_query).trim())
         } else {
             String::new()
         }
@@ -1495,6 +1495,28 @@ mod tests {
         assert!(matching(&ix, "好", None).contains(&thumbs));
         assert!(matching(&ix, "thumbs up", None).contains(&thumbs));
         assert_eq!(ix.annotations[&thumbs].0, "赞");
+    }
+
+    // `I`/`ı` and `İ`/`i` match each other, as in the other lists (#6778).
+    #[test]
+    fn queries_match_the_turkish_dotted_and_dotless_i() {
+        let catalog = catalog().unwrap();
+        let annotations = [
+            EmojiAnnotation::new("💡", "Işık").keywords(["İLHAM"]),
+            EmojiAnnotation::new("🌙", "HİLAL"),
+        ];
+        let ix = Index::new(catalog, &annotations);
+        let finds = |query: &str, emoji: &str| {
+            let i = catalog.find(emoji).unwrap() as u32;
+            matching(&ix, &crate::fold::fold(query), None).contains(&i)
+        };
+        for query in ["ışık", "Işık", "IŞIK", "işık", "ilham", "İlham"] {
+            assert!(finds(query, "💡"), "{query}");
+        }
+        for query in ["hilal", "Hilal", "HİLAL", "hıl"] {
+            assert!(finds(query, "🌙"), "{query}");
+        }
+        assert!(!finds("ilham", "🌙"));
     }
 
     #[test]

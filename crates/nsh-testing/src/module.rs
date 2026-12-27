@@ -1807,9 +1807,9 @@ fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
             _ => roots.push(i),
         }
     }
-    // The area every clipping view around a node leaves it: (left, top,
-    // right, bottom), `None` when none clips.
-    type Clip = Option<(f32, f32, f32, f32)>;
+    // The area every clipping view around a node leaves it, `None` when none
+    // clips.
+    type Clip = Option<nsh_core::Bounds<nsh_core::Points>>;
     fn build(
         i: usize,
         clip: Clip,
@@ -1819,12 +1819,9 @@ fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
         let node = &nodes[i];
         let (x, y) = (node.bounds.origin.x.0, node.bounds.origin.y.0);
         let (w, h) = (node.bounds.size.width.0, node.bounds.size.height.0);
-        let clipped = clip.is_some_and(|(l, t, r, b)| x < l || y < t || x + w > r || y + h > b);
+        let clipped = clip.is_some_and(|clip| crate::screen::cuts(&clip, &node.bounds));
         let inner = if node.clips || node.scroll.is_some() {
-            let own = (x, y, x + w, y + h);
-            Some(clip.map_or(own, |(l, t, r, b)| {
-                (l.max(own.0), t.max(own.1), r.min(own.2), b.min(own.3))
-            }))
+            Some(clip.map_or(node.bounds, |clip| clip.intersect(&node.bounds)))
         } else {
             clip
         };
@@ -2788,8 +2785,9 @@ impl Keyboard {
 
     /// Holds modifier keys down (`"mod"`, `"shift"`, `"alt"`, `"ctrl"`,
     /// `"meta"`, joined by `+`) until `up`: the presses, drags and hovers
-    /// meanwhile carry them (a Mod-click, a Shift-drag). Headless and on Linux;
-    /// elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// meanwhile carry them (a Mod-click, a Shift-drag). In a headless
+    /// run a focused view also hears each modifier's press and release.
+    /// Headless, Linux and Windows; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn down(this: Instance<Self>, keys: String) -> Result<(), JsError> {
         let steps = this.with(|k| k.steps.clone());
         steps.run(move |app| app.hold_keys(&keys, true)).await

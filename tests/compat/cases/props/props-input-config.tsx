@@ -1,7 +1,7 @@
 // A case of the API's test suite (docs/dev/compatibility.md): the props of
 // `<Input>` as the platform receives them on iOS (the scripts' default
 // platform): the keyboard (`keyboardType`, `returnKeyType`,
-// `autoCapitalize`, `autoCorrect`), `autoComplete` and iOS's
+// `autoCapitalize`, `autoCorrect`, `spellCheck`), `autoComplete` and iOS's
 // `textContentType` for it, `maxLength`, `submitBehavior`, `autoFocus`,
 // `selectTextOnFocus`, `caret`, `defaultValue` (the initial text, then the
 // user's) and `value` (the text, controlled: what the app sets it to). Its
@@ -20,6 +20,8 @@ function App() {
         autoCapitalize="none"
         autoCorrect={false}
       />
+      <Input testID="spell" spellCheck={true} autoCorrect={false} />
+      <Input testID="spell-off" spellCheck={false} />
       <Input testID="complete" autoComplete="one-time-code" />
       <Input testID="content-type" ios={{ textContentType: "emailAddress" }} />
       <Input testID="short" maxLength={4} />
