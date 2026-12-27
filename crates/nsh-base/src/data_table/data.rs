@@ -167,10 +167,11 @@ impl Column {
 
     /// Reaching a high array position creates headers for the positions
     /// in between. Allocate the cells only when the first value arrives.
-    #[cold]
+    #[inline(never)]
     fn put_new_or_sparse(&mut self, index: usize, row: usize, cell: Cell, rows: usize) {
         if Self::fits(index, rows) {
-            self.cells = vec![Cell::Empty; rows];
+            // Faster than `vec![Cell::Empty; rows]`, which clones each.
+            self.cells = (0..rows).map(|_| Cell::Empty).collect();
             self.cells[row] = cell;
             return;
         }
@@ -195,10 +196,10 @@ impl Column {
         if sparse.cells.len() >= rows.div_ceil(PLACES_PER_CELL) {
             let mut full = Vec::with_capacity(rows);
             for (r, value) in std::mem::take(&mut sparse.cells) {
-                full.resize(r, Cell::Empty);
+                full.extend((full.len()..r).map(|_| Cell::Empty));
                 full.push(value);
             }
-            full.resize(rows, Cell::Empty);
+            full.extend((full.len()..rows).map(|_| Cell::Empty));
             self.sparse = None;
             self.cells = full;
         }
@@ -268,6 +269,25 @@ impl Sparse {
     }
 }
 
+/// By row, which of `columns` have a sparse cell there; empty for none.
+fn row_masks<'a>(rows: usize, columns: impl Iterator<Item = &'a Column> + Clone) -> Vec<u64> {
+    let sparse = columns
+        .enumerate()
+        .filter_map(|(c, column)| Some((c, column.sparse.as_ref()?)));
+    let count: usize = sparse.clone().map(|(_, s)| s.cells.len()).sum();
+    if count == 0 {
+        return Vec::new();
+    }
+    let words = count.min(rows).next_power_of_two();
+    let mut masks = vec![0; words];
+    for (c, sparse) in sparse {
+        for (r, _) in &sparse.cells {
+            masks[r & (words - 1)] |= 1 << (c % 64);
+        }
+    }
+    masks
+}
+
 /// The rows of a table: columns of cells by field name and by position.
 #[derive(Debug, Clone, Default)]
 pub struct DataTableRows {
@@ -283,6 +303,8 @@ pub struct DataTableRows {
     /// Array positions with sparse cells, grouped by row. Empty when
     /// the array columns can all be read by index.
     indexed_masks: Vec<u64>,
+    /// The same of the named columns.
+    named_masks: Vec<u64>,
 }
 
 impl DataTableRows {
@@ -390,8 +412,11 @@ impl DataTableRows {
     /// A hash of every field of `row` (0-based among the rows given): the
     /// same while none of them changes.
     pub(crate) fn row_hash(&self, row: usize) -> u64 {
-        if !self.indexed_masks.is_empty() || self.hash_order.len() != self.named.len() {
+        if self.hash_order.len() != self.named.len() {
             return self.row_hash_by_field(row);
+        }
+        if !self.indexed_masks.is_empty() || !self.named_masks.is_empty() {
+            return self.row_hash_past_full(row);
         }
         let mut h = FxHasher::default();
         for &c in &self.hash_order {
@@ -405,8 +430,39 @@ impl DataTableRows {
         h.finish()
     }
 
-    /// Rust builders can add more fields at any time. They use the map
-    /// order directly, as do tables with sparse columns.
+    /// Of a table read from JS with sparse columns: only those with a cell
+    /// in the row are searched.
+    #[inline(never)]
+    fn row_hash_past_full(&self, row: usize) -> u64 {
+        let mask = |masks: &[u64]| match masks.len() {
+            0 => 0,
+            len => masks[row & (len - 1)],
+        };
+        let get = |column: &'_ Column, c: usize, mask: u64, h: &mut FxHasher| {
+            if let Some(cell) = column.cells.get(row) {
+                hash_cell(Some(cell), h);
+            } else if mask & (1 << (c % 64)) != 0 {
+                hash_cell(column.get(row), h);
+            } else {
+                hash_cell(None, h);
+            }
+        };
+        let mut h = FxHasher::default();
+        let named = mask(&self.named_masks);
+        for &c in &self.hash_order {
+            let (key, column) = &self.named[c];
+            key.hash(&mut h);
+            get(column, c, named, &mut h);
+        }
+        let indexed = mask(&self.indexed_masks);
+        for (c, column) in self.indexed.iter().enumerate() {
+            get(column, c, indexed, &mut h);
+        }
+        h.finish()
+    }
+
+    /// Rust builders can add more fields at any time: they use the map
+    /// order directly.
     #[cold]
     fn row_hash_by_field(&self, row: usize) -> u64 {
         let mut h = FxHasher::default();
@@ -414,14 +470,8 @@ impl DataTableRows {
             key.hash(&mut h);
             hash_cell(self.named[c].1.get(row), &mut h);
         }
-        if self.indexed_masks.is_empty() {
-            for column in &self.indexed {
-                hash_cell(column.cells.get(row), &mut h);
-            }
-        } else {
-            for (c, column) in self.indexed.iter().enumerate() {
-                hash_cell(self.indexed_cell(column, row, c), &mut h);
-            }
+        for column in &self.indexed {
+            hash_cell(column.get(row), &mut h);
         }
         h.finish()
     }
@@ -444,33 +494,15 @@ impl DataTableRows {
 
     /// Build the lookup indices once all JS rows have arrived.
     fn finish(&mut self) {
-        let count: usize = self
-            .indexed
-            .iter()
-            .filter_map(|c| c.sparse.as_ref())
-            .map(|s| s.cells.len())
-            .sum();
         // Reading an array row can rule out gaps in 64 columns with
         // one word. Rows and positions may share a bit. A hit still
         // checks the exact row in the column. As with named fields,
         // the index costs at most two words per sparse cell.
-        if count > 0 {
-            let words = count.min(self.len).next_power_of_two();
-            self.indexed_masks = vec![0; words];
-            for (c, column) in self.indexed.iter().enumerate() {
-                if let Some(sparse) = &column.sparse {
-                    for (r, _) in &sparse.cells {
-                        self.indexed_masks[r & (words - 1)] |= 1 << (c % 64);
-                    }
-                }
-            }
-        }
-        if count == 0 && self.named.iter().all(|(_, column)| column.sparse.is_none()) {
-            self.hash_order = self.names.values().copied().collect();
-        } else {
-            for (_, column) in &mut self.named {
-                column.finish();
-            }
+        self.indexed_masks = row_masks(self.len, self.indexed.iter());
+        self.named_masks = row_masks(self.len, self.named.iter().map(|(_, c)| c));
+        self.hash_order = self.names.values().copied().collect();
+        for (_, column) in &mut self.named {
+            column.finish();
         }
     }
 
@@ -575,10 +607,12 @@ impl DataTableRows {
         let rows = self.len;
         match cells {
             RowCells::Array(cells) => {
+                if let Some((last, _)) = cells.last()
+                    && *last >= self.indexed.len()
+                {
+                    self.indexed.resize_with(last + 1, Column::default);
+                }
                 for (c, cell) in cells {
-                    if *c >= self.indexed.len() {
-                        self.indexed.resize_with(c + 1, Column::default);
-                    }
                     self.indexed[*c].put(*c, r, || cell.clone(), rows);
                 }
             }
