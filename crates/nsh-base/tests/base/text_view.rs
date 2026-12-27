@@ -11,7 +11,7 @@ use nsh_base::{
     TextViewPart, TextViewParts, TextViewStyles, TextViewTaskPressEvent, text_view,
 };
 use nsh_core::{
-    Color, MountItem, StyleKey,
+    Color, Command, MountItem, PayloadValue, StyleKey,
     element::Style,
     platform::{Idiom, Os},
     prelude::*,
@@ -971,6 +971,150 @@ fn an_apps_inline_image_takes_its_share_and_its_place_in_the_line() {
     // One stands on the line, the other on the middle of its letters.
     let (low, middle) = (bounds("Low"), bounds("Middle"));
     assert!(middle.origin.y > low.origin.y, "{middle:?} by {low:?}");
+}
+
+/// Several images and nothing else in a paragraph and in a table's cell.
+#[component]
+fn RowsOfImages() -> impl IntoElement {
+    view().w(px(300.0)).child(text_view().html(concat!(
+        "<p><img src='https://example.com/a.png' alt='A' width='21' height='21'>",
+        "<a href='https://example.com'><img src='https://example.com/b.png' alt='B' width='40' height='10'></a></p>",
+        "<p><img src='https://example.com/c.png' alt='C' width='140' height='20'>",
+        "<img src='https://example.com/d.png' alt='D' width='140' height='20'>",
+        "<img src='https://example.com/e.png' alt='E' width='140' height='20'></p>",
+        "<p><img src='https://example.com/f.png' alt='F' width='40%'>",
+        "<img src='https://example.com/g.png' alt='G' width='40%'></p>",
+        "<table><tr><td><img src='https://example.com/h.png' alt='H' width='20' height='20'>",
+        "<img src='https://example.com/i.png' alt='I' width='20' height='20'></td></tr></table>",
+    )))
+}
+
+#[test]
+fn images_of_a_paragraph_stand_side_by_side_and_wrap() {
+    let app = desktop::<RowsOfImages>();
+    let nodes = app.screen().layout_nodes();
+    let bounds = |alt: &str| {
+        let id = app.screen().id(&format!("label:{alt}")).unwrap();
+        nodes.iter().find(|n| n.id == id).unwrap().bounds
+    };
+    let end = |b: Bounds<Points>| b.origin.x + b.size.width;
+    let bottom = |b: Bounds<Points>| b.origin.y + b.size.height;
+    // Side by side with their bottoms on the line, one of them in a link.
+    let (a, b) = (bounds("A"), bounds("B"));
+    assert_eq!((a.origin.x, b.origin.x), (px(0.0), end(a)), "{a:?} {b:?}");
+    assert_eq!(bottom(a), bottom(b), "{a:?} {b:?}");
+    // What does not fit wraps.
+    let (c, d, e) = (bounds("C"), bounds("D"), bounds("E"));
+    assert_eq!((d.origin.x, d.origin.y), (end(c), c.origin.y));
+    assert_eq!(e.origin.x, px(0.0), "{e:?}");
+    assert!(e.origin.y >= bottom(c), "{c:?} {e:?}");
+    // A percentage is of the text's width.
+    let (f, g) = (bounds("F"), bounds("G"));
+    assert_eq!((f.size.width, g.size.width), (px(120.0), px(120.0)));
+    assert_eq!((g.origin.x, g.origin.y), (end(f), f.origin.y));
+    let (h, i) = (bounds("H"), bounds("I"));
+    assert_eq!((i.origin.x, i.origin.y), (end(h), h.origin.y));
+}
+
+/// The app's own images of a paragraph: two icons, and two as wide as the
+/// text.
+#[component]
+fn RowsOfCustomImages() -> impl IntoElement {
+    view().w(px(300.0)).child(
+        text_view()
+            .markdown(concat!(
+                "![A](https://example.com/a.png)![B](https://example.com/b.png)\n\n",
+                "![Wide](https://example.com/c.png)![Wider](https://example.com/d.png)",
+            ))
+            .render_image(
+                |InContext(image, _): &InContext<
+                    nsh_base::text_view::Image,
+                    nsh_base::TextViewImageContext,
+                >| {
+                    let card = view().test_id(&format!("card:{}", image.alt));
+                    match image.alt.starts_with("Wide") {
+                        true => card.w_full().h(px(40.0)),
+                        false => card.size(px(21.0)),
+                    }
+                },
+            ),
+    )
+}
+
+#[test]
+fn an_apps_images_of_a_paragraph_stand_side_by_side_where_they_fit() {
+    let app = desktop::<RowsOfCustomImages>();
+    let bounds = |alt: &str| bounds_of(&app, &format!("card:{alt}"));
+    let (a, b) = (bounds("A"), bounds("B"));
+    assert_eq!((b.origin.x, b.origin.y), (px(21.0), a.origin.y), "{a:?}");
+    let (wide, wider) = (bounds("Wide"), bounds("Wider"));
+    assert_eq!((wide.size.width, wider.size.width), (px(300.0), px(300.0)));
+    assert!(wider.origin.y > wide.origin.y, "{wide:?} {wider:?}");
+}
+
+/// Images that say no size, or only one side of it: in a line, and several
+/// in a paragraph.
+#[component]
+fn UnsizedImages() -> impl IntoElement {
+    text_view().html(concat!(
+        "<p>Text <img src='https://example.com/a.png' alt='Line'></p>",
+        "<p>Text <img src='https://example.com/b.png' alt='Tall' height='30'></p>",
+        "<p><img src='https://example.com/c.png' alt='One'><img src='https://example.com/d.png' alt='Two'></p>",
+        "<p>Text <img src='https://example.com/wide.png' alt='Wide'></p>",
+    ))
+}
+
+#[test]
+fn an_image_in_a_line_has_its_natural_size_at_most_the_texts_width() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(300.0), px(800.0)));
+    core.mount_root(&nsh_core::element::Root::of::<UnsizedImages>());
+    let mut sizes = std::collections::HashMap::new();
+    let mut labels = std::collections::HashMap::new();
+    // Each image asks for its natural size once it is there.
+    while let Some(batch) = core.commit() {
+        for item in batch.items {
+            match item {
+                MountItem::ViewProps { id, props } => {
+                    if let Some(label) = props.accessibility.label.as_deref() {
+                        labels.insert(label.to_owned(), id);
+                    }
+                }
+                MountItem::Frame { id, frame } => {
+                    sizes.insert(id, frame.size);
+                }
+                MountItem::Command {
+                    command: Command::ImageInfo { id, uri },
+                    ..
+                } => {
+                    let (width, height) = match uri.contains("wide") {
+                        true => (600.0, 200.0),
+                        false => (120.0, 60.0),
+                    };
+                    let size = EventPayload::Map(vec![
+                        ("id", PayloadValue::Number(f64::from(id))),
+                        ("width", PayloadValue::Number(width)),
+                        ("height", PayloadValue::Number(height)),
+                    ]);
+                    core.component_event(nsh_core::ROOT_ID, EventKind::ImageInfo, &size);
+                }
+                _ => {}
+            }
+        }
+        core.run_component_tasks();
+    }
+    for (alt, width, height) in [
+        ("Line", 120.0, 60.0),
+        ("Tall", 60.0, 30.0),
+        ("One", 120.0, 60.0),
+        ("Two", 120.0, 60.0),
+        ("Wide", 300.0, 100.0),
+    ] {
+        assert_eq!(
+            sizes[&labels[alt]],
+            Size::new(px(width), px(height)),
+            "{alt}"
+        );
+    }
 }
 
 /// A named control as mounted for the platform, including its press handler.
