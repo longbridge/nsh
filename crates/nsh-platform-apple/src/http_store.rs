@@ -15,22 +15,36 @@ use std::{
     },
 };
 
+use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
 use nsh_engine::CacheOptions;
 use objc2::{
     AnyThread, Message,
     rc::{Retained, autoreleasepool},
 };
 use objc2_foundation::{
-    NSCachedURLResponse, NSHTTPCookieStorage, NSHTTPURLResponse, NSObjectProtocol, NSString, NSURL,
-    NSURLCache, NSURLCacheStoragePolicy, NSURLRequest, NSURLSessionConfiguration,
+    NSCachedURLResponse, NSData, NSHTTPCookieStorage, NSHTTPURLResponse, NSObjectProtocol,
+    NSString, NSURL, NSURLCache, NSURLCacheStoragePolicy, NSURLRequest, NSURLSessionConfiguration,
     NSURLSessionDataTask, NSURLSessionTask, ns_string,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 
 /// The HTTP cache of an embedded app holds as much as the system's shared
 /// one does by default.
 const MEMORY_CAPACITY: usize = 512_000;
 const DISK_CAPACITY: usize = 20_000_000;
+
+/// What the memory of a cache grows to at most, for responses that are kept
+/// there only ([`make_room`]): with it, one may be as large as on
+/// the disk.
+const MAX_MEMORY_CAPACITY: usize = DISK_CAPACITY;
+/// And for many of them, none of which needs as much.
+const MANY_MEMORY_CAPACITY: usize = MAX_MEMORY_CAPACITY / 2;
+/// The share of its memory an `NSURLCache` gives one response at most: one
+/// in so many. A larger one it keeps on the disk only.
+const IN_MEMORY: usize = 20;
+/// What an entry takes besides its body, at most: the request and the
+/// response's head.
+const ENTRY_OVERHEAD: usize = 4096;
 
 /// The embedded app a set of stores belongs to. Views running the same app
 /// share them, so an app that is closed and opened again is still signed in.
@@ -72,30 +86,21 @@ pub fn configuration(app: Option<&EmbeddedApp>) -> Retained<NSURLSessionConfigur
             )),
         );
         configuration.setURLCache(Some(&cache));
-        open_ahead(cache);
+    } else if let Some(cache) = configuration.URLCache() {
+        // Public responses have no disk to be on, either.
+        cache.setMemoryCapacity(MANY_MEMORY_CAPACITY);
     }
     configuration
 }
 
-/// Opens the file of `cache` on a thread of its own: the first request to
-/// look for an answer in it would wait for that. The app was just loaded,
-/// and has not made one yet.
-fn open_ahead(cache: Retained<NSURLCache>) {
-    struct Opened(Retained<NSURLCache>);
-    // SAFETY: `NSURLCache` is thread-safe (documented).
-    unsafe impl Send for Opened {}
-    let opened = Opened(cache);
-    let thread = std::thread::Builder::new().name("nsh-http-cache".into());
-    // Without a thread, the first request opens it.
-    let _ = thread.spawn(move || {
-        let opened = opened;
-        autoreleasepool(|_| {
-            if let Some(url) = NSURL::URLWithString(ns_string!("https://localhost/")) {
-                let request = NSURLRequest::requestWithURL(&url);
-                let _ = opened.0.cachedResponseForRequest(&request);
-            }
-        });
-    });
+/// Runs `prepare` on another thread, soon: an app that was just loaded has
+/// yet to make its first request, which would wait for it, as would the main
+/// thread.
+pub fn ahead(prepare: impl FnOnce() + Send + 'static) {
+    DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::UserInitiated,
+    ))
+    .exec_async(move || autoreleasepool(|_| prepare()));
 }
 
 /// How much of a response is stored, as far as it is known.
@@ -104,8 +109,9 @@ pub enum Keep {
     /// Nothing (`cache: "no-store"`).
     Nothing,
     /// In memory only: the request went with credentials, or the response
-    /// sets a cookie.
-    InMemory,
+    /// sets a cookie. `again`: it can answer another request
+    /// ([`Answer::again`]).
+    InMemory { again: bool },
     /// What the server allows: it went without.
     Allowed,
     /// Depends on the cookies kept for its URL ([`MemoryOnly::settle`]);
@@ -119,6 +125,9 @@ pub struct Answer {
     sets_cookie: bool,
     /// Without `Cache-Control: no-store`.
     may_be_stored: bool,
+    /// Says how long it is fresh, or how to ask whether it still is. Without
+    /// either it is stored, too, but the next request is made anyway.
+    again: bool,
 }
 
 impl Answer {
@@ -126,12 +135,20 @@ impl Answer {
         let mut answer = Self {
             sets_cookie: false,
             may_be_stored: true,
+            again: false,
         };
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("set-cookie") {
                 answer.sets_cookie = true;
             } else if name.eq_ignore_ascii_case("cache-control") {
-                answer.may_be_stored = !value.to_ascii_lowercase().contains("no-store");
+                let value = value.to_ascii_lowercase();
+                answer.may_be_stored = !value.contains("no-store");
+                answer.again |= value.contains("max-age") && !value.contains("max-age=0");
+            } else if ["etag", "last-modified", "expires"]
+                .iter()
+                .any(|says| name.eq_ignore_ascii_case(says))
+            {
+                answer.again = true;
             }
         }
         answer
@@ -144,13 +161,29 @@ pub struct MemoryOnly {
     /// configuration copies it.
     cookies: Option<Retained<NSHTTPCookieStorage>>,
     cache: Option<Retained<NSURLCache>>,
-    /// Hashes of the URLs that have been answered to a signed-in user. An
+    /// The URLs that have been answered to a signed-in user, by hash. An
     /// entry in memory does not say it is to stay there: a session asks
     /// again about each response it takes from the cache, and what a request
     /// without credentials finds there would be written to the disk.
-    urls: Mutex<FxHashSet<usize>>,
+    urls: Mutex<Urls>,
     /// Goes up with each response that sets a cookie, or takes one away.
     changes: AtomicU32,
+}
+
+#[derive(Default)]
+struct Urls {
+    last: FxHashMap<usize, Stored>,
+    /// What those in `last` take together.
+    taken: usize,
+}
+
+/// The last answer to a URL.
+#[derive(Default, Clone, Copy)]
+struct Stored {
+    /// Where its body is.
+    body: usize,
+    /// What it takes of the cache's memory; 0 if it answers no other request.
+    takes: usize,
 }
 
 // SAFETY: `NSHTTPCookieStorage` and `NSURLCache` are thread-safe
@@ -167,6 +200,15 @@ impl MemoryOnly {
             cache: configuration.URLCache(),
             urls: Mutex::default(),
             changes: AtomicU32::new(0),
+        }
+    }
+
+    /// Opens the file of the cache, which takes a few milliseconds.
+    pub fn open(&self) {
+        if let Some(cache) = &self.cache
+            && let Some(url) = NSURL::URLWithString(ns_string!("https://localhost/"))
+        {
+            let _ = cache.cachedResponseForRequest(&NSURLRequest::requestWithURL(&url));
         }
     }
 
@@ -188,7 +230,7 @@ impl MemoryOnly {
             Keep::Nothing
         } else if method != "GET" || headers.iter().any(|(name, _)| named(name)) {
             // (The cache keeps answers to GETs only.)
-            Keep::InMemory
+            Keep::InMemory { again: false }
         } else if cookies {
             Keep::Unknown(self.changes.load(Ordering::Relaxed))
         } else {
@@ -210,16 +252,20 @@ impl MemoryOnly {
         if answer.sets_cookie {
             self.changes.fetch_add(1, Ordering::Relaxed);
         }
+        let in_memory = Keep::InMemory {
+            again: answer.again,
+        };
         match keep {
             Keep::Nothing => keep,
-            _ if answer.sets_cookie => Keep::InMemory,
+            Keep::InMemory { .. } => in_memory,
+            _ if answer.sets_cookie => in_memory,
             Keep::Unknown(changes) if answer.may_be_stored => {
                 let url = task.currentRequest().and_then(|request| request.URL());
                 // Cookies that came or went while it was under way: it may
                 // have gone with some that are no longer there.
                 let changed = self.changes.load(Ordering::Relaxed) != changes;
                 match changed || url.is_none_or(|url| self.has_cookies(&url)) {
-                    true => Keep::InMemory,
+                    true => in_memory,
                     false => Keep::Allowed,
                 }
             }
@@ -244,29 +290,60 @@ impl MemoryOnly {
         proposed: &NSCachedURLResponse,
         keep: Keep,
     ) -> Option<Retained<NSCachedURLResponse>> {
-        let signed_in = match keep {
+        let (signed_in, again) = match keep {
             Keep::Nothing => return None,
-            Keep::InMemory => true,
-            Keep::Allowed => false,
-            Keep::Unknown(_) => self.is_signed_in(task, proposed),
+            Keep::InMemory { again } => (true, again),
+            // (Where the URL is known, its answers have only the memory.)
+            Keep::Allowed => (false, true),
+            // (An image's: NSH has a cache of its own for those.)
+            Keep::Unknown(_) => (self.is_signed_in(task, proposed), false),
         };
-        let url = || task.currentRequest().and_then(|request| request.URL());
+        // (A task without a URL has no answer.)
+        let url = || Some(task.currentRequest()?.URL()?.hash());
         let mut urls = self.urls.lock().unwrap_or_else(|e| e.into_inner());
-        let known = if signed_in {
-            url().is_some_and(|url| !urls.insert(url.hash()))
-        } else if urls.is_empty() || url().is_some_and(|url| !urls.contains(&url.hash())) {
+        if !signed_in && (urls.last.is_empty() || !urls.last.contains_key(&url()?)) {
             return Some(proposed.retain());
-        } else {
-            true
+        }
+        let cache = self.cache.as_ref()?;
+        let data = proposed.data();
+        let takes = data.length() + ENTRY_OVERHEAD;
+        let takes = match again && takes <= MAX_MEMORY_CAPACITY / IN_MEMORY {
+            true => takes,
+            false => 0,
         };
-        drop(urls);
+        let url = url()?;
+        let last = urls.last.insert(url, Stored { body: 0, takes });
+        urls.taken = urls.taken + takes - last.map_or(0, |last| last.takes);
+        let capacity = make_room(cache, takes, urls.taken);
         // An entry in memory does not replace one on the disk, which would
         // answer again once the memory's is gone. From then on, none of the
         // URL is written there.
-        if !known && let Some(cache) = &self.cache {
+        let kept = data.length() <= capacity / IN_MEMORY;
+        if last.is_none() || !kept {
             cache.removeCachedResponseForDataTask(task);
         }
-        Some(in_memory(proposed))
+        // What it would not keep in memory need not be copied for it.
+        if !kept {
+            return None;
+        }
+        // SAFETY: only its address is taken.
+        let body = |data: &NSData| unsafe { data.as_bytes_unchecked() }.as_ptr() as usize;
+        let data = match last {
+            // It comes from the cache.
+            Some(last) if last.body == body(&data) => data,
+            // It was received in a buffer that has room left from growing, up
+            // to as much again. The copy has none.
+            _ if data.length() > MEMORY_CAPACITY / IN_MEMORY => NSData::from_vec(data.to_vec()),
+            _ => data,
+        };
+        urls.last.insert(
+            url,
+            Stored {
+                body: body(&data),
+                takes,
+            },
+        );
+        Some(in_memory(proposed, &data))
     }
 
     /// Whether `task`'s request went with credentials, or was answered with
@@ -293,14 +370,29 @@ impl MemoryOnly {
     }
 }
 
-/// `proposed`, to be stored in memory only.
-fn in_memory(proposed: &NSCachedURLResponse) -> Retained<NSCachedURLResponse> {
+/// Lets `cache` keep a response that takes `takes` in memory, one of `all`
+/// together. It would keep larger ones, and those there is no more room for,
+/// on the disk, where these are not to be. `all` have half of its memory; the
+/// cache of an app with little of them stays as it is. Returns its capacity.
+fn make_room(cache: &NSURLCache, takes: usize, all: usize) -> usize {
+    let capacity = cache.memoryCapacity();
+    let room = (takes * IN_MEMORY).max((all * 2).min(MANY_MEMORY_CAPACITY));
+    // (With no memory at all, it is not to keep any.)
+    if !(1..room).contains(&capacity) {
+        return capacity;
+    }
+    cache.setMemoryCapacity(room);
+    room
+}
+
+/// `proposed` with `data` for its body, to be stored in memory only.
+fn in_memory(proposed: &NSCachedURLResponse, data: &NSData) -> Retained<NSCachedURLResponse> {
     // SAFETY: `userInfo` is the one the response came with.
     unsafe {
         NSCachedURLResponse::initWithResponse_data_userInfo_storagePolicy(
             NSCachedURLResponse::alloc(),
             &proposed.response(),
-            &proposed.data(),
+            data,
             proposed.userInfo().as_deref(),
             NSURLCacheStoragePolicy::AllowedInMemoryOnly,
         )

@@ -11,7 +11,7 @@
 use std::{
     ptr::NonNull,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicU32, Ordering},
         mpsc::{Sender, channel},
     },
@@ -106,14 +106,22 @@ fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
 }
 
 struct UrlSessionNetwork {
+    sessions: Arc<LazySessions>,
+    /// Whether it is an embedded app's.
+    embedded: bool,
+}
+
+/// The sessions of an app. An embedded app's are made off the main thread
+/// that loads it ([`http_store::ahead`]).
+type LazySessions = LazyLock<Sessions, Box<dyn FnOnce() -> Sessions + Send>>;
+
+struct Sessions {
     /// Follows redirects (the default for `fetch`).
     follow: Session,
     /// Stops at redirects (`redirect: "manual"`).
     manual: Session,
     /// What both store.
     memory_only: Arc<MemoryOnly>,
-    /// Whether it is an embedded app's.
-    embedded: bool,
 }
 
 /// A session and its number.
@@ -124,12 +132,28 @@ struct Session {
 
 // SAFETY: NSURLSession is thread-safe (documented); the sessions are never
 // mutated after creation.
-unsafe impl Send for UrlSessionNetwork {}
+unsafe impl Send for Sessions {}
 // SAFETY: as above.
-unsafe impl Sync for UrlSessionNetwork {}
+unsafe impl Sync for Sessions {}
 
 impl UrlSessionNetwork {
     /// The stack of embedded app `app` (`None`: the process's own).
+    fn new(app: Option<&EmbeddedApp>) -> Self {
+        let embedded = app.is_some();
+        let app = app.cloned();
+        let make = Box::new(move || Sessions::new(app.as_ref()));
+        let sessions = Arc::new(LazySessions::new(make));
+        if embedded {
+            let sessions = sessions.clone();
+            http_store::ahead(move || sessions.memory_only.open());
+        } else {
+            LazyLock::force(&sessions);
+        }
+        Self { sessions, embedded }
+    }
+}
+
+impl Sessions {
     fn new(app: Option<&EmbeddedApp>) -> Self {
         static SESSIONS: AtomicU32 = AtomicU32::new(0);
         let configuration = http_store::configuration(app);
@@ -153,7 +177,6 @@ impl UrlSessionNetwork {
             follow: session(true),
             manual: session(false),
             memory_only,
-            embedded: app.is_some(),
         }
     }
 }
@@ -217,8 +240,8 @@ impl Network for UrlSessionNetwork {
     }
 
     fn image_transport(&self) -> Option<Arc<dyn Transport>> {
-        self.embedded
-            .then(|| crate::image::transport(self.follow.session.clone()))
+        let sessions = self.sessions.clone();
+        (self.embedded).then(|| crate::image::transport(move || sessions.follow.session.clone()))
     }
 }
 
@@ -265,14 +288,15 @@ impl UrlSessionNetwork {
                 writer = Some(output);
             }
         }
+        let sessions = &**self.sessions;
         let session = match request.follow_redirects {
-            true => &self.follow,
-            false => &self.manual,
+            true => &sessions.follow,
+            false => &sessions.manual,
         };
         let task = session.session.dataTaskWithRequest(&ns);
         let key = (session.number, task.taskIdentifier());
         let store = request.cache != HttpCache::NoStore;
-        let keep = (self.memory_only).keep(&request.method, &request.headers, store, cookies);
+        let keep = (sessions.memory_only).keep(&request.method, &request.headers, store, cookies);
         // The thread that writes a streamed body reports, too.
         let writer = writer.map(|output| {
             let shared = Arc::new(Mutex::new(std::mem::replace(&mut events, Box::new(|_| {}))));
@@ -546,11 +570,13 @@ mod tests {
 
     /// A server on this machine that answers every request with the `Cookie`
     /// it came with; `/set/<name>` sets a cookie, and `/cached/…` may be
-    /// cached.
+    /// cached (`/cached/size/<bytes>/…`: with so many more).
     struct Server {
         url: String,
         /// Requests answered.
         count: Arc<AtomicUsize>,
+        /// How much longer the answers under `/cached/size/` are.
+        grow: Arc<AtomicUsize>,
     }
 
     impl Server {
@@ -559,9 +585,11 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().unwrap());
             let count = Arc::new(AtomicUsize::new(0));
             let counter = count.clone();
+            let grow = Arc::new(AtomicUsize::new(0));
+            let grown = grow.clone();
             std::thread::spawn(move || {
                 for socket in listener.incoming() {
-                    let counter = counter.clone();
+                    let (counter, grown) = (counter.clone(), grown.clone());
                     std::thread::spawn(move || {
                         let mut socket = socket.unwrap();
                         let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
@@ -577,7 +605,12 @@ mod tests {
                                 }
                             }
                             counter.fetch_add(1, Ordering::Relaxed);
-                            let body = format!("{path} [{cookie}]");
+                            let mut body = format!("{path} [{cookie}]");
+                            if let Some(size) = path.strip_prefix("/cached/size/") {
+                                let size = size.split('/').next().unwrap();
+                                let size: usize = size.parse().unwrap();
+                                body += &"-".repeat(size + grown.load(Ordering::Relaxed));
+                            }
                             let mut head = format!("Content-Length: {}\r\n", body.len());
                             if let Some(name) = path.strip_prefix("/set/") {
                                 head += &format!("Set-Cookie: {name}=1; Path=/\r\n");
@@ -593,7 +626,7 @@ mod tests {
                     });
                 }
             });
-            Self { url, count }
+            Self { url, count, grow }
         }
 
         fn count(&self) -> usize {
@@ -613,6 +646,16 @@ mod tests {
             for (name, value) in headers {
                 request = request.header(*name, *value);
             }
+            self.send(network, path, request, cookies)
+        }
+
+        fn send(
+            &self,
+            network: &dyn Network,
+            path: &str,
+            request: HttpRequest,
+            cookies: bool,
+        ) -> String {
             let (tx, rx) = channel();
             let events: FetchEvents = Box::new(move |event| {
                 let _ = tx.send(event);
@@ -682,20 +725,23 @@ mod tests {
         let task = NSURLSession::sharedSession().dataTaskWithURL(&url);
         let plain = Answer::new(&[]);
         let signs_in = Answer::new(&header("set-cookie"));
+        let tagged = Answer::new(&header("ETag"));
+        let once = Keep::InMemory { again: false };
         let made = |headers: &[_], store, cookies| stores.keep("GET", headers, store, cookies);
 
         let keep = made(&[], true, true);
         assert_eq!(stores.settle(keep, &task, plain), Keep::Allowed);
-        assert_eq!(made(&header("authorization"), true, false), Keep::InMemory);
+        let signed_in = made(&header("authorization"), true, false);
+        assert_eq!(signed_in, once);
+        assert_eq!(stores.settle(signed_in, &task, plain), once);
+        let again = Keep::InMemory { again: true };
+        assert_eq!(stores.settle(signed_in, &task, tagged), again);
         assert_eq!(made(&[], true, false), Keep::Allowed);
         assert_eq!(made(&header("Cookie"), false, true), Keep::Nothing);
         assert_eq!(stores.settle(Keep::Nothing, &task, signs_in), Keep::Nothing);
-        assert_eq!(
-            stores.settle(Keep::Allowed, &task, signs_in),
-            Keep::InMemory
-        );
+        assert_eq!(stores.settle(Keep::Allowed, &task, signs_in), once);
         // Another response signed the user in or out while it was under way.
-        assert_eq!(stores.settle(keep, &task, plain), Keep::InMemory);
+        assert_eq!(stores.settle(keep, &task, plain), once);
     }
 
     #[test]
@@ -720,25 +766,29 @@ mod tests {
         })
     }
 
+    /// Waits until a file in `dir` holds `text`: CFNetwork writes entries
+    /// together, some time later.
+    fn written(dir: &Path, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !on_disk(dir, text) {
+            assert!(Instant::now() < deadline, "{text} is not on the disk");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
     #[test]
     fn what_a_signed_in_user_gets_is_cached_in_memory_only() {
         let server = Server::start();
         let dir = std::env::temp_dir().join(format!("nsh-http-{}", std::process::id()));
         let app = embedded("com.example.disk", CacheLocation::Dir(dir.clone()));
         let cache = dir.join("com.example.disk/http");
-        let written = |text: &str| {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !on_disk(&cache, text) {
-                assert!(Instant::now() < deadline, "{text} is not on the disk");
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        };
         let token: &[_] = &[("Authorization", "Bearer secret-token")];
         let named: &[_] = &[("Cookie", "named=1")];
         server.get(&*app, "/cached/account", token, true);
         server.get(&*app, "/cached/named", named, true);
         server.get(&*app, "/cached/news", &[], true);
-        written("/cached/news");
+        written(&cache, "/cached/news");
         server.get(&*app, "/set/sid", &[], true);
         let own = server.get(&*app, "/cached/orders", &[], true);
         assert_eq!(own, "/cached/orders [sid=1]");
@@ -756,14 +806,51 @@ mod tests {
             assert_eq!(server.get(&*app, path, &[], false), body);
         }
         assert_eq!(server.count(), sent, "sent again");
-        // CFNetwork writes entries together, some time later: by the time
-        // this one is there, so would the others be.
+        // By the time this one is there, so would the others be.
         server.get(&*app, "/cached/last", &[], false);
-        written("/cached/last");
-        std::thread::sleep(Duration::from_millis(500));
+        written(&cache, "/cached/last");
         for text in ["secret-token", "/cached/account", "named=1", "sid=1"] {
             assert!(!on_disk(&cache, text), "{text} is on the disk");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The memory of a cache takes the responses that are not to be on the
+    /// disk: large ones, and many.
+    #[test]
+    fn large_responses_to_a_signed_in_user_are_cached_too() {
+        let server = Server::start();
+        let dir = std::env::temp_dir().join(format!("nsh-http-large-{}", std::process::id()));
+        let app = embedded("com.example.large", CacheLocation::Dir(dir.clone()));
+        let token: &[_] = &[("Authorization", "Bearer secret-token")];
+        let many = (0..40).map(|n| format!("/cached/size/20000/{n}"));
+        let paths: Vec<_> = many.chain(["/cached/size/900000/0".to_owned()]).collect();
+        for path in &paths {
+            server.get(&*app, path, token, true);
+        }
+        // The session stores a response after it has handed it over.
+        std::thread::sleep(Duration::from_millis(500));
+        let sent = server.count();
+        for path in &paths {
+            assert!(server.get(&*app, path, token, true).starts_with(path));
+        }
+        assert_eq!(server.count(), sent, "sent again");
+        // By the time the last one is written, the others would be.
+        let cache = dir.join("com.example.large/http");
+        server.get(&*app, "/cached/last", &[], true);
+        written(&cache, "/cached/last");
+        assert!(!on_disk(&cache, "/cached/size/"), "on the disk");
+        // A larger answer takes the place of the one before.
+        let path = &paths[0];
+        let old = server.get(&*app, path, token, true).len();
+        server.grow.store(300_000, Ordering::Relaxed);
+        let request = HttpRequest::get(format!("{}{path}", server.url))
+            .header("Authorization", "Bearer secret-token")
+            .cache(HttpCache::Reload);
+        let new = server.send(&*app, path, request, true).len();
+        assert_eq!(new, old + 300_000);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(server.get(&*app, path, token, true).len(), new);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

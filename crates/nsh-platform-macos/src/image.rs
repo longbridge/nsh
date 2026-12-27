@@ -160,11 +160,13 @@ fn context(surface: &Surface, uri: &str) -> Context {
 /// Has the core loader download with `NSURLSession` ([`UrlSession`]), for
 /// every load of the process (the engine's `svg()` too).
 pub(crate) fn install_transport() {
-    nsh_core::image::loader::set_transport(transport(NSURLSession::sharedSession()));
+    nsh_core::image::loader::set_transport(transport(NSURLSession::sharedSession));
 }
 
-/// Downloads images in `session`, with its cookies.
-pub(crate) fn transport(session: Retained<NSURLSession>) -> Arc<dyn Transport> {
+/// Downloads images in the session `session` returns, with its cookies.
+pub(crate) fn transport(
+    session: impl Fn() -> Retained<NSURLSession> + Send + Sync + 'static,
+) -> Arc<dyn Transport> {
     Arc::new(UrlSession(session))
 }
 
@@ -306,14 +308,9 @@ fn cache_headers(response: &NSHTTPURLResponse) -> CacheHeaders {
 /// ([`nsh_core::image::loader::redirect`]), at most
 /// [`nsh_core::image::loader::MAX_BYTES`], a [`nsh_core::image::loader::TIMEOUT`]
 /// a request, and the task cancelled as soon as nobody waits for it.
-struct UrlSession(Retained<NSURLSession>);
+struct UrlSession<S>(S);
 
-// SAFETY: NSURLSession is thread-safe (documented).
-unsafe impl Send for UrlSession {}
-// SAFETY: as above.
-unsafe impl Sync for UrlSession {}
-
-impl Transport for UrlSession {
+impl<S: Fn() -> Retained<NSURLSession> + Send + Sync> Transport for UrlSession<S> {
     fn get(&self, get: Get<'_>) -> Result<Fetched, String> {
         use nsh_core::image::loader::{MAX_BYTES, TIMEOUT};
         let ns = NSURL::URLWithString(&NSString::from_str(get.url))
@@ -339,7 +336,7 @@ impl Transport for UrlSession {
                 &NSString::from_str(name),
             );
         }
-        let task = self.0.dataTaskWithRequest(&request);
+        let task = (self.0)().dataTaskWithRequest(&request);
         // The task keeps its delegate until it completes.
         task.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         task.resume();

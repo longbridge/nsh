@@ -297,6 +297,9 @@ pub(crate) enum Request {
     Pending,
 }
 
+/// The session remote images download in: the process's, or an embedded app's.
+pub(crate) type ImageSession = Box<dyn Fn() -> Retained<NSURLSession>>;
+
 pub(crate) struct ImageLoader {
     cache: Retained<NSCache<NSString, CachedImage>>,
     /// Encoded images fetched by `Image.prefetch` / `Image.getSize`, until
@@ -312,13 +315,12 @@ pub(crate) struct ImageLoader {
     files: std::sync::Arc<nsh_core::access::MediaFiles>,
     /// The disk cache remote images go through.
     disk: Option<DiskCache>,
-    /// Remote images download in it: the process's, or an embedded app's.
-    session: Retained<NSURLSession>,
+    session: ImageSession,
 }
 
 impl ImageLoader {
     /// Downloads in `session` from now on, with its cookies.
-    pub(crate) fn download_with(&mut self, session: Retained<NSURLSession>) {
+    pub(crate) fn download_with(&mut self, session: ImageSession) {
         self.session = session;
     }
 
@@ -354,7 +356,7 @@ impl ImageLoader {
             access,
             files,
             disk,
-            session: NSURLSession::sharedSession(),
+            session: Box::new(NSURLSession::sharedSession),
         }
     }
 
@@ -530,7 +532,7 @@ impl ImageLoader {
                 None
             }
             Some(Source::Url(url)) => Some(crate::image::download(
-                &self.session,
+                &(self.session)(),
                 id,
                 &url,
                 uri.to_owned(),
@@ -611,7 +613,7 @@ impl ImageLoader {
             return;
         };
         let task = crate::image::download(
-            &self.session,
+            &(self.session)(),
             id,
             &url,
             uri.to_owned(),

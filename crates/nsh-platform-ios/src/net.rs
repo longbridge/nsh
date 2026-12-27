@@ -11,12 +11,13 @@
 use std::{
     ptr::NonNull,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicU32, Ordering},
         mpsc::{Sender, channel},
     },
 };
 
+use crate::image::ImageSession;
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
@@ -47,14 +48,16 @@ pub(crate) fn network() -> Arc<dyn Network> {
 /// The network stack of an app embedded in this process, the same one each
 /// time it runs, and the session its images download in: with the cookies of
 /// its `fetch`.
-pub(crate) fn embedded_network(app: EmbeddedApp) -> (Arc<dyn Network>, Retained<NSURLSession>) {
+pub(crate) fn embedded_network(app: EmbeddedApp) -> (Arc<dyn Network>, ImageSession) {
     static NETWORKS: OnceLock<Mutex<FxHashMap<EmbeddedApp, Arc<UrlSessionNetwork>>>> =
         OnceLock::new();
     let mut networks = NETWORKS.get_or_init(Mutex::default).lock().expect("apps");
     let network = networks
         .entry(app)
         .or_insert_with_key(|app| Arc::new(UrlSessionNetwork::new(Some(app))));
-    (network.clone(), network.follow.session.clone())
+    let sessions = network.sessions.clone();
+    let images = move || sessions.follow.session.clone();
+    (network.clone(), Box::new(images))
 }
 
 /// Bytes the bound stream pair buffers between the writer and the task.
@@ -106,6 +109,14 @@ fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
 }
 
 struct UrlSessionNetwork {
+    sessions: Arc<LazySessions>,
+}
+
+/// The sessions of an app. An embedded app's are made off the main thread
+/// that loads it ([`http_store::ahead`]).
+type LazySessions = LazyLock<Sessions, Box<dyn FnOnce() -> Sessions + Send>>;
+
+struct Sessions {
     /// Follows redirects (the default for `fetch`).
     follow: Session,
     /// Stops at redirects (`redirect: "manual"`).
@@ -122,12 +133,28 @@ struct Session {
 
 // SAFETY: NSURLSession is thread-safe (documented); the sessions are never
 // mutated after creation.
-unsafe impl Send for UrlSessionNetwork {}
+unsafe impl Send for Sessions {}
 // SAFETY: as above.
-unsafe impl Sync for UrlSessionNetwork {}
+unsafe impl Sync for Sessions {}
 
 impl UrlSessionNetwork {
     /// The stack of embedded app `app` (`None`: the process's own).
+    fn new(app: Option<&EmbeddedApp>) -> Self {
+        let embedded = app.is_some();
+        let app = app.cloned();
+        let make = Box::new(move || Sessions::new(app.as_ref()));
+        let sessions = Arc::new(LazySessions::new(make));
+        if embedded {
+            let sessions = sessions.clone();
+            http_store::ahead(move || sessions.memory_only.open());
+        } else {
+            LazyLock::force(&sessions);
+        }
+        Self { sessions }
+    }
+}
+
+impl Sessions {
     fn new(app: Option<&EmbeddedApp>) -> Self {
         static SESSIONS: AtomicU32 = AtomicU32::new(0);
         let configuration = http_store::configuration(app);
@@ -267,14 +294,15 @@ impl UrlSessionNetwork {
                 writer = Some(output);
             }
         }
+        let sessions = &**self.sessions;
         let session = match request.follow_redirects {
-            true => &self.follow,
-            false => &self.manual,
+            true => &sessions.follow,
+            false => &sessions.manual,
         };
         let task = session.session.dataTaskWithRequest(&ns);
         let key = (session.number, task.taskIdentifier());
         let store = request.cache != HttpCache::NoStore;
-        let keep = (self.memory_only).keep(&request.method, &request.headers, store, cookies);
+        let keep = (sessions.memory_only).keep(&request.method, &request.headers, store, cookies);
         // The thread that writes a streamed body reports, too.
         let writer = writer.map(|output| {
             let shared = Arc::new(Mutex::new(std::mem::replace(&mut events, Box::new(|_| {}))));
