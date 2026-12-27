@@ -892,7 +892,7 @@ fn image_text(node: &Node) -> String {
     };
     format!(
         "![{}]({})",
-        escape(String::new(), attr("alt"), false, true, 0, false),
+        escape(attr("alt"), false, true, 0, false),
         destination(attr("src"), attr("title"))
     )
 }
@@ -1142,6 +1142,9 @@ impl Writer<'_> {
 
     /// A textblock's inline content with its marks.
     fn inline(&self, block: &Fragment, heading_level: Option<u64>) -> String {
+        if block.child_count() == 0 {
+            return String::new();
+        }
         let n = self.names;
         let mut out = String::new();
         let mut open: Vec<Mark> = Vec::new();
@@ -1149,7 +1152,6 @@ impl Writer<'_> {
         let mut line_start = true;
         let mut pending_break = None;
         let mut word_start = None;
-        let mut content = String::new();
         for i in 0..block.child_count() {
             let child = block.child(i);
             marks.clear();
@@ -1232,7 +1234,7 @@ impl Writer<'_> {
                 line_start = write_soft_break(&mut out, br, referenced);
             }
             let mut label_mark = false;
-            content = if let Some(mut text) = text {
+            let mut content = if let Some(mut text) = text {
                 if code {
                     code_span(text)
                 } else {
@@ -1318,7 +1320,7 @@ impl Writer<'_> {
                         0
                     };
                     label_mark = label_next.is_some_and(touches_mark);
-                    escape(content, text, line_start, single_line, start, label_break)
+                    escape(text, line_start, single_line, start, label_break)
                 }
             } else if child.ty().name() == n.hard_break {
                 // A hard break needs a following line in the same block.
@@ -1355,8 +1357,6 @@ impl Writer<'_> {
                 let trimmed = content.trim_start_matches(|c| self.edge_space(c, &marks[keep..]));
                 out.push_str(&content[..content.len() - trimmed.len()]);
                 if !trimmed.is_empty() {
-                    // Leave room for the text and both ends of each mark.
-                    out.reserve(trimmed.len() + 4 * (marks.len() - keep));
                     self.nest_emphasis(&mut marks, keep, &block.children()[i + 1..], &out);
                     if keep == 0
                         && marks.len() > 1
@@ -1383,14 +1383,18 @@ impl Writer<'_> {
             } else {
                 &content
             };
-            if out.is_empty() {
-                std::mem::swap(&mut out, &mut content);
+            // A single plain run can become the output. Otherwise let it
+            // grow as we append, without retaining spare escape capacity.
+            if out.is_empty() && block.child_count() == 1 && content.capacity() == content.len() {
+                out = content;
             } else {
                 let text = if before > 0
                     && before < out.len()
                     && !text.is_empty()
-                    && !out.as_bytes()[before - 1].is_ascii_whitespace()
-                    && !text.as_bytes()[0].is_ascii_whitespace()
+                    // Only skip an outside space. A link's closing bracket
+                    // can sit between trailing whitespace and the delimiter.
+                    && (before != between || !out.as_bytes()[before - 1].is_ascii_whitespace())
+                    && (between != out.len() || !text.as_bytes()[0].is_ascii_whitespace())
                 {
                     protect_mark_boundary(&mut out, before..between, text, &mut word_start)
                 } else {
@@ -1900,13 +1904,12 @@ fn autolink_separator(before: &str, separator: char, rest: &str) -> bool {
     }
 }
 
-/// Reuses the previous run's buffer to escape the characters that
+/// Escapes text so it reads back as the same text: the characters that
 /// open inline syntax everywhere, and what starts a block at a line's
 /// start (`#`, `>`, list markers, setext underlines).
 /// `start` skips leading whitespace when testing for bare addresses.
 /// A label's break can have moved to the other side of a delimiter.
 fn escape(
-    mut out: String,
     text: &str,
     mut line_start: bool,
     in_label: bool,
@@ -1914,8 +1917,7 @@ fn escape(
     label_break: bool,
 ) -> String {
     let inline_special = |c| matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|');
-    out.clear();
-    out.reserve(text.len());
+    let mut out = String::with_capacity(text.len());
     // GFM reads escapes inside a bare URL literally. Break the autolink
     // even in a label when it could swallow a backslash or a character reference.
     let escape_autolinks = !in_label
@@ -2620,6 +2622,7 @@ mod tests {
             "&#65;**&#66;*,C***",
             "**A.***&#66;*",
             "*😀***&#120; y**",
+            "**a[b\u{c}](/u)**&#110;ext",
             "计划**明天**。",
             "a**word**b",
             "a **(word)** b",
