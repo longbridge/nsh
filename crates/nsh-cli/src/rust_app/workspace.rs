@@ -241,9 +241,23 @@ incremental = false
                 self.app_components(android, "nsh", "android"),
             ),
         )?;
+        // Cargo moves what the app pins to what nsh's crates ask for when
+        // they are new to the lock, from crates.io or a checkout. From Git
+        // it does not, and the Cargo runs below would fail with such a lock.
+        if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. }) && self.lock_is_the_apps(ws) {
+            settle_lock(ws)?;
+        }
         self.share_nsh(ws);
         self.unify_features(ws);
         Ok(())
+    }
+
+    /// Whether the lock of the generated workspace `ws` is still the one
+    /// [`seed_lock`] copied: Cargo adds the workspace's own packages to it
+    /// the first time it resolves it.
+    fn lock_is_the_apps(&self, ws: &Path) -> bool {
+        let own = format!("name = {:?}", self.bin("android"));
+        fs::read_to_string(ws.join("Cargo.lock")).is_ok_and(|lock| !lock.contains(&own))
     }
 
     /// Has the lock of the generated workspace `ws` take nsh's crates from

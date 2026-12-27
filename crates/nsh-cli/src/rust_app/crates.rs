@@ -2386,3 +2386,43 @@ pub(super) fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
     let _ = fs::remove_file(partial);
     result
 }
+
+/// Resolve `workspace` without its lock when Cargo cannot with it, for a
+/// lock [`seed_lock`] copied from the app's: one of nsh's crates asks for
+/// another version of a crate than the app pins. The build then takes the
+/// versions it would without the app's lock, and says so.
+///
+/// The lock stays when Cargo cannot resolve the workspace without it either
+/// (no network, a wrong manifest): the build reports the reason.
+pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<()> {
+    let resolve = || {
+        cargo_command()
+            .args(["update", "--workspace", "--dry-run", "--manifest-path"])
+            .arg(workspace.join("Cargo.toml"))
+            .current_dir(workspace)
+            .env("CARGO_TERM_COLOR", "never")
+            .output()
+            .context("run cargo update --dry-run")
+    };
+    let output = resolve()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ui::debug(stderr.trim());
+    let lock = workspace.join("Cargo.lock");
+    let copy = fs::read(&lock)?;
+    fs::remove_file(&lock)?;
+    if !resolve()?.status.success() {
+        fs::write(&lock, copy)?;
+        return Ok(());
+    }
+    let reason = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("error: "))
+        .unwrap_or("Cargo cannot resolve them.");
+    ui::warn(format_args!(
+        "the versions in the Cargo.lock of the app's crates do not go with nsh's crates, so this build does not start from them: {reason} Run `cargo update` for those crates to move them.",
+    ));
+    Ok(())
+}
