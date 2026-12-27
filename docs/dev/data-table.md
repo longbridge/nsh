@@ -79,10 +79,10 @@ Rows come from `RowWindow::following` (`window.rs`): the rows and columns in vie
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the
 scrolling columns are *slots* (`Slots`, `view.rs`): views made once and reused for the items the window brings into
 reach, so no slot is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change.
-The window does not get shorter by the one row that the viewport's edges cross at different offsets, so a row that
-leaves and the row that takes its slot change in one commit: what `renderCell` drew for the one is replaced by what it
-draws for the other, in the same holder. The content itself is made for each row: its signals, inputs and focus are
-that row's, never the next one's.
+The window of rows is as long at every offset (`RowWindow::rows_fitting`), though one row more is in view between two
+rows, so a row that leaves and the row that takes its slot change in one commit: what `renderCell` drew for the one is
+replaced by what it draws for the other, in the same holder. The content itself is made for each row: its signals,
+inputs and focus are that row's, never the next one's.
 
 `onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
 `Dt::report` reads the same geometry for visible ranges, content and viewport sizes,

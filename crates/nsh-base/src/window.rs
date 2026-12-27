@@ -42,7 +42,8 @@ struct Window {
     end: usize,
     /// The first row in view when it was made.
     first: usize,
-    /// The first row in view at the last call.
+    /// The first row in view at the last call (the end of the rows in view,
+    /// in a window that follows).
     last: usize,
     /// How much further it reached ahead for the scroll's speed.
     lead: usize,
@@ -73,11 +74,6 @@ impl RowWindow {
     /// once (rows whose cells are many views, each a text a platform lays
     /// out: one jump of a table's window took ~20 ms on Android, a stall of
     /// several frames while the scroll view moved on).
-    ///
-    /// The rows in view are one more or less as the viewport's edges cross
-    /// rows at different offsets. The window does not get shorter by that
-    /// one: a row would leave some frames before the next one comes, and
-    /// what its views hold would be dropped and made again.
     pub(crate) fn following(margin: usize) -> Self {
         RowWindow {
             window: Rc::default(),
@@ -85,6 +81,41 @@ impl RowWindow {
             ahead: 0,
             follow: true,
         }
+    }
+
+    /// The rows of a [`following`](Self::following) window over a viewport
+    /// `fit` rows tall (rounded up), as long at every offset.
+    ///
+    /// The viewport's edges cross rows at different offsets, so between two
+    /// rows one more is in view. A window made longer there would let a row
+    /// go some frames before the next one comes, and what its views hold
+    /// would be dropped and made again. Instead the row on the side the
+    /// scroll comes from goes as the next one comes.
+    pub(crate) fn rows_fitting(
+        &self,
+        visible: Range<usize>,
+        fit: usize,
+        count: usize,
+    ) -> Range<usize> {
+        let all = self.rows(visible.clone(), count);
+        let len = all.len().min(fit + self.margin * 2);
+        let (first, last) = (all.start, all.start + all.len() - len);
+        let w = self.window.get();
+        let start = if visible.end > w.last {
+            last
+        } else if visible.start < w.first {
+            first
+        } else {
+            w.start.clamp(first, last)
+        };
+        self.window.set(Window {
+            start,
+            end: start + len,
+            first: visible.start,
+            last: visible.end,
+            lead: 0,
+        });
+        start..start + len
     }
 
     /// The rows to make with `visible` of `count` rows in view: the
@@ -96,19 +127,8 @@ impl RowWindow {
     /// side.
     pub(crate) fn rows(&self, visible: Range<usize>, count: usize) -> Range<usize> {
         if self.follow {
-            let start = visible.start.saturating_sub(self.margin).min(count);
-            let end = (visible.end + self.margin).min(count).max(start);
-            // One row longer when the last one was.
-            let last = self.window.get();
-            let len = end - start + usize::from(last.end - last.start == end - start + 1);
-            let len = len.min(count);
-            // Moved no further than it takes to cover them.
-            let start = last
-                .start
-                .clamp(end.saturating_sub(len), start.min(count - len));
-            let end = start + len;
-            self.window.set(Window { start, end, ..last });
-            return start..end;
+            return visible.start.saturating_sub(self.margin).min(count)
+                ..(visible.end + self.margin).min(count);
         }
         let mut w = self.window.get();
         let page = visible.len();
@@ -213,19 +233,32 @@ mod tests {
     #[test]
     fn a_following_window_keeps_its_length() {
         let w = RowWindow::following(4);
-        assert_eq!(w.rows(100..141, 1000), 96..145);
-        // The first row left the view, the next one is not in it yet.
-        assert_eq!(w.rows(101..141, 1000), 96..145);
-        assert_eq!(w.rows(101..142, 1000), 97..146);
-        // Back up.
-        assert_eq!(w.rows(100..141, 1000), 96..145);
-        // Shorter at an end of the rows, and once the viewport is smaller.
-        assert_eq!(w.rows(0..41, 1000), 0..45);
-        assert_eq!(w.rows(100..110, 1000), 96..114);
+        let rows = |visible| w.rows_fitting(visible, 40, 1000);
+        // At the first rows it is as long as it reaches.
+        assert_eq!(rows(0..40), 0..44);
+        assert_eq!(rows(0..41), 0..45);
+        assert_eq!(rows(3..43), 0..47);
+        assert_eq!(rows(4..44), 0..48);
+        // Down: the first row goes as the next one comes, and the reach
+        // ahead is whole.
+        assert_eq!(rows(4..45), 1..49);
+        assert_eq!(rows(4..45), 1..49);
+        assert_eq!(rows(5..45), 1..49);
+        // Up: the same the other way.
+        assert_eq!(rows(5..46), 2..50);
+        assert_eq!(rows(5..45), 1..49);
+        assert_eq!(rows(4..45), 0..48);
+        assert_eq!(rows(4..44), 0..48);
+        // A jump, and the last rows.
+        assert_eq!(rows(500..541), 497..545);
+        assert_eq!(rows(300..341), 296..344);
+        assert_eq!(rows(960..1000), 956..1000);
+        // A smaller viewport.
+        assert_eq!(w.rows_fitting(960..971, 10, 1000), 956..974);
         // Never past the rows there are.
-        assert_eq!(w.rows(2..12, 12), 0..12);
-        assert_eq!(w.rows(1..11, 11), 0..11);
-        assert_eq!(w.rows(0..0, 0), 0..0);
+        assert_eq!(w.rows_fitting(2..12, 10, 12), 0..12);
+        assert_eq!(w.rows_fitting(0..5, 10, 5), 0..5);
+        assert_eq!(w.rows_fitting(0..0, 10, 0), 0..0);
     }
 
     #[test]

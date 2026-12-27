@@ -955,25 +955,25 @@ impl Dt {
 
     /// The rows to make (tracked): those in view and a reach around them.
     pub(crate) fn row_window(&self) -> Vec<usize> {
-        let rows = self.row_count();
-        self.rows_window.rows(self.visible_rows(), rows).collect()
+        let (g, rows) = (self.geo(), self.row_count());
+        let fit = (g.y.viewport / g.row_height as f64).ceil().max(0.0) as usize;
+        self.rows_window
+            .rows_fitting(Self::rows_in(&g, rows), fit, rows)
+            .collect()
     }
 
     /// The scrolling columns to make, as definition indexes (tracked).
     pub(crate) fn col_window(&self) -> Vec<usize> {
         let visible = self.visible_cols();
         let st = self.st.borrow();
+        let n = st.columns.len();
         let fixed = st.columns.fixed_len();
         if visible.is_empty() {
             return Vec::new();
         }
-        // Of the scrolling columns alone: it keeps its length next to the
-        // fixed ones too.
-        let count = st.columns.end_start().saturating_sub(fixed);
-        let visible = visible.start.saturating_sub(fixed)..visible.end.saturating_sub(fixed);
-        self.cols_window
-            .rows(visible, count)
-            .map(|d| st.columns.def(fixed + d))
+        let window = self.cols_window.rows(visible, n);
+        (window.start.max(fixed)..window.end.min(st.columns.end_start()))
+            .map(|d| st.columns.def(d))
             .collect()
     }
 
