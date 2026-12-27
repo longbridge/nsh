@@ -931,6 +931,11 @@ impl Ctx {
         if input.focused.replace(focused) == focused {
             return;
         }
+        if focused && !crate::popup::refocusing() {
+            // A click into the field moves the focus without NSH: a
+            // component, or a web view whose page had it, blurs now.
+            crate::native::focus_moved(Some(view.ns()));
+        }
         set_focused(&surface, &view, focused);
         if focused {
             // AppKit receives input clicks outside the drawn-text pointer path.
@@ -4787,7 +4792,7 @@ fn warm_text() {
     let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), ns_rect(0.0, 0.0, 100.0, 40.0));
     text.setRichText(false);
     text.setAllowsUndo(true);
-    text.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(13.0)));
+    text.setFont(crate::text::ns_system_font(13.0, 400).as_deref());
     text.setString(&NSString::from_str("Aa"));
     scroller.setDocumentView(Some(&text));
     // SAFETY: NSTextView's TextKit 2 objects and their methods, when it has

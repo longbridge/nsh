@@ -3006,6 +3006,18 @@ expect Meet: 2026-10-12T02:45
 tap label:2026-10-12
 absent TimeLabel
 prop label:Meet accessibilityValue text=2026/10/12 02:45 AM
+# Change just the hour, then restore the value from before that edit.
+tap id:meet
+type label:MeetTime 3
+expect Meet: 2026-10-12T03:45
+tap label:2026-10-12
+absent TimeLabel
+tap id:restore-time
+prop label:Meet accessibilityValue text=2026/10/12 02:45 AM
+tap id:meet
+expect S02
+tap label:2026-10-13
+expect Meet: 2026-10-13T02:45
 covers [props] DatePicker.timePrecision
 covers [props] DatePicker.hourCycle
 covers [props] DatePicker.timeLabel
@@ -4950,6 +4962,11 @@ expect Accepted: private with use io;
 type label:Complete (
 expect Inlined: 1
 expect value
+# The escaped comma and pipe are part of the first snippet choice.
+type label:Complete ma
+tap text:mapType
+expect Completed: use io; println.private(Map<K, V> | null)
+expect Accepted: mapType
 # The fifth editor's diagnostics: the unnecessary code in its part's
 # style, the deprecated code (also a warning) struck through and underlined.
 style span:unused color #00ff00ff
@@ -5515,6 +5532,31 @@ tap id:case-base-data-table-fit-grow
 expect Name
 tap id:widths
 expect Widths: fill 390 fitted true
+
+# base-data-table-late-selection
+tap id:case-base-data-table-late-selection
+tap id:read
+expect Late selection: 1: cleared
+# The rows alone do not show it; the columns do.
+tap id:rows
+tap id:read
+expect Late selection: 2: cleared
+tap id:columns
+tap id:read
+expect Late selection: 3: 1,1
+# Without the rows, then without the columns, and back.
+tap id:rows
+tap id:read
+expect Late selection: 4: cleared
+tap id:rows
+tap id:read
+expect Late selection: 5: 1,1
+tap id:columns
+tap id:read
+expect Late selection: 6: cleared
+tap id:columns
+tap id:read
+expect Late selection: 7: 1,1
 
 # base-rich-editor-session
 tap id:case-base-rich-editor-session
@@ -6188,7 +6230,7 @@ tap id:reveal
 expect ⋯ 16
 expect Scrolled: 760 900
 expect line 41
-# b.txt's line 22 is row 15 of 17 (300): its bottom at the viewport's.
+# Line 22 of "b.txt " is row 15 of 17 (300), aligned to the viewport bottom.
 tap id:reveal-patch
 expect Patch scrolled: 220
 expect b22

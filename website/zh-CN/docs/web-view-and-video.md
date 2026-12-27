@@ -331,9 +331,10 @@ web_view_html(html, None).url_scheme("app-image", serve).flex_1()
 
 处理函数在平台的主线程上运行，因此应立即返回；请求只应答一次，可以当场或稍后、在任何线程上应答：`respond`
 （字节和 MIME 类型）或 `fail`（图片的 `error` 事件、被拒绝的 `fetch`）。未应答就被丢弃的请求视为失败。页面不再需要
-它时（页面已跳转、网页视图已移除），`is_cancelled()` 变为 true，之后的应答会被丢弃。应答带有
-`Access-Control-Allow-Origin: *`，所以无论页面的来源是什么，页面的脚本都能 `fetch` 它们；Content-Security-Policy
-像其他来源一样写出 scheme 即可（`img-src app-image:`）。
+它时（页面已跳转、网页视图已移除），`is_cancelled()` 变为 true，之后的应答会被丢弃。应答以页面
+自己的来源作为 `Access-Control-Allow-Origin`，所以页面的脚本能 `fetch` 它们，其他来源的 iframe 中的脚本不能。没有来源的
+页面（未设置 `baseUrl` 的 HTML、本地文件）与同样没有来源的其他文档（如沙箱 iframe）无法区分，因此显示其他网站的 HTML 应设置
+`baseUrl`。Content-Security-Policy 像其他来源一样写出 scheme 即可（`img-src app-image:`）。
 
 scheme 以字母开头，后接字母、数字、`+`、`-` 或 `.`，且不能是 Web 或系统的 scheme（`http`、`https`、`file`、
 `data`、`blob`、`about` 等）。多个 scheme 就调用多次。与 `incognito` 一样，scheme 在创建网页视图时读取。iOS、

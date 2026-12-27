@@ -84,7 +84,7 @@ pub use self::{
 };
 use crate::{
     failure,
-    screen::{Back, Pick, Screen, SystemBar},
+    screen::{Back, Pick, PressKind, Screen, SystemBar},
     selector::Selector,
 };
 
@@ -2794,7 +2794,12 @@ impl Headless {
 
     /// The one view `pick` gave for `selector`, or the error a step on
     /// `what` fails with.
-    fn picked(&self, pick: Pick, selector: &str, what: &str) -> Result<NodeId, String> {
+    fn picked(
+        &self,
+        pick: Pick,
+        selector: impl std::fmt::Display,
+        what: &str,
+    ) -> Result<NodeId, String> {
         match pick {
             Pick::One(id) => Ok(id),
             Pick::None => Err(format!(
@@ -2812,6 +2817,26 @@ impl Headless {
                 self.on_screen()
             )),
         }
+    }
+
+    /// A failed press can name a mounted view entirely outside its clip.
+    /// Keep the ordinary not-found prefix (and hence its error code).
+    fn picked_press(&self, selector: &Selector, kind: PressKind) -> Result<NodeId, String> {
+        let (pick, what) = match kind {
+            PressKind::Tap => (self.screen.pressable(selector), "pressable view"),
+            PressKind::Long => (self.screen.long_pressable(selector), "pressable view"),
+            PressKind::Mouse => (self.screen.view(selector), "view"),
+        };
+        if pick == Pick::None
+            && let Some(hint) = self.screen.press_miss(selector, kind)
+        {
+            return Err(format!(
+                "{}; {hint}; {}",
+                failure::not_found(what, selector),
+                self.on_screen()
+            ));
+        }
+        self.picked(pick, selector, what)
     }
 
     /// Fails the step on view `id`, which `selector` names, when another
@@ -2858,8 +2883,7 @@ impl Headless {
             None => format!("press({selector})"),
         });
         self.input_with(InputModality::Pointer);
-        let pick = self.screen.pressable(&parsed);
-        let mut id = self.picked(pick, selector, "pressable view")?;
+        let mut id = self.picked_press(&parsed, PressKind::Tap)?;
         let mut routed = None;
         // Where on the page the finger lands, when the test gives a point.
         let mut page = None;
@@ -2968,8 +2992,7 @@ impl Headless {
         let parsed = Selector::parse(selector)?;
         self.step(format!("pressAt({selector}, {}, {})", at.x.0, at.y.0));
         self.input_with(InputModality::Pointer);
-        let pick = self.screen.pressable(&parsed);
-        let id = self.picked(pick, selector, "pressable view")?;
+        let id = self.picked_press(&parsed, PressKind::Tap)?;
         // `at` is in the view the selector names, which may be inside the
         // pressable the press goes to (a paragraph's text in an editor):
         // it is moved into that view's coordinates. The touch reports it
@@ -3069,8 +3092,7 @@ impl Headless {
         let parsed = Selector::parse(selector)?;
         self.step(format!("longPressAt({selector}, {}, {})", at.x.0, at.y.0));
         self.input_with(InputModality::Pointer);
-        let pick = self.screen.long_pressable(&parsed);
-        let id = self.picked(pick, selector, "pressable view")?;
+        let id = self.picked_press(&parsed, PressKind::Long)?;
         let delay = self.screen.long_press_delay(id).map_or(
             Ok(Duration::from_millis(500)),
             crate::duration::long_press_delay,
@@ -3112,8 +3134,7 @@ impl Headless {
         let parsed = Selector::parse(selector)?;
         self.step(format!("longPress({selector})"));
         self.input_with(InputModality::Pointer);
-        let pick = self.screen.long_pressable(&parsed);
-        let id = self.picked(pick, selector, "pressable view")?;
+        let id = self.picked_press(&parsed, PressKind::Long)?;
         let delay = self.screen.long_press_delay(id).map_or(
             Ok(Duration::from_millis(500)),
             crate::duration::long_press_delay,

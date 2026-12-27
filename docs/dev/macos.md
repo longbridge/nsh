@@ -293,7 +293,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   cover (`NshView::redraw_rect`: `setNeedsDisplayInRect:` on the content layer; `docs/dev/canvas.md`, "Partial
   redraws").
 - **Trackpad scrolls are shown in step with the display** (`scroll.rs`, `Resampled`): gesture events are resampled to
-  the display's frames (a glide sets each frame's offset itself). Mouse wheels (no phases) still move at once, as
+  the display's frames (a glide sets each frame's offset itself), which show them a frame or two later. Once the fingers
+  lift, the offset reported is the one they left the content at (`reported`), as UIKit's `contentOffset` is, and a pull
+  refreshes by it; the frames get there after. Mouse wheels (no phases) still move at once, as
   AppKit's; on a `smoothWheel` view they glide on the curve every desktop shares (`nsh_core::scroll::wheel_glide`,
   Chromium's) and on a `wheelMomentum` one with that module's momentum, unless the system reduces motion, and a
   view's `wheelLineHeight` replaces AppKit's 10-point line.
@@ -304,7 +306,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   with an `NSScrollView` logging its events: 300 points of the fingers' deltas past the top showed 15, 719 showed 37;
   WebKit's rubber band adds up the same deltas, which `scrollingDeltaY` and the public
   `kCGScrollWheelEventPointDeltaAxis1` carry). A move back towards the content takes the stretch back one to one, and
-  fingers that touch stretched content go on from where it shows (`unstretched`). A view that pulls to refresh is less
+  fingers that touch stretched content go on from where it shows (`unstretched`). A view that does not bounce stays at
+  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A view that pulls to refresh is less
   stiff past its top short of its threshold, as AppKit's refresh controller: the fingers' moves divided by
   `0.1 + 0.9 p^4` of the share `p` of the threshold shown, which takes 5.6 times the threshold to reach it
   (`stretch_for`).

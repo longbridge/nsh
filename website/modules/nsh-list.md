@@ -141,7 +141,7 @@ interface ViewabilityConfig {
 | `wheelLineHeight` | `number` | `0` | Points a mouse wheel's line scrolls; 0 is the platform's (the desktops). |
 | `pagingEnabled` | `boolean` | `false` | Stops at multiples of the viewport. |
 | `snapToInterval` | `number` | `0` | Stops at multiples of this length (0: off). |
-| `snapToOffsets` | `number[]` | | Stops at these offsets. |
+| `snapToOffsets` | `number[]` | | Stops at these offsets. A fling past the last or first one goes on to that end of the content, except on the web. |
 | `snapToAlignment` | `"start" \| "center" \| "end"` | `"start"` | Which point of an item aligns with the viewport with `snapToInterval`. |
 | `disableIntervalMomentum` | `boolean` | `false` | A fling moves one snap point at most. |
 | `decelerationRate` | `"normal" \| "fast" \| number` | platform | How fast a fling slows down (`0.998` / `0.99`, or the velocity kept per millisecond). |

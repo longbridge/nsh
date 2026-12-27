@@ -53,7 +53,8 @@ pub trait Scrollable: Element {
         self
     }
 
-    /// Stops at these offsets (TS: `snapToOffsets`).
+    /// Stops at these offsets (TS: `snapToOffsets`). A fling past the last
+    /// or first one goes on to that end of the content, except on the web.
     fn snap_offsets(mut self, offsets: impl IntoReactive<Vec<Points>>) -> Self {
         host::bind_prop(self.node(), offsets, |offsets: Vec<Points>| {
             Prop::Scroll(ScrollProp::SnapOffsets(offsets))
