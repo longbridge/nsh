@@ -533,6 +533,9 @@ pub(crate) struct Surface {
     /// The surface fills the standalone runner's window ([`crate::run_app`]),
     /// not a view of a host app.
     pub(crate) standalone: Cell<bool>,
+    /// The app's windows keep the size they are opened at, whether or not
+    /// they fit on their display ([`crate::AppOptions::keep_size`]).
+    pub(crate) keep_size: Cell<bool>,
     /// The overlays shown beyond their windows, in panels of their own
     /// ([`crate::popup`]).
     pub(crate) popups: crate::popup::Popups,
@@ -677,6 +680,7 @@ impl Surface {
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
+            keep_size: Cell::new(false),
             popups: Default::default(),
             transparent: Cell::new(false),
             on_error: RefCell::new(None),
