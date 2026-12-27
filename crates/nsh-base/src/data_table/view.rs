@@ -2028,21 +2028,20 @@ fn header_row(
         ))
         .child(when(titles, move || {
             let titles_dt = titles_dt.clone();
+            let (dragged, st) = (titles_dt.column_drag, titles_dt.st.clone());
             if which == Region::Scroll {
                 // Changing the group levels can remove the titles mid-drag.
-                let drag = titles_dt.column_drag;
-                cleanup(move || drag.set(None));
+                cleanup(move || dragged.set(None));
             }
-            let window = titles_dt.clone();
             each(
                 move || {
                     let mut defs = list.get();
                     // Keep the responder, not its whole column of cells,
                     // when the scrolling window leaves the title behind.
                     if which == Region::Scroll
-                        && let Some(drag) = window.column_drag.get()
+                        && let Some(drag) = dragged.get()
                     {
-                        let st = window.st.borrow();
+                        let st = st.borrow();
                         if !st.columns.is_fixed(drag.from) {
                             let def = st.columns.def(drag.from);
                             if !defs.contains(&def) {
@@ -2160,11 +2159,12 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
     };
     let dragging = {
         let dt = dt.clone();
-        computed(move || {
+        // Set as a drag starts and ends only, so it needs no memo.
+        move || {
             dt.column_drag
                 .get()
                 .is_some_and(|d| dt.st.borrow().columns.display_of(def) == Some(d.from))
-        })
+        }
     };
     let list = move || {
         let mut list = vec![DataTablePart::HeaderCell];
@@ -2174,7 +2174,7 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
         if selected.get() || range_selected.get() {
             list.push(DataTablePart::HeaderCellSelected);
         }
-        if dragging.get() {
+        if dragging() {
             list.push(DataTablePart::HeaderCellDragging);
         }
         list
