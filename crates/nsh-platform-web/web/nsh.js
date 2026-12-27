@@ -11065,6 +11065,7 @@ class Player {
       restoreTransform(below);
     }
     stack._top = below ?? null;
+    this.wheelGone(screen);
     screen._popping = true;
     // The screen goes, then the app is told (and removes it); an address
     // the browser's back moved waits for the app's answer (`settlePop`).
