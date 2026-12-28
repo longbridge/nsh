@@ -399,8 +399,7 @@ final class Notifications {
             // only for its summary makes neither, as NotificationCompat's setSilent does it.
             builder.setGroup(SILENT_GROUP).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
         }
-        int icon = context.getApplicationInfo().icon;
-        builder.setSmallIcon(icon != 0 ? icon : android.R.drawable.ic_dialog_info)
+        builder.setSmallIcon(SmallIcon.of(context, android.R.drawable.ic_dialog_info))
                 .setContentTitle(title)
                 .setAutoCancel(true)
                 .setShowWhen(true);
