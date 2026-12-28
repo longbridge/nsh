@@ -163,6 +163,13 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      */
     private int walks = 1;
     private static final int WALKS_FLAT = 1 << 20;
+    /**
+     * As {@link #walks}, but what a {@link #flat} node really visits, without the blurs it leaves out.
+     * A scroll view behind a flat one is drawn with the blurs in it while that stays under {@link #VISITS_MAX}: only a new picture of it
+     * every frame would leave them out, which costs the UI thread more than the visits cost the RenderThread (50 us).
+     */
+    private int visits = 1;
+    private static final int VISITS_MAX = 1024;
     /** The frame ({@link View#getDrawingTime}) one over it had it recorded in before its turn ({@link #recordBehind}). */
     private long early = -1;
     /** While {@link #recordBehind} runs: the place of the backdrop whose turn it is, those after it not recorded yet. */
@@ -175,6 +182,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private static final java.util.ArrayList<View> beyond = new java.util.ArrayList<>();
     /** While a {@link #flat} one is recorded: the views behind that blur, and those they are in. */
     private static final java.util.Set<View> blurring = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    /** Those of {@link #blurring} in a group behind that is no box: left alone up to {@link #VISITS_MAX}. */
+    private static final java.util.ArrayList<View> held = new java.util.ArrayList<>();
     /** The one behind a {@link #flat} backdrop that covers most of it, which it draws with its blur. */
     private static Backdrop kept;
     /** Whether {@link #bound} left anything out of the recording under way: otherwise nothing below looks for it. */
@@ -357,7 +366,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         boolean counts = counts(chain);
         if (counts) recordBehind(chain, from);
         recordings++;
-        walks = 1;
+        walks = visits = 1;
         flat = false;
         pictured = !animating && !needsRenderNodes(chain, from);
         if (pictured) {
@@ -451,13 +460,13 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         kept = null;
         boolean moves = true;
         for (int i = 0; i < chain.size() && moves; i++) moves = onlyMoves(chain.get(i));
-        int most = 0, drawn = 0;
+        int most = 0, drawn = 0, all = 1, inHeld = 0;
         for (int i = 0; i < attached.size(); i++) {
             Backdrop b = attached.get(i);
             // One without a display list is off screen: all behind have been recorded in this pre-draw.
             int depth = b.node.hasDisplayList() ? partsBehind(b, chain, from) : 0;
             if (depth == 0) continue;
-            boolean keeps = moves;
+            boolean keeps = moves, holds = false;
             int times = 1;
             if (depth < b.chain.size()) {
                 View child = b.chain.get(depth);
@@ -468,7 +477,9 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                 }
                 for (int k = depth; k < b.chain.size(); k++) {
                     View v = b.chain.get(k);
-                    blurring.add(v);
+                    holds |= v instanceof ViewGroup && !(v instanceof Box);
+                    if (holds) held.add(v);
+                    else blurring.add(v);
                     if (v == b.view) break;
                     keeps &= v instanceof Box && v.getBackground() == null;
                     if (v instanceof Box && ((Box) v).drawsInPieces()) times = Math.min(times * Box.PIECES, 1024);
@@ -476,6 +487,9 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             }
             drawn += times;
             walks = (int) Math.min(walks + (long) b.walks * times, WALKS_FLAT);
+            int adds = (int) Math.min((long) b.visits * times, WALKS_FLAT);
+            all = Math.min(all + adds, WALKS_FLAT);
+            if (holds) inHeld = Math.min(inHeld + adds, WALKS_FLAT);
             int covers = keeps ? b.covers(at[0], at[1], view.getWidth(), view.getHeight()) : 0;
             if (covers > 0 && covers >= most) {
                 most = covers;
@@ -485,10 +499,15 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         flat = walks > WALKS_MAX + WALKS_EACH * drawn;
         if (flat) {
             walks = WALKS_FLAT;
+            visits = Math.min(1 + (kept == null ? 0 : kept.visits) + inHeld, WALKS_FLAT);
+            // Counted all the same: a video or a ripple in one of them has it drawn from its node ({@link #drawContent}).
+            if (visits >= VISITS_MAX) blurring.addAll(held);
         } else {
+            visits = all;
             blurring.clear();
             kept = null;
         }
+        held.clear();
         flattening = flat || !beyond.isEmpty();
     }
 

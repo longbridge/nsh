@@ -891,7 +891,8 @@ Things that were found the hard way. Read the section of the area you change bef
   lists the images (cached shadows, icons) it meets at every visit: 24 of them took half a gigabyte as a page faded
   in (#8715). With more than 17 in windows, `Backdrop.bound` counts the visits; past 16, and three more
   for each it draws, a backdrop draws those behind it without their blur, except the one that covers most of it, from
-  pictures kept of them (`Backdrop.drawPlain`).
+  pictures kept of them (`Backdrop.drawPlain`). A scroll view behind it keeps the blurs in it up to 1024 visits: only
+  a new picture of it every frame would leave them out, which takes the UI thread longer.
   A press ripple drawn into the picture first would start its press or release animation there, in software,
   where Android 12+ skips it, and then draw on the RenderThread with animations that never started: a view drawn
   before any backdrop showed no ripple (#4281). NSH's ripples (`Ripple`) draw nothing into a backdrop's picture,
