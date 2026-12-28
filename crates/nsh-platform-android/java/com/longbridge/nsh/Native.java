@@ -530,6 +530,9 @@ final class Native {
     /** The UI thread spent {@code nanos} on work of {@code kind} ({@code NshView.PERF_*}) while measuring. */
     static native void perfWork(long handle, int kind, long nanos, boolean changed);
 
+    /** A batch waited {@code nanos} for the UI thread after the engine thread handed it over, while measuring. */
+    static native void perfHop(long handle, long nanos);
+
     /** The display refreshed while measuring; {@code periodNanos}: its refresh period. */
     static native void perfVsync(long handle, long periodNanos);
 

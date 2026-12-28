@@ -2375,6 +2375,10 @@ final class Mounter {
 
     private void trackStates(int id, int states) {
         trackedStates.put(id, states);
+        // The core forgets the states it no longer tracks, and no hover listener tells the end of one: left set, the
+        // next enter would be no change and the next press would report it.
+        int current = currentStates.get(id);
+        if ((current & ~(states | STATE_FOCUSED)) != 0) currentStates.put(id, current & (states | STATE_FOCUSED));
         View v = views.get(id);
         if (v == null) return;
         updateHover(id, v);

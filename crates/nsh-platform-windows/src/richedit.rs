@@ -3216,13 +3216,19 @@ pub(crate) mod tests {
     /// Runs the thread's message loop for `ms`.
     fn pump(ms: u64) {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-        while std::time::Instant::now() < until {
+        loop {
+            // Read before the queue: on a busy machine the sleep below can
+            // take the whole wait, and a timer due by then still has to run.
+            let last = std::time::Instant::now() >= until;
             let mut msg = MSG::default();
             // SAFETY: the thread's own queue.
             unsafe {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     DispatchMessageW(&msg);
                 }
+            }
+            if last {
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }

@@ -4274,12 +4274,17 @@ impl Screen {
     }
 
     /// View `id`'s interaction states with `bit` set (or cleared), when it
-    /// tracks it and they change.
+    /// tracks it and they change. One that ends untracked is cleared without
+    /// a word (the core forgot it), or a later report would still name it.
     pub(crate) fn set_state(&mut self, id: NodeId, bit: u16, on: bool) -> Option<u16> {
         let view = self.nodes.get_mut(&id)?;
-        let next = nsh_core::input::next_states(view.tracked, view.states, bit, on)?;
-        view.states = next;
-        Some(next)
+        let next = nsh_core::input::next_states(view.tracked, view.states, bit, on);
+        match next {
+            Some(next) => view.states = next,
+            None if !on => view.states &= !bit,
+            None => {}
+        }
+        next
     }
 
     /// The context menu the app shows (`Menu.popup`), if one is open.
@@ -6414,6 +6419,21 @@ mod tests {
         screen.apply(&batch(vec![MountItem::Delete { id: 12 }]));
         screen.apply(&batch(vec![create(12, ViewKind::Input), insert(1, 12)]));
         assert_eq!(screen.focused(), Some(10));
+    }
+
+    #[test]
+    fn a_state_that_ends_untracked_is_not_reported_later() {
+        use nsh_core::tailwind::state::{HOVERED, PRESSED};
+        let track = |states| batch(vec![MountItem::TrackStates { id: 2, states }]);
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![create(2, ViewKind::View), insert(1, 2)]));
+        screen.apply(&track(HOVERED | PRESSED));
+        assert_eq!(screen.set_state(2, HOVERED, true), Some(HOVERED));
+        // Its `hover:` style goes, then the pointer leaves.
+        screen.apply(&track(PRESSED));
+        assert_eq!(screen.set_state(2, HOVERED, false), None);
+        screen.apply(&track(HOVERED | PRESSED));
+        assert_eq!(screen.set_state(2, PRESSED, true), Some(PRESSED));
     }
 
     #[test]
