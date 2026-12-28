@@ -34,7 +34,7 @@ const ROW: ViewStyle = terminal ? { alignItems: "center" } : { flexDirection: "r
  * lays the parts out: the conversations, the messages with the composer
  * floating over them, and the app a reply built beside them.
  */
-export function Chat(props: { /** Runs a local CLI (default: the real one). */ ask?: Ask }) {
+export function Chat(props: { /** Runs a local CLI (default: the real one). */ ask?: Ask } = {}) {
   const store = createStore(props.ask);
   const { current, empty } = store;
   const insets = safeAreaInsets();
