@@ -2212,10 +2212,10 @@ pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Runs `f` on a later turn of the main run loop, after the batch being
-/// applied, in the order asked. For what AppKit animates before its call
-/// returns (a sheet that opens): in the batch's transaction ([`quiet`]) no
-/// frame of it reaches the screen.
+/// Runs `f` from the main run loop once the batch being applied is done, in
+/// the order asked. For what AppKit animates before its call returns (a
+/// sheet that opens): in the batch's transaction ([`quiet`]) no frame of it
+/// reaches the screen.
 pub(crate) fn after_batch(f: impl Fn() + 'static) {
     // SAFETY: an immutable constant of Foundation.
     let modes = NSArray::from_slice(&[unsafe { NSRunLoopCommonModes }]);

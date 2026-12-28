@@ -1801,6 +1801,8 @@ pub(crate) fn answer_dialog(surface: &Rc<Surface>, button: Option<&str>) -> Resu
         None => None,
     };
     match (shows, pressed) {
+        // As a click on it: a disabled button does nothing.
+        (Shows::Opening | Shows::Waiting, Some((button, _))) if !button.isEnabled() => {}
         (Shows::Opening | Shows::Waiting, pressed) => {
             let response = pressed.map_or(objc2_app_kit::NSModalResponseCancel, |(_, n)| {
                 NSAlertFirstButtonReturn + n as NSModalResponse

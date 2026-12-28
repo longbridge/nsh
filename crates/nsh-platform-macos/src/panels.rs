@@ -55,7 +55,8 @@ pub(crate) fn finished(panel: &AnyObject) -> bool {
 /// The app stopped, or the surface went: its panels close, unanswered.
 /// `cancel:` ends the panel with `NSModalResponseCancel`; its completion
 /// handler then finds the panel no longer tracked ([`finished`]) and does
-/// nothing.
+/// nothing. One that has not begun yet has no handler: `file_requests`
+/// calls it as it finds the panel untracked ([`tracked`]).
 pub(crate) fn close(surface: &Surface) {
     let key = surface.key();
     let taken = OPEN.try_with(|o| {
