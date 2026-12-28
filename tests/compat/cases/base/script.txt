@@ -3686,6 +3686,11 @@ frame label:Zoom 2 100 10 10
 event label:Zoom onAccessibilityAction actionName=increment
 expect zoom 11
 prop label:Zoom accessibilityValue min=1 max=1000 now=11 text=11
+# The script rounds numeric props to three places. The text a screen
+# reader speaks keeps every decimal of the step.
+prop label:Fine accessibilityValue min=0 max=2 now=1 text=1
+event label:Fine onAccessibilityAction actionName=increment
+prop label:Fine accessibilityValue min=0 max=2 now=1 text=1.0000000001
 # `disabled`: dimmed for screen readers, `disabled:` on the thumb (6
 # wide), drags do nothing.
 prop label:Locked accessibilityState disabled=true
