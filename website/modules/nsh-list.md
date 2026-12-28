@@ -139,7 +139,6 @@ interface ViewabilityConfig {
 | `smoothWheel` | `boolean` | the window's | A mouse wheel's notches glide, eased as in Chrome (the desktops). A list that does not set it follows its window's [`smoothWheel`](./nsh-desktop.md#attributes). |
 | `wheelMomentum` | `boolean` | `false` | A mouse wheel scrolls with momentum, coasting on after a fast run (the desktops). |
 | `wheelLineHeight` | `number` | `0` | Points a mouse wheel's line scrolls; 0 is the platform's (the desktops). |
-| `directionalLockEnabled` | `boolean` | `false` | A touchpad scroll moves the list or a scroll view across it, never both (the desktops). |
 | `pagingEnabled` | `boolean` | `false` | Stops at multiples of the viewport. |
 | `snapToInterval` | `number` | `0` | Stops at multiples of this length (0: off). |
 | `snapToOffsets` | `number[]` | | Stops at these offsets. A fling past the last or first one goes on to that end of the content, except on the web. |

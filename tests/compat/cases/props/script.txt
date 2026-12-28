@@ -293,8 +293,6 @@ prop id:throttled wheelMomentum true
 prop id:paged smoothWheel false
 prop id:paged wheelLineHeight 0
 prop id:paged wheelMomentum false
-# nsh-compat does not report `directionalLockEnabled` yet, so it is not claimed
-# here; the core and headless tests cover it.
 covers [props] pagingEnabled
 covers [props] snapToInterval
 covers [props] snapToOffsets

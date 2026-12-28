@@ -4,8 +4,7 @@
 // the content's fading edges,
 // where it starts, the keyboard on taps and drags, the scroll indicator,
 // sideways scrolling, scrolling turned off and the pull-to-refresh spinner,
-// how often `onScroll` fires, a mouse wheel's glide and line height and a
-// touchpad's directional lock. Its script checks each.
+// how often `onScroll` fires and a mouse wheel's glide and line height. Its script checks each.
 import { Scroll, Text, View, signal } from "nsh";
 
 function App() {
@@ -47,7 +46,6 @@ function App() {
         smoothWheel
         wheelMomentum
         wheelLineHeight={40}
-        directionalLockEnabled
         onScroll={(e) => scrolled.set(`${e.offset.y}`)}
       >
         <View style={{ height: 800 }} />

@@ -142,15 +142,6 @@ pub trait Scrollable: Element {
         self
     }
 
-    /// A touchpad scroll moves it or a view that scrolls across it, never
-    /// both (default no; the desktops; TS: `directionalLockEnabled`).
-    fn directional_lock(mut self, on: impl IntoReactive<bool>) -> Self {
-        host::bind_prop(self.node(), on, |on| {
-            Prop::Scroll(ScrollProp::DirectionalLock(on))
-        });
-        self
-    }
-
     /// Space around the content that scrolls with it.
     fn content_inset(mut self, insets: impl IntoReactive<EdgeInsets>) -> Self {
         host::bind_prop(self.node(), insets, |insets| {

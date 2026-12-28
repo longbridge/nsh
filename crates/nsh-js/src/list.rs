@@ -70,7 +70,6 @@ const FORWARDED: &[&str] = &[
     "smoothWheel",
     "wheelMomentum",
     "wheelLineHeight",
-    "directionalLockEnabled",
     "contentInset",
     "scrollbarInset",
     "fadingEdgeLength",

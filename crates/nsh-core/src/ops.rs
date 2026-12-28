@@ -2397,14 +2397,6 @@ pub enum ScrollProp {
     /// desktops; ignored where `smoothWheel` is.
     #[prop(js = "wheelLineHeight", min = 0, on = SCROLLING)]
     WheelLineHeight(Points),
-    /// `directionalLockEnabled`: a touchpad scroll moves this view or one
-    /// that scrolls across it, whichever goes the way the fingers went first,
-    /// and never both (default false: a diagonal one moves both). One of the
-    /// two views with it is enough. The desktops (macOS, Windows, Linux,
-    /// GPUI); on iOS, Android and the web a scroll goes to one of them
-    /// already.
-    #[prop(js = "directionalLockEnabled", on = SCROLLING)]
-    DirectionalLock(bool),
     /// `contentInset`: room around the content.
     #[prop(js = "contentInset", on = SCROLLING)]
     ContentInset(EdgeInsets),

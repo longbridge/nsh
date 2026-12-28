@@ -49,7 +49,6 @@ scroll().flex_1().child(
 | `smoothWheel` | `.smooth_wheel(..)` | `boolean` | 跟随窗口 | 鼠标滚轮每一格平滑滑到目标位置，像 Chrome 那样在 100–200 ms 内先加速后减速，连续拨动是一整段滑动。macOS、Windows、Linux 和 GPUI 生效（系统开启减弱动态效果时不滑）；iOS、Android 和 Web 沿用系统和浏览器自己的滚动。触控板不受影响。没有设置时跟随所在窗口的 [`smoothWheel`](../modules/nsh-desktop.md#属性)（默认 `false`）；在窗口上设置，`Tree`、`Editor` 等组件内部的滚动视图也会生效。 |
 | `wheelMomentum` | `.wheel_momentum(..)` | `boolean` | `false` | 鼠标滚轮带惯性：每一格立即移动，再缓缓停下；连续快滚时每格走得更远，停手后再滑行一小段，反向拨动立即停住。代替 `smoothWheel` 的滑动，生效平台相同（系统开启减弱动态效果时不生效）。触控板不受影响。 |
 | `wheelLineHeight` | `.wheel_line_height(px(..))` | `number` | `0` | 鼠标滚轮每行滚动多少点；0 保持平台默认（macOS 10，Windows 16，Linux 随视图大小）。Chrome 和 Safari 在 macOS 上每行 40 点。桌面平台生效。 |
-| `directionalLockEnabled` | `.directional_lock(..)` | `boolean` | `false` | 触控板斜向滑动时，只滚动这个视图或与它方向交叉的滚动视图中的一个，手指往哪边滑就滚动哪个，不会两个一起动，适合行可以横滑的列表。两个视图中有一个设置即可。macOS、Windows、Linux 和 GPUI 生效（iOS、Android 和 Web 本来就只滚动其中一个）。 |
 | `pagingEnabled` | `.paging(..)` | `boolean` | `false` | 停在视口尺寸的整数倍处。 |
 | `snapToInterval` | `.snap_interval(px(..))` | `number` | `0` | 停在该长度的整数倍处（0 表示关闭）。 |
 | `snapToOffsets` | `.snap_offsets(..)` | `number[]` | | 停在这些偏移量处。惯性滑动越过最后一个或第一个时，会一直滑到内容的那一端（Web 除外）。 |

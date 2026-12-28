@@ -101,7 +101,7 @@ scroll().horizontal().scrollbar(false).child(
 
 在从右到左布局中（见[设备与环境](./device-and-environment.md#从右到左)），横向滚动视图从最右端开始，并保持与右端的距离。
 
-手指拖动滚动视图。在桌面（macOS、Windows、Linux）和浏览器中，鼠标像在桌面应用中一样滚动：用滚轮（Shift + 滚轮横向滚动）、触控板、键盘和滚动指示条（鼠标在视图上移动时显示；在 macOS 上仅当系统使用传统滚动条时如此：覆盖式滚动条由触控板或“显示滚动条：滚动时”设置提供，此时它只在视图滚动时显示，与 AppKit 一致；可以像滚动条一样拖动）；鼠标拖动交给应用的拖拽手势、响应者和文字选择。桌面上的触摸屏像手指一样拖动滚动视图。纵向滚动视图里有横向滚动视图时，触控板斜向滑动会让两者一起滚动；其中一个带吸附、分页或设置了 `directionalLockEnabled` 时，手指往哪个方向滑，就只滚动那个方向的视图。视图滚到尽头后，下一次滚动会移动它外面的视图。`scrollbar={false}` 在两个方向上都隐藏指示条：没有横向滚轮的鼠标用 Shift + 滚轮、在周围没有纵向滚动时用滚轮，以及用键盘来移动横向视图。
+手指拖动滚动视图。在桌面（macOS、Windows、Linux）和浏览器中，鼠标像在桌面应用中一样滚动：用滚轮（Shift + 滚轮横向滚动）、触控板、键盘和滚动指示条（鼠标在视图上移动时显示；在 macOS 上仅当系统使用传统滚动条时如此：覆盖式滚动条由触控板或“显示滚动条：滚动时”设置提供，此时它只在视图滚动时显示，与 AppKit 一致；可以像滚动条一样拖动）；鼠标拖动交给应用的拖拽手势、响应者和文字选择。桌面上的触摸屏像手指一样拖动滚动视图。纵向滚动视图里有横向滚动视图时，触控板斜向滑动会让两者一起滚动；其中一个带吸附或分页时，手指往哪个方向滑，就只滚动那个方向的视图。视图滚到尽头后，下一次滚动会移动它外面的视图。`scrollbar={false}` 在两个方向上都隐藏指示条：没有横向滚轮的鼠标用 Shift + 滚轮、在周围没有纵向滚动时用滚轮，以及用键盘来移动横向视图。
 
 ### 行为属性
 
@@ -113,7 +113,6 @@ scroll().horizontal().scrollbar(false).child(
 | `smoothWheel` | `.smooth_wheel(..)` | `boolean` | 跟随窗口 | 鼠标滚轮每一格平滑滑到目标位置，像 Chrome 那样在 100–200 ms 内先加速后减速，连续拨动是一整段滑动。macOS、Windows、Linux 和 GPUI 生效（系统开启减弱动态效果时不滑）；iOS、Android 和 Web 沿用系统和浏览器自己的滚动。触控板不受影响。没有设置时跟随所在窗口的 [`smoothWheel`](../modules/nsh-desktop.md#属性)（默认 `false`）；在窗口上设置，`Tree`、`Editor` 等组件内部的滚动视图也会生效。 |
 | `wheelMomentum` | `.wheel_momentum(..)` | `boolean` | `false` | 鼠标滚轮带惯性：每一格立即移动，再缓缓停下；连续快滚时每格走得更远，停手后再滑行一小段，反向拨动立即停住。代替 `smoothWheel` 的滑动，生效平台相同（系统开启减弱动态效果时不生效）。触控板不受影响。 |
 | `wheelLineHeight` | `.wheel_line_height(px(..))` | `number` | `0` | 鼠标滚轮每行滚动多少点；0 保持平台默认（macOS 10，Windows 16，Linux 随视图大小）。Chrome 和 Safari 在 macOS 上每行 40 点。桌面平台生效。 |
-| `directionalLockEnabled` | `.directional_lock(..)` | `boolean` | `false` | 触控板斜向滑动时，只滚动这个视图或与它方向交叉的滚动视图中的一个，手指往哪边滑就滚动哪个，不会两个一起动，适合行可以横滑的列表。两个视图中有一个设置即可。macOS、Windows、Linux 和 GPUI 生效（iOS、Android 和 Web 本来就只滚动其中一个）。 |
 | `scrollbar` | `.scrollbar(..)` | `boolean` | `true` | 显示滚动条。 |
 | `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 内容四周可以滚动进入的留白。 |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动指示条与视图各边保持的距离。 |

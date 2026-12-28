@@ -136,7 +136,6 @@ interface ViewabilityConfig {
 | `smoothWheel` | `boolean` | 跟随窗口 | 鼠标滚轮每一格平滑滑动，缓动方式同 Chrome（桌面平台）。没有设置时跟随所在窗口的 [`smoothWheel`](./nsh-desktop.md#属性)。 |
 | `wheelMomentum` | `boolean` | `false` | 鼠标滚轮带惯性，连续快滚停手后再滑行一小段（桌面平台）。 |
 | `wheelLineHeight` | `number` | `0` | 鼠标滚轮每行滚动多少点；0 为平台默认（桌面平台）。 |
-| `directionalLockEnabled` | `boolean` | `false` | 触控板斜向滑动时，只滚动列表或与它方向交叉的滚动视图中的一个，不会两个一起动（桌面平台）。 |
 | `pagingEnabled` | `boolean` | `false` | 按视口长度的整数倍停靠。 |
 | `snapToInterval` | `number` | `0` | 按该长度的整数倍停靠（0：关闭）。 |
 | `snapToOffsets` | `number[]` | | 停靠在这些偏移位置。快速滑动越过最后一个或第一个时，会一直滑到内容的那一端（Web 除外）。 |

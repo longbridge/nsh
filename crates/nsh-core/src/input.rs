@@ -1185,10 +1185,6 @@ pub enum ScrollShare {
     /// The whole scroll or nothing: it snaps or pages, and a list scrolled
     /// at an angle would turn the page it is on.
     Alone,
-    /// The whole scroll or nothing too, and a view across it does not move
-    /// either until it is known whose the scroll is
-    /// (`directionalLockEnabled`).
-    Locked,
     /// Both axes: its content zooms.
     Both,
 }
@@ -1259,21 +1255,18 @@ const CROSS_SLOP: f32 = 4.0;
 /// sideways leaves a strip under the pointer alone. Once it joined it keeps
 /// that axis to the end of the scroll, as the first view keeps its own, and
 /// glides on by itself. Where one of the two shares no scroll
-/// ([`ScrollShare::Alone`], [`ScrollShare::Locked`]) it goes to one of them,
-/// by the direction of its first points ([`CROSS_SLOP`]): those of a
-/// vertical scroll may well be sideways. Plumbing of the backends, not an
-/// API for apps.
+/// ([`ScrollShare::Alone`]) it goes to one of them, by the direction of its
+/// first points ([`CROSS_SLOP`]): those of a vertical scroll may well be
+/// sideways. Plumbing of the backends, not an API for apps.
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct CrossScroll<V> {
     /// The axis of the view the scroll began on. `None`: nothing is across
     /// it, and it takes everything, as it does alone (or its content zooms).
     horizontal: Option<bool>,
-    /// That view shares no scroll: nothing joins it.
+    /// That view shares no scroll: it rests until the direction counts, and
+    /// nothing joins it.
     alone: bool,
-    /// It rests until the direction counts, as it shares no scroll or a view
-    /// across it has a [`ScrollShare::Locked`].
-    waits: bool,
     /// The scroll began mostly across that axis, where nothing could move:
     /// the view rests while the fingers hardly move along it.
     gated: bool,
@@ -1300,7 +1293,6 @@ impl<V> Default for CrossScroll<V> {
         Self {
             horizontal: None,
             alone: false,
-            waits: false,
             gated: false,
             across: Vec::new(),
             joined: None,
@@ -1363,11 +1355,9 @@ impl<V: Clone> CrossScroll<V> {
                 (v, share)
             })
             .collect();
-        let alone = first != ScrollShare::Axis;
         Self {
             horizontal: (!across.is_empty()).then_some(horizontal),
-            alone,
-            waits: alone || across.iter().any(|v| v.1 == ScrollShare::Locked),
+            alone: first == ScrollShare::Alone,
             across,
             ..Self::default()
         }
@@ -1398,14 +1388,14 @@ impl<V: Clone> CrossScroll<V> {
             self.slop += along.abs() + by.abs();
             self.moved += delta;
             if self.slop < CROSS_SLOP {
-                let rests = self.waits || self.rests();
+                let rests = self.alone || self.rests();
                 return CrossStep::own(if rests { Point::default() } else { own });
             }
             // The event that ends the slop brings what came before it too,
             // less what the first view moved by meanwhile.
             let (first, other) = self.split(self.moved);
             let alone = self.alone;
-            if self.waits {
+            if alone {
                 own = first;
             }
             let length = |p: Point<Points>| p.x.0.abs() + p.y.0.abs();
@@ -2801,18 +2791,6 @@ mod tests {
             scroll(&[picture, COLUMNS], &slanted),
             ("picture", (6.0, 20.0))
         );
-        // With a directional lock on the page they wait as it does, so none
-        // is left a few points off, and have all of what is theirs.
-        let page = ("page", false, true, ScrollShare::Locked);
-        assert_eq!(scroll(&[COLUMNS, page], &down[..2]).1, (0.0, 0.0));
-        assert_eq!(scroll(&[COLUMNS, page], &down), ("page", (0.0, 28.0)));
-        let aside = [(1.0, 0.0), (6.0, 1.0), (20.0, 3.0), (0.0, 9.0)];
-        assert_eq!(scroll(&[COLUMNS, page], &aside), ("columns", (27.0, 0.0)));
-        // Nor does the page, with the lock on the row.
-        let row = ("row", true, true, ScrollShare::Locked);
-        let aside = [(0.0, 1.0), (6.0, 1.0), (20.0, 3.0)];
-        assert_eq!(scroll(&[row, PAGE], &aside[..1]).1, (0.0, 0.0));
-        assert_eq!(scroll(&[row, PAGE], &aside), ("row", (26.0, 0.0)));
     }
 
     #[test]

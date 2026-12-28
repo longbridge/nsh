@@ -1634,7 +1634,6 @@ impl<M: TextEngine> Core<M> {
                         }
                         ScrollProp::WheelMomentum(on) => b.wheel_momentum = on,
                         ScrollProp::WheelLineHeight(h) => b.wheel_line_height = h.max(Points::ZERO),
-                        ScrollProp::DirectionalLock(on) => b.directional_lock = on,
                         ScrollProp::ContentInset(i) => b.content_inset = i,
                         ScrollProp::ScrollbarInset(i) => {
                             // Negative insets count as none.

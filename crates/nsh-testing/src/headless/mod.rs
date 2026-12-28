@@ -10036,61 +10036,6 @@ mod tests {
         assert_eq!(at(&app, "id:page").1, Points::ZERO);
     }
 
-    /// A horizontal scroll view in a vertical one, and a button locking each.
-    #[component]
-    fn LockedAxes() -> impl IntoElement {
-        let (page, strip) = (signal(false), signal(false));
-        view()
-            .flex_1()
-            .child(text("Lock page").on_press(move |_: &()| page.set(true)))
-            .child(text("Lock strip").on_press(move |_: &()| strip.set(true)))
-            .child(
-                scroll()
-                    .test_id("page")
-                    .flex_1()
-                    .directional_lock(move || page.get())
-                    .child(
-                        scroll()
-                            .test_id("strip")
-                            .horizontal()
-                            .directional_lock(move || strip.get())
-                            .h(px(60.0))
-                            .child(view().test_id("slide").w(px(600.0)).h(px(60.0))),
-                    )
-                    .child(view().h(px(4000.0))),
-            )
-    }
-
-    #[test]
-    fn a_directional_lock_on_either_view_keeps_a_diagonal_wheel_to_one() {
-        for (lock, both) in [
-            (None, true),
-            (Some("Lock page"), false),
-            (Some("Lock strip"), false),
-        ] {
-            let mut app = start_linux(crate::windowed_root::<LockedAxes>());
-            app.first_render().unwrap();
-            if let Some(lock) = lock {
-                app.press(lock).unwrap();
-            }
-            let mut moved = |x: f32, y: f32| {
-                app.wheel("id:slide", point(px(x), px(y))).unwrap();
-                ["id:page", "id:strip"].map(|s| {
-                    let Pick::One(id) = app.screen().view(&Selector::parse(s).unwrap()) else {
-                        panic!("{s} is shown");
-                    };
-                    let scroll = app.screen().scroll(id).unwrap();
-                    scroll.x.0 + scroll.y.0
-                })
-            };
-            assert_eq!(moved(9.0, 12.0), [12.0, if both { 9.0 } else { 0.0 }]);
-            assert_eq!(
-                moved(12.0, 9.0),
-                if both { [21.0, 21.0] } else { [12.0, 12.0] }
-            );
-        }
-    }
-
     #[component]
     fn KeyBack() -> impl IntoElement {
         let held = signal(false);

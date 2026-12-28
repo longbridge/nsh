@@ -1432,48 +1432,6 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
     assert_eq!(b.wheel_line_height, Points::ZERO);
 }
 
-/// A view with `directionalLockEnabled` shares no touchpad scroll until the
-/// app drops it.
-#[test]
-fn directional_lock_keeps_a_scroll_to_one_view() {
-    use crate::{
-        input::ScrollShare,
-        js::host::{HostCx, HostProps},
-    };
-    let mut cx = HostCx::for_element(Tag::Scroll);
-    let name = "directionalLockEnabled";
-    let lock = <Prop as HostProps>::decode(name, &HostTestValue::Bool(true), &mut cx)
-        .expect("a scroll prop")
-        .expect("a value");
-    assert_eq!(lock, Prop::Scroll(ScrollProp::DirectionalLock(true)));
-    let dropped = <Prop as HostProps>::reset(&lock).unwrap();
-    let mut c = core();
-    apply(
-        &mut c,
-        vec![
-            Op::Create {
-                id: 2,
-                tag: Tag::Scroll,
-            },
-            Op::Insert {
-                parent: ROOT_ID,
-                child: 2,
-                before: None,
-            },
-        ],
-    );
-    c.commit();
-    for (prop, share) in [(lock, ScrollShare::Locked), (dropped, ScrollShare::Axis)] {
-        apply(&mut c, vec![Op::SetProp { id: 2, prop }]);
-        let batch = c.commit().unwrap();
-        let behavior = batch.items.iter().find_map(|i| match i {
-            MountItem::ScrollBehavior { id: 2, behavior } => Some(behavior),
-            _ => None,
-        });
-        assert_eq!(behavior.unwrap().scroll_share(), share);
-    }
-}
-
 #[test]
 fn multiline_inputs_grow_with_their_text() {
     let mut c = input_core();
