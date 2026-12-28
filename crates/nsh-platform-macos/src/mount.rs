@@ -812,11 +812,11 @@ impl Mounter {
                     // elsewhere and its detach takes it down. One in a view
                     // that animates out stays in it too, whatever the batch
                     // deletes with it.
-                    let inside = crate::transition::leaves_with_ancestor(&view)
-                        || !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem)
-                            && view
-                                .parent_view()
-                                .is_some_and(|p| self.deleting.contains(&p.id()));
+                    let inside = !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem)
+                        && view
+                            .parent_view()
+                            .is_some_and(|p| self.deleting.contains(&p.id()))
+                        || crate::transition::leaves_with_ancestor(&view);
                     // Inside, it leaves with its root.
                     if !inside && let Some(focused) = crate::input::removed(surface, &view) {
                         self.unfocused.borrow_mut().push((focused, false));
