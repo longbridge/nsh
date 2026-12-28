@@ -152,9 +152,15 @@ impl Line {
         let (x, up) = (angle.0 as f64).sin_cos();
         let direction = CGPoint::new(x, -up);
         let length = placed(direction, size).0.size.width;
+        let pixels = match (length * scale).round() {
+            // Up to a point: a box that shrinks to nothing still shows its line
+            // on the way there.
+            pixels if pixels <= scale => COLORS,
+            pixels => pixels.min(MAX_PIXELS),
+        };
         Line {
             direction,
-            pixels: (length * scale).round().clamp(1.0, MAX_PIXELS),
+            pixels,
             size,
         }
     }
@@ -478,14 +484,22 @@ mod tests {
         assert_ne!(shown(&second, 250.0, 60.0), image, "along the line");
     }
 
+    /// With all its colors, which a box that shrinks shows on the way there.
     #[test]
     fn a_picture_is_as_small_as_its_box() {
         let bands = linear(90.0, &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)]);
         let g = CAGradientLayer::new();
-        let half_a_point = CGSize::new(0.5, 40.0);
-        set_colors(&g, &bands, half_a_point, 1.0, 2.0);
-        let (layer, bounds, position) = picture(&g, half_a_point).unwrap();
-        assert_eq!((layer.bounds(), layer.position()), (bounds, position));
+        for (width, pixels) in [(0.0, 256), (0.5, 256), (1.0, 256), (1.5, 3), (20.0, 40)] {
+            let size = CGSize::new(width, 40.0);
+            set_colors(&g, &bands, size, 1.0, 2.0);
+            let (layer, bounds, position) = picture(&g, size).unwrap();
+            assert_eq!((layer.bounds(), layer.position()), (bounds, position));
+            // SAFETY: a getter.
+            let image = unsafe { layer.contents() }.unwrap();
+            // SAFETY: a CGImage, as the picture's contents are.
+            let image = unsafe { &*Retained::as_ptr(&image).cast() };
+            assert_eq!(CGImage::width(Some(image)), pixels, "{width}");
+        }
     }
 
     /// Red to blue, then red to nothing, with an edge between them.
