@@ -2288,7 +2288,7 @@ mod tests {
         Surface::detached_for_tests(mtm, Environment::default())
     }
 
-    /// A view that only says its direction (`MountItem::Direction`) stays a
+    /// A view that only says its direction (`MountItem::Directions`) stays a
     /// leaf, as one that says nothing does.
     #[test]
     fn a_direction_leaves_a_view_a_leaf() {
@@ -2309,11 +2309,7 @@ mod tests {
         surface.apply(&MountBatch { items });
         let view = surface.mounter.borrow().views[&11].clone();
         for rtl in [Some(true), Some(false), None] {
-            let items = vec![MountItem::Direction {
-                id: 11,
-                rtl,
-                from_left: false,
-            }];
+            let items = vec![MountItem::Directions(vec![(11, rtl, false)])];
             surface.apply(&MountBatch { items });
             assert_eq!(view.state().right_to_left, rtl);
             assert!(view.is_leaf_layer());

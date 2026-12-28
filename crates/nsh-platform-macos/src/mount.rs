@@ -96,7 +96,7 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
         item,
         MountItem::TrackStates { .. }
             | MountItem::ProjectStates { .. }
-            | MountItem::Direction { .. }
+            | MountItem::Directions(_)
             | MountItem::Events { .. }
             | MountItem::Image { .. }
             | MountItem::Refreshing { .. }
@@ -1142,12 +1142,13 @@ impl Mounter {
                     crate::input::gestures(surface, view, *values);
                 }
             }
-            MountItem::Direction { id, rtl, from_left } => {
-                if let Some(view) = self.get(*id) {
-                    crate::text_input::told(*rtl, *from_left);
-                    let mut state = view.state_mut();
-                    state.right_to_left = *rtl;
-                    state.from_left = *from_left;
+            MountItem::Directions(directions) => {
+                for &(id, rtl, from_left) in directions {
+                    if let Some(view) = self.get(id) {
+                        let mut state = view.state_mut();
+                        state.right_to_left = rtl;
+                        state.from_left = from_left;
+                    }
                 }
             }
             MountItem::ViewProps { id, props } => {

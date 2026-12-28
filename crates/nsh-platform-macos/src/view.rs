@@ -181,10 +181,10 @@ pub(crate) struct ViewState {
     pub(crate) events: EventMask,
     /// Touch, accessibility and test properties (`None` while default).
     pub(crate) props: Option<Box<ViewProps>>,
-    /// Which way it is laid out, where it says so (`MountItem::Direction`):
+    /// Which way it is laid out, where it says so (`MountItem::Directions`):
     /// Tab goes by it (`text_input::sorting_direction`).
     pub(crate) right_to_left: Option<bool>,
-    /// Its children go from the left all the same (`MountItem::Direction`).
+    /// Its children go from the left all the same (`MountItem::Directions`).
     pub(crate) from_left: bool,
     /// States to report (`TrackStates`), and the current ones.
     pub(crate) tracked: u16,
