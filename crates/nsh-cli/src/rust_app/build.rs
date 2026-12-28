@@ -229,6 +229,7 @@ impl RustApp {
         } else {
             apply_fast_linker(&mut cmd);
         }
+        apply_rustc_cache(&mut cmd);
         if let Some(profile) = profile {
             cmd.args(["--profile", profile]);
             if profile == RUNNER_PROFILE && optimize_size() {
@@ -1845,6 +1846,23 @@ pub(super) fn use_rust_dev_dylib_with(
         && !opt_out.is_some_and(|v| v == "0")
 }
 
+/// Wires NSH's built-in content-addressed `rustc` artifact cache
+/// (`RUSTC_WRAPPER=<current_exe>`) when the user has not configured their own
+/// `RUSTC_WRAPPER` or disabled caching via `NSH_RUSTC_CACHE=0`.
+pub(super) fn apply_rustc_cache(cmd: &mut Command) {
+    if env::var_os("RUSTC_WRAPPER").is_some()
+        || env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "0")
+    {
+        return;
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = crate::rustc_cache::cache_dir()
+    {
+        cmd.env("RUSTC_WRAPPER", exe)
+            .env(crate::rustc_cache::ACTIVE_ENV, dir);
+    }
+}
+
 /// Configures a faster native linker (`wild`, `mold`, `ld.lld` on Linux;
 /// `lld-link.exe` on Windows) for host builds when the user has not opted out
 /// (`NSH_FAST_LINKER=0`) or configured their own linker / rustflags.
@@ -2048,33 +2066,13 @@ pub(super) fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'s
     }
 }
 
-/// The hot-path dependency crates that stay at `opt-level = 3` in debug builds
-/// of generated user workspaces, matching NSH's root `Cargo.toml` (interpreter,
-/// layout, syntax highlighting, regexes, Objective-C bridge, SVG and image
-/// decoding). Everything else compiles at `opt-level = 0` for fast cold builds.
-pub(super) const DEV_OPTIMIZED_CRATES: &[&str] = &[
-    "quickjs-jit-sys",
-    "taffy",
-    "syntect",
-    "fancy-regex",
-    "onig_sys",
-    "onig",
-    "two-face",
-    "regex-automata",
-    "regex-syntax",
-    "regex-cursor",
-    "objc2",
-    "objc2-encode",
-    "tiny-skia",
-    "tiny-skia-path",
-    "resvg",
-    "usvg",
-    "image",
-    "zune-jpeg",
-    "zune-core",
-    "png",
-    "fdeflate",
-];
+/// The true per-frame / per-message hot-path dependency crates that stay at
+/// `opt-level = 3` in debug builds of generated user workspaces (JS
+/// interpreter, layout engine, and Objective-C message bridge). Cold-path
+/// crates (SVG, image codecs, regex/syntax) stay at `opt-level = 0` so cold
+/// dev builds avoid ~20+ seconds of LLVM `-O3` codegen.
+pub(super) const DEV_OPTIMIZED_CRATES: &[&str] =
+    &["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"];
 
 /// The profile the generated workspace builds release runners with
 /// (`nsh package`): `release` with parallel thin LTO over 16 codegen units

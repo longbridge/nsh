@@ -42,6 +42,7 @@ mod run;
 mod runner_link;
 mod runtime;
 mod rust_app;
+mod rustc_cache;
 mod self_update;
 mod sign;
 mod store;
@@ -1126,6 +1127,15 @@ impl Command {
 
 /// Runs the command line; errors are printed.
 fn main() -> ExitCode {
+    if let Some(cache_dir) = std::env::var_os(rustc_cache::ACTIVE_ENV)
+        && let Some(rustc) = std::env::args_os().nth(1)
+    {
+        return rustc_cache::run(
+            PathBuf::from(cache_dir),
+            rustc,
+            std::env::args_os().skip(2).collect(),
+        );
+    }
     #[cfg(unix)]
     raise_open_file_limit();
     // `--target` naming a platform outside NSH: its executable runs the

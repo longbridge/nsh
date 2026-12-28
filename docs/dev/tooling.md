@@ -1493,11 +1493,11 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   options (prebuilt SDK, native-module ABI): nsh-docs `dev/nshm-builds.md`.
 - Shared workspaces (`~/.nsh/builds/`) build optimized throughout (`opt-level = 3`), as they are built once for
   installed nshm and shared across apps and `--release`. User workspaces (`.nsh/rust`) keep non-hot dependencies at
-  `opt-level = 0` with line tables only (`[profile.dev.package."*"]`), optimizing only the hot-path crates
-  (`DEV_OPTIMIZED_CRATES`, matching the root `Cargo.toml`: QuickJS, Taffy, syntect/onig, regex, objc2, resvg/tiny-skia,
-  image decoders) at `opt-level = 3`, while the app's own crates and checkout nsh crates stay at `opt-level = 0` with
-  full debug info. Pure Rust apps (`"root"`) without TypeScript, crate `assets/` directories, or web/test targets skip
-  building and running the `describe` program.
+  `opt-level = 0` with line tables only (`[profile.dev.package."*"]`), optimizing only the 4 per-frame/per-message
+  hot-path crates (`DEV_OPTIMIZED_CRATES`: `quickjs-jit-sys`, `taffy`, `objc2`, `objc2-encode`) at `opt-level = 3`,
+  while the app's own crates and checkout nsh crates stay at `opt-level = 0` with full debug info. Pure Rust apps
+  (`"root"`) without crate `assets/` directories skip building and running `describe` on native `nsh run` and
+  `nsh package`.
 - When a command builds no `dev` host, runner or headless runner for this machine to share a build with (packages for
   phones and the web, `nsh build`, `nsh check`, `nsh publish`, `nsh run` / `nsh dev` for another target, GPUI's and the
   terminal's included, and `nsh dev --server-only`), `describe` builds with the generated `describe` profile instead of
@@ -1515,6 +1515,14 @@ Builds that link nothing of the app's own (`rust_app.rs`):
 - For native host builds (`triple.is_none()`), `apply_fast_linker` automatically passes a faster linker when the user
   has not configured `RUSTFLAGS` / `CARGO_TARGET_*_LINKER` or set `NSH_FAST_LINKER=0`: `wild` → `mold` → `ld.lld` →
   NSH's bundled `ld.lld` on Linux, and `lld-link.exe` on Windows (macOS leaves Xcode's `ld` untouched).
+- For generated workspace Cargo builds, `apply_rustc_cache` (`crates/nsh-cli/src/rustc_cache.rs`) wires `nsh` itself as
+  Cargo's `RUSTC_WRAPPER` (with `NSH_RUSTC_CACHE_ACTIVE=~/.nsh/cache/rustc`) when the user has not set `RUSTC_WRAPPER`
+  or `NSH_RUSTC_CACHE=0`. It caches non-primary library and proc-macro `rustc` outputs (`.rlib`, `.rmeta`, `.d`,
+  proc-macro dylibs) keyed by `rustc -vV`, normalized flags (including normalized `-C incremental` and deterministic
+  `.rmeta` extern hashes), source/dep-info file SHA-256s (normalizing `OUT_DIR`-included generated files), and
+  `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). New projects and sibling
+  workspaces (`.nsh/rust` vs `.nsh/rust-describe`) reuse `nsh-core`, `nsh-base`, `nsh-platform-*`, and all 250+
+  dependencies without recompiling them while preserving `<app>/target`.
 
 `nsh check` does not `cargo check` nshm (only `nsh.json`'s crates outside `~/.nsh/nshms`). Not yet: a registry of TSX nshm, prebuilt
 binaries, cleaning old versions, per-target support checks and an OTA check of the shell's linked modules.
