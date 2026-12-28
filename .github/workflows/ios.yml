@@ -108,8 +108,8 @@ jobs:
           targets: aarch64-apple-ios
           components: clippy
       # With rustup's cargo and no cache: huacnlee/cargo builds the dependencies
-      # in full, and one links a library for iOS. Checking them all takes about
-      # a minute.
+      # in full, and one links a library for iOS. Checking everything takes one
+      # to two minutes.
       # The release's features: the embedding API (`embed`) and the
       # development host (`dev`), and nsh-extra's iOS modules.
       - name: Clippy
