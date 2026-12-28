@@ -13,6 +13,9 @@ mod display;
 #[path = "accessibility/editor.rs"]
 mod editor;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/heading_level.rs"]
+mod heading_level;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/initial_disabled.rs"]
 mod initial_disabled;
 #[cfg(target_os = "macos")]
@@ -46,6 +49,7 @@ mod test_window;
 #[cfg(target_os = "macos")]
 fn main() {
     macos::run();
+    heading_level::run();
     table::run();
     input_confirm::run();
     actions::run();
