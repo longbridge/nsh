@@ -517,9 +517,11 @@ impl Decor {
         self.apply(view, kind, style, background, mtm);
         for ((l, key, from), was_edge) in before.into_iter().zip(edges) {
             // The ends of a gradient drawn as an edge from this size on were
-            // those of its whole line: they change at once, as its colors do.
+            // those of its whole line: they change at once, as its colors do,
+            // also where an earlier resize still moves them.
             let is_end = key == ns_string!("startPoint") || key == ns_string!("endPoint");
             if is_end && !was_edge && is_edge(&l) {
+                l.removeAnimationForKey(key);
                 continue;
             }
             let Some(to) = crate::interaction::value(&l, key) else {
@@ -2067,30 +2069,34 @@ mod tests {
         }
     }
 
-    /// The layer of `gradient` in a view that a UIKit animation resizes from
-    /// 600 × 100 to 40 × 400.
+    /// The layer of `gradient` in a view of the first of `sizes` that a UIKit
+    /// animation resizes to the next, which one to the size after that
+    /// interrupts.
     fn gradient_resized_along(
         gradient: &str,
+        sizes: &[(CGFloat, CGFloat)],
         tree: &TestTree,
         mtm: MainThreadMarker,
     ) -> Retained<CALayer> {
         let view = UIView::new(mtm);
         tree.hold(&view.layer());
-        let resize = |w, h| view.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(w, h)));
+        let resize = |(w, h)| view.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(w, h)));
         let mut style = Style::default();
         style
             .set("backgroundImage", StyleValue::Str(gradient))
             .unwrap();
         let mut decor = Decor::default();
-        resize(600.0, 100.0);
+        resize(sizes[0]);
         decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
 
-        resize(40.0, 400.0);
         let key = ns_string!("bounds.size");
         let animation = CABasicAnimation::animationWithKeyPath(Some(key));
         animation.setDuration(100.0);
-        view.layer().addAnimation_forKey(&animation, Some(key));
-        decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+        for &size in &sizes[1..] {
+            resize(size);
+            view.layer().addAnimation_forKey(&animation, Some(key));
+            decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+        }
         // SAFETY: a plain getter.
         let layers = unsafe { view.layer().sublayers() };
         layers.and_then(|l| l.firstObject()).expect("its layer")
@@ -2108,7 +2114,8 @@ mod tests {
             // Over 100 points this has colors enough, and no picture yet.
             "linear-gradient(0deg, red 0px, blue 1px, white 100%)",
         ] {
-            let gradient = gradient_resized_along(gradient, &tree, mtm);
+            let sizes = [(600.0, 100.0), (40.0, 400.0)];
+            let gradient = gradient_resized_along(gradient, &sizes, &tree, mtm);
             // SAFETY: a plain getter.
             let picture = unsafe { gradient.sublayers() }.and_then(|l| l.firstObject());
             let picture = picture.expect("its picture");
@@ -2142,13 +2149,19 @@ mod tests {
         // in no window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let tree = TestTree::new();
-        for (gradient, moves) in [
-            ("linear-gradient(45deg, red, blue)", true),
-            ("linear-gradient(0deg, red 50%, blue 50%)", true),
-            // An edge over 400 points, not over 100.
-            ("linear-gradient(0deg, red 0px, blue 1px)", false),
+        // All soft but the last: only over that is one point an edge.
+        let sizes = [(80.0, 80.0), (100.0, 50.0), (400.0, 40.0)];
+        for (gradient, sizes, moves) in [
+            ("linear-gradient(45deg, red, blue)", &sizes[..], true),
+            ("linear-gradient(45deg, red 50%, blue 50%)", &sizes, true),
+            (
+                "linear-gradient(45deg, red 0px, blue 1px)",
+                &sizes[1..],
+                false,
+            ),
+            ("linear-gradient(45deg, red 0px, blue 1px)", &sizes, false),
         ] {
-            let layer = gradient_resized_along(gradient, &tree, mtm);
+            let layer = gradient_resized_along(gradient, sizes, &tree, mtm);
             for key in [ns_string!("startPoint"), ns_string!("endPoint")] {
                 // SAFETY: a plain getter.
                 let animation = unsafe { layer.animationForKey(key) };
