@@ -790,15 +790,16 @@ impl TextView {
             }
         };
         let size = self.bounds().size;
-        // Underlines can reach under a box sized to its text: drawn there too, as a browser draws decorations
-        // outside the box (`overflow-hidden` still clips them).
+        // Underlines and descenders can reach under a box sized to its text:
+        // drawn there too, as a browser draws text and decorations outside
+        // the box (`overflow-hidden` still clips them).
         let under = {
             let layout = self.ivars().layout.borrow();
             layout.as_ref().map_or(0.0, |(layout, content)| {
                 layout
                     .downcast::<CoreTextLayout>()
-                    .filter(|l| l.underline_bottom > 0.0)
-                    .map_or(0.0, |l| content.origin.y.0 as CGFloat + l.underline_bottom)
+                    .filter(|l| l.ink_bottom > 0.0)
+                    .map_or(0.0, |l| content.origin.y.0 as CGFloat + l.ink_bottom)
             })
         };
         let tall = under.ceil() > size.height;

@@ -3910,11 +3910,11 @@ impl NshView {
         }
         if let Some(drawn) = &state.text {
             let width = crate::text::drawn_width(drawn, size.width, state.clips());
-            // Underlines can reach under the box.
+            // Underlines and descenders can reach under the box.
             let below = if state.clips() {
                 0.0
             } else {
-                crate::text::underline_overflow(&drawn.layout)
+                crate::text::overflow_below(&drawn.layout)
             };
             return Some(CGRect::new(
                 CGPoint::new(0.0, 0.0),

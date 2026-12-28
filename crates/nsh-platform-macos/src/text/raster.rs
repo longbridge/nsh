@@ -711,12 +711,12 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             if state.off_screen(id) {
                 return None;
             }
-            // A text that clips keeps its underlines inside its box
+            // A text that clips keeps its underlines and glyphs inside its box
             // (`view.rs` `desired_content_bounds`).
             let below = if state.clips.get(&id).copied().unwrap_or(false) {
                 0.0
             } else {
-                super::underline_overflow(layout)
+                super::overflow_below(layout)
             };
             Some(Job {
                 id,
@@ -725,7 +725,7 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
                 layout: layout.clone(),
                 content: *content,
                 // Its content layer's size: a nowrap line past the box
-                // widens it, and underlines below the box lengthen
+                // widens it, and what draws below the box lengthens
                 // it, unless the view clips (not known here: such a
                 // text draws on the main thread, `show` refusing the size).
                 size: CGSize::new(
@@ -1265,8 +1265,8 @@ impl Job {
             && let Some(tight) = laid.tight_size()
         {
             let (pad_x, pad_y) = super::paint_margins(&self.text);
-            // Underlines can reach past the tight box.
-            let pad_y = pad_y.max(super::underline_overflow(&self.layout) + 2.0);
+            // Underlines and descenders can reach past the tight box.
+            let pad_y = pad_y.max(super::overflow_below(&self.layout) + 2.0);
             let w = (self.content.origin.x.0 as CGFloat + tight.width + pad_x)
                 .min(self.size.width)
                 .max(1.0);

@@ -376,6 +376,10 @@ pub struct Prepared {
     strut_shift: CGFloat,
     /// The root strut font's size.
     strut_size: CGFloat,
+    /// The furthest its fonts reach below a baseline with a fixed
+    /// `lineHeight` (0 without one). A line's own typographic bounds do not
+    /// say: CoreText fits them to the height.
+    descent: CGFloat,
     /// Attachments: placeholder offset (UTF-16) and how far its top is
     /// above the baseline (`TextAttachment::ascent`).
     attachments: Vec<(CFIndex, CGFloat)>,
@@ -771,10 +775,11 @@ pub(crate) struct CoreTextLayout {
     line_height: CGFloat,
     /// Some run carries a strikethrough or an underline.
     pub(crate) strikethrough: bool,
-    /// How far below the box's top its underlines reach (0: none): a
-    /// last line's can go under a box sized to its text, and its view
-    /// draws them there ([`crate::text_view::TextView`]'s overflow layer).
-    pub(crate) underline_bottom: CGFloat,
+    /// How far below the box's top it draws when that may be under the box
+    /// (0: all of it is inside): a last line's underline, or descenders under
+    /// a `lineHeight` too short for their font. Its view draws them there
+    /// ([`crate::text_view::TextView`]'s overflow layer).
+    pub(crate) ink_bottom: CGFloat,
     /// Top left of each attachment's placeholder (y down), if shown.
     attachments: Vec<Option<(f32, f32)>>,
 }
@@ -1703,6 +1708,15 @@ fn prepare_options(
         may_undermeasure_last_line,
         compresses_punctuation: text.text.chars().any(is_cjk_punctuation),
         strut_size: strut_style.font_size.0 as CGFloat,
+        descent: if lh > 0.0 {
+            text.spans.iter().fold(0.0, |most: CGFloat, span| {
+                // SAFETY: a valid font.
+                let descent = unsafe { engine.fonts.get(&span.style).descent() };
+                most.max(descent - span.style.baseline_shift.0 as CGFloat)
+            })
+        } else {
+            0.0
+        },
         strut_up,
         strut_shift,
         attachments,
@@ -2101,9 +2115,17 @@ impl TextEngine for CoreTextEngine {
         } else {
             0.0
         };
+        // Descents that pass the box under a fixed `lineHeight`. Not of lines
+        // whose baseline is outside: a box too short for its text cuts them.
+        let ink_bottom = lines
+            .iter()
+            .filter(|line| line.origin.y >= 0.0 && prepared.descent > line.origin.y + 0.01)
+            .fold(underline_bottom, |most: CGFloat, line| {
+                most.max(height - line.origin.y + prepared.descent)
+            });
         TextLayout(std::sync::Arc::new(CoreTextLayout {
             strikethrough,
-            underline_bottom,
+            ink_bottom,
             lines,
             height,
             line_height: prepared.line_height,
@@ -2884,6 +2906,42 @@ mod first_baseline {
                 }
             }
         }
+    }
+
+    /// A `lineHeight` too short for the font's descent has its view draw
+    /// below the box; one with room for it does not, nor do lines past a
+    /// box too short for the text.
+    #[test]
+    fn a_tight_line_height_draws_below_the_box() {
+        let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
+        let ink = |line_height: f32, height: Option<f32>| {
+            let mut text = AttributedText::default();
+            text.push(
+                "gjpqy",
+                ResolvedTextStyle {
+                    font_size: Points(16.0),
+                    line_height: Points(line_height),
+                    ..Default::default()
+                },
+            );
+            let prepared = engine.prepare(&text);
+            let mut size = engine.measure(&prepared, None);
+            if let Some(height) = height {
+                size.height = Points(height);
+            }
+            let layout = engine.layout(&prepared, size);
+            let layout = layout.downcast::<CoreTextLayout>().expect("CoreText");
+            (layout.ink_bottom, layout.height)
+        };
+        assert_eq!(ink(24.0, None).0, 0.0);
+        for line_height in [16.0, 14.0] {
+            let (bottom, height) = ink(line_height, None);
+            assert!(
+                bottom > height && bottom < height + 4.0,
+                "{line_height}: {bottom} of {height}"
+            );
+        }
+        assert_eq!(ink(24.0, Some(4.0)).0, 0.0, "the baseline is outside");
     }
 
     /// An attachment moves with the text it stands on, and one as tall as

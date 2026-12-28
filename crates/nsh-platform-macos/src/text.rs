@@ -448,8 +448,12 @@ pub struct Prepared {
     /// making [`TruncationGrowthCache`] valid across widths.
     uniform_style: bool,
     /// How far its underlines reach below a baseline (0: none), which its
-    /// view's content draws below its frame ([`underline_overflow`]).
+    /// view's content draws below its frame ([`overflow_below`]).
     underline_reach: CGFloat,
+    /// How far its fonts' descents reach below a line whose fixed
+    /// `lineHeight` is too short for them (0: none), drawn below the frame
+    /// too.
+    descent_overhang: CGFloat,
 }
 
 #[derive(Default)]
@@ -543,6 +547,8 @@ pub(crate) struct CoreTextLayout {
     tight: Option<CGSize>,
     /// [`Prepared::underline_reach`].
     underline_reach: CGFloat,
+    /// [`Prepared::descent_overhang`].
+    descent_overhang: CGFloat,
 }
 
 impl CoreTextLayout {
@@ -1686,7 +1692,20 @@ fn prepare_options(
             && !text.spans.iter().any(|s| s.style.italic)
             && text.attachments.is_empty(),
         underline_reach: underline_reach(engine, text),
+        descent_overhang: strut_up.map_or(0.0, |up| {
+            descent_overhang(engine, text, max_line_height - (up + strut_shift))
+        }),
     }
+}
+
+/// How far the descents of `text`'s fonts reach below its lines, whose
+/// baselines are `room` above their bottoms (0: they fit).
+fn descent_overhang(engine: &CoreTextEngine, text: &AttributedText, room: CGFloat) -> CGFloat {
+    text.spans.iter().fold(0.0, |most: CGFloat, span| {
+        // SAFETY: a valid font.
+        let descent = unsafe { engine.fonts.get(&span.style).descent() };
+        most.max(descent - span.style.baseline_shift.0 as CGFloat - room)
+    })
 }
 
 /// How far the underlines of `text` reach below a baseline (0 without
@@ -1733,16 +1752,16 @@ fn decoration_code(style: nsh_core::DecorationStyle) -> i32 {
 }
 
 /// How far below the bottom of its frame the content of a text view may
-/// draw (points; 0 without underlines): an underline can reach under the
+/// draw (points; 0 when all of it fits): an underline can reach under the
 /// line's descent (a thick or offset one, or a font's low position), and
-/// so under the frame of a box sized to its text. Its content
-/// layer is this much taller than the view, as a browser draws decorations
-/// outside the box (`overflow: hidden` still cuts them); layout is
-/// unchanged.
-pub(crate) fn underline_overflow(layout: &nsh_core::TextLayout) -> CGFloat {
+/// the glyphs' own descents pass a `lineHeight` shorter than their font.
+/// Its content layer is this much taller than the view, as a browser draws
+/// text and decorations outside the box (`overflow: hidden` still cuts
+/// them); layout is unchanged.
+pub(crate) fn overflow_below(layout: &nsh_core::TextLayout) -> CGFloat {
     layout
         .downcast::<CoreTextLayout>()
-        .map_or(0.0, |l| l.underline_reach.ceil())
+        .map_or(0.0, |l| l.underline_reach.max(l.descent_overhang).ceil())
 }
 
 impl TextEngine for CoreTextEngine {
@@ -1971,6 +1990,7 @@ impl TextEngine for CoreTextEngine {
             flush_left: prepared.flush_left,
             uniform_style: prepared.uniform_style,
             underline_reach: prepared.underline_reach,
+            descent_overhang: prepared.descent_overhang,
         };
         let tight = if prepared.flush_left {
             prepared.typesetting.lock().ok().and_then(|g| {
@@ -1989,6 +2009,7 @@ impl TextEngine for CoreTextEngine {
             size,
             tight,
             underline_reach: prepared.underline_reach,
+            descent_overhang: prepared.descent_overhang,
         };
         if !prepared.attachments.is_empty() {
             let _ = layout.lines.len();
@@ -5949,7 +5970,7 @@ mod tests {
 
     /// The alpha of `text` painted at 2x into a content layer as its view
     /// draws it: as wide as the text, as tall as its box and
-    /// `underline_overflow` more, top down, row by row; and the box's
+    /// `overflow_below` more, top down, row by row; and the box's
     /// bottom (pixels).
     fn painted(text: &AttributedText) -> (Vec<Vec<u8>>, usize) {
         use objc2_core_foundation::{CGAffineTransform, CGFloat};
@@ -5961,7 +5982,7 @@ mod tests {
         let prepared = engine.prepare(text);
         let size = engine.measure(&prepared, None);
         let layout = engine.layout(&prepared, size);
-        let below = super::underline_overflow(&layout);
+        let below = super::overflow_below(&layout);
         let laid = layout
             .downcast::<super::CoreTextLayout>()
             .expect("CoreText");
@@ -6013,6 +6034,47 @@ mod tests {
             .map(|y| (0..pw).map(|x| pixels[y * stride + x * 4 + 3]).collect())
             .collect();
         (rows, (frame * scale).ceil() as usize)
+    }
+
+    /// Descenders under a `lineHeight` too short for their font are drawn
+    /// whole, below the box: as many inked rows under the baseline as with
+    /// the font's own line height. A height with room for them adds nothing.
+    #[test]
+    fn a_tight_line_height_keeps_the_descenders() {
+        let text = |line_height: f32| {
+            let mut text = AttributedText::default();
+            text.push(
+                "gjpqy",
+                ResolvedTextStyle {
+                    font_size: Points(16.0),
+                    line_height: Points(line_height),
+                    color: nsh_core::Color(0x0000_00ff),
+                    ..ResolvedTextStyle::default()
+                },
+            );
+            text
+        };
+        let inked = |rows: &[Vec<u8>]| {
+            rows.iter()
+                .filter(|row| row.iter().any(|&a| a > 32))
+                .count()
+        };
+        let (roomy, bottom) = painted(&text(24.0));
+        assert_eq!(roomy.len(), bottom, "nothing to draw below the box");
+        for line_height in [16.0, 14.0] {
+            let (tight, bottom) = painted(&text(line_height));
+            assert!(tight.len() > bottom, "{line_height}: room below the box");
+            assert!(
+                inked(&tight[bottom..]) > 0,
+                "{line_height}: the descenders pass the box"
+            );
+            assert!(
+                inked(&tight).abs_diff(inked(&roomy)) <= 1,
+                "{line_height}: {} rows of {}",
+                inked(&tight),
+                inked(&roomy)
+            );
+        }
     }
 
     fn underlined(text: &str, size: f32, underline: bool) -> AttributedText {
