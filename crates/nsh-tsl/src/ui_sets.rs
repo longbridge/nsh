@@ -180,7 +180,7 @@ pub(crate) fn modules(
         let decl_name = format!("{specifier}:decl.d.ts");
         let impl_name = format!("{specifier}:impl");
         let dts = with_imports(&nsh_core::element::declarations(set, &[]), known);
-        let mut implementation = implementation(set, &dts, &decl_name);
+        let mut implementation = implementation(&set.described(), &dts, &decl_name);
         let mut dts = dts;
         for ext in EXTENSIONS.iter().filter(|e| e.specifier == specifier) {
             let object = format!("export const {0}: {0}Module = {{", ext.export);

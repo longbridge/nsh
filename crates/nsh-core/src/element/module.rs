@@ -247,54 +247,19 @@ pub struct ModuleSpec {
 }
 
 impl ModuleSpec {
-    pub(crate) fn of<M: Module>() -> Self {
-        let mut types = TsTypes::default();
+    pub(crate) fn of<M: Module>(mut types: TsTypes) -> Self {
         let functions = M::FUNCTIONS
             .iter()
             .map(|f| FunctionSpec {
                 name: f.name,
                 doc: f.doc,
-                params: f
-                    .params
-                    .iter()
-                    .map(|(n, ts, optional)| {
-                        (
-                            *n,
-                            if super::DECLARATIONS {
-                                ts(&mut types)
-                            } else {
-                                String::new()
-                            },
-                            *optional,
-                        )
-                    })
-                    .collect(),
-                returns: f.returns.map(|ts| {
-                    if super::DECLARATIONS {
-                        ts(&mut types)
-                    } else {
-                        String::new()
-                    }
-                }),
+                params: types.params(f.params),
+                returns: f.returns.map(|ts| types.text(ts)),
                 kind: f.call.kind(),
                 call: f.call,
                 getter: f.getter,
                 setter: f.setter,
-                overloads: if super::DECLARATIONS {
-                    f.overloads
-                        .iter()
-                        .map(|o| {
-                            let params = o
-                                .params
-                                .iter()
-                                .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
-                                .collect();
-                            (params, o.returns.map(|ts| ts(&mut types)))
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                overloads: types.overloads(f.overloads),
             })
             .collect();
         Self {
@@ -488,7 +453,7 @@ mod descriptor_tests {
 
     #[test]
     fn descriptors_preserve_constants_default_and_value_derived_types() {
-        let module = ModuleSpec::of::<Metadata>();
+        let module = ModuleSpec::of::<Metadata>(TsTypes::default());
         assert!(module.flat && module.default);
         assert_eq!(module.functions[0].name, "version");
         assert_eq!(module.constants.len(), 3);

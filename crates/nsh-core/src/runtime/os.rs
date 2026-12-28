@@ -124,7 +124,8 @@ mod tests {
             .iter()
             .find(|registry| registry.specifier() == Some("os"))
             .unwrap();
-        let modules = registry.module_specs();
+        let described = registry.described();
+        let modules = described.module_specs();
         let os = modules.iter().find(|module| module.name == "Os").unwrap();
         assert!(os.flat);
         assert_eq!(os.functions.len(), 3);

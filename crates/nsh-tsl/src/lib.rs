@@ -358,7 +358,7 @@ fn new_vm(
         interruptible: true,
         // (Most of an app's functions run a few hundred times at most: their
         // native code would take more memory than it saves time.)
-        jit_tier_calls: 300,
+        jit_tier_calls: 1000,
         max_heap: budget.max_heap(),
         // (An app on the screen makes little garbage, and all the time: it is
         // not worth megabytes.)
@@ -1351,7 +1351,7 @@ impl App {
             // (The caller gives a large buffer's memory back.)
             match out.is_empty() {
                 true => std::mem::swap(out, &mut s.ops),
-                false => out.append(&mut s.ops),
+                false => out.append(&mut std::mem::take(&mut s.ops)),
             }
             std::mem::take(&mut *s.released.borrow_mut())
         };
