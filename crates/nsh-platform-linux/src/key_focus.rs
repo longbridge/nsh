@@ -213,6 +213,7 @@ fn any_directed() -> bool {
 
 /// Runs `focus`, GTK's own traversal of `view`. A Tab may stop at the view
 /// itself ([`offer`]).
+#[inline]
 pub(crate) fn traverse(view: &NshView, focus: impl Fn() -> bool) -> bool {
     if !TABBING.get() {
         return focus();
@@ -314,9 +315,16 @@ fn laid_out(view: &NshView) -> gtk::TextDirection {
 /// Whether a view right under `view` is an overlay with a place of its own
 /// in the Tab order that Tab may enter.
 fn holds_placed_overlay(view: &NshView) -> bool {
-    let mut child = view.first_child();
-    while let Some(widget) = child {
-        child = widget.next_sibling();
+    // Every view Tab goes through comes by here, so its children are looked
+    // at without a reference taken on each.
+    // SAFETY: getters of live widgets, on the GTK thread; nothing in the loop
+    // changes the tree, so `child` stays a child of `view`.
+    let mut child =
+        unsafe { gtk::ffi::gtk_widget_get_first_child(view.upcast_ref::<gtk::Widget>().as_ptr()) };
+    while !child.is_null() {
+        let widget: glib::translate::Borrowed<gtk::Widget> =
+            unsafe { glib::translate::from_glib_borrow(child) };
+        child = unsafe { gtk::ffi::gtk_widget_get_next_sibling(child) };
         if let Some(view) = widget.downcast_ref::<NshView>()
             && view.state().props.tab_after.is_some()
             && view.is_mapped()
@@ -384,6 +392,7 @@ fn has_area(view: &NshView) -> bool {
 /// ([`skips_subtree`]), or over the native widgets a view at no size hosts
 /// (an input's field, a component's). Any other view at no size may hold
 /// views that overflow it, and [`offer`] judges a stop.
+#[inline]
 pub(crate) fn traversal_skips(view: &NshView) -> bool {
     skips_subtree(view) || (hosts_controls(view) && !has_area(view))
 }
@@ -404,6 +413,7 @@ pub(crate) fn skips_subtree(view: &NshView) -> bool {
 /// hands to the first focusable widget as the window maps, which would
 /// land on the first text field (its caret blinking and the window
 /// redrawing for it) though no input asked for `autoFocus`.
+#[inline]
 pub(crate) fn refuses_traversal(view: &NshView) -> bool {
     !TABBING.get()
         && view
