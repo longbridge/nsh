@@ -1566,7 +1566,8 @@ launcher's visual effects. Keep the artwork within the central circle of 66dp: a
 
 - `foreground`: an SVG, or a square PNG ideally 432×432 or larger, with a transparent background.
 - `background`: a color (`"#rrggbb"`, `"#rrggbbaa"`), or a square SVG or PNG.
-- `monochrome` (optional): an SVG or a square PNG, the artwork in one color on transparent, which Android 13 and later tint for themed icons.
+- `monochrome` (optional): an SVG or a square PNG, the artwork in one color on transparent, which Android 13 and later tint for themed icons. Its
+  outline is also the small icon of the app's notifications, in the status bar; without it, the outline of the foreground is.
 
 Only `icon.android` takes this form.
 
