@@ -1070,11 +1070,11 @@ The order is AppKit's: by position, and along a row in the
 inherit that, and AppKit reads it as it sorts the loop, so views of ours give
 the direction their children are placed in then and only then
 (`text_input::sorting_direction`): the app's, or that of the nearest view that
-says it is laid out the other way (`ViewProps::right_to_left`); the cells of a
-list that is not mirrored, one of several columns, go from the left whichever
-it is. While no view said so and the app's direction is AppKit's, AppKit's own
-answer stands. Nothing is set as
-views mount. At other times they keep AppKit's answer, by which Auto Layout
+says its own (`MountItem::Direction`: one with a `direction`, and what shows
+apart from the view it is in, a dialog or an overlay); the cells of a list that
+is not mirrored, one of several columns, go from the left whichever it is.
+While no view said so and the app's direction is AppKit's, AppKit's own
+answer stands. Nothing is set as views mount. At other times they keep AppKit's answer, by which Auto Layout
 places what a native component pins to them. Where AppKit moves the focus by
 itself (from a host's own control into an `AppView`), it still sorts by its own
 answer.

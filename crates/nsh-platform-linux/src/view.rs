@@ -148,6 +148,11 @@ pub(crate) struct ViewState {
     pub(crate) id: NodeId,
     /// What it is.
     pub(crate) kind: ViewKind,
+    /// Which way it is laid out, where it says so (`MountItem::Direction`):
+    /// Tab goes by it ([`crate::key_focus::directed`]).
+    pub(crate) right_to_left: Option<bool>,
+    /// Its children go from the left all the same (`MountItem::Direction`).
+    pub(crate) from_left: bool,
     /// Frame in the parent (points).
     pub(crate) frame: Bounds<Points>,
     /// Visual style.
@@ -202,6 +207,8 @@ impl ViewState {
         ViewState {
             id,
             kind,
+            right_to_left: None,
+            from_left: false,
             frame: Bounds::default(),
             style: Box::default(),
             anim: AnimValues::default(),
@@ -1336,13 +1343,7 @@ impl NshView {
                 return entry.order.as_ref().map(f);
             }
         }
-        let from_right = {
-            // A list's cells count from its start either way.
-            let props = &self.state().props;
-            props.right_to_left == Some(true)
-                && props.screen_order.is_none()
-                && axis == nsh_core::geometry::Axis::Horizontal
-        };
+        let from_right = self.state().props.right_to_left;
         let mut kids = Vec::new();
         let mut child = self.first_child();
         let mut all_views = true;
@@ -1943,9 +1944,9 @@ mod tests {
                 cell.insert_before(&row, None::<&gtk::Widget>);
             }
             assert_eq!(read(&row), [10, 8, 6, 4]);
-            row.state_mut().props.right_to_left = Some(true);
+            row.state_mut().props.right_to_left = true;
             assert_eq!(read(&row), [4, 6, 8, 10]);
-            row.state_mut().props.right_to_left = None;
+            row.state_mut().props.right_to_left = false;
             assert_eq!(read(&row), [10, 8, 6, 4]);
         });
     }

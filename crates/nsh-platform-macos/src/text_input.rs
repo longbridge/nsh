@@ -66,7 +66,7 @@ use std::{
 use block2::RcBlock;
 use nsh_core::{
     Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, PayloadValue,
-    Points, SubmitBehavior, TextAlign, ViewKind, ViewProps,
+    Points, SubmitBehavior, TextAlign, ViewKind,
     geometry::{Point, Size, px},
     platform::Os,
     tailwind::state,
@@ -1330,13 +1330,12 @@ thread_local! {
     static TOLD: Cell<(bool, bool)> = const { Cell::new((false, false)) };
 }
 
-/// A view says which way it is laid out (`ViewProps::right_to_left`).
-pub(crate) fn told(props: &ViewProps) {
-    if let Some(rtl) = props.right_to_left {
+/// A view says which way it is laid out (`MountItem::Direction`), and
+/// whether its children go from the left all the same.
+pub(crate) fn told(rtl: Option<bool>, from_left: bool) {
+    if let Some(rtl) = rtl {
         let (left, right) = TOLD.get();
-        // A right-to-left list may place its cells from the left.
-        let from_left = !rtl || props.screen_order.is_some();
-        TOLD.set((left || from_left, right || rtl));
+        TOLD.set((left || !rtl || from_left, right || rtl));
     }
 }
 
@@ -1392,11 +1391,7 @@ pub(crate) fn sorting_direction(view: &NSView) -> Option<NSUserInterfaceLayoutDi
                 None => native = crate::view::superview(&native)?,
             }
         };
-        let from_left = {
-            let state = ours.try_state()?;
-            state.props().screen_order.is_some()
-                && !state.scroll.as_ref().is_some_and(|s| s.mirrored)
-        };
+        let from_left = ours.try_state()?.from_left;
         let placed = if from_left {
             NSUserInterfaceLayoutDirection::LeftToRight
         } else {
@@ -1409,7 +1404,7 @@ pub(crate) fn sorting_direction(view: &NSView) -> Option<NSUserInterfaceLayoutDi
 
 impl Sorting {
     /// The direction `view` is laid out in: that of the nearest view around
-    /// it that says so (`ViewProps::right_to_left`), itself first, else the
+    /// it that says so (`MountItem::Direction`), itself first, else the
     /// app's.
     fn laid_out(&mut self, view: NshView) -> Option<NSUserInterfaceLayoutDirection> {
         let mut passed = Vec::new();

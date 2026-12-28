@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::{
     Command, EventKind, EventPayload, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind,
-    ViewProps, canvas::Damage,
+    canvas::Damage,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -96,6 +96,7 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
         item,
         MountItem::TrackStates { .. }
             | MountItem::ProjectStates { .. }
+            | MountItem::Direction { .. }
             | MountItem::Events { .. }
             | MountItem::Image { .. }
             | MountItem::Refreshing { .. }
@@ -537,14 +538,10 @@ impl Mounter {
                             props.accessibility = Default::default();
                             props.test_id = None;
                             props.selection_margins = Default::default();
-                            props.right_to_left = None;
                             props != Default::default()
-                        } else if props.selection_margins != Default::default()
-                            || props.right_to_left.is_some()
-                        {
+                        } else if props.selection_margins != Default::default() {
                             let mut props = (**props).clone();
                             props.selection_margins = Default::default();
-                            props.right_to_left = None;
                             props != Default::default()
                         } else {
                             **props != Default::default()
@@ -1145,28 +1142,18 @@ impl Mounter {
                     crate::input::gestures(surface, view, *values);
                 }
             }
+            MountItem::Direction { id, rtl, from_left } => {
+                if let Some(view) = self.get(*id) {
+                    crate::text_input::told(*rtl, *from_left);
+                    let mut state = view.state_mut();
+                    state.right_to_left = *rtl;
+                    state.from_left = *from_left;
+                }
+            }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
-                let own;
-                let was = view.state().right_to_left;
-                let props = if props.right_to_left.is_none() && was.is_none() {
-                    &**props
-                } else {
-                    // Kept beside the props: most views with a direction have
-                    // no others, so they stay as cheap as any (and leaves).
-                    own = ViewProps {
-                        right_to_left: None,
-                        ..(**props).clone()
-                    };
-                    crate::text_input::told(props);
-                    view.state_mut().right_to_left = props.right_to_left;
-                    if was != props.right_to_left && *view.state().props() == own {
-                        return;
-                    }
-                    &own
-                };
-                let next = (*props != *crate::view::ViewState::default_props())
-                    .then(|| Box::new(props.clone()));
+                let next =
+                    (**props != *crate::view::ViewState::default_props()).then(|| props.clone());
                 let old = std::mem::replace(&mut view.state_mut().props, next);
                 let old = old
                     .as_deref()

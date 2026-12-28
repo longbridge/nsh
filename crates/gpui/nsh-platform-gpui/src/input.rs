@@ -5340,7 +5340,7 @@ mod tests {
             stops.iter().map(NshView::id).collect::<Vec<_>>()
         };
         assert_eq!(stops(), [8, 6, 4]);
-        row.state_mut().props.right_to_left = Some(true);
+        row.state_mut().props.right_to_left = true;
         assert_eq!(stops(), [4, 6, 8]);
     }
 

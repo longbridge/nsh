@@ -1034,9 +1034,7 @@ impl Screen {
                 view.pointer_events = props.pointer_events;
                 view.hit_slop = props.hit_slop;
                 view.screen_order = props.screen_order;
-                // A list's cells count from its start either way.
-                view.right_to_left =
-                    props.right_to_left == Some(true) && props.screen_order.is_none();
+                view.right_to_left = props.right_to_left;
                 view.beyond_root = props.beyond_root;
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),

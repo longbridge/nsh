@@ -554,11 +554,7 @@ impl NshView {
                 Some(_) => nsh_core::geometry::Axis::Vertical,
                 None => s.props.screen_order?,
             };
-            // A list's cells count from its start either way.
-            let from_right = s.props.right_to_left == Some(true)
-                && s.props.screen_order.is_none()
-                && axis == nsh_core::geometry::Axis::Horizontal;
-            if from_right {
+            if s.props.right_to_left {
                 let mut placed: Vec<_> = self.with_children(|kids| {
                     let from_right = |v: &NshView| {
                         v.try_state().map_or_else(Default::default, |s| {

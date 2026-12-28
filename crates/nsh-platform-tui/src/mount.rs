@@ -708,6 +708,7 @@ impl Mounter {
                 // Nothing moves on its way in a terminal.
                 MountItem::Overflow { .. }
                 | MountItem::LayoutDirection { .. }
+                | MountItem::Direction { .. }
                 | MountItem::FrameFrom { .. } => {}
                 other => {
                     if self.unhandled.insert(discriminant(&other)) {

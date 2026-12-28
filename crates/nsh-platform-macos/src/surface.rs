@@ -2288,21 +2288,12 @@ mod tests {
         Surface::detached_for_tests(mtm, Environment::default())
     }
 
-    /// A view that only says its direction (`ViewProps::right_to_left`) stays
-    /// a leaf, as one without props does, and takes no props of its own.
+    /// A view that only says its direction (`MountItem::Direction`) stays a
+    /// leaf, as one that says nothing does.
     #[test]
     fn a_direction_leaves_a_view_a_leaf() {
-        use nsh_core::ViewProps;
         let _guard = detached_views_lock();
         let surface = detached_surface();
-        let props = |direction, id: Option<&str>| MountItem::ViewProps {
-            id: 11,
-            props: Box::new(ViewProps {
-                right_to_left: direction,
-                test_id: id.map(Into::into),
-                ..Default::default()
-            }),
-        };
         let mut items = Vec::new();
         for (id, parent) in [(10, nsh_core::ROOT_ID), (11, 10)] {
             items.push(MountItem::Create {
@@ -2315,26 +2306,18 @@ mod tests {
                 before: None,
             });
         }
-        items.push(props(Some(true), None));
         surface.apply(&MountBatch { items });
         let view = surface.mounter.borrow().views[&11].clone();
-        let is = |leaf, direction, own| {
-            let state = view.state();
-            assert_eq!(state.right_to_left, direction);
-            assert_eq!(state.props.is_some(), own);
-            assert_eq!(state.props().right_to_left, None);
-            assert_eq!(view.is_leaf_layer(), leaf);
-        };
-        is(true, Some(true), false);
-        let apply = |item| surface.apply(&MountBatch { items: vec![item] });
-        apply(props(Some(false), None));
-        is(true, Some(false), false);
-        apply(props(None, None));
-        is(true, None, false);
-        apply(props(Some(true), Some("row")));
-        is(false, Some(true), true);
-        apply(props(None, Some("row")));
-        is(false, None, true);
+        for rtl in [Some(true), Some(false), None] {
+            let items = vec![MountItem::Direction {
+                id: 11,
+                rtl,
+                from_left: false,
+            }];
+            surface.apply(&MountBatch { items });
+            assert_eq!(view.state().right_to_left, rtl);
+            assert!(view.is_leaf_layer());
+        }
     }
 
     fn hide_bound_view(surface: &Rc<Surface>) {

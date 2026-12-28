@@ -179,13 +179,13 @@ pub(crate) struct ViewState {
     pub(crate) anim: Option<Box<AnimValues>>,
     /// Events JS listens to.
     pub(crate) events: EventMask,
-    /// Touch, accessibility and test properties (`None` while default),
-    /// without `right_to_left`.
+    /// Touch, accessibility and test properties (`None` while default).
     pub(crate) props: Option<Box<ViewProps>>,
-    /// `ViewProps::right_to_left`: which way it is laid out, where it says
-    /// so. Tab goes by it (`text_input::sorting_direction`), and what reads
-    /// a scroll view (`access::in_reading_order`).
+    /// Which way it is laid out, where it says so (`MountItem::Direction`):
+    /// Tab goes by it (`text_input::sorting_direction`).
     pub(crate) right_to_left: Option<bool>,
+    /// Its children go from the left all the same (`MountItem::Direction`).
+    pub(crate) from_left: bool,
     /// States to report (`TrackStates`), and the current ones.
     pub(crate) tracked: u16,
     /// Current interaction states (pressed, hovered, focused).
@@ -251,6 +251,7 @@ impl ViewState {
             events: EventMask::default(),
             props: None,
             right_to_left: None,
+            from_left: false,
             tracked: 0,
             states: 0,
             shift: (0.0, 0.0),

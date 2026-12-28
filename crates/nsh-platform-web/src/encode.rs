@@ -1227,7 +1227,7 @@ fn props_json(p: &ViewProps) -> String {
         None => {}
     }
     // A horizontal scroll view read from its right (`orderReading`).
-    if p.right_to_left == Some(true) {
+    if p.right_to_left {
         s.push_str(",\"rightToLeft\":true");
     }
     s.push('}');
@@ -2116,6 +2116,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         }
         MountItem::Keymap(_)
         | MountItem::ProjectStates { .. }
+        | MountItem::Direction { .. }
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
         | MountItem::Animation(_) => {}
@@ -3053,7 +3054,7 @@ mod tests {
     fn a_scroll_view_read_from_the_right_tells_the_player() {
         let mut props = ViewProps::default();
         assert!(!props_json(&props).contains("rightToLeft"));
-        props.right_to_left = Some(true);
+        props.right_to_left = true;
         assert!(props_json(&props).contains(r#","rightToLeft":true"#));
     }
 

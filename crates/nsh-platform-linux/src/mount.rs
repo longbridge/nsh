@@ -479,15 +479,6 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
-                if view.state().props.right_to_left != props.right_to_left {
-                    crate::key_focus::told(props);
-                    let mut state = view.state_mut();
-                    state.props.right_to_left = props.right_to_left;
-                    if state.props == *props {
-                        // All that a row with a `direction` has to say.
-                        return;
-                    }
-                }
                 let was_draw_extra = view.uses_draw_extra();
                 let new_document = view.state().props.selection_document
                     != props.selection_document
@@ -554,6 +545,14 @@ impl Mounter {
                 }
             }
             MountItem::Command { id, command } => self.command(surface, *id, command),
+            MountItem::Direction { id, rtl, from_left } => {
+                if let Some(view) = self.get(*id) {
+                    crate::key_focus::told(*rtl, *from_left);
+                    let mut state = view.state_mut();
+                    state.right_to_left = *rtl;
+                    state.from_left = *from_left;
+                }
+            }
             // The animator's (`Surface::apply`).
             MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }

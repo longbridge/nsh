@@ -424,11 +424,16 @@ impl<M: TextEngine> Core<M> {
             || node.hidden_in_text
             || node.list.as_ref().is_some_and(|l| l.parent)
             || node.has_overlay_props()
-            || (node.rtl || node.prop_bits & prop_bit::TOLD_DIRECTION != 0)
-                && node.told_right_to_left().is_some()
+            || node.content_from_right()
             || node.rare().selection_margins != (Points::ZERO, Points::ZERO)
         {
             flags |= dirty::VIEW_PROPS;
+        }
+        if style::TELLS_DIRECTION {
+            node.prop_bits &= !prop_bit::TOLD_DIRECTION;
+            if node.told_direction(self.directed).0.is_some() {
+                flags |= dirty::DIRECTION;
+            }
         }
         match kind {
             Kind::Screen => flags |= dirty::SCREEN,
@@ -552,6 +557,23 @@ impl<M: TextEngine> Core<M> {
                 break;
             }
         }
+    }
+
+    fn emit_direction(&mut self, key: Key) {
+        let node = &mut self.nodes[key as usize];
+        let (rtl, from_left) = node.told_direction(self.directed);
+        let was = node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
+        node.prop_bits &= !prop_bit::TOLD_DIRECTION;
+        if rtl.is_some() {
+            node.prop_bits |= prop_bit::TOLD_DIRECTION;
+        } else if !was {
+            return;
+        }
+        self.mount.push(MountItem::Direction {
+            id: node.id,
+            rtl,
+            from_left,
+        });
     }
 
     pub(super) fn emit_screen_config(&mut self, key: Key) {
@@ -773,6 +795,9 @@ impl<M: TextEngine> Core<M> {
                     .as_ref()
                     .and_then(|p| p.accessibility.label.clone());
                 self.mount.push(MountItem::AccessibilityLabel { id, label });
+            }
+            if flags & dirty::DIRECTION != 0 {
+                self.emit_direction(key);
             }
             if flags & dirty::SCREEN != 0 {
                 self.emit_screen_config(key);

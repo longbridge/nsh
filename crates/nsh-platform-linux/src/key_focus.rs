@@ -35,7 +35,7 @@ use std::{
 
 use gtk4::{self as gtk, gdk, glib, graphene, prelude::*};
 use nsh_core::{
-    EventKind, EventPayload, ROOT_ID, ViewKind, ViewProps,
+    EventKind, EventPayload, ROOT_ID, ViewKind,
     geometry::{Points, point},
     input as core_input,
     keymap::Key,
@@ -111,13 +111,14 @@ pub(crate) fn tab_through_overlays(root: &NshView, direction: gtk::DirectionType
     // popover whose trigger went disabled), and a selection in a disabled
     // region has the focus there.
     let mut passed = HashSet::new();
+    let mut directions = Directions::new();
     let mut order = core_input::tab_order(
         root.clone(),
         |view| {
             if hosts_controls(view) {
                 return Vec::new();
             }
-            let children = children_on_screen(view);
+            let children = children_on_screen(view, &mut directions);
             let within = passed.contains(view);
             passed.extend(
                 children
@@ -183,13 +184,12 @@ pub(crate) fn tab_through_overlays(root: &NshView, direction: gtk::DirectionType
     Some(moved)
 }
 
-/// A view says which way it is laid out (`ViewProps::right_to_left`).
-pub(crate) fn told(props: &ViewProps) {
-    if let Some(rtl) = props.right_to_left {
+/// A view says which way it is laid out (`MountItem::Direction`), and
+/// whether its children go from the left all the same.
+pub(crate) fn told(rtl: Option<bool>, from_left: bool) {
+    if let Some(rtl) = rtl {
         let (left, right) = TOLD.get();
-        // A right-to-left list may place its cells from the left.
-        let from_left = !rtl || props.screen_order.is_some();
-        TOLD.set((left || from_left, right || rtl));
+        TOLD.set((left || !rtl || from_left, right || rtl));
     }
 }
 
@@ -248,10 +248,9 @@ pub(crate) fn directed(view: &NshView, focus: &dyn Fn() -> bool) -> bool {
         return focus();
     }
     let around = AROUND.get();
-    let direction = own_direction(view)
-        .or(around)
-        .unwrap_or_else(|| laid_out(view));
-    let placed = placed(view, direction);
+    let (own, from_left) = own_direction(view);
+    let direction = own.or(around).unwrap_or_else(|| laid_out(view));
+    let placed = placed(direction, from_left);
     if view.direction() != placed
         // SAFETY: `first` is a child of the live `view`.
         && !unsafe { gtk::ffi::gtk_widget_get_next_sibling(first) }.is_null()
@@ -264,27 +263,76 @@ pub(crate) fn directed(view: &NshView, focus: &dyn Fn() -> bool) -> bool {
     moved
 }
 
-/// The direction `view` says it is laid out in (`ViewProps::right_to_left`),
-/// or that of its surface, which its root view has
-/// (`MountItem::LayoutDirection`); `None` is as the view around it.
-fn own_direction(view: &NshView) -> Option<gtk::TextDirection> {
+/// The direction `view` says it is laid out in (`MountItem::Direction`), or
+/// that of its surface, which its root view has
+/// (`MountItem::LayoutDirection`); `None` is as the view around it. And
+/// whether its children go from the left all the same: the cells of a list
+/// that is not mirrored.
+fn own_direction(view: &NshView) -> (Option<gtk::TextDirection>, bool) {
     let state = view.state();
-    match state.props.right_to_left {
+    let own = match state.right_to_left {
         Some(true) => Some(gtk::TextDirection::Rtl),
         Some(false) => Some(gtk::TextDirection::Ltr),
         None => (state.id == ROOT_ID).then(|| view.direction()),
-    }
+    };
+    (own, state.from_left)
 }
 
-/// The direction the children of `view`, laid out in `direction`, are placed
-/// in: a list's cells go from the left, unless it is mirrored.
-fn placed(view: &NshView, direction: gtk::TextDirection) -> gtk::TextDirection {
-    let state = view.state();
-    let mirrored = state.scroll.as_ref().is_some_and(|s| s.mirrored);
-    if state.props.screen_order.is_some() && !mirrored {
+/// The direction the children of a view laid out in `direction` are placed
+/// in.
+fn placed(direction: gtk::TextDirection, from_left: bool) -> gtk::TextDirection {
+    if from_left {
         gtk::TextDirection::Ltr
     } else {
         direction
+    }
+}
+
+/// The directions of the views that [`tab_through_overlays`] goes through,
+/// handed down as they are: depth first, so the view around one is the last
+/// gone through that is not done, but where an overlay is met out of its
+/// place.
+struct Directions {
+    /// The desktop language's, which every view has while `around` is `None`.
+    desktop: gtk::TextDirection,
+    /// The views around the one gone through now, and the directions they are
+    /// laid out in. The pointers are only compared.
+    around: Option<Vec<(*mut gtk::ffi::GtkWidget, gtk::TextDirection)>>,
+}
+
+impl Directions {
+    fn new() -> Self {
+        Self {
+            desktop: gtk::Widget::default_direction(),
+            around: DIRECTED.get().then(Vec::new),
+        }
+    }
+
+    /// The direction the children of `view`, which has some, are placed in.
+    fn of_children(&mut self, view: &NshView) -> gtk::TextDirection {
+        let Some(around) = &mut self.around else {
+            return self.desktop;
+        };
+        let widget = view.upcast_ref::<gtk::Widget>().as_ptr();
+        let (own, from_left) = own_direction(view);
+        // SAFETY: a getter of a live widget.
+        let parent = unsafe { gtk::ffi::gtk_widget_get_parent(widget) };
+        while around.last().is_some_and(|(view, _)| *view != parent) {
+            around.pop();
+        }
+        let direction = match (own, around.last()) {
+            (Some(own), _) => own,
+            (None, Some((_, direction))) => *direction,
+            // The first, or the first after an overlay: its siblings find
+            // the view around them again.
+            (None, None) => {
+                let direction = laid_out(view);
+                around.push((parent, direction));
+                direction
+            }
+        };
+        around.push((widget, direction));
+        placed(direction, from_left)
     }
 }
 
@@ -293,7 +341,7 @@ fn placed(view: &NshView, direction: gtk::TextDirection) -> gtk::TextDirection {
 fn laid_out(view: &NshView) -> gtk::TextDirection {
     let mut at = view.clone();
     loop {
-        if let Some(direction) = own_direction(&at) {
+        if let (Some(direction), _) = own_direction(&at) {
             return direction;
         }
         match at.parent_view() {
@@ -352,7 +400,7 @@ fn hosts_controls(view: &NshView) -> bool {
 
 /// The mapped views in `view`, sorted as GTK sorts a container's children
 /// for Tab: by the middle of each, down, then along the text.
-fn children_on_screen(view: &NshView) -> Vec<NshView> {
+fn children_on_screen(view: &NshView, directions: &mut Directions) -> Vec<NshView> {
     let mut children: Vec<(f32, f32, NshView)> = view
         .child_views()
         .into_iter()
@@ -364,12 +412,10 @@ fn children_on_screen(view: &NshView) -> Vec<NshView> {
             (middle.y(), middle.x(), child)
         })
         .collect();
-    let direction = if DIRECTED.get() && children.len() > 1 {
-        placed(view, laid_out(view))
-    } else {
-        view.direction()
-    };
-    let rtl = direction == gtk::TextDirection::Rtl;
+    if children.is_empty() {
+        return Vec::new();
+    }
+    let rtl = directions.of_children(view) == gtk::TextDirection::Rtl;
     children.sort_by(|a, b| {
         let along = a.1.total_cmp(&b.1);
         a.0.total_cmp(&b.0)
@@ -3363,8 +3409,8 @@ mod tests {
     /// Tab goes through a row the way it is laid out, from its right when
     /// that is right to left, whatever the desktop's language: the app's
     /// direction, or one of its own around the row
-    /// (`ViewProps::right_to_left`). Also where the views are walked here, for
-    /// an overlay.
+    /// (`MountItem::Direction`). Also where the views are walked here, for an
+    /// overlay.
     #[test]
     fn tab_goes_through_a_row_as_it_is_laid_out() {
         run(|| {
@@ -3433,12 +3479,14 @@ mod tests {
                 }
                 apply(&surface, &items);
                 if rtl != app_rtl {
-                    props(&surface, 8, |props| {
-                        props.right_to_left = Some(rtl);
-                    });
-                }
-                if row == Row::Scroll && rtl {
-                    props(&surface, 3, |props| props.right_to_left = Some(true));
+                    apply(
+                        &surface,
+                        &[MountItem::Direction {
+                            id: 8,
+                            rtl: Some(rtl),
+                            from_left: false,
+                        }],
+                    );
                 }
                 if overlay {
                     props(&surface, 7, |props| props.tab_after = Some(2));
