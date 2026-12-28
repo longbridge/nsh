@@ -333,9 +333,8 @@ pub(crate) struct Input {
     /// root node), else the main window. A batch or a modifier change picks
     /// again there, not in the main window.
     last_window: Cell<Option<NodeId>>,
-    /// The content moved since the mouse did ([`rehover`]): what it is found
-    /// over then came to it (`MouseEvent::at_rest`).
-    at_rest: Cell<bool>,
+    /// Whether the content moved since the mouse did ([`rehover`]).
+    rest: input::MouseRest,
     /// The modifier keys and the mouse button last seen: the mouse events
     /// of views a batch moved under a still mouse carry them.
     modifiers: Cell<Modifiers>,
@@ -1266,7 +1265,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
         PointerKind::Move => {
             if mouse {
-                surface.input.at_rest.set(false);
+                surface.input.rest.moved();
                 surface.input.last.set(Some((x, y)));
                 surface
                     .input
@@ -3247,7 +3246,7 @@ fn hover_link(
                 modifiers.core(),
                 button,
             )
-            .at_rest(input.at_rest.get());
+            .at_rest(input.rest.is_at_rest());
             surface.event(l.node, kind, EventPayload::Mouse(event));
         }
     }
@@ -3265,7 +3264,7 @@ fn mouse_moved(
     modifiers: Modifiers,
     button: Option<nsh_core::MouseButton>,
 ) {
-    if surface.input.mouse_tracked.borrow().is_empty() {
+    if surface.input.mouse_tracked.borrow().is_empty() && !surface.input.rest.is_awaited() {
         return;
     }
     let Some(hit) = hit else {
@@ -3274,6 +3273,7 @@ fn mouse_moved(
     for view in chain(&hit.view) {
         mouse_event(surface, &view, EventKind::MouseMove, at, modifiers, button);
     }
+    surface.input.rest.told();
 }
 
 /// `kind` (`onMouseEnter`, `onMouseLeave`, `onMouseMove`) of `view`, if it
@@ -3286,9 +3286,10 @@ fn mouse_event(
     modifiers: Modifiers,
     button: Option<nsh_core::MouseButton>,
 ) {
+    let rest = &surface.input.rest;
     let id = {
         let s = view.state();
-        if !s.events.contains(kind) {
+        if !rest.hears(s.id, s.events, kind) {
             return;
         }
         s.id
@@ -3300,7 +3301,7 @@ fn mouse_event(
         modifiers.core(),
         button,
     )
-    .at_rest(surface.input.at_rest.get());
+    .at_rest(rest.is_at_rest());
     surface.event(id, kind, EventPayload::Mouse(event));
 }
 
@@ -3496,7 +3497,7 @@ pub(crate) fn modifiers_changed(surface: &Surface, modifiers: Modifiers) {
 /// batch or a scroll moved views under it (or away), as on macOS.
 pub(crate) fn rehover(surface: &Surface) {
     let input = &surface.input;
-    input.at_rest.set(true);
+    input.rest.rest();
     if input.hover_tracked.borrow().is_empty() && input.hovered.borrow().is_empty() {
         return;
     }
@@ -4858,9 +4859,9 @@ mod tests {
         rehover(&surface);
         assert_eq!(hovered_ids(&surface), vec![2]);
         // It came to the mouse, which its events say until the mouse moves.
-        assert!(surface.input.at_rest.get());
+        assert!(surface.input.rest.is_at_rest());
         move_to(&surface, 21.0, 20.0);
-        assert!(!surface.input.at_rest.get());
+        assert!(!surface.input.rest.is_at_rest());
     }
 
     /// A surface with a 300 × 400 vertical scroll view over 2000 points.

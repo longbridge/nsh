@@ -571,10 +571,10 @@ impl Default for MouseEvent {
 }
 
 impl MouseEvent {
-    /// The event as reported while the mouse rests (for platforms): since it
-    /// last moved, the content under it did, so a view it enters came to the
-    /// mouse, and what it moves is a modifier key. A tooltip waits for the
-    /// mouse's own move.
+    /// The event as reported while the mouse rests (for platforms:
+    /// [`MouseRest`](crate::input::MouseRest)): since it last moved, the
+    /// content under it did, so a view it enters came to the mouse, and what
+    /// it moves is a modifier key. A tooltip waits for the mouse's own move.
     #[doc(hidden)]
     pub fn at_rest(mut self, at_rest: bool) -> Self {
         self.at_rest = at_rest;

@@ -11,6 +11,8 @@
 //! events, driving their scroll views and animations, timers. The
 //! Windows, GPUI, Linux and macOS backends use it.
 
+use std::cell::{Cell, RefCell};
+
 use crate::{
     AuxClickButton, Bounds, EdgeInsets, EventKind, EventMask, GestureValues, NodeId, PanActivation,
     Point, Points, ROOT_ID, Size, ViewKind,
@@ -999,14 +1001,70 @@ pub fn hover_changes<'a, V: PartialEq>(
     )
 }
 
+/// Whether the mouse has moved since the content under it did
+/// ([`MouseEvent::at_rest`](crate::MouseEvent::at_rest)), and the views the
+/// content brought under it. Such a view hears the mouse's first move on it
+/// whether or not it listens to moves, for the tooltip that waits for one:
+/// asking for it would mount events for every trigger a scroll takes through
+/// under the mouse.
+#[derive(Default)]
+pub struct MouseRest {
+    at_rest: Cell<bool>,
+    brought: RefCell<Vec<NodeId>>,
+}
+
+impl MouseRest {
+    /// The content moved, or an event tells of the mouse where it is already.
+    pub fn rest(&self) {
+        self.at_rest.set(true);
+    }
+
+    /// The mouse moved.
+    pub fn moved(&self) {
+        self.at_rest.set(false);
+    }
+
+    /// Whether the content moved last.
+    pub fn is_at_rest(&self) -> bool {
+        self.at_rest.get()
+    }
+
+    /// Whether a view may hear a move without listening.
+    pub fn is_awaited(&self) -> bool {
+        !self.brought.borrow().is_empty()
+    }
+
+    /// Whether view `id`, which listens to `events`, hears `kind`:
+    /// `onMouseEnter`, `onMouseMove` or `onMouseLeave`.
+    pub fn hears(&self, id: NodeId, events: EventMask, kind: EventKind) -> bool {
+        let listens = events.contains(kind);
+        let mut brought = self.brought.borrow_mut();
+        let known = brought.iter().position(|&b| b == id);
+        match (kind, known) {
+            (EventKind::MouseEnter, None) if listens && self.is_at_rest() => brought.push(id),
+            (EventKind::MouseLeave, Some(i)) => {
+                brought.swap_remove(i);
+            }
+            (EventKind::MouseMove, Some(_)) => return listens || !self.is_at_rest(),
+            _ => {}
+        }
+        listens
+    }
+
+    /// Every view under the mouse was asked whether it hears a move: no
+    /// other waits for one, also none that went without a word.
+    pub fn told(&self) {
+        if !self.is_at_rest() {
+            self.brought.borrow_mut().clear();
+        }
+    }
+}
+
 /// Whether a file drag at `now` says anything after `last`, where its
 /// destination last heard it is, and keeps it as the last: systems repeat a
 /// drag's updates while it rests, and `onFileDragOver` tells moves and
 /// modifier key changes only. The button let go is the drop's to tell.
-pub fn file_drag_moved(
-    last: &std::cell::Cell<Option<crate::MouseEvent>>,
-    now: crate::MouseEvent,
-) -> bool {
+pub fn file_drag_moved(last: &Cell<Option<crate::MouseEvent>>, now: crate::MouseEvent) -> bool {
     last.replace(Some(now)).is_none_or(|last| {
         (last.position, last.page_position, last.modifiers)
             != (now.position, now.page_position, now.modifiers)
@@ -2528,6 +2586,35 @@ mod tests {
     }
 
     #[test]
+    fn a_view_the_content_brings_hears_the_mouses_first_move() {
+        use EventKind::{MouseEnter, MouseLeave, MouseMove};
+        let mut events = EventMask::default();
+        events.set(MouseEnter, true);
+        let rest = MouseRest::default();
+        // The mouse came itself: only what the view listens to.
+        assert!(rest.hears(2, events, MouseEnter));
+        assert!(!rest.hears(2, events, MouseMove));
+        rest.rest();
+        for id in [3, 4, 5] {
+            assert!(rest.hears(id, events, MouseEnter));
+        }
+        assert!(!rest.hears(4, events, MouseLeave));
+        // A modifier key is told as a move where the mouse rests.
+        assert!(!rest.hears(3, events, MouseMove));
+        rest.told();
+        // The content moved again before the mouse's move was told.
+        rest.moved();
+        rest.rest();
+        rest.moved();
+        assert!(rest.hears(3, events, MouseMove));
+        assert!(!rest.hears(4, events, MouseMove));
+        // 5 is not under the mouse any more.
+        rest.told();
+        assert!(!rest.is_awaited());
+        assert!(!rest.hears(3, events, MouseMove));
+    }
+
+    #[test]
     fn hit_areas() {
         let s = size(Points(10.0), Points(10.0));
         let slop = EdgeInsets::all(Points(5.0));
@@ -3108,7 +3195,7 @@ mod tests {
             crate::MouseEvent::new(position, position, modifiers, button)
         };
         let left = Some(crate::MouseButton::Left);
-        let last = std::cell::Cell::new(None);
+        let last = Cell::new(None);
         assert!(file_drag_moved(&last, at(1.0, false, left)));
         assert!(!file_drag_moved(&last, at(1.0, false, left)));
         assert!(file_drag_moved(&last, at(1.0, true, left)));

@@ -90,9 +90,6 @@ pub(super) mod watch {
     /// The pointer coming and going, for all of a text that can be cut
     /// (`cut_text.rs`).
     pub(in crate::core) const CUT: u8 = 8;
-    /// The pointer moving, for a hint whose anchor came under it at rest
-    /// ([`super::Overlays::resting`]).
-    pub(in crate::core) const MOVE: u8 = 16;
 }
 
 /// How far from its anchor an overlay whose platform places it may go, for
@@ -323,8 +320,8 @@ pub(super) struct Overlays {
     /// [`Core::sync_hovered_anchors`]).
     pub(super) hovered_anchors: Vec<Key>,
     /// The anchors the content brought under the pointer at rest: nobody
-    /// points at them, so their hints wait for the pointer to move on them
-    /// ([`watch::MOVE`]).
+    /// points at them, so their hints wait for its first move on them, which
+    /// the platforms tell ([`crate::input::MouseRest`]).
     pub(super) resting: Vec<NodeId>,
     /// The cut text the pointer is on, with the hint made for it
     /// (`cut_text.rs`).
@@ -1769,30 +1766,35 @@ impl<M: TextEngine> Core<M> {
         let Ok(anchor) = self.key(id) else {
             return;
         };
+        if self.nodes[anchor as usize].overlay_watched & (watch::HINT | watch::CUT) == 0
+            && !self.has_cut_text(id)
+        {
+            return;
+        }
         let at = mouse.map(|m| m.page_position);
         let at_rest = kind != EventKind::MouseLeave && mouse.is_some_and(|m| m.at_rest);
-        if self.nodes[anchor as usize].overlay_watched & watch::MOVE != 0 {
+        if let Some(i) = self.overlay_state.resting.iter().position(|&r| r == id) {
             if at_rest {
                 return;
             }
-            self.overlay_state.resting.retain(|&r| r != id);
-            self.watch_moves(anchor, false);
+            self.overlay_state.resting.swap_remove(i);
             if kind == EventKind::MouseLeave {
                 return;
             }
             // Its first move is what brings the pointer over the node.
             kind = EventKind::MouseEnter;
-        }
-        if kind == EventKind::MouseEnter
+        } else if kind == EventKind::MouseEnter
             && at_rest
-            && self.nodes[anchor as usize].overlay_watched & (watch::HINT | watch::CUT) != 0
+            // An anchor put back in the page under the pointer is entered
+            // again without a leave: its hint waits or shows already.
+            && !self.overlay_state.hovered_anchors.contains(&anchor)
+            && !self.has_cut_text(id)
         {
             // Those that went meanwhile told nothing.
             let mut resting = std::mem::take(&mut self.overlay_state.resting);
             resting.retain(|&r| self.key(r).is_ok());
             resting.push(id);
             self.overlay_state.resting = resting;
-            self.watch_moves(anchor, true);
             return;
         }
         if kind == EventKind::MouseEnter {
@@ -1905,28 +1907,6 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 self.hide_cut_text(id);
-            }
-        }
-    }
-
-    /// Whether node `key` hears the pointer move (`on`), for the hints it
-    /// anchors. A link of a text hears it as it is.
-    fn watch_moves(&mut self, key: Key, on: bool) {
-        let watched = &mut self.nodes[key as usize].overlay_watched;
-        if on {
-            *watched |= watch::MOVE;
-        } else {
-            *watched &= !watch::MOVE;
-        }
-        self.mark(key, super::dirty::EVENTS);
-    }
-
-    /// A press acts on what the content brought under the pointer: its hints
-    /// wait for the pointer to come anew, as after any press.
-    fn press_resting(&mut self) {
-        for id in std::mem::take(&mut self.overlay_state.resting) {
-            if let Ok(key) = self.key(id) {
-                self.watch_moves(key, false);
             }
         }
     }
@@ -2099,8 +2079,15 @@ impl<M: TextEngine> Core<M> {
     /// pointer shows or waits for hides, as the systems' tooltips do on a
     /// click. It shows again only once the pointer comes to an anchor anew.
     /// A hint the keyboard focus shows stays.
-    pub(super) fn overlay_pressed(&mut self) {
-        self.press_resting();
+    pub(super) fn overlay_pressed(&mut self, press: &EventPayload) {
+        // A key presses what has the focus, not what is under the pointer.
+        let by_key = match press {
+            EventPayload::ContextMenu(menu) => menu.pointer_type.is_none(),
+            press => matches!(press, EventPayload::None),
+        };
+        if !by_key {
+            self.overlay_state.resting.clear();
+        }
         if self.overlay_state.active_hints.is_empty() {
             return;
         }
@@ -2695,7 +2682,7 @@ impl<M: TextEngine> Core<M> {
         if touch.phase != TouchPhase::Start {
             return;
         }
-        self.press_resting();
+        self.overlay_state.resting.clear();
         if !self.overlay_state.hinting.is_empty() {
             self.hint_touches(touch);
         }

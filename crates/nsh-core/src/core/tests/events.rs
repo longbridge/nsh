@@ -1882,43 +1882,49 @@ fn a_tooltip_the_content_brings_under_the_pointer_waits_for_it_to_move() {
     c.commit();
     let still = EventPayload::Mouse(crate::MouseEvent::default().at_rest(true));
     let moved = EventPayload::Mouse(crate::MouseEvent::default());
-    // Whether the trigger is asked for the pointer's moves (`None`: no
-    // change), and whether its tooltip shows after the delay.
-    let hears = |c: &mut Core<FakeEngine>, kind, event| {
+    let press = touch_down(vec![2, ROOT_ID]);
+    use EventKind::{MouseEnter, MouseLeave, MouseMove, PressDown, Touch};
+    // Whether the tooltip shows `wait` ms after the event.
+    let shows = |c: &mut Core<FakeEngine>, kind, event, wait| {
         // The platforms tell touches on the root.
-        let id = if kind == EventKind::Touch { ROOT_ID } else { 2 };
-        c.component_event(id, kind, event);
-        let moves = c
-            .commit()
-            .and_then(|b| mounts_listening(&b, 2, EventKind::MouseMove));
-        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(500));
+        c.component_event(if kind == Touch { ROOT_ID } else { 2 }, kind, event);
+        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(wait));
         c.run_component_tasks();
         c.commit();
-        (moves, tooltip_shown(c, 2))
+        tooltip_shown(c, 2)
     };
-    // A scroll brought the trigger under the pointer. A modifier key is told
-    // as a move where the pointer rests.
-    assert_eq!(
-        hears(&mut c, EventKind::MouseEnter, &still),
-        (Some(true), false)
-    );
-    assert_eq!(hears(&mut c, EventKind::MouseMove, &still), (None, false));
-    assert_eq!(
-        hears(&mut c, EventKind::MouseMove, &moved),
-        (Some(false), true)
-    );
-    // Gone from under the pointer before it moved, or pressed: nothing is
-    // left waiting for a move.
-    let press = touch_down(vec![2, ROOT_ID]);
-    for (kind, event) in [(EventKind::MouseLeave, &still), (EventKind::Touch, &press)] {
-        hears(&mut c, EventKind::MouseLeave, &moved);
-        clock.advance_to(crate::time::now() + std::time::Duration::from_secs(1));
+    // A scroll that takes the trigger through under the pointer mounts nothing.
+    for (kind, event) in [(MouseEnter, &still), (MouseLeave, &still)] {
+        c.component_event(2, kind, event);
+        assert!(c.commit().is_none());
+    }
+    // A modifier key is told as a move where the pointer rests, and it may
+    // press something elsewhere.
+    for (kind, event, wait, shown) in [
+        (MouseEnter, &still, 500, false),
+        (MouseMove, &still, 500, false),
+        (PressDown, &EventPayload::None, 500, false),
+        (MouseMove, &moved, 400, false),
+        // Put back in the page under the pointer: no leave comes first.
+        (MouseEnter, &still, 100, true),
+        (MouseEnter, &still, 500, true),
+        (MouseLeave, &moved, 1000, false),
+        (MouseEnter, &moved, 100, false),
+        (MouseEnter, &still, 100, false),
+        (MouseLeave, &moved, 1000, false),
+        // Gone before the pointer moved, or pressed: nothing waits for it.
+        (MouseEnter, &still, 500, false),
+        (MouseLeave, &still, 500, false),
+        (MouseMove, &moved, 500, false),
+        (MouseEnter, &still, 500, false),
+        (Touch, &press, 500, false),
+        (MouseMove, &moved, 500, false),
+    ] {
         assert_eq!(
-            hears(&mut c, EventKind::MouseEnter, &still),
-            (Some(true), false)
+            shows(&mut c, kind, event, wait),
+            shown,
+            "{kind:?} {event:?}"
         );
-        assert_eq!(hears(&mut c, kind, event), (Some(false), false));
-        assert_eq!(hears(&mut c, EventKind::MouseMove, &moved), (None, false));
     }
 }
 

@@ -224,7 +224,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Windows also after every scroll, and in a terminal at every draw; on Linux and the web by the motion GTK and the
   browser make up after a layout. So a view removed or moved from under a still mouse hears `onMouseLeave` and one that
   arrives there `onMouseEnter`, without a mouse move, and these events are marked `MouseEvent::at_rest` (the content
-  moved since the mouse did), which tooltips read (["Overlays"](#overlays)). Touches never hover, and touch and pen
+  moved since the mouse did), which tooltips read (["Overlays"](#overlays)); for them the mouse's first move on a view
+  that arrived so is told also when it does not listen to moves. Touches never hover, and touch and pen
   moves use the touch APIs. The web uses the browser's `pointerenter` / `pointerleave` of mice (`nsh.js` `installMouse`)
   and the root's `pointermove` (`mouseMoved`); iOS a `UIHoverGestureRecognizer` per view (iPad pointers, Mac Catalyst's
   mouse), Android the view's hover listener (mice, styluses): there each view is tracked by the system, not along a
@@ -975,10 +976,12 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   is disabled). `onMouseEnter` starts a task of the components' executor (`act_after`, `Action::Hint`) that wakes the
   engine after the delay; then the hint shows in the commit (`sync_overlays` leaves a hint the pointer has not asked
   for out of its root view). One of a mouse at rest (`MouseEvent::at_rest`: a scroll or an update brought the anchor
-  under it) starts none, as nobody points at the anchor: the anchor listens to `onMouseMove` as well (`watch::MOVE`,
-  `Overlays::resting`), and the mouse's own next move on it counts as its enter (Radix opens in `onPointerMove`, GPUI in
-  its `MouseMoveEvent`). `onMouseLeave`, a touch down whose path holds the anchor, or the hint leaving the view hide
-  it. Once the pointer showed a hint it moves on without waiting, so a toolbar's tools read in turn (`gpui-base`'s
+  under it) starts none, as nobody points at the anchor: it waits in `Overlays::resting`, and the mouse's own next move
+  on it counts as its enter (Radix opens in `onPointerMove`, GPUI in its `MouseMoveEvent`). The platforms tell that move
+  to a view the content brought under the mouse whether or not it listens to moves (`nsh_core::input::MouseRest`), so an
+  anchor that a scroll takes through under the mouse mounts nothing and starts nothing. `onMouseLeave`, a touch down
+  whose path holds the anchor, or the hint leaving the view hide it.
+  Once the pointer showed a hint it moves on without waiting, so a toolbar's tools read in turn (`gpui-base`'s
   `TooltipDefaults` grace period, Radix's `skipDelayDuration`): `onMouseLeave` of an anchor whose hint the pointer
   showed, in the view, starts the grace period (`Overlays::grace_from`, on the engine's clock), and `onMouseEnter`
   within the grace period (`HINT_GRACE_PERIOD`, 300 ms, fixed), or while another hint the pointer showed is

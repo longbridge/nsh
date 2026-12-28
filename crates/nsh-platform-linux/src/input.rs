@@ -180,10 +180,8 @@ pub(crate) struct Input {
     /// Where the pointer last was (root coordinates), for events GTK
     /// gives no position (wheels, touchpad gestures).
     last: Cell<Option<(f32, f32)>>,
-    /// The last pointer event told of where the pointer was already
-    /// ([`dispatch`]): what it is found over then came to it
-    /// (`MouseEvent::at_rest`).
-    at_rest: Cell<bool>,
+    /// Whether the content moved since the mouse did ([`dispatch`]).
+    rest: input::MouseRest,
     /// The modifier and button state of the last pointer or modifier key
     /// event, for the mouse events of views the pointer comes over or
     /// leaves.
@@ -795,9 +793,14 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
     let point = match root_point(&event_root(surface), event) {
         Some(p) => {
             // After a layout GTK sends a motion to where the pointer is
-            // already, for what came under it.
+            // already, for what came under it. A pen's moves are touches, so
+            // none would end its rest.
             let last = surface.input.last.replace(Some(p));
-            surface.input.at_rest.set(last == Some(p));
+            if last == Some(p) && moves_mouse(event) {
+                surface.input.rest.rest();
+            } else {
+                surface.input.rest.moved();
+            }
             Some(p)
         }
         None if matches!(ty, T::Scroll | T::TouchpadPinch | T::TouchpadHold) => {
@@ -957,16 +960,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
             // browsers; `onMouseMove` then goes to the views hovered.
             hover(surface, x, y, hit);
             motion(surface, Key::Mouse, x, y, time);
-            if event.device_tool().is_none()
-                && !event.device().is_some_and(|device| {
-                    matches!(
-                        device.source(),
-                        gdk::InputSource::Pen
-                            | gdk::InputSource::Touchscreen
-                            | gdk::InputSource::TabletPad
-                    )
-                })
-            {
+            if moves_mouse(event) {
                 mouse_moved(surface, x, y, state);
             }
         }
@@ -1747,7 +1741,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
     | Simulated::Hover(x, y)
     | Simulated::ContextMenu(x, y)) = action;
     surface.input.last.set(Some((x, y)));
-    surface.input.at_rest.set(false);
+    surface.input.rest.moved();
     if matches!(action, Simulated::Down(..) | Simulated::ContextMenu(..)) {
         pointer_input(surface);
     }
@@ -2259,7 +2253,7 @@ fn hover_link(surface: &Surface, link: Option<(NshView, nsh_core::TextLink)>, x:
                 modifiers(state),
                 pressed_button(surface, state),
             )
-            .at_rest(input.at_rest.get());
+            .at_rest(input.rest.is_at_rest());
             surface.event(l.node, kind, EventPayload::Mouse(with_pen(event)));
         }
     }
@@ -2702,6 +2696,18 @@ struct Pen {
 
 thread_local! {
     static PEN: std::cell::Cell<Option<Pen>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `event`'s motion is the mouse's, for `onMouseMove`: those of pens
+/// and fingers are touches.
+fn moves_mouse(event: &gdk::Event) -> bool {
+    event.device_tool().is_none()
+        && !event.device().is_some_and(|device| {
+            matches!(
+                device.source(),
+                gdk::InputSource::Pen | gdk::InputSource::Touchscreen | gdk::InputSource::TabletPad
+            )
+        })
 }
 
 /// Keeps the pen state of `event`, when it is a mouse event: a tablet's
@@ -3715,13 +3721,14 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
 /// position just before (listening to `onMouseMove` makes a view
 /// hoverable), so a move does not pick again.
 fn mouse_moved(surface: &Surface, x: f32, y: f32, state: gdk::ModifierType) {
-    if surface.input.mouse_tracked.borrow().is_empty() {
+    if surface.input.mouse_tracked.borrow().is_empty() && !surface.input.rest.is_awaited() {
         return;
     }
     let hovered = surface.input.hovered.borrow().clone();
     for view in &hovered {
         mouse_event(surface, view, EventKind::MouseMove, x, y, state);
     }
+    surface.input.rest.told();
 }
 
 /// `onMouseUp` of the views under the mouse at `(x, y)` (root coordinates)
@@ -3876,16 +3883,17 @@ fn mouse_event(
     y: f32,
     state: gdk::ModifierType,
 ) {
-    let (id, listens) = {
+    let rest = &surface.input.rest;
+    let (id, hears) = {
         let s = view.state();
-        (s.id, s.events.contains(kind))
+        (s.id, rest.hears(s.id, s.events, kind))
     };
-    if !listens {
+    if !hears {
         return;
     }
     let button = pressed_button(surface, state);
     let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button)
-        .at_rest(surface.input.at_rest.get());
+        .at_rest(rest.is_at_rest());
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 

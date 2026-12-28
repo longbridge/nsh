@@ -189,9 +189,8 @@ pub(crate) struct Pointer {
     backdrop: Option<NodeId>,
     hovered: Vec<NodeId>,
     last: Option<MouseInput>,
-    /// The content moved since the mouse did: what it is found over then came
-    /// to it (`MouseEvent::at_rest`).
-    at_rest: bool,
+    /// Whether the content moved since the mouse did.
+    rest: nsh_core::input::MouseRest,
     overlay_buttons: [bool; 3],
     drag: Option<Drag>,
     active_states: Vec<NodeId>,
@@ -556,7 +555,7 @@ impl Pointer {
         let pressed = self.drag.is_some().then_some(nsh_core::MouseButton::Left);
         EventPayload::Mouse(
             nsh_core::MouseEvent::new(page - origin, page, modifiers, pressed)
-                .at_rest(self.at_rest),
+                .at_rest(self.rest.is_at_rest()),
         )
     }
 
@@ -589,7 +588,7 @@ impl Pointer {
                 if view.tracked & bit != 0 {
                     cx.control.set_states(id, view.states);
                 }
-                if heard && view.events.contains(event) {
+                if self.rest.hears(id, view.events, event) && heard {
                     cx.control.dispatch_event(id, event, payload);
                 }
             }
@@ -601,7 +600,7 @@ impl Pointer {
     /// Hovers what the content brought under the pointer's last position;
     /// true when the hovered views changed.
     pub(crate) fn rehover(&mut self, cx: &mut PointerContext<'_>) -> bool {
-        self.at_rest = true;
+        self.rest.rest();
         self.hover_under(cx)
     }
 
@@ -705,19 +704,20 @@ impl Pointer {
 
     pub(crate) fn handle(&mut self, mouse: MouseInput, mut cx: PointerContext<'_>) -> Handled {
         self.last = Some(mouse);
-        self.at_rest = false;
+        self.rest.moved();
         let rehovered = self.hover_under(&mut cx);
         if matches!(mouse.kind, MouseKind::Move) {
             for &id in &self.hovered {
                 if cx
                     .tree
                     .get(id)
-                    .is_some_and(|view| view.events.contains(EventKind::MouseMove))
+                    .is_some_and(|view| self.rest.hears(id, view.events, EventKind::MouseMove))
                 {
                     let payload = self.mouse_event(id, &cx);
                     cx.control.dispatch_event(id, EventKind::MouseMove, payload);
                 }
             }
+            self.rest.told();
         }
         let PointerContext {
             area,

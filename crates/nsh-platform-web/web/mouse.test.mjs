@@ -97,9 +97,15 @@ test('entering and leaving carry the mouse where it is, and a modifier key moves
   // Once it left, a modifier key moves nothing there.
   player.modifiersChanged({ key: 'Shift', shiftKey: false });
   assert.equal(sent.length, 0);
-  // A scroll or an update brings the view under the mouse where it rests.
+  // A scroll or an update brings the view under the mouse where it rests: it
+  // hears the mouse's first move, listening or not.
+  view._events.delete('onMouseMove');
+  player.mouseTracked.clear();
   listeners.pointerenter({ pointerType: 'mouse', clientX: 30, clientY: 40, buttons: 0 });
   assert.deepEqual(sent, [[4, 'onMouseEnter', mouse(30, 40, none, null, true)]]);
+  sent.length = 0;
+  for (const clientX of [30, 31, 32]) player.mouseMoved({ pointerType: 'mouse', clientX, clientY: 40, buttons: 0 });
+  assert.deepEqual(sent, [[4, 'onMouseMove', mouse(31, 40)]]);
   delete globalThis.document;
   delete globalThis.getComputedStyle;
 });

@@ -374,9 +374,9 @@ pub(crate) struct Input {
     /// The pointer device of [`Self::last`] (mouse or pen), used by
     /// content-driven hover repicks.
     last_key: Cell<Key>,
-    /// The content moved since the mouse or pen did ([`content_moved`]): what
-    /// it is found over then came to it (`MouseEvent::at_rest`).
-    pub(crate) at_rest: Cell<bool>,
+    /// Whether the content moved since the mouse or pen did
+    /// ([`content_moved`]).
+    pub(crate) rest: input::MouseRest,
     /// The pen state of the last mouse-style pointer event at [`Self::last`],
     /// `None` when the mouse moved last (used for modifier-only `onMouseMove`).
     last_pen: Cell<Option<PenPointer>>,
@@ -3874,7 +3874,7 @@ fn clear_root_pointer(
 /// none.
 fn remember_pointer(surface: &Surface, at: (NodeId, f32, f32)) {
     if surface.input.last.replace(Some(at)) != Some(at) {
-        surface.input.at_rest.set(false);
+        surface.input.rest.moved();
     }
 }
 
@@ -3926,7 +3926,7 @@ fn pointer_root(surface: &Surface) -> Option<((f32, f32), NshView)> {
 /// Non-scroll changes coalesce into one repick on the next message-loop turn.
 pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
     let input = &surface.input;
-    input.at_rest.set(true);
+    input.rest.rest();
     let Some(((x, y), root)) = pointer_root(surface) else {
         return;
     };
@@ -4302,11 +4302,11 @@ fn hover_event(
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
 ) {
-    let (id, listens) = {
+    let (id, hears) = {
         let s = view.state();
-        (s.id, s.events.contains(kind))
+        (s.id, surface.input.rest.hears(s.id, s.events, kind))
     };
-    if listens {
+    if hears {
         let payload = mouse_payload(surface, view, at, modifiers, button, pen);
         surface.event(id, kind, payload);
     }
@@ -4324,7 +4324,8 @@ fn mouse_moved(
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
 ) {
-    if surface.input.mouse_tracked.borrow().is_empty() {
+    let rest = &surface.input.rest;
+    if surface.input.mouse_tracked.borrow().is_empty() && !rest.is_awaited() {
         return;
     }
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
@@ -4333,7 +4334,7 @@ fn mouse_moved(
     for view in chain(&hit.view) {
         let id = {
             let state = view.state();
-            if !state.events.contains(EventKind::MouseMove) {
+            if !rest.hears(state.id, state.events, EventKind::MouseMove) {
                 continue;
             }
             state.id
@@ -4341,6 +4342,7 @@ fn mouse_moved(
         let payload = mouse_payload(surface, &view, (x, y), modifiers, button, pen);
         surface.event(id, EventKind::MouseMove, payload);
     }
+    rest.told();
 }
 
 /// `onMouseUp` of the views under the pointer at `(x, y)` (root coordinates)
@@ -4559,7 +4561,7 @@ fn mouse_payload(
     pen: Option<PenPointer>,
 ) -> EventPayload {
     EventPayload::Mouse(with_pen(
-        mouse_at(view, (x, y), modifiers.core(), button).at_rest(surface.input.at_rest.get()),
+        mouse_at(view, (x, y), modifiers.core(), button).at_rest(surface.input.rest.is_at_rest()),
         pen,
     ))
 }
@@ -8732,6 +8734,21 @@ mod tests {
         assert_eq!(heard(), [(EventKind::MouseMove, true)]);
         mouse_move_at(&surface, 51.0, 20.0);
         assert_eq!(heard(), [(EventKind::MouseMove, false)]);
+        // It hears the first move also when it listens to enters only.
+        let mut events = EventMask::default();
+        events.set(EventKind::MouseEnter, true);
+        for items in [
+            vec![MountItem::Events { id: 2, events }, frame(200.0)],
+            vec![frame(0.0)],
+        ] {
+            surface.apply_for_test(&MountBatch { items });
+            pump_messages();
+        }
+        assert_eq!(heard(), [(EventKind::MouseEnter, true)]);
+        mouse_move_at(&surface, 52.0, 20.0);
+        assert_eq!(heard(), [(EventKind::MouseMove, false)]);
+        mouse_move_at(&surface, 53.0, 20.0);
+        assert!(heard().is_empty());
     }
 
     #[test]

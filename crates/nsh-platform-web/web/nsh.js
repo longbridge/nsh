@@ -5957,11 +5957,15 @@ class Player {
       if (el._hoverIn && el._enteredAt === e.timeStamp) return;
       el._hoverIn = true;
       el._enteredAt = e.timeStamp;
-      if (el._events.has("onMouseEnter")) this.event(el._id, "onMouseEnter", this.mouseEvent(el, e, true));
+      if (!el._events.has("onMouseEnter")) return;
+      const mouse = this.mouseEvent(el, e, true);
+      el._brought = mouse.atRest;
+      this.brought ||= mouse.atRest;
+      this.event(el._id, "onMouseEnter", mouse);
     });
     el.addEventListener("pointerleave", (e) => {
       if (!el._hoverIn || withinView(el, e)) return;
-      el._hoverIn = false;
+      el._hoverIn = el._brought = false;
       if (el._events.has("onMouseLeave")) this.event(el._id, "onMouseLeave", this.mouseEvent(el, e, true));
     });
   }
@@ -5970,9 +5974,7 @@ class Player {
    * The `MouseEvent` payload of `el` for the mouse at `e`'s `clientX` /
    * `clientY`, with `e`'s modifiers and held button: the position in `el`
    * with its transforms undone, null when they leave no area, unless
-   * `always`, which takes its box's offset then. `atRest`: the mouse is where
-   * it last moved to, so the content came to it (the browser enters what a
-   * scroll or an update brings under it).
+   * `always`, which takes its box's offset then.
    */
   mouseEvent(el, e, always = false) {
     let position = this.mousePoint(el, e);
@@ -5993,8 +5995,14 @@ class Player {
       pressure: e.pressure ?? (held ? 0.5 : 0),
       tiltX: e.tiltX || 0,
       tiltY: e.tiltY || 0,
-      atRest: this.hover?.[0] === e.clientX && this.hover[1] === e.clientY,
+      atRest: this.atRest(e),
     };
+  }
+
+  /** Whether the mouse at `e` is where it last moved to, so the content came
+   * to it: the browser enters what a scroll or an update brings under it. */
+  atRest(e) {
+    return this.hover?.[0] === e.clientX && this.hover[1] === e.clientY;
   }
 
   op_ts([, id, states]) {
@@ -14819,17 +14827,23 @@ class Player {
    * `onMouseMove` of the views under the mouse and the views they are in
    * (inside out), with or without a button down. Mouse motion follows the
    * hit view, even during pointer capture. The engine keeps the latest
-   * per view for the frame.
+   * per view for the frame. A view the content brought under the mouse
+   * (`_brought`; `brought`: there is one) hears its first move whether or not
+   * it listens: a tooltip waits for that (`MouseRest` on the desktops).
    */
   mouseMoved(e) {
-    if (e.pointerType !== "mouse" || !this.mouseTracked.size) return;
+    if (e.pointerType !== "mouse" || !(this.mouseTracked.size || this.brought)) return;
     const target = document.elementFromPoint(e.clientX, e.clientY);
     if (!target || !this.root.contains(target)) return;
+    const moved = !this.atRest(e);
     for (const el of this.ancestors(this.viewOf(target))) {
-      if (!el._events?.has("onMouseMove")) continue;
-      const payload = this.mouseEvent(el, e);
+      const first = moved && !!el._brought;
+      if (first) el._brought = false;
+      else if (!el._events?.has("onMouseMove")) continue;
+      const payload = this.mouseEvent(el, e, first);
       if (payload) this.event(el._id, "onMouseMove", payload);
     }
+    if (moved) this.brought = false;
   }
 
   /**
