@@ -6,7 +6,7 @@ order: 12.5
 
 # nsh/desktop
 
-`nsh/desktop` 包含只有桌面才有的东西：应用的窗口和它们的标题栏、显示器、应用菜单和右键菜单、托盘和全局快捷键。它在 macOS、Windows 和 Linux 上可用。Rust 代码在 `nsh_core::element::desktop` 中有同样的功能：应用自己的窗口（`window()`）、组件所在的窗口（`current_window()`，一个 `WindowRef`）、显示器（`displays`）、`quit`、`restart`、登录时打开（`launch_at_login`、`set_launch_at_login`）、应用菜单和右键菜单（`set_application_menu`、`popup_menu`，由 `MenuItem` 组成）、托盘（`set_tray`）和全局快捷键（`register_global_shortcut`），并用 `.window_drag(true)` 标记可拖动的视图；TSX 导入 `nsh/desktop`。这个模块在所有平台上都可以导入，因此同一个 bundle 可以在所有平台运行：在 iOS 和 Android 上它的函数什么也不做，`isAvailable` 告诉你当前是否有它的窗口和菜单。声明了能力的应用需要 `"application": true` 才能使用应用菜单、托盘、全局快捷键、`quit` 和退出请求、`restart`、退出模式和登录时打开（[能力](../docs/sandbox-and-capabilities.md#application)），否则它们什么也不做。右键菜单和应用打开的窗口（由 `windows` 授权）不需要 `application`。
+`nsh/desktop` 包含只有桌面才有的东西：应用的窗口和它们的标题栏、显示器、应用菜单和右键菜单、托盘和全局快捷键。它在 macOS、Windows 和 Linux 上可用。Rust 代码在 `nsh_core::element::desktop` 中有同样的功能：应用自己的窗口（`window()`）、组件所在的窗口（`current_window()`，一个 `WindowRef`）、显示器（`displays`）、`quit`、`restart`、登录时打开（`launch_at_login`、`set_launch_at_login`）、应用菜单和右键菜单（`set_application_menu`、`popup_menu`，由 `MenuItem` 组成）、托盘（`set_tray`）和全局快捷键（`register_global_shortcut`），并用 `.window_drag(true)` 标记可拖动的视图；TSX 导入 `nsh/desktop`。这个模块在所有平台上都可以导入，因此同一个 bundle 可以在所有平台运行：在 iOS 和 Android 上它的函数什么也不做（iPad 会显示[应用菜单](#标准菜单)），`isAvailable` 告诉你当前是否有它的窗口和菜单。声明了能力的应用需要 `"application": true` 才能使用应用菜单、托盘、全局快捷键、`quit` 和退出请求、`restart`、退出模式和登录时打开（[能力](../docs/sandbox-and-capabilities.md#application)），否则它们什么也不做。右键菜单和应用打开的窗口（由 `windows` 授权）不需要 `application`。
 
 ```tsx tabs
 import {
@@ -1052,7 +1052,7 @@ const Menu: {
 
 | 成员 | 说明 |
 |---|---|
-| `setApplicationMenu(items)` | 设置应用菜单：每个顶层项是一个子菜单（`File`、`Edit`……）。在 macOS 上是菜单栏，第一个菜单是应用菜单（AppKit 以应用名作为标题）。在 Windows 上是每个普通窗口的菜单栏（对话框、面板、弹出窗口和浮层窗口没有），窗口隐藏标题栏或处于全屏时不显示；`close` 等窗口角色作用于使用了其菜单或快捷键的那个窗口。窗口模型 v2 尚未在 Linux 上显示它：菜单发往应用宿主，因此请绘制应用自己的控件（用 `⋯` 按钮打开 `Menu.popup`），并用 `keymap` 绑定它们的快捷键。`null` 恢复平台默认菜单。 |
+| `setApplicationMenu(items)` | 设置应用菜单：每个顶层项是一个子菜单（`File`、`Edit`……）。在 macOS 上是菜单栏，第一个菜单是应用菜单（AppKit 以应用名作为标题）。在 Windows 上是每个普通窗口的菜单栏（对话框、面板、弹出窗口和浮层窗口没有），窗口隐藏标题栏或处于全屏时不显示；`close` 等窗口角色作用于使用了其菜单或快捷键的那个窗口。窗口模型 v2 尚未在 Linux 上显示它：菜单发往应用宿主，因此请绘制应用自己的控件（用 `⋯` 按钮打开 `Menu.popup`），并用 `keymap` 绑定它们的快捷键。在 iPad 上它是应用的主菜单：iPadOS 26 及以上显示为菜单栏，更早的版本在硬件键盘上按住 Command 时列出其中的快捷键。`null` 恢复平台默认菜单。 |
 | `setDockMenu(items)` | 设置 macOS 上应用 Dock 图标的菜单，显示在系统添加的条目（选项、显示所有窗口、隐藏、退出）上方，例如多窗口应用的「New Window」。条目与应用菜单相同，选中后在正在运行的应用里执行它的 `onSelect`。`null` 移除它。其他平台没有这种菜单，调用不起作用。Rust：`set_dock_menu(items)`。 |
 | `setMenuBar(mode)` | 在 GPUI 应用的 Windows 和 Linux 上，窗口把应用菜单绘制成应用上方的菜单栏：`"shown"`（默认）始终显示；`"autoHide"` 在单独按下并松开 Alt 后显示，再次单独按 Alt 时隐藏，与 Windows 和 GNOME 应用一致。两种模式下 F10 和 Alt 加菜单首字母都会打开菜单，菜单打开期间菜单栏显示。macOS 的菜单栏是系统的。Rust：`set_menu_bar(mode)`。 |
 | `perform(role)` | 像应用菜单中该角色的菜单项一样执行 `role`：`"copy"`、`"paste"` 等编辑角色作用于获得焦点的输入框，窗口角色作用于当前窗口，`"quit"` 与退出菜单项一样先询问。用于应用自己绘制的菜单。适用于独立运行的桌面应用，其他环境不执行任何操作。Rust：`perform_menu_role(role)`。 |
@@ -1065,6 +1065,8 @@ const Menu: {
 ### 标准菜单
 
 每个应用菜单都会补上平台的标准菜单，应用只需列出自己的菜单：macOS 上，最前面是应用菜单（关于、隐藏、隐藏其他、全部显示、退出），应用第一个菜单之后是编辑菜单，最后是窗口菜单（最小化、缩放、全屏、关闭）；Windows 和 Linux 上，第一个菜单之后是编辑菜单，第一个菜单末尾是退出。编辑角色把撤销、重做、剪切、复制、粘贴和全选交给获得焦点的文本框，补上的菜单项由平台按应用语言显示标签。菜单已有的部分保持不变：任意位置有编辑角色就不再添加编辑菜单，第一个菜单含关于或隐藏就作为应用菜单，有窗口角色就作为窗口菜单。在 macOS 上，其他菜单中的 `quit` 角色（跨平台 File 菜单里的退出）会移到应用菜单。不调用 `setApplicationMenu` 时，macOS 显示标准菜单栏，Windows 和 Linux 不显示菜单栏。
+
+在 iPad 上，应用的菜单会加入系统主菜单，系统主菜单已有编辑命令和关闭。标题与系统菜单相同的菜单（File、View）并入该菜单，含编辑角色的菜单并入编辑菜单。带 `role` 的菜单项不显示，带 `onSelect` 的 `about` 除外。应用的快捷键会取代系统菜单中相同的快捷键（`mod+f`、`mod+,`）；两个菜单项使用同一快捷键时，第一个保留它。`keymap` 绑定了同一个键时，只执行该绑定。文本框保留自己的编辑键，输入法组字时不会选中任何菜单项。嵌入其他 iOS 应用时，不会向那个应用的菜单添加内容。
 
 ### 标题栏中的菜单栏
 
@@ -1109,11 +1111,11 @@ type MenuItem =
 | `label` | 菜单项显示的文字。带 role 的菜单项省略时使用自己的默认文字。 |
 | `onSelect` | 菜单项被选中时调用，无论是点击还是快捷键。 |
 | `shortcut` | 快捷键：修饰键和一个按键用 `+` 连接，例如 `"mod+n"`、`"mod+shift+z"`、`"alt+f4"` 或 `"f11"`。修饰键见下表。按键可以是字母、数字和标点，写作它在美式键盘上不按 Shift 时输入的字符（`,`、`/`；`?` 写作 `"shift+/"`），也可以是名称：`plus`（`=` / `+` 键，也可写 `=`）、`minus`（也可写 `-`）、`space`、`enter`（`return`）、`escape`（`esc`）、`tab`、`backspace`、`delete`（`del`）、`insert`、方向键 `up`、`down`、`left`、`right`（`arrowup` 等）、`home`、`end`、`pageup`、`pagedown`、`f1`–`f24`。大小写不影响（`"Mod+Shift+N"` 就是 `"mod+shift+n"`；大写字母表示同一个键，并不意味着 Shift），推荐全小写的写法。无效的快捷键（`"mod-n"`、`"mod++"`、`"mod+?"`）会抛出错误并给出正确的写法。`keymap` 使用同样的按键写法。菜单按各平台自己的样式显示快捷键（macOS 上是 `⇧⌘N`，Windows 上是 `Ctrl+Shift+N`）。 |
-| `when` | 在 GPUI 后端上，输入框获得键盘焦点时快捷键何时选中该菜单项：`"always"`（默认）、`"auto"`（除非输入框自己使用这个按键：输入字符、移动光标或删除的键，以及编辑快捷键，和 [`keymap`](./nsh.md#keymap) 的绑定相同）或 `"notEditing"`。菜单项让出的键交给输入框。 |
+| `when` | 在 GPUI 后端和 iPad 上，输入框获得键盘焦点时快捷键何时选中该菜单项：`"always"`（默认）、`"auto"`（除非输入框自己使用这个按键：输入字符、移动光标或删除的键，以及编辑快捷键，和 [`keymap`](./nsh.md#keymap) 的绑定相同）或 `"notEditing"`。菜单项让出的键交给输入框。 |
 | `disabled` | `true` 时菜单项变灰（默认 `false`）。 |
 | `checked` | 设置（为 `true` 或 `false`）后菜单项带勾选标记。 |
 | `icon` | 标签旁的图片，写法与 `<Image>` 的 `src` 相同（导入的文件或 URL）。会适配到菜单的图标尺寸；各平台细节见 TypeScript 声明。iOS 标题栏菜单的 SF Symbol 名称请用 `symbol`。 |
-| `symbol` | iOS 标题栏菜单和 macOS 菜单中标签旁的 SF Symbol 名称（名称无效时显示 `icon`，如果有）；其他平台忽略。与 `icon` 同时设置时以它为准。 |
+| `symbol` | iOS 标题栏菜单、iPad 应用菜单和 macOS 菜单中标签旁的 SF Symbol 名称（名称无效时显示 `icon`，如果有）；其他平台忽略。与 `icon` 同时设置时以它为准。 |
 | `destructive` | `true` 表示破坏性操作：iOS 显示为红色（`UIMenuElementAttributesDestructive`）。桌面端忽略。 |
 | `submenu` | 让菜单项成为子菜单（需要 `label`）。配合 `inline: true` 成为内联分组：在 iOS 上是带 `label` 为分组标题的 `UIMenuOptions.displayInline`；在桌面上是夹在分隔线之间的条目，不显示 `label`。 |
 | `inline` | 在设置了 `submenu` 时表示内联分组（见 `submenu`）。 |

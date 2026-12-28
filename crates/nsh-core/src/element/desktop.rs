@@ -1736,13 +1736,15 @@ fn desktop_os() -> bool {
 /// bar of each normal [`window`], not shown while its title bar is hidden
 /// (its shortcuts still work: a title bar of the app's own shows its menus
 /// with [`popup_menu`]), whose window roles act on that window. Linux does
-/// not show it yet: it belongs to the hidden app host. Call it again to change it; in an [`effect`] it follows
+/// not show it yet: it belongs to the hidden app host. On an iPad it is the
+/// app's main menu: the menu bar (iPadOS 26 and later), or the shortcuts
+/// listed while Command is held on a hardware keyboard. Call it again to change it; in an [`effect`] it follows
 /// the signals it reads. The items' handlers run while the current owner
 /// lives: the menu stays after it, inert, until it is set again.
 ///
 /// [`effect`]: super::effect
 pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
-    if !desktop_os() {
+    if !super::os().has_application_menu() {
         return;
     }
     let menus = super::view_menus();
@@ -1759,7 +1761,7 @@ pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
     let mut handlers = Vec::new();
     let items = desktop::MenuItem::with_inline_expanded(&decode(
         items,
-        super::os() == Os::MacOs,
+        crate::keymap::apple_keys(super::os(), false),
         &owner,
         &mut handlers,
     ));

@@ -566,7 +566,7 @@ fn rust_menus_expand_inline_sections_before_the_platform() {
 fn rust_menus_do_nothing_off_desktops() {
     let mut c = core();
     c.set_environment(crate::element::Environment {
-        os: Os::Ios,
+        os: Os::Android,
         ..Default::default()
     });
     c.mount_root(&Root::of::<Menus>());
@@ -575,6 +575,39 @@ fn rust_menus_do_nothing_off_desktops() {
         c,
         DesktopCommand::SetMenu(_) | DesktopCommand::PopupMenu { .. }
     )));
+}
+
+/// An iPad shows the application menu and its shortcuts: iOS gets the menu, with `mod` as Command, and a choice runs its handler.
+#[test]
+fn a_rust_application_menu_reaches_ios() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: Os::Ios,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<Menus>());
+    let batch = c.commit().unwrap();
+    let action = batch
+        .items
+        .iter()
+        .filter_map(desktop)
+        .find_map(|command| match command {
+            DesktopCommand::SetMenu(Some(items)) => match &items[0] {
+                Item::Submenu { items, .. } => match &items[0] {
+                    Item::Action(action) => Some(action.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the menu");
+    assert!(action.shortcut.is_some_and(|s| s.meta && s.shift && !s.ctrl));
+    let choice = crate::EventPayload::Map(vec![(
+        "id",
+        crate::PayloadValue::Number(f64::from(action.id)),
+    )]);
+    assert!(c.dispatch_event(ROOT_ID, crate::EventKind::Menu, &choice));
 }
 
 /// A row whose press shows a context menu, under the row's owner, and

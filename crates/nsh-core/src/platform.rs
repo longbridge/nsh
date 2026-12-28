@@ -140,6 +140,14 @@ impl Os {
         matches!(self, Os::MacOs | Os::Windows | Os::Linux)
     }
 
+    /// The platform shows the app's application menu
+    /// (`Menu.setApplicationMenu`): a desktop, or iOS, where it is an
+    /// iPad's menu bar and its keyboard shortcuts.
+    #[doc(hidden)]
+    pub fn has_application_menu(self) -> bool {
+        self.is_desktop() || self == Os::Ios
+    }
+
     /// iOS running under Mac Catalyst, in every idiom (`platform.catalyst`):
     /// this build is Catalyst's (`target_abi = "macabi"`). Catalyst runs the
     /// iOS backend, so it is mobile, not desktop: `ios={{…}}` props apply and

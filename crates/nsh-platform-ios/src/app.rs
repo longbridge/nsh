@@ -7,7 +7,9 @@ use nsh_core::Color;
 use nsh_engine::{Bundle, Root};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-    rc::Retained, runtime::AnyObject,
+    rc::Retained,
+    runtime::{AnyObject, Bool, ProtocolObject, Sel},
+    sel,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
@@ -15,10 +17,10 @@ use objc2_foundation::{
     ns_string,
 };
 use objc2_ui_kit::{
-    UIApplication, UIApplicationDelegate, UIColor, UIInterfaceOrientationMask, UIResponder,
-    UIScene, UISceneConfiguration, UISceneConnectionOptions, UISceneDelegate, UISceneSession,
-    UIUserInterfaceStyle, UIView, UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
-    UIWindowSceneSessionRoleApplication,
+    UIApplication, UIApplicationDelegate, UIColor, UICommand, UIInterfaceOrientationMask,
+    UIMenuBuilder, UIResponder, UIScene, UISceneConfiguration, UISceneConnectionOptions,
+    UISceneDelegate, UISceneSession, UIUserInterfaceStyle, UIView, UIViewController, UIWindow,
+    UIWindowScene, UIWindowSceneDelegate, UIWindowSceneSessionRoleApplication,
 };
 
 use crate::{image::AssetBase, surface::SurfaceOptions, view::AppView};
@@ -102,6 +104,31 @@ define_class!(
     pub(crate) struct AppDelegate;
 
     unsafe impl NSObjectProtocol for AppDelegate {}
+
+    /// The app's main menu (`Menu.setApplicationMenu`): UIKit asks the
+    /// delegate, the end of the responder chain, to build it and to run it.
+    impl AppDelegate {
+        #[unsafe(method(buildMenuWithBuilder:))]
+        fn build_menu(&self, builder: &ProtocolObject<dyn UIMenuBuilder>) {
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), buildMenuWithBuilder: builder] };
+            crate::main_menu::build(builder);
+        }
+
+        #[unsafe(method(nshApplicationMenu:))]
+        fn application_menu(&self, command: &UICommand) {
+            crate::main_menu::choose(command);
+        }
+
+        #[unsafe(method(canPerformAction:withSender:))]
+        fn can_perform(&self, action: Sel, sender: Option<&AnyObject>) -> Bool {
+            if action == sel!(nshApplicationMenu:) {
+                return Bool::new(crate::main_menu::can_choose(sender, self.mtm()));
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), canPerformAction: action, withSender: sender] }
+        }
+    }
 
     unsafe impl UIApplicationDelegate for AppDelegate {
         // Before launching finishes, or a press that starts the app is lost.
