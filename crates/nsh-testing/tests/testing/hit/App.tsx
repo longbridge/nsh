@@ -86,7 +86,11 @@ function App() {
         <Text>Touch cover</Text>
       </View>
       {/* A child drawn over its pressable parent is part of the target. */}
-      <View style={box(220, 190, 120, 44)} onPress={() => pressed.set("nested target")}>
+      <View
+        style={box(220, 190, 120, 44)}
+        onPress={() => pressed.set("nested target")}
+        onAuxClick={() => pressed.set("nested click")}
+      >
         <Text>Nested target</Text>
         <View style={box(0, 0, 120, 44)} />
       </View>

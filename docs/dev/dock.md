@@ -119,10 +119,10 @@ in the order they open, and the indicator opens once the drag has a target, so t
 row keyed by `AreaCx::indicator_shown`: a region run again keeps its node and its place), placed with the content frame the drag measured, so it draws above the handles, whose lines lie over
 the edges of the groups beside them, and no frame clips it, and the release applies one move (`PaneTree::move_panel` within a tree,
 detach and insert across trees) and one `onLayoutChange`. A gesture the system takes away drops nothing, and so does
-Escape: while a drag runs the area binds it (`tab_group.rs` `watch_drag`, `When::Always` and
+Escape: while a drag runs the area binds it, alone and with any modifiers held (`tab_group.rs` `watch_drag`, `When::Always` and
 `OverFocused::Always`, so a focused field's own Escape does not keep it), the indicator, line and preview go, and the
 held pointer's moves and release do nothing. With no drag the binding is gone and Escape reaches what else takes it.
-An open overlay's Escape comes before every binding, so the compact drawer's `onCancel` cancels a running drag itself
+An open overlay's plain Escape comes before every binding, so the compact drawer's `onCancel` cancels a running drag itself
 and stays open; with no drag it dismisses the drawer.
 
 The drag watches each strip's scroll offset for its lifetime. Near an edge, the strip under the pointer

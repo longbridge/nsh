@@ -50,7 +50,7 @@ use std::{
 };
 
 use nsh_core::{
-    JsonValue, NodeId, Rgba,
+    EventKind, EventPayload, JsonValue, NodeId, Rgba,
     animation::AnimatedPropValue,
     geometry::{Points, Size},
     gpu::GpuSource,
@@ -80,6 +80,8 @@ struct Device {
     /// Shared with renderers during preparation and used for Android surfaces.
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
+    /// Whether the main thread polls it ([`main_thread_polls`]).
+    main_polls: bool,
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 }
 
@@ -111,7 +113,11 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
                 }
             };
         let info = adapter.get_info();
-        if !crate::shader::takes(&info, i + 1 == order.len(), vulkan_guard.as_deref()) {
+        let last_entry = i + 1 == order.len();
+        if !crate::shader::takes(&info, last_entry, vulkan_guard.as_deref())
+            || !reaches_windows(info.backend, last_entry)
+            || crate::shader::loses_bindings(&adapter)
+        {
             continue;
         }
         let trying_vulkan = info.backend == wgpu::Backend::Vulkan;
@@ -149,6 +155,7 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
                     lost,
                     instance,
                     adapter,
+                    main_polls: main_thread_polls(info.backend),
                     vulkan_guard: trying_vulkan.then_some(vulkan_guard).flatten(),
                 });
             }
@@ -163,6 +170,18 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
     }
     log::warn!("GPU views: {}; they draw nothing", last.unwrap_or_default());
     None
+}
+
+/// Whether frames of an adapter on `backend`, found by an entry of
+/// [`crate::shader::backend_order`], reach a window.
+///
+/// OpenGL ES on Android only from the last entry, which offers it alone:
+/// wgpu makes a window's surface for every backend of its instance, and
+/// Vulkan's loader connects to the window even without a device, which then
+/// refuses EGL (`EGL_BAD_ALLOC`). Shaders take it from any entry: without a
+/// window they read their frames back.
+fn reaches_windows(backend: wgpu::Backend, last_entry: bool) -> bool {
+    last_entry || !(cfg!(target_os = "android") && backend == wgpu::Backend::Gl)
 }
 
 /// The limits a GPU views' device opens with: the adapter's, except for the
@@ -251,11 +270,14 @@ enum Presentation {
 #[cfg(target_vendor = "apple")]
 pub type Presenter = Box<dyn Fn(Option<&objc2_io_surface::IOSurfaceRef>) + Send>;
 
+/// Reports a failure once, even when no frame can wake the host.
+type OnError = Box<dyn FnOnce(&'static str) + Send>;
+
 /// What the main thread asks of the render thread.
 enum Command {
     #[cfg(target_vendor = "apple")]
     Presenter(NodeId, Option<Presenter>),
-    Set(NodeId, Arc<Shared>, Option<GpuSource>),
+    Set(NodeId, Arc<Shared>, Option<GpuSource>, Option<OnError>),
     Props(NodeId, Vec<(Arc<str>, Option<JsonValue>)>),
     Number(NodeId, Arc<str>, f64),
     Color(NodeId, Arc<str>, Rgba),
@@ -286,6 +308,7 @@ unsafe impl Send for Window {}
 #[derive(Default)]
 struct Outbox {
     events: Vec<(NodeId, Arc<str>, JsonValue)>,
+    errors: Vec<(NodeId, Weak<()>, &'static str)>,
 }
 
 /// A wake-up of the main thread ([`GpuViews::on_ready`]).
@@ -307,13 +330,30 @@ enum Opened {
     Closed,
     /// No GPU: views draw nothing.
     Failed,
-    Open(wgpu::Device),
+    Open {
+        device: wgpu::Device,
+        /// Whether the main thread polls it ([`main_thread_polls`]).
+        polls: bool,
+    },
+}
+
+/// Whether the main thread may poll a device on `backend`.
+///
+/// Not OpenGL ES on Android: a poll takes the context's lock, which the
+/// render thread holds while it presents. `eglSwapBuffers` waits there for
+/// the GPU and for a free buffer of the window, which HWUI frees only once
+/// the main thread draws: the main thread would stop for the length of a slow
+/// frame, or until wgpu gives the lock up with a panic after 6 s. The render
+/// thread polls instead, until the GPU finished each frame.
+fn main_thread_polls(backend: wgpu::Backend) -> bool {
+    !(cfg!(target_os = "android") && backend == wgpu::Backend::Gl)
 }
 
 impl Worker {
-    /// Lets the device report the work it finished; `false` when none is
-    /// open. The lock is held meanwhile, so the main thread never has the
-    /// last handle of a device being closed, whose drop waits for the GPU.
+    /// Lets the device report the work it finished, where the main thread
+    /// polls it ([`main_thread_polls`]); `false` when none is open. The lock
+    /// is held meanwhile, so the main thread never has the last handle of a
+    /// device being closed, whose drop waits for the GPU.
     fn poll(&self) -> bool {
         let device = match self.device.try_lock() {
             Ok(device) => device,
@@ -321,10 +361,12 @@ impl Worker {
             // Being opened or closed: a later tick polls.
             Err(TryLockError::WouldBlock) => return false,
         };
-        let Opened::Open(device) = &*device else {
+        let Opened::Open { device, polls } = &*device else {
             return false;
         };
-        let _ = device.poll(wgpu::PollType::Poll);
+        if *polls {
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
         true
     }
 
@@ -338,6 +380,8 @@ impl Worker {
 #[derive(Default)]
 struct View {
     shared: Arc<Shared>,
+    /// Only the current renderer's errors can reach the app.
+    generation: Option<Arc<()>>,
     /// Its size in pixels and its scale, as last sent.
     pixels: (u32, u32),
     scale: f32,
@@ -428,7 +472,7 @@ impl GpuViews {
 
     /// Calls `f`, on the render thread, when it has something for the main
     /// thread: frames submitted or cleared (reported by a later [`Self::tick`]) or
-    /// events ([`Self::take_events`]). A backend that ticks only while
+    /// events ([`Self::take_view_events`]). A backend that ticks only while
     /// [`Self::wants_frame`] needs none; one that sleeps wakes on it.
     /// Replaces the last `f`.
     pub fn on_ready(&self, f: impl Fn() + Send + Sync + 'static) {
@@ -447,7 +491,9 @@ impl GpuViews {
         });
         // Fails once the thread ended, which was logged where it did: the
         // command has no renderer to reach, and no view wants a frame.
-        let _ = worker.tx.send(command);
+        if let Err(mpsc::SendError(Command::Set(_, _, _, Some(report)))) = worker.tx.send(command) {
+            report("The GPU render thread is unavailable");
+        }
     }
 
     /// The render thread ended: no view draws again.
@@ -459,9 +505,27 @@ impl GpuViews {
     /// `source`, which renders a frame; `None` lets the old one go and the
     /// view draws nothing.
     pub fn set(&mut self, id: NodeId, source: Option<GpuSource>) {
-        let shared = self.views.entry(id).or_default().shared.clone();
+        let view = self.views.entry(id).or_default();
+        let shared = view.shared.clone();
+        view.generation = source.as_ref().map(|_| Arc::new(()));
+        let report = view.generation.as_ref().map(|current| {
+            let generation = Arc::downgrade(current);
+            let outbox = self.outbox.clone();
+            let wake = self.wake.clone();
+            Box::new(move |message| {
+                outbox
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .errors
+                    .push((id, generation, message));
+                let cb = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                if let Some(cb) = cb {
+                    cb();
+                }
+            }) as OnError
+        });
         shared.due.store(source.is_some(), Ordering::Release);
-        self.send(Command::Set(id, shared, source));
+        self.send(Command::Set(id, shared, source, report));
     }
 
     /// Props of view `id` changed (`MountItem::ComponentProps`; `None`
@@ -668,6 +732,36 @@ impl GpuViews {
         )
     }
 
+    /// Drains the events to dispatch on views. Renderer-defined events,
+    /// including one named `error`, stay separate from a view's own errors.
+    #[doc(hidden)]
+    pub fn take_view_events(&mut self) -> Vec<(NodeId, EventKind, EventPayload)> {
+        let Outbox { events, errors } =
+            std::mem::take(&mut *self.outbox.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut out: Vec<_> = events
+            .into_iter()
+            .map(|(id, name, data)| {
+                (
+                    id,
+                    EventKind::NativeEvent,
+                    EventPayload::Native { name, data },
+                )
+            })
+            .collect();
+        for (id, generation, message) in errors {
+            if generation.strong_count() != 0 {
+                out.push((
+                    id,
+                    EventKind::Error,
+                    EventPayload::Error {
+                        message: message.into(),
+                    },
+                ));
+            }
+        }
+        out
+    }
+
     /// Calls `f` with view `id`'s last frame read back (empty until one
     /// is, and while its frames go to surfaces).
     pub fn with_frame<T>(&self, id: NodeId, f: impl FnOnce(&Frame) -> T) -> Option<T> {
@@ -787,6 +881,7 @@ impl Drop for Renderer {
 
 /// A view on the render thread.
 struct RenderView {
+    report: Option<OnError>,
     shared: Arc<Shared>,
     /// `None` too once it panicked ([`Self::call`]).
     renderer: Option<Renderer>,
@@ -817,6 +912,12 @@ impl Drop for RenderView {
 }
 
 impl RenderView {
+    fn fail(&mut self, message: &'static str) {
+        if let Some(report) = self.report.take() {
+            report(message);
+        }
+    }
+
     /// Calls its renderer's `method` through `f`; `None` without a renderer.
     /// One that panics is in an unknown state, so it goes: the view keeps its
     /// last frame and draws no other until it gets a new renderer.
@@ -834,6 +935,7 @@ impl RenderView {
                 self.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
                 self.shared.external_dirty.store(false, Ordering::Release);
                 self.shared.due.store(false, Ordering::Release);
+                self.fail("The GPU renderer panicked");
                 None
             }
         }
@@ -1036,7 +1138,10 @@ fn run(
                 publish(
                     shown,
                     match &device {
-                        Some(device) => Opened::Open(device.device.clone()),
+                        Some(device) => Opened::Open {
+                            device: device.device.clone(),
+                            polls: device.main_polls,
+                        },
                         None => Opened::Failed,
                     },
                 );
@@ -1089,9 +1194,10 @@ fn apply(
     wake: &Arc<Mutex<Option<Wake>>>,
 ) -> bool {
     match command {
-        Command::Set(id, shared, source) => {
+        Command::Set(id, shared, source, report) => {
             let renderer = source.as_ref().and_then(|s| Renderer::new(id, s));
             let view = views.entry(id).or_insert_with(|| RenderView {
+                report: None,
                 shared,
                 renderer: None,
                 made: Instant::now(),
@@ -1103,7 +1209,13 @@ fn apply(
                 #[cfg(target_os = "android")]
                 window: None,
             });
+            view.report = report;
             view.renderer = renderer;
+            if view.renderer.is_none() {
+                view.fail("Could not create the GPU renderer");
+            } else if device.is_none() {
+                view.fail("No GPU device is available");
+            }
             // No renderer: a frame shown from here is cleared from here, after
             // any shown before (the backend clears its layer too).
             #[cfg(target_vendor = "apple")]
@@ -1277,7 +1389,7 @@ fn render(
     }
     if view.renderer.is_none() {
         // Clear any stale `external_dirty` left by a race between an old
-        // `GpuWaker` and `Command::Set(id, _, None)` so the host clock stops.
+        // `GpuWaker` and `Command::Set(id, _, None, _)` so the host clock stops.
         view.shared.external_dirty.store(false, Ordering::Release);
         view.update_due();
         return false;
@@ -1384,7 +1496,9 @@ fn render(
     if let Some(guard) = &device.vulkan_guard {
         guard.note_frame_succeeded();
     }
-    if !on_gpu_done.is_empty() {
+    // A device the main thread does not poll: this thread polls it until the
+    // frame is done, which frees what the frame used.
+    if !on_gpu_done.is_empty() || !device.main_polls {
         pending_gpu_done.fetch_add(1, Ordering::AcqRel);
         let pending = Arc::clone(pending_gpu_done);
         device.queue.on_submitted_work_done(move || {
@@ -1632,6 +1746,38 @@ mod tests {
     }
 
     #[test]
+    fn no_device_reports_only_the_current_renderer_even_without_a_frame() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let (tx, rx) = mpsc::channel();
+        views.worker = Some(Worker {
+            tx,
+            thread: None,
+            device: Arc::default(),
+        });
+        let (source, _) = fill();
+        views.set(1, Some(source.clone()));
+        views.set(1, Some(source.clone()));
+        views.set(2, Some(source));
+        views.remove(2);
+        // A failed device request, including commands queued while opening.
+        views.worker.take();
+        run(
+            || None,
+            &Mutex::default(),
+            IDLE_DEVICE,
+            PixelFormat::Rgba,
+            &rx,
+            &views.outbox,
+            &views.wake,
+        );
+        assert!(matches!(
+            views.take_view_events().as_slice(),
+            [(1, EventKind::Error, EventPayload::Error { message })] if message.contains("device")
+        ));
+        assert!(views.take_view_events().is_empty());
+    }
+
+    #[test]
     fn views_prepare_with_the_original_adapter_and_instance() {
         struct Probe(Arc<Device>, Arc<AtomicUsize>);
 
@@ -1664,7 +1810,7 @@ mod tests {
         let mut views = FxHashMap::default();
         let wake = Default::default();
         for id in [1, 2] {
-            let command = Command::Set(id, View::default().shared, Some(source.clone()));
+            let command = Command::Set(id, View::default().shared, Some(source.clone()), None);
             apply(&mut views, Some(&device), command, &wake);
         }
         assert_eq!(prepared.load(Ordering::Relaxed), 2);
@@ -1824,6 +1970,29 @@ mod tests {
         assert!(!views.wants_frame(), "nothing due once let go");
     }
 
+    #[test]
+    fn opengl_es_reaches_android_windows_only_from_an_entry_of_its_own() {
+        assert_eq!(
+            reaches_windows(wgpu::Backend::Gl, false),
+            !cfg!(target_os = "android")
+        );
+        assert!(reaches_windows(wgpu::Backend::Gl, true));
+        assert!(reaches_windows(wgpu::Backend::Vulkan, false));
+    }
+
+    /// Android's OpenGL ES presents under the lock a poll takes, and may wait
+    /// for the main thread there.
+    #[test]
+    fn the_main_thread_does_not_poll_opengl_es_on_android() {
+        assert_eq!(
+            main_thread_polls(wgpu::Backend::Gl),
+            !cfg!(target_os = "android")
+        );
+        assert!(main_thread_polls(wgpu::Backend::Vulkan));
+        assert!(main_thread_polls(wgpu::Backend::Metal));
+        assert!(main_thread_polls(wgpu::Backend::Dx12));
+    }
+
     /// Where a [`Faulty`] renderer panics.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Fault {
@@ -1950,6 +2119,12 @@ mod tests {
             // It is not called again, whatever changes or wakes it.
             let drawn = frames.load(Ordering::Relaxed);
             let alive = matches!(fault, Fault::Drop | Fault::GpuDone);
+            let errors = views
+                .take_view_events()
+                .into_iter()
+                .filter(|(id, kind, _)| *id == 2 && *kind == EventKind::Error)
+                .count();
+            assert_eq!(errors, usize::from(!alive), "{fault:?}");
             assert_eq!(
                 drawn > 0,
                 alive || matches!(fault, Fault::Render | Fault::Animating),

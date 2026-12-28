@@ -196,8 +196,10 @@
   context isolates it); `block` boxes never collapse margins with their children (an unset `align-content` resolves to
   `flex-start`, which makes taffy's block a formatting context); strings keep their whitespace (`whitespace-*` sets
   wrapping only; the JSX compiler collapses literal JSX text); `transition` / `transition-all` animate their groups
-  (`TransitionProps`: colors, opacity, transform, shadows, shape; `transition-all` adds the clip path and the mask), and filters, backdrop filters, gradients and layout
-  take their new values at once; `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
+  (`TransitionProps`: colors, opacity, transform, shadows and filters; `transition-all` adds shape, clip path and mask).
+  Windows and Linux interpolate matching filter functions in order, using each function's identity for `none`;
+  the web delegates to CSS. Backdrop filters, gradients and layout take their new values at once;
+  `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
   browsers' `:focus-visible`: the platforms report only how the user last gave input (`InputModality`: a key, or a
   pointer, pen or finger going down; `EngineControl::set_input_modality`), and the core decides (`classes.rs`
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so
@@ -309,7 +311,10 @@
   `backgroundClip: "text"` (`Effects::background_clip_text`; the web emits CSS `background-clip: text`, GPUI skips the
   background box and colors the glyphs with the first visible gradient stop, Windows uses only the top layer, a terminal colors each glyph with the background sampled at its Cells; Apple, Android and Linux clip every layer to the glyphs),
   `backgroundImage` (linear / radial / conic gradients and their `repeating-` forms,
-  drawn over `backgroundColor` as in CSS; a repeating gradient's stops repeat with period last − first both ways
+  drawn over `backgroundColor` as in CSS; `GradientSize::radii` resolves a radial gradient's size keyword or explicit
+  radii against the box, for both painting and the line length. A circle takes one length for both axes; an ellipse
+  takes two `DefiniteLength`s, fractions of the width and height or lengths. Android receives both axes after the
+  center for size 4 only, the web emits CSS. A repeating gradient's stops repeat with period last − first both ways
   over the whole box, a radial one's rings out to its farthest corner: Core Animation's gradient layers and Android's
   shaders repeat nothing, so macOS and iOS take `Gradient::unrolled_stops` (the stops repeated over the line, cut at
   its ends with the colors there, at most 16384; a period of at most 1e-4 of the line is drawn once) and Android's

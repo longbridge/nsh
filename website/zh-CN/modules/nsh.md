@@ -1121,7 +1121,7 @@ view().border_2().border_color(move || accent_color().unwrap_or(AdaptiveColor::r
 const fontScale: Accessor<number>;
 ```
 
-用户偏好的文字大小相对于默认大小的比例（`1` 为默认；iOS 上是动态字体，Android 上是字体大小设置），或嵌入它的应用设置的文字大小；应用设置了自己的文字大小时为应用的值（[`setFontScale`](#setfontscale)）。响应式。Rust：`font_scale() -> f32`。除非设置了 `allowFontScaling={false}`，文本本身已经会随之缩放；当其他尺寸（例如文字旁边的图标）也需要跟随时再读取它。
+用户偏好的文字大小相对于默认大小的比例（`1` 为默认；iOS 上是动态字体，Android 上是字体大小设置），或嵌入它的应用设置的文字大小；应用设置了自己的文字大小时为应用的值（[`setFontScale`](#setfontscale)）。响应式。Rust：`font_scale() -> f32`。除非设置了 `allowFontScaling={false}`，文本本身已经会随之缩放；当其他尺寸（例如文字旁边的图标）也需要跟随时再读取它。在 Android 14 及以上，大字放大的倍数小于这个数：为 2 时，24 点的标题按 36 点绘制，旁边用 `fontScale()` 计算尺寸的图标却会放大到 48 点（[文字大小](../docs/device-and-environment.md#文字大小)）。
 
 ### locale
 
@@ -1460,7 +1460,7 @@ button()
     })
 ```
 
-- URL 必须是绝对地址（带 scheme）。会执行代码或访问应用自身数据的 URL，即 `javascript:`、`data:`、`blob:`、`file:`、`about:` 和 `asset:`，以及相对地址和文件路径（Windows 上的 `C:/…`），会让 Promise 以 `TypeError` reject。`openUrl` 从不抛出：所有失败都以 reject 报告。
+- URL 必须是绝对地址（带 scheme）。会执行代码或访问应用自身数据的 URL，即 `javascript:`、`data:`、`blob:`、`file:`、`about:` 和 `asset:`，以及相对地址、文件路径（Windows 上的 `C:/…`）和 Windows 系统自己用于文件夹、搜索和帮助的 scheme（`shell:`、`search-ms:`），会让 Promise 以 `TypeError` reject。`openUrl` 从不抛出：所有失败都以 reject 报告。
 - 声明了能力的应用需要 `openUrl`：`"openUrl": true` 允许所有 scheme，`"openUrl": { "schemes": ["https", "mailto"] }` 只允许列出的 scheme；其他 URL 以一个 `Error` reject，其 `code` 为 `"ERR_ACCESS_DENIED"`，`permission` 为 `"openUrl"`，`resource` 为该 URL（见[沙箱与能力](../docs/sandbox-and-capabilities.md)）。在 Rust 中，`open_url` 对这些 URL 回答 `false`，并在日志中说明原因。
 - 嵌入它的应用先看到这个 URL，可以改由自己的路由处理（Swift `NshAppView.onOpenURL`、Java `NshView.setOpenUrlHandler`、Rust `AppView::host().handle_open_url`；见 [iOS](../docs/ios.md#应用打开的链接) 和 [Android](../docs/android.md#应用打开的链接)），此时 `opened` 为 `true`。
 - 各平台用自己的方式打开：iOS 用 `UIApplication.open`（嵌入时是宿主应用的 application），Android 用 `ACTION_VIEW` Intent，macOS 用 `NSWorkspace`，Windows 用 `ShellExecuteW`，Linux 用 `GtkUriLauncher`，GPUI 用它的 `open_url`，Web 在新标签页中打开。`nsh test` 记录这些 URL，而不真正打开。
@@ -2686,7 +2686,7 @@ type AudioErrorCode =
 
 ### Sound.load
 
-从导入的音频文件（`import click from "./sounds/click.wav"`：导入得到文件的 `asset:/` URL，文件随应用发布）、`file:` URL、`data:` URI、`blob:` URL、应用 `network` capability 授权的 `http(s)` URL，或者 Android 上的 MediaStore 条目（`content://media/…`，由 `mediaLibrary` 授权）加载音效，也可以直接给音频文件的字节（应用生成或下载的 `Uint8Array`；Rust 里还可以是嵌进程序的字节，`load_sound(include_bytes!("tick.wav"))`），并解码进内存。字节的格式（WAV、AAC、MP3 等）从字节本身读出。引擎已加载过的源会共享，相同的字节也一样：两个组件加载同一个点击音只解码一次。音效在 `dispose()` 时释放，或在加载它的一方离开时（组件卸载）释放。单个音效编码后最大 8 MB、时长最长 5 秒，一个应用同时最多持有 64 个音效、共 16 MB 解码后音频；超出时 `load` 以 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 拒绝。更长的音频交给 `AudioPlayer`。
+从导入的音频文件（`import click from "./sounds/click.wav"`：导入得到文件的 `asset:/` URL，文件随应用发布）、`file:` URL、`data:` URI、`blob:` URL、应用 `network` capability 授权的 `http(s)` URL，或者 Android 上的 MediaStore 条目（`content://media/…`，由 `mediaLibrary` 授权）加载音效，也可以直接给音频文件的字节（应用生成或下载的 `Uint8Array`；Rust 里还可以是嵌进程序的字节，`load_sound(include_bytes!("tick.wav"))`），并解码进内存。字节的格式（WAV、AAC、MP3 等）从字节本身读出。引擎已加载过的源会共享，相同的字节也一样：两个组件加载同一个点击音只解码一次。`dispose()` 会停止该音效的播放并释放它，除非还有别的 `Sound` 持有同一个源。没有任何引用，或加载它的一方离开时（组件卸载），它也会释放，但会先等正在播放的声音播完：`Sound.load(src).then((s) => s.play())` 能完整听到。单个音效编码后最大 8 MB、时长最长 5 秒，一个应用同时最多持有 64 个音效、共 16 MB 解码后音频；超出时 `load` 以 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 拒绝。更长的音频交给 `AudioPlayer`。
 
 ### Sound.play
 
@@ -2793,7 +2793,7 @@ Rust 函数是同步的，因为数据就在内存中：在组件运行的地方
 | Linux | `$XDG_DATA_HOME/<app id>/storage.json`（`~/.local/share/…`） |
 | Web | 浏览器的 `localStorage`，键以 app id 命名（`nsh:com.example.todo:…`） |
 
-`storage.json` 旁边的 `storage.log` 记录自上次写入文件以来的改动：每次改动只追加到这里，所以改一个键不会重写其他键；日志超过文件大小时、以及应用退出时，才会重写文件。备份或迁移时请两个文件一起。
+`storage.json` 旁边的 `storage.log` 记录自上次写入文件以来的改动：每次改动只追加到这里，所以改一个键不会重写其他键；日志超过文件大小时、删除键后不久、以及应用退出时，才会重写文件。被删除的值约一秒后从两个文件中消失（数据较多的存储反复删除键时在一分钟内；应用在此之前结束时，则在下次运行改动存储后）；被 `setItem` 替换的旧值会留到下次重写文件时。备份或迁移时请两个文件一起。
 
 损坏的 `storage.json` 会被保留为同目录下的 `storage.json.corrupt`（日志保留为 `storage.log.corrupt`），应用从空存储开始；读不了的文件则让应用的改动只留在内存中，文件本身永远不会被覆盖，这些改动的 promise 会 reject。
 
@@ -3210,7 +3210,7 @@ interface KeyBindingOptions {
 | `keymap.bind({ … })` | 每个按键组合一次 `on_key` |
 | `keymap.label(keystroke)` | `key_label(keystroke)` |
 
-在 `<Window>` 内创建的绑定是窗口作用域：只有该窗口有焦点时才触发。在应用根创建的绑定是应用级；`scope: "app"` 明确表示这一点，而在应用根写 `scope: "window"` 会报错（没有可作用的窗口）。在桌面端，`forFocus` 绑定无论在哪里创建，都只在有焦点的视图所在的窗口触发，除非写了 `scope: "app"`：键盘切到另一个窗口时，原来的窗口仍保留自己的焦点。Rust 绑定与创建它的组件（所有者）同生命周期；处理函数收到的是你写下的按键组合。
+在 `<Window>` 内创建的绑定是窗口作用域：只有该窗口有焦点时才触发。在应用根创建的绑定是应用级；`scope: "app"` 明确表示这一点，而在应用根写 `scope: "window"` 会报错（没有可作用的窗口）。在桌面端，在视图的事件处理函数（如 `onFocus`）里，或由窗口中的组件、effect 创建的 `forFocus` 绑定，只在那个窗口触发，应用的第一个窗口也一样，除非写了 `scope: "app"`：键盘切到另一个窗口时，原来的窗口仍保留自己的焦点。在其他地方创建的（`await` 之后、应用根中与 `<Window>` 并列的位置）是应用级。Rust 绑定与创建它的组件（所有者）同生命周期；处理函数收到的是你写下的按键组合。
 
 快捷键在 macOS、Windows、Linux 和浏览器中可用（浏览器自己的按键，比如 Ctrl+T 或 Cmd+W，不会传给页面），在接了硬件键盘的 iOS 和 Android 上也可用：iPad 的键盘、在 Mac 上运行的 iPad 应用、平板或 Chromebook 的键盘，以及模拟器的键盘。同一份代码在所有平台上运行；没有键盘时，不会有按键触发这些绑定。
 
@@ -3669,13 +3669,18 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 
 `gpuView` 给你一个组件，它的区域由你自己的 Rust 代码用 [wgpu](https://wgpu.rs) 绘制，需要出帧时每帧绘制一次：几十万条线段的图纸、3D 模型、仿真，都能跟上显示器的刷新率。渲染器运行在渲染线程上，不经过 JS，也不占用主线程；它的帧像背景一样显示在视图的子元素下面，按圆角裁剪，像其他视图一样滚动和层叠。
 
+如果渲染器名称未注册或 GPU 无法初始化，可以在 `onError={({ message }) => …}` 中切换到备用画面。原生平台上的渲染器发生 panic 时也会触发这个回调。Rust 中使用 `.on_error(|event: &GpuViewErrorEvent| …)`。如果 `spec.props` 包含 `onError`，或 `spec.events` 包含 `error` 或 `Error`，`onError` 仍由渲染器使用，不接收框架错误。
+
+在 Android 上，如果当前窗口无法显示渲染结果，视图会等新窗口就绪后恢复绘制，不触发 `onError`。运行中丢失 GPU 设备也不会触发 `onError`。GPUI 不绘制 GPU 视图，也不报告渲染错误。
+
 ```ts
 function gpuView<P extends object = {}, E extends object = {}>(
   name: string,
   spec: NativeComponentSpec<P, E>,
 ): (props: GpuViewProps<P, E>) => JSX.Element;
 
-type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
+type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E> &
+  Omit<{ onError?: (e: { message: string }) => void }, keyof P | keyof NativeEventHandlers<E>>;
 ```
 
 `name` 是应用的 Rust crate 注册的渲染器；`spec` 列出它的属性和事件，与 [`nativeComponent`](#nativecomponent) 相同。每个属性在变化时发送给渲染器；绑定到动画值的属性每帧更新，不经过 JS。子元素绘制在渲染器的帧之上。

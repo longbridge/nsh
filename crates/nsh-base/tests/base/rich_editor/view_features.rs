@@ -1838,6 +1838,106 @@ fn replacement_decorations_conceal_and_substitute_rendered_text() {
     assert_eq!(doc_text(session.state().doc()), "- **hi**!");
 }
 
+fn display_none(from: usize, to: usize) -> Decoration {
+    let attrs = [("style".to_owned(), json!("color: #f00; Display: none"))];
+    Decoration::inline(from, to, attrs.into())
+}
+
+fn concealed_editor(os: Os, lines: &[&str], hidden: Vec<Decoration>) -> (Headless, EditorSession) {
+    use nsh_base::rich_editor::state::{DecorationSet, PluginSpec, PluginState, Transaction};
+
+    struct Delimiters(Vec<Decoration>);
+
+    impl PluginSpec for Delimiters {
+        fn init_state(&self, _: &EditorStateConfig, state: &EditorState) -> Option<PluginState> {
+            Some(Arc::new(DecorationSet::create(state.doc(), self.0.clone())))
+        }
+
+        fn apply_state(
+            &self,
+            tr: &Transaction,
+            value: &PluginState,
+            _: &EditorState,
+            new: &EditorState,
+        ) -> PluginState {
+            let set = value.downcast_ref::<DecorationSet>().unwrap();
+            Arc::new(set.map(&tr.mapping, new.doc()))
+        }
+
+        fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
+            self.key()
+                .get_state::<DecorationSet>(state)
+                .map(|set| (*set).clone())
+        }
+    }
+
+    let schema = starter::schema();
+    let doc = schema.node_from_json(&paragraphs(lines)).unwrap();
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(vec![Arc::new(Delimiters(hidden))]),
+    )
+    .unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    let held = session.clone();
+    let mut app = start_session(move || held.clone(), os, os == Os::MacOs, Idiom::Desktop);
+    app.type_text("id:editor", "").unwrap();
+    (app, session)
+}
+
+fn every_hide() -> impl Iterator<Item = (Os, fn(usize, usize) -> Decoration)> {
+    [Os::Linux, Os::MacOs, Os::Windows]
+        .into_iter()
+        .flat_map(|os| {
+            [
+                (os, Decoration::conceal as fn(usize, usize) -> Decoration),
+                (os, display_none),
+            ]
+        })
+}
+
+#[test]
+fn keys_skip_concealed_delimiters_and_edit_the_visible_text() {
+    for (os, hide) in every_hide() {
+        let (mut app, session) = concealed_editor(os, &["**Plan**"], vec![hide(1, 3), hide(7, 9)]);
+        keys(&mut app, &["ctrl+home", "right"]);
+        assert_eq!(session.state().selection().head(), 4, "{os:?}");
+        app.type_text("id:editor", "x").unwrap();
+        see(&mut app, "Pxlan");
+        keys(&mut app, &["ctrl+end", "left"]);
+        assert_eq!(session.state().selection().head(), 7, "{os:?}");
+        app.type_text("id:editor", "y").unwrap();
+        see(&mut app, "Pxlayn");
+        keys(&mut app, &["ctrl+home", "delete", "ctrl+end", "backspace"]);
+        see(&mut app, "xlay");
+        assert_eq!(doc_text(session.state().doc()), "**xlay**");
+        // Facing a delimiter with no visible character beyond it.
+        keys(
+            &mut app,
+            &["delete", "ctrl+home", "right", "left", "backspace"],
+        );
+        assert_eq!(doc_text(session.state().doc()), "**xlay**");
+        app.type_text("id:editor", "z").unwrap();
+        see(&mut app, "zxlay");
+    }
+}
+
+#[test]
+fn backspace_and_delete_join_paragraphs_across_concealed_markers() {
+    for (os, hide) in every_hide() {
+        let (mut app, session) =
+            concealed_editor(os, &["ab", "**cd** e"], vec![hide(5, 7), hide(9, 11)]);
+        keys(&mut app, &["ctrl+end", "home", "backspace"]);
+        assert_eq!(doc_text(session.state().doc()), "ab**cd** e", "{os:?}");
+
+        let (mut app, session) =
+            concealed_editor(os, &["**ab**", "cd"], vec![hide(1, 3), hide(5, 7)]);
+        keys(&mut app, &["ctrl+home", "right", "right", "delete"]);
+        assert_eq!(doc_text(session.state().doc()), "**ab**cd", "{os:?}");
+    }
+}
+
 /// A decoration's `style` applies as its `class` does, on inline content and
 /// on a node, and over the class where both set a property. A style that
 /// changes is drawn again.

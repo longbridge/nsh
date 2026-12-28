@@ -254,6 +254,7 @@ export default function BaseEditor() {
             completer.presentCompletions(e.id, [
               { label: "print", kind: "function", detail: "(value)" },
               { label: "println" },
+              { label: "mapType", kind: "snippet", insertText: "${1|Map<K\\, V> \\| null,string|} ${2|a,b" },
               {
                 label: "private",
                 additionalTextEdits: e.trigger === "character" ? [{
@@ -269,7 +270,7 @@ export default function BaseEditor() {
           }}
           onInlineCompletionRequest={e => {
             inlined.set(`${e.id}`);
-            completer.presentInlineCompletion(e.id, "value");
+            completer.presentInlineCompletion(e.id, "value.name");
           }}
           style={{ flex: 1 }}
         />

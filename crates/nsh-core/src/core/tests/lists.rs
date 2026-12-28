@@ -1318,6 +1318,241 @@ fn a_list_in_a_page_of_a_hidden_stack_keeps_its_window_and_cells() {
 }
 
 #[test]
+fn a_cell_leaves_its_list_under_a_layout_animation() {
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let cell = bind_cell_with_child(&mut c);
+    c.begin_mount_turn();
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+            },
+            // What it shows goes first, then the cell itself.
+            Op::Remove {
+                parent: cell,
+                child: 200,
+            },
+            Op::Remove {
+                parent: 2,
+                child: cell,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let removed: Vec<_> = (batch.items.iter())
+        .filter_map(|m| match m {
+            MountItem::Remove { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed, [200, cell]);
+}
+
+/// What a cell without its row showed goes at once, and together: the views
+/// that go one after another share one empty layout animation, and none is
+/// sent where the turn's fades nothing out.
+#[test]
+fn what_a_left_cell_showed_goes_together() {
+    let fading = crate::LayoutAnimation::EASE_IN_EASE_OUT;
+    let moving = crate::LayoutAnimation {
+        delete: None,
+        ..fading
+    };
+    for (animation, sent) in [(fading, 3), (moving, 1)] {
+        let mut c = core();
+        thousand_rows(&mut c);
+        c.commit();
+        let cell = bind_cell_with_child(&mut c);
+        for id in [201, 202] {
+            apply(
+                &mut c,
+                tagged(id, cell, Tag::View, &placed(11.0, 13.0, 24.0, 18.0)),
+            );
+        }
+        c.commit();
+        c.begin_mount_turn();
+        let mut ops = vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(animation),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(0),
+            },
+        ];
+        for child in [200, 201, 202] {
+            ops.push(Op::Remove {
+                parent: cell,
+                child,
+            });
+            ops.push(Op::Release { id: child });
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let (mut fades, mut animations, mut removed) = (false, 0, Vec::new());
+        for item in &batch.items {
+            match item {
+                MountItem::LayoutAnimation(a) => {
+                    fades = a.delete.is_some();
+                    animations += 1;
+                }
+                MountItem::Remove { id } => {
+                    assert!(!fades, "view {id} fades out");
+                    removed.push(*id);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((animations, removed), (sent, vec![200, 201, 202]));
+    }
+}
+
+/// An overlay or a `position: fixed` view of a row shows in the root view: it
+/// is still at its place as the row's cell leaves its own, and fades out.
+#[test]
+fn what_a_left_cell_showed_in_the_root_view_fades_out() {
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let cell = bind_cell_with_child(&mut c);
+    apply(&mut c, tagged(202, cell, Tag::Overlay, &[]));
+    let fixed = [("position", StyleValue::Str("fixed"))];
+    apply(&mut c, tagged(204, cell, Tag::View, &fixed));
+    c.commit();
+    c.begin_mount_turn();
+    let mut ops = vec![
+        Op::Command {
+            id: ROOT_ID,
+            command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+        },
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Count(0),
+        },
+    ];
+    ops.extend([200, 202, 204].map(|child| Op::Remove {
+        parent: cell,
+        child,
+    }));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let (mut fades, mut removed) = (false, Vec::new());
+    for item in &batch.items {
+        match item {
+            MountItem::LayoutAnimation(a) => fades = a.delete.is_some(),
+            MountItem::Remove { id } => removed.push((*id, fades)),
+            _ => {}
+        }
+    }
+    removed.sort_unstable();
+    assert_eq!(removed, [(200, false), (202, true), (204, true)]);
+}
+
+/// What leaves a view goes by the cell that view is in by then: here one
+/// that moves into a cell without its row, at once or after it was taken out.
+#[test]
+fn a_moved_view_is_in_its_new_cell() {
+    for out_first in [false, true] {
+        let mut c = core();
+        thousand_rows(&mut c);
+        c.commit();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        let (left, stays) = (cells[0], cells[1]);
+        apply(&mut c, tagged(200, stays, Tag::View, &[]));
+        for id in [201, 202] {
+            apply(
+                &mut c,
+                tagged(id, 200, Tag::View, &placed(11.0, 13.0, 24.0, 18.0)),
+            );
+        }
+        c.commit();
+        c.begin_mount_turn();
+        let mut ops = vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Splice(0, 1, 0),
+            },
+        ];
+        if out_first {
+            ops.push(Op::Remove {
+                parent: stays,
+                child: 200,
+            });
+        }
+        ops.extend([
+            Op::Remove {
+                parent: 200,
+                child: 201,
+            },
+            Op::Insert {
+                parent: left,
+                child: 200,
+                before: None,
+            },
+            Op::Remove {
+                parent: 200,
+                child: 202,
+            },
+        ]);
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let (mut fades, mut removed) = (false, Vec::new());
+        for item in &batch.items {
+            match item {
+                MountItem::LayoutAnimation(a) => fades = a.delete.is_some(),
+                MountItem::Remove { id } => removed.push((*id, fades)),
+                _ => {}
+            }
+        }
+        assert_eq!(removed[removed.len() - 2..], [(201, true), (202, false)]);
+    }
+}
+
+/// The rows that stay as their list scrolls are sent to where they showed
+/// and on to their place only by an animation that moves frames.
+#[test]
+fn a_fade_sends_no_frames_to_the_rows_that_stay() {
+    let moving = crate::LayoutAnimation::EASE_IN_EASE_OUT;
+    let fading = crate::LayoutAnimation {
+        update: None,
+        ..moving
+    };
+    for (animation, sent) in [(moving, 2), (fading, 0)] {
+        let (mut c, _) = list_following_its_end(false);
+        let stays = cell_showing(&c, 2, 95);
+        c.begin_mount_turn();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: ROOT_ID,
+                    command: Command::LayoutAnimation(animation),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Splice(100, 0, 1),
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(scrolled(&batch, 0.0), 50.0);
+        let frames = batch.items.iter();
+        let frames = frames.filter(|m| matches!(m, MountItem::Frame { id, .. } if *id == stays));
+        assert_eq!(frames.count(), sent);
+    }
+}
+
+#[test]
 fn list_cells_unbound_before_they_are_placed_are_hidden() {
     let mut c = core();
     thousand_rows(&mut c);
@@ -2984,6 +3219,68 @@ fn each_root_view_has_its_own_overlay_area_and_presses_beyond_it() {
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 10), Some(rect(8.0, 220.0, 360.0, 200.0)));
     assert_eq!(beyond(&batch), Some(false));
+}
+
+/// A horizontal scroll view laid out right to left tells the platforms to
+/// read its content from the right, and again as its direction or its axis
+/// changes. A list does not: its cells' frames count from its start.
+#[test]
+fn a_right_to_left_scroll_view_is_read_from_the_right() {
+    let read = |c: &mut Core<FakeEngine>, id: NodeId| {
+        c.commit().and_then(|batch| {
+            batch.items.iter().rev().find_map(|i| match i {
+                MountItem::ViewProps { id: i, props } if *i == id => Some(props.right_to_left),
+                _ => None,
+            })
+        })
+    };
+    let create = |id, tag, parent, direction: &'static str| {
+        let mut ops = vec![
+            Op::Create { id, tag },
+            Op::SetProp {
+                id,
+                prop: Prop::Horizontal(true),
+            },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ];
+        if !direction.is_empty() {
+            ops.push(style_op(
+                id,
+                &[("direction", StyleValue::Str(direction.into()))],
+            ));
+        }
+        ops
+    };
+    let mut c = core();
+    apply(&mut c, create(2, Tag::Scroll, ROOT_ID, "rtl"));
+    assert_eq!(read(&mut c, 2), Some(true));
+    apply(&mut c, create(3, Tag::Scroll, ROOT_ID, ""));
+    assert_eq!(read(&mut c, 3), None);
+    apply(&mut c, create(4, Tag::List, ROOT_ID, "rtl"));
+    assert_ne!(read(&mut c, 4), Some(true));
+    // The direction can be a parent's.
+    apply(&mut c, create(5, Tag::View, ROOT_ID, "rtl"));
+    apply(&mut c, create(6, Tag::Scroll, 5, ""));
+    assert_eq!(read(&mut c, 6), Some(true));
+    let direct = |to: &'static str| vec![style_op(2, &[("direction", StyleValue::Str(to.into()))])];
+    apply(&mut c, direct("ltr"));
+    assert_eq!(read(&mut c, 2), Some(false));
+    apply(&mut c, direct("rtl"));
+    assert_eq!(read(&mut c, 2), Some(true));
+    let horizontal = |on| {
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(on),
+        }]
+    };
+    apply(&mut c, horizontal(false));
+    assert_eq!(read(&mut c, 2), Some(false));
+    apply(&mut c, horizontal(true));
+    assert_eq!(read(&mut c, 2), Some(true));
 }
 
 /// A list in its parent's viewport is a plain view: its props tell the

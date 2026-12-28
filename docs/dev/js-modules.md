@@ -213,7 +213,7 @@ at most one message of 8 MiB past the threshold. A clean close (the peer's close
 `close(code, reason)` and the peer's reply) makes `read()` resolve `null` after the messages before it, with
 `closeCode` / `closeReason` the frame's (1005 without a code, 1006 for a connection that ended without one); only a
 failure rejects, with a `code`. Native TLS uses the host's installed crypto provider, or a connection-local ring provider, and
-verifies certificates against the system trust store (`rustls-platform-verifier`, which Android's host initializes over JNI), as `fetch` does, in the module's `connect` and in the global `WebSocket` alike; opening a connection leaves the process-wide provider unchanged. Connections count under the VM's `Quotas` kind `runtime::WEBSOCKETS`, which the global `WebSocket`
+verifies certificates against the system trust store (`rustls-platform-verifier`, which Android's host initializes over JNI; there the app's network security config decides which roots it trusts), as `fetch` does, in the module's `connect` and in the global `WebSocket` alike; opening a connection leaves the process-wide provider unchanged. Connections count under the VM's `Quotas` kind `runtime::WEBSOCKETS`, which the global `WebSocket`
 (`nsh-js` `standard/websocket.rs`, made on first use) shares. `os.homedir()` and `process.dataDir` are metadata
 and grant no file access. On WebAssembly, `os.homedir()` throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and `process.env` is an empty object;
 both avoid `std::env`, whose accessors panic on `wasm32-unknown-unknown`.

@@ -13,9 +13,9 @@ use nsh_core::{
 };
 use nsh_engine::{
     App, AppError, AppErrorKind, ColorScheme, Edges, Engine, EngineConfig, Environment, Idiom,
-    Lifecycle, MainThreadTask, MountSink, Policy,
+    Lifecycle, MainThreadTask, MountSink,
 };
-use nsh_platform_apple::core_text::DeviceScale;
+use nsh_platform_apple::{core_text::DeviceScale, http_store::EmbeddedApp};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Allocated, Retained, Weak},
@@ -1313,16 +1313,21 @@ impl RootView {
 
     fn start(&self, mut app: App, viewport: Size<Points>) {
         let mtm = self.mtm();
-        let access = Arc::new(match &mut app {
-            App::Js(bundle) => {
-                if let Some(granted) = &self.ivars().options.granted {
-                    bundle.policy.granted = Some(granted.clone());
-                }
-                bundle.policy.access()
+        if let App::Js(bundle) = &mut app
+            && let Some(granted) = &self.ivars().options.granted
+        {
+            bundle.policy.granted = Some(granted.clone());
+        }
+        let access = Arc::new(app.access());
+        let cache = system_cache(self.ivars().options.cache.clone());
+        let (network, images) = match &app {
+            App::Js(bundle) if !self.ivars().options.own_app => {
+                let app = EmbeddedApp::new(bundle.app_id.as_deref(), &cache);
+                let (network, images) = crate::net::embedded_network(app);
+                (network, Some(images))
             }
-            // Native code reaches what the platform allows.
-            App::Rust(_) => Policy::default().access(),
-        });
+            _ => (crate::net::network(), None),
+        };
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
         crate::system::observe_shaders(&mounter);
         self.ivars().appearance_set.set(false);
@@ -1332,7 +1337,7 @@ impl RootView {
             viewport,
             trace: self.ivars().options.trace,
             content_culling: self.ivars().content_culling.get(),
-            network: Some(crate::net::network()),
+            network: Some(network),
             websocket: None,
             refuse_connections: None,
             filesystem: None,
@@ -1347,7 +1352,7 @@ impl RootView {
             runtime: self.ivars().options.runtime.clone(),
             support_dir: self.ivars().options.support_dir.clone(),
             data_dir: None,
-            cache: system_cache(self.ivars().options.cache.clone()),
+            cache,
             storage: self.ivars().options.storage.as_ref().map(|dir| {
                 nsh_engine::FileStorage::open(dir) as Arc<dyn nsh_engine::StorageBackend>
             }),
@@ -1432,6 +1437,9 @@ impl RootView {
             access,
             self.ivars().options.components.clone(),
         );
+        if let Some(session) = images {
+            installed.images.download_with(session);
+        }
         installed.watch_scrolls(self.ivars().options.scroll_watchers.clone());
         if self.ivars().options.handoff {
             installed.hand_off();
@@ -1469,7 +1477,10 @@ impl RootView {
             drop(header);
             drop(engine);
             // Queued batches become no-ops.
-            mounter.get(self.mtm()).borrow_mut().take();
+            let mounter = mounter.get(self.mtm()).borrow_mut().take();
+            if let Some(mut mounter) = mounter {
+                mounter.close_modals();
+            }
         }
         for view in self.subviews() {
             view.removeFromSuperview();
@@ -1598,6 +1609,9 @@ pub struct SurfaceOptions {
     /// viewport (true, the default), or all of it
     /// ([`Surface::set_content_culling`]).
     pub content_culling: bool,
+    /// Its apps are the one this process runs ([`crate::run_app`]), not
+    /// embedded in another: they share the process's cookies and HTTP cache.
+    pub(crate) own_app: bool,
 }
 
 impl Default for SurfaceOptions {
@@ -1617,6 +1631,7 @@ impl Default for SurfaceOptions {
             fps: false,
             handoff: false,
             content_culling: true,
+            own_app: false,
         }
     }
 }
@@ -1852,8 +1867,9 @@ impl Drop for Surface {
     }
 }
 
-/// Whether the user's first language is written right to left (as React
-/// Native decides; the app's own localizations do not matter).
+/// Whether the user's first language is written right to left. The engine
+/// lays out an app that has no translations in it in the direction of the
+/// one it shows (`Core::lays_out_rtl`).
 fn preferred_language_rtl() -> bool {
     use objc2_foundation::{NSLocale, NSLocaleLanguageDirection};
     NSLocale::preferredLanguages()

@@ -36,3 +36,22 @@ test("a mouse moving into a view inside another stays over the outer one", async
   await app.hover("id:a");
   await app.waitFor("text:a entered, inner entered, inner left");
 });
+
+test("a hover style that a press took away and gave back shows under the mouse again", async () => {
+  const app = await open("./MouseHover.tsx");
+  const hovered = async () => {
+    await app.wait(150);
+    return app.viewStyle("id:tab")?.backgroundColor !== undefined;
+  };
+  await app.hover("id:tab");
+  expect(await hovered()).toBe(true);
+  await app.press("id:tab");
+  expect(await hovered()).toBe(false);
+  await app.hover("id:b");
+  await app.press("id:back");
+  expect(await hovered()).toBe(false);
+  await app.hover("id:tab");
+  expect(await hovered()).toBe(true);
+  await app.hover("id:b");
+  expect(await hovered()).toBe(false);
+});

@@ -135,7 +135,7 @@ downlevel limits backend by backend (Linux: GL, then the primary ones; Windows: 
 once; Android: the primary ones and GL at once, then GL alone; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
 an adapter that refuses its device gives the next backend its turn; on Windows a software adapter (Direct3D 12's
 WARP, its only one on Haswell's integrated GPUs and in many virtual machines) is tried only from the last entry, where
-a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Linux an OpenGL context in which wgpu loses the bindings (`loses_bindings`: NVIDIA's driver) is passed over for Vulkan; on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
 
 On Android, `VulkanGuard` records the GPU + driver + `Build.FINGERPRINT` in `files/nsh/vulkan-guard.json` before opening a Vulkan device and removes that trial marker once the first 3 Vulkan frames complete cleanly (removing the file as well when no drivers are blocked). Normal launches therefore perform no `ActivityManager` IPC and never wait before opening a renderer. Only when a previous launch died before completing those 3 frames does the next launch inspect `ActivityManager.getHistoricalProcessExitReasons` off the UI thread on Android 11+: on Android 12+ (API 31+), the driver is added to the local blocklist when the previous process exited with `REASON_CRASH_NATIVE` and its protobuf tombstone's crashing thread includes `libvulkan.so`, `vulkan.*.so` or `libvulkan_*.so` (or the trace was omitted/truncated; confirmed non-Vulkan native crashes, LMK kills, user swipes, Java crashes and ANRs do not block Vulkan); on Android 11 (API 30, no native tombstone), any `REASON_CRASH_NATIVE` blocks it; on Android 10 and below (no `ApplicationExitInfo`), dying before the first 3 completed frames blocks it. When `Build.FINGERPRINT` changes after an OS update, older blocklist entries are pruned so Vulkan is tried again.
 
@@ -353,8 +353,9 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   - Web (`shareBackdrops`, before the first view of `shaderFrame` paints): readers grouped the same way
     (`backdropSets`) are painted by one `paintTree` over their union with a map of stops: where painting would stop
     at a reader, its picture is copied out of the union, and painting stops once the set is empty. Readers in one set
-    are in the same effects. A reader under a transform paints its own, and so does one whose box meets another
-    shader's that draws this frame, such as one inside it, in its turn, so it has what that one drew.
+    are in the same effects. A reader under a transform, or under a CSS `filter` where the 2D canvas context has
+    `filter`, paints its own, and so does one whose box meets another shader's that draws this frame, such as one
+    inside it, in its turn, so it has what that one drew.
   - Windows reads backdrops back from the window's own target and Linux and Android picture them as their views draw:
     they share no picture.
 - **Built-ins.** `struct Nsh` is 32 bytes: `size`, `time`, `scale`, `progress`, `overflow`, which `@size(12)` pads
@@ -491,7 +492,7 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
 
 - **Pictures.** `paintTree` paints a view's children into a 2D canvas in points (backgrounds, rounded corners,
   uniform borders, images fitted by `object-fit`, canvases, other shaders' pictures among them, text runs, clipping,
-  opacity and the views' own transforms, perspective approximated; no gradients or shadows; cross-origin images
+  opacity, filters where the 2D context has `filter` (left out elsewhere, as in Safari), and the views' own transforms, perspective approximated; no gradients or shadows; cross-origin images
   without CORS are left out so the canvas stays readable, and so are the app's canvases that drew one, which `draw`
   marks `_tainted` for good, as the browser never clears its own flag). Pictures cover the box plus `overflow` on
   each side and are uploaded premultiplied (`UNPACK_PREMULTIPLY_ALPHA_WEBGL`), linear and clamped, to the program's

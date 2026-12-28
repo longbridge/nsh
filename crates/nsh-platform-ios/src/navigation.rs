@@ -41,7 +41,7 @@ use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, NSObjectUIAccessibility, UIAction,
     UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
     UIBarButtonItemStyle, UIBarButtonSystemItem, UIBehavioralStyle, UIButton,
-    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIFont, UIGestureRecognizer,
+    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIImage, UIImageRenderingMode, UIImageSymbolConfiguration,
     UIInterfaceOrientationMask, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
     UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
@@ -1216,6 +1216,12 @@ struct TopChange {
 /// animation, UIKit puts the bar at its place at once; it slides in here
 /// along the transition, from the side the page comes in from, as UIKit's
 /// own does.
+///
+/// What slides is the bar's content, not the bar: UIKit works out the bar's
+/// layout margins from where the bar is. When a large title makes the bar
+/// taller while it is moved off its place, a bar past the trailing edge gets
+/// no leading margin, and keeps none once it is back: the title stayed at the
+/// very edge of the screen.
 pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
     if !nav.isNavigationBarHidden() {
         return false;
@@ -1250,11 +1256,11 @@ pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
     let dx = if push != rtl { width } else { -width };
     let rest = CATransform3D::new_translation(0.0, 0.0, 0.0);
     bar.layer()
-        .setTransform(CATransform3D::new_translation(dx, 0.0, 0.0));
+        .setSublayerTransform(CATransform3D::new_translation(dx, 0.0, 0.0));
     let sliding = bar.clone();
     let along = RcBlock::new(
         move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-            sliding.layer().setTransform(rest);
+            sliding.layer().setSublayerTransform(rest);
         },
     );
     // A cancelled transition runs the slide back; the page that stays then
@@ -1262,11 +1268,11 @@ pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
     let settling = bar.clone();
     let done = RcBlock::new(
         move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-            settling.layer().setTransform(rest);
+            settling.layer().setSublayerTransform(rest);
         },
     );
     if !coordinator.animateAlongsideTransition_completion(Some(&along), Some(&done)) {
-        bar.layer().setTransform(rest);
+        bar.layer().setSublayerTransform(rest);
     }
     true
 }
@@ -2539,7 +2545,7 @@ fn dot_badge(mtm: MainThreadMarker) -> Retained<UIBarButtonItemBadge> {
     let badge = UIBarButtonItemBadge::badgeWithString(&NSString::from_str(DOT_GLYPH), mtm);
     badge.setBackgroundColor(Some(&UIColor::clearColor()));
     badge.setForegroundColor(Some(&UIColor::systemRedColor()));
-    badge.setFont(Some(&UIFont::systemFontOfSize(DOT_FONT_SIZE)));
+    badge.setFont(crate::text::ui_system_font(DOT_FONT_SIZE, 400).as_deref());
     badge
 }
 
@@ -2716,6 +2722,14 @@ impl StackDelegate {
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Whether `page` is the page on top UIKit showed last (`didShow`).
+    fn showed(&self, page: &UIViewController) -> bool {
+        let top = self.ivars().top.borrow();
+        top.as_ref()
+            .and_then(Weak::load)
+            .is_some_and(|top| std::ptr::eq::<UIViewController>(&*top, page))
     }
 
     /// `willShow`: the page that comes (a push) or goes (a pop, a swipe
@@ -3025,7 +3039,7 @@ pub(crate) struct StackHost {
     /// Placed by the core; hosts the navigation controller's view.
     pub(crate) container: Retained<NshView>,
     pub(crate) nav: Retained<NavController>,
-    _delegate: Retained<StackDelegate>,
+    delegate: Retained<StackDelegate>,
     /// The screens, bottom to top, as the app has them.
     pub(crate) screens: Vec<NodeId>,
     /// Screens the user popped natively, until the app removes them.
@@ -3066,7 +3080,7 @@ impl StackHost {
         Self {
             container,
             nav,
-            _delegate: delegate,
+            delegate,
             screens: Vec::new(),
             popped: Vec::new(),
             applied: Default::default(),
@@ -3196,9 +3210,16 @@ impl StackHost {
             (Some(shader), Some(view)) => before(&view, shader, !pushing),
             _ => false,
         };
-        // UIKit's own push or pop.
+        // UIKit's own push or pop, over a page that was on screen. UIKit puts
+        // an animated change off while the page on top still waits for its
+        // first layout pass (a stack just mounted), and tells `didShow` of
+        // that page before it makes the change: the new page would read as
+        // popped by the user.
         let slides = matches!(animation, ScreenAnimation::Default | ScreenAnimation::Slide);
-        let animated = !through && top_changed && current.count() > 0 && slides;
+        let shown = current
+            .lastObject()
+            .is_some_and(|top| self.delegate.showed(&top));
+        let animated = !through && top_changed && shown && slides;
         // Without UIKit's animation no coordinator says when the change is
         // over: the pages hear its end after the motion run here.
         let settles_in = match shader {

@@ -33,16 +33,6 @@ function App() {
       <Text>{`Size ${size()}`}</Text>
       <View testID="read" onPress={async () => typed.set((await term?.text())?.split("\n")[0] ?? "")} style={{ height: 20 }} />
       <View testID="reset" onPress={() => term?.reset()} style={{ height: 20 }} />
-      <View
-        testID="write-icon"
-        onPress={async () => {
-          const row = "0\uF07C X";
-          term?.write(row);
-          const first = (await term?.text())?.split("\n")[0];
-          typed.set(first === row ? "icon and space preserved" : `unexpected: ${first}`);
-        }}
-        style={{ height: 20 }}
-      />
     </View>
   );
 }

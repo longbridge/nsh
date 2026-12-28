@@ -1105,29 +1105,70 @@ fn cluster_count(text: &str) -> usize {
 
 /// Advances one cluster from `pos` in `s`, returning `(next_byte, first_char, utf16_len)`.
 ///
-/// Every code point that [`next_cluster`] joins onto a preceding base
-/// (`extends`, regional indicators, ZWJ) is `>= U+0300` (UTF-8 lead byte
-/// `>= 0xCC`). When the current character is not ZWJ and the following byte is
-/// `< 0xCC` (or end of string), the cluster is that single scalar, avoiding
-/// `next_cluster` and `encode_utf16` on plain ASCII and standalone BMP/CJK runs.
+/// Before a character below U+0300 (UTF-8 lead byte `< 0xCC`) a character is
+/// a cluster of its own unless it [`prepends`], which plain ASCII and
+/// standalone BMP/CJK runs find without [`next_cluster`].
+///
+/// One cluster ends early: a sign that prepends stays apart from a space, an
+/// attachment or a CJK character, which are atoms of their own.
 #[inline]
 fn step_cluster(s: &str, pos: usize) -> Option<(usize, char, u32)> {
     let bytes = s.as_bytes();
     let &b = bytes.get(pos)?;
-    if b < 0x80 && bytes.get(pos + 1).is_none_or(|&n| n < 0xCC) {
+    let alone = |end: usize| bytes.get(end).is_none_or(|&n| n < 0xCC);
+    if b < 0x80 && alone(pos + 1) {
         return Some((pos + 1, b as char, 1));
     }
-    let c = s[pos..].chars().next()?;
-    let first_end = pos + c.len_utf8();
-    if c != '\u{200D}' && bytes.get(first_end).is_none_or(|&n| n < 0xCC) {
+    let mut chars = s[pos..].chars();
+    let c = chars.next()?;
+    // Below U+0600, as in French: two bytes, and nothing there prepends.
+    if (0xC2..0xD8).contains(&b) && alone(pos + 2) {
+        return Some((pos + 2, c, 1));
+    }
+    let first_end = s.len() - chars.as_str().len();
+    if alone(first_end) && !prepends(c) {
         return Some((first_end, c, c.len_utf16() as u32));
     }
-    let next = next_cluster(s, pos);
-    if next <= first_end {
-        return Some((first_end, c, c.len_utf16() as u32));
-    }
-    let len = u32::try_from(s[pos..next].encode_utf16().count()).unwrap_or(0);
+    let (next, len) = step_joined(s, pos, first_end, c);
     Some((next, c, len))
+}
+
+/// [`step_cluster`]'s next byte and length where another character may join
+/// the first, apart so that the checks before it stay in the caller's loop.
+#[inline(never)]
+fn step_joined(s: &str, pos: usize, first_end: usize, c: char) -> (usize, u32) {
+    let next = next_cluster(s, pos);
+    let len = c.len_utf16() as u32;
+    if next <= first_end {
+        return (first_end, len);
+    }
+    let after = &s[first_end..next];
+    if prepends(c) && after.starts_with(is_apart) {
+        return (first_end, len);
+    }
+    (
+        next,
+        len + after.chars().map(char::len_utf16).sum::<usize>() as u32,
+    )
+}
+
+/// Whether `c` is an atom of its own even after a sign that [`prepends`]: a
+/// space, an attachment or a CJK character, other than a mark.
+fn is_apart(c: char) -> bool {
+    match c {
+        ' ' | '\t' | OBJECT => true,
+        '\u{302A}'..='\u{302F}' | '\u{3099}' | '\u{309A}' | '\u{FF9E}' | '\u{FF9F}' => false,
+        _ => wrap::is_cjk(c),
+    }
+}
+
+/// Whether `c` joins even an ASCII digit after it: the number signs of
+/// Arabic, and letters of a few scripts related to it or from India.
+#[inline]
+fn prepends(c: char) -> bool {
+    matches!(c as u32,
+        0x0600..=0x0605 | 0x06DD | 0x070F | 0x0890 | 0x0891 | 0x08E2 | 0x0D4E
+            | 0x11000..=0x11FFF)
 }
 
 /// The end of the paragraph atom `from` is in: its break, or the end.
@@ -2891,4 +2932,42 @@ fn font_is_italic(font: &skrifa::FontRef<'_>) -> bool {
         || font
             .post()
             .is_ok_and(|post| post.italic_angle() != skrifa::raw::types::Fixed::ZERO)
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::{next_cluster, step_cluster};
+
+    // The checks before `next_cluster` leave nothing out.
+    #[test]
+    fn a_step_is_the_core_s_cluster() {
+        let mut s = String::new();
+        for c in '\0'..='\u{20000}' {
+            for context in [[c, '0', c], ['é', c, 'é'], ['👩', '\u{200D}', c]] {
+                s.clear();
+                s.extend(context);
+                let mut at = 0;
+                while let Some((next, first, len)) = step_cluster(&s, at) {
+                    assert_eq!(next, next_cluster(&s, at), "{s:?} at {at}");
+                    assert!(s[at..next].starts_with(first));
+                    assert_eq!(len as usize, s[at..next].encode_utf16().count());
+                    at = next;
+                }
+                assert_eq!(at, s.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_sign_before_a_digit_leaves_spaces_attachments_and_cjk_apart() {
+        for (s, end) in [
+            ("\u{6DD}1", 3),
+            ("\u{6DD} b", 2),
+            ("\u{6DD}\u{FFFC}", 2),
+            ("\u{6DD}中", 2),
+            ("\u{6DD}\u{3099}", 5),
+        ] {
+            assert_eq!(step_cluster(s, 0).map(|step| step.0), Some(end), "{s:?}");
+        }
+    }
 }

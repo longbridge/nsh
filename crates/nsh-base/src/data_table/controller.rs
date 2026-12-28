@@ -26,7 +26,10 @@ use super::{
     columns::{Columns, Spec},
     selection::{self, Move, Nav, Selectable, Selection},
 };
-use crate::window::RowWindow;
+use crate::{
+    autoscroll::{AUTOSCROLL_INNER_ZONE, AUTOSCROLL_PERIOD_MS, edge_speed},
+    window::RowWindow,
+};
 
 /// A column's width unless it says another.
 const DEFAULT_WIDTH: f32 = 120.0;
@@ -90,6 +93,9 @@ pub(crate) struct State {
     pub(crate) columns: Columns,
     pub(crate) defs: Vec<DataTableColumn>,
     pub(crate) selection: Selection,
+    /// The app's `selection`, until the selection is changed otherwise: it
+    /// applies once its row and column are there.
+    given: Selection,
     /// The row and column a context menu was asked for.
     pub(crate) active: Option<(Option<usize>, Option<usize>)>,
     /// The width of a digit in the font, for the row header's width.
@@ -120,10 +126,8 @@ struct ColumnDrag {
 pub(crate) struct MoveDrag {
     /// The display index of the column.
     pub(crate) from: usize,
-    /// The display index it would drop at.
-    pub(crate) to: usize,
-    /// Moved far enough to be a drag.
-    pub(crate) moving: bool,
+    /// The pointer in the viewport when the title claimed the drag.
+    pub(crate) origin: Points,
 }
 
 pub(crate) type CellMarks = (
@@ -170,6 +174,7 @@ pub(crate) struct Dt {
     /// The hit layer: the view that holds the platform focus.
     pub(crate) hit: ElementRef,
     pub(crate) column_drag: Signal<Option<MoveDrag>>,
+    pub(crate) move_x: Signal<Points>,
     pub(crate) vscroll: ElementRef,
     pub(crate) hscroll: ElementRef,
     pub(crate) strip: ElementRef,
@@ -298,6 +303,7 @@ impl Dt {
                 columns: Columns::default(),
                 defs: Vec::new(),
                 selection: Selection::None,
+                given: Selection::None,
                 active: None,
                 digit: None,
                 pending_fits: Vec::new(),
@@ -323,6 +329,7 @@ impl Dt {
             tab_edges: signal((true, true)),
             hit: element_ref(),
             column_drag: signal(None),
+            move_x: signal(Points::ZERO),
             vscroll: element_ref(),
             hscroll: element_ref(),
             strip: element_ref(),
@@ -431,7 +438,7 @@ impl Dt {
                         old.get(c)
                             .and_then(|d| defs.iter().position(|n| n.key == d.key))
                     };
-                    st.selection = match st.selection {
+                    let moved = |selection| match selection {
                         Selection::Column(c) => kept(c).map_or(Selection::None, Selection::Column),
                         Selection::Cell(r, c) => {
                             kept(c).map_or(Selection::None, |c| Selection::Cell(r, c))
@@ -452,6 +459,12 @@ impl Dt {
                         }
                         other => other,
                     };
+                    // One not showing yet keeps the places the app gave, and
+                    // so does any while the table has no columns.
+                    if st.given == st.selection && !defs.is_empty() {
+                        st.given = moved(st.given);
+                    }
+                    st.selection = moved(st.selection);
                     // Keep a column context-menu mark on its column while it stays visible.
                     st.active = match st.active {
                         Some((row, Some(c))) => kept(c)
@@ -579,6 +592,7 @@ impl Dt {
                     let mut st = dt.st.borrow_mut();
                     changed = st.selection != next;
                     st.selection = next;
+                    st.given = next;
                 }
                 if !dt.clamp_selection_quiet(allowed) && changed {
                     dt.bump_data();
@@ -670,10 +684,17 @@ impl Dt {
             let mut st = self.st.borrow_mut();
             // A definition index, not a place: hidden columns keep theirs.
             let columns = st.defs.len();
-            let mut next = selection::clamp(st.selection, allowed, rows, columns);
-            if shows_hidden_column(next, &st.columns) {
-                next = Selection::None;
-            }
+            let kept = |selection| {
+                let selection = selection::clamp(selection, allowed, rows, columns);
+                match shows_hidden_column(selection, &st.columns) {
+                    true => Selection::None,
+                    false => selection,
+                }
+            };
+            let next = match kept(st.selection) {
+                Selection::None => kept(st.given),
+                selection => selection,
+            };
             let changed = next != st.selection;
             st.selection = next;
             changed
@@ -1064,6 +1085,9 @@ impl Dt {
             let mut st = self.st.borrow_mut();
             let changed = st.selection != next;
             st.selection = next;
+            if st.given != next {
+                st.given = Selection::None;
+            }
             changed
         };
         if changed {
@@ -2410,49 +2434,56 @@ impl Dt {
         Some((widest.max(title) + padding).ceil())
     }
 
-    /// A title was grabbed to move its column.
-    pub(crate) fn move_start(&self, display: usize) {
-        if display >= self.st.borrow().columns.len() {
-            return;
-        }
-        self.column_drag.set(Some(MoveDrag {
-            from: display,
-            to: display,
-            moving: false,
-        }));
+    /// Scroll while a title is held at an edge, even between pointer moves.
+    pub(crate) fn watch_move(&self) {
+        let dt = self.clone();
+        let scrolling = computed(move || dt.move_step().is_some());
+        let dt = self.clone();
+        effect(move || {
+            if scrolling.get() {
+                let dt = dt.clone();
+                let tick = set_interval(Duration::from_millis(AUTOSCROLL_PERIOD_MS), move || {
+                    if let Some((g, to)) = untracked(|| dt.move_step()) {
+                        dt.scroll_columns_to(&g, to, false);
+                    }
+                });
+                cleanup(move || tick.cancel());
+            }
+        });
     }
 
-    /// The drag is at `x`, in the table's viewport: where it would drop.
-    pub(crate) fn move_to(&self, x: f32, travelled: f32) {
-        let Some(drag) = self.column_drag.get_untracked() else {
-            return;
-        };
-        let g = untracked(|| self.geo());
-        let to = {
-            let st = self.st.borrow();
-            if drag.from >= st.columns.len() {
-                drop(st);
-                self.column_drag.set(None);
-                return;
-            }
-            let table_x = (x - g.lead) as f64;
-            let at = st
-                .columns
-                .display_at(table_x.max(0.0), g.cx, g.columns_view());
-            // Within the zone the column is in.
-            let zone = st.columns.zone_of(drag.from);
-            let (low, high) = (zone.start, zone.end.saturating_sub(1).max(zone.start));
-            at.unwrap_or(if table_x < 0.0 { low } else { high })
-                .clamp(low, high)
-        };
-        let next = MoveDrag {
-            from: drag.from,
-            to,
-            moving: drag.moving || travelled.abs() > MOVE_SLOP,
-        };
-        if next != drag {
-            self.column_drag.set(Some(next));
+    fn move_step(&self) -> Option<(Geo, f64)> {
+        let drag = self.column_drag.get()?;
+        if self.st.borrow().columns.is_fixed(drag.from) {
+            return None;
         }
+        let g = self.geo();
+        let dx = edge_speed(
+            self.move_x.get() - px(g.lead + g.fixed),
+            px(g.x.viewport as f32),
+            AUTOSCROLL_INNER_ZONE,
+        );
+        let to = auto_scroll_offset(&g.x, g.cx, f64::from(dx.0));
+        (to != g.cx).then_some((g, to))
+    }
+
+    /// The indicator and the drop follow the column now under the pointer.
+    /// Past a fixed edge, stop at the last visible scrolling column.
+    pub(crate) fn move_target(&self, g: &Geo, from: usize) -> usize {
+        let st = self.st.borrow();
+        let zone = if st.columns.is_fixed(from) {
+            st.columns.zone_of(from)
+        } else {
+            self.cols_in(g)
+        };
+        if zone.is_empty() {
+            return from;
+        }
+        let x = f64::from(self.move_x.get().0 - g.lead);
+        st.columns
+            .display_at(x.max(0.0), g.cx, g.columns_view())
+            .unwrap_or(zone.end - 1)
+            .clamp(zone.start, zone.end - 1)
     }
 
     pub(crate) fn move_end(&self, drop: bool) {
@@ -2460,12 +2491,13 @@ impl Dt {
             return;
         };
         self.column_drag.set(None);
-        if !drop || !drag.moving || drag.from == drag.to {
+        if !drop {
             return;
         }
+        let to = untracked(|| self.move_target(&self.geo(), drag.from));
         let event = {
             let mut st = self.st.borrow_mut();
-            if drag.from >= st.columns.len() || drag.to >= st.columns.len() {
+            if drag.from >= st.columns.len() || to >= st.columns.len() {
                 return;
             }
             let def = st.columns.def(drag.from);
@@ -2473,7 +2505,7 @@ impl Dt {
                 return;
             };
             let key = column.key.clone();
-            if !st.columns.move_to(drag.from, drag.to) {
+            if !st.columns.move_to(drag.from, to) {
                 return;
             }
             let order = st
@@ -2485,7 +2517,7 @@ impl Dt {
             super::DataTableColumnMove {
                 key,
                 from: drag.from as u32,
-                to: drag.to as u32,
+                to: to as u32,
                 order,
             }
         };
