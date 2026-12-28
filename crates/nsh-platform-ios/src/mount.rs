@@ -7985,27 +7985,23 @@ impl Mounter {
                     .set_args(id, s.applied.shader_args.iter().copied());
                 changed = true;
             }
-            // GPU views' renderers get their bound props' changes.
-            if self.gpu.animated(id, &s.bindings, &self.animator) {
-                changed = true;
+            // A component's or a GPU view's own prop is left out: shaders do
+            // not take their pictures again for it.
+            if changed && pictured {
+                self.shaders.ui_changed(s.native.view());
             }
+            // GPU views' renderers get their bound props' changes.
+            changed |= self.gpu.animated(id, &s.bindings, &self.animator);
             // Components get their bound props' changes (no view borrowed while
             // they run but their own slot).
-            if let Native::Component(host) = &mut s.native
-                && host.push(&s.bindings, &self.animator)
-            {
-                changed = true;
+            if let Native::Component(host) = &mut s.native {
+                changed |= host.push(&s.bindings, &self.animator);
             }
-            if changed {
-                if pictured {
-                    self.shaders.ui_changed(s.native.view());
-                }
-                if let Some(previews) = previews.as_ref() {
-                    let already_tracked = self.preview_anim_nodes.contains_key(&id)
-                        || self.preview_gesture_nodes.contains_key(&id);
-                    if already_tracked || previews.contains_view(s.native.view()) {
-                        self.preview_changed_views.insert(id);
-                    }
+            if changed && let Some(previews) = previews.as_ref() {
+                let already_tracked = self.preview_anim_nodes.contains_key(&id)
+                    || self.preview_gesture_nodes.contains_key(&id);
+                if already_tracked || previews.contains_view(s.native.view()) {
+                    self.preview_changed_views.insert(id);
                 }
             }
         }
