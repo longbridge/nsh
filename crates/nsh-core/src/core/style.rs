@@ -846,6 +846,9 @@ impl<M: TextEngine> Core<M> {
         node.rtl = rtl;
         // A spaced child's margin is on its end side.
         let logical = node.has_logical || node.spaced();
+        let scrolls = node.scroll.is_some()
+            || node.list.is_some()
+            || node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
         let kind = node.kind;
         if let Some(base) = node
             .rare
@@ -855,9 +858,7 @@ impl<M: TextEngine> Core<M> {
             base.direction = direction;
             self.sync_layout_style(key);
         } else if let Some(l) = node.layout {
-            let mut layout = self.layout.style(l).clone();
-            layout.direction = direction;
-            self.layout.set_style(l, layout);
+            self.layout.set_direction(l, direction);
             self.needs_layout = true;
         }
         self.mark(key, dirty::VIEW);
@@ -865,7 +866,9 @@ impl<M: TextEngine> Core<M> {
             self.restyle(key);
         }
         self.parts_direction_changed(key);
-        self.scroll_direction_changed(key);
+        if scrolls {
+            self.scroll_direction_changed(key);
+        }
         match kind {
             Kind::Text => self.mark_text_block(key),
             Kind::Input => {

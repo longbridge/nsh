@@ -942,7 +942,9 @@ impl<M: TextEngine> Core<M> {
         // Keep the allocation (unless flushing queued more), but not a whole
         // page's: it would lie there through the layout and after.
         if self.queue.is_empty() {
-            queue.shrink_to(256);
+            if queue.capacity() > 256 {
+                queue.shrink_to(64);
+            }
             self.queue = queue;
         }
     }
