@@ -2993,11 +2993,10 @@ fn slot(
             if pending.replace(true) {
                 return;
             }
-            let guard = rv.begin_slot_measure();
-            let (rv, pending) = (rv.clone(), pending.clone());
+            let (measuring, pending) = (rv.begin_slot_measure(), pending.clone());
             owner.run(|| {
                 spawn(async move {
-                    let _guard = guard;
+                    let rv = measuring.rv();
                     pending.set(false);
                     let (slot, block, scale) = loop {
                         let scale = rv.scale();

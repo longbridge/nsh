@@ -364,7 +364,7 @@ impl RichEditorApi {
 
     /// The current offset of the editor's scroll view, in points. Its `x` is zero.
     pub fn scroll_offset(&self) -> Point<Points> {
-        Point::new(Points::ZERO, self.rv.scrolled.get())
+        Point::new(Points::ZERO, self.rv.placing.scrolled.get())
     }
 
     /// Scrolls immediately to the vertical part of `offset` in points,

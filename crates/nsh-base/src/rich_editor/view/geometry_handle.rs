@@ -1,7 +1,7 @@
 //! A session's transferable geometry proxy; its payload stays with the view.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::HashMap,
     marker::PhantomData,
     rc::Rc,
@@ -15,7 +15,7 @@ use std::{
 use nsh_core::prelude::*;
 
 use super::{
-    controller::{PageOffset, Tree},
+    controller::{Placing, Tree},
     geometry::{Geometry, Hit},
     page_map::PageMap,
     session::{EditorSession, SubscriptionId, ViewGeometry},
@@ -27,8 +27,7 @@ pub(super) struct LocalGeometry {
     pub(super) geo: Rc<RefCell<Geometry>>,
     pub(super) state: Rc<RefCell<EditorState>>,
     pub(super) tree: Rc<RefCell<Tree>>,
-    pub(super) pointer: Rc<Cell<Option<PageOffset>>>,
-    pub(super) scrolled: Rc<Cell<Points>>,
+    pub(super) placing: Rc<Placing>,
 }
 
 nsh_core::pooled_thread_local! {
@@ -170,8 +169,8 @@ impl GeometryHandle {
     /// was measured, and off the view's thread.
     pub(super) fn page_map(&self) -> Option<PageMap> {
         self.with(|local| {
-            let (map, scroll) = local.pointer.get()?;
-            Some(map.scrolled(local.scrolled.get() - scroll))
+            let noted = local.placing.pointer.get()?;
+            Some(noted.map(local.placing.scrolled.get()))
         })
     }
 }
@@ -259,7 +258,7 @@ mod tests {
             SelectionRange, TextSelection,
         },
         transform::Mappable,
-        view::{EditorSession, NodeViews, geometry::TextGeo},
+        view::{EditorSession, NodeViews, geometry::TextGeo, page_map::Noted},
     };
 
     fn fixture(x: f32, plugins: Vec<Plugin>) -> LocalGeometry {
@@ -305,8 +304,7 @@ mod tests {
             geo: Rc::new(RefCell::new(geo)),
             state: Rc::new(RefCell::new(state)),
             tree: Rc::new(RefCell::new(tree)),
-            pointer: Rc::new(Cell::new(None)),
-            scrolled: Rc::new(Cell::new(px(0.0))),
+            placing: Rc::default(),
         }
     }
 
@@ -389,11 +387,13 @@ mod tests {
         );
         assert_eq!(proxy.table_viewport(99), None);
 
-        local.pointer.set(Some((
-            PageMap::new(Point::new(px(7.0), px(11.0)), Point::default(), 1.0),
-            px(3.0),
-        )));
-        local.scrolled.set(px(5.0));
+        local.placing.pointer.set(Some(Noted {
+            at: Point::new(px(7.0), px(11.0)),
+            page: Point::default(),
+            scale: 1.0,
+            scroll: px(3.0),
+        }));
+        local.placing.scrolled.set(px(5.0));
         assert_eq!(proxy.page_shift(), Some(Point::new(px(7.0), px(13.0))));
         let foreign = proxy.clone();
         thread::spawn(move || {
