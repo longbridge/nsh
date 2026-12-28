@@ -1827,7 +1827,8 @@ fn a_cancel_without_room_for_the_selected_text_takes_the_composed_text_out() {
     tr.set_block_type(1, 1, &code, None).unwrap();
     editor.dispatch(tr).unwrap();
     app.settle();
-    reads(&mut app, &editor, "and");
+    // An empty paragraph follows a code block at the end.
+    reads(&mut app, &editor, "and|");
     compose(&mut app, false, "");
-    reads(&mut app, &editor, "ad");
+    reads(&mut app, &editor, "ad|");
 }
