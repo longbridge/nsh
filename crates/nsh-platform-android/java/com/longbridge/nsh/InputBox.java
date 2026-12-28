@@ -926,9 +926,10 @@ final class InputBox extends FrameLayout implements Node {
             composing = null;
             if (added.equals("\n")) key("Enter");
             else if (!added.isEmpty()) key(added);
-            // A line break is text even where return submits: the action key
-            // is an editor action, and a keyboard that commits "\n" (for a
-            // return with Shift) means the line break a hardware one inserts.
+            // A line break is text even in an input that submits, as
+            // Shift+Return is on a hardware keyboard: the action key, which
+            // submits, comes as an editor action. (A keyboard that ignores
+            // the action and commits "\n" for it cannot submit.)
             boolean done = super.commitText(text, position);
             syncComposition();
             return done;
