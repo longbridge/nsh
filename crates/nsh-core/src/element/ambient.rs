@@ -2442,7 +2442,7 @@ fn add_order_watch(
     let owner = Owner::current();
     let handler = Rc::new(move |order: &[usize], away: &[bool]| owner.run(|| handler(order, away)));
     let watches = executor().watches.clone();
-    let (id, dirty) = watches
+    let (id, watch) = watches
         .borrow_mut()
         .add_order(Rc::new(elements), handler, placement);
     let weak = Rc::downgrade(&watches);
@@ -2452,7 +2452,7 @@ fn add_order_watch(
             drop(removed);
         }
     });
-    super::OrderWatch::new(dirty)
+    watch
 }
 
 /// Watches where the element `target` names is while the current owner

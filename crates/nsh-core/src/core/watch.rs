@@ -5,7 +5,7 @@
 //! their elements share; and their watches of where elements are,
 //! measured at the end of every round.
 
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 use rustc_hash::FxHashSet;
 
@@ -14,7 +14,10 @@ use crate::{
     Measurement, NodeId, TextEngine,
     element::{
         ElementRef, ScrollEvent, caught, untracked,
-        watch::{FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScrollHandler},
+        watch::{
+            FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScrollHandler,
+            Watches,
+        },
     },
     geometry::{Points, Size},
 };
@@ -22,11 +25,11 @@ use crate::{
 /// An order watch due to be looked at, taken out of the executor's list so
 /// its elements and handler run with no borrow held.
 struct Due {
+    id: u32,
     elements: OrderElements,
     handler: OrderHandler,
-    away: Rc<Cell<bool>>,
     placement: bool,
-    container: Rc<Cell<Option<NodeId>>>,
+    container: Option<NodeId>,
 }
 
 /// A watch as one round sees it, taken out of the executor's list so its
@@ -287,7 +290,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Marks a container and what is above it. A marked subtree that moves
-    /// marks its new ancestors; an old mark only costs an extra check.
+    /// marks its new ancestors, so marked nodes lead to every container
+    /// (`dirty_moved_containers`); an old mark only costs an extra check.
     fn mark_placement(&mut self, mut key: Key) {
         while key != NO_KEY {
             let node = &mut self.nodes[key as usize];
@@ -309,7 +313,7 @@ impl<M: TextEngine> Core<M> {
             self.mark_placement(parent);
         }
         // An item of a group that split can come back anywhere.
-        if self.components.executor.watches.borrow().uncontained {
+        if self.components.executor.watches.borrow().uncontained > 0 {
             self.note_relinked(parent);
         }
     }
@@ -329,20 +333,25 @@ impl<M: TextEngine> Core<M> {
         if !self.components.moved.is_empty() {
             let mut moved = std::mem::take(&mut self.components.moved);
             if !watches.borrow().orders.is_empty() {
-                self.dirty_moved_orders(&watches.borrow().orders, &moved);
+                self.dirty_moved_orders(&watches.borrow(), &moved);
             }
             // The buffer is kept for the next round's moves.
             moved.clear();
             self.components.moved = moved;
         }
-        if !self.components.relinked.is_empty() || !self.components.placement_roots.is_empty() {
+        if !self.components.relinked.is_empty() {
             let mut relinked = std::mem::take(&mut self.components.relinked);
-            self.dirty_relinked_orders(&watches.borrow().orders, &relinked);
-            self.components.placement_roots.clear();
+            self.dirty_relinked_orders(&watches.borrow(), &relinked);
             relinked.clear();
             self.components.relinked = relinked;
         }
-        if !watches.borrow().orders_dirty() {
+        if !self.components.placement_roots.is_empty() {
+            let mut roots = std::mem::take(&mut self.components.placement_roots);
+            self.dirty_moved_containers(&watches.borrow(), &roots);
+            roots.clear();
+            self.components.placement_roots = roots;
+        }
+        if !watches.borrow().take_pending() {
             return false;
         }
         let due: Vec<Due> = watches
@@ -351,21 +360,21 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .filter(|o| o.dirty.replace(false))
             .map(|o| Due {
+                id: o.id,
                 elements: o.elements.clone(),
                 handler: o.handler.clone(),
-                container: o.container.clone(),
-                away: o.away.clone(),
                 placement: o.placement,
+                container: o.container,
             })
             .collect();
         let _entered = self.components.runtime.enter();
         let mut ran = false;
         for Due {
+            id,
             elements,
             handler,
-            container,
-            away,
             placement,
+            container,
         } in due
         {
             let nodes: Vec<Option<NodeId>> = untracked(|| (elements)())
@@ -384,9 +393,8 @@ impl<M: TextEngine> Core<M> {
             // A group that left together still has a common container.
             // If it split, an item may come back anywhere.
             let followed_away = placement && out.contains(&true);
-            away.set(followed_away);
-            container.set(if followed_away {
-                container.get().filter(|&id| {
+            let container = if followed_away {
+                container.filter(|&id| {
                     self.key(id).is_ok_and(|group| {
                         !self.in_tree(group)
                             && nodes.iter().flatten().all(|&id| {
@@ -396,8 +404,11 @@ impl<M: TextEngine> Core<M> {
                 })
             } else {
                 self.common_ancestor(&paths)
-            });
-            if placement && let Some(key) = container.get().and_then(|id| self.key(id).ok()) {
+            };
+            watches
+                .borrow_mut()
+                .place_order(id, followed_away, container);
+            if placement && let Some(key) = container.and_then(|id| self.key(id).ok()) {
                 self.mark_placement(key);
             }
             let mut order: Vec<usize> = (0..nodes.len()).collect();
@@ -418,7 +429,6 @@ impl<M: TextEngine> Core<M> {
             self.apply_actions();
             ran = true;
         }
-        watches.borrow_mut().refresh_away();
         ran
     }
 
@@ -427,37 +437,49 @@ impl<M: TextEngine> Core<M> {
     /// or into, or an ancestor of one. The order of nodes changes only
     /// among the children of a parent a node moved in or out of, so
     /// elements below none of those parents keep theirs.
-    fn dirty_moved_orders(&self, orders: &[Order], moved: &[NodeId]) {
+    fn dirty_moved_orders(&self, watches: &Watches, moved: &[NodeId]) {
         // A parent gone since (released in the same round) leaves its
         // ancestors unknown: every watch looks again.
         let all = moved.iter().any(|&id| self.key(id).is_err());
-        self.dirty_orders_above(orders.iter(), moved, all);
+        self.dirty_orders_above(watches, watches.orders.iter(), moved, all);
     }
 
     /// [`Self::dirty_moved_orders`] for the watches that follow their
     /// elements' placement, of the parents nodes left or came to. One
     /// released since is skipped: as it went, the parent it left was noted.
-    /// A whole group can leave with its container. In that case the parent
-    /// it left is above the container, so check the container itself too.
-    fn dirty_relinked_orders(&self, orders: &[Order], relinked: &[NodeId]) {
-        let placed = || orders.iter().filter(|o| o.placement);
-        self.dirty_orders_above(placed(), relinked, false);
-        // Dropping rows cannot move a surviving container unless a subtree
-        // lives on, possibly as an orphan of a released wrapper.
-        if !self
-            .components
-            .placement_roots
-            .iter()
-            .any(|&id| self.key(id).is_ok())
-        {
-            return;
-        }
-        for order in placed().filter(|o| !o.dirty.get()) {
-            if order.container.get().is_some_and(|id| {
-                self.key(id)
-                    .is_ok_and(|key| self.in_tree(key) == order.away.get())
-            }) {
-                order.dirty.set(true);
+    /// A whole group that leaves with its container is found from what left
+    /// ([`Self::dirty_moved_containers`]).
+    fn dirty_relinked_orders(&self, watches: &Watches, relinked: &[NodeId]) {
+        let placed = watches.orders.iter().filter(|o| o.placement);
+        self.dirty_orders_above(watches, placed, relinked, false);
+    }
+
+    /// Marks the placement watches whose container went out of the tree or
+    /// came back with one of `roots`. Only marked nodes lead to one, so
+    /// this costs what the roots hold, however many watches there are.
+    fn dirty_moved_containers(&self, watches: &Watches, roots: &[NodeId]) {
+        // A root may be inside another, or have moved twice.
+        let mut seen: FxHashSet<Key> = FxHashSet::default();
+        let mut marked = Vec::new();
+        for &id in roots {
+            let Ok(root) = self.key(id) else {
+                continue;
+            };
+            if seen.contains(&root) {
+                continue;
+            }
+            let in_tree = self.in_tree(root);
+            marked.push(root);
+            while let Some(key) = marked.pop() {
+                if !seen.insert(key) {
+                    continue;
+                }
+                let node = &self.nodes[key as usize];
+                watches.dirty_contained(node.id, Some(in_tree));
+                marked.extend(node.children.iter().filter(|&&c| {
+                    self.own_child(key, c)
+                        && self.nodes[c as usize].positional.has(Positional::PLACEMENT)
+                }));
             }
         }
     }
@@ -466,6 +488,7 @@ impl<M: TextEngine> Core<M> {
     /// one, or all of them.
     fn dirty_orders_above<'a>(
         &self,
+        watches: &Watches,
         orders: impl Iterator<Item = &'a Order>,
         parents: &[NodeId],
         all: bool,
@@ -487,11 +510,10 @@ impl<M: TextEngine> Core<M> {
             let reached = all
                 || order
                     .container
-                    .get()
                     .and_then(|id| self.key(id).ok())
                     .is_none_or(|key| above.contains(&key));
             if reached {
-                order.dirty.set(true);
+                watches.dirty_order(order);
             }
         }
     }

@@ -1317,7 +1317,6 @@ fn a_placement_watch_hears_a_closed_group_moved_straight_back_into_the_tree() {
     c.commit().unwrap();
     let group = c.components.executor.watches.borrow().orders[0]
         .container
-        .get()
         .unwrap();
     {
         let _entered = c.components.runtime.enter();
@@ -1338,13 +1337,83 @@ fn a_placement_watch_hears_a_closed_group_moved_straight_back_into_the_tree() {
 }
 
 #[test]
+fn a_placement_watch_hears_items_return_after_their_container_is_released() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    let items: Vec<_> = c.nodes[c.key(group).unwrap() as usize]
+        .children
+        .iter()
+        .map(|&key| c.nodes[key as usize].id)
+        .collect();
+    {
+        let _entered = c.components.runtime.enter();
+        OPEN.with(Cell::get).unwrap().set(false);
+    }
+    c.commit().unwrap();
+    // In a later commit, as when the script's wrapper is collected.
+    c.apply(Op::Release { id: group }).unwrap();
+    c.commit();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![true; 2])));
+    for child in items {
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child,
+            before: None,
+        })
+        .unwrap();
+    }
+    c.commit().unwrap();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![false; 2])));
+}
+
+/// A panel with a group of its own beside a group that stays.
+#[component]
+fn PanelBesideGroup() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let _ = crate::element::watch_placement(
+        move || {
+            LOOKS.with(|l| l.set(l.get() + 1));
+            refs.to_vec()
+        },
+        |_, _| false,
+    );
+    view()
+        .child(
+            view()
+                .child(view().element_ref(&refs[0]))
+                .child(view().element_ref(&refs[1])),
+        )
+        .child(flapped_group())
+}
+
+#[test]
+fn a_placement_watch_hears_its_panel_while_groups_elsewhere_are_not_asked() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PanelBesideGroup>(|| ()));
+    c.commit().unwrap();
+    let looks = LOOKS.with(Cell::get);
+    for shown in [false, true, false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+        AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
+    }
+    assert_eq!(LOOKS.with(Cell::get), looks);
+}
+
+#[test]
 fn a_placement_watch_follows_the_new_ancestors_of_a_moved_group() {
     let mut c = core();
     c.mount_root(&Root::new::<FlappedGroup>(|| ()));
     c.commit().unwrap();
     let group = c.components.executor.watches.borrow().orders[0]
         .container
-        .get()
         .unwrap();
     let insert = |parent, child| Op::Insert {
         parent,

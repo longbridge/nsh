@@ -1284,6 +1284,11 @@ impl<M: TextEngine> Core<M> {
             self.status_bar_nodes.retain(|&k| k != key);
         }
         self.orientation_pages.retain(|&(k, _)| k != key);
+        if node.positional.has(Positional::PLACEMENT) {
+            // The elements inside live on by themselves, if they do.
+            let watches = self.components.executor.watches.borrow();
+            watches.dirty_contained(id, None);
+        }
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
         for &c in &node.children {
