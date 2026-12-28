@@ -128,8 +128,7 @@ export function segmentedLook(o?: SegmentedLookOptions) {
           gap: 5,
         },
         get focusVisibleStyle() {
-          // Inside the track's padding, which a scrolling track clips to.
-          return spread ? { ...focusRing(), outlineWidth: inset } : focusRing();
+          return focusRing();
         },
         disabledStyle: { opacity: 0.5 },
       };

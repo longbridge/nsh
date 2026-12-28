@@ -20,14 +20,17 @@ for (const platform of ["ios", "macos"] as const) {
     }
     expect(end).toBeGreaterThan(320);
 
-    // Pressing a segment the edge cuts brings all of it into view.
-    const cut = words.find((word) => app.layout(`role:tab[${word}]`)!.x + app.layout(`role:tab[${word}]`)!.width > 320 - 12)!;
-    await app.press(`role:tab[${cut}]`);
-    await app.waitFor(`Picked ${cut}`);
-    const shown = app.layout(`role:tab[${cut}]`)!;
-    expect(shown.x).toBeGreaterThanOrEqual(0);
-    expect(shown.x + shown.width).toBeLessThanOrEqual(320);
-    expect(shown.clipped).toBe(false);
+    // A segment pressed comes into full view, inside the track's padding: the page's 16 and the track's 2.
+    const cut = words.find((word) => app.layout(`role:tab[${word}]`)!.x + app.layout(`role:tab[${word}]`)!.width > 302)!;
+    for (const word of [cut, "Find", "Markdown"]) {
+      await app.press(`role:tab[${word}]`);
+      await app.waitFor(`Picked ${word}`);
+      await app.wait(600);
+      const shown = app.layout(`role:tab[${word}]`)!;
+      expect(shown.x).toBeGreaterThanOrEqual(18);
+      expect(shown.x + shown.width).toBeLessThanOrEqual(302);
+      expect(shown.clipped).toBe(false);
+    }
   });
 }
 

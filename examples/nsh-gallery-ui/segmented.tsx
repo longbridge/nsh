@@ -1,7 +1,7 @@
 import { Scroll, Text, type ViewRef } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { play } from "./sound";
-import { colors, TERMINAL_ROW, terminal } from "./theme";
+import { colors, focusRing, TERMINAL_ROW, terminal } from "./theme";
 import { segmentedLook } from "./look/tabs";
 
 /**
@@ -11,8 +11,9 @@ import { segmentedLook } from "./look/tabs";
  * (30 points high, 12-point type, the thumb's corners 6 and the track's 8);
  * on a touch screen, or with `fill`, it spans the row and its segments
  * share it equally, their labels centered; labels that do not fit it keep
- * their width and scroll inside the track, a segment pressed coming into
- * full view. The terminal shows the segments on one row as wide as their words
+ * their width and scroll inside the track, a segment pressed coming to its
+ * middle (a value the app sets does not scroll it: put the likely first
+ * choice first). The terminal shows the segments on one row as wide as their words
  * (`fill` too), the selected one as its selection, without the track.
  *
  * The thumb is the list's indicator: the core places it on the selected
@@ -66,13 +67,15 @@ export function Segmented<T extends string>(props: {
               ref={(r) => (segment = r)}
               selected={props.value === option().value}
               onPress={() => {
-                if (look.spread) segment?.reveal({ vertical: "nearest" });
+                if (look.spread) segment?.reveal({ vertical: "nearest", horizontal: "center" });
                 if (option().value !== props.value) {
                   play("select");
                   props.onChange(option().value);
                 }
               }}
               {...look.segment({ selected: () => props.value === option().value })}
+              // Inside the track's padding, which the scroll view clips to.
+              focusVisibleStyle={look.spread ? { ...focusRing(), outlineWidth: 2 } : focusRing()}
             >
               <Text {...look.label(() => props.value === option().value)}>{option().label}</Text>
               <If when={option().count !== undefined}>
@@ -85,9 +88,10 @@ export function Segmented<T extends string>(props: {
     </Tabs>
   );
   if (!look.spread) return strip();
-  // The track stays in place, its ends round, and the segments scroll inside it.
+  // The track stays in place, its ends round, and the segments scroll inside it. Labels that fit stay put
+  // under a drag (`bounces`), and a segment pressed while the keyboard is up is chosen at once.
   return (
-    <Scroll horizontal scrollbar={false} style={look.trackStyle} contentStyle={{ flexGrow: 1 }}>
+    <Scroll horizontal bounces={false} keyboardShouldPersistTaps="handled" scrollbar={false} style={look.trackStyle} contentStyle={{ flexGrow: 1 }}>
       {strip()}
     </Scroll>
   );
