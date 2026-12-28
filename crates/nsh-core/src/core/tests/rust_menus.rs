@@ -604,11 +604,8 @@ fn a_rust_application_menu_reaches_ios() {
         .expect("the menu");
     let shortcut = action.shortcut.expect("its shortcut");
     assert!(shortcut.meta && shortcut.shift && !shortcut.ctrl);
-    let choice = crate::EventPayload::Map(vec![(
-        "id",
-        crate::PayloadValue::Number(f64::from(action.id)),
-    )]);
-    assert!(c.dispatch_event(ROOT_ID, crate::EventKind::Menu, &choice));
+    let id = PayloadValue::Number(f64::from(action.id));
+    assert!(menu_event(&mut c, vec![("id", id)]));
 }
 
 /// A row whose press shows a context menu, under the row's owner, and
