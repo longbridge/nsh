@@ -106,10 +106,10 @@ export function Rise(props: { index?: number; from?: number; still?: boolean; st
 }
 
 /** A suggestion or a follow-up: a pill of words to press. */
-export function Suggestion(props: { label: string; /** It is the one chosen, where they choose. */ on?: boolean; onPress: () => void }) {
+export function Suggestion(props: { label: string; /** It is the one chosen, where they choose. */ on?: boolean; disabled?: boolean; onPress: () => void }) {
   if (terminal) {
     return (
-      <View onPress={props.onPress} role="button" accessibilityLabel={props.label} focusVisibleStyle={focusRing()} style={{ height: TERMINAL_ROW }}>
+      <View onPress={props.onPress} disabled={props.disabled} role="button" accessibilityLabel={props.label} focusVisibleStyle={focusRing()} style={{ height: TERMINAL_ROW }}>
         <Text style={{ color: colors.accent }}>{props.on ? "•" : "›"} {props.label}</Text>
       </View>
     );
@@ -117,6 +117,7 @@ export function Suggestion(props: { label: string; /** It is the one chosen, whe
   return (
     <View
       onPress={props.onPress}
+      disabled={props.disabled}
       role="button"
       accessibilityLabel={props.label}
       accessibilityState={props.on === undefined ? undefined : { selected: props.on }}

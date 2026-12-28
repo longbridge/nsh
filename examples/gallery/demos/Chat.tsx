@@ -1,4 +1,4 @@
-import { batch, createAnimatedValue, createMotion, Easing, effect, keyboardFrame, List, type ListRef, platform, type Point, reduceMotion, safeAreaInsets, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
+import { batch, createAnimatedValue, createMotion, Easing, effect, keyboardFrame, List, type ListRef, platform, type Point, reduceMotion, safeAreaInsets, signal, Text, untracked, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
 import { Sheet } from "nsh/base";
 import { alpha, backdrop, Button, colors, finish, focusRing, follow, motion, paneWidth, RoundButton, sheetGrabber, sheetPanel, terminal, TERMINAL_COLUMN, TERMINAL_ROW } from "../ui";
 import { ArtifactBody } from "./chat/artifact";
@@ -19,8 +19,12 @@ const WITH_BOTH = 1040;
 /** The strip over the conversation where no sidebar shows: its buttons, and nothing of the messages. */
 const BAR = terminal ? 0 : 54;
 
-/** What the empty state offers; `/` lists the rest. */
-const IDEAS = ["timer", "plot", "list", "photo"].map((id) => scenario(id).prompt);
+/** What the empty state offers; `/` lists the rest. In pairs, so a narrow window breaks them two and two. */
+const IDEAS = [["timer", "photo"], ["plot", "list"]].map((pair) => pair.map((id) => scenario(id).prompt));
+/** The widest the composer gets, and what stands in line with it. */
+const COLUMN = 680;
+/** Suggestions side by side, centered; one below the other in the terminal. */
+const ROW: ViewStyle = terminal ? { alignItems: "center" } : { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 8 };
 
 /**
  * An assistant that builds native interfaces in its replies. The replies are
@@ -76,6 +80,8 @@ export function Chat() {
   const pane = signal({ width: 0, height: 0 });
   const composer = signal(terminal ? 4 * TERMINAL_ROW : 92);
   const lead = signal(0);
+  /** The command list is open: it covers the suggestions, so they step aside. */
+  const choosing = signal(false);
   const ideas = signal(0);
   /** Room for the composer in the middle, with its suggestions under it. */
   const roomy = () => !terminal && pane().width >= 560 && pane().height >= 460;
@@ -170,9 +176,21 @@ export function Chat() {
       <If when={!(slim() && keyboardFrame().height > 0)}>
         <View
           onLayout={(e) => ideas.set(e.bounds.size.height)}
-          style={{ position: "absolute", left: 0, right: 0, bottom: roomy() ? undefined : composer(), top: roomy() ? top() + lead() + composer() : undefined, flexDirection: terminal ? "column" : "row", flexWrap: "wrap", justifyContent: "center", alignItems: terminal ? "center" : undefined, gap: terminal ? 0 : 8, paddingHorizontal: gutter(), paddingBottom: terminal ? TERMINAL_ROW : 14, opacity: words, pointerEvents: empty() ? "auto" : "none" }}
+          style={{ position: "absolute", left: 0, right: 0, bottom: roomy() ? undefined : composer(), top: roomy() ? top() + lead() + composer() : undefined, alignItems: "center", paddingHorizontal: gutter(), paddingBottom: terminal ? TERMINAL_ROW : 14, opacity: words, pointerEvents: empty() && !choosing() ? "auto" : "none" }}
         >
-          <Each of={IDEAS}>{(text) => <Suggestion label={text()} onPress={() => store.say(untracked(current), text())} />}</Each>
+          <View
+            accessibilityElementsHidden={choosing()}
+            importantForAccessibility={choosing() ? "no-hide-descendants" : "auto"}
+            style={{ ...ROW, maxWidth: COLUMN, opacity: choosing() ? 0 : 1, transitionProperty: "opacity", transitionDuration: reduceMotion() ? 0 : 120 }}
+          >
+            <Each of={IDEAS}>
+              {(pair) => (
+                <View style={{ ...ROW, maxWidth: "100%" }}>
+                  <Each of={pair()}>{(text) => <Suggestion label={text()} disabled={choosing()} onPress={() => store.say(untracked(current), text())} />}</Each>
+                </View>
+              )}
+            </Each>
+          </View>
         </View>
       </If>
     </>
@@ -303,8 +321,8 @@ export function Chat() {
           onLayout={(e) => composer.set(e.bounds.size.height)}
           style={{ position: "absolute", left: 0, right: 0, bottom: raised(), paddingHorizontal: gutter(), paddingBottom: bottom(), opacity: pane().height > 0 ? 1 : 0, pointerEvents: "box-none" }}
         >
-          <View style={{ width: "100%", maxWidth: 680, alignSelf: "center" }}>
-            <Composer store={store} slim={slim()} below={empty() && roomy()} room={empty() && roomy() ? raised() : pane().height - composer() - (sidebar() ? 0 : BAR)} onCaret={(at) => empty() && mascot?.caret(at)} />
+          <View style={{ width: "100%", maxWidth: COLUMN, alignSelf: "center" }}>
+            <Composer store={store} slim={slim()} below={empty() && roomy()} room={empty() && roomy() ? raised() : pane().height - composer() - (sidebar() ? 0 : BAR)} onList={(open) => choosing.set(open)} onCaret={(at) => empty() && mascot?.caret(at)} />
           </View>
         </View>
         <If when={!sidebar()}>{bar}</If>

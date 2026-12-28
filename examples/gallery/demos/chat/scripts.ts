@@ -139,7 +139,7 @@ export const scenarios: Scenario[] = [
     id: "plot",
     command: "plot",
     note: "A chart that answers the pointer",
-    prompt: "Plot a week of focus time",
+    prompt: "Plot my focus time",
     title: "A week of focus",
     beats: [{ show: "plot" }, { say: plot }],
   },
@@ -233,7 +233,7 @@ export const followUps: Record<Feature, { prompt: string; plan: string; done: st
 export const FEATURES = Object.keys(followUps) as Feature[];
 
 const known = `- **Build me a focus timer**, then change it
-- **Plot a week of focus time**
+- **Plot my focus time**
 - **Why is an NSH list fast?**
 - **What is in this photo?**
 

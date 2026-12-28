@@ -23,7 +23,7 @@ const models: { value: Model; label: string; note: string }[] = [
 const sizeOf = (bytes: number) => (bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
 
 /** `below`: the command list opens under the box, where the empty state has its room. */
-export function Composer(props: { store: Store; slim: boolean; below: boolean; /** The height there is for the command list. */ room: number; /** Where the text being written has its caret; `null` with no text. */ onCaret: (at: Point | null) => void }) {
+export function Composer(props: { store: Store; slim: boolean; below: boolean; /** The height there is for the command list. */ room: number; /** The command list opens or closes. */ onList: (open: boolean) => void; /** Where the text being written has its caret; `null` with no text. */ onCaret: (at: Point | null) => void }) {
   const { store } = props;
   const c = store.current;
   const run = () => c().run();
@@ -41,6 +41,7 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
     return scenarios.filter((s) => s.command.startsWith(typed));
   });
   const listing = () => commands().length > 0 && !dismissed();
+  effect(() => props.onList(listing()));
   const at = signal(0);
   /** All of them where they fit; else a half one at the end says there are more. */
   const listed = () => {

@@ -49,7 +49,7 @@ export function FocusPlot(props: { card: PlotCard }) {
         <Grid y={[0]} style={plotBaseline()} />
         <If when={bars()} else={
           <>
-            <Area backgroundStyle={plotWash(chart.s1)} hoverDotClass="hidden" />
+            <Area curve="linear" backgroundStyle={plotWash(chart.s1)} hoverDotClass="hidden" />
             <Line curve="linear" style={{ stroke: chart.s1, strokeWidth: 2 }} hoverDotStyle={plotHoverDot(chart.s1)} />
           </>
         }>

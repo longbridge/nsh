@@ -414,6 +414,57 @@ test("a search shows its pages one by one, and each opens", async () => {
   expect(app.count("role:link")).toBe(4);
 });
 
+/** Has the reply written again; the clock stands still so its start can be seen. */
+const again = async (app: App) => {
+  app.clock!.pause();
+  await app.press("label:Regenerate");
+  expect(app.shows("label:Reply status")).toBe(true);
+};
+
+test("a reply written again keeps its card, the card's state and its sources", async () => {
+  const app = await start(desktop);
+  await play(app, "plot");
+  await app.press("text:Last week");
+  await app.press("label:Good reply");
+  await again(app);
+  expect(app.shows("text:5 h 25 min")).toBe(true);
+  await app.clock!.runFor(20_000);
+  app.clock!.resume();
+  expect(app.shows("label:Reply status")).toBe(false);
+  expect(app.count("text:Focus time")).toBe(1);
+  expect(app.shows("text:5 h 25 min")).toBe(true);
+  expect(app.accessibility("role:tab[Last week]")?.selected).toBe(true);
+  expect(says(app, "The numbers are made up")).toBe(true);
+
+  await app.press("label:New chat");
+  await play(app, "docs");
+  await app.press("label:Source 4: Animation");
+  await again(app);
+  await app.clock!.runFor(20_000);
+  expect(app.shows("label:Reply status")).toBe(false);
+  expect(app.count("text:NSH documentation")).toBe(1);
+  expect(app.count("role:link")).toBe(4);
+  expect(app.shows("role:button[Open the page]")).toBe(true);
+  expect(app.shows("text:Read the pages")).toBe(true);
+});
+
+test("the suggestions stay in the composer's width, two and two where they do not fit, and make way for the commands", async () => {
+  const labels = ["Build me a focus timer", "What is in this photo?", "Plot my focus time", "Why is an NSH list fast?"];
+  for (const width of [1440, 1100, 800]) {
+    const app = await start({ ...desktop, width } as never);
+    const at = labels.map((l) => app.layout(`label:${l}`)!);
+    // Where a line holds them all depends on the font; none is ever alone on one.
+    for (const { y } of at) expect(at.filter((b) => b.y === y).length % 2).toBe(0);
+    expect(Math.max(...at.map((b) => b.x + b.width)) - Math.min(...at.map((b) => b.x))).toBeLessThan(681);
+    await app.type("id:composer", "/");
+    await app.clock!.runFor(200);
+    expect(app.shows("role:button[Plot my focus time]")).toBe(false);
+    await app.clear("id:composer");
+    await app.clock!.runFor(200);
+    expect(app.shows("role:button[Plot my focus time]")).toBe(true);
+  }
+});
+
 test("what the photo shows is told part by part", async () => {
   const app = await start(desktop);
   await app.press("label:What is in this photo?");
