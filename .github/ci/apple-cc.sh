@@ -1,10 +1,19 @@
 #!/bin/sh
-# The C compiler of a clippy run for an Apple target on Linux (ios.yml), where
-# there is no Apple SDK. Clippy links nothing, so the dependencies' C code need
-# not be compiled: this only answers the preprocessor calls (`cc` asks which
-# compiler this is, quickjs-jit-sys reads QuickJS's tables), with the host's
-# clang and without the flags only Apple's targets take.
-case " $* " in *" -E "*) ;; *) exit 0 ;; esac
+# The C compiler and `ar` of a clippy run for an Apple target on Linux
+# (ios.yml), where there is no Apple SDK. Clippy links nothing, so C code is
+# not compiled: rustc only wants the archives to exist, and they are empty.
+# The preprocessor calls (`cc` asks which compiler this is, quickjs-jit-sys
+# reads QuickJS's tables) get the host's clang, without the flags only Apple's
+# targets take.
+case " $* " in
+  *" -E "*) ;;
+  *)
+    for arg; do
+      case $arg in *.a) printf '!<arch>\n' > "$arg" ;; esac
+    done
+    exit 0
+    ;;
+esac
 n=$#
 while [ "$n" -gt 0 ]; do
   arg=$1

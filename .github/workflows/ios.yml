@@ -5,10 +5,11 @@ name: iOS
 # the desktops), so without this job a compile error in them surfaced only
 # in the release's and nightly's builds. It type-checks, links nothing and
 # runs nothing (the simulator's tests are `nsh test --target ios-simulator`,
-# by hand), so it needs neither a Mac nor Apple's SDK: macOS runners are
-# scarce, and left to the jobs that open windows. Pull requests run it only
-# when they touch what it builds; main runs it every three hours when it
-# moved, which saves the dependencies' cache pull requests restore.
+# by hand), so it needs neither a Mac, whose runners are scarce, nor Apple's
+# SDK; Rust application's macOS check compiles nsh-platform-apple's C for iOS.
+# Pull requests run it only when they touch what it builds; main runs it every
+# three hours when it moved, which saves the dependencies' cache pull requests
+# restore.
 
 on:
   schedule:
@@ -89,8 +90,8 @@ jobs:
       # QuickJS is C (bindgen needs libclang).
       - name: Install clang
         run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev
-      # The dependencies' C code is not compiled, and bindgen reads its
-      # headers with this machine's libc, whose types have the same sizes.
+      # C code is not compiled, and bindgen reads the dependencies' headers
+      # with this machine's libc, whose types have the same sizes.
       # `cc` asks `xcrun` for the SDK unless SDKROOT names a directory.
       - name: Stand in for Apple's compiler and SDK
         run: |
@@ -98,7 +99,7 @@ jobs:
           {
             echo "CC_aarch64_apple_ios=$GITHUB_WORKSPACE/.github/ci/apple-cc.sh"
             echo "CXX_aarch64_apple_ios=$GITHUB_WORKSPACE/.github/ci/apple-cc.sh"
-            echo "AR_aarch64_apple_ios=true"
+            echo "AR_aarch64_apple_ios=$GITHUB_WORKSPACE/.github/ci/apple-cc.sh"
             echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=--target=aarch64-unknown-linux-gnu"
             echo "SDKROOT=$RUNNER_TEMP/no-sdk"
           } >> "$GITHUB_ENV"
