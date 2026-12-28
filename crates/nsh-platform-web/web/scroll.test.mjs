@@ -255,6 +255,9 @@ class Node {
   get firstElementChild() {
     return this.children[0] ?? null;
   }
+  get lastElementChild() {
+    return this.children.at(-1) ?? null;
+  }
   contains(node) {
     for (let n = node; n; n = n.parentNode) if (n === this) return true;
     return false;
@@ -293,6 +296,12 @@ class Node {
     if (!this.parentNode) return;
     this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
     this.parentNode = null;
+  }
+  appendChild(child) {
+    this.append(child);
+  }
+  replaceChild(node, child) {
+    child.replaceWith(node);
   }
   replaceWith(other) {
     this.parentNode.insertBefore(other, this);

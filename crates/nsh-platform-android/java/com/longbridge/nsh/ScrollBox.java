@@ -85,6 +85,8 @@ final class ScrollBox extends FrameLayout implements Node {
     boolean jsBlocked;
     /** The pan of a view inside activated (`panActivation`): it keeps the touches. */
     boolean gateBlocked;
+    /** An edge pan around it (`panActivation`) has not decided on the drag: it does not start to scroll yet. */
+    boolean gateWaits;
     private float snapInterval, deceleration;
     private float[] snapOffsets = new float[0];
     private int snapAlignment; // 0 start, 1 center, 2 end
@@ -731,6 +733,16 @@ final class ScrollBox extends FrameLayout implements Node {
         return this.downTime == downTime;
     }
 
+    /** Whether this view moves its content along that axis: a zooming one along both. */
+    boolean scrollsAlong(boolean horizontal) {
+        return zooms || this.horizontal == horizontal;
+    }
+
+    /** Whether {@code e} is a move this view leaves alone until an edge pan around it decides ({@link #gateWaits}). */
+    private boolean waits(MotionEvent e) {
+        return gateWaits && e.getActionMasked() == MotionEvent.ACTION_MOVE;
+    }
+
     /** Whether a drag by ({@code dx}, {@code dy}) px along this view's axis has content to move. */
     boolean scrolls(float dx, float dy) {
         if (scroller == null || !enabled) return false;
@@ -882,7 +894,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public boolean onInterceptTouchEvent(MotionEvent e) {
-            boolean intercept = enabled && !jsBlocked && !gateBlocked && super.onInterceptTouchEvent(e);
+            boolean intercept = enabled && !jsBlocked && !gateBlocked && !waits(e) && super.onInterceptTouchEvent(e);
             if (sheet != null && intercept) sheetScrollStarted = true;
             return intercept;
         }
@@ -891,6 +903,7 @@ final class ScrollBox extends FrameLayout implements Node {
         @Override
         public boolean onTouchEvent(MotionEvent e) {
             if (!enabled || jsBlocked || gateBlocked) return false;
+            if (waits(e)) return true;
             // When the scroll itself took DOWN, Android skips interception on MOVE. Start its
             // drag past slop before pre-scroll can consume a whole delta on the sheet's behalf.
             if (sheet != null && owning && !sheetScrollStarted && e.getActionMasked() == MotionEvent.ACTION_MOVE) {
@@ -1071,13 +1084,14 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public boolean onInterceptTouchEvent(MotionEvent e) {
-            return enabled && !jsBlocked && !gateBlocked && super.onInterceptTouchEvent(e);
+            return enabled && !jsBlocked && !gateBlocked && !waits(e) && super.onInterceptTouchEvent(e);
         }
 
         @SuppressLint("ClickableViewAccessibility")
         @Override
         public boolean onTouchEvent(MotionEvent e) {
             if (!enabled || jsBlocked || gateBlocked) return false;
+            if (waits(e)) return true;
             boolean up = beforeTouch(e);
             boolean handled = super.onTouchEvent(e);
             if (up) released();
@@ -1218,6 +1232,9 @@ final class ScrollBox extends FrameLayout implements Node {
                 float dx = e.getX() - claimX, dy = e.getY() - claimY;
                 int slop = ViewConfiguration.get(scroller.getContext()).getScaledTouchSlop();
                 if (Math.abs(dx) <= slop && Math.abs(dy) <= slop) break;
+                // While an edge pan decides, only a drag across the axis goes on, to a view around (a list) that takes it.
+                boolean alongAxis = horizontal ? Math.abs(dx) >= Math.abs(dy) : Math.abs(dy) >= Math.abs(dx);
+                if (gateWaits && (alongAxis || childClaimed || !aroundTakes(dx, dy))) break;
                 claiming = false;
                 // An inner scroll view claimed this touch on its down: it decides, and ending the touch
                 // here would cancel it under the finger (a horizontal pager in a vertical list).
@@ -1262,6 +1279,24 @@ final class ScrollBox extends FrameLayout implements Node {
                 break;
         }
         return false;
+    }
+
+    /**
+     * The pan of a view around took the drag this view still claims ({@link #claim}): the views around may intercept
+     * it again, so that pan can start. Not when a view inside asked for the touch itself.
+     */
+    void letGo() {
+        if (scroller instanceof ZScroll) ((ZScroll) scroller).letGo();
+        if (claiming && !childClaimed) scroller.getParent().requestDisallowInterceptTouchEvent(false);
+    }
+
+    /**
+     * An edge pan has the drag this view waited for ({@link #gateWaits}). It hears no more of the touch, so content
+     * the finger caught gliding goes to where it rests now: a page, the end it had passed.
+     */
+    void comeToRest() {
+        if (scroller instanceof ZScroll) ((ZScroll) scroller).comeToRest();
+        else if (momentum && snaps()) snap(0);
     }
 
     /**
@@ -2119,6 +2154,24 @@ final class ScrollBox extends FrameLayout implements Node {
             return n > 0 ? sum / n : 0;
         }
 
+        /** See {@link ScrollBox#letGo}. */
+        private void letGo() {
+            if (deciding && !panning && !childClaimed) getParent().requestDisallowInterceptTouchEvent(false);
+        }
+
+        @Override
+        public void requestDisallowInterceptTouchEvent(boolean disallow) {
+            childClaimed = disallow;
+            super.requestDisallowInterceptTouchEvent(disallow);
+        }
+
+        /** See {@link ScrollBox#comeToRest}. */
+        private void comeToRest() {
+            panning = false;
+            if (scale > maxZoom || scale < minZoom) zoomBack();
+            else if (glide.springBack(getScrollX(), getScrollY(), 0, maxX(), 0, maxY())) postInvalidateOnAnimation();
+        }
+
         private void startPan() {
             panning = true;
             getParent().requestDisallowInterceptTouchEvent(true);
@@ -2136,7 +2189,7 @@ final class ScrollBox extends FrameLayout implements Node {
                     boolean gliding = !glide.isFinished();
                     stop();
                     panning = gliding;
-                    yielding = false;
+                    yielding = childClaimed = false;
                     downX = lastX = fx;
                     downY = lastY = fy;
                     // A scroll view around (a pager) intercepts at the same slop, before this view sees the move.
@@ -2150,6 +2203,12 @@ final class ScrollBox extends FrameLayout implements Node {
                     if (pinch && e.getPointerCount() > 1) startPan();
                     break;
                 case MotionEvent.ACTION_MOVE: {
+                    if (waits(e)) {
+                        // Content caught gliding goes on from here, without a jump.
+                        lastX = fx;
+                        lastY = fy;
+                        break;
+                    }
                     if (!panning) {
                         float dx = fx - downX, dy = fy - downY;
                         if (deciding && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
@@ -2314,7 +2373,8 @@ final class ScrollBox extends FrameLayout implements Node {
     // --- Pull to refresh -------------------------------------------------
 
     private boolean canPull() {
-        return !horizontal && !zooms && (events & (1L << Native.REFRESH)) != 0 && scroller.getScrollY() == 0;
+        return !gateBlocked && !gateWaits && !horizontal && !zooms && (events & (1L << Native.REFRESH)) != 0
+                && scroller.getScrollY() == 0;
     }
 
     /** Whether this view starts its pull on the next downward move once a view inside lets it intercept the touch. */

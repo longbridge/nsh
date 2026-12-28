@@ -1216,6 +1216,12 @@ struct TopChange {
 /// animation, UIKit puts the bar at its place at once; it slides in here
 /// along the transition, from the side the page comes in from, as UIKit's
 /// own does.
+///
+/// What slides is the bar's content, not the bar: UIKit works out the bar's
+/// layout margins from where the bar is. When a large title makes the bar
+/// taller while it is moved off its place, a bar past the trailing edge gets
+/// no leading margin, and keeps none once it is back: the title stayed at the
+/// very edge of the screen.
 pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
     if !nav.isNavigationBarHidden() {
         return false;
@@ -1250,11 +1256,11 @@ pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
     let dx = if push != rtl { width } else { -width };
     let rest = CATransform3D::new_translation(0.0, 0.0, 0.0);
     bar.layer()
-        .setTransform(CATransform3D::new_translation(dx, 0.0, 0.0));
+        .setSublayerTransform(CATransform3D::new_translation(dx, 0.0, 0.0));
     let sliding = bar.clone();
     let along = RcBlock::new(
         move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-            sliding.layer().setTransform(rest);
+            sliding.layer().setSublayerTransform(rest);
         },
     );
     // A cancelled transition runs the slide back; the page that stays then
@@ -1262,11 +1268,11 @@ pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
     let settling = bar.clone();
     let done = RcBlock::new(
         move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-            settling.layer().setTransform(rest);
+            settling.layer().setSublayerTransform(rest);
         },
     );
     if !coordinator.animateAlongsideTransition_completion(Some(&along), Some(&done)) {
-        bar.layer().setTransform(rest);
+        bar.layer().setSublayerTransform(rest);
     }
     true
 }

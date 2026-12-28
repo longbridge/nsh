@@ -57,7 +57,9 @@ use windows::Win32::UI::{
         GetFocus, GetKeyState, GetKeyboardLayout, GetKeyboardState, HKL, MAPVK_VK_TO_CHAR,
         MapVirtualKeyExW, SetFocus, ToUnicodeEx, VK_NUMLOCK,
     },
-    WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN},
+    WindowsAndMessaging::{
+        IsChild, MSG, PM_NOREMOVE, PeekMessageW, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN,
+    },
 };
 
 mod child_focus;
@@ -980,15 +982,19 @@ fn focus_stop(
 
 /// Gives the window showing `view` the keyboard focus, so the next
 /// `WM_KEY*` message comes to it rather than to a child a page took it
-/// from.
+/// from. A background app only takes it back from such a child: `SetFocus`
+/// on a window that is not active would activate it, in front of the app the
+/// user types in ([`crate::window::run_in_background`]).
 fn take_keyboard(surface: &Surface, view: &NshView) {
     let hwnd = crate::app_window::hwnd_showing(surface, view);
     if hwnd.is_invalid() {
         return;
     }
+    let background = crate::window::in_background();
     // SAFETY: plain calls on a window of this thread.
     unsafe {
-        if GetFocus() != hwnd {
+        let focus = GetFocus();
+        if focus != hwnd && (!background || IsChild(hwnd, focus).as_bool()) {
             let _ = SetFocus(Some(hwnd));
         }
     }
@@ -3753,6 +3759,74 @@ mod tests {
         // Removed: the focus goes with the view.
         apply(&surface, &[MountItem::Delete { id: 4 }]);
         assert!(focused_in(&surface, ROOT_ID).is_none());
+    }
+
+    /// `SetFocus` on a window that is not active activates it: a control
+    /// focused in an app that runs in the background (`nsh test`'s) took the
+    /// keyboard from the app the user types in (#8572).
+    #[test]
+    fn a_background_control_takes_the_focus_without_activating_its_window() {
+        use windows::{
+            Win32::{
+                Foundation::HWND,
+                UI::{
+                    Input::KeyboardAndMouse::GetActiveWindow,
+                    WindowsAndMessaging::{
+                        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD,
+                    },
+                },
+            },
+            core::w,
+        };
+        // On a thread of its own: running in the background is the thread's.
+        std::thread::spawn(|| {
+            crate::window::run_in_background();
+            let app = crate::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            let first = focusable(surface, 2);
+            let second = focusable(surface, 4);
+            // SAFETY: plain queries.
+            let keyboard = || unsafe { (GetFocus(), GetActiveWindow()) };
+            let none = (HWND::default(), HWND::default());
+            assert_eq!(keyboard(), none);
+            assert!(focus_control(surface, &first));
+            assert_eq!(focused_in(surface, ROOT_ID).as_ref(), Some(&first));
+            assert_eq!(keyboard(), none, "focus()");
+            assert!(crate::input::tab(surface, &key(0x09)));
+            assert_eq!(focused_in(surface, ROOT_ID).as_ref(), Some(&second));
+            assert_eq!(keyboard(), none, "Tab");
+            // The window still takes the keys back from a child of it, as a
+            // web view's page.
+            // SAFETY: a temporary child window on this thread.
+            let child = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD,
+                    0,
+                    0,
+                    40,
+                    20,
+                    Some(app.hwnd()),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            // SAFETY: plain calls on this thread's windows.
+            unsafe {
+                let _ = SetFocus(Some(child));
+                assert_eq!(GetFocus(), child);
+                assert!(focus_control(surface, &first));
+                assert_eq!(GetFocus(), app.hwnd());
+                let _ = DestroyWindow(child);
+                let _ = DestroyWindow(app.hwnd());
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     /// An `Input` view `id` under `parent` with a non-empty frame and `config`.

@@ -3221,6 +3221,68 @@ fn each_root_view_has_its_own_overlay_area_and_presses_beyond_it() {
     assert_eq!(beyond(&batch), Some(false));
 }
 
+/// A horizontal scroll view laid out right to left tells the platforms to
+/// read its content from the right, and again as its direction or its axis
+/// changes. A list does not: its cells' frames count from its start.
+#[test]
+fn a_right_to_left_scroll_view_is_read_from_the_right() {
+    let read = |c: &mut Core<FakeEngine>, id: NodeId| {
+        c.commit().and_then(|batch| {
+            batch.items.iter().rev().find_map(|i| match i {
+                MountItem::ViewProps { id: i, props } if *i == id => Some(props.right_to_left),
+                _ => None,
+            })
+        })
+    };
+    let create = |id, tag, parent, direction: &'static str| {
+        let mut ops = vec![
+            Op::Create { id, tag },
+            Op::SetProp {
+                id,
+                prop: Prop::Horizontal(true),
+            },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ];
+        if !direction.is_empty() {
+            ops.push(style_op(
+                id,
+                &[("direction", StyleValue::Str(direction.into()))],
+            ));
+        }
+        ops
+    };
+    let mut c = core();
+    apply(&mut c, create(2, Tag::Scroll, ROOT_ID, "rtl"));
+    assert_eq!(read(&mut c, 2), Some(true));
+    apply(&mut c, create(3, Tag::Scroll, ROOT_ID, ""));
+    assert_eq!(read(&mut c, 3), None);
+    apply(&mut c, create(4, Tag::List, ROOT_ID, "rtl"));
+    assert_ne!(read(&mut c, 4), Some(true));
+    // The direction can be a parent's.
+    apply(&mut c, create(5, Tag::View, ROOT_ID, "rtl"));
+    apply(&mut c, create(6, Tag::Scroll, 5, ""));
+    assert_eq!(read(&mut c, 6), Some(true));
+    let direct = |to: &'static str| vec![style_op(2, &[("direction", StyleValue::Str(to.into()))])];
+    apply(&mut c, direct("ltr"));
+    assert_eq!(read(&mut c, 2), Some(false));
+    apply(&mut c, direct("rtl"));
+    assert_eq!(read(&mut c, 2), Some(true));
+    let horizontal = |on| {
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(on),
+        }]
+    };
+    apply(&mut c, horizontal(false));
+    assert_eq!(read(&mut c, 2), Some(false));
+    apply(&mut c, horizontal(true));
+    assert_eq!(read(&mut c, 2), Some(true));
+}
+
 /// A list in its parent's viewport is a plain view: its props tell the
 /// platforms to read its recycled cells in screen order, along its axis.
 /// A list of its own is a scroll view, read so already.

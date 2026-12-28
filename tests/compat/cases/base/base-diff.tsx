@@ -43,7 +43,17 @@ const ADDED = `--- a/notes.txt
 @@ -41,0 +42 @@
 +${LONG}
 `;
-const FILES = `diff --git a/a.ts b/a.ts
+const FILES = `From 1234 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Update two files
+
+An earlier version changed this line:
+--- before
++++ after
+@@ -1 +1 @@
+-old
++example
+---
+diff --git a/a.ts b/a.ts
 --- a/a.ts
 +++ b/a.ts
 @@ -1,2 +1,2 @@

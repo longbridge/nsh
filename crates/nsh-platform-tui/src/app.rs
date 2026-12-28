@@ -2015,6 +2015,13 @@ impl AppView {
             {
                 self.surface.wake.notify();
             }
+            if let Some(engine) = &self.surface.engine {
+                for id in std::mem::take(&mut self.tree.state_reports) {
+                    if let Some(view) = self.tree.get(id) {
+                        engine.control().set_states(id, view.states);
+                    }
+                }
+            }
             if let Some(engine) = &self.surface.engine
                 && self
                     .keyboard

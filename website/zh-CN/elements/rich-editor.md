@@ -220,6 +220,8 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 
 粗体、斜体和删除线可以从软换行处开始或结束。例如，取消同一段落中第二行的加粗后，RichEditor 会把结束标记 `**` 写在软换行之前。重新导入后，第一行仍是粗体。
 
+选中的标点也会保留粗体、斜体和删除线。例如，在 `点击“保存”继续` 中加粗 `“保存”`，导出 Markdown 再导入后，“保存”这两个字和两侧的引号仍是粗体，前后的文字保持原样。
+
 导入 `[https://example.org](/guide "Guide")` 时，链接显示 `https://example.org`，跳转地址是 `/guide`，标题是 `Guide`。
 链接文字或图片替代文字中的网址（例如 `https://example.org/file_name`）在导出 Markdown 再导入后保持原样。
 引用式链接和图片可以使用文档中任意位置的定义。导出 Markdown 时，目标地址和可选标题会写在链接或图片旁边。
@@ -260,7 +262,7 @@ RichEditor 会将链接文字、图片替代文字、地址和标题中的回车
 | `wrapInList(name, attrs?)` | 用列表包裹选中的块 |
 | `splitListItem(name)` / `sinkListItem(name)` / `liftListItem(name)` | 拆分、缩进或减少缩进列表项 |
 | `undo()` / `redo()` | 撤销或重做修改（需要 `history()`） |
-| `selectAll()`、`setTextSelection(anchor, head?)`、`setNodeSelection(pos)` | 选择 |
+| `selectAll()`、`setTextSelection(anchor, head?)`、`setNodeSelection(pos)` | 选择。`setTextSelection` 的两端超出文档时，取文字的开头或末尾 |
 | `insertText(text)`、`insertContent(content, format?)` | 在选区处插入文字或内容 |
 | `setNodeAttribute(pos, attr, value)` | 设置某位置节点的属性，作为一次可撤销的修改 |
 | `command(name)` | 按名称取无参数的命令：`"splitBlock"`、`"joinBackward"`、`"exitCode"`、`"newlineInCode"`、`"selectParentNode"`…… |

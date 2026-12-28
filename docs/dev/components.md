@@ -354,7 +354,7 @@ design and its reasons: `reactive-components.md`.
   | `pixelRatio()`, `Math.round(x * pixelRatio()) / pixelRatio()`, `platform.os` / `version` / `idiom` / `desktop` / `catalyst` | `pixel_ratio()`, `round_to_nearest_pixel(v)`, `os()`, `os_version()`, `idiom()`, `is_desktop()`, `is_catalyst()` |
   | `Intl.NumberFormat()`, `toLocaleString()` (the user's locale) | `locale()` (a `Locale`: `de-DE`; reading subscribes), formatted with a Rust crate: `Intl` and the locale-aware `toLocale*String`s are JS globals of TS apps |
   | `requestAnimationFrame(cb)`, `cancelAnimationFrame` | `request_animation_frame(\|at\| ..)` returns a `Spawned`; in a task `next_frame().await` (an `Instant`), once per frame in a loop |
-  | a view's `direction` style | `.direction(LayoutDirection::Rtl)` (`Styled`); the surface's direction follows the user's language |
+  | a view's `direction` style | `.direction(LayoutDirection::Rtl)` (`Styled`); the surface's direction follows the language the app shows |
   | `import logo from "./logo@2x.png"`, `import font from "./a.ttf"` | `const LOGO: ImageAsset = asset!("logo@2x.png");` (`image(LOGO)` lays out at its natural size), `const A: FontAsset = asset!("a.ttf");` (`.font_family(A.family)`), with `registry.assets(assets!())` (below) |
   | `Image.getSize(src)`, `Image.prefetch(src)` | `image_size(src)` / `prefetch_image(src)`: answers to await in a task |
   | `Clipboard.writeText(text)`, `Clipboard.write({ text, html })`, `await Clipboard.readText()` / `hasText()`, `writeImage(src)`, `readImage()` / `hasImage()`, `readFiles()` (`nsh`'s `Clipboard`) | `set_clipboard_text(text)`, `set_clipboard_item(item)` (a `ClipboardItem`: one item as a plain object of its formats, `text` and `html`, named as GPUI's and the DOM's), `clipboard_text()` / `clipboard_has_text()`, `set_clipboard_image(uri)`, `clipboard_image()` (an `Option<ClipboardImage>`) / `clipboard_has_image()`, `clipboard_files()`: answers to await in a task (the app's `capabilities.clipboard` applies as for JS) |
@@ -648,10 +648,11 @@ The engine hands the core what views may read (`element::Environment`: window, s
 font scale, reduced motion, screen reader, direction, pixel ratio, OS, its version, idiom, locale). The core keeps
 each part in a signal of the surface (`element/ambient.rs`), as it does the theme, the globals and each screen's or modal's
 insets: `window()` and the like read them, so a binding that read a part runs again when it changes and nothing else
-does. The surface's direction follows the user's language: its root's (`Prop::LayoutDirection`, which JS sets from
-the language), else the platform's; in a Rust app the core sets the root's direction from the language from the start
-and again when it changes. A view's `direction` style sets its subtree's, and each node's resolved direction is what
-layout, text and overlay placement read.
+does. The surface's direction follows the language the app shows: the one it picked (`set_locale`), else the one of the
+user's that its translations have (`Core::lays_out_rtl`, which the engine asks before it hands the environment on, and
+again once new translations change the answer). It is the root's (`Prop::LayoutDirection`): JS sets it from the
+environment, and in a Rust app the core does. A view's `direction` style sets its subtree's, and each node's resolved
+direction is what layout, text and overlay placement read.
 
 ## In a terminal
 
@@ -1259,6 +1260,16 @@ counts it as one place per row among the level's items, made or not, so its keys
 made yet is scrolled to and focused once the list has made it, and a disabled row is passed over as an item is. A
 `list` of the app's own in a menu is no such list: its rows are made under the app's view, out of the menu's
 reach (`crates/nsh-base/tests/base/menu_list.rs`).
+
+In a sheet, a list's row can be a `Submenu`, whose items take the place of the list. They cannot stay in the row: the
+list hides with its level (`display: none`, so it keeps its window, its cells and its place), and a row is held to a
+list with a height of its own. So the `Submenu` in the list is only the row's trigger. Opened (a press, the app's
+`open`), it has the sheet place the row a second time after its items (`menu.rs`' `Lifted`), in the context the row has
+in its cell. The `Submenu` made there is the whole submenu: it asks to open as it comes, reports, and takes the row
+away as it closes. A `Renderer` keeps what it made by key, so both placements share what `render_item` itself made (a
+signal, the app's `open`); a component in the row is made for each, so its state starts again at each opening, as when
+the list reuses its cell. A row that goes from the list takes its submenu with it, and the sheet returns to the items
+around it (`crates/nsh-base/tests/base/menu_list_submenu.rs`).
 
 **Platform material.** `popupMacos` / `popupWindows` (`Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`,
 `Combobox`, `DatePicker`) are a view's `macos={{…}}` / `windows={{…}}` for the popup view the base builds
