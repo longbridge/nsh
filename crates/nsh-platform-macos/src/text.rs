@@ -1171,8 +1171,9 @@ impl Prepared {
     /// Typesets the text in a box `width` wide and [`MEASURE_HEIGHT`] tall,
     /// and its size, read from that frame's lines: its widest line without trailing
     /// white space (a paragraph's first line with its indent), and down to
-    /// the last line's descent, keeping fractional points. `None` when
-    /// the box does not hold all of the text.
+    /// the last line's descent, rounded up to a whole point unless the
+    /// lines have a fixed height. `None` when the box does not hold all of
+    /// the text.
     fn frame_size(&self, width: CGFloat) -> Option<(CFRetained<CTFrame>, CGSize)> {
         // CoreText suggests sizes in a box at most 1e7 wide: a line ending
         // in U+2028 measures as wide as that box.
@@ -1222,7 +1223,7 @@ impl Prepared {
             let height = if self.fixed_height() {
                 count as CGFloat * self.line_height
             } else {
-                MEASURE_HEIGHT - origin.y + descent
+                (MEASURE_HEIGHT - origin.y + descent).ceil()
             };
             let widest = self.breaking_width(&lines, widest, width.min(MEASURE_WIDTH));
             Some((frame, CGSize::new(widest, height)))
@@ -1233,13 +1234,26 @@ impl Prepared {
         self.line_height > 0.0 && self.max_line_height <= self.line_height
     }
 
-    /// A cut text with natural lines already has CoreText's rounded
-    /// height. Extra room can make it try to break one more line.
+    /// How much of the text's height its box can lose to snapping. Natural
+    /// lines measure whole points, which snapping keeps.
+    fn snapping(&self) -> CGFloat {
+        if self.fixed_height() { self.pixel } else { 0.0 }
+    }
+
+    /// A box that lost less than a device pixel gets it back, so that it
+    /// holds its last line. Room that completes no line would only make
+    /// CoreText try to break one more.
     fn layout_height(&self, height: CGFloat) -> CGFloat {
-        if height > 0.0
-            && (self.max_lines == 0
-                || (self.fixed_height() && height < self.max_lines as CGFloat * self.line_height))
-        {
+        if height <= 0.0 || !self.fixed_height() {
+            return height;
+        }
+        let mut lines = (height / self.line_height).ceil();
+        if self.max_lines > 0 {
+            lines = lines.min(self.max_lines as CGFloat);
+        }
+        // CoreText lets a line miss 1e-4 points, more than `f32` heights lose.
+        let missing = lines * self.line_height - height;
+        if missing > 1e-4 && missing < self.pixel {
             height + self.pixel
         } else {
             height
@@ -2010,7 +2024,7 @@ impl TextEngine for CoreTextEngine {
                             size.width.0 as CGFloat,
                             size.height.0 as CGFloat,
                             true,
-                            prepared.pixel,
+                            prepared.snapping(),
                         )
                     })
                     .map(|m| m.size)
@@ -2230,7 +2244,7 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     let measured = typesetting
         .measured
         .as_ref()
-        .filter(|m| m.fits(width, height, prepared.flush_left, prepared.pixel))
+        .filter(|m| m.fits(width, height, prepared.flush_left, prepared.snapping()))
         .map(|m| m.frame.clone());
     // A frame this box cannot take is not kept: a text laid out holds its
     // own lines (the taken frame's, shared with it).
@@ -9379,9 +9393,17 @@ mod frame_measure {
     }
 
     #[test]
-    fn a_cut_text_needs_no_extra_pixel_at_its_measured_height() {
+    fn only_a_box_short_of_a_whole_line_gets_an_extra_pixel() {
         let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
-        for (max_lines, line_height) in [(1, 20.0), (2, 20.0), (2, 0.0), (2, 18.75)] {
+        for (max_lines, line_height) in [
+            (0, 20.0),
+            (0, 18.2),
+            (0, 0.0),
+            (1, 20.0),
+            (2, 20.0),
+            (2, 0.0),
+            (2, 18.75),
+        ] {
             let mut text = AttributedText {
                 max_lines,
                 ..Default::default()
@@ -9400,6 +9422,12 @@ mod frame_measure {
             assert_eq!(p.layout_height(height), height);
             if line_height > 0.0 {
                 assert_eq!(p.layout_height(height - 0.25), height + 0.25);
+                // Lines that the box leaves out are not tried either.
+                let one = line_height as CGFloat;
+                assert_eq!(p.layout_height(one), one);
+                assert_eq!(p.layout_height(one + 5.0), one + 5.0);
+                let five = CGFloat::from(line_height * 5.0_f32);
+                assert_eq!(p.layout_height(five), five);
             }
         }
     }
@@ -9747,7 +9775,7 @@ mod frame_measure {
     }
 
     /// Measuring from a frame's lines gives CoreText's suggested size
-    /// before its height is rounded up to whole points,
+    /// (fixed line heights before CoreText rounds them up to whole points),
     /// and laying the text out in a box that frame holds reuses it with
     /// the same lines in the same places as typesetting it again.
     #[test]
@@ -9833,8 +9861,13 @@ mod frame_measure {
                                         let want = suggested(&p, width);
                                         assert!(
                                             (measured.width.0 - want.width.0).abs() < 0.01
-                                                && (-0.001..1.0)
-                                                    .contains(&(want.height.0 - measured.height.0)),
+                                                && if p.fixed_height() {
+                                                    (-0.001..1.0).contains(
+                                                        &(want.height.0 - measured.height.0),
+                                                    )
+                                                } else {
+                                                    measured.height == want.height
+                                                },
                                             "{text:?} {t:?} at {width:?}: measured {measured:?} vs {want:?}"
                                         );
                                         let full = width.unwrap_or(measured.width);
@@ -9859,7 +9892,7 @@ mod frame_measure {
                                                         size.width.0 as CGFloat,
                                                         size.height.0 as CGFloat,
                                                         p.flush_left,
-                                                        p.pixel,
+                                                        p.snapping(),
                                                     )
                                                 })
                                                 as usize;
