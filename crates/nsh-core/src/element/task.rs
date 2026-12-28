@@ -10,7 +10,7 @@
 //! under.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     future::Future,
     pin::Pin,
@@ -73,6 +73,14 @@ pub(crate) enum Action {
         takes: bool,
     },
     Command(NodeId, Command),
+    /// A listener a ref adds to its element's node, or takes off it
+    /// ([`super::ElementRef::listen_mouse_move`]).
+    Listen {
+        id: NodeId,
+        kind: crate::EventKind,
+        listener: super::Listener<crate::EventPayload>,
+        on: bool,
+    },
     /// The temporary file of a video's `blob:` or `data:` source is written,
     /// or could not be.
     #[cfg(not(target_arch = "wasm32"))]
@@ -581,7 +589,7 @@ pub(crate) struct Executor {
     inner: RefCell<Inner>,
     ready: Arc<Ready>,
     /// The task being polled.
-    current: std::cell::Cell<Option<u64>>,
+    current: Cell<Option<u64>>,
     /// The runtime tasks are polled in the context of.
     runtime: RefCell<TaskRuntime>,
     /// Native animation nodes and animations made so far (their ids are

@@ -157,6 +157,9 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
 - The CLI watches sources with notify and pushes every rebuild over WebSocket (`/ws`, default port 8790, or `--port`) to all
   connected hosts; new clients subscribe before receiving the current state, so no event is missed. Protocol: `crates/nsh-dev/src/protocol.rs`
   (JSON text frames + binary frames).
+- A test step sent after a build was published must reach the host after that build. Build events and steps use
+  separate queues. After taking a step the server checks the build queue again before sending the step, since
+  both messages can arrive between polls of the two queues.
 - Without `--port`, `nsh run` and `nsh dev` take the port their app (its entry) had last, else the first free one from
   8790; `nsh dev --server-only` takes 8790, which embedding apps keep in their code. By default `nsh run` and `nsh dev`
   bind to loopback, and `--target ios`, `android` or `web` and `nsh dev --server-only` bind to every address for other
@@ -1286,6 +1289,8 @@ program that describes them, builds the hosts and runners with them, and does ev
   crate starts from the lock of the nshm it takes by path (`ext/`), on the same conditions; nshm from crates.io or Git
   never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
   the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
+  When nsh's crates come from Git (a nightly) and Cargo cannot resolve the workspace with the copy, it is resolved
+  without it and the command warns (`settle_lock`).
   An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
   running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on

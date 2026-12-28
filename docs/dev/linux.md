@@ -178,7 +178,11 @@ reset discard the pending position, and notifications from a removed controller 
 Dropped `GFile`s whose URI passes `nsh_core::platform::web_link` go to `links`;
 other `GFile`s with absolute local paths (including GVfs FUSE mounts) are delivered as
 file URLs in `uris`, preserving filename escaping, with the drop point in the window's
-coordinates (`pagePosition`, `EventPayload::FileDropAt`). Browser anchor drags that offer
+coordinates (`pagePosition`, `EventPayload::FileDropAt`). GDK's drag events carry no modifier keys,
+so `onFileDragOver` and the drop read the seat keyboard's `modifier-state`, whose notification also tells a
+key change under a resting drag; the watch lasts while the drag is over a view that listens. A Wayland client
+without the keyboard focus is told no keys: the compositor turns those of another app's drag into its action. GDK keeps
+the keys it heard before the focus left, so without the focus the drag reports none. Browser anchor drags that offer
 only `text/x-moz-url` (UTF-16 `url\ntitle`, as Chromium sends on X11 and Wayland) are
 decoded by the registered deserializer and classified through `web_link` into `links`;
 other schemes are dropped. Drags with links send `EventPayload::FileContents` on entry
@@ -240,7 +244,9 @@ bubble back up. What NSH adds:
   are not child visible, and the views under the newest dialog cannot take the focus. Closing or releasing a dialog
   restores the prior keyboard focus inside its window when no other control has taken it and no newer modal remains
   above it; editor and rich-editor caret sinks reject pointer targeting (`can_target == false`) but still regain
-  keyboard focus, while hidden, zero-sized, disabled, dying or detached targets remain unfocused. A batch that hides
+  keyboard focus, while hidden, zero-sized, disabled, dying or detached targets remain unfocused. A web view's page that
+  had the keyboard gets it back itself (`navigation::Restore`), though the web view is no stop by default, unless
+  `focusable={false}` keeps it out. A batch that hides
   or disables a view around the focused one takes the focus from it as it ends (`key_focus::release_hidden_focus`), as
   on macOS and Windows; a text selection keeps its focus in a disabled region and ends in a hidden one. Tab passes by
   a stop, a field and a hosted widget at no size, which is how `display: none` lays them out. A removed view takes

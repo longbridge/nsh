@@ -68,6 +68,14 @@ pub(crate) fn run<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
                 let initialized = gtk::init().is_ok();
                 let _ = ready.send(initialized);
                 if initialized {
+                    // The test input methods in text_input stay registered
+                    // for the process. Even the lowest priority can put one
+                    // ahead of GTK's fallback. Keep GTK's choice before any
+                    // widgets exist. Changing it later resets their contexts.
+                    let im = gtk::IMMulticontext::new().context_id();
+                    gtk::Settings::default()
+                        .expect("GTK settings")
+                        .set_gtk_im_module(Some(&im));
                     for job in queue {
                         job();
                     }

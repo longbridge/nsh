@@ -586,6 +586,11 @@ impl AttachmentAlignments {
             .map(|i| Points(f32::from_bits(self.baselines[i].1)))
     }
 
+    /// The attachments' own baselines, in text order.
+    pub(crate) fn baselines(&self) -> impl Iterator<Item = Points> {
+        self.baselines.iter().map(|b| Points(f32::from_bits(b.1)))
+    }
+
     /// Sets or clears the attachment's own baseline
     /// ([`Self::baseline`]).
     pub fn set_baseline(&mut self, index: u32, baseline: Option<Points>) {
@@ -1039,6 +1044,26 @@ impl AttributedText {
             }
         });
         total
+    }
+
+    /// Whether a copy of `other` gives the same characters
+    /// ([`Self::copied_text`]).
+    pub(crate) fn same_copy(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.selectable == other.selectable
+            && self.copy_texts == other.copy_texts
+            && !self.has_hidden()
+            && !other.has_hidden()
+    }
+
+    /// Whether some run is bold, italic or a link: else
+    /// [`Self::copied_html`] is the plain text, escaped.
+    pub(crate) fn may_format_copy(&self) -> bool {
+        !self.links.is_empty()
+            || self
+                .spans
+                .iter()
+                .any(|s| s.style.font_weight >= 600 || s.style.italic)
     }
 
     /// The characters of the UTF-16 range `range` as an HTML fragment, for

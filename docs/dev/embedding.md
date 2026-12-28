@@ -354,12 +354,14 @@
   view's `environment()` on iOS, `publishEnvironment` in Java), so they reach the engine as a system change would and
   are in the first frame of every app loaded later; the platform's own drawing that reads the environment (alerts)
   follows too. `None` / `nil` / `null` / 0 follows the system's again (its settings are read again). The text
-  size scales what allows font scaling (`Core::set_font_scale`): texts, inputs, the components' labels; lengths, `rem`
-  in classes included, stay as they are. The layout direction stays the system's language's. The app's own language
-  and text size (`setLocale`, `setFontScale`; Rust `set_locale`, `set_font_scale`) win over the host's while the app
-  sets them: the engine keeps them (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them
-  over the environment the platform reports, the host's values already in it, with `HostEnvironment::apply`, so they
-  hold through later reports until the app clears them.
+  size scales what allows font scaling, all of it as much (`HostEnvironment::apply` drops the system's
+  `Environment::font_curve`): texts, inputs, the components' labels; lengths, `rem`
+  in classes included, stay as they are. The host's language does not turn the layout around: the direction stays the
+  system's (`Core::lays_out_rtl`). The app's own language and text size (`setLocale`, `setFontScale`; Rust
+  `set_locale`, `set_font_scale`) win over the host's while the app sets them: the engine keeps them
+  (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them over the environment the platform
+  reports, the host's values already in it, with `HostEnvironment::apply`, so they hold through later reports until the
+  app clears them.
 - **The host's appearance** (not part of `HostEnvironment`: the app's own appearance must still win, which only the
   platform's resolution knows): Rust `AppView::set_appearance(Appearance)` on every platform (GPUI's takes `cx`),
   Swift `NshAppView.appearance` (C `nsh_app_set_appearance`). `Light` / `Dark` stand in for the system's mode and
@@ -583,7 +585,17 @@ NSH draws (`src/layers.rs`).
   `Notification.MediaStyle`, `navigator.mediaSession`) are process- or page-wide, so embedded views keep
   `Environment::media_session` `false` while standalone hosts (`run_app`, `AppActivity`, `DevActivity`, top-level web
   pages) turn it on: an embedded surface never claims its host app's media session.
-- **Caches.** An app's caches (today the images it downloads, `nsh_core::image::DiskCache`) live in
+- **What `fetch` keeps (macOS, iOS).** `net.rs` makes one pair of `NSURLSession`s for the process's own app, with the
+  system's shared cookies, credentials and HTTP cache, and one per embedded JS app
+  (`nsh_platform_apple::http_store::EmbeddedApp`: its directory name and HTTP cache directory), with an ephemeral
+  configuration: cookies and credentials in memory, for as long as the process runs, and an `NSURLCache` of its own in
+  `<root>/<app id>/http` (in memory only with `CacheLocation::Off`). An embedded Rust root is the host's own code and
+  uses the host's. The app's images download in its session, too (`Network::image_transport` on macOS,
+  `ImageLoader::download_with` on iOS). `MemoryOnly` keeps what `fetch` gets with credentials, or with
+  a cookie, out of the cache's files in both: its body is in a mapped file without a name (`unnamed_files.rs`), which
+  goes with the process; NSH's own image cache follows the server's caching headers alone. Hosts that want one
+  login pass a token over `nsh/host`.
+- **Caches.** An app's caches (the images it downloads, `nsh_core::image::DiskCache`, and the above) live in
   `<root>/<app id>/<kind>`, which the engine opens from `EngineConfig::cache` (`nsh_engine::CacheOptions`: a
   `CacheLocation` (`System`, `Dir`, `Off`) and a `CachePolicy` per kind (`Default`, `MaxSize(ByteSize)`, `Off`),
   sizes in `ByteSize::mib` / `gib`) and hands to the platform (`Engine::image_cache`). `EngineConfig::new` keeps none.

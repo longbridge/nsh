@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::{element::Os, keymap::When, prelude::*};
+use nsh_core::{element::Os, keymap::When, platform::FontScaling, prelude::*};
 
 use super::{
     EditorChange, EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange,
@@ -246,7 +246,7 @@ impl Ed {
             untracked(|| super::languages::resolve(name.as_deref().unwrap_or("")));
         let options = options_of(&props, language);
         let mut state = State::new(&text, language, options, font, measure);
-        state.font_scale = untracked(text_scale);
+        state.font_scaling = untracked(font_scaling);
         state.set_measure_font(Rc::new(|font: &Font| measurer(font)));
         state.set_language(language, syntax);
         state.reported = Some((state.buffer.version(), text));
@@ -422,13 +422,13 @@ impl Ed {
                 ed.props.font_size.get(),
                 ed.props.line_height.get(),
             );
-            let scale = text_scale();
+            let scaling = font_scaling();
             let mut st = ed.st.borrow_mut();
             st.display.set_cells(crate::terminal::is_terminal());
-            if st.font != font {
+            if st.font != font || st.font_scaling != scaling {
                 st.display.set_measure(measurer(&font));
                 st.font = font;
-                st.font_scale = scale;
+                st.font_scaling = scaling;
                 st.relayout();
                 drop(st);
                 ed.bump_text();
@@ -581,8 +581,8 @@ impl Ed {
                 }
             }
             st.unechoed.clear();
-            let before = st.selections.clone();
-            let changes = st.buffer.set_text(value, &before, &before);
+            let state = &mut *st;
+            let changes = state.buffer.set_text(value, &mut state.selections);
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
@@ -1562,8 +1562,8 @@ impl Ed {
     pub(crate) fn set_text(&self, text: &str) {
         let changes = {
             let mut st = self.st.borrow_mut();
-            let before = st.selections.clone();
-            let changes = st.buffer.set_text(text, &before, &before);
+            let state = &mut *st;
+            let changes = state.buffer.set_text(text, &mut state.selections);
             st.unechoed.clear();
             st.reported_pending = false;
             st.changed(&changes);
@@ -1623,7 +1623,7 @@ impl Ed {
     }
 
     pub(crate) fn replace_current(&self, with: &str) {
-        let (outcome, was_empty) = {
+        let outcome = {
             let mut st = self.st.borrow_mut();
             if st.options.read_only {
                 return;
@@ -1640,31 +1640,24 @@ impl Ed {
             let st = &mut *st;
             let text =
                 search::replacement(&st.buffer, range.clone(), &search, &mut st.compiled, with);
-            let was_empty = range.is_empty();
-            (st.editing(1, |e| e.replace(vec![(range, text)])), was_empty)
+            st.editing(1, |e| e.replace(vec![(range, text)]))
         };
         self.after(outcome);
-        // Inserting at an empty match leaves a caret. If the same boundary
-        // still matches there (e.g. `$` after appending a suffix), Find Next
-        // steps past it, but still takes a non-empty match at the caret.
-        if was_empty {
-            self.find(true);
-            return;
-        }
-        // Advance from the end of the replaced range rather than calling
-        // `find(true)`: when the replacement itself contains the query, the
-        // selection spans the whole replacement so `current_match()` is `None`,
-        // and `find(true)` would search from `primary.start()` and re-select
-        // the match inside the replacement. Reading the post-edit primary
-        // selection's end also handles no-op replacements (where `e.replace`
-        // returns `Outcome::Nothing`) and `e.replace` normalizing `\r\n` to
-        // `\n`.
         {
             let mut st = self.st.borrow_mut();
+            // Start at the end of the replacement so a match inside it
+            // stays skipped. The selection accounts for no-ops and CRLF
+            // normalization, and is a caret after an insertion.
             let from = st.selections.primary().end();
-            let Some(index) = search::next_match(&st.matches, from) else {
+            let Some(mut index) = search::next_match(&st.matches, from) else {
                 return;
             };
+            // Like search::scan, skip an empty match exactly where the
+            // last one ended. With `[ ]*$` this visits each line once,
+            // whether or not the line had trailing spaces.
+            if st.matches[index] == (from..from) {
+                index = (index + 1) % st.matches.len();
+            }
             let range = st.matches[index].clone();
             st.selections = Selections::single(Selection::new(range.start, range.end));
         }
@@ -2364,21 +2357,21 @@ pub(crate) fn font_family(family: Option<SharedString>) -> SharedString {
 /// text's (`fontScale`; a terminal's Cells stay as they are). Columns, rows
 /// and widths are measured in it, so a line fits where it is drawn.
 pub(crate) fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
-    let scale = text_scale();
+    let scaling = font_scaling();
     Font {
         family,
-        size: size * scale,
+        size: scaling.drawn(size),
         weight: FontWeight::NORMAL,
-        line_height: crate::terminal::row_height(line_height * scale),
+        line_height: crate::terminal::row_height(line_height * scaling.multiplier(size)),
     }
 }
 
-/// How much the core grows a code view's font sizes: the user's text size
-/// (`fontScale`), 1 in a terminal (its Cells stay as they are).
-fn text_scale() -> f32 {
+/// How the core grows a code view's font sizes: the user's text size
+/// (`fontScale`), not at all in a terminal (its Cells stay as they are).
+fn font_scaling() -> FontScaling {
     match crate::terminal::is_terminal() {
-        true => 1.0,
-        false => nsh_core::element::font_scale(),
+        true => FontScaling::NONE,
+        false => nsh_core::element::font_scaling(),
     }
 }
 

@@ -316,9 +316,9 @@ if let Some(file) = log_file() {
 }
 ```
 
-By default a packaged app logs its warnings, errors and `js` lines (every line from info up under `nsh run`). The
-`RUST_LOG` environment variable sets the levels instead, in `env_logger`'s syntax, for the file and the platform's
-log alike:
+By default a packaged app logs its warnings, errors and `js` lines, but not the HTML parser's warnings, which describe
+the markup of the documents it shows. Under `nsh run` it logs every line from info up. The `RUST_LOG` environment
+variable sets the levels instead, in `env_logger`'s syntax, for the file and the platform's log alike:
 
 ```sh
 RUST_LOG=info ./notes                                  # every line from info up

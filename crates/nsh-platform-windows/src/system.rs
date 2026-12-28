@@ -831,7 +831,7 @@ fn accent_shades(palette: &[u8]) -> (Color, Color) {
 }
 
 /// The accent a default button has in the light or dark theme.
-fn accent(dark: bool) -> Color {
+pub(crate) fn accent(dark: bool) -> Color {
     let (light, dark_shade) = ACCENT
         .with(Cell::get)
         // Windows 11's default blue.
@@ -4640,7 +4640,7 @@ fn finalize_straight_bgra_dib_pixels(pixels: &mut [u8], row_bytes: usize) {
 /// Runs `f` with COM initialized on this thread when needed, balancing
 /// `CoUninitialize` after `f` returns (and its local COM objects drop) so
 /// caller threads never retain TLS COM objects or alter their COM apartment.
-fn with_com_mta<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_com_mta<T>(f: impl FnOnce() -> T) -> T {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     // SAFETY: initializes COM on this thread when needed; balanced below if
     // it succeeded (`S_OK` or `S_FALSE`), after all local COM objects drop.
@@ -5276,7 +5276,8 @@ mod tests {
 
     #[test]
     fn only_registered_schemes_open() {
-        for scheme in ["http", "HTTPS", "mailto", "ms-settings"] {
+        // Others depend on the apps installed: a CI image has no `mailto`.
+        for scheme in ["http", "HTTPS"] {
             assert!(is_url_scheme(scheme), "{scheme}");
         }
         for scheme in ["", "shell", "calc.exe", "txtfile", "nsh-unregistered"] {

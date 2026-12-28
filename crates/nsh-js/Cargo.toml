@@ -69,10 +69,6 @@ rustls = { workspace = true, optional = true }
 # module (nsh-core). On Android the host initializes it over JNI.
 rustls-platform-verifier = { workspace = true, optional = true }
 
-# The browser uses the same QuickJS and portable standard library.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom-stdlib.workspace = true
-
 [dev-dependencies]
 # The declarations tests read the specs' text (nsh-core `declarations`).
 nsh-core = { workspace = true, features = ["declarations"] }

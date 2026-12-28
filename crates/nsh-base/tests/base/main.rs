@@ -58,6 +58,7 @@ mod select;
 mod sheet;
 mod shortcut_input;
 mod slider;
+mod smooth_wheel;
 mod split_view;
 mod submenu;
 mod switch;
@@ -68,6 +69,8 @@ mod term;
 mod term_cells;
 #[cfg(feature = "term")]
 mod term_input;
+#[cfg(feature = "term")]
+mod term_mouse;
 #[cfg(feature = "term")]
 mod term_updates;
 mod terminal;
