@@ -1165,6 +1165,26 @@ impl<H: Host> Graph<H> {
         }
     }
 
+    /// Keeps the signals owner `id` made next to one [`dispose_owned`] kept,
+    /// as it does. Nothing runs in between, so the owner needs no look for
+    /// each.
+    #[inline(always)]
+    fn keep_signals(&mut self, id: u32) {
+        while let Some(&child) = self.nodes[id as usize].owned.last() {
+            match self.slot(child.id) {
+                Some(n)
+                    if n.kind == Kind::Signal
+                        && !n.handle
+                        && n.is_live()
+                        && n.generation == child.generation => {}
+                _ => return,
+            }
+            self.unlink_observers(child.id);
+            self.nodes[id as usize].owned.pop();
+            self.kept.push(child);
+        }
+    }
+
     /// Frees slot `id`: what it held, to be freed by the caller once no
     /// borrow of the graph is live.
     fn release(&mut self, id: u32) -> Held<H> {
@@ -1186,6 +1206,18 @@ impl<H: Host> Graph<H> {
         };
         self.free_slot(id);
         held
+    }
+
+    /// [`Graph::release`] for a node that holds only its value.
+    #[inline(always)]
+    fn release_value(&mut self, id: u32) -> (H::Value, Equals<H::Equals>) {
+        self.unlink_observers(id);
+        let n = &mut self.nodes[id as usize];
+        debug_assert!(n.func.is_none() && n.context.is_none() && n.cleanups.is_empty());
+        let value = std::mem::replace(&mut n.value, H::empty());
+        let equals = std::mem::replace(&mut n.equals, Equals::Default);
+        self.free_slot(id);
+        (value, equals)
     }
 
     /// Gives slot `id`, which holds nothing any more, back to the arena.
@@ -2072,7 +2104,9 @@ fn clean_owner<H: Host>(h: H, id: u32) {
     {
         if let Some(child) = n.owned.pop() {
             let cleans = n.cleans;
-            dispose_owned(h, child, cleans);
+            if dispose_owned(h, child, cleans) {
+                g(h).keep_signals(id);
+            }
         } else if let Some(f) = n.cleanups.pop() {
             h.run_cleanup(f);
         } else {
@@ -2086,15 +2120,16 @@ fn clean_owner<H: Host>(h: H, id: u32) {
 /// Disposes `child` for its owner. With `cleans`, cleanups that may read the
 /// owner's values run after this: a value stays in [`Graph::kept`] until
 /// [`free_kept`]. In line in both callers: a call for each value would cost a
-/// row's unmount more than the rest of what is done here.
+/// row's unmount more than the rest of what is done here. Returns whether it
+/// kept a signal, and so ran nothing: [`Graph::keep_signals`] may follow.
 #[inline(always)]
-fn dispose_owned<H: Host>(h: H, child: SlotRef, cleans: bool) {
+fn dispose_owned<H: Host>(h: H, child: SlotRef, cleans: bool) -> bool {
     let graph = g(h);
     let Some(n) = graph.slot_mut(child.id) else {
-        return;
+        return false;
     };
     if !n.is_live() || n.generation != child.generation {
-        return;
+        return false;
     }
     match n.kind {
         // Nothing to clean: a signal has no sources, children or cleanups.
@@ -2107,7 +2142,7 @@ fn dispose_owned<H: Host>(h: H, child: SlotRef, cleans: bool) {
             } else {
                 free_value(h, child.id);
             }
-            return;
+            return cleans;
         }
         // One whose last run failed may hold no value to keep.
         Kind::Memo if cleans && !n.handle && !n.failed => {
@@ -2117,21 +2152,34 @@ fn dispose_owned<H: Host>(h: H, child: SlotRef, cleans: bool) {
         _ => {}
     }
     dispose(h, child.id);
+    false
 }
 
 /// Frees the values [`dispose_owned`] kept since [`Graph::kept`] held `from`.
 #[inline]
 fn free_kept<H: Host>(h: H, from: usize) {
-    let mut graph = g(h);
-    if graph.kept.len() <= from {
-        return;
+    if g(h).kept.len() > from {
+        free_kept_from(h, from);
     }
+}
+
+/// The rest of [`free_kept`]. Apart, so an owner that kept nothing does not
+/// pay for the loop.
+#[inline(never)]
+fn free_kept_from<H: Host>(h: H, from: usize) {
+    let mut graph = g(h);
     for at in from..graph.kept.len() {
         let value = graph.kept[at];
         if graph.has_slot(value) {
-            free_value(h, value.id);
+            // As [`free_value`], in line: a call for each value would cost
+            // more than freeing them one by one did.
+            let (value, equals) = graph.release_value(value.id);
+            h.free(value);
+            if let Equals::Custom(equals) = equals {
+                h.free_equals(equals);
+            }
+            graph = g(h);
         }
-        graph = g(h);
     }
     graph.kept.truncate(from);
 }
@@ -2151,13 +2199,7 @@ fn dispose_companions<H: Host>(h: H, id: u32) {
 /// Frees node `id`, which holds only its value: a signal, or a memo that is
 /// disposed already. [`dispose`] without what neither needs.
 fn free_value<H: Host>(h: H, id: u32) {
-    let graph = g(h);
-    graph.unlink_observers(id);
-    let n = &mut graph.nodes[id as usize];
-    debug_assert!(n.func.is_none() && n.context.is_none() && n.cleanups.is_empty());
-    let value = std::mem::replace(&mut n.value, H::empty());
-    let equals = std::mem::replace(&mut n.equals, Equals::Default);
-    graph.free_slot(id);
+    let (value, equals) = g(h).release_value(id);
     h.free(value);
     if let Equals::Custom(equals) = equals {
         h.free_equals(equals);
