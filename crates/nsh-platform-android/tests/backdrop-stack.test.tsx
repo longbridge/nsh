@@ -19,6 +19,10 @@ test("a stack of blurred views shows what is in and behind it as it changes", as
   await shows(app, [255, 0, 0]);
   await app.press("id:blue");
   await shows(app, [0, 0, 255]);
+  await app.press("id:gray");
+  await shows(app, [18, 18, 18]);
+  await app.press("id:glass");
+  await shows(app, [0, 160, 0], 40);
   await app.press("id:show");
   await shows(app, [255, 255, 255], 40);
   await app.press("id:web");

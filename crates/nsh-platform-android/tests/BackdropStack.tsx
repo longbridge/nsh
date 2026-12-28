@@ -1,13 +1,15 @@
 import { type Child, mount, signal, Text, View, WebView } from "nsh";
 
 const swatch = signal("#ff0000");
+const look = signal<"fill" | "gray" | "glass">("fill");
 const shown = signal(true);
 const web = signal(false);
 
 const boxShadow = "0 2px 6px rgba(0,0,0,0.2)";
 // Content clipped to continuous corners is drawn in pieces.
 const clipped = { borderRadius: 20, borderCurve: "continuous", overflow: "hidden" } as const;
-const at = { position: "absolute", left: 20, top: 20, width: 300, height: 300 } as const;
+// Small and high up: the test decodes the screenshot down to its middle.
+const at = { position: "absolute", left: 20, top: 4, width: 140, height: 140 } as const;
 
 /** Each card blurs the ones before it, all in one place, and holds a blurred view of its own. */
 const Card = (props: { testID?: string; children?: Child }) => (
@@ -23,13 +25,23 @@ mount(() => (
     {Array.from({ length: 10 }, () => <Card />)}
     <Card>
       {() => shown() ? (
-        <View style={{ position: "absolute", left: 50, top: 50, right: 50, bottom: 50, backgroundColor: swatch() }} />
+        <View
+          style={{
+            position: "absolute", left: 30, top: 30, right: 30, bottom: 30,
+            backgroundColor: look() === "glass" ? undefined : swatch(),
+            filter: look() === "gray" ? "grayscale(1)" : undefined,
+            glassEffect: look() === "glass" ? "regular" : undefined,
+            glassTintColor: "#00aa00",
+          }}
+        />
       ) : null}
     </Card>
     {Array.from({ length: 8 }, () => <Card />)}
     <Card testID="top" />
-    <View style={{ position: "absolute", top: 340, flexDirection: "row", gap: 20 }}>
+    <View style={{ position: "absolute", top: 170, flexDirection: "row", gap: 20 }}>
       <Text testID="blue" onPress={() => swatch.set("#0000ff")}>blue</Text>
+      <Text testID="gray" onPress={() => look.set("gray")}>gray</Text>
+      <Text testID="glass" onPress={() => look.set("glass")}>glass</Text>
       <Text testID="show" onPress={() => shown.set(!shown())}>show</Text>
       <Text testID="web" onPress={() => web.set(true)}>web</Text>
     </View>
