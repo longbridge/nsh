@@ -5,8 +5,13 @@ function App() {
     <View testID="root" style={{ flex: 1, paddingTop: 64, gap: 16, backgroundColor: "#000000" }}>
       <View testID="dark" style={{ height: 48 }} onPress={() => setColorScheme("dark")} />
       <View testID="light" style={{ height: 48 }} onPress={() => setColorScheme("light")} />
-      <View testID="regular" style={{ width: 200, height: 56, borderRadius: 28, glassEffect: "regular" }} />
-      <View testID="clear" style={{ width: 200, height: 56, borderRadius: 28, glassEffect: "clear" }} />
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
+        <View testID="regular" style={{ width: 96, height: 56, borderRadius: 28, glassEffect: "regular" }} />
+        <View testID="clear" style={{ width: 96, height: 56, borderRadius: 28, glassEffect: "clear" }} />
+        <View style={{ padding: 20, backgroundColor: "#a0a0a0" }}>
+          <View testID="clearOnGray" style={{ width: 96, height: 56, borderRadius: 28, glassEffect: "clear" }} />
+        </View>
+      </View>
     </View>
   );
 }

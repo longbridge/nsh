@@ -1,24 +1,26 @@
 // Run with --target android (API 33+): regular glass takes the material of the appearance the app shows, and changes
-// with it at once; clear glass is the same in both. The colors are iOS's over black.
+// with it at once; clear glass is the same in both. The colors are iOS's, over black and (clear) over #a0a0a0.
 import { type App, open, test } from "nsh/test";
 import { middles } from "./pixels";
 
-async function shows(app: App, regular: number, clear: number) {
+const GLASS = ["regular", "clear", "clearOnGray"];
+
+async function shows(app: App, ...wants: number[]) {
   let last: number[][] = [];
-  const near = () => last.length > 0 && [regular, clear].every((want, i) => last[i].every((c) => Math.abs(c - want) <= 4));
+  const near = () => last.length > 0 && wants.every((want, i) => last[i].every((c) => Math.abs(c - want) <= 4));
   for (let i = 0; i < 10 && !near(); i++) {
     if (i > 0) await app.wait(50);
-    last = await middles(app, ["regular", "clear"]);
+    last = await middles(app, GLASS);
   }
-  if (!near()) throw new Error(`regular shows ${last[0]}, not ${regular}; clear ${last[1]}, not ${clear}`);
+  if (!near()) throw new Error(wants.map((want, i) => `${GLASS[i]} shows ${last[i]}, not ${want}`).join("; "));
 }
 
 test("glass follows the app's appearance", async () => {
   const app = await open("./GlassAppearance.tsx");
   await app.press("id:light");
-  await shows(app, 131, 28);
+  await shows(app, 131, 32, 185);
   await app.press("id:dark");
-  await shows(app, 32, 28);
+  await shows(app, 32, 32, 185);
   await app.press("id:light");
-  await shows(app, 131, 28);
+  await shows(app, 131, 32, 185);
 });
