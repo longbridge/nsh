@@ -490,12 +490,15 @@ Things that were found the hard way. Read the section of the area you change bef
   over half the short side, so `decor.rs` clamps it and clamps again when the size changes.
 - **iOS, an animated path needs the same segments at both ends**: Core Animation moves a path segment by segment, and
   between two paths that differ it shows the shape of neither. The outlines of `nsh_core::shape` leave out what has no
-  length (the curve of a corner without a radius, the transitions of a continuous corner without room for them, the inner
-  edge of a border that fills its box), and the line that closes an outline counts only where it has a length. So a row
-  with a line below was filled with the line's color as it collapsed, and the shadow of a card was twisted.
-  `interaction::between` gives an animation the outlines of a box with every segment they can have (`animated_path.rs`
-  in `nsh-platform-apple`). What is drawn at rest keeps the short ones. A path read from the presentation layer on the
-  way has as many segments, but not their kinds: a line is a curve there, and a curve without length is a line.
+  length (the curve of a corner without a radius, the transitions of a continuous corner without room for them, the
+  inner edge of a border that fills its box), and the line that closes an outline counts only where it has a length. So
+  a row with a line below was filled with the line's color as it collapsed, and the shadow of a card was twisted.
+  Between outlines that differ, `interaction::between` gives an animation both with every segment that a box can have
+  (`animated_path.rs` in `nsh-platform-apple`). Outlines with the same segments, and what is drawn at rest, stay as they
+  are. A path read from the presentation layer on the way has as many segments, but not their kinds: a line is a curve
+  there, and a curve without length is a line. The ends of a curve move straight, but its handles, from an end to a
+  control point, turn by the shorter way from one direction to the other. One that points back at one end swings out of
+  the box on the way, so there it gets no length.
 - **iOS, a side bar's safe area reaches past the bar**: a strip the device keeps along one side of the screen (a
   foldable's vertical bar) is an inset of the window, and `UINavigationController` passes that inset to the screens it
   shows without asking whether the stack still reaches the bar, so a stack laid out in a column well clear of it gives
