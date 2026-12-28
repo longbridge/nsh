@@ -43,8 +43,8 @@ final class ModalHost {
     private final ModalBackPreview backPreview = new ModalBackPreview();
     /** A cancelled or completed gesture settling the content back to rest, while it runs. */
     private ValueAnimator backSettle;
-    /** What the preview last wrote as each panel's translation, in `backPanels` order. */
-    private float[] backWritten;
+    /** The panels the preview shows over, until it is reset. */
+    private final java.util.ArrayList<BackPanel> backHeld = new java.util.ArrayList<>();
     /**
      * Ends the presentation or dismissal through the shader that runs (or
      * waits for its layout to start), or the entrance waiting for the
@@ -522,7 +522,39 @@ final class ModalHost {
         return panels;
     }
 
-    /** Puts each panel where the preview's follow puts it, about its bottom edge. */
+    /** A panel the preview shows over, and the properties it changes. */
+    private static final class BackPanel {
+        final View view;
+        final ModalBackPreview.Held translationY, scaleX, scaleY, alpha;
+
+        BackPanel(View view) {
+            this.view = view;
+            translationY = new ModalBackPreview.Held(view.getTranslationY());
+            scaleX = new ModalBackPreview.Held(view.getScaleX());
+            scaleY = new ModalBackPreview.Held(view.getScaleY());
+            alpha = new ModalBackPreview.Held(view.getAlpha());
+        }
+
+        /** Shows the panel `down` px below its own place, its own scale and alpha times these. */
+        void follow(float down, float scale, float dim) {
+            view.setTranslationY(translationY.write(translationY.rest(view.getTranslationY()) + down));
+            view.setScaleX(scaleX.write(scaleX.rest(view.getScaleX()) * scale));
+            view.setScaleY(scaleY.write(scaleY.rest(view.getScaleY()) * scale));
+            view.setAlpha(alpha.write(alpha.rest(view.getAlpha()) * dim));
+        }
+    }
+
+    /** `view` as the preview holds it, from its first follow on. */
+    private BackPanel held(View view) {
+        for (int i = 0; i < backHeld.size(); i++) {
+            if (backHeld.get(i).view == view) return backHeld.get(i);
+        }
+        BackPanel panel = new BackPanel(view);
+        backHeld.add(panel);
+        return panel;
+    }
+
+    /** Puts each panel where the preview's follow puts it, from its own place and about its bottom edge. */
     private void applyBackTransform() {
         boolean fade = animation == 1;
         float density = container.getResources().getDisplayMetrics().density;
@@ -530,18 +562,13 @@ final class ModalHost {
         float scale = backPreview.scale(fade);
         float alpha = backPreview.alpha();
         java.util.List<View> panels = backPanels();
-        backWritten = new float[panels.size()];
         for (int i = 0; i < panels.size(); i++) {
             View panel = panels.get(i);
             if (panel.getWidth() > 0) {
                 panel.setPivotX(panel.getWidth() / 2f);
                 panel.setPivotY(panel.getHeight());
             }
-            panel.setTranslationY(translationY);
-            backWritten[i] = translationY;
-            panel.setScaleX(scale);
-            panel.setScaleY(scale);
-            panel.setAlpha(alpha);
+            held(panel).follow(translationY, scale, alpha);
         }
     }
 
@@ -584,11 +611,11 @@ final class ModalHost {
      * properties from there, and the settle must not write over them.
      */
     private boolean backTakenOver() {
-        if (backWritten == null) return false;
-        java.util.List<View> panels = backPanels();
-        if (panels.size() != backWritten.length) return true;
-        for (int i = 0; i < panels.size(); i++) {
-            if (panels.get(i).getTranslationY() != backWritten[i]) return true;
+        if (backHeld.isEmpty()) return false;
+        if (backPanels().size() != backHeld.size()) return true;
+        for (int i = 0; i < backHeld.size(); i++) {
+            BackPanel panel = backHeld.get(i);
+            if (panel.translationY.takenOver(panel.view.getTranslationY())) return true;
         }
         return false;
     }
@@ -600,16 +627,12 @@ final class ModalHost {
         }
     }
 
-    /** Every panel at rest at once: no follow, no settle. */
+    /** Every panel at its own place at once: no follow, no settle. */
     private void resetBackTransform() {
         cancelBackSettle();
         backPreview.reset();
-        for (View panel : backPanels()) {
-            panel.setTranslationY(0);
-            panel.setScaleX(1);
-            panel.setScaleY(1);
-            panel.setAlpha(1);
-        }
+        for (int i = 0; i < backHeld.size(); i++) backHeld.get(i).follow(0, 1, 1);
+        backHeld.clear();
     }
 
     void dismiss() {

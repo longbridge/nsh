@@ -14,6 +14,18 @@ package com.longbridge.nsh;
  */
 public final class ModalBackPreviewTest {
     public static void main(String[] args) {
+        // A sheet resting at a detent is held there by its own translation:
+        // the preview goes on from it, and a cancelled gesture ends there.
+        ModalBackPreview.Held place = new ModalBackPreview.Held(1072);
+        check("follows from its own place", place.write(place.rest(1072) + 40) == 1112);
+        check("the preview's own write is not taken over", !place.takenOver(1112));
+        check("does not add up over frames", place.write(place.rest(1112) + 90) == 1162);
+        check("ends at its own place", place.rest(1162) == 1072);
+        // The core moves it under the gesture (its spring, its exit).
+        check("the core's write takes over", place.takenOver(600));
+        check("goes on from the core's place", place.write(place.rest(600) + 90) == 690);
+        check("and ends there", place.rest(690) == 600);
+
         ModalBackPreview preview = new ModalBackPreview();
         float density = 3f;
 

@@ -72,6 +72,41 @@ final class ModalBackPreview {
     }
 
     /**
+     * One property of a panel while the preview shows over it: the value the
+     * panel has without the preview (a sheet resting at a detent is held there
+     * by its translation), and the one the preview last wrote. A value other
+     * than the one written came from the core, and is the panel's own from
+     * there: the preview goes on from it, and leaves it as it ends.
+     */
+    static final class Held {
+        private float rest;
+        private float written;
+
+        /** The property is at `now`, with no preview over it. */
+        Held(float now) {
+            rest = now;
+            written = now;
+        }
+
+        /** The panel's own value, the property being at `now`. */
+        float rest(float now) {
+            if (now != written) rest = written = now;
+            return rest;
+        }
+
+        /** The preview writes `value`. */
+        float write(float value) {
+            written = value;
+            return value;
+        }
+
+        /** Whether the core has written the property since the preview last did. */
+        boolean takenOver(float now) {
+            return now != written;
+        }
+    }
+
+    /**
      * Which of the modal root's children the preview transforms, given each
      * child's bounds against the root's (`fullBounds[i]` when child <i>i</i>
      * covers the whole root). The presented layers put the full-bounds
