@@ -245,7 +245,7 @@ real export returns:
 | Stand-in | What the app gets |
 |---|---|
 | A value | The value at once: an export that is a function becomes a synchronous function returning it, any other export becomes the value. |
-| A function | A promise from every call, synchronous exports included: the function gets the call's arguments, the promise resolves to what it returns (or to what its promise resolves to), and what it throws rejects the promise. |
+| A function | A promise from every call, synchronous exports included: the function gets the call's arguments, the promise resolves to what it returns (or to what its promise resolves to), and what it throws rejects the promise, an error with its `name`, `message`, `code` and other properties. |
 
 A function the app calls synchronously keeps its synchronous shape when its stand-in is a value; give a function
 stand-in to the functions the app awaits.
@@ -265,10 +265,10 @@ await app.press("Sign out");
 expect(saved).toEqual([["token", null]]);
 ```
 
-Arguments and answers cross as JSON values. Faking runs headless only: with `--target`, `modules` rejects
-with `ERR_NSH_TEST_UNSUPPORTED`. With `--target` the test file itself runs in `nsh`, not in the host, so it
-can import the app's native modules but cannot call them: their exports are placeholders that throw when used.
-Reach the module through the app `open` starts.
+Arguments, answers and an error's properties cross as JSON values. Faking runs headless only: with `--target`,
+`modules` rejects with `ERR_NSH_TEST_UNSUPPORTED`. With `--target` the test file itself runs in `nsh`, not in the
+host, so it can import the app's native modules but cannot call them: their exports are placeholders that throw
+when used. Reach the module through the app `open` starts.
 
 Keys name an export or one of its own members, such as a class's static methods: instances keep their class's
 methods, and a value stand-in for a `#[class]` export replaces the class as a whole. A key that names no export or
