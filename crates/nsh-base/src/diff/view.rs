@@ -9,6 +9,8 @@
 //! wrapped lines and the annotations under them. Only the rows in view
 //! (and a few around them) are made.
 
+use std::sync::Arc;
+
 use nsh_core::{
     element::{EventKind, EventPayload},
     prelude::*,
@@ -18,6 +20,7 @@ use super::{
     DiffAnnotation, DiffExpand, DiffIndicators, DiffLayout, DiffSeparator, DiffSide, DiffViewPart,
     DiffViewProps,
     controller::{Dv, Look, RowCell, Span, Tint},
+    files::FileId,
     geometry,
     layout::Row,
     review::HoverPart,
@@ -756,11 +759,27 @@ fn look<E: Element>(mut el: E, look: Look) -> E {
     el
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// What a separator shows, which is also its key (see `files::FileRow`).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SeparatorRow {
+    Default {
+        /// Its file, in a patch.
+        file: Option<FileId>,
+        /// Its index among its file's (or the two texts') separators.
+        index: usize,
+        lines: usize,
+        header: Option<SharedString>,
+    },
+    /// The app's: its renderer gets the whole separator.
+    Custom(DiffSeparator),
+}
+
+#[derive(Clone, PartialEq)]
 struct SeparatorItem {
     row: usize,
-    key: (Option<SharedString>, usize, usize),
-    sep: DiffSeparator,
+    /// Which one it is now (`expand`'s): it moves with the files above.
+    gap: usize,
+    content: SeparatorRow,
 }
 
 /// The separators in view, across the view.
@@ -770,46 +789,54 @@ fn separators(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
         let dv = dv.clone();
         computed(move || {
             dv.rev.get();
+            let custom = dv.props.render_separator.with_untracked(Option::is_some);
             let st = dv.st.borrow();
-            let mut seen: rustc_hash::FxHashMap<(Option<SharedString>, usize), usize> =
-                rustc_hash::FxHashMap::default();
             rows.get()
                 .into_iter()
-                .filter_map(|row| match st.rows.get(row)? {
-                    Row::Separator {
+                .filter_map(|row| {
+                    let Row::Separator {
                         gap,
                         lines,
                         first,
                         last,
                         header,
-                    } => {
-                        let base_key = match st.files.separator_key(*gap) {
-                            Some((path, local_gap)) => (Some(path), local_gap),
+                    } = st.rows.get(row)?
+                    else {
+                        return None;
+                    };
+                    let header = header.as_deref().map(|h| SharedString::from(Arc::from(h)));
+                    let content = if custom {
+                        SeparatorRow::Custom(DiffSeparator {
+                            gap: *gap as u32,
+                            lines: *lines as u32,
+                            first: *first,
+                            last: *last,
+                            header,
+                        })
+                    } else {
+                        let (file, index) = match st.files.header_of(*gap) {
+                            Some((file, index)) => (Some(file), index),
                             None => (None, *gap),
                         };
-                        let occ = seen.entry(base_key.clone()).or_default();
-                        let occurrence = *occ;
-                        *occ += 1;
-                        Some(SeparatorItem {
-                            row,
-                            key: (base_key.0, base_key.1, occurrence),
-                            sep: DiffSeparator {
-                                gap: *gap as u32,
-                                lines: *lines as u32,
-                                first: *first,
-                                last: *last,
-                                header: header.clone().map(SharedString::from),
-                            },
-                        })
-                    }
-                    _ => None,
+                        SeparatorRow::Default {
+                            file,
+                            index,
+                            lines: *lines,
+                            header,
+                        }
+                    };
+                    Some(SeparatorItem {
+                        row,
+                        gap: *gap,
+                        content,
+                    })
                 })
                 .collect::<Vec<_>>()
         })
     };
     each(
         list,
-        |item: &SeparatorItem| item.key.clone(),
+        |item: &SeparatorItem| item.content.clone(),
         move |item, _| separator(dv.clone(), item, lh.clone()),
     )
 }
@@ -825,24 +852,24 @@ fn separator(
         el.absolute()
             .left_0()
             .right_0()
-            .top(move || Length::from(top.row_top(item.with(|s| s.row))))
+            .top(move || Length::from(top.row_top(item.with(|item| item.row))))
             .h(move || Length::from(lh()))
     };
-    if let Some(render) = props.render_separator.get_untracked() {
-        let sep = computed(move || item.with(|s| s.sep.clone()));
-        return place(view())
-            .child(dynamic(move || {
-                let sep = sep.get();
-                render.render(format!("gap:{}", sep.gap), sep).flex_1()
-            }))
-            .into_element();
-    }
-    let label = computed(move || {
-        item.with(|s| match &s.sep.header {
-            Some(header) => header.clone(),
-            None => SharedString::from(format!("⋯ {}", s.sep.lines)),
-        })
-    });
+    let (lines, header) = match item.get_untracked().content {
+        SeparatorRow::Default { lines, header, .. } => (lines, header),
+        SeparatorRow::Custom(sep) => {
+            return place(view())
+                .children(
+                    props
+                        .render_separator
+                        .get_untracked()
+                        .map(|render| render.render(format!("gap:{}", sep.gap), sep).flex_1()),
+                )
+                .into_element();
+        }
+    };
+    let expandable = header.is_none();
+    let label = header.unwrap_or_else(|| format!("⋯ {lines}").into());
     part(
         place(view())
             .flex_row()
@@ -850,14 +877,13 @@ fn separator(
             .px(px(PAD))
             .bg(move || theme().muted)
             .text_color(move || theme().muted_foreground)
-            .child(text(move || label.get())),
+            .child(text(label)),
         props,
         DiffViewPart::Separator,
     )
     .on_press(move || {
-        let (gap, expandable) =
-            item.with_untracked(|s| (s.sep.gap as usize, s.sep.header.is_none()));
         if expandable {
+            let gap = item.with_untracked(|item| item.gap);
             dv.expand(gap, DiffExpand::All, 0);
         }
     })

@@ -26,7 +26,7 @@ use std::ops::Range;
 
 use nsh_core::prelude::*;
 use ropey::Rope;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     DiffFile, DiffFileStatus, DiffHunk, DiffSide, DiffViewPart,
@@ -206,6 +206,8 @@ pub(crate) struct FileSection {
     new_at: usize,
     /// The index of its first hunk header among all the files'.
     header_at: usize,
+    /// How many files before it have its path.
+    occurrence: u32,
 }
 
 /// A patch's files joined into two texts.
@@ -238,6 +240,8 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
     };
     let mut out = Joined::default();
     let mut hunks = Vec::new();
+    let mut paths: FxHashMap<SharedString, u32> =
+        FxHashMap::with_capacity_and_hasher(files.len(), Default::default());
     let (mut old_at, mut new_at, mut header_at) = (0, 0, 0);
     for (index, file) in files.iter().enumerate() {
         let (old, new, firsts) = file.texts();
@@ -293,10 +297,14 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
         let (added, deleted) = model.stats();
         let moved = file.renamed || file.copied;
         let status = status(file);
+        let shown_path = SharedString::from(path.clone().unwrap_or_default());
+        let count = paths.entry(shown_path.clone()).or_default();
+        let occurrence = *count;
+        *count += 1;
         let section = FileSection {
             file: DiffFile {
                 index: index as u32,
-                path: path.clone().unwrap_or_default().into(),
+                path: shown_path,
                 old_path: file
                     .old_path
                     .clone()
@@ -315,6 +323,7 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
             old_at,
             new_at,
             header_at,
+            occurrence,
             model,
             old: old_bytes,
             new: new_bytes,
@@ -408,10 +417,10 @@ fn summary(file: &FilePatch, status: DiffFileStatus) -> Option<SharedString> {
     (!parts.is_empty()).then(|| parts.join(" · ").into())
 }
 
-fn file_name(file: &DiffFile) -> String {
-    match &file.old_path {
-        Some(old) => format!("{old} → {}", file.path),
-        None => file.path.to_string(),
+fn file_name(old_path: Option<&str>, path: &SharedString) -> SharedString {
+    match old_path {
+        Some(old) => format!("{old} → {path}").into(),
+        None => path.clone(),
     }
 }
 
@@ -509,7 +518,11 @@ impl Files {
                     text: if headers {
                         summary.clone()
                     } else {
-                        format!("{summary}  {}", file_name(&f.file)).into()
+                        format!(
+                            "{summary}  {}",
+                            file_name(f.file.old_path.as_deref(), &f.file.path)
+                        )
+                        .into()
                     },
                 });
                 continue;
@@ -568,6 +581,18 @@ impl Files {
         })
     }
 
+    /// What file `index`'s default header shows.
+    fn header(&self, index: usize) -> Option<FileRow> {
+        let file = &self.sections.get(index)?.file;
+        Some(FileRow::Header {
+            id: self.id(index)?,
+            old_path: file.old_path.clone(),
+            added: file.added,
+            deleted: file.deleted,
+            collapsed: self.collapsed.contains(file.path.as_str()),
+        })
+    }
+
     /// Every file, in order.
     pub(crate) fn list(&self) -> Vec<DiffFile> {
         (0..self.sections.len())
@@ -603,15 +628,23 @@ impl Files {
         self.file(index)
     }
 
-    /// The file owning hunk header `gap` (its path and index within that
-    /// file); `None` for two texts or an out-of-range header.
-    pub(crate) fn separator_key(&self, gap: usize) -> Option<(SharedString, usize)> {
-        let i = self
+    /// What tells file `index` from the others, wherever it is in the patch.
+    pub(crate) fn id(&self, index: usize) -> Option<FileId> {
+        let f = self.sections.get(index)?;
+        Some(FileId {
+            path: f.file.path.clone(),
+            occurrence: f.occurrence,
+        })
+    }
+
+    /// The file hunk header `gap` belongs to and the header's index in it;
+    /// `None` for two texts.
+    pub(crate) fn header_of(&self, gap: usize) -> Option<(FileId, usize)> {
+        let index = self
             .sections
             .partition_point(|f| f.header_at <= gap)
             .checked_sub(1)?;
-        let f = &self.sections[i];
-        (gap < f.header_at + f.headers.len()).then(|| (f.file.path.clone(), gap - f.header_at))
+        Some((self.id(index)?, gap - self.sections[index].header_at))
     }
 
     /// The path of the collapsed file hunk `index` belongs to.
@@ -652,23 +685,33 @@ pub(crate) fn file_row(rows: &[Row], index: usize) -> Option<usize> {
         .position(|row| matches!(row, Row::File { file } if *file == index))
 }
 
+/// A file of a patch by its path; a patch may have a path twice.
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum HeaderKey {
-    File(SharedString, usize),
-    Summary(SharedString, usize),
+pub(crate) struct FileId {
+    path: SharedString,
+    occurrence: u32,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// What a header or summary row shows, which is also its key: a new patch
+/// keeps the rows that show the same, moved to where they are now, and
+/// makes the others again with plain texts. It has nothing else about the
+/// file, or a change above the file would make its row again.
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum FileRow {
-    Header(DiffFile),
-    Summary(SharedString),
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct HeaderItem {
-    row: usize,
-    key: HeaderKey,
-    content: FileRow,
+    Header {
+        id: FileId,
+        old_path: Option<SharedString>,
+        added: u32,
+        deleted: u32,
+        collapsed: bool,
+    },
+    /// The app's header: its renderer gets the whole file.
+    Custom(DiffFile),
+    Summary {
+        /// The file, when it has a header.
+        id: Option<FileId>,
+        text: SharedString,
+    },
 }
 
 /// File headers and summaries in view, across both sides.
@@ -677,34 +720,22 @@ pub(crate) fn headers(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
         let dv = dv.clone();
         computed(move || {
             dv.rev.get();
+            let custom = dv.props.render_file_header.with_untracked(Option::is_some);
             let st = dv.st.borrow();
-            let mut seen_files: rustc_hash::FxHashMap<SharedString, usize> =
-                rustc_hash::FxHashMap::default();
-            let mut seen_summaries: rustc_hash::FxHashMap<SharedString, usize> =
-                rustc_hash::FxHashMap::default();
             rows.get()
                 .into_iter()
                 .filter_map(|row| match st.rows.get(row)? {
-                    Row::File { file } => {
-                        let file = st.files.file(*file)?;
-                        let occ = seen_files.entry(file.path.clone()).or_default();
-                        let occurrence = *occ;
-                        *occ += 1;
-                        Some(HeaderItem {
-                            row,
-                            key: HeaderKey::File(file.path.clone(), occurrence),
-                            content: FileRow::Header(file),
-                        })
+                    Row::File { file } if custom => {
+                        Some((row, FileRow::Custom(st.files.file(*file)?)))
                     }
+                    Row::File { file } => Some((row, st.files.header(*file)?)),
                     Row::Summary { text } => {
-                        let occ = seen_summaries.entry(text.clone()).or_default();
-                        let occurrence = *occ;
-                        *occ += 1;
-                        Some(HeaderItem {
-                            row,
-                            key: HeaderKey::Summary(text.clone(), occurrence),
-                            content: FileRow::Summary(text.clone()),
-                        })
+                        let id = match row.checked_sub(1).and_then(|above| st.rows.get(above)) {
+                            Some(Row::File { file }) => st.files.id(*file),
+                            _ => None,
+                        };
+                        let text = text.clone();
+                        Some((row, FileRow::Summary { id, text }))
                     }
                     _ => None,
                 })
@@ -713,12 +744,12 @@ pub(crate) fn headers(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
     };
     each(
         list,
-        |item: &HeaderItem| item.key.clone(),
+        |(_, content): &(usize, FileRow)| content.clone(),
         move |item, _| header(dv.clone(), item),
     )
 }
 
-fn header(dv: Dv, item: ReadSignal<HeaderItem>) -> AnyElement {
+fn header(dv: Dv, item: ReadSignal<(usize, FileRow)>) -> AnyElement {
     let props = dv.props;
     let lh = {
         let dv = dv.clone();
@@ -729,7 +760,7 @@ fn header(dv: Dv, item: ReadSignal<HeaderItem>) -> AnyElement {
     };
     let top = {
         let dv = dv.clone();
-        move || dv.row_top(item.with(|h| h.row))
+        move || dv.row_top(item.with(|(row, _)| *row))
     };
     let place = view()
         .absolute()
@@ -737,46 +768,36 @@ fn header(dv: Dv, item: ReadSignal<HeaderItem>) -> AnyElement {
         .right_0()
         .top(move || Length::from(top()))
         .h(move || Length::from(lh()));
-    if let Some(label) = item.with_untracked(|h| match &h.content {
-        FileRow::Summary(label) => Some(label.clone()),
-        FileRow::Header(_) => None,
-    }) {
-        return place
-            .justify_center()
-            .px(px(PAD))
-            .bg(move || theme().background)
-            .text_color(move || theme().muted_foreground)
-            .child(text(label).number_of_lines(1))
-            .into_element();
-    }
-    fn header_file(h: &HeaderItem) -> &DiffFile {
-        match &h.content {
-            FileRow::Header(file) => file,
-            FileRow::Summary(_) => unreachable!("summary rows return above"),
+    let (id, old_path, added, deleted, collapsed) = match item.get_untracked().1 {
+        FileRow::Header {
+            id,
+            old_path,
+            added,
+            deleted,
+            collapsed,
+        } => (id, old_path, added, deleted, collapsed),
+        FileRow::Custom(file) => {
+            return place
+                .children(
+                    props
+                        .render_file_header
+                        .get_untracked()
+                        .map(|render| render.render(format!("file:{}", file.path), file).flex_1()),
+                )
+                .into_element();
         }
-    }
-    if let Some(render) = props.render_file_header.get_untracked() {
-        let file = computed(move || item.with(|h| header_file(h).clone()));
-        return place
-            .child(dynamic(move || {
-                let file = file.get();
-                render.render(format!("file:{}", file.path), file).flex_1()
-            }))
-            .into_element();
-    }
-    let collapsed = computed(move || item.with(|h| header_file(h).collapsed));
-    let name = computed(move || {
-        item.with(|h| {
-            let file = header_file(h);
-            match &file.old_path {
-                Some(_) => SharedString::from(file_name(file)),
-                None => file.path.clone(),
-            }
-        })
-    });
-    let added = computed(move || item.with(|h| header_file(h).added));
-    let deleted = computed(move || item.with(|h| header_file(h).deleted));
-    let path = item.with_untracked(|h| header_file(h).path.to_string());
+        FileRow::Summary { text: label, .. } => {
+            return place
+                .justify_center()
+                .px(px(PAD))
+                .bg(move || theme().background)
+                .text_color(move || theme().muted_foreground)
+                .child(text(label).number_of_lines(1))
+                .into_element();
+        }
+    };
+    let path = id.path;
+    let name = file_name(old_path.as_deref(), &path);
     part(
         place
             .flex_row()
@@ -787,32 +808,18 @@ fn header(dv: Dv, item: ReadSignal<HeaderItem>) -> AnyElement {
             .border_b_1()
             .border_color(move || theme().border)
             .child(
-                text(move || {
-                    if collapsed.get() {
-                        SharedString::from("▸")
-                    } else {
-                        SharedString::from("▾")
-                    }
-                })
-                .text_color(move || theme().muted_foreground),
+                text(if collapsed { "▸" } else { "▾" })
+                    .text_color(move || theme().muted_foreground),
             )
             .child(
-                text(move || name.get())
+                text(name)
                     .number_of_lines(1)
                     .flex_1()
                     .ml(px(PAD))
                     .font_weight(FontWeight::MEDIUM),
             )
-            .child(
-                text(move || format!("+{}", added.get()))
-                    .ml(px(PAD))
-                    .text_color(ADDED),
-            )
-            .child(
-                text(move || format!("−{}", deleted.get()))
-                    .ml(px(PAD))
-                    .text_color(DELETED),
-            ),
+            .child(text(format!("+{added}")).ml(px(PAD)).text_color(ADDED))
+            .child(text(format!("−{deleted}")).ml(px(PAD)).text_color(DELETED)),
         props,
         DiffViewPart::FileHeader,
     )

@@ -4485,6 +4485,21 @@ diff --git a/other.rs b/other.rs
     see(&mut app, "fn third");
     assert_eq!(count(&app, "dup.rs"), 2);
     assert_eq!(count(&app, "other.rs"), 1);
+    assert_eq!(count(&app, "▾"), 3);
+
+    // A collapsed path collapses both of its files, and shows both again.
+    app.press("text:dup.rs").unwrap();
+    see(&mut app, "▸");
+    assert_eq!(count(&app, "▸"), 2);
+    assert_eq!(count(&app, "dup.rs"), 2);
+    assert_eq!(count(&app, "▾"), 1);
+    assert!(!app.shows("fn first") && !app.shows("fn second"));
+    assert!(app.shows("fn third"));
+    app.press("text:dup.rs").unwrap();
+    see(&mut app, "fn first");
+    see(&mut app, "fn second");
+    assert_eq!(count(&app, "dup.rs"), 2);
+    assert_eq!(count(&app, "▾"), 3);
 }
 
 #[test]
