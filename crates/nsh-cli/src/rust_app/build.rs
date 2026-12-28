@@ -229,6 +229,14 @@ impl RustApp {
         }
         if let Some(profile) = profile {
             cmd.args(["--profile", profile]);
+            if profile == RUNNER_PROFILE && optimize_size() {
+                if env::var_os("CARGO_PROFILE_RUNNER_LTO").is_none() {
+                    cmd.env("CARGO_PROFILE_RUNNER_LTO", "fat");
+                }
+                if env::var_os("CARGO_PROFILE_RUNNER_CODEGEN_UNITS").is_none() {
+                    cmd.env("CARGO_PROFILE_RUNNER_CODEGEN_UNITS", "1");
+                }
+            }
         } else if release {
             cmd.arg("--release");
         }
@@ -1108,8 +1116,8 @@ impl BuiltOnce {
         let mut hash = sha2::Sha256::new();
         hash.update(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes());
         // This nsh, by content: another build of it may generate other code.
-        let exe = env::current_exe().ok()?;
-        hash.update(content_hash(&exe)?.as_bytes());
+        // Cached once per process so repeated builds skip re-hashing 80–440 MB.
+        hash.update(current_exe_hash()?.as_bytes());
         for name in ["Cargo.toml", "Cargo.lock"] {
             hash.update(fs::read(workspace.join(name)).ok()?);
         }
@@ -1460,6 +1468,16 @@ pub(super) fn binary_stamp(path: &Path) -> Option<String> {
     Some(format!("{}:{time}", meta.len()))
 }
 
+/// SHA-256 of the running `nsh` executable, cached once per process.
+fn current_exe_hash() -> Option<&'static str> {
+    static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        let exe = env::current_exe().ok()?;
+        content_hash(&exe)
+    })
+    .as_deref()
+}
+
 /// The SHA-256 of a file's content.
 pub(super) fn content_hash(path: &Path) -> Option<String> {
     use sha2::Digest as _;
@@ -1678,8 +1696,37 @@ pub(super) fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'s
     }
 }
 
+/// The hot-path dependency crates that stay at `opt-level = 3` in debug builds
+/// of generated user workspaces, matching NSH's root `Cargo.toml` (interpreter,
+/// layout, syntax highlighting, regexes, Objective-C bridge, SVG and image
+/// decoding). Everything else compiles at `opt-level = 0` for fast cold builds.
+pub(super) const DEV_OPTIMIZED_CRATES: &[&str] = &[
+    "quickjs-jit-sys",
+    "taffy",
+    "syntect",
+    "fancy-regex",
+    "onig_sys",
+    "onig",
+    "two-face",
+    "regex-automata",
+    "regex-syntax",
+    "regex-cursor",
+    "objc2",
+    "objc2-encode",
+    "tiny-skia",
+    "tiny-skia-path",
+    "resvg",
+    "usvg",
+    "image",
+    "zune-jpeg",
+    "zune-core",
+    "png",
+    "fdeflate",
+];
+
 /// The profile the generated workspace builds release runners with
-/// (`nsh package`): `release` with fat LTO over one codegen unit.
+/// (`nsh package`): `release` with parallel thin LTO over 16 codegen units
+/// (or fat LTO over 1 codegen unit under `--optimize-size`).
 pub(super) const RUNNER_PROFILE: &str = "runner";
 /// The directory an Android runtime is written to: a Rust app's library
 /// (`rust`) has no development support, and a development session rebuilds

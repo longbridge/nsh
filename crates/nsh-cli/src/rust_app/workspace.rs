@@ -112,15 +112,18 @@ panic = \"abort\"
 [profile.web.build-override]
 strip = \"none\"
 
-# The release runners `nsh package` builds: fat LTO over one codegen unit
-# (as nsh's `Cargo.toml` builds its own) and no symbol table, for size. A
-# profile of their own, so `nsh run --release` keeps building its host
-# without LTO and with its symbols. Host proc-macro dylibs and build scripts
-# stay unstripped so macOS's linker never produces broken LINKEDIT tables.
+# The release runners `nsh package` builds: parallel thin LTO over 16 codegen
+# units (matching nsh's own release workflow) and no symbol table, for fast
+# packaging without giving up release runtime speed. `--optimize-size`
+# overrides this to single-threaded fat LTO over 1 codegen unit via
+# `CARGO_PROFILE_RUNNER_*`. A profile of their own, so `nsh run --release`
+# keeps building its host without LTO and with its symbols. Host proc-macro
+# dylibs and build scripts stay unstripped so macOS's linker never produces
+# broken LINKEDIT tables.
 [profile.{RUNNER_PROFILE}]
 inherits = \"release\"
-lto = \"fat\"
-codegen-units = 1
+lto = \"thin\"
+codegen-units = 16
 strip = true
 
 [profile.{RUNNER_PROFILE}.build-override]
@@ -1123,26 +1126,23 @@ opt-level = \"s\"
     ) -> anyhow::Result<()> {
         let path = ws.join("Cargo.toml");
         let mut manifest = base.to_owned();
-        // Code the app does not write is built as for release, once: nsh's
-        // crates, its nshm and their dependencies start and run at speed,
-        // and keep only line tables (a far smaller binary to link and
-        // load). These run on every interaction: Objective-C signature
-        // checks stay enabled, their parser optimized as well as the bridge.
-        manifest.push_str(
-            "\n[profile.dev.package.\"*\"]\nopt-level = 3\ndebug = \"line-tables-only\"\n",
-        );
-        // A shared build is nobody's code to debug: it is a release build
-        // (its development host serves `--release` as well), keeping only
-        // line tables, and nothing is kept to build it again faster.
+        // A shared build (`~/.nsh/builds/`) is built once for installed nshm
+        // and reused across apps (including `nsh run --release`), so it builds
+        // optimized throughout. A user's own workspace (`!self.shared`) keeps
+        // non-hot dependencies unoptimized with line tables only, matching
+        // NSH's own root `Cargo.toml`, and optimizes only the hot-path crates
+        // (`DEV_OPTIMIZED_CRATES`) at `opt-level = 3` so cold `nsh run` builds
+        // skip full LLVM optimization on ~900k LOC of framework crates while
+        // keeping interactive frame pacing smooth.
         if self.shared {
             manifest.push_str(
-                "\n[profile.dev]\nopt-level = 3\ndebug = \"line-tables-only\"\ndebug-assertions = false\noverflow-checks = false\nincremental = false\n",
+                "\n[profile.dev.package.\"*\"]\nopt-level = 3\ndebug = \"line-tables-only\"\n\
+                 \n[profile.dev]\nopt-level = 3\ndebug = \"line-tables-only\"\ndebug-assertions = false\noverflow-checks = false\nincremental = false\n",
             );
-        }
-        for package in ["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"] {
-            manifest.push_str(&format!(
-                "\n[profile.dev.package.{package}]\nopt-level = 3\n"
-            ));
+        } else {
+            manifest.push_str(
+                "\n[profile.dev.package.\"*\"]\nopt-level = 0\ndebug = \"line-tables-only\"\n",
+            );
         }
         // The app's own Rust code stays easy to debug and quick to build
         // again; so do nsh's crates built from a checkout, which change.
@@ -1168,6 +1168,15 @@ opt-level = \"s\"
                     .filter(|c| c.is_nsh())
                     .map(|c| c.package()),
             );
+        }
+        for package in DEV_OPTIMIZED_CRATES
+            .iter()
+            .copied()
+            .filter(|package| !changing.contains(package))
+        {
+            manifest.push_str(&format!(
+                "\n[profile.dev.package.{package}]\nopt-level = 3\n"
+            ));
         }
         for package in changing {
             manifest.push_str(&format!(

@@ -1588,6 +1588,10 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) asset_url: Option<&'a str>,
     /// The web: package the shared runtime (`--shared-runtime`).
     pub(crate) shared_runtime: bool,
+    /// Optimize native packages for minimum binary size (`--optimize-size`):
+    /// compiles a feature-trimmed runner from source for TSX apps and enables
+    /// fat LTO for Rust runners.
+    pub(crate) optimize_size: bool,
     /// A development build for `nsh run`. Android: the APK is debuggable,
     /// so `AppActivity` takes the environment `nsh run` passes it.
     pub(crate) development: bool,
@@ -2436,6 +2440,19 @@ pub(crate) fn release_name_and_id(
     Ok(name_and_id(entry, config))
 }
 
+/// Whether a pure-TSX package builds its own runner from source instead of
+/// using the prebuilt runtime (and its link kit when available).
+///
+/// Building a runner from source is opt-in via `--optimize-size`, except for
+/// cross-architecture macOS packages (`--arch x86_64` / `--arch universal` on
+/// Apple silicon, or vice versa) where an installed distribution carries only
+/// this processor's slice.
+fn needs_source_trimmed_runner(options: &PackageOptions<'_>) -> bool {
+    options.optimize_size
+        || (options.target == PackageTarget::Macos
+            && options.arch.is_some_and(|arch| arch != Arch::native()))
+}
+
 /// Whether the TSX app at `entry` builds its own release runner for
 /// `target` (`rust_app::runner_only`): this machine's desktop, with cargo
 /// here and no prebuilt runtime asked for (`NSH_RUNTIME`). It is then the
@@ -2776,7 +2793,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
-        && (has_crates || trimmed_runner(&entry, options.target))
+        && (has_crates
+            || (needs_source_trimmed_runner(&options) && trimmed_runner(&entry, options.target)))
     {
         own_runner = !has_crates;
         let choices = crate::native_features::choose(
@@ -5629,6 +5647,7 @@ pub(crate) mod tests {
                 device: None,
                 asset_url: None,
                 shared_runtime: false,
+                optimize_size: false,
                 development: false,
             })
             .unwrap_err();
@@ -5671,6 +5690,7 @@ pub(crate) mod tests {
             device: None,
             asset_url: None,
             shared_runtime: false,
+            optimize_size: false,
             development: false,
         };
         let error = |options| package(options).unwrap_err().to_string();
@@ -5759,6 +5779,7 @@ pub(crate) mod tests {
             device: Some("emulator-5554"),
             asset_url: None,
             shared_runtime: false,
+            optimize_size: false,
             development: false,
         };
         for target in [
@@ -8634,5 +8655,68 @@ pub(crate) mod tests {
             error.contains("macos.infoPlist.LSMinimumSystemVersion: \"13.0\" is below"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn pure_tsx_packages_skip_source_runner_unless_optimize_size_or_cross_arch() {
+        let base = |target, arch, optimize_size| PackageOptions {
+            entry: Path::new("App.tsx"),
+            target,
+            out: Path::new(".nsh/out"),
+            config: AppConfig::default(),
+            id: None,
+            sign: None,
+            profiles: &[],
+            installer_sign: None,
+            keystore: None,
+            abis: &[],
+            format: crate::android::Format::Apk,
+            arch,
+            run: false,
+            device: None,
+            asset_url: None,
+            shared_runtime: false,
+            optimize_size,
+            development: false,
+        };
+        // Default packaging uses the prebuilt runtime / link kit for every target.
+        for target in [
+            PackageTarget::Macos,
+            PackageTarget::Linux,
+            PackageTarget::Windows,
+            PackageTarget::Ios,
+            PackageTarget::IosSimulator,
+            PackageTarget::Android,
+        ] {
+            assert!(
+                !needs_source_trimmed_runner(&base(target, None, false)),
+                "{target:?} should use prebuilt runner / link kit by default"
+            );
+            assert!(
+                needs_source_trimmed_runner(&base(target, None, true)),
+                "{target:?} with --optimize-size should opt into source trimming"
+            );
+        }
+        // Native macOS arch stays on the prebuilt runner / link kit; cross-arch
+        // (`universal` or the other processor) builds from source.
+        assert!(!needs_source_trimmed_runner(&base(
+            PackageTarget::Macos,
+            Some(Arch::native()),
+            false
+        )));
+        assert!(needs_source_trimmed_runner(&base(
+            PackageTarget::Macos,
+            Some(Arch::Universal),
+            false
+        )));
+        let other = match Arch::native() {
+            Arch::Arm64 => Arch::X86_64,
+            Arch::X86_64 | Arch::Universal => Arch::Arm64,
+        };
+        assert!(needs_source_trimmed_runner(&base(
+            PackageTarget::Macos,
+            Some(other),
+            false
+        )));
     }
 }

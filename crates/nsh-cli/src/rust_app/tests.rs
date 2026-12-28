@@ -3730,7 +3730,13 @@ fn generated_hosts_optimize_interaction_dependencies_in_debug() {
     app.gpui_workspace().unwrap();
     for file in ["Cargo.toml", "gpui/Cargo.toml"] {
         let manifest = std::fs::read_to_string(app.workspace.join(file)).unwrap();
-        for package in ["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"] {
+        assert!(
+            manifest.contains(
+                "[profile.dev.package.\"*\"]\nopt-level = 0\ndebug = \"line-tables-only\"\n"
+            ),
+            "{file} must keep non-hot dependencies unoptimized in user workspaces: {manifest}"
+        );
+        for package in super::DEV_OPTIMIZED_CRATES {
             assert!(
                 manifest.contains(&format!("[profile.dev.package.{package}]\nopt-level = 3")),
                 "{file} must keep {package} fast in debug builds"
@@ -4816,13 +4822,13 @@ panic = \"abort\"
 }
 
 #[test]
-fn release_runners_build_with_fat_lto_and_no_symbols_in_a_profile_of_their_own() {
+fn release_runners_build_with_thin_lto_and_no_symbols_in_a_profile_of_their_own() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-runner-prof-{}", std::process::id()));
     let app = app(&dir, &[("app-native", dir.join("native"))], None);
     app.write_workspace().unwrap();
     let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
     let runner = format!(
-        "[profile.{p}]\ninherits = \"release\"\nlto = \"fat\"\ncodegen-units = 1\nstrip = true\n\n[profile.{p}.build-override]\nstrip = \"none\"\n",
+        "[profile.{p}]\ninherits = \"release\"\nlto = \"thin\"\ncodegen-units = 16\nstrip = true\n\n[profile.{p}.build-override]\nstrip = \"none\"\n",
         p = super::RUNNER_PROFILE
     );
     assert!(manifest.contains(&runner), "{manifest}");

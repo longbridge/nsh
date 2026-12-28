@@ -1477,8 +1477,13 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   `~/.nsh/builds/prebuild.log`): the describing program and this machine's development host, holding
   `.prebuild.lock` in the build; `nsh run` waits on that lock instead of building beside it. Design and the longer-term
   options (prebuilt SDK, native-module ABI): nsh-docs `dev/nshm-builds.md`.
-- Every generated workspace builds the crates the app does not write (`[profile.dev.package."*"]`) optimized; the
-  app's crates and nsh's crates from a checkout stay at `opt-level = 0` with full debug info.
+- Shared workspaces (`~/.nsh/builds/`) build optimized throughout (`opt-level = 3`), as they are built once for
+  installed nshm and shared across apps and `--release`. User workspaces (`.nsh/rust`) keep non-hot dependencies at
+  `opt-level = 0` with line tables only (`[profile.dev.package."*"]`), optimizing only the hot-path crates
+  (`DEV_OPTIMIZED_CRATES`, matching the root `Cargo.toml`: QuickJS, Taffy, syntect/onig, regex, objc2, resvg/tiny-skia,
+  image decoders) at `opt-level = 3`, while the app's own crates and checkout nsh crates stay at `opt-level = 0` with
+  full debug info. Pure Rust apps (`"root"`) without TypeScript, crate `assets/` directories, or web/test targets skip
+  building and running the `describe` program.
 - When a command builds no `dev` host, runner or headless runner for this machine to share a build with (packages for
   phones and the web, `nsh build`, `nsh check`, `nsh publish`, `nsh run` / `nsh dev` for another target, GPUI's and the
   terminal's included, and `nsh dev --server-only`), `describe` builds with the generated `describe` profile instead of

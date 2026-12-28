@@ -27,14 +27,15 @@ An app turns them off with `default-features = false` on the platform crate and 
 on `nsh-base` must also say `default-features = false`, or Cargo turns its defaults back on.
 
 A project building its own executable with Cargo (an embedder, or its own `main` on `nsh_*_app`) chooses them itself.
-The prebuilt runners have everything. `nsh package` (Linux, macOS, Windows, Android, iOS) builds
-the release runner with only the features its bundle can reach (`crates/nsh-cli/src/native_features.rs`, on the gates
-of `linked_gates`), and prints why each is kept or left out. A TSX app gets this too when it packages for this machine's
-OS (iOS from macOS), or for Android, with `cargo` installed (Android's `libnsh.so` cross-compiles with the NDK): its runner builds in `.nsh/rust` from nsh's crates (the CLI's checkout, else crates.io at
-the CLI's version), so the first package compiles nsh's crates once (`package.rs` `trimmed_runner`). It ships the
-prebuilt runner instead, as before, when there is no `cargo`, `NSH_RUNTIME` is set, the package is for another OS (no
-cross toolchain needed), or the runner does not build (missing system libraries or Rust target, crates.io out of
-reach): the build is tried before packaging, and a failure only warns.
+The prebuilt runners have everything, and on macOS (arm64), Linux (x86_64) and Windows (x86_64) the distribution
+ships a link kit (`runner_link.rs`) that relinks the prebuilt runner with only the `nsh/base` parts the app imports in
+under a second. `nsh package` (Linux, macOS, Windows, Android, iOS) builds a release runner with only the Cargo
+features the app can reach (`crates/nsh-cli/src/native_features.rs`, on the gates of `linked_gates`) for apps with Rust
+crates, for cross-architecture macOS builds (`--arch`), and for pure-TSX apps when `--optimize-size` is passed
+(`package.rs` `trimmed_runner`). By default, pure-TSX apps package directly from the prebuilt runner (and its link kit
+when present) without invoking Cargo, keeping packaging sub-second. Under `--optimize-size` (with `cargo` installed and
+`NSH_RUNTIME` unset), the runner builds in `.nsh/rust` from nsh's crates (the CLI's checkout, else crates.io at the
+CLI's version) with fat LTO; a failure warns and falls back to the prebuilt runner.
 
 What is kept:
 

@@ -1862,26 +1862,12 @@ pub(crate) const NSH_CRATES: &[&str] = &[
 /// metadata --no-deps` gives them (`name`, `req`, `path` for one by path).
 pub(super) fn nsh_dependencies(c: &AppCrate) -> anyhow::Result<Vec<serde_json::Value>> {
     let manifest = c.dir.join("Cargo.toml");
-    let output = cargo_command()
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(&manifest)
-        .output()
-        .context("run cargo metadata (is Rust installed?)")?;
-    if !output.status.success() {
-        bail!(
-            "nsh.json: \"rust\": cargo cannot read {}:\n{}",
-            manifest.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("cargo metadata's output")?;
+    let metadata = declared_metadata(&c.dir).with_context(|| {
+        format!(
+            "nsh.json: \"rust\": cargo cannot read {}",
+            manifest.display()
+        )
+    })?;
     let package = metadata["packages"]
         .as_array()
         .and_then(|packages| {
@@ -2063,10 +2049,42 @@ pub(super) fn resolve_git_dependencies(
     Ok(())
 }
 
+type DeclaredMetadataKey = (PathBuf, Option<String>, Option<String>);
+
+/// Process-wide cache of `cargo metadata --no-deps` keyed by canonical
+/// manifest path and the `(size, mtime)` stamps of the manifest and its
+/// owning workspace root manifest. Avoids spawning 2–4 redundant `cargo
+/// metadata --no-deps` subprocesses per CLI invocation.
+static DECLARED_METADATA_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<DeclaredMetadataKey, serde_json::Value>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Drops cached `cargo metadata --no-deps` results (called on Rust restarts).
+pub(crate) fn clear_metadata_cache() {
+    DECLARED_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// What `cargo metadata --no-deps` gives for the crate in `dir`: the
 /// packages of its workspace as they are declared.
 fn declared_metadata(dir: &Path) -> anyhow::Result<serde_json::Value> {
     let manifest = dir.join("Cargo.toml");
+    let canonical = dunce::canonicalize(&manifest).unwrap_or_else(|_| manifest.clone());
+    let manifest_stamp = binary_stamp(&canonical);
+    let root_stamp = owning_workspace_root(dir)
+        .map(|root| root.join("Cargo.toml"))
+        .and_then(|root_manifest| binary_stamp(&root_manifest));
+    let key = (canonical, manifest_stamp, root_stamp);
+    if let Some(cached) = DECLARED_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(cached);
+    }
     let output = cargo_command()
         .args([
             "metadata",
@@ -2077,7 +2095,7 @@ fn declared_metadata(dir: &Path) -> anyhow::Result<serde_json::Value> {
         ])
         .arg(&manifest)
         .output()
-        .context("run cargo metadata")?;
+        .context("run cargo metadata (is Rust installed?)")?;
     if !output.status.success() {
         bail!(
             "cargo cannot read {}:\n{}",
@@ -2085,7 +2103,13 @@ fn declared_metadata(dir: &Path) -> anyhow::Result<serde_json::Value> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    serde_json::from_slice(&output.stdout).context("cargo metadata's output")
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("cargo metadata's output")?;
+    DECLARED_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, value.clone());
+    Ok(value)
 }
 
 /// The package in the directory `dir`, as `cargo metadata --no-deps` gives
