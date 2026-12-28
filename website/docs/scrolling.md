@@ -352,7 +352,7 @@ fn inbox(messages: Signal<Vec<Message>>) -> impl IntoElement {
 }
 ```
 
-A list [reuses its rows](./lists.md#how-recycling-works), and a reused row keeps its offset. That is why the example closes a row whose message changes. Offsets count from the left, so right to left a row is closed at 80 and open at 0.
+A list [reuses its rows](./lists.md#how-recycling-works), and a reused row keeps its offset. That is why the example closes a row whose message changes. The example is for left-to-right layouts. Offsets count from the left, so [right to left](./device-and-environment.md#right-to-left) a row is closed at 80 and open at 0, and the effect has to scroll to 80.
 
 ## Scroll events
 
