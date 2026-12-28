@@ -898,7 +898,6 @@ perf commit: 10 ops, 672µs (list js 7µs), 7 mount items, 18 nodes
 | `✓ Bundled App.tsx (3255 B in 14.3 ms)` | 打包耗时和 bundle 大小（开发配置）。 |
 | `commit: 56 ops, 395µs (list js 6µs), 49 mount items, 21 nodes` | 一次提交：JS 排队的操作数、核心花费的时间（渲染组件、布局、diff）、绑定列表行花费的 JS 时间、产生的 mount item 数，以及存活的节点数。 |
 | `turn: 2640µs (timers and tasks 1964µs)` | 一次带提交的轮次：总时间，以及提交前 JS 定时器和 Rust 组件任务花费的时间（Rust 组件在提交中渲染）。 |
-| `typeset more than once: 40 text layouts, 440 times; most view 8: 11 times` | 统计发生多次排版的最终布局，例如使用 `adjustsFontSizeToFit` 时。这一行列出排版总次数及最多三条排版次数最多的视图编号，次数相同则按布局顺序排列。每次最终布局单独计数，同一视图在一次提交中布局多轮时可能重复出现。最终布局前的测量工作计入 `work` 行。 |
 | `first frame: eval 271µs, total 1235µs` | 执行 bundle 的时间，以及从启动到第一个批次的时间。 |
 | `event Press on view 20` / `event js: 196µs` | 分发了一个事件，以及它的处理函数（及其引起的一切）在 JS 中花费的时间。 |
 

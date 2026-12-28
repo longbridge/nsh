@@ -2797,13 +2797,8 @@ lap is one branch. `WorkCounts` also counts cache hits beside the misses it had 
 `text_cache_hits`), the class styles resolved or taken from `resolved_styles` (`style_cache_misses`,
 `style_cache_hits`) and the list cells handed out to bind (`list_binds`), an add each, always on. `CommitTiming::work`
 holds a wake-up's counts and `PerfSnapshot` gives each phase's distribution (`phases`) and the window's counts (`work`).
-`--trace` prints two lines after each `commit:` line, and a third for any final text layouts that typeset their text
-more than once (`Core::take_text_costs`). It reports the layout count and total prepares, with view IDs for up to
-three of the layouts with the most prepares. Ties follow layout order. Each final layout counts separately, so a
-view laid out in multiple rounds of the same commit may appear more than once. Earlier measurement work goes in
-`work`. The core keeps the top three even when only the performance monitor is on. Only `--trace` prints them.
-At the start of each engine commit, `Core::set_phase_timing` clears the counts and ranking. All core commits
-within that engine commit share them (the `work` line below is from 2026-12-27):
+`--trace` prints two lines after each `commit:` line. In `work`, `typeset` is `text_prepares`: more of them than texts
+measured says that texts were typeset again, as shrinking to fit does (the `work` line is from 2026-12-27):
 
 ```text
 perf commit: 56 ops, 559µs (list js 6µs), 50 mount items, 15 nodes

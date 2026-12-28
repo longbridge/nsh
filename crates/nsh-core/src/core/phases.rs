@@ -8,18 +8,13 @@
 //! mostly, `MeasureCache::typeset`) and moved from the lap it fell in to
 //! [`CommitPhases::text`].
 //!
-//! The performance monitor and the trace both keep the three final text
-//! layouts with the most repeated preparations ([`TextCosts`]). Only the
-//! trace prints them. The engine clears the ranking at the start of each
-//! engine commit, which can include several core commits.
-//!
 //! Nothing is timed while timing is off ([`Core::set_phase_timing`]): a lap
 //! is then one branch on an `Option`.
 
 use std::time::Duration;
 
 use super::Core;
-use crate::{NodeId, text::TextEngine, time::Instant};
+use crate::{text::TextEngine, time::Instant};
 
 /// The core's time in one or more commits, by phase. The phases follow one
 /// another, so their sum is the time measured ([`CommitPhases::total`]).
@@ -113,48 +108,6 @@ impl std::ops::AddAssign for CommitPhases {
     }
 }
 
-/// Final text layouts that typeset their text more than once
-/// ([`Core::take_text_costs`]), as shrinking a font to fit can do. Each
-/// final layout counts separately, even for one view laid out in several
-/// rounds of the same commit. Earlier measurement work is included only
-/// in [`WorkCounts::text_prepares`](crate::WorkCounts::text_prepares).
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct TextCosts {
-    /// How many final text layouts typeset their text more than once.
-    pub texts: u32,
-    /// How many times those layouts typeset their text in total.
-    pub prepares: u64,
-    /// Up to three layouts in descending order of prepares, earliest first
-    /// for ties.
-    pub most: Vec<TextCost>,
-}
-
-/// One final text layout of [`TextCosts`].
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct TextCost {
-    /// Its view's node ID.
-    pub id: NodeId,
-    /// How many times this layout typeset its text.
-    pub prepares: u64,
-}
-
-impl TextCosts {
-    /// How many layouts [`TextCosts::most`] keeps.
-    const MOST: usize = 3;
-
-    fn add(&mut self, cost: TextCost) {
-        self.texts += 1;
-        self.prepares += cost.prepares;
-        let at = self.most.partition_point(|c| c.prepares >= cost.prepares);
-        if at < Self::MOST {
-            self.most.truncate(Self::MOST - 1);
-            self.most.insert(at, cost);
-        }
-    }
-}
-
 /// The phase a lap ends ([`Core::lap`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -174,24 +127,18 @@ pub(super) struct PhaseClock {
     /// Whether commits are timed ([`Core::set_phase_timing`]).
     pub(super) on: bool,
     /// The end of the last lap, while a commit is timed.
-    pub(super) mark: Option<Instant>,
+    mark: Option<Instant>,
     /// What the laps measured since the last [`Core::take_commit_phases`].
     pub(super) phases: CommitPhases,
-    /// The final text layouts recorded in the current timed turn.
-    texts: TextCosts,
 }
 
 impl<M: TextEngine> Core<M> {
     /// Times commits by phase ([`CommitPhases`]) from now on, or stops.
     /// Off by default: the engine turns it on while a performance monitor
-    /// or a trace reads it. The engine calls this at the start of each
-    /// engine commit to clear the counts and ranking for text layouts.
+    /// or a trace reads it.
     pub fn set_phase_timing(&mut self, on: bool) {
         self.phase_clock.on = on;
         self.measure_cache.timing = on;
-        self.phase_clock.texts.texts = 0;
-        self.phase_clock.texts.prepares = 0;
-        self.phase_clock.texts.most.clear();
         if !on {
             self.phase_clock.mark = None;
             self.measure_cache.typeset = Duration::ZERO;
@@ -202,20 +149,6 @@ impl<M: TextEngine> Core<M> {
     /// while timing is off, [`Core::set_phase_timing`]).
     pub fn take_commit_phases(&mut self) -> CommitPhases {
         std::mem::take(&mut self.phase_clock.phases)
-    }
-
-    /// Takes the final text layouts that typeset their text more than once.
-    /// Results cover timed commits since the last take or call to
-    /// [`Core::set_phase_timing`], whichever was later.
-    pub fn take_text_costs(&mut self) -> TextCosts {
-        std::mem::take(&mut self.phase_clock.texts)
-    }
-
-    /// Records a final text layout that prepared text more than once.
-    pub(super) fn record_text_cost(&mut self, id: NodeId, prepares: u64) {
-        if prepares > 1 {
-            self.phase_clock.texts.add(TextCost { id, prepares });
-        }
     }
 
     /// Starts the clock of a commit.
@@ -247,22 +180,5 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn end_laps(&mut self, phase: Phase) {
         self.lap(phase);
         self.phase_clock.mark = None;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{TextCost, TextCosts};
-
-    #[test]
-    fn text_costs_rank_by_prepares_and_keep_earlier_ties() {
-        let mut costs = TextCosts::default();
-        for (id, prepares) in [(30, 4), (5, 2), (20, 4), (6, 4), (1, 6), (2, 4)] {
-            costs.add(TextCost { id, prepares });
-        }
-        assert_eq!(costs.texts, 6);
-        assert_eq!(costs.prepares, 24);
-        let ids: Vec<_> = costs.most.iter().map(|cost| cost.id).collect();
-        assert_eq!(ids, [1, 30, 20]);
     }
 }

@@ -1224,11 +1224,6 @@ impl<M: TextEngine> Core<M> {
             {
                 continue;
             }
-            let prepares_before = if !hidden && self.phase_clock.mark.is_some() {
-                Some(self.measure_cache.prepares)
-            } else {
-                None
-            };
             let engine = &self.text_engine;
             let cache = &mut self.measure_cache;
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
@@ -1497,9 +1492,6 @@ impl<M: TextEngine> Core<M> {
                 } else if !cx.kept {
                     cx.prepared = None;
                 }
-            }
-            if let Some(before) = prepares_before {
-                self.record_text_cost(id, self.measure_cache.prepares - before);
             }
         }
         // The texts in attachments that took another size above

@@ -1,4 +1,4 @@
-//! The lines engines log (the app's `console`, errors and commit trace),
+//! The `js` lines engines log (the app's `console` and its errors),
 //! captured: the logger is the process's, shared by every test, so each
 //! test looks for words only it logs, or for the lines of its own engine's
 //! thread ([`lines_containing_on_thread_of`]).
@@ -22,7 +22,6 @@ impl log::Log for Capture {
         (metadata.target() == "js" && metadata.level() <= log::Level::Debug)
             || (metadata.target().starts_with("nsh_core::reactive")
                 && metadata.level() <= log::Level::Warn)
-            || (metadata.target() == "nsh::perf" && metadata.level() <= log::Level::Info)
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -100,52 +99,4 @@ pub(crate) fn wait_for(word: &str) -> Vec<String> {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-}
-
-#[test]
-fn trace_text_costs_omit_production_view_text_even_with_a_source_map() {
-    use nsh_core::{ApproxTextEngine, MountItem};
-    use nsh_engine::{App, Engine};
-
-    use crate::{ChannelSink, components::app_config};
-
-    const APP: &str = r#"import { mount, Text } from "nsh";
-console.log("production trace text cost test");
-mount(() => (
-  <Text class="w-[60px] line-clamp-1" adjustsFontSizeToFit>
-    1,234,567.89 private account balance
-  </Text>
-));
-"#;
-
-    capture();
-    let mut config = app_config(APP, Default::default(), None, None);
-    config.trace = true;
-    let App::Js(bundle) = &mut config.app else {
-        unreachable!("the test built a JS app");
-    };
-    assert!(bundle.policy.harden);
-    bundle.source_map = Some(r#"{"version":3,"sources":[],"names":[],"mappings":""}"#.into());
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let _engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
-    let batch = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("first frame");
-    let id = batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::Text { id, text, .. } if text.text.contains("private account balance") => {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .expect("fitted view mounted");
-    let lines =
-        lines_containing_on_thread_of("production trace text cost test", "typeset more than once:");
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    let line = &lines[0];
-    assert!(line.contains(&format!("; most view {id}: ")), "{line}");
-    assert!(!line.contains("1,234,567.89"), "{line}");
-    assert!(!line.contains("private account balance"), "{line}");
 }

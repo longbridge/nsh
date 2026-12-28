@@ -6728,10 +6728,6 @@ impl<M: TextEngine> State<M> {
                     trace_work(&self.core.work_counts().since(before))
                 );
             }
-            let texts = self.core.take_text_costs();
-            if texts.texts > 0 {
-                log::info!(target: "nsh::perf", "{}", trace_texts(&texts));
-            }
         }
         self.core.reattach_shader_refusals(|id, revision| {
             let _ = self
@@ -7718,22 +7714,6 @@ fn trace_work(work: &nsh_core::WorkCounts) -> String {
         work.style_cache_hits,
         work.list_binds,
     )
-}
-
-/// Reports final text layouts that typeset their text more than once.
-/// Trace can be enabled in an embedding app, so this only uses view IDs.
-fn trace_texts(costs: &nsh_core::TextCosts) -> String {
-    use std::fmt::Write as _;
-
-    let mut line = format!(
-        "typeset more than once: {} text layouts, {} times; most",
-        costs.texts, costs.prepares,
-    );
-    for (i, cost) in costs.most.iter().enumerate() {
-        let sep = if i == 0 { " " } else { ", " };
-        let _ = write!(line, "{sep}view {}: {} times", cost.id, cost.prepares);
-    }
-    line
 }
 
 /// Appends a commit's items to the frame's. Every content size the frame

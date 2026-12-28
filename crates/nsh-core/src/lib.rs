@@ -192,7 +192,7 @@ pub use crate::{
     color::{Hsla, Rgba},
     core::{
         ApplyError, CommitPhases, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement,
-        TextCost, TextCosts, WorkCounts, set_part_requester,
+        WorkCounts, set_part_requester,
     },
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipInset, ClipPath, ColorStop, Cursor, Effects,
