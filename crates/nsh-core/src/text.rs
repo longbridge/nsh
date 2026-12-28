@@ -2215,18 +2215,19 @@ mod estimate {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ApproxPrepared {
-    chars: usize,
+    /// How many of its characters take room: all but the word joiners.
+    wide: usize,
     font: Points,
-    /// The root strut's font for the baseline when a fixed paragraph line
-    /// height is set (otherwise `font`, preserving the natural model).
-    strut_font: Points,
     line: Points,
+    /// How far below its top the baseline of a line is, before inline views
+    /// make it taller.
+    baseline: Points,
     max_lines: u32,
     /// `textIndent`: how far each paragraph's first line starts in, in
     /// points (0 by default).
     indent: Points,
-    /// Character index and inline view, in text order.
-    attachments: Vec<(u32, ApproxView)>,
+    /// Its inline views, in text order.
+    attachments: Vec<ApproxView>,
     /// Whether one of them reaches past its line, which it makes taller.
     grows: bool,
     astral: Vec<u32>,
@@ -2239,18 +2240,20 @@ pub struct ApproxPrepared {
 /// An inline view as [`ApproxTextEngine`] stands it in its line.
 #[derive(Debug, Clone, Copy)]
 struct ApproxView {
+    /// The index of its character.
+    at: u32,
     width: Points,
     /// How far its top is above the baseline.
     ascent: Points,
-    /// How far it reaches past the top and the bottom of its line, at least 0.
-    past: (Points, Points),
+    /// How far its bottom is below the baseline.
+    descent: Points,
 }
 
 impl ApproxPrepared {
     /// Characters this preparation covers.
     #[doc(hidden)]
     pub fn chars(&self) -> usize {
-        self.chars
+        self.wide + self.joiners.len()
     }
 }
 
@@ -2258,10 +2261,10 @@ impl Default for ApproxPrepared {
     fn default() -> Self {
         let font = px(14.0);
         Self {
-            chars: 0,
+            wide: 0,
             font,
-            strut_font: font,
             line: font * 1.2,
+            baseline: font * 1.2,
             max_lines: 0,
             indent: Points::ZERO,
             attachments: Vec::new(),
@@ -2300,14 +2303,18 @@ impl TextEngine for ApproxTextEngine {
         alignments: &AttachmentAlignments,
     ) -> Self::Prepared {
         let (font, line) = text.approx_metrics();
-        // Empty (no allocation) for text in the Basic Multilingual Plane.
-        let astral: Vec<u32> = text
-            .text
-            .chars()
-            .enumerate()
-            .filter(|(_, c)| c.len_utf16() == 2)
-            .filter_map(|(i, _)| u32::try_from(i).ok())
-            .collect();
+        let mut chars = 0;
+        // Both empty (no allocation) in most texts: the characters of two
+        // UTF-16 units, and the word joiners.
+        let (mut astral, mut joiners) = (Vec::new(), Vec::new());
+        for c in text.text.chars() {
+            if c.len_utf16() == 2 {
+                astral.extend(u32::try_from(chars).ok());
+            } else if c == PADDING_GLUE {
+                joiners.extend(u32::try_from(chars).ok());
+            }
+            chars += 1;
+        }
         // Empty (no allocation) for a text of one line. Word joiners take
         // no room.
         let breaks = match text.text.contains('\n') {
@@ -2318,14 +2325,6 @@ impl TextEngine for ApproxTextEngine {
                 .collect(),
             false => Vec::new(),
         };
-        // Empty (no allocation) for a text without them.
-        let joiners = text
-            .text
-            .chars()
-            .enumerate()
-            .filter(|&(_, c)| c == PADDING_GLUE)
-            .filter_map(|(i, _)| u32::try_from(i).ok())
-            .collect();
         let metrics = FontExtent::new(font * 1.2, Points::ZERO, font * 0.5);
         let strut_font = match text.paragraph_strut {
             Some(strut) if strut.line_height.0 > 0.0 => strut.font_size,
@@ -2333,10 +2332,9 @@ impl TextEngine for ApproxTextEngine {
             // historic estimate based on its largest span font.
             _ => font,
         };
-        let baseline = approx_baseline(strut_font, line);
-        // The font has no descent, so the baseline of a tight line is below
-        // its bottom, and so is what stands on it: that is no reason to grow.
-        let below = (line - baseline).max(Points::ZERO);
+        // The natural ascent plus half-leading.
+        let natural = strut_font * 1.2;
+        let baseline = natural + (line - natural) * 0.5;
         // Attachment indices count UTF-16 units. Count each surrogate pair
         // before a placeholder only once, as the line measurements do.
         let mut pairs = 0;
@@ -2350,31 +2348,33 @@ impl TextEngine for ApproxTextEngine {
                 {
                     pairs += 1;
                 }
-                let k = a.index.saturating_sub(pairs as u32);
                 let ascent = alignments.ascent(a, metrics);
-                let past = (ascent - baseline, a.height - ascent - below);
-                let view = ApproxView {
+                ApproxView {
+                    at: a.index.saturating_sub(pairs as u32),
                     width: a.width,
                     ascent,
-                    past: (past.0.max(Points::ZERO), past.1.max(Points::ZERO)),
-                };
-                (k, view)
+                    descent: a.height - ascent,
+                }
             })
             .collect();
-        let past = |(_, a): &(u32, ApproxView)| a.past != (Points::ZERO, Points::ZERO);
-        ApproxPrepared {
-            chars: text.text.chars().count(),
+        let mut prepared = ApproxPrepared {
+            wide: chars - joiners.len(),
             font,
-            strut_font,
             line,
+            baseline,
             max_lines: text.max_lines,
             indent: Points::ZERO,
-            grows: attachments.iter().any(past),
+            grows: false,
             attachments,
             astral,
             breaks,
             joiners,
-        }
+        };
+        prepared.grows = prepared
+            .attachments
+            .iter()
+            .any(|a| prepared.past(a) != (Points::ZERO, Points::ZERO));
+        prepared
     }
 
     fn prepare_with(
@@ -2392,16 +2392,21 @@ impl TextEngine for ApproxTextEngine {
     /// The first line's baseline from the top of the box, below what inline
     /// views reach past its top.
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
-        let baseline = approx_baseline(prepared.strut_font, prepared.line);
         if !prepared.grows {
-            return Some(baseline);
+            return Some(prepared.baseline);
         }
-        Some(baseline + prepared.grown(Some(width), false).first.0)
+        let mut above = Points::ZERO;
+        prepared.flow(Some(width), |a, row, _| {
+            if row == 0. {
+                above = above.max(prepared.past(a).0);
+            }
+        });
+        Some(prepared.baseline + above)
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
         if prepared.grows {
-            return prepared.grown(max_width, false).size;
+            return prepared.grown::<false>(max_width).size;
         }
         prepared.flow(max_width, |_, _, _| {})
     }
@@ -2410,9 +2415,10 @@ impl TextEngine for ApproxTextEngine {
         // Each character as wide as the others, reported as one line.
         let line = prepared.line;
         let font = prepared.font;
-        let baseline = approx_baseline(prepared.strut_font, line);
+        let baseline = prepared.baseline;
         let advance = font * 0.55;
-        let units = prepared.chars.saturating_add(prepared.astral.len());
+        let chars = prepared.wide + prepared.joiners.len();
+        let units = chars.saturating_add(prepared.astral.len());
         let mut layout = ApproxLayout {
             attachments: Vec::new(),
             attachment_widths: Vec::new(),
@@ -2426,18 +2432,18 @@ impl TextEngine for ApproxTextEngine {
                 ..TextLine::default()
             },
             advance,
-            chars: u32::try_from(prepared.chars).unwrap_or(u32::MAX),
+            chars: u32::try_from(chars).unwrap_or(u32::MAX),
             astral: prepared.astral.clone(),
         };
         layout.attachment_widths = prepared
             .attachments
             .iter()
-            .map(|&(at, a)| (at, a.width))
+            .map(|a| (a.at, a.width))
             .chain(prepared.joiners.iter().map(|&k| (k, Points::ZERO)))
             .collect();
         layout.attachment_widths.sort_unstable_by_key(|&(k, _)| k);
         if prepared.grows {
-            let grown = prepared.grown(Some(size.width), true);
+            let grown = prepared.grown::<true>(Some(size.width));
             let (above, below) = grown.first;
             layout.attachments = grown.views;
             layout.line.height += above + below;
@@ -2499,13 +2505,6 @@ impl TextEngine for ApproxTextEngine {
     }
 }
 
-/// How far below its top the baseline of a line is: the natural ascent plus
-/// half-leading.
-fn approx_baseline(font: Points, line: Points) -> Points {
-    let natural = font * 1.2;
-    natural + (line - natural) * 0.5
-}
-
 /// The lines of a text whose inline views make some of them taller
 /// ([`ApproxPrepared::grown`]).
 #[derive(Default)]
@@ -2547,22 +2546,36 @@ impl ApproxPrepared {
         self.max_lines == 0 || row < self.max_lines as f32
     }
 
+    /// How far a view reaches past the top and the bottom of its line, at
+    /// least 0. The font has no descent, so the baseline of a tight line is
+    /// below its bottom, and so is what stands on it: that is not past it.
+    fn past(&self, a: &ApproxView) -> (Points, Points) {
+        let below = (self.line - self.baseline).max(Points::ZERO);
+        (
+            (a.ascent - self.baseline).max(Points::ZERO),
+            (a.descent - below).max(Points::ZERO),
+        )
+    }
+
     /// Its lines, each as much taller as the views on it reach past it, and
-    /// with `place` where these are.
-    fn grown(&self, width: Option<Points>, place: bool) -> ApproxGrown {
-        let baseline = approx_baseline(self.strut_font, self.line);
+    /// with `PLACE` where these are.
+    fn grown<const PLACE: bool>(&self, width: Option<Points>) -> ApproxGrown {
         let mut grown = ApproxGrown::default();
+        if PLACE {
+            grown.views.reserve(self.attachments.len());
+        }
         let size = self.flow(width, |a, row, x| {
             let shown = self.shows(row);
             if shown {
                 if row != grown.row {
                     grown.next_line(row);
                 }
-                let (above, below) = grown.past;
-                grown.past = (above.max(a.past.0), below.max(a.past.1));
+                let ((above, below), past) = (grown.past, self.past(a));
+                grown.past = (above.max(past.0), below.max(past.1));
             }
-            if place {
-                let at = point(x, self.line * row + grown.taller + (baseline - a.ascent));
+            if PLACE {
+                let top = self.baseline - a.ascent;
+                let at = point(x, self.line * row + grown.taller + top);
                 grown.views.push(shown.then_some(at));
             }
         });
@@ -2584,17 +2597,16 @@ impl ApproxPrepared {
         let limit = width
             .filter(|w| *w > Points::ZERO)
             .unwrap_or(Points(f32::INFINITY));
-        let whole = [self.chars - self.joiners.len()];
         let paragraphs = if self.breaks.is_empty() {
-            &whole[..]
+            std::slice::from_ref(&self.wide)
         } else {
             &self.breaks
         };
-        let mut views = self
-            .attachments
-            .iter()
-            .map(|(k, a)| (*k as usize - self.joiners.partition_point(|j| j < k), a))
-            .peekable();
+        let mut views = self.attachments.iter().map(|a| {
+            let joiners = self.joiners.partition_point(|&j| j < a.at);
+            (a.at as usize - joiners, a)
+        });
+        let mut view = views.next();
         let mut widest = Points::ZERO;
         let mut row = 0.;
         let mut start = 0;
@@ -2602,7 +2614,7 @@ impl ApproxPrepared {
             let end = start + chars;
             let mut x = self.indent;
             loop {
-                let next = views.next_if(|&(k, _)| k < end);
+                let next = view.filter(|&(k, _)| k < end);
                 let k = next.map_or(end, |(k, _)| k);
                 x += Points(k.saturating_sub(start) as f32 * self.font.0 * 0.55);
                 if x > limit {
@@ -2620,6 +2632,7 @@ impl ApproxPrepared {
                 place(a, row, x);
                 x += a.width.min(limit);
                 start = k + 1;
+                view = views.next();
             }
             widest = widest.max(x);
             row += 1.;
