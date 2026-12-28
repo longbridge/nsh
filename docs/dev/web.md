@@ -116,6 +116,11 @@ runs within a case reuse its Player. Request gates and explicit fixture events c
 than fixed delays. Assertions cover public promise outcomes, cleanup and a usable replacement, independently
 of garbage-collection timing or whether a detached realm resumes its JavaScript continuation.
 
+The suite also imports every module whole and looks for each name of `crates/nsh-platform-web/tests/native-exports.txt`,
+what the modules export on the native hosts: a name the browser runtime does not serve is `undefined` in a published
+app, which stops at its first use. A test of `nsh-js` keeps that list, so an export added there fails it until the
+name is listed, and fails here until the browser runtime serves it.
+
 Chromium's `--suite interaction` checks every state style (`hoverStyle` / `activeStyle` under real mouse input,
 `focusStyle` / `focusWithinStyle` under Tab), a list's `contentClass`, a scroll view's `contentStyle` /
 `contentClass` (children inserted before and after its content container is made), platform props and tooltips.

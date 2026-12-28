@@ -2,11 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { configureAPIs } from "./scope.js";
 
-test("desktop tray and global shortcuts retain their off-platform behavior", async () => {
+test("desktop menus, tray and global shortcuts retain their off-platform behavior", async () => {
   const desktop = {};
   const modules = { exports: new Map([["nsh/desktop", desktop]]) };
   configureAPIs({}, modules, {}, () => true, { titleBar: () => ({ height: 0 }) });
   assert.equal(desktop.isAvailable, false);
+  desktop.Menu.setApplicationMenu([]);
+  desktop.Menu.setDockMenu([]);
+  desktop.Menu.setMenuBar("autoHide");
+  desktop.Menu.perform("copy");
+  assert.equal(await desktop.Menu.popup([]), undefined);
   desktop.Tray.set({ tooltip: "Gallery", menu: [] });
   desktop.Tray.set(null);
   let pressed = false;
@@ -62,4 +67,25 @@ test("a GPU view is a gpuview with its renderer's name, props and events, and it
     ["prop", "gpuview", "onNativeEvent", "fn"],
     ["insert", "gpuview", "Pulses: 0"],
   ]);
+});
+
+test("a tab's icon is the props a TabBar reads, whatever else it is given", () => {
+  const modules = { exports: new Map() };
+  configureAPIs({}, modules, {}, () => true, { titleBar: () => ({ height: 0 }) });
+  const { Icon } = modules.exports.get("nsh/mobile");
+  assert.deepEqual(Icon({ svg: "<svg/>" }), { svg: "<svg/>" });
+  assert.deepEqual(Icon({ get symbol() { return "house"; } }), { symbol: "house" });
+  assert.deepEqual(Icon({ svg: "<svg/>", symbol: "house", size: 24 }), { svg: "<svg/>", symbol: "house" });
+  assert.deepEqual(Icon({ svg: undefined, symbol: 3 }), {});
+  assert.deepEqual(Icon(), {});
+});
+
+test("each shader view is a component of its own tag", () => {
+  const nsh = {};
+  const rt = { element: tag => ({ tag }), spread: (node, props) => { node.props = Object.keys(props); }, insert: (node, children) => { node.children = children(); } };
+  configureAPIs(nsh, { exports: new Map() }, { rt }, () => true, { titleBar: () => ({ height: 0 }) });
+  assert.deepEqual(nsh.ShaderEffect({ progress: 1, children: "inside" }), { tag: "shadereffect", props: ["progress", "children"], children: "inside" });
+  assert.equal(nsh.ShaderTransition({}).tag, "shadertransition");
+  assert.equal(nsh.ScreenEffect({}).tag, "screeneffect");
+  assert.equal(nsh.ScreenTransition({}).tag, "screentransition");
 });

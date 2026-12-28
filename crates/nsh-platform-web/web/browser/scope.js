@@ -57,11 +57,11 @@ export function configureAPIs(nsh, modules, dom, active, env, page = {}) {
     },
     windows: () => [], focusedWindow: () => null,
     windowState: () => null, displays: () => [],
-    Menu: { setApplicationMenu() {}, popup: () => Promise.resolve() },
+    Menu: { setApplicationMenu() {}, setDockMenu() {}, setMenuBar() {}, perform() {}, popup: () => Promise.resolve() },
     Tray: { set() {} },
     GlobalShortcut: { register: () => Promise.resolve(false), unregister() {}, unregisterAll() {} },
   });
-  for (const [name, tag] of Object.entries({View:"view",Text:"text",Scroll:"scroll",Overlay:"overlay",Image:"image",WebView:"webview",Video:"video",Shader:"shader"})) {
+  for (const [name, tag] of Object.entries({View:"view",Text:"text",Scroll:"scroll",Overlay:"overlay",Image:"image",WebView:"webview",Video:"video",Shader:"shader",ShaderEffect:"shadereffect",ShaderTransition:"shadertransition",ScreenEffect:"screeneffect",ScreenTransition:"screentransition"})) {
     const Component = props => {const node = dom.rt.element(tag);dom.rt.spread(node,props);if ("children" in props) dom.rt.insert(node,()=>props.children);return node;};
     nsh[name] = Object.assign(Component, nsh[name]);
   }
@@ -99,6 +99,16 @@ export function configureAPIs(nsh, modules, dom, active, env, page = {}) {
 
   const mobile = modules.exports.get("nsh/mobile") ?? {};
   mobile.InputAccessoryView = () => null; // Off-iOS behavior, in the app realm.
+  // A tab's icon as data, for the `TabBar` that decodes it: a view given
+  // one renders nothing.
+  mobile.Icon = props => {
+    const icon = {};
+    for (const key of ["svg", "symbol"]) {
+      const value = props?.[key];
+      if (typeof value === "string") icon[key] = value;
+    }
+    return icon;
+  };
   modules.exports.set("nsh/mobile", mobile);
   const base = modules.exports.get("nsh/base");
   if (base) base.Input = props => { const node = dom.rt.element("input"); dom.rt.spread(node, props); return node; };

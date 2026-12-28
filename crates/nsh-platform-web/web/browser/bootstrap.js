@@ -6315,6 +6315,11 @@
 				setTheme(theme) {
 					write(406, [theme]);
 					tokens.update((value) => value + 1);
+				},
+				setSnapToWindowMargin(points) {
+					if (!Number.isFinite(points) || points < 0) throw new TypeError("setSnapToWindowMargin: expected a number of points, 0 or more");
+					dom.rootProp("snapToWindowMargin", points);
+					wake();
 				}
 			},
 			insets,
@@ -7361,6 +7366,9 @@
 			displays: () => [],
 			Menu: {
 				setApplicationMenu() {},
+				setDockMenu() {},
+				setMenuBar() {},
+				perform() {},
 				popup: () => Promise.resolve()
 			},
 			Tray: { set() {} },
@@ -7378,7 +7386,11 @@
 			Image: "image",
 			WebView: "webview",
 			Video: "video",
-			Shader: "shader"
+			Shader: "shader",
+			ShaderEffect: "shadereffect",
+			ShaderTransition: "shadertransition",
+			ScreenEffect: "screeneffect",
+			ScreenTransition: "screentransition"
 		})) {
 			const Component = (props) => {
 				const node = dom.rt.element(tag);
@@ -7434,6 +7446,14 @@
 		};
 		const mobile = modules.exports.get("nsh/mobile") ?? {};
 		mobile.InputAccessoryView = () => null;
+		mobile.Icon = (props) => {
+			const icon = {};
+			for (const key of ["svg", "symbol"]) {
+				const value = props?.[key];
+				if (typeof value === "string") icon[key] = value;
+			}
+			return icon;
+		};
 		modules.exports.set("nsh/mobile", mobile);
 		const base = modules.exports.get("nsh/base");
 		if (base) base.Input = (props) => {
