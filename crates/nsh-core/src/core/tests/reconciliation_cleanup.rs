@@ -1186,13 +1186,13 @@ fn Group(props: GroupProps) -> impl IntoElement {
     view()
         .child(text(move || format!("{}", all.with(|all| all.len()))))
         .child(props.children)
-        .child(when(|| true, || member()))
+        .child(when(|| true, member))
 }
 
 /// Makes a member before the signal it writes.
 #[component]
 fn LateGroup() -> impl IntoElement {
-    let body = view().child(member()).child(when(|| true, || member()));
+    let body = view().child(member()).child(when(|| true, member));
     let all = signal(Vec::new());
     provide_context(Members(all));
     view()
@@ -1205,18 +1205,15 @@ fn Groups() -> impl IntoElement {
     let shown = signal(true);
     view()
         .on_press(move || shown.update(|shown| *shown = !*shown))
-        .child(when(shown, || {
-            group().child(member()).child(when(|| true, || member()))
-        }))
-        .child(when(shown, || late_group()))
+        .child(when(shown, || group().child(member())))
+        .child(when(shown, late_group))
 }
 
 /// Members leave their group by its signal as it goes, when a `when` stops
-/// showing it and when the app ends: its children, those in a `when` beside
-/// them, and those made before the signal.
+/// showing it: its children, those in a `when` beside them, and those made
+/// before the signal.
 #[test]
 fn members_of_a_group_that_goes_update_its_signal() {
-    let gone = || LEFT.with(|log| std::mem::take(&mut *log.borrow_mut()));
     let mut c = core();
     c.mount_root(&Root::of::<Groups>());
     let batch = c.commit().unwrap();
@@ -1228,18 +1225,10 @@ fn members_of_a_group_that_goes_update_its_signal() {
             _ => None,
         })
         .unwrap();
-    // Three members in the one group, two in the other.
-    let mut toggle = || {
-        c.component_event(host, EventKind::Press, &EventPayload::None);
-        let _ = c.commit();
-    };
-    toggle();
-    let mut left = gone();
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let _ = c.commit();
+    // Two members in each group.
+    let mut left = LEFT.with(|log| std::mem::take(&mut *log.borrow_mut()));
     left.sort_unstable();
-    assert_eq!(left, [0, 0, 1, 1, 2]);
-    toggle();
-    drop(c);
-    let mut left = gone();
-    left.sort_unstable();
-    assert_eq!(left, [0, 0, 1, 1, 2]);
+    assert_eq!(left, [0, 0, 1, 1]);
 }

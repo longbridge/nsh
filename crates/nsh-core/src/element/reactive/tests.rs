@@ -1741,6 +1741,9 @@ fn a_cleanup_finds_a_failed_memo_gone() {
 #[derive(Clone, Copy)]
 struct Around(Signal<i32>, Memo<i32>, Stored<i32>);
 
+/// What cleanups read of an [`Around`], in the order they ran.
+type Reads = Rc<RefCell<Vec<(i32, i32, i32)>>>;
+
 impl Around {
     fn new() -> Self {
         let count = signal(1);
@@ -1749,7 +1752,7 @@ impl Around {
 
     /// Adds a cleanup to the current owner that logs what it reads of the
     /// values in `around` when it runs.
-    fn log_in_cleanup(around: &Rc<Cell<Option<Self>>>, log: &Rc<RefCell<Vec<(i32, i32, i32)>>>) {
+    fn log_in_cleanup(around: &Rc<Cell<Option<Self>>>, log: &Reads) {
         let (around, log) = (around.clone(), log.clone());
         cleanup(move || {
             let Self(count, twice, kept) = around.get().unwrap();
@@ -1768,7 +1771,7 @@ impl Around {
 /// before or after it, whether or not the owner has a cleanup itself.
 #[test]
 fn a_cleanup_inside_an_owner_finds_its_values() {
-    type Child = fn(Rc<Cell<Option<Around>>>, Rc<RefCell<Vec<(i32, i32, i32)>>>);
+    type Child = fn(Rc<Cell<Option<Around>>>, Reads);
     let children: [(&str, Child); 4] = [
         ("an effect", |around, log| {
             effect(move || Around::log_in_cleanup(&around, &log));
