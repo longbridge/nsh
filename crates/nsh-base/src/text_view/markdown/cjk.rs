@@ -371,6 +371,9 @@ mod tests {
         // destination, or starts code with a `|` that ends no cell.
         compare("[a](/`b)**注意：**请 `c`");
         compare("a|b\n-|-\n# c\n`d|`**注意：**请 `e`");
+        // What looks like a destination: a link is in the label.
+        compare("[\\![a](/b)](**注意：**请)");
+        compare("[[a]](**注意：**请)\n\n[a]: /b");
         // A small LCG: no random-number dependency.
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut fewer = 0;

@@ -39,9 +39,6 @@ pub(super) fn url_end(
     let start = at + prefix;
     // Whether its path has started, as far as it was looked for.
     let (mut in_path, mut looked) = (false, start);
-    // Whether a bracket is open in it: the next one closes that one, and no
-    // link's label.
-    let mut opened = false;
     let mut end = start;
     let may_end = |&b: &u8| !b.is_ascii() || MAY_END[b as usize];
     while let Some(len) = bytes[end..].iter().position(may_end) {
@@ -51,7 +48,7 @@ pub(super) fn url_end(
         match c {
             // Where the parser ends a literal itself.
             '<' => return Some((end, false)),
-            ']' if !opened && rest.starts_with(['(', '[']) => return Some((end, false)),
+            ']' if rest.starts_with(['(', '[']) => return Some((end, false)),
             '>' if ends(end) => return Some((end, false)),
             '`' | '|' if ends(end) => {
                 // Else the URL goes on, over what is not its own if CJK text comes
@@ -76,10 +73,17 @@ pub(super) fn url_end(
             }
             _ => {}
         }
-        opened |= c == '[';
         end += c.len_utf8();
     }
     Some((source.len(), false))
+}
+
+/// Whether the parser takes `b` at the end of a bare URL for text after it.
+pub(super) fn may_follow(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'"' | b'\'' | b')' | b'*' | b',' | b'.' | b':' | b';' | b'?' | b']' | b'_' | b'~'
+    )
 }
 
 /// The ASCII characters that [`url_end`] looks at.
@@ -212,17 +216,22 @@ mod tests {
             "[存档](https://b.dev/2020/https://a.dev)，请看",
             "[跳转](/go?to=https://a.dev)**「重点」**",
             "![图](/img?src=https://a.dev/b.png \"https://a.dev\")，请看",
+            // Its label has a link in it.
+            "![[图](/a)](https://a.dev/b.png)**「重点」**",
             "<a href='https://a.dev'>请看</a>",
             "<img src=\"https://a.dev/b.png\"/>请看",
         ] {
             check(text, text);
         }
-        // A bracket or a quotation mark of its own.
-        check(
-            "https://a.dev/a[0](b)，请看",
-            "https://a.dev/a[0](b)|，请看",
-        );
+        // A quotation mark of its own.
         check("https://a.dev/o'/，请看", "https://a.dev/o'/|，请看");
+        // The parser itself ends a URL before `](`.
+        check("https://a.dev/a[0](b)，请看", "https://a.dev/a[0](b)，请看");
+        // So this label ends at the first `]`, and a bare URL is behind it.
+        check(
+            "[https://a.dev/a[0]](https://a.dev/a[0])，请看",
+            "[https://a.dev/a[0]](https://a.dev/a[0])|，请看",
+        );
         // Not in code: that ends on the next line, or a destination has the
         // backtick.
         check(

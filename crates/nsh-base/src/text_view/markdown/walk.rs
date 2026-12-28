@@ -25,7 +25,7 @@ pub(super) struct Found {
     /// Bare URLs and e-mail addresses.
     urls: bool,
     /// What lines start with, also behind the markers of quotes and list items:
-    /// a bit for each ASCII character.
+    /// a bit for each ASCII character, and that of `^` for a `[^` anywhere.
     starts: u128,
 }
 
@@ -56,7 +56,7 @@ impl Found {
         constructs.html_flow &= starts(b"<");
         constructs.definition &= starts(b"[");
         constructs.gfm_task_list_item &= starts(b"[");
-        // `[^`, which counts as any character.
+        // Anywhere, as `![^` starts the label of an image without footnotes.
         constructs.gfm_footnote_definition &= starts(b"^");
         constructs.gfm_label_start_footnote &= starts(b"^");
     }
@@ -102,14 +102,22 @@ pub(super) fn walk(text: &str, urls: bool) -> (Places, Found) {
     (walk.places, walk.found)
 }
 
+/// What an open label is of, if a destination comes behind its `]`.
+#[derive(Clone, Copy, PartialEq)]
+enum Label {
+    Image,
+    Link,
+    /// Neither: a link is in it, and no link is in another one.
+    Text,
+}
+
 struct Walk<'a> {
     text: &'a str,
     urls: bool,
     places: Places,
     found: Found,
     runs: Runs,
-    /// The labels that are open, and whether each is an image's.
-    labels: Vec<bool>,
+    labels: Vec<Label>,
     /// Where the destination and the title end of what looks like a link where
     /// that is not `sure`.
     resource: usize,
@@ -227,18 +235,22 @@ impl Walk<'_> {
             b'[' | b']' | b'<' if escaped(bytes, at) => {}
             b'[' => {
                 let before = at.checked_sub(1).map(|at| bytes[at]);
+                let footnote = bytes.get(next) == Some(&b'^');
+                self.found.starts |= u128::from(footnote) << b'^';
                 // The label of a footnote or of a reference may be of no link.
-                self.sure &= bytes.get(next) != Some(&b'^') && before != Some(b']');
-                self.labels.push(before == Some(b'!'));
+                self.sure &= !footnote && before != Some(b']');
+                let image = before == Some(b'!') && !escaped(bytes, at - 1);
+                let label = if image { Label::Image } else { Label::Link };
+                self.labels.push(label);
                 self.runs.lose(self.text, &mut self.places);
             }
-            b']' => {
-                if let Some(image) = self.labels.pop()
-                    && bytes.get(next) == Some(&b'(')
-                {
-                    return self.resource(next + 1, image);
+            b']' => match self.labels.last() {
+                Some(&label) if label != Label::Text && bytes.get(next) == Some(&b'(') => {
+                    self.labels.pop();
+                    return self.resource(next + 1, label);
                 }
-            }
+                _ => self.end_label(),
+            },
             b'|' => {
                 if !self.labels.is_empty() && !escaped(bytes, at) && self.in_row(at) {
                     self.labels.clear();
@@ -254,6 +266,14 @@ impl Walk<'_> {
             }
         }
         next
+    }
+
+    /// Takes a `]` without a destination behind it.
+    fn end_label(&mut self) {
+        if self.labels.pop() == Some(Label::Link) {
+            // It may be a link by its definition.
+            self.sure &= self.labels.is_empty();
+        }
     }
 
     /// Takes the backticks `ticks`. Returns the end of the code they start, if
@@ -291,9 +311,9 @@ impl Walk<'_> {
         }
     }
 
-    /// Takes the destination and the title that a link, or an `image`, may have
-    /// at byte `at`, behind the `(`. Returns where to go on.
-    fn resource(&mut self, at: usize, image: bool) -> usize {
+    /// Takes the destination and the title that the link or the image of `label`
+    /// may have at byte `at`, behind the `(`. Returns where to go on.
+    fn resource(&mut self, at: usize, label: Label) -> usize {
         let bytes = self.text.as_bytes();
         let len = resource_len(&bytes[at..]);
         let Some(len) = len.filter(|len| !bytes[at..at + len].contains(&b'|') || !self.in_row(at))
@@ -302,9 +322,12 @@ impl Walk<'_> {
             self.sure = false;
             return at;
         };
-        if !image {
-            // No link is in another one.
-            self.labels.clear();
+        if label == Label::Link {
+            for around in &mut self.labels {
+                if *around == Label::Link {
+                    *around = Label::Text;
+                }
+            }
         }
         if self.sure {
             return at + len;
@@ -341,8 +364,16 @@ impl Walk<'_> {
         if before_cjk {
             self.places.push((end, END));
         }
-        // The parser takes the runs at the end of a bare URL for text after it,
-        // but not with a mark after them.
+        // The parser takes the punctuation marks at the end of a bare URL for text
+        // after it, but not the runs with a mark after them. A bracket among
+        // them ends a label.
+        if !self.labels.is_empty() {
+            let after = bytes[at..end].iter().rev();
+            let after = after.take_while(|&&b| autolink::may_follow(b));
+            for _ in after.filter(|&&b| b == b']') {
+                self.end_label();
+            }
+        }
         Some(end)
     }
 
@@ -565,6 +596,7 @@ mod tests {
         check("见 https://a.dev", false, true, "");
         check("见 WWW.a.dev", false, true, "");
         check("写给 a@b.dev", false, true, "");
+        check("中 ![^1](/b)", false, false, "^");
         // Not where the parser takes what they are in as a whole.
         check("见 `https://a.dev` 中", false, false, "");
         check("见 [文](https://a.dev)", false, false, "");
@@ -581,7 +613,7 @@ mod tests {
 
     #[test]
     fn a_text_reads_the_same_without_what_it_has_none_of() {
-        const PIECES: [&str; 30] = [
+        const PIECES: [&str; 31] = [
             "中",
             "a",
             "\n",
@@ -599,6 +631,7 @@ mod tests {
             "[a]: ",
             "[ ] ",
             "[a](/b",
+            "![^1](/b)",
             " 'c'",
             ")",
             "    ",
