@@ -620,6 +620,20 @@ fn a_focused_view_is_clear_of_the_content_inset() {
 }
 
 #[test]
+fn an_overlay_after_a_list_follows_its_last_row_in_the_tab_order() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/overlay-after-list");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 4);
+}
+
+#[test]
 fn wrapped_text_scroll_width() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],

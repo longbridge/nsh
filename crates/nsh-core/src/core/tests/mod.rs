@@ -2075,7 +2075,7 @@ impl TextEngine for SizedEngine {
 
 /// The `tab_after` overlay `id`'s view was last mounted with in `batch`
 /// (`None` when its props were not mounted).
-fn tab_after_in(batch: &MountBatch, id: NodeId) -> Option<Option<NodeId>> {
+fn tab_after_in(batch: &MountBatch, id: NodeId) -> Option<Option<crate::TabAfter>> {
     batch.items.iter().rev().find_map(|i| match i {
         MountItem::ViewProps { id: at, props } if *at == id => Some(props.tab_after),
         _ => None,
