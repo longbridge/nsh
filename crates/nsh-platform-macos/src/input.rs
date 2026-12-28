@@ -134,6 +134,8 @@ pub(crate) struct WindowPress {
 pub(crate) struct Input {
     /// A press on a draggable background, waiting to be a click or a drag.
     window_press: RefCell<Option<WindowPress>>,
+    /// Until its release: the drag of a window that was behind the pointer as it began.
+    pub(crate) late_drag: Cell<Option<crate::chrome::LateDrag>>,
     /// The root view of the window the event being handled happened in: a
     /// window of the app's own (`Window.open`, [`crate::window`]), or
     /// `None` for the surface's root ([`enter`]).
@@ -1485,6 +1487,7 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
             // A press on a drag region left waiting (its release went elsewhere: the
             // window closed under it) must not take this press's drags.
             input.window_press.borrow_mut().take();
+            input.late_drag.take();
             if window_part_press(surface, event, x, y) {
                 return;
             }
@@ -1526,6 +1529,11 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
             motion(surface, x, y, time);
         }
         NSEventType::LeftMouseUp => {
+            if let Some(drag) = input.late_drag.take()
+                && let Some(window) = root.ns().window()
+            {
+                drag.released(&window);
+            }
             remember_pointer(surface, position, event);
             let mouse = Mouse::of(event);
             let button = if input.control_click.replace(false) {

@@ -1554,18 +1554,23 @@ pub(crate) fn drag_window(
         return;
     }
     crate::input::window_drag_started(surface, window);
-    catch_up_with_pointer(window, pressed);
+    let caught_up = catch_up_with_pointer(window, pressed);
+    surface.input.late_drag.set(caught_up);
     window.performWindowDragWithEvent(event);
 }
 
 /// Moves `window` by what the pointer covered since `pressed`. The window
 /// server drags a window from where the pointer is when `performWindowDragWithEvent:`
 /// is called, whatever the event says: what the pointer covered while the main thread
-/// was busy would stay between them for the whole drag (#8527).
-fn catch_up_with_pointer(window: &NSWindow, pressed: crate::input::ScreenPress) {
+/// was busy would stay between them for the whole drag (#8527). It has to go in the same
+/// transaction as the native drag: once flushed, the drag starts from the old place again.
+fn catch_up_with_pointer(
+    window: &NSWindow,
+    pressed: crate::input::ScreenPress,
+) -> Option<LateDrag> {
     // It may have entered full screen while the button was held.
     if full_screen(window) {
-        return;
+        return None;
     }
     let missed = pressed.pointer_since();
     let at = NSEvent::mouseLocation();
@@ -1591,8 +1596,34 @@ fn catch_up_with_pointer(window: &NSWindow, pressed: crate::input::ScreenPress) 
     };
     let frame = window.frame();
     let origin = caught_up_origin(frame, missed, ceiling);
-    if origin != frame.origin {
-        window.setFrameOrigin(origin);
+    if origin == frame.origin {
+        return None;
+    }
+    window.setFrameOrigin(origin);
+    Some(LateDrag {
+        pointer: at,
+        origin,
+    })
+}
+
+/// A native drag whose window [`catch_up_with_pointer`] moved first.
+#[derive(Clone, Copy)]
+pub(crate) struct LateDrag {
+    pointer: NSPoint,
+    origin: NSPoint,
+}
+
+impl LateDrag {
+    /// The button went up. A pointer that did not move during the native drag leaves the
+    /// window where the press found it: the window server puts it back there. It goes to
+    /// its place again, by way of another one, since AppKit still has it there and would
+    /// not send the same place.
+    pub(crate) fn released(self, window: &NSWindow) {
+        if NSEvent::mouseLocation() != self.pointer || full_screen(window) {
+            return;
+        }
+        window.setFrameOrigin(NSPoint::new(self.origin.x + 1.0, self.origin.y));
+        window.setFrameOrigin(self.origin);
     }
 }
 
