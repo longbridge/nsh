@@ -152,10 +152,12 @@ screen effects. Animated nested shaders still require the existing CPU picture a
 
 AppKit has no live regions, so `access.rs` posts an announcement for each change in one. A changed text is announced
 by `text_changed`, from the text itself: static text has it as its accessibility value and a heading with a level as its
-label, so neither attribute tells on its own. A text the app labelled, and any other view, is announced by `update` as
-its name (`Spec::name`) changes. A text that was not there before is not announced, nor is a hidden one or one in a
-view that is a single element with a label of its own; one in an alert is left to the alert, which is read whole once the
-batch is in.
+label, so neither attribute tells on its own. `update` announces a changed name (`Spec::name`): of a text the app
+labelled and of a view that is one element, in a region around them, and of the view that is the region.
+
+Not announced: what was not there before (a mounting view gets its listeners before its props, so `update` sees it once
+without a name), what is hidden, and a text in a view that is one element with a label of its own or whose new label was
+announced in the same batch. What changes in an alert is left to the alert, which is read whole once the batch is in.
 
 Every text update of an app passes here. `ANY_LIVE` keeps the walk to the views around a text away until some view has
 been a live region.

@@ -1313,7 +1313,7 @@ pub(crate) fn announce(element: &NSView, text: &str, priority: NSAccessibilityPr
 /// Brings what AppKit knows of the view up to date, and announces a new
 /// label in a live region.
 fn update(view: &NshView) {
-    let (asked, live, as_text, appeared, renamed) = {
+    let (asked, live, around, appeared, renamed) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let a = &s.props().accessibility;
@@ -1340,8 +1340,9 @@ fn update(view: &NshView) {
         if spec.role == Ax::Alert {
             ANY_ALERT.set(true);
         }
-        let live = a.live_region;
-        let is_text = s.text.is_some();
+        let is_text = s.kind == ViewKind::Text;
+        // A text is read as one that is in a region, even its own.
+        let live = Some(a.live_region).filter(|&live| live != LiveRegion::None && !is_text);
         // A text without a label of its own is announced as it changes
         // ([`text_changed`]).
         let own_text = is_text && a.label.is_none();
@@ -1349,15 +1350,15 @@ fn update(view: &NshView) {
         let old = access.spec.as_deref();
         let appeared = appears(old, &spec);
         // Its name, not its label: a heading's level moves its text between
-        // the two attributes, with nothing new to read. A text without a
-        // name is one that mounts: its listeners come before its props.
+        // the two attributes, with nothing new to read.
         let renamed = !own_text
             && (ANY_LIVE.get() || ANY_ALERT.get())
-            && old.is_some_and(|old| {
-                old.name() != spec.name() && (old.name().is_some() || !spec.role.reads_value())
-            });
-        // It is read in place of what is in it, as a text is.
-        let as_text = is_text || spec.grouped;
+            && old.is_some_and(|old| old.name() != spec.name());
+        // One element is read in place of what is in it, as a text is, in a
+        // region around it too. Not one without a name so far: it mounts,
+        // with its listeners before its props.
+        let around =
+            (is_text || spec.grouped) && renamed && old.is_some_and(|old| old.name().is_some());
         let asked = ASKED.get().then(|| (spec.clone(), access.ax.clone()));
         access.pending = asked.is_none();
         // Before AppKit's setters: a client they tell of the change reads
@@ -1366,7 +1367,7 @@ fn update(view: &NshView) {
             Some(old) => **old = spec,
             none => *none = Some(Box::new(spec)),
         }
-        (asked, live, as_text, appeared, renamed)
+        (asked, live, around, appeared, renamed)
     };
     // Release `view`'s state borrow before mutating AppKit accessibility
     // properties: active accessibility clients can query `ViewObj` methods
@@ -1389,10 +1390,10 @@ fn update(view: &NshView) {
         read_when_applied(alert);
         return;
     }
-    let live = if as_text {
-        live_around(view)
-    } else {
-        Some(live).filter(|&live| live != LiveRegion::None)
+    let live = match live {
+        Some(live) => (!is_hidden(view)).then_some(live),
+        None if around => live_around(view),
+        None => None,
     };
     let Some(live) = live else { return };
     let name = {
@@ -2014,8 +2015,9 @@ fn priority(live: LiveRegion) -> NSAccessibilityPriorityLevel {
 }
 
 /// The live region a text, or a view that is one element, is in: itself or
-/// a view around it. None if it is not read there: hidden, or in one element
-/// with a label of its own, which is what is read of it.
+/// a view around it. None if it is not read there: hidden, in one element
+/// with a label of its own, which is what is read of it, or in a view whose
+/// new label was announced in this batch.
 fn live_around(view: &NshView) -> Option<LiveRegion> {
     if !ANY_LIVE.get() {
         return None;
@@ -2027,10 +2029,12 @@ fn live_around(view: &NshView) -> Option<LiveRegion> {
             let s = v.state();
             let a = &s.props().accessibility;
             if around
-                && a.label.is_some()
-                && s.access()
+                && let Some(label) = a.label.as_deref()
+                && (s
+                    .access()
                     .and_then(|a| a.spec.as_deref())
                     .is_some_and(|spec| spec.grouped)
+                    || PENDING.with_borrow(|p| p.said.iter().any(|said| said == label)))
             {
                 return None;
             }
@@ -2547,17 +2551,63 @@ mod tests {
         assert_eq!(take_said(), ["2 unread"]);
     }
 
+    /// The label of a region that is not one element is read alone in the
+    /// batch that changes it; the texts in it are read in others.
+    #[test]
+    fn a_labelled_region_is_not_announced_twice_in_a_batch() {
+        let (region, text) = text_in_live_region();
+        set_accessibility(&region, |a| a.label = Some("1 unread".into()));
+        show_text(&text, "1");
+        take_said();
+        label(&region, &Some("2 unread".into()));
+        show_text(&text, "2");
+        assert_eq!(take_said(), ["2 unread"]);
+        show_text(&text, "3");
+        assert_eq!(take_said(), ["3"]);
+    }
+
     /// A view's listeners come before its props as it mounts, and its text
     /// after them.
     #[test]
     fn a_labelled_text_is_not_announced_as_it_mounts() {
-        let (_region, text) = text_in_live_region();
-        update(&text);
-        set_accessibility(&text, |a| a.label = Some("2 unread".into()));
-        show_text(&text, "2");
+        for own in [LiveRegion::None, LiveRegion::Polite] {
+            let (_region, text) = text_in_live_region();
+            update(&text);
+            set_accessibility(&text, |a| {
+                a.live_region = own;
+                a.label = Some("2 unread".into());
+            });
+            show_text(&text, "2");
+            assert!(take_said().is_empty(), "{own:?}");
+            label(&text, &Some("3 unread".into()));
+            assert_eq!(take_said(), ["3 unread"], "{own:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_is_not_announced_as_it_mounts_in_a_live_region() {
+        // SAFETY: a detached view, on this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (region, _text) = text_in_live_region();
+        let button = NshView::mounted(mtm, 3, ViewKind::View);
+        button.insert_before(&region, None);
+        button.state_mut().events.set(EventKind::Press, true);
+        events_changed(&button);
+        set_accessibility(&button, |a| a.label = Some("Retry".into()));
         assert!(take_said().is_empty());
-        label(&text, &Some("3 unread".into()));
-        assert_eq!(take_said(), ["3 unread"]);
+        label(&button, &Some("Retrying".into()));
+        assert_eq!(take_said(), ["Retrying"]);
+    }
+
+    #[test]
+    fn a_hidden_region_is_not_announced() {
+        let (region, _text) = text_in_live_region();
+        set_accessibility(&region, |a| {
+            a.hidden = true;
+            a.label = Some("1 unread".into());
+        });
+        label(&region, &Some("2 unread".into()));
+        assert!(take_said().is_empty());
     }
 
     /// The alert is read whole once the batch is in: its texts are not read
