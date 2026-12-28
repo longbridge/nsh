@@ -1380,7 +1380,7 @@ fn update(view: &NshView) {
         // One element is read in place of what is in it, as a text is: in a
         // region around it too.
         let as_text = is_text || spec.grouped;
-        let asked = ASKED.get().then(|| (spec.clone(), access.ax.clone()));
+        let asked = ASKED.get().then(|| spec.clone());
         access.pending = asked.is_none();
         // Before AppKit's setters: a client they tell of the change reads
         // the new description ([`reached`], [`invalid`]).
@@ -1393,7 +1393,9 @@ fn update(view: &NshView) {
     // Release `view`'s state borrow before mutating AppKit accessibility
     // properties: active accessibility clients can query `ViewObj` methods
     // synchronously from inside AppKit's setters and notifications.
-    if let Some((spec, previous)) = asked {
+    if let Some(spec) = asked {
+        // Taken, not copied: nothing else reads it while it is written.
+        let previous = std::mem::take(&mut view.state_mut().access_mut().ax);
         let written = apply(view.ns(), &spec, &previous);
         view.state_mut().access_mut().ax = written;
     } else {

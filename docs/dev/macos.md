@@ -156,8 +156,9 @@ label, so neither attribute tells on its own. `update` announces a changed name 
 labelled and of a view that is one element, in a region around them, and of the view that is the region.
 
 Not announced: what was not there before (a mounting view gets its listeners before its props, so `update` notes the
-views it first sees without a name in a batch), what is hidden, and a text in a view that is one element with a label of its own or whose new label was
-announced in the same batch. What changes in an alert is left to the alert, which is read whole once the batch is in.
+views it first sees without a name in a batch), what is hidden, and a text in a view that is one element with a label of
+its own or whose new label was announced in the same batch. What changes in an alert is left to the alert, which is read
+whole once the batch is in.
 
 Every text update of an app passes here, and walking up from a text loads a weak reference for each view around it. A
 text that is in no live region remembers so (`Applied::outside`) until one could be around it: `REGIONS` changes when a
