@@ -803,6 +803,9 @@ pub(super) struct ListState {
     /// The list's viewport grew since [`ListState::anchor_end`] last
     /// anchored the end: the platform clamps to an end that came nearer.
     pub(super) grew: bool,
+    /// How much longer than the content the platform was told it is
+    /// ([`ListState::hold_end`]).
+    pub(super) held: f32,
     /// Where the list rests ([`ListAlignment`]; an inverted list ignores it).
     pub(super) alignment: ListAlignment,
     /// `stickyHeaderIndices`, sorted.
@@ -986,6 +989,7 @@ impl ListState {
             revealing: false,
             resized: false,
             grew: false,
+            held: 0.0,
             start_threshold: START_THRESHOLD,
             max_overscan: MAX_OVERSCAN,
             cost_stale: false,
@@ -2706,6 +2710,20 @@ impl ListState {
         self.anchored_end = end;
         self.offset += delta;
         delta
+    }
+
+    /// After [`ListState::anchor_end`]: works out how much longer than the
+    /// content the platform is told it is ([`ListState::held`]). A list that
+    /// waits for its last row's size scrolls once, to where the row really
+    /// ends; when its viewport grew meanwhile by more than the row's
+    /// estimate, a platform would clamp the offset first, and that scroll
+    /// count it twice.
+    pub(super) fn hold_end(&mut self) {
+        self.held = if self.grew && !self.user_owns_scroll() {
+            (self.offset - self.end_offset()).max(0.0)
+        } else {
+            0.0
+        };
     }
 
     /// Whether the last [`ListState::anchor_end`] left the end to an animated

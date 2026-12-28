@@ -1837,36 +1837,6 @@ fn rows_arriving_as_the_viewport_grows_keep_the_list_at_its_end() {
     );
 }
 
-/// List 2's scroll view as a platform keeps it: the offset clamped to the
-/// content and the viewport whenever one of them changes (see "Platforms
-/// clamp scroll offsets to the content" in `docs/dev/pitfalls.md`).
-#[derive(Default)]
-struct ClampingScroll {
-    viewport: f32,
-    content: f32,
-    offset: f32,
-}
-
-impl ClampingScroll {
-    fn apply(&mut self, batch: &MountBatch) {
-        for item in &batch.items {
-            match item {
-                MountItem::Frame { id: 2, frame } => self.viewport = frame.size.height.0,
-                MountItem::ScrollContent { id: 2, size } => self.content = size.height.0,
-                MountItem::ScrollBy { id: 2, dy, .. } => self.offset += dy.0,
-                MountItem::Command {
-                    id: 2,
-                    command: Command::ScrollTo { y, .. },
-                } => self.offset = y.0,
-                _ => continue,
-            }
-            self.offset = self
-                .offset
-                .clamp(0.0, (self.content - self.viewport).max(0.0));
-        }
-    }
-}
-
 /// A phone turned with the keyboard up: the keyboard goes away first and
 /// the viewport grows, then the rows wrap at the landscape width and the
 /// keyboard comes back. The platform clamps the offset in the first step,
@@ -1891,6 +1861,7 @@ fn follow_end_survives_a_viewport_growth_reported_late() {
                 viewport: 400.0,
                 content: 5000.0,
                 offset: 4600.0,
+                ..ClampingScroll::of(2)
             };
             apply(
                 &mut c,
@@ -1948,6 +1919,7 @@ fn a_bottom_aligned_list_survives_a_viewport_growth_reported_late() {
                     viewport: 400.0,
                     content: 5000.0,
                     offset: 4600.0 - above,
+                    ..ClampingScroll::of(2)
                 };
                 c.apply(style_op(2, &[("height", StyleValue::Number(700.0))]))
                     .unwrap();
@@ -1975,6 +1947,123 @@ fn a_bottom_aligned_list_survives_a_viewport_growth_reported_late() {
             }
         }
     }
+}
+
+/// A row arrives as the viewport grows by more than the row's estimate, and
+/// JS renders it for the next commit, which may shrink the viewport again.
+/// The platform clamps the offset whenever the viewport or the content
+/// changes, whether it reports that in between or not: the list rests at its
+/// end, not short of it by what was clamped.
+#[test]
+fn a_row_rendered_after_the_viewport_grew_leaves_the_list_at_its_end() {
+    for (row, viewport) in [
+        (10.0, 468.0),
+        (30.0, 468.0),
+        (50.0, 468.0),
+        (68.0, 468.0),
+        (200.0, 468.0),
+        (30.0, 300.0),
+    ] {
+        for reports in [false, true] {
+            let mut c = core();
+            estimated_list(&mut c);
+            apply(
+                &mut c,
+                vec![
+                    Op::SetProp {
+                        id: 2,
+                        prop: Prop::ListAlignment(crate::ListAlignment::Bottom),
+                    },
+                    Op::SetProp {
+                        id: 2,
+                        prop: Prop::FollowEnd(Some(px(40.0)), false),
+                    },
+                ],
+            );
+            let (mut next_id, mut cells) = (100, Vec::new());
+            let height = |index: u32| if index < 100 { 50.0 } else { row };
+            let mut render = |c: &mut Core<FakeEngine>| {
+                render_sized_binds(c, &mut next_id, &mut cells, &height, usize::MAX)
+            };
+            let mut platform = ClampingScroll::of(2);
+            let report = |c: &mut Core<FakeEngine>, platform: &ClampingScroll| {
+                c.set_scroll_offset(2, point(px(0.0), px(platform.offset)), platform.applied);
+            };
+            loop {
+                let batch = c.commit();
+                batch.iter().for_each(|b| platform.apply(b));
+                report(&mut c, &platform);
+                if render(&mut c) == 0 && batch.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(platform.offset, 4600.0, "opens at its end");
+
+            apply(
+                &mut c,
+                vec![
+                    style_op(2, &[("height", StyleValue::Number(468.0))]),
+                    Op::SetProp {
+                        id: 2,
+                        prop: Prop::Count(101),
+                    },
+                ],
+            );
+            platform.apply(&c.commit().expect("the viewport grew"));
+            assert_eq!(
+                (platform.offset, platform.content),
+                (4600.0, 5068.0),
+                "nothing is clamped while the row has no size"
+            );
+            if reports {
+                report(&mut c, &platform);
+            }
+            assert!(render(&mut c) > 0, "the new row");
+            apply(
+                &mut c,
+                vec![style_op(2, &[("height", StyleValue::Number(viewport))])],
+            );
+            platform.apply(&c.commit().expect("the new row has its size"));
+            assert_eq!(
+                (platform.offset, platform.content),
+                (5000.0 + row - viewport, 5000.0 + row),
+                "a row of {row}, then a viewport of {viewport}, reports {reports}"
+            );
+        }
+    }
+}
+
+/// The app scrolls past the end while the list waits for its new row: the
+/// content it is held with makes no room for that.
+#[test]
+fn a_scroll_past_the_end_of_a_list_that_waits_for_a_row_stays_in_its_content() {
+    let mut c = bottom_aligned_list(Some(px(40.0)), 4600.0);
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("height", StyleValue::Number(468.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(101),
+            },
+            Op::Command {
+                id: 2,
+                command: Command::ScrollTo {
+                    x: px(0.0),
+                    y: px(10_000.0),
+                    animated: false,
+                },
+            },
+        ],
+    );
+    let mut platform = ClampingScroll {
+        viewport: 400.0,
+        content: 5000.0,
+        offset: 4600.0,
+        ..ClampingScroll::of(2)
+    };
+    platform.apply(&c.commit().expect("the viewport grew"));
+    assert_eq!((platform.offset, platform.content), (4600.0, 5068.0));
 }
 
 /// The same move leaves alone a reader whose place the grown viewport
@@ -2122,7 +2211,7 @@ fn an_inverted_list_whose_viewport_and_header_grow_together_stays_at_its_end() {
                 },
             ],
         );
-        let mut native = ClampingScroll::default();
+        let mut native = ClampingScroll::of(2);
         let (mut next_id, mut cells) = (100, Vec::new());
         native.apply(&c.commit().expect("the list"));
         while render_binds(&mut c, &mut next_id, &mut cells, 50.0) > 0 {
