@@ -762,13 +762,25 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     if blend != "normal" {
         let _ = write!(css, "mix-blend-mode:{blend};");
     }
-    if s.outline.is_visible() {
+    // When `outline-color` or `outline-width` is transitioned, omitting
+    // `outline` lets CSS fall back to its initial values (`medium` = 3px,
+    // `currentColor`), flashing a thick foreground-colored ring during the
+    // transition. Keep `outline` explicit (and transparent when width is 0,
+    // since `Outline::NONE` carries `Color::BLACK`) whenever it transitions.
+    let transitions_outline = s.transition.as_ref().is_some_and(|t| {
+        t.properties.has(TransitionProps::COLORS) || t.properties.has(TransitionProps::SHAPE)
+    });
+    if s.outline.is_visible() || transitions_outline {
+        let color = if s.outline.is_visible() || s.outline.color.is_transparent() {
+            css_color(s.outline.color)
+        } else {
+            css_color(Color::TRANSPARENT)
+        };
         let _ = write!(
             css,
-            "outline:{}px {} {};outline-offset:{}px;",
+            "outline:{}px {} {color};outline-offset:{}px;",
             s.outline.width.0,
             border_style(s.outline.style),
-            css_color(s.outline.color),
             s.outline.offset.0
         );
     }
@@ -3449,6 +3461,41 @@ mod tests {
             assert!(!page.released.contains(name));
         }
         assert!(page.released.len() >= 60 * 10 - KEEP_UNUSED);
+    }
+
+    #[test]
+    fn invisible_outline_stays_explicit_when_outline_transitions() {
+        let mut t_both = nsh_core::Transition::default();
+        t_both.properties = TransitionProps(TransitionProps::COLORS | TransitionProps::SHAPE);
+        let mut transparent_with_width = ViewStyle::default();
+        transparent_with_width.outline = nsh_core::Outline {
+            width: Points(1.0),
+            color: Color::TRANSPARENT,
+            style: BorderStyle::Solid,
+            offset: Points(-1.0),
+        };
+        transparent_with_width.transition = Some(t_both);
+        let (css, _) = view_css(&transparent_with_width);
+        assert!(
+            css.contains("outline:1px solid rgba(0,0,0,0.000);outline-offset:-1px;"),
+            "unexpected css: {css}"
+        );
+
+        let mut t_colors = nsh_core::Transition::default();
+        t_colors.properties = TransitionProps(TransitionProps::COLORS);
+        let mut none_with_transition = ViewStyle::default();
+        none_with_transition.transition = Some(t_colors);
+        let (css, _) = view_css(&none_with_transition);
+        assert!(
+            css.contains("outline:0px solid rgba(0,0,0,0.000);outline-offset:0px;"),
+            "unexpected css: {css}"
+        );
+
+        let (plain_css, _) = view_css(&ViewStyle::default());
+        assert!(
+            !plain_css.contains("outline:"),
+            "unexpected css: {plain_css}"
+        );
     }
 
     #[test]
