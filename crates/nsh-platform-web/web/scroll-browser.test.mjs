@@ -65,7 +65,9 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
         const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
         // A list of its own each way, and a list in its parent's viewport:
         // a plain view whose props say its cells are read in screen order.
-        for (const mode of ['vertical','horizontal','page']) {
+        // And one whose cell sticks to the bottom: its track starts with
+        // the room it travels, not with the cell.
+        for (const mode of ['vertical','horizontal','page','bottom']) {
           const horizontal=mode==='horizontal', page=mode==='page';
           const list=document.createElement('div');
           list.className=page?'nsh-v':'nsh-v nsh-scroll';
@@ -87,23 +89,23 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
           if (page) player.apply([['vp',1,{pointerEvents:'auto',hitSlop:[0,0,0,0],role:'none',screenOrder:'vertical'}]]);
           player.apply(rows.flatMap(([id,row])=>[['i',1,id,null],['f',id,...frame(row)]]));
           if (getComputedStyle(list).readingFlow!=='source-order') throw Error('reading flow: '+getComputedStyle(list).readingFlow);
-          if (!page) player.apply([['sticky',1,[[8,120,400]]]]);
+          if (!page) player.apply([['sticky',1,[[8,120,mode==='bottom'?40:400]]]]);
           player.apply([['f',4,...frame(5)]]);
           const order=[...list.children].filter(c=>c._id!==undefined||c._list)
             .sort((a,b)=>Number(a.style.readingOrder)-Number(b.style.readingOrder))
-            .map(c=>(c._list?c.firstElementChild:c)._id);
-          if (order.join()!=='6,8,2,4' || (!page && !list.querySelector('.nsh-track'))) throw Error('reading order: '+order.join());
+            .map(c=>(c._list?c.querySelector('[tabindex]'):c)._id);
+          if (order.join()!=='6,8,2,4' || (!page && !list.querySelector('.nsh-track'))) throw Error(mode+' reading order: '+order.join());
           // The DOM, which is the paint order, is left alone.
           const dom=[...list.querySelectorAll('[tabindex]')].map(c=>c._id);
           if (dom.join()!=='2,4,6,8') throw Error('dom order: '+dom.join());
           // Scrolling on binds the cell of row 4 to row 6: the cells that
           // stay keep the order they had, only the rebound one is written.
-          const holder=id=>[...list.children].find(c=>(c._list?c.firstElementChild:c)._id===id);
+          const holder=id=>[...list.children].find(c=>(c._list?c.querySelector('[tabindex]'):c)._id===id);
           const kept=[6,8,4].map(id=>holder(id).style.readingOrder);
           player.apply([['f',2,...frame(6)]]);
           const after=[...list.children].filter(c=>c._id!==undefined||c._list)
             .sort((a,b)=>Number(a.style.readingOrder)-Number(b.style.readingOrder))
-            .map(c=>(c._list?c.firstElementChild:c)._id);
+            .map(c=>(c._list?c.querySelector('[tabindex]'):c)._id);
           if (after.join()!=='6,8,4,2') throw Error('reading order after rebinding: '+after.join());
           if ([6,8,4].some((id,i)=>holder(id).style.readingOrder!==kept[i])) throw Error('kept cells were reordered');
           list.remove();
