@@ -345,42 +345,59 @@ enum Header {
     Hidden,
 }
 
-/// A window's bounds the last time it was in the normal mode.
+/// What a window goes back to in the normal mode.
 #[derive(Clone, Copy, Default)]
-struct NormalBounds {
-    last: Option<Bounds<Points>>,
-    /// Those before the last change, and when it came.
-    before: Option<(Bounds<Points>, Instant)>,
+struct Normal {
+    /// Its bounds the last time it was in the normal mode.
+    bounds: Option<Bounds<Points>>,
+    /// Where its visible frame starts, on X11: `None` until it is known, and
+    /// always on Wayland. GTK does not keep it and a window manager may pick
+    /// another each time the window shows, so it is applied on every map and
+    /// after every size the app gives ([`settle`]).
+    place: Option<Point<Points>>,
+    /// The window is still on its way to `place`.
+    due: bool,
 }
 
-impl NormalBounds {
-    /// How long before a mode the move into it may come.
-    const LEAVING: Duration = Duration::from_millis(250);
+/// How a window gets to its place, and how a move from outside becomes one.
+#[derive(Default)]
+struct Settling {
+    /// [`settle`] looks at it each frame.
+    ticking: bool,
+    /// When that began, and the frames since.
+    since: Option<Instant>,
+    frames: u32,
+    /// The moves sent to get it there, and when the last was.
+    moves: u32,
+    moved: Option<Instant>,
+    /// It was in another mode meanwhile.
+    away: bool,
+    /// When it was last seen to move, and the timer that waits for its rest.
+    changed: Option<Instant>,
+    rest: Option<glib::SourceId>,
+}
 
-    /// The window is at `bounds` in the normal mode.
-    fn note(&mut self, bounds: Bounds<Points>) {
-        if self.last == Some(bounds) {
-            return;
-        }
-        // The first of a quick row of changes keeps what was before them all.
-        if self
-            .before
-            .is_none_or(|(_, at)| at.elapsed() > Self::LEAVING)
-        {
-            self.before = self.last.map(|last| (last, Instant::now()));
-        }
-        self.last = Some(bounds);
+impl Settling {
+    /// How long a window stays where it is before that is its place: longer
+    /// than a window manager takes to place a window it maps, and than xfwm4
+    /// takes from moving a window it maximizes to saying that it is.
+    const REST: Duration = Duration::from_millis(250);
+    /// How long a new size may take, and a move.
+    const SIZE: Duration = Duration::from_millis(500);
+    const MOVE: Duration = Duration::from_millis(100);
+    /// The moves after which the window manager keeps it where it is.
+    const MOVES: u32 = 3;
+
+    /// It is given a place: moves count from here.
+    fn restart(&mut self) {
+        self.moves = 0;
+        self.moved = None;
+        self.stop_rest();
     }
 
-    /// The window is at `bounds` maximized or in full screen. An X11 window
-    /// manager may move the window there before it says so (xfwm4): that
-    /// place was never its normal one.
-    fn left(&mut self, bounds: Bounds<Points>) {
-        if let Some((before, at)) = self.before.take()
-            && at.elapsed() <= Self::LEAVING
-            && self.last.is_some_and(|last| last.origin == bounds.origin)
-        {
-            self.last = Some(before);
+    fn stop_rest(&mut self) {
+        if let Some(timer) = self.rest.take() {
+            timer.remove();
         }
     }
 }
@@ -390,7 +407,7 @@ impl NormalBounds {
 struct Tracker {
     /// What was reported last.
     last: Option<WindowState>,
-    normal: NormalBounds,
+    normal: Normal,
     /// A resize waiting to settle.
     settle: Option<glib::SourceId>,
 }
@@ -531,8 +548,7 @@ pub(crate) struct AppWindow {
     shown: u64,
     /// The title bar area reported last (`WindowEvent::TitleBar`).
     title_bar: Option<EdgeInsets>,
-    /// X11 origin waiting for realization/map (cleared after map).
-    pending_origin: Option<Point<Points>>,
+    settling: Settling,
     /// When it opened (a count): the oldest open window is the primary one.
     opened: u64,
 }
@@ -541,7 +557,8 @@ pub(crate) struct AppWindow {
 pub(crate) struct MainWindow {
     /// Its attributes: a normal window's, with what the app set over them.
     attributes: WindowAttributes,
-    normal: NormalBounds,
+    normal: Normal,
+    settling: Settling,
     /// The app closes it (`close()`): the close is not a press.
     closing: bool,
     /// The displays are followed.
@@ -550,8 +567,6 @@ pub(crate) struct MainWindow {
     last_displays: Option<Vec<Display>>,
     /// It lets the pointer through somewhere (an input region of its own).
     no_input: bool,
-    /// X11 origin waiting for realization/map (cleared after map).
-    pending_origin: Option<Point<Points>>,
     /// Its state when GTK last had a size for it: where a hidden window
     /// was left, as GTK drops a hidden widget's size (and on X11 the window
     /// manager its maximized state). Forgotten when the app sets a hidden
@@ -563,12 +578,12 @@ impl Default for MainWindow {
     fn default() -> Self {
         MainWindow {
             attributes: WindowAttributes::for_kind(WindowKind::Normal),
-            normal: NormalBounds::default(),
+            normal: Normal::default(),
+            settling: Settling::default(),
             closing: false,
             displays_watched: false,
             last_displays: None,
             no_input: false,
-            pending_origin: None,
             seen: None,
         }
     }
@@ -936,7 +951,15 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             None => window.fullscreen(),
         },
     }
-    let pending_origin = resolve_initial_origin(surface, open, content);
+    let place = resolve_initial_origin(surface, open, content).filter(|_| crate::x11::active());
+    let tracker = Tracker {
+        normal: Normal {
+            place,
+            due: place.is_some(),
+            ..Normal::default()
+        },
+        ..Tracker::default()
+    };
     let overlay = gtk::Overlay::new();
     view.set_hexpand(true);
     view.set_vexpand(true);
@@ -958,12 +981,12 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             header: Header::System,
             controls: None,
             decoration_watch: None,
-            tracker: Tracker::default(),
+            tracker,
             active_once: false,
             no_input: false,
             shown: 0,
             title_bar: None,
-            pending_origin,
+            settling: Settling::default(),
             opened: OPENED.with(|n| {
                 n.set(n.get() + 1);
                 n.get()
@@ -1108,15 +1131,15 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         }
         if let Some(surface) = weak.upgrade() {
             crate::x11::watch_window(window, &surface, id);
-            let (attrs, pending_origin) = surface
+            let (attrs, place) = surface
                 .windows
                 .borrow()
                 .get(&id)
-                .map(|w| (w.attributes.clone(), w.pending_origin))
+                .map(|w| (w.attributes.clone(), w.tracker.normal.place))
                 .unwrap_or_default();
             crate::x11::apply_window_hints(window, &attrs);
-            if let Some(origin) = pending_origin {
-                crate::x11::move_window(window, origin);
+            if let Some(place) = place {
+                crate::x11::move_window(window, place);
             }
         }
         let Some(gdk_surface) = window.surface() else {
@@ -1155,29 +1178,23 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         crate::system::lifecycle_changed();
         // Frames asked for while no window showed wait on a clock that does
         // not tick: move them to this window's (`tick_root`).
-        let mapped_origin = if let Some(surface) = weak.upgrade() {
+        let placed = weak.upgrade().is_some_and(|surface| {
             surface.ensure_ticking();
-            let (attrs, origin) = surface
+            let attrs = surface
                 .windows
                 .borrow()
                 .get(&id)
-                .map(|w| (w.attributes.clone(), w.pending_origin))
+                .map(|w| w.attributes.clone())
                 .unwrap_or_default();
             crate::x11::apply_window_hints(window, &attrs);
-            if let Some(origin) = origin {
-                crate::x11::move_window(window, origin);
-                settle_origin(&surface, id, window);
-            }
-            origin
-        } else {
-            None
-        };
+            put_back(&surface, id, window)
+        });
         let weak = weak.clone();
         // After GTK set the surface's own input region.
         glib::idle_add_local_once(move || {
             if let Some(surface) = weak.upgrade() {
                 pass_pointer(&surface, id);
-                if mapped_origin.is_some() {
+                if placed {
                     state_changed(&surface, id);
                 }
             }
@@ -1449,6 +1466,7 @@ fn hide(surface: &Surface, id: NodeId) {
     }) else {
         return;
     };
+    leaving(surface, id);
     window.set_visible(false);
 }
 
@@ -2218,22 +2236,23 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
         WindowRequest::Minimize => window.minimize(),
         WindowRequest::SetMode(mode) => set_mode(&window, *mode),
         WindowRequest::SetBounds(frame) => {
-            let (a, pending) = surface
+            let a = surface
                 .windows
                 .borrow()
                 .get(&id)
-                .map(|w| (w.attributes.clone(), w.pending_origin))
-                .unwrap_or_default();
-            if let Some(content) = content {
+                .map(|w| w.attributes.clone());
+            let origin = frame_origin(surface, id, &window, frame);
+            if let (Some(content), Some(a)) = (content, a) {
                 set_size(&window, content.upcast_ref(), &a, frame.width, frame.height);
             }
-            if let Some(origin) = frame_origin(&window, pending, frame) {
+            if let Some(origin) = origin {
                 let sized = frame.width.is_some() || frame.height.is_some();
                 place(surface, id, &window, origin, sized);
                 state_changed(surface, id);
             }
         }
         WindowRequest::SetContentSize { width, height } => {
+            let origin = known_place(surface, id, &window).filter(|_| window.is_mapped());
             let a = surface
                 .windows
                 .borrow()
@@ -2242,8 +2261,12 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
             if let (Some(content), Some(a)) = (content, a) {
                 set_content_size(&window, content.upcast_ref(), &a, *width, *height);
             }
+            if let Some(origin) = origin {
+                place(surface, id, &window, origin, true);
+            }
         }
         WindowRequest::SetPlacement(placement) => {
+            let kept = known_place(surface, id, &window).filter(|_| window.is_mapped());
             let a = surface
                 .windows
                 .borrow()
@@ -2252,9 +2275,7 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
             if let (Some(content), Some(a)) = (content, a) {
                 set_placement(&window, content.upcast_ref(), &a, placement);
             }
-            if placement.mode == WindowMode::Normal
-                && let Some(origin) = placement_origin(placement)
-            {
+            if let Some(origin) = placement_origin(placement).or(kept) {
                 place(surface, id, &window, origin, true);
                 state_changed(surface, id);
             }
@@ -2270,15 +2291,58 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
     }
 }
 
-/// Where `setBounds` puts `window`: a side it leaves out stays, from where
-/// the last request puts the window if that is still on its way. A new size
+fn is_minimized(window: &gtk::Window) -> bool {
+    window
+        .surface()
+        .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
+        .is_some_and(|s| s.contains(gdk::ToplevelState::MINIMIZED))
+}
+
+/// Whether `window` is neither maximized nor in full screen.
+fn in_normal_mode(window: &gtk::Window) -> bool {
+    !window.is_maximized() && !window.is_fullscreen()
+}
+
+/// Whether `window` is elsewhere than at `at` (X11 only).
+fn is_off(window: &gtk::Window, at: Point<Points>) -> bool {
+    crate::x11::window_origin(window)
+        .is_some_and(|now| (now.x.0 - at.x.0).abs() > 0.5 || (now.y.0 - at.y.0).abs() > 0.5)
+}
+
+/// Runs `f` on what window `id` keeps of its place.
+fn with_place<R>(
+    surface: &Surface,
+    id: NodeId,
+    f: impl FnOnce(&mut Normal, &mut Settling) -> R,
+) -> Option<R> {
+    if id == ROOT_ID {
+        let mut main = surface.main_window.borrow_mut();
+        let main = &mut *main;
+        return Some(f(&mut main.normal, &mut main.settling));
+    }
+    let mut windows = surface.windows.borrow_mut();
+    let w = windows.get_mut(&id)?;
+    Some(f(&mut w.tracker.normal, &mut w.settling))
+}
+
+/// Where window `id` is in the normal mode, or is on its way to (X11 only).
+fn known_place(surface: &Surface, id: NodeId, window: &gtk::Window) -> Option<Point<Points>> {
+    let normal = with_place(surface, id, |normal, _| *normal)?;
+    if normal.due || !window.is_mapped() || !in_normal_mode(window) {
+        return normal.place;
+    }
+    crate::x11::window_origin(window)
+}
+
+/// Where `setBounds` puts `window`: a side it leaves out stays. A new size
 /// alone keeps the place too, which GTK would otherwise lose (X11 only).
 fn frame_origin(
+    surface: &Surface,
+    id: NodeId,
     window: &gtk::Window,
-    pending: Option<Point<Points>>,
     frame: &nsh_core::desktop::WindowFrame,
 ) -> Option<Point<Points>> {
-    let current = pending.or_else(|| crate::x11::window_origin(window));
+    let current = known_place(surface, id, window);
     if frame.x.is_none() && frame.y.is_none() {
         return current.filter(|_| window.is_mapped());
     }
@@ -2292,7 +2356,8 @@ fn frame_origin(
 /// Puts window `id` at `origin` (X11 only): now, or, when it was given a
 /// size too (`sized`), once it has it. GTK applies a size later and sends the
 /// place the window had along with it, and a window manager answers a move
-/// before that with the size the window had.
+/// before that with the size the window had. A hidden window goes there as it
+/// shows, one in another mode as it leaves that.
 fn place(
     surface: &Rc<Surface>,
     id: NodeId,
@@ -2300,19 +2365,38 @@ fn place(
     origin: Point<Points>,
     sized: bool,
 ) {
-    let mapped = window.is_mapped();
-    let kept = (!mapped || crate::x11::window_origin(window).is_some()).then_some(origin);
-    if id == ROOT_ID {
-        surface.main_window.borrow_mut().pending_origin = kept;
-    } else if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
-        w.pending_origin = kept;
+    if !crate::x11::active() {
+        return;
     }
-    if window.surface().is_some() && !(mapped && sized) {
+    let mapped = window.is_mapped();
+    let now = window.surface().is_some() && in_normal_mode(window) && !(mapped && sized);
+    with_place(surface, id, |normal, settling| {
+        normal.place = Some(origin);
+        normal.due = true;
+        settling.restart();
+        if now && mapped {
+            settling.moves = 1;
+            settling.moved = Some(Instant::now());
+        }
+    });
+    if now {
         crate::x11::move_window(window, origin);
     }
-    if mapped && kept.is_some() {
-        settle_origin(surface, id, window);
+    settle(surface, id, window);
+}
+
+/// Window `id` maps: a window manager may place it anew, so it goes back to
+/// its place. Whether it has one.
+fn put_back(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window) -> bool {
+    let place = with_place(surface, id, |normal, _| normal.place).flatten();
+    if let Some(origin) = place {
+        with_place(surface, id, |_, settling| {
+            settling.frames = 0;
+            settling.since = Some(Instant::now());
+        });
+        self::place(surface, id, window, origin, false);
     }
+    place.is_some()
 }
 
 /// Puts `window` in `mode`.
@@ -2537,11 +2621,12 @@ fn moved_only(last: &WindowState, next: &WindowState) -> bool {
 }
 
 /// The state of `window`, whose app content is `content`; `normal` keeps
-/// its bounds in the normal mode. `None` before it has a size.
+/// its bounds in the normal mode, which start at its place while it is not
+/// there. `None` before it has a size.
 fn state_of(
     window: &gtk::Window,
     content: &gtk::Widget,
-    normal: &mut NormalBounds,
+    normal: &mut Normal,
 ) -> Option<WindowState> {
     let (width, height) = (window.width(), window.height());
     if width <= 0 || height <= 0 {
@@ -2559,17 +2644,17 @@ fn state_of(
         )
     });
     let gdk_surface = window.surface();
-    let minimized = gdk_surface
-        .as_ref()
-        .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
-        .is_some_and(|s| s.contains(gdk::ToplevelState::MINIMIZED));
+    let minimized = is_minimized(window);
     let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
-    if mode != WindowMode::Normal {
-        normal.left(bounds);
-    } else if !minimized {
-        normal.note(bounds);
+    if mode == WindowMode::Normal && !minimized {
+        normal.bounds = Some(bounds);
     }
-    let kept = normal.last.unwrap_or(bounds);
+    let mut kept = normal.bounds.unwrap_or(bounds);
+    if let Some(place) = normal.place
+        && (normal.due || mode != WindowMode::Normal)
+    {
+        kept.origin = place;
+    }
     let mut state = WindowState::new(bounds, WindowPlacement::new(mode, kept));
     state.mode = mode;
     state.minimized = minimized;
@@ -2593,6 +2678,13 @@ fn state_of(
 /// Window `id`'s state may have changed: reported at once, or once a
 /// resize settles.
 fn state_changed(surface: &Rc<Surface>, id: NodeId) {
+    report_state(surface, id, false);
+    settle_left(surface, id);
+}
+
+/// Window `id`'s state may have changed: reported at once if it is `settled`
+/// or more changed than where it is and its size.
+fn report_state(surface: &Rc<Surface>, id: NodeId, settled: bool) {
     // A change of mode or display may change the title bar; it goes first.
     title_bar_changed(surface, id);
     let Some((window, view, mut normal)) = surface
@@ -2611,7 +2703,7 @@ fn state_changed(surface: &Rc<Surface>, id: NodeId) {
     let Some(w) = windows.get_mut(&id) else {
         return;
     };
-    w.tracker.normal = normal;
+    w.tracker.normal.bounds = normal.bounds;
     // GTK 4 clears an unmapped window's allocation, so `state_of` returns `None`
     // once it hides. Reuse the last reported state with `visible` and `focused`
     // cleared only after the window has reported once, keeping `WindowRef.state()`
@@ -2620,7 +2712,7 @@ fn state_changed(surface: &Rc<Surface>, id: NodeId) {
     // shown at its old size may get no resize): it is back where it was left.
     let next = next.or_else(|| {
         w.tracker.last.and_then(|seen| {
-            hidden(&window, Some(seen)).or_else(|| {
+            hidden(&window, Some(seen), &normal).or_else(|| {
                 window.is_mapped().then(|| {
                     let mut state = seen;
                     state.visible = !state.minimized;
@@ -2639,7 +2731,7 @@ fn state_changed(surface: &Rc<Surface>, id: NodeId) {
     if let Some(timer) = w.tracker.settle.take() {
         timer.remove();
     }
-    if w.tracker.last.is_some_and(|last| moved_only(&last, &next)) {
+    if !settled && w.tracker.last.is_some_and(|last| moved_only(&last, &next)) {
         let weak = Rc::downgrade(surface);
         w.tracker.settle = Some(glib::timeout_add_local_once(SETTLE, move || {
             let Some(surface) = weak.upgrade() else {
@@ -2677,10 +2769,10 @@ pub(crate) fn main_state_changed(surface: &Surface) {
         (main.normal, main.seen)
     };
     let sized = state_of(&window, surface.root.upcast_ref(), &mut normal);
-    let next = sized.or_else(|| hidden(&window, seen));
+    let next = sized.or_else(|| hidden(&window, seen, &normal));
     {
         let mut main = surface.main_window.borrow_mut();
-        main.normal = normal;
+        main.normal.bounds = normal.bounds;
         if sized.is_some() {
             main.seen = sized;
         }
@@ -2689,6 +2781,9 @@ pub(crate) fn main_state_changed(surface: &Surface) {
     if next.is_some() && env.window_state != next {
         env.window_state = next;
         surface.set_environment(env);
+    }
+    if let Some(surface) = Surface::by_key(surface.key()) {
+        settle_left(&surface, ROOT_ID);
     }
 }
 
@@ -2711,18 +2806,25 @@ pub(crate) fn launch_hidden(surface: &Surface) {
 /// or, not shown yet (nsh.json `window.defaultVisible: false`) or changed
 /// by the app since, as GTK holds it for its next show: in its mode, at
 /// its default size.
-fn hidden(window: &gtk::Window, seen: Option<WindowState>) -> Option<WindowState> {
+fn hidden(window: &gtk::Window, seen: Option<WindowState>, normal: &Normal) -> Option<WindowState> {
     if window.is_visible() {
         return None;
     }
-    state_before_show(window, seen)
+    state_before_show(window, seen, normal)
 }
 
 /// The state of a window GTK has no size for: where it was left (`seen`),
 /// or, not shown yet, as GTK holds it for its next show: in its mode, at
-/// its default size.
-fn state_before_show(window: &gtk::Window, seen: Option<WindowState>) -> Option<WindowState> {
+/// its default size, and at its place in `normal`.
+fn state_before_show(
+    window: &gtk::Window,
+    seen: Option<WindowState>,
+    normal: &Normal,
+) -> Option<WindowState> {
     if let Some(mut state) = seen {
+        if let Some(place) = normal.place {
+            state.placement.bounds.origin = place;
+        }
         state.visible = false;
         state.focused = false;
         return Some(state);
@@ -2732,7 +2834,9 @@ fn state_before_show(window: &gtk::Window, seen: Option<WindowState>) -> Option<
         return None;
     }
     let bounds = Bounds::new(
-        point(Points(0.0), Points(0.0)),
+        normal
+            .place
+            .unwrap_or_else(|| point(Points(0.0), Points(0.0))),
         size(Points(width as f32), Points(height as f32)),
     );
     let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
@@ -2742,39 +2846,19 @@ fn state_before_show(window: &gtk::Window, seen: Option<WindowState>) -> Option<
 }
 
 /// X11 reported a configure, reparent, or frame/shadow extent change.
-pub(crate) fn x11_geometry_changed(surface: &Rc<Surface>, id: NodeId, gtk_extents_changed: bool) {
-    let (win, pending_origin) = if id == ROOT_ID {
-        (
-            main_window(surface),
-            surface.main_window.borrow().pending_origin,
-        )
-    } else {
-        surface
-            .windows
-            .borrow()
-            .get(&id)
-            .map(|w| (Some(w.window.clone()), w.pending_origin))
-            .unwrap_or((None, None))
+pub(crate) fn x11_geometry_changed(surface: &Rc<Surface>, id: NodeId) {
+    let Some(window) = gtk_window(surface, id) else {
+        return;
     };
-    // GDK keeps the size a move reports until its next layout, where it goes
-    // before one the app gave since: laid out now, it is out of the way. A
-    // window on its way to another size is laid out anyway.
-    if let Some(win) = &win
-        && (win.width(), win.height()) == win.default_size()
-        && let Some(gdk_surface) = win.surface()
-    {
-        gdk_surface.request_layout();
+    let due = with_place(surface, id, |normal, _| normal.due) == Some(true);
+    if !due && window.is_mapped() && in_normal_mode(&window) {
+        // Moved from outside, maybe on and on: looked at once it rests.
+        return wait_for_rest(surface, id);
     }
-    if gtk_extents_changed
-        && let (Some(win), Some(origin)) = (win, pending_origin)
-        && win.is_mapped()
-    {
-        let off = crate::x11::window_origin(&win).is_none_or(|cur| {
-            (cur.x.0 - origin.x.0).abs() > 0.5 || (cur.y.0 - origin.y.0).abs() > 0.5
-        });
-        if off {
-            crate::x11::move_window(&win, origin);
-        }
+    if due {
+        lay_out_moved(&window);
+        with_place(surface, id, |_, settling| settling.stop_rest());
+        settle(surface, id, &window);
     }
     if id == ROOT_ID {
         main_state_changed(surface);
@@ -2783,61 +2867,204 @@ pub(crate) fn x11_geometry_changed(surface: &Rc<Surface>, id: NodeId, gtk_extent
     }
 }
 
-/// Puts the mapped `window` at its `pending_origin` once GTK has laid it out
-/// at the size it was given last (and published `_GTK_FRAME_EXTENTS` for
-/// client-side shadows), then clears it. A window manager may keep another
-/// size or place, so it waits half a second for the size and moves it three
-/// times at most.
-fn settle_origin(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window) {
+/// GDK keeps the size a move reports until its next layout, where it goes
+/// before one the app gave since: laid out now, it is out of the way. A
+/// window on its way to another size is laid out anyway.
+fn lay_out_moved(window: &gtk::Window) {
+    if (window.width(), window.height()) == window.default_size()
+        && let Some(gdk_surface) = window.surface()
+    {
+        gdk_surface.request_layout();
+    }
+}
+
+/// Window `id`, still due at its place, may be back in the normal mode.
+fn settle_left(surface: &Rc<Surface>, id: NodeId) {
+    let left = with_place(surface, id, |normal, settling| normal.due && settling.away);
+    if left == Some(true)
+        && let Some(window) = gtk_window(surface, id)
+    {
+        settle(surface, id, &window);
+    }
+}
+
+/// Puts window `id` at its place, if it is due there, once GTK has laid it
+/// out at the size it was given last (and published `_GTK_FRAME_EXTENTS` for
+/// client-side shadows); then waits for it to rest there. A window manager
+/// may keep another size or place, so it waits half a second for the size
+/// and moves it three times at most.
+fn settle(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window) {
+    if !window.is_mapped() {
+        return;
+    }
+    let normal_mode = in_normal_mode(window);
+    let start = with_place(surface, id, |normal, settling| {
+        if !normal.due || !normal_mode {
+            settling.away = normal.due;
+            return false;
+        }
+        if std::mem::take(&mut settling.away) {
+            settling.restart();
+            // Dragged out of the maximized mode: it is where the user has it.
+            if is_dragged(window) {
+                normal.due = false;
+                return false;
+            }
+        }
+        if settling.ticking {
+            return false;
+        }
+        settling.ticking = true;
+        settling.since = Some(Instant::now());
+        settling.frames = 0;
+        true
+    });
+    if start != Some(true) {
+        return;
+    }
     let weak = Rc::downgrade(surface);
-    let until = Instant::now() + Duration::from_millis(500);
-    let (frames, moves, moved) = (Cell::new(0), Cell::new(0), Cell::new(until));
-    window.add_tick_callback(move |win, _| {
-        let Some(surface) = weak.upgrade().filter(|_| win.is_mapped()) else {
+    window.add_tick_callback(move |window, _| {
+        let Some(surface) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
-        let (width, height) = (win.width(), win.height());
-        if width <= 0 || height <= 0 {
-            return glib::ControlFlow::Continue;
-        }
-        // The first is before GTK lays out what this frame changes.
-        frames.set(frames.get() + 1);
-        let normal = !win.is_maximized() && !win.is_fullscreen();
-        let sized = !normal || (width, height) == win.default_size() || Instant::now() >= until;
-        if frames.get() < 2 || !sized {
-            return glib::ControlFlow::Continue;
-        }
-        let pending = if id == ROOT_ID {
-            surface.main_window.borrow().pending_origin
-        } else {
-            let windows = surface.windows.borrow();
-            windows.get(&id).and_then(|w| w.pending_origin)
-        };
-        let Some(origin) = pending else {
-            return glib::ControlFlow::Break;
-        };
-        let off = crate::x11::window_origin(win).is_some_and(|cur| {
-            (cur.x.0 - origin.x.0).abs() > 0.5 || (cur.y.0 - origin.y.0).abs() > 0.5
-        });
-        if off && moves.get() < 3 {
-            if moves.get() == 0 || moved.get().elapsed() > Duration::from_millis(100) {
-                moves.set(moves.get() + 1);
-                moved.set(Instant::now());
-                crate::x11::move_window(win, origin);
+        match settle_frame(&surface, id, window) {
+            Some(false) => return glib::ControlFlow::Continue,
+            Some(true) => {
+                wait_for_rest(&surface, id);
+                if id == ROOT_ID {
+                    main_state_changed(&surface);
+                } else {
+                    state_changed(&surface, id);
+                }
             }
-            return glib::ControlFlow::Continue;
-        }
-        if id == ROOT_ID {
-            surface.main_window.borrow_mut().pending_origin = None;
-            main_state_changed(&surface);
-        } else {
-            if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
-                w.pending_origin = None;
-            }
-            state_changed(&surface, id);
+            None => {}
         }
         glib::ControlFlow::Break
     });
+}
+
+/// A frame of [`settle`]: whether `window` is at its place, or stays where
+/// its window manager keeps it. `None` when it is not to go there now.
+fn settle_frame(surface: &Surface, id: NodeId, window: &gtk::Window) -> Option<bool> {
+    let shown = window.is_mapped() && in_normal_mode(window);
+    let size = (window.width(), window.height());
+    let origin = with_place(surface, id, |normal, settling| {
+        let Some(origin) = normal.place.filter(|_| shown && normal.due) else {
+            settling.ticking = false;
+            settling.away = normal.due;
+            return None;
+        };
+        if size.0 <= 0 || size.1 <= 0 {
+            return Some(None);
+        }
+        // The first is before GTK lays out what this frame changes.
+        settling.frames += 1;
+        let sized = size == window.default_size()
+            || settling
+                .since
+                .is_none_or(|since| since.elapsed() > Settling::SIZE);
+        Some((settling.frames >= 2 && sized).then_some(origin))
+    })??;
+    let Some(origin) = origin else {
+        return Some(false);
+    };
+    let off = is_off(window, origin);
+    let (there, moves) = with_place(surface, id, |_, settling| {
+        if !off || settling.moves >= Settling::MOVES {
+            settling.ticking = false;
+            return (true, false);
+        }
+        let moves = settling
+            .moved
+            .is_none_or(|moved| moved.elapsed() > Settling::MOVE);
+        if moves {
+            settling.moves += 1;
+            settling.moved = Some(Instant::now());
+        }
+        (false, moves)
+    })?;
+    if moves {
+        crate::x11::move_window(window, origin);
+    }
+    Some(there)
+}
+
+/// Whether the primary button is down: a user moves the window.
+fn is_dragged(window: &gtk::Window) -> bool {
+    window
+        .surface()
+        .and_then(|surface| {
+            let pointer = surface.display().default_seat()?.pointer()?;
+            surface.device_position(&pointer)
+        })
+        .is_some_and(|(_, _, held)| held.contains(gdk::ModifierType::BUTTON1_MASK))
+}
+
+/// Window `id` moved: once it stays where it is, that is its place.
+fn wait_for_rest(surface: &Rc<Surface>, id: NodeId) {
+    let armed = with_place(surface, id, |_, settling| {
+        settling.changed = Some(Instant::now());
+        settling.rest.is_some()
+    });
+    if armed == Some(false) {
+        rest_in(surface, id, Settling::REST);
+    }
+}
+
+fn rest_in(surface: &Rc<Surface>, id: NodeId, after: Duration) {
+    let weak = Rc::downgrade(surface);
+    let timer = glib::timeout_add_local_once(after, move || {
+        let Some(surface) = weak.upgrade() else {
+            return;
+        };
+        let left = with_place(&surface, id, |_, settling| {
+            // Fired: not removed again.
+            settling.rest = None;
+            settling
+                .changed
+                .map(|changed| Settling::REST.saturating_sub(changed.elapsed()))
+        });
+        match left.flatten() {
+            // It moved meanwhile.
+            Some(left) if !left.is_zero() => rest_in(&surface, id, left),
+            _ => rested(&surface, id),
+        }
+    });
+    with_place(surface, id, |_, settling| settling.rest = Some(timer));
+}
+
+/// Window `id` stays where it is: its place, unless it is in another mode.
+fn rested(surface: &Rc<Surface>, id: NodeId) {
+    let Some(window) = gtk_window(surface, id) else {
+        return;
+    };
+    if window.is_mapped() && in_normal_mode(&window) && !is_minimized(&window) {
+        lay_out_moved(&window);
+        let origin = crate::x11::window_origin(&window);
+        with_place(surface, id, |normal, _| {
+            normal.place = origin.or(normal.place);
+            normal.due = false;
+        });
+    }
+    if id == ROOT_ID {
+        main_state_changed(surface);
+    } else {
+        report_state(surface, id, true);
+    }
+}
+
+/// Window `id` is about to hide: where it was moved to last is its place.
+fn leaving(surface: &Surface, id: NodeId) {
+    let moving = with_place(surface, id, |normal, settling| {
+        let moving = settling.rest.is_some() && !normal.due;
+        settling.stop_rest();
+        moving
+    });
+    if moving == Some(true)
+        && let Some(surface) = Surface::by_key(surface.key())
+    {
+        rested(&surface, id);
+    }
 }
 
 /// Follows the main window's state (once per window: `chrome`'s watch).
@@ -2894,13 +3121,13 @@ pub(crate) fn watch_main(surface: &Rc<Surface>, window: &gtk::Window) {
     window.connect_realize(move |window| {
         if let Some(surface) = weak.upgrade() {
             crate::x11::watch_window(window, &surface, ROOT_ID);
-            let (attrs, pending_origin) = {
+            let (attrs, place) = {
                 let main = surface.main_window.borrow();
-                (main.attributes.clone(), main.pending_origin)
+                (main.attributes.clone(), main.normal.place)
             };
             crate::x11::apply_window_hints(window, &attrs);
-            if let Some(origin) = pending_origin {
-                crate::x11::move_window(window, origin);
+            if let Some(place) = place {
+                crate::x11::move_window(window, place);
             }
         }
     });
@@ -2913,15 +3140,9 @@ pub(crate) fn watch_main(surface: &Rc<Surface>, window: &gtk::Window) {
     let weak = Rc::downgrade(surface);
     window.connect_map(move |window| {
         if let Some(surface) = weak.upgrade() {
-            let (attrs, pending_origin) = {
-                let main = surface.main_window.borrow();
-                (main.attributes.clone(), main.pending_origin)
-            };
+            let attrs = surface.main_window.borrow().attributes.clone();
             crate::x11::apply_window_hints(window, &attrs);
-            if let Some(origin) = pending_origin {
-                crate::x11::move_window(window, origin);
-                settle_origin(&surface, ROOT_ID, window);
-            }
+            put_back(&surface, ROOT_ID, window);
             report_once_sized(&surface, window);
         }
     });
@@ -2998,11 +3219,9 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
     let Some(window) = main_window(surface) else {
         return;
     };
-    let (a, pending) = {
-        let main = surface.main_window.borrow();
-        (main.attributes.clone(), main.pending_origin)
-    };
+    let a = surface.main_window.borrow().attributes.clone();
     let mut moved = false;
+    let kept = known_place(surface, ROOT_ID, &window).filter(|_| window.is_mapped());
     match request {
         WindowRequest::Show => {
             if a.activate != Some(false) {
@@ -3012,6 +3231,7 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
             }
         }
         WindowRequest::Hide => {
+            leaving(surface, ROOT_ID);
             window.set_visible(false);
             lost_key(surface, &window);
         }
@@ -3023,6 +3243,7 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
         WindowRequest::Minimize => window.minimize(),
         WindowRequest::SetMode(mode) => set_mode(&window, *mode),
         WindowRequest::SetBounds(frame) => {
+            let origin = frame_origin(surface, ROOT_ID, &window, frame);
             set_size(
                 &window,
                 surface.root.upcast_ref(),
@@ -3030,20 +3251,21 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
                 frame.width,
                 frame.height,
             );
-            if let Some(origin) = frame_origin(&window, pending, frame) {
+            if let Some(origin) = origin {
                 let sized = frame.width.is_some() || frame.height.is_some();
                 place(surface, ROOT_ID, &window, origin, sized);
                 moved = true;
             }
         }
         WindowRequest::SetContentSize { width, height } => {
-            set_content_size(&window, surface.root.upcast_ref(), &a, *width, *height)
+            set_content_size(&window, surface.root.upcast_ref(), &a, *width, *height);
+            if let Some(origin) = kept {
+                place(surface, ROOT_ID, &window, origin, true);
+            }
         }
         WindowRequest::SetPlacement(placement) => {
             set_placement(&window, surface.root.upcast_ref(), &a, placement);
-            if placement.mode == WindowMode::Normal
-                && let Some(origin) = placement_origin(placement)
-            {
+            if let Some(origin) = placement_origin(placement).or(kept) {
                 place(surface, ROOT_ID, &window, origin, true);
                 moved = true;
             }
@@ -3077,6 +3299,7 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
 /// The user asked to close the main window of a standalone app: whether
 /// it closes (`closeOnPress`); the app hears it either way.
 pub(crate) fn main_close_request(surface: &Surface) -> glib::Propagation {
+    leaving(surface, ROOT_ID);
     let reason = take_reason();
     if QUITTING.get() || std::mem::take(&mut surface.main_window.borrow_mut().closing) {
         return glib::Propagation::Proceed;
@@ -3093,6 +3316,14 @@ pub(crate) fn main_close_request(surface: &Surface) -> glib::Propagation {
             glib::Propagation::Proceed
         }
     }
+}
+
+/// The place the main window opens at (X11 only).
+fn launch_place(surface: &Surface, origin: Option<Point<Points>>) {
+    let place = origin.filter(|_| crate::x11::active());
+    let normal = &mut surface.main_window.borrow_mut().normal;
+    normal.place = place;
+    normal.due = place.is_some();
 }
 
 /// Applies nsh.json `window` to the main window of a standalone app
@@ -3129,8 +3360,13 @@ pub(crate) fn launch_main(
                     None => None,
                 }
             });
-            surface.main_window.borrow_mut().pending_origin = origin;
+            launch_place(surface, origin);
         }
+        // Where it goes back to.
+        _ => launch_place(surface, kept.as_ref().and_then(placement_origin)),
+    }
+    match mode {
+        WindowMode::Normal => {}
         WindowMode::Maximized => window.maximize(),
         WindowMode::FullScreen => match launch.display.and_then(monitor) {
             Some(monitor) => window.fullscreen_on_monitor(&monitor),
@@ -3385,7 +3621,7 @@ pub(crate) fn current_state(surface: &Surface, id: NodeId) -> Option<WindowState
     // Not shown yet: GTK sizes a window only as it maps it, so where it
     // was left, or the size it opens at, stands in.
     Some(
-        now.or_else(|| state_before_show(&window, last))
+        now.or_else(|| state_before_show(&window, last, &normal))
             .unwrap_or_else(|| {
                 let mut state = WindowState::new(Bounds::default(), WindowPlacement::default());
                 state.visible = false;
@@ -3404,13 +3640,14 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) -> bool {
         return false;
     }
     parent_closed(surface, id);
-    let Some(w) = surface.windows.borrow_mut().remove(&id) else {
+    let Some(mut w) = surface.windows.borrow_mut().remove(&id) else {
         return false;
     };
     crate::x11::unwatch_window(surface, id);
     if let Some(timer) = w.tracker.settle {
         timer.remove();
     }
+    w.settling.stop_rest();
     w.overlay.set_child(None::<&gtk::Widget>);
     if surface.fps_window().as_ref() == Some(w.window.upcast_ref()) {
         fps_follow_any(surface);
@@ -3460,8 +3697,9 @@ pub(crate) fn primary(surface: &Surface) -> Option<(Size<Points>, f32)> {
 /// The app stopped: its windows go.
 pub(crate) fn clear(surface: &Surface) {
     let windows: Vec<(NodeId, AppWindow)> = surface.windows.borrow_mut().drain().collect();
-    for (id, w) in windows {
+    for (id, mut w) in windows {
         crate::x11::unwatch_window(surface, id);
+        w.settling.stop_rest();
         if let Some(timer) = w.tracker.settle {
             timer.remove();
         }
@@ -3478,16 +3716,18 @@ pub(crate) fn clear(surface: &Surface) {
     let mut main = surface.main_window.borrow_mut();
     // The main window stays for the next app (a development host's
     // reload), and so do its normal bounds and where it was left.
-    let (watched, last_displays, normal, seen) = (
+    let (watched, last_displays, normal, settling, seen) = (
         main.displays_watched,
         main.last_displays.clone(),
         main.normal,
+        std::mem::take(&mut main.settling),
         main.seen,
     );
     *main = MainWindow {
         displays_watched: watched,
         last_displays,
         normal,
+        settling,
         seen,
         ..MainWindow::default()
     };
@@ -5493,28 +5733,114 @@ mod tests {
         });
     }
 
-    /// The place a window manager moves a window to just before it says that
-    /// it is maximized is not kept as its normal one; one the app gave is.
+    /// However a window got to its place, it is there after it was hidden and
+    /// shown, and after it was maximized and restored, a moment later or once
+    /// it rested.
     #[test]
-    fn a_move_into_the_maximized_mode_is_not_the_normal_place() {
-        let at = |x: f32| {
-            Bounds::new(
-                point(Points(x), Points(x)),
-                size(Points(300.0), Points(200.0)),
-            )
-        };
-        let mut normal = NormalBounds::default();
-        normal.note(at(330.0));
-        normal.note(at(0.0));
-        normal.left(at(0.0));
-        assert_eq!(normal.last, Some(at(330.0)));
-        // Still maximized.
-        normal.left(at(0.0));
-        assert_eq!(normal.last, Some(at(330.0)));
-
-        normal.note(at(140.0));
-        normal.left(at(0.0));
-        assert_eq!(normal.last, Some(at(140.0)));
+    fn a_window_keeps_its_place() {
+        crate::gtk_test::run(|| {
+            let id: NodeId = 4104;
+            let surface = crate::gtk_test::surface();
+            let near = |a: Point<Points>, b: Point<Points>| {
+                (a.x.0 - b.x.0).abs() <= 1.0 && (a.y.0 - b.y.0).abs() <= 1.0
+            };
+            let wait = |ms: u64| {
+                let until = Instant::now() + Duration::from_millis(ms);
+                crate::gtk_test::wait_until(|| Instant::now() >= until);
+            };
+            let frame = |at: Option<Point<Points>>, width: Option<f32>| {
+                WindowRequest::SetBounds(nsh_core::desktop::WindowFrame {
+                    x: at.map(|at| at.x),
+                    y: at.map(|at| at.y),
+                    width: width.map(Points),
+                    height: None,
+                    animated: None,
+                })
+            };
+            let (first, second) = (
+                point(Points(200.0), Points(150.0)),
+                point(Points(330.0), Points(170.0)),
+            );
+            // Without a window manager nothing maximizes.
+            let modes: &[bool] = match crate::x11::has_wm_for_test() {
+                true => &[false, true],
+                false => &[false],
+            };
+            let mut failed = Vec::new();
+            let ways = ["opened", "moved", "moved and resized", "resized", "dragged"];
+            for (hidden_bar, got_there) in ways.iter().flat_map(|&w| [(false, w), (true, w)]) {
+                for (&maximized, gap) in modes.iter().flat_map(|m| [(m, 20), (m, 400)]) {
+                    let view = NshView::new(id, nsh_core::ViewKind::View);
+                    let mut opened = OpenWindow::default();
+                    opened.options.id = "place".into();
+                    opened.options.default_size = Some(size(Points(300.0), Points(200.0)));
+                    opened.options.default_position = Some(WindowPosition::At(first));
+                    opened.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+                    if hidden_bar {
+                        let mut bar = TitleBarOptions::default();
+                        bar.style = TitleBarStyle::Hidden;
+                        opened.options.attributes.title_bar = Some(bar);
+                    }
+                    open(&surface, &view, &opened);
+                    show_first(&surface, id);
+                    let window = gtk_window(&surface, id).expect("opened window");
+                    let rests = || {
+                        !surface.windows.borrow()[&id].tracker.normal.due
+                            && surface.windows.borrow()[&id].settling.rest.is_none()
+                    };
+                    if got_there != "opened" {
+                        assert!(crate::gtk_test::wait_until(rests));
+                    }
+                    let at = match got_there {
+                        "opened" | "resized" => first,
+                        _ => second,
+                    };
+                    match got_there {
+                        "moved" => request(&surface, id, &frame(Some(at), None)),
+                        "moved and resized" => {
+                            request(&surface, id, &frame(Some(at), Some(360.0)));
+                        }
+                        "resized" => request(&surface, id, &frame(None, Some(360.0))),
+                        "dragged" => {
+                            crate::x11::external_move_for_test(&window, at);
+                            assert!(crate::gtk_test::wait_until(|| {
+                                crate::x11::window_origin(&window).is_some_and(|now| near(now, at))
+                            }));
+                        }
+                        _ => {}
+                    }
+                    wait(gap);
+                    if maximized {
+                        request(&surface, id, &WindowRequest::SetMode(WindowMode::Maximized));
+                        assert!(crate::gtk_test::wait_until(|| window.is_maximized()));
+                        wait(100);
+                        request(&surface, id, &WindowRequest::SetMode(WindowMode::Normal));
+                        assert!(crate::gtk_test::wait_until(|| !window.is_maximized()));
+                    } else {
+                        request(&surface, id, &WindowRequest::Hide);
+                        wait(50);
+                        request(&surface, id, &WindowRequest::Show);
+                    }
+                    wait(50);
+                    crate::gtk_test::wait_until(rests);
+                    let now = crate::x11::window_origin(&window);
+                    let kept = surface.windows.borrow()[&id]
+                        .tracker
+                        .last
+                        .map(|s| s.placement.bounds.origin);
+                    if !now.is_some_and(|now| near(now, at))
+                        || !kept.is_some_and(|kept| near(kept, at))
+                    {
+                        failed.push(format!(
+                            "hidden_bar={hidden_bar}, {got_there}, then {} after {gap} ms: at {now:?}, kept {kept:?}, not {at:?}",
+                            if maximized { "maximized" } else { "hidden" }
+                        ));
+                    }
+                    removed(&surface, &view);
+                }
+            }
+            assert!(failed.is_empty(), "{}", failed.join("\n"));
+        });
     }
 
     #[test]
@@ -5668,7 +5994,7 @@ mod tests {
                                 .tracker
                                 .last
                                 .is_some_and(|s| near(s.bounds.origin, partial_target))
-                            && surface.windows.borrow()[&id].pending_origin.is_none()
+                            && !surface.windows.borrow()[&id].tracker.normal.due
                     }),
                     "hidden_bar={hidden_bar}: expected partial {partial_target:?}, origin={:?}, state={:?}",
                     crate::x11::window_origin(&window),
@@ -5699,7 +6025,7 @@ mod tests {
                     let there = || {
                         crate::x11::window_origin(&window).is_some_and(|o| near(o, origin))
                             && (window.width() as f32 - width).abs() <= 10.0
-                            && surface.windows.borrow()[&id].pending_origin.is_none()
+                            && !surface.windows.borrow()[&id].tracker.normal.due
                     };
                     assert!(
                         crate::gtk_test::wait_until(there),

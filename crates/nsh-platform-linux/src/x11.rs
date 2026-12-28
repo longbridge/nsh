@@ -600,7 +600,6 @@ struct WatchedWindow {
     surface: Weak<Surface>,
     id: NodeId,
     pending: bool,
-    gtk_extents_changed: bool,
 }
 
 #[derive(Default)]
@@ -1061,11 +1060,9 @@ fn handle_xevent(ev: &XEvent) {
                         dirty = true;
                     }
                 } else if prop.atom == atom_net_extents || prop.atom == atom_gtk_extents {
-                    let is_gtk = prop.atom == atom_gtk_extents;
                     for w in &mut state.windows {
                         if w.xid == prop.window {
                             w.pending = true;
-                            w.gtk_extents_changed |= is_gtk;
                             dirty = true;
                         }
                     }
@@ -1089,9 +1086,8 @@ fn flush_pending_xevents() {
         for w in &mut state.windows {
             if w.pending {
                 w.pending = false;
-                let gtk_changed = std::mem::take(&mut w.gtk_extents_changed);
                 if let Some(surface) = w.surface.upgrade() {
-                    pending_windows.push((surface, w.id, gtk_changed));
+                    pending_windows.push((surface, w.id));
                 }
             }
         }
@@ -1107,8 +1103,8 @@ fn flush_pending_xevents() {
         };
         (pending_windows, workarea_surfaces)
     });
-    for (surface, id, gtk_extents_changed) in pending_windows {
-        crate::window::x11_geometry_changed(&surface, id, gtk_extents_changed);
+    for (surface, id) in pending_windows {
+        crate::window::x11_geometry_changed(&surface, id);
     }
     if !workarea_surfaces.is_empty() {
         let list = crate::window::displays();
@@ -1146,7 +1142,6 @@ pub(crate) fn watch_window(window: &gtk::Window, surface: &Rc<Surface>, id: Node
             entry.xid = xid;
             entry.surface = Rc::downgrade(surface);
             entry.pending = false;
-            entry.gtk_extents_changed = false;
         } else {
             state.windows.push(WatchedWindow {
                 xid,
@@ -1154,7 +1149,6 @@ pub(crate) fn watch_window(window: &gtk::Window, surface: &Rc<Surface>, id: Node
                 surface: Rc::downgrade(surface),
                 id,
                 pending: false,
-                gtk_extents_changed: false,
             });
         }
     });
@@ -1215,6 +1209,11 @@ pub(crate) fn watch_workarea(surface: &Rc<Surface>) {
             state.workarea_watchers.push(Rc::downgrade(surface));
         }
     });
+}
+
+/// Whether windows show on X11, where they have places.
+pub(crate) fn active() -> bool {
+    X11::with(|_| ()).is_some()
 }
 
 /// The visible outer top-left corner of `window` in screen points on X11,
