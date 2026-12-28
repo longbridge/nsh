@@ -1577,6 +1577,10 @@ impl<M: TextEngine> Core<M> {
                     self.columns.clear();
                     flags |= dirty::SCROLL;
                     let rtl = node.rtl;
+                    if rtl {
+                        // Whether it is read from the right.
+                        flags |= dirty::VIEW_PROPS;
+                    }
                     if let Some(list) = node.list.as_mut() {
                         list.set_mirrored(horizontal && rtl);
                         list.set_horizontal(horizontal);
