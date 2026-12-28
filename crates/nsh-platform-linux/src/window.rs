@@ -3055,7 +3055,6 @@ fn rested(surface: &Rc<Surface>, id: NodeId) {
         return;
     };
     if window.is_mapped() && in_normal_mode(&window) && !is_minimized(&window) {
-        lay_out_moved(&window);
         let origin = crate::x11::window_origin(&window);
         with_place(surface, id, |normal, _| {
             normal.place = origin.or(normal.place);
@@ -3237,7 +3236,7 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
     };
     let a = surface.main_window.borrow().attributes.clone();
     let mut moved = false;
-    let kept = known_place(surface, ROOT_ID, &window).filter(|_| window.is_mapped());
+    let shown_at = || known_place(surface, ROOT_ID, &window).filter(|_| window.is_mapped());
     match request {
         WindowRequest::Show => {
             forget_minimized(&window);
@@ -3278,12 +3277,14 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
             }
         }
         WindowRequest::SetContentSize { width, height } => {
+            let kept = shown_at();
             set_content_size(&window, surface.root.upcast_ref(), &a, *width, *height);
             if let Some(origin) = kept {
                 place(surface, ROOT_ID, &window, origin, true);
             }
         }
         WindowRequest::SetPlacement(placement) => {
+            let kept = shown_at();
             set_placement(&window, surface.root.upcast_ref(), &a, placement);
             if let Some(origin) = placement_origin(placement).or(kept) {
                 place(surface, ROOT_ID, &window, origin, true);
@@ -5837,7 +5838,6 @@ mod tests {
     #[test]
     fn a_window_keeps_its_place() {
         crate::gtk_test::run(|| {
-            let id: NodeId = 4104;
             let surface = crate::gtk_test::surface();
             let near = |a: Point<Points>, b: Point<Points>| {
                 (a.x.0 - b.x.0).abs() <= 1.0 && (a.y.0 - b.y.0).abs() <= 1.0
@@ -5866,39 +5866,60 @@ mod tests {
             };
             let mut failed = Vec::new();
             let ways = ["opened", "moved", "moved and resized", "resized", "dragged"];
-            for (hidden_bar, got_there) in ways.iter().flat_map(|&w| [(false, w), (true, w)]) {
+            let kinds = ["window", "window with a hidden title bar", "main window"];
+            for (kind, got_there) in kinds.iter().flat_map(|&k| ways.map(|way| (k, way))) {
                 for (&maximized, gap) in modes.iter().flat_map(|m| [(m, 20), (m, 400)]) {
-                    let view = NshView::new(id, nsh_core::ViewKind::View);
-                    let mut opened = OpenWindow::default();
-                    opened.options.id = "place".into();
-                    opened.options.default_size = Some(size(Points(300.0), Points(200.0)));
-                    opened.options.default_position = Some(WindowPosition::At(first));
-                    opened.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
-                    if hidden_bar {
-                        let mut bar = TitleBarOptions::default();
-                        bar.style = TitleBarStyle::Hidden;
-                        opened.options.attributes.title_bar = Some(bar);
-                    }
-                    open(&surface, &view, &opened);
-                    show_first(&surface, id);
-                    let window = gtk_window(&surface, id).expect("opened window");
+                    let then = if maximized { "maximized" } else { "hidden" };
+                    let case = format!("{kind} {got_there}, {then} after {gap} ms");
+                    let is_main = kind == "main window";
+                    let id = if is_main { ROOT_ID } else { 4104 };
+                    let view = NshView::new(4104, nsh_core::ViewKind::View);
+                    let window = if is_main {
+                        let window = gtk::Window::new();
+                        window.set_default_size(300, 200);
+                        window.set_child(Some(&surface.root));
+                        watch_main(&surface, &window);
+                        launch_place(&surface, Some(first));
+                        window.present();
+                        window
+                    } else {
+                        let mut opened = OpenWindow::default();
+                        opened.options.id = "place".into();
+                        opened.options.default_size = Some(size(Points(300.0), Points(200.0)));
+                        opened.options.default_position = Some(WindowPosition::At(first));
+                        opened.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+                        if kind != "window" {
+                            let mut bar = TitleBarOptions::default();
+                            bar.style = TitleBarStyle::Hidden;
+                            opened.options.attributes.title_bar = Some(bar);
+                        }
+                        open(&surface, &view, &opened);
+                        show_first(&surface, id);
+                        gtk_window(&surface, id).expect("opened window")
+                    };
+                    let ask = |r: &WindowRequest| match is_main {
+                        true => main_request(&surface, r),
+                        false => request(&surface, id, r),
+                    };
                     let rests = || {
-                        !surface.windows.borrow()[&id].tracker.normal.due
-                            && surface.windows.borrow()[&id].settling.rest.is_none()
+                        with_place(&surface, id, |normal, settling| {
+                            !normal.due && settling.rest.is_none()
+                        })
+                        .unwrap()
                     };
                     if got_there != "opened" {
-                        assert!(crate::gtk_test::wait_until(rests));
+                        assert!(crate::gtk_test::wait_until(rests), "{case}: no rest");
                     }
                     let at = match got_there {
                         "opened" | "resized" => first,
                         _ => second,
                     };
                     match got_there {
-                        "moved" => request(&surface, id, &frame(Some(at), None)),
+                        "moved" => ask(&frame(Some(at), None)),
                         "moved and resized" => {
-                            request(&surface, id, &frame(Some(at), Some(360.0)));
+                            ask(&frame(Some(at), Some(360.0)));
                         }
-                        "resized" => request(&surface, id, &frame(None, Some(360.0))),
+                        "resized" => ask(&frame(None, Some(360.0))),
                         "dragged" => {
                             crate::x11::external_move_for_test(&window, at);
                             assert!(crate::gtk_test::wait_until(|| {
@@ -5909,32 +5930,34 @@ mod tests {
                     }
                     wait(gap);
                     if maximized {
-                        request(&surface, id, &WindowRequest::SetMode(WindowMode::Maximized));
+                        ask(&WindowRequest::SetMode(WindowMode::Maximized));
                         assert!(crate::gtk_test::wait_until(|| window.is_maximized()));
                         wait(100);
-                        request(&surface, id, &WindowRequest::SetMode(WindowMode::Normal));
+                        ask(&WindowRequest::SetMode(WindowMode::Normal));
                         assert!(crate::gtk_test::wait_until(|| !window.is_maximized()));
                     } else {
-                        request(&surface, id, &WindowRequest::Hide);
+                        ask(&WindowRequest::Hide);
                         wait(50);
-                        request(&surface, id, &WindowRequest::Show);
+                        ask(&WindowRequest::Show);
                     }
                     wait(50);
                     crate::gtk_test::wait_until(rests);
                     let now = crate::x11::window_origin(&window);
-                    let kept = surface.windows.borrow()[&id]
-                        .tracker
-                        .last
-                        .map(|s| s.placement.bounds.origin);
-                    if !now.is_some_and(|now| near(now, at))
-                        || !kept.is_some_and(|kept| near(kept, at))
-                    {
-                        failed.push(format!(
-                            "hidden_bar={hidden_bar}, {got_there}, then {} after {gap} ms: at {now:?}, kept {kept:?}, not {at:?}",
-                            if maximized { "maximized" } else { "hidden" }
-                        ));
+                    let state = match is_main {
+                        true => surface.main_window.borrow().seen,
+                        false => surface.windows.borrow()[&id].tracker.last,
+                    };
+                    let kept = state.map(|state| state.placement.bounds.origin);
+                    if ![now, kept].iter().all(|o| o.is_some_and(|o| near(o, at))) {
+                        failed.push(format!("{case}: at {now:?}, kept {kept:?}, not {at:?}"));
                     }
-                    removed(&surface, &view);
+                    if is_main {
+                        clear(&surface);
+                        window.set_child(gtk::Widget::NONE);
+                        window.destroy();
+                    } else {
+                        removed(&surface, &view);
+                    }
                 }
             }
             assert!(failed.is_empty(), "{}", failed.join("\n"));
