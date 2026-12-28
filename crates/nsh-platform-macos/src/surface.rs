@@ -2270,7 +2270,9 @@ mod tests {
     use nsh_engine::{Environment, perf::PerfMonitor};
     use objc2::MainThreadMarker;
 
-    use super::{Surface, frame_rate_range, keeper_runs_frame, keeper_wait, vsync_at};
+    use super::{
+        NodeId, NshView, Surface, frame_rate_range, keeper_runs_frame, keeper_wait, vsync_at,
+    };
 
     /// Detached AppKit views share class/object state across unit tests.
     fn detached_views_lock() -> MutexGuard<'static, ()> {
@@ -2575,6 +2577,194 @@ mod tests {
             surface.frame(start + f64::from(frame) / 60.0, 1.0 / 60.0, true);
         }
         assert!(!view.has_parent(), "the finished delete did not unparent");
+    }
+
+    /// A panel (10) with a card (11) holding a dot (12), mounted under the
+    /// root, and the batches that take the panel out over 100 ms.
+    fn panel_to_remove() -> (Rc<Surface>, [NshView; 3]) {
+        let surface = detached_surface();
+        let mut items = Vec::new();
+        for (id, parent) in [(10, nsh_core::ROOT_ID), (11, 10), (12, 11)] {
+            items.extend([
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: Bounds::new(
+                        Point::new(Points(0.0), Points(0.0)),
+                        nsh_core::Size::new(Points(20.0), Points(20.0)),
+                    ),
+                },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]);
+        }
+        surface.apply(&MountBatch { items });
+        let views = [10, 11, 12].map(|id| {
+            surface
+                .mounter
+                .borrow()
+                .views
+                .get(&id)
+                .cloned()
+                .expect("mounted")
+        });
+        (surface, views)
+    }
+
+    fn fade_out(ids: &[NodeId]) -> MountBatch {
+        let mut items = vec![MountItem::LayoutAnimation(LayoutAnimation {
+            delete: Some(LayoutTransition::new(LayoutCurve::Linear, 100.0)),
+            ..LayoutAnimation::default()
+        })];
+        items.extend(ids.iter().map(|&id| MountItem::Remove { id }));
+        MountBatch { items }
+    }
+
+    fn deletes(ids: &[NodeId]) -> MountBatch {
+        MountBatch {
+            items: ids.iter().map(|&id| MountItem::Delete { id }).collect(),
+        }
+    }
+
+    fn opacity(view: &NshView) -> f32 {
+        view.state()
+            .live
+            .as_ref()
+            .map_or(1.0, |live| live.opacity())
+    }
+
+    /// JS lets go of a removed subtree when it is collected, in a batch after
+    /// the one that configured the removal's animation: what is in the subtree
+    /// stays in it until the animation ends, in whatever order the views are
+    /// deleted, and then goes with it.
+    #[test]
+    fn a_subtree_deleted_while_its_removal_animates_fades_to_the_end() {
+        let _guard = detached_views_lock();
+        let orders: [&[&[NodeId]]; 5] = [
+            &[&[10, 11, 12]],
+            &[&[12, 11, 10]],
+            &[&[11, 10, 12]],
+            &[&[10], &[11], &[12]],
+            &[&[12], &[11], &[10]],
+        ];
+        for order in orders {
+            // AppKit autoreleases what it hands out while it is asked.
+            let panel = objc2::rc::autoreleasepool(|_| {
+                let (surface, [panel, card, dot]) = panel_to_remove();
+                surface.apply(&fade_out(&[10]));
+                let start = objc2_quartz_core::CACurrentMediaTime();
+                let frame = |n: u32| surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+                (1..=3).for_each(frame);
+                let faded = opacity(&panel);
+                assert!(faded > 0.3 && faded < 1.0, "{order:?}: {faded}");
+                for batch in order {
+                    surface.apply(&deletes(batch));
+                    assert!(panel.has_parent(), "{order:?}: the panel left early");
+                    assert!(card.has_parent(), "{order:?}: the card left the panel");
+                    assert!(dot.has_parent(), "{order:?}: the dot left the card");
+                    assert_eq!(opacity(&panel), faded, "{order:?}");
+                }
+                (4..=5).for_each(frame);
+                assert!(opacity(&panel) < faded, "{order:?}: the fade stopped");
+                (6..=40).for_each(frame);
+                assert!(!panel.has_parent(), "{order:?}: the panel never left");
+                assert!(surface.frame_callbacks.borrow().is_empty(), "{order:?}");
+                // The next batch takes it off its parent's list of leaves.
+                surface.apply(&deletes(&[]));
+                panel
+            });
+            assert!(panel.sole_owner(), "{order:?}: the panel is still held");
+        }
+    }
+
+    /// The same with motion reduced meanwhile, and with the view around the
+    /// panel taken out before the animation ends.
+    #[test]
+    fn a_late_deletion_ends_with_the_removal_whatever_happens_meanwhile() {
+        let _guard = detached_views_lock();
+        let (surface, [panel, ..]) = panel_to_remove();
+        surface.apply(&fade_out(&[10]));
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        surface.frame(start + 1.0 / 60.0, 1.0 / 60.0, true);
+        let mut reduced = surface.environment.get();
+        reduced.reduce_motion = true;
+        surface.environment.set(reduced);
+        surface.apply(&deletes(&[10, 11, 12]));
+        assert!(panel.has_parent());
+        for n in 2..=20 {
+            surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+        }
+        assert!(!panel.has_parent());
+
+        // The card fades in the panel, which leaves at once and comes back.
+        let (surface, [panel, card, _]) = panel_to_remove();
+        surface.apply(&fade_out(&[11]));
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        surface.frame(start + 1.0 / 60.0, 1.0 / 60.0, true);
+        surface.apply(&deletes(&[11, 12]));
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Remove { id: 10 }],
+        });
+        assert!(!panel.has_parent());
+        for n in 2..=20 {
+            surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+        }
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 10,
+                before: None,
+            }],
+        });
+        assert!(panel.has_parent());
+        assert!(
+            !card.has_parent(),
+            "a deleted card came back with its panel"
+        );
+    }
+
+    /// A view put back before its removal ends shows whole, and deleting it
+    /// later takes it out at once; one that fades in a panel deleted with it
+    /// does not show whole again.
+    #[test]
+    fn a_revived_view_is_deleted_at_once_and_a_dying_one_never_brightens() {
+        let _guard = detached_views_lock();
+        let (surface, [panel, ..]) = panel_to_remove();
+        surface.apply(&fade_out(&[10]));
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        surface.frame(start + 1.0 / 60.0, 1.0 / 60.0, true);
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 10,
+                before: None,
+            }],
+        });
+        assert_eq!(opacity(&panel), 1.0);
+        surface.apply(&deletes(&[10, 11, 12]));
+        assert!(!panel.has_parent());
+
+        let (surface, [panel, card, _]) = panel_to_remove();
+        surface.apply(&fade_out(&[11]));
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        for n in 1..=3 {
+            surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+        }
+        let faded = opacity(&card);
+        assert!(faded < 1.0);
+        surface.apply(&fade_out(&[10]));
+        surface.apply(&deletes(&[12, 11, 10]));
+        assert_eq!(opacity(&card), faded);
+        for n in 4..=30 {
+            surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+        }
+        assert!(!card.has_parent() && !panel.has_parent());
     }
 
     #[test]

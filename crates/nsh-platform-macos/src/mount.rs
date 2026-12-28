@@ -809,18 +809,24 @@ impl Mounter {
                     // the subtree leaves the window with its root, in one
                     // `removeFromSuperview`, not one per view while still
                     // in the window. A modal or a header item is shown
-                    // elsewhere and its detach takes it down.
-                    let inside = !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem)
-                        && view
-                            .parent_view()
-                            .is_some_and(|p| self.deleting.contains(&p.id()));
+                    // elsewhere and its detach takes it down. One in a view
+                    // that animates out stays in it too, whatever the batch
+                    // deletes with it.
+                    let inside = crate::transition::leaves_with_ancestor(&view)
+                        || !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem)
+                            && view
+                                .parent_view()
+                                .is_some_and(|p| self.deleting.contains(&p.id()));
                     // Inside, it leaves with its root.
                     if !inside && let Some(focused) = crate::input::removed(surface, &view) {
                         self.unfocused.borrow_mut().push((focused, false));
                     }
                     if inside {
-                        // Its running layout animation ends with it.
-                        crate::transition::deleted(&view);
+                        // Its running layout animation ends with it, but for
+                        // its own removal's: it would show whole again.
+                        if !crate::transition::dying(&view) {
+                            crate::transition::deleted(&view);
+                        }
                     } else if !crate::transition::removing(
                         surface,
                         &view,

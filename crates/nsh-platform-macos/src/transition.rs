@@ -154,24 +154,33 @@ pub(crate) fn removing(
     view: &NshView,
     animation: Option<&LayoutAnimation>,
 ) -> bool {
+    if !view.has_parent() {
+        return false;
+    }
+    if dying(view) {
+        // Deleted while its removal animates, by the same batch or a later
+        // one, which configures no animation: the removal runs to its end.
+        return true;
+    }
     let Some(t) = animation.and_then(|a| a.delete) else {
         return false;
     };
-    if !view.has_parent() || reduce_motion(surface) || navigated(view) {
+    if reduce_motion(surface) || navigated(view) {
         return false;
-    }
-    if view.state().live.as_ref().is_some_and(|l| l.dying()) {
-        // Deleted while its removal animates.
-        return true;
     }
     animate(surface, view, |live| live.disappear(t));
     true
 }
 
+/// Whether `view`'s own removal animates.
+pub(crate) fn dying(view: &NshView) -> bool {
+    view.state().live.as_ref().is_some_and(|l| l.dying())
+}
+
 /// Whether `view` is in the tree only as its removal, or that of a view
 /// around it, animates.
 pub(crate) fn animating_out(view: &NshView) -> bool {
-    view.state().live.as_ref().is_some_and(|l| l.dying()) || ancestor_dying(view)
+    dying(view) || ancestor_dying(view)
 }
 
 /// `view` is deleted and does not animate out: its animations end with it.
@@ -300,6 +309,12 @@ pub(crate) fn text_changed(
     } else if let Some(live) = view.state_mut().live.as_deref_mut() {
         live.recolor(recolor);
     }
+}
+
+/// Whether deleted `view` goes on showing in a view around it that animates
+/// out, and leaves with it. A modal or a header item shows elsewhere.
+pub(crate) fn leaves_with_ancestor(view: &NshView) -> bool {
+    !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem) && ancestor_dying(view)
 }
 
 /// True if an ancestor of `view` is animating out (and takes `view` with
