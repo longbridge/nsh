@@ -64,7 +64,7 @@ struct Mods {
 /// A key table and what it is for: the system, with Apple's keyboard or not.
 type KeyTable = (Os, bool, Rc<[KeySpec]>);
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The table last made.
     static TABLE: RefCell<Option<KeyTable>> = const { RefCell::new(None) };
 }
