@@ -593,6 +593,7 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         | M::AnimationBindings { id, .. }
         | M::Gestures { id, .. }
         | M::ViewProps { id, .. }
+        | M::Direction { id, .. }
         | M::AccessibilityLabel { id, .. }
         | M::Input { id, .. }
         | M::InputValue { id, .. }
