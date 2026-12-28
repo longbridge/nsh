@@ -126,15 +126,18 @@ public final class ClipCornersRegression extends Instrumentation {
             if (android.os.Build.VERSION.SDK_INT >= 35) {
                 // Keep the bitmap's margin out of the test box. Negative tracking can put real ink past
                 // the advance; in that case clipping would be wrong even though the label is one line.
-                int width = (int) Math.ceil(label.getLineWidth(0));
-                boolean fits = first >= 8 && last < 8 + width;
-                price.layout(0, 0, width, 80);
-                price.setLayout(label, 0, 8, width, 64);
-                tick.setTranslationX(tick.getTranslationX() + 1);
-                require(price.drawsInside() == fits && row.getClipChildren() == fits
-                                && list.getClipChildren() == fits && window.getClipChildren() == fits,
-                        label.getText() + ": ink " + (first - 8) + ".." + (last - 8) + " in " + width
-                                + "px, clipping=" + row.getClipChildren());
+                // The core gives negative tracking its spacing back: a pixel more here.
+                int tight = (int) Math.ceil(label.getLineWidth(0));
+                for (int width = tight; width <= tight + 1; width++) {
+                    boolean fits = first >= 8 && last < 8 + width;
+                    price.layout(0, 0, width, 80);
+                    price.setLayout(label, 0, 8, width, 64);
+                    tick.setTranslationX(tick.getTranslationX() + 1);
+                    require(price.drawsInside() == fits && row.getClipChildren() == fits
+                                    && list.getClipChildren() == fits && window.getClipChildren() == fits,
+                            label.getText() + ": ink " + (first - 8) + ".." + (last - 8) + " in " + width
+                                    + "px, clipping=" + row.getClipChildren());
+                }
             }
             for (int shift : new int[] {-first - 1, price.getWidth() - last}) {
                 price.setLayout(label, 8 + shift, 8, price.getWidth(), 64);
