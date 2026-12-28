@@ -78,7 +78,6 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSRect, NSString};
 
-use self::scroll_bar::ScrollBar;
 use crate::view::{NshView, ViewState, superview};
 
 /// What text accessibility reads, omitting inline views' placeholder characters.
@@ -310,14 +309,15 @@ pub(crate) fn reached(s: &ViewState) -> Reached {
 }
 
 /// The controls among `children` (AppKit's of a view that folds its
-/// content): its content (texts, images, scroll areas) is in its name instead,
+/// content): its content (texts, images, groups) is in its name instead,
 /// and the controls inside that content are reached in its place, as the
-/// Windows and GPUI backends fold it.
+/// Windows and GPUI backends fold it. A scroll area is reached too: its
+/// other rows are read by scrolling it.
 pub(crate) fn controls(children: Option<Retained<NSArray>>) -> Retained<NSArray> {
     let mut out: Vec<Retained<AnyObject>> = Vec::new();
     fn gather(children: Option<Retained<NSArray>>, out: &mut Vec<Retained<AnyObject>>) {
         for child in children.iter().flat_map(|c| c.iter()) {
-            if text_spans::is_static(&child) || child.downcast_ref::<ScrollBar>().is_some() {
+            if text_spans::is_static(&child) {
                 continue;
             }
             let content = child.downcast_ref::<NSView>().filter(|view| {
@@ -525,8 +525,14 @@ fn gather_name(view: &NSView, out: &mut String) {
         let Some(s) = nsh.try_state() else { continue };
         let own = match s.access().and_then(|a| a.spec.as_deref()) {
             Some(spec) if spec.hidden => continue,
-            // Controls inside are elements of their own.
-            Some(spec) if spec.role != Ax::Generic && !spec.role.is_content() => continue,
+            // Controls inside are elements of their own. A scroll area is
+            // too, but what it shows is part of the name.
+            Some(spec)
+                if !matches!(spec.role, Ax::Generic | Ax::ScrollArea)
+                    && !spec.role.is_content() =>
+            {
+                continue;
+            }
             _ => s
                 .props()
                 .accessibility
@@ -673,17 +679,11 @@ impl Ax {
     }
 
     /// Elements that are content: an element that folds its content
-    /// reads them in its name, and what a scroll area holds.
+    /// reads them in its name.
     fn is_content(self) -> bool {
         matches!(
             self,
-            Ax::Text
-                | Ax::Heading
-                | Ax::Image
-                | Ax::Group
-                | Ax::ScrollArea
-                | Ax::Timer
-                | Ax::Status
+            Ax::Text | Ax::Heading | Ax::Image | Ax::Group | Ax::Timer | Ax::Status
         )
     }
 }
@@ -2090,10 +2090,11 @@ mod tests {
         assert!(plain.state().access().is_none());
     }
 
-    /// A button folds the content of a scroll view inside it into its name,
-    /// whether a client has asked the scroll view anything or not.
+    /// A button's name has the content of a scroll view inside it, whether a
+    /// client has asked the scroll view anything or not, and the scroll view
+    /// stays an element to scroll.
     #[test]
-    fn a_button_folds_a_scroll_view() {
+    fn a_button_is_named_by_the_scroll_view_in_it() {
         forget_asked();
         // SAFETY: detached views, on this thread alone.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
@@ -2109,7 +2110,7 @@ mod tests {
         assert_eq!(content_label(&button).as_deref(), Some("Copy"));
         assert!(scroll.ns().isAccessibilityElement());
         assert_eq!(content_label(&button).as_deref(), Some("Copy"));
-        assert!(is_content(&scroll.state()));
+        assert!(!is_content(&scroll.state()));
     }
 
     #[test]

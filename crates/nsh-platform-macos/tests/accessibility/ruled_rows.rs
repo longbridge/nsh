@@ -46,9 +46,9 @@ fn Scrolled() -> impl IntoElement {
         .child(at(30., "Second"))
 }
 
-/// A button around a scroll view, which folds what is in it into its name.
+/// A button around a scroll view, whose rows stay in reach.
 #[component]
-fn Folded() -> impl IntoElement {
+fn Pressed() -> impl IntoElement {
     view()
         .child(
             view()
@@ -78,8 +78,13 @@ pub(super) fn run() {
         ],
     );
     check(
-        Root::of::<Folded>(),
-        &[("AXButton", ""), ("AXStaticText", "Last")],
+        Root::of::<Pressed>(),
+        &[
+            ("AXButton", ""),
+            ("AXScrollArea", ""),
+            ("AXStaticText", "Copy"),
+            ("AXStaticText", "Last"),
+        ],
     );
     println!("accessibility ruled rows: ok");
 }
