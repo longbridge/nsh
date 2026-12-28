@@ -9,6 +9,8 @@ group: interaction
 
 NSH apps make HTTP requests with `fetch`: in Rust the function of `nsh_core::prelude`, awaited in a task, and in TSX the standard global. Both run on the platform's network stack (NSURLSession on iOS, HttpURLConnection on Android, the browser's [on the web](./web.md#apps-with-rust-components)), so requests use the system's TLS, proxies and HTTP/2, and both pass the same [capability checks](#capabilities-which-hosts-an-app-may-reach). Rust's `fetch` takes a URL or an `HttpRequest` and gives the whole response (`HttpResponse`: `status()`, `ok()`, `header(name)`, `text()`, `body`). TSX's streams both ways: a response body arrives as a stream as the stack delivers it, and a request body can be a stream sent as you produce it. TSX has the Fetch API's companions too: `Headers`, `Request`, `Response`, `AbortController`, `FormData`, `Blob`, `File`, `URL`, `URLSearchParams`, `TextEncoder` / `TextDecoder` and Web Streams.
 
+On Windows, `https` requests, remote images and the [updater](./app-updates.md) go through the proxy set in Settings → Network & internet → Proxy, except to the hosts it lists as exceptions. It does not apply to `http` requests, and a setup script or automatic detection is not read. A proxy in the app's environment (`HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`) is used instead when there is one.
+
 ## Getting JSON
 
 ```tsx tabs
