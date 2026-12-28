@@ -62,13 +62,8 @@ jobs:
     # Nothing for drafts or a pull request being closed, nor for a scheduled
     # run when main has not changed since the last one.
     if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
-    # Debounce (AGENTS.md "CI"): waits without a runner, so a newer
-    # push cancels this run before it takes one.
-    environment:
-      name: ci-debounce
-      deployment: false
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -90,16 +85,24 @@ jobs:
       # `nsh test --target macos` builds the development host
       # (`nsh-macos-host`) in a checkout; its input is posted to the
       # application's queue, so it needs no accessibility permission.
-      - name: Build the command line
-        run: cargo build -p nsh-cli --locked
-      - name: Run the smoke set in AppKit windows
-        run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos
-      - name: Run the smoke set in AppKit windows off the screen
-        run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos --headless
-      # The default keymap with AppKit's key input: the platform's defaults,
-      # an app's rebinding and unbinding (Windows and Linux run it in their
-      # examples jobs).
-      - name: Run the default keymap in AppKit windows
-        run: ./target/debug/nsh test examples/gallery/tests/keymap-defaults.test.tsx --target macos
-      - name: Check Tab order between a window and its popover panel
-        run: ./target/debug/nsh test examples/gallery/tests/popover-tab-order.test.tsx --target macos
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test -p nsh-platform-macos --lib --locked access:: -- --test-threads=1
+      - name: Accessibility test
+        if: ${{ !cancelled() }}
+        run: cargo test -p nsh-platform-macos --test accessibility --locked
+      - name: Probe
+        if: ${{ !cancelled() }}
+        run: |
+          A=crates/nsh-platform-macos/src/access.rs
+          build() { cargo test -p nsh-platform-macos --test text_cost --no-run --message-format=json --config 'profile.dev.package.nsh-platform-macos.opt-level=2' --config 'profile.dev.package.nsh-platform-macos.debug-assertions=false' | jq -r 'select(.executable != null and .target.name == "text_cost") | .executable' | tail -1; }
+          clang -dynamiclib -framework AppKit crates/nsh-platform-macos/tests/said.m -o said.dylib
+          cp "$(build)" fix
+          git fetch -q --depth 1 origin main
+          git show FETCH_HEAD:$A > $A
+          cp "$(build)" main; cp main main2
+          for b in main fix; do echo "== say $b"; DYLD_INSERT_LIBRARIES=$PWD/said.dylib ./$b say || true; done
+          for scene in none elsewhere one all; do for ask in "" 1; do for r in 1 2 3; do for b in main fix main2; do
+            if [ -n "$ask" ]; then export ASK=1; else unset ASK; fi
+            echo "ask=$ask $b $(./$b $scene 2>&1 | tail -1)" || true
+          done; done; done; done

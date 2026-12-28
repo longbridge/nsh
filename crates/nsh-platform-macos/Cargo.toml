@@ -122,3 +122,11 @@ harness = false
 [[test]]
 name = "layout_marks"
 harness = false
+
+[[test]]
+name = "text_cost"
+harness = false
+
+[[test]]
+name = "text_cost"
+harness = false
