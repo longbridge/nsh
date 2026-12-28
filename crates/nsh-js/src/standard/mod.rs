@@ -39,15 +39,15 @@ pub(crate) fn is_wrapped(name: &str) -> bool {
     name.starts_with(WRAPPED)
 }
 
-/// Evaluates the module `D` that standard module `name` wraps: its default
-/// export. The resolver refuses its name ([`is_wrapped`]).
+/// Evaluates the module `D` under `name`, which the resolver refuses
+/// ([`is_wrapped`]): its default export.
 #[cfg(any(feature = "zlib", feature = "crypto", target_arch = "wasm32", test))]
 fn wrapped<'js, D: rquickjs::module::ModuleDef>(
     cx: &Ctx<'js>,
     name: &str,
 ) -> Result<rquickjs::Object<'js>> {
-    let (module, done) =
-        Module::declare_def::<D, _>(cx.clone(), format!("{WRAPPED}{name}"))?.eval()?;
+    debug_assert!(is_wrapped(name));
+    let (module, done) = Module::declare_def::<D, _>(cx.clone(), name)?.eval()?;
     done.finish::<()>()?;
     module.namespace()?.get("default")
 }

@@ -536,7 +536,8 @@ impl ModuleDef for CryptoModule {
     }
 
     fn evaluate<'js>(cx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let default = super::wrapped::<quickjs_jit_stdlib::crypto::CryptoModule>(cx, "crypto")?;
+        let default =
+            super::wrapped::<quickjs_jit_stdlib::crypto::CryptoModule>(cx, "nsh:wrapped/crypto")?;
         guard_random(cx, &default)?;
         for key in default.keys::<String>() {
             let key = key?;

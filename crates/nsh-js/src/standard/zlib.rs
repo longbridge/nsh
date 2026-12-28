@@ -113,7 +113,7 @@ impl ModuleDef for ZlibModule {
     }
 
     fn evaluate<'js>(cx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let inner = super::wrapped::<quickjs_jit_stdlib::zlib::ZlibModule>(cx, "zlib")?;
+        let inner = super::wrapped::<quickjs_jit_stdlib::zlib::ZlibModule>(cx, "nsh:wrapped/zlib")?;
         let default = Object::new(cx.clone())?;
         for name in COMPRESSORS {
             default.set(*name, inner.get::<_, Value>(*name)?)?;

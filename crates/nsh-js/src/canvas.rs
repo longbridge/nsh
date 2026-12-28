@@ -257,9 +257,6 @@ fn canvases<'a>(cx: *mut JsContext) -> &'a Canvases {
 /// What a context, a path or a gradient holds.
 struct Recording {
     out: Vec<Rec>,
-    /// Paths: what the SVG data in `out` counts for in [`append_path`], kept
-    /// as it is added so that a long path is not read again on every call.
-    svg_values: usize,
     /// Animated values the recording uses (owned): kept with the view.
     used: Vec<JsValue>,
     /// Contexts: the drawing state (the properties' values, owned, for the
@@ -270,6 +267,11 @@ struct Recording {
     size: JsValue,
     /// Contexts: `draw` returned; later calls (from a timer) are ignored.
     closed: bool,
+    /// Paths: what the SVG data in `out` counts for in [`append_path`], kept
+    /// as it is added so that a long path is not read again on every call.
+    /// 32 bits fit beside `closed`: an app may keep many paths, and a word
+    /// more takes 16 bytes of each with glibc's allocator.
+    svg_values: u32,
     /// Closed contexts: what `draw` recorded, for hit tests afterwards
     /// (`isPointInPath` in a press handler).
     drawn: Option<Rc<Vec<Rec>>>,
@@ -498,7 +500,7 @@ fn recording_with(
     cx: *mut JsContext,
     class: qjs::JSClassID,
     out: Vec<Rec>,
-    svg_values: usize,
+    svg_values: u32,
 ) -> JsValue {
     // SAFETY: an object of a canvas class owning its recording.
     unsafe {
@@ -699,8 +701,8 @@ unsafe fn record_objects(
 ) -> JsValue {
     // Reading an object may run JS (a getter), which may record on the same
     // context: they are read before the recording is borrowed. Most calls have
-    // one, kept out of the list to allocate nothing for it.
-    let (mut first, mut more, mut used) = (None, Vec::new(), Vec::new());
+    // one or two, kept out of the list to allocate nothing for them.
+    let (mut few, mut more, mut used) = ([None, None], Vec::new(), Vec::new());
     let mut budget = items_budget();
     for v in (0..len).map(&arg) {
         // SAFETY: an inline tag check.
@@ -721,9 +723,10 @@ unsafe fn record_objects(
             }
             Some(_) => Rec::Null,
         };
-        match first {
-            None => first = Some(rec),
-            Some(_) => more.push(rec),
+        match &mut few {
+            [first @ None, _] => *first = Some(rec),
+            [_, second @ None] => *second = Some(rec),
+            _ => more.push(rec),
         }
     }
     // SAFETY: per the contract; no JS runs from here on.
@@ -734,7 +737,7 @@ unsafe fn record_objects(
         return UNDEFINED;
     }
     r.used.append(&mut used);
-    let mut objects = first.into_iter().chain(more);
+    let mut objects = few.into_iter().flatten().chain(more);
     let start = r.out.len();
     r.out.reserve(len + 1);
     r.out.push(Rec::Num(code as f64));
@@ -1035,7 +1038,8 @@ fn append_path(cx: *mut JsContext, to: *mut Recording, from: JsValue) -> JsValue
         return UNDEFINED;
     };
     let max = dom::max_canvas_ops(cx).min(MAX_PATH_VALUES);
-    let values = target.out.len() + target.svg_values + source.out.len() + source.svg_values;
+    let count = |r: &Recording| r.out.len() + r.svg_values as usize;
+    let values = count(target) + count(source);
     // The animated values count too: one operation may hold many.
     let longest = values.max(target.used.len() + source.used.len());
     if longest > max {
@@ -1062,7 +1066,14 @@ fn append_path(cx: *mut JsContext, to: *mut Recording, from: JsValue) -> JsValue
 native!(
     /// `addPath(path)`: appends `path`'s subpaths.
     add_path,
-    |cx, this, a| append_path(cx, recording_ptr(cx, this), at(a, 0))
+    |cx, this, a| {
+        let from = at(a, 0);
+        // SAFETY: an inline tag check.
+        if !unsafe { qjs::JS_IsObject(from) } {
+            return UNDEFINED;
+        }
+        append_path(cx, recording_ptr(cx, this), from)
+    }
 );
 
 native!(save, |cx, this, _a| {
@@ -1424,7 +1435,7 @@ unsafe extern "C" fn path_2d(
         let source = rc_str(cx, from);
         // One value however long, but decoding a path of several segments
         // copies what each parsed to. A number of it is about four bytes.
-        let svg_values = source.len() / 4;
+        let svg_values = u32::try_from(source.len() / 4).unwrap_or(u32::MAX);
         let svg = Rec::Svg(Rc::new(SvgPath {
             source,
             parsed: OnceCell::new(),

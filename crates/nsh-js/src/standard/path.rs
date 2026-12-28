@@ -39,7 +39,8 @@ impl ModuleDef for PathModule {
     }
 
     fn evaluate<'js>(cx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let default = super::wrapped::<quickjs_jit_stdlib::path::PathModule>(cx, "path")?;
+        let default =
+            super::wrapped::<quickjs_jit_stdlib::path::PathModule>(cx, "nsh:wrapped/path")?;
         default.set("resolve", Func::from(resolve))?;
         default.set("relative", Func::from(relative))?;
         for name in default.keys::<String>() {
