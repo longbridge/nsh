@@ -1037,28 +1037,27 @@ impl<'a, 'input> TextScan<'a, 'input> {
 /// value as an IRI: spaces around it are ignored and the id runs to the first
 /// space.
 fn href<'a>(node: roxmltree::Node<'a, '_>, tag: &str) -> Option<&'a str> {
-    let value = |namespace| {
-        node.attributes()
-            .find(|attribute| attribute.name() == "href" && attribute.namespace() == namespace)
-            .map(|attribute| attribute.value())
-    };
-    let value = if tag == "tref" {
-        value(Some(XLINK_NS)).or_else(|| node.attribute("href"))
-    } else {
-        value(None).or_else(|| value(Some(XLINK_NS)))
-    }?;
-    iri(value)
+    let mut links = node.attributes().filter(|it| it.name() == "href");
+    if tag == "tref" {
+        let link = links.find(|it| it.namespace() == Some(XLINK_NS));
+        return iri(link.map_or_else(|| node.attribute("href"), |it| Some(it.value()))?);
+    }
+    let mut link = None;
+    for it in links {
+        match it.namespace() {
+            None => return iri(it.value()),
+            Some(XLINK_NS) if link.is_none() => link = Some(it.value()),
+            Some(_) => {}
+        }
+    }
+    iri(link?)
 }
 
 fn iri(value: &str) -> Option<&str> {
-    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let value = value.strip_prefix('#')?;
-    let end = value.find(' ').unwrap_or(value.len());
-    let id = &value[..end];
-    if id.is_empty() || value[end..].chars().any(|c| !c.is_ascii_whitespace()) {
-        return None;
-    }
-    Some(id)
+    let value = value.trim_ascii_start().strip_prefix('#')?;
+    let end = value.bytes().position(|byte| byte == b' ');
+    let (id, rest) = value.split_at(end.unwrap_or(value.len()));
+    (!id.is_empty() && rest.trim_ascii_start().is_empty()).then_some(id)
 }
 
 /// A document that the XML and CSS parsers can read in time.

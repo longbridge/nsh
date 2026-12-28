@@ -1351,6 +1351,8 @@ struct Copies<F> {
     named: F,
     /// What was counted for a node, and how deep the uses in it nest.
     counted: HashMap<NodeId, (u64, u32)>,
+    /// The first of those, which take less to go through than a table.
+    first: Vec<(NodeId, (u64, u32))>,
     /// The elements that may still be read: going on would take longer than to
     /// see what each copy matches.
     left: u64,
@@ -1362,11 +1364,14 @@ impl<'a, F: FnMut(&str) -> Option<Node<'a, 'a>>> Copies<F> {
     /// The uses that are followed into one another. usvg goes deeper, but few
     /// documents do, and those that lead back have no end.
     const MAX_NESTED: u32 = 8;
+    /// The most of [`Self::first`].
+    const FIRST: usize = 8;
 
     fn new(sheets: &Sheets<'_, '_>, named: F) -> Self {
         Self {
             named,
             counted: HashMap::new(),
+            first: Vec::new(),
             left: 4 * sheets.elements,
             nested: 0,
         }
@@ -1398,7 +1403,9 @@ impl<'a, F: FnMut(&str) -> Option<Node<'a, 'a>>> Copies<F> {
             self.nested = self.nested.max(inside);
             return Some(1);
         }
-        if let Some((count, deeper)) = self.counted.get(&node.id()) {
+        let mut first = self.first.iter();
+        let known = first.find(|(id, _)| *id == node.id()).map(|(_, it)| it);
+        if let Some((count, deeper)) = known.or_else(|| self.counted.get(&node.id())) {
             self.nested = self.nested.max(inside + deeper);
             return Some(*count);
         }
@@ -1414,7 +1421,12 @@ impl<'a, F: FnMut(&str) -> Option<Node<'a, 'a>>> Copies<F> {
                 count = count.saturating_add(self.linked(inner, inside)?);
             }
         }
-        (self.counted).insert(node.id(), (count, self.nested - inside));
+        let known = (count, self.nested - inside);
+        if self.first.len() < Self::FIRST {
+            self.first.push((node.id(), known));
+        } else {
+            self.counted.insert(node.id(), known);
+        }
         self.nested = self.nested.max(before);
         Some(count)
     }
