@@ -1596,7 +1596,7 @@ mod tests {
             let mut now = 0.0;
             for _ in 0..80 {
                 let (id, node) = (1 + next(3), 1 + next(4));
-                match next(12) {
+                match next(13) {
                     0 => {
                         let spec = spec(&mut next, 3);
                         a.apply(&composite(id, spec));
@@ -1614,6 +1614,12 @@ mod tests {
                         animation: id,
                     })),
                     4 => a.graph.set(node, 0.5, &mut a.finished),
+                    5 => a.apply(&MountItem::Animation(match next(4) {
+                        0 => AnimationOp::ResetComposite { key: id },
+                        1 => AnimationOp::Stop { node },
+                        2 => AnimationOp::Release { node },
+                        _ => AnimationOp::CreateValue { node, value: 0.0 },
+                    })),
                     _ => {
                         now += f64::from(1 + next(60)) / 1000.0;
                         if next(4) == 0 {
