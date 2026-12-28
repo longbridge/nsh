@@ -1812,7 +1812,7 @@ export type MenuItem =
        * the keystroke itself: keys that type, move the caret or delete,
        * and the editing shortcuts, as `nsh/keymap`'s bindings) or
        * `"notEditing"` (never). A key the item leaves goes to the field.
-       * On the GPUI backend. */
+       * On the GPUI backend and iPad. */
       when?: "always" | "auto" | "notEditing";
       /** It cannot be chosen: shown dimmed (default false). */
       disabled?: boolean;

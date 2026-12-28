@@ -30,7 +30,8 @@ test("a text field keeps its editing keys, and items their `when`", async () => 
 
 test("an input method composing keeps the keys", async () => {
   const app = await open("./App.tsx");
-  await app.press("id:field");
+  await app.type("id:field", "7");
+  await app.waitFor("text:value:7");
   await app.compose("id:field", "ni");
   await app.keyboard.press("mod+k");
   await app.wait(500);
