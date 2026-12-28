@@ -123,6 +123,7 @@ pub(crate) fn sink_composition(payload: &EventPayload) -> Option<(bool, &str, Op
 /// Where a composition that starts puts its text in the text the input
 /// holds without it (UTF-16), from a platform that reports the two apart
 /// (GTK, RichEdit, GPUI).
+#[cfg(feature = "rich-editor")]
 pub(crate) fn composed_at(payload: &EventPayload) -> Option<usize> {
     let EventPayload::Map(fields) = payload else {
         return None;

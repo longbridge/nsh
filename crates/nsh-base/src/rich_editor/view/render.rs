@@ -4752,10 +4752,22 @@ struct DocText {
     blocks: Vec<(Node, BlockText, bool)>,
 }
 
-/// A block's text in [`DocText`], and its UTF-16 length.
+/// A block's text in [`DocText`], and its UTF-16 length, counted when
+/// [`DocText::offset`] first passes the block: opening a long document
+/// asks for no offset past its start.
 struct BlockText {
     text: String,
-    units: usize,
+    units: Cell<Option<usize>>,
+}
+
+impl BlockText {
+    fn units(&self) -> usize {
+        self.units.get().unwrap_or_else(|| {
+            let units = utf16_len(&self.text);
+            self.units.set(Some(units));
+            units
+        })
+    }
 }
 
 /// The document's text and the selection in it (UTF-16 offsets), as
@@ -4827,7 +4839,7 @@ impl DocText {
                 let end = start + child.node_size();
                 let (text, line) = doc_reading(doc, start, end);
                 start = end;
-                let units = utf16_len(&text);
+                let units = Cell::new(None);
                 (child.clone(), BlockText { text, units }, line)
             })
             .collect();
@@ -4884,7 +4896,7 @@ impl DocText {
                 }
                 lines = true;
             }
-            offset += text.units;
+            offset += text.units();
             start = end;
         }
         offset as u32
