@@ -10,19 +10,18 @@
 //! its arc bends inward. A side without width has no part, so its neighbours
 //! take the whole arc.
 
-use nsh_core::{BorderStyle, Borders, CornerRadii};
+use nsh_core::{BorderStyle, Borders, CornerRadii, Points};
 use objc2::rc::Retained;
-use objc2_core_foundation::{CFRetained, CGFloat, CGRect};
+use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGMutablePath;
 use objc2_foundation::{NSArray, NSNumber};
 use objc2_quartz_core::{CAShapeLayer, kCALineCapButt, kCALineCapRound};
 
-use crate::outline::{inset, rounded};
+use crate::outline::rounded_side;
 
 /// Shapes `layer` as side `side`, which has a width, of dashed or dotted
 /// `borders` whose sides differ, on a box `rect` with the corners `radii`: a
-/// line as wide as the side, kept to the side's part of the box. The color is
-/// the caller's.
+/// line as wide as the side, along that side only. The color is the caller's.
 pub fn stroke_side(
     layer: &CAShapeLayer,
     rect: CGRect,
@@ -32,33 +31,39 @@ pub fn stroke_side(
 ) {
     let widths = borders.widths.to_array().map(|w| w.0 as CGFloat);
     let width = widths[side];
-    let square = radii.is_zero();
-    let line = if square {
-        edge(rect, side, width)
-    } else {
-        let half = borders.widths.to_array()[side] / 2.0;
-        rounded(inset(rect, width / 2.0), radii.inset(half))
-    };
-    layer.setPath(Some(&line));
+    let radii = radii.inset(borders.widths.to_array()[side] / 2.0);
+    // The line is halfway into the border.
+    let mut insets = [width / 2.0; 4];
+    let mut parts = widths;
+    let mut masked = false;
+    let (before, after) = ((side + 3) % 4, (side + 1) % 4);
+    for (corner, next) in [(side, before), (after, after)] {
+        if radii.to_array()[corner] > Points::ZERO {
+            // It ends in the middle of a round corner, where the line of the
+            // next side begins.
+            parts[next] = 0.0;
+        } else {
+            // It runs to the edge of the box at a square one. The next side
+            // covers this corner too, and a dot on the edge is cut in half.
+            insets[next] = 0.0;
+            masked |= widths[next] > 0.0 || borders.style == BorderStyle::Dotted;
+        }
+    }
+    let [top, right, bottom, left] = insets;
+    let (w, h) = (rect.size.width, rect.size.height);
+    let line = CGRect::new(
+        CGPoint::new(rect.origin.x + left, rect.origin.y + top),
+        CGSize::new((w - left - right).max(0.0), (h - top - bottom).max(0.0)),
+    );
+    layer.setPath(Some(&rounded_side(line, radii, side)));
     layer.setLineWidth(width);
     set_dashes(layer, borders.style, width);
-    // Dashes end where a square side does, so without a side next to it
-    // there is nothing to hide, and a list's separators need no mask.
-    let alone = widths[(side + 1) % 4] <= 0.0 && widths[(side + 3) % 4] <= 0.0;
-    if square && alone && borders.style == BorderStyle::Dashed {
+    if masked {
+        set_mask(layer, rect, &parts_path(w, h, parts, std::iter::once(side)));
+    } else {
         // SAFETY: clearing the mask.
         unsafe { layer.setMask(None) };
-        return;
     }
-    // A square side strokes its own edge only: beside a side without width
-    // it runs whole to the corner.
-    let split = if square {
-        widths
-    } else {
-        pattern_widths(widths)
-    };
-    let (w, h) = (rect.size.width, rect.size.height);
-    set_mask(layer, rect, &parts_path(w, h, split, std::iter::once(side)));
 }
 
 /// Masks `layer`, which draws in the box `rect`, to `part` of the box. The
@@ -74,27 +79,6 @@ pub fn set_mask(layer: &CAShapeLayer, rect: CGRect, part: &CGMutablePath) {
     });
     mask.setFrame(rect);
     mask.setPath(Some(part));
-}
-
-/// The middle of side `side` of a square box `rect`, whose border is `width`
-/// there: an open line, as a closed rectangle would double back over itself
-/// on a one-point separator, filling the gaps.
-fn edge(rect: CGRect, side: usize, width: CGFloat) -> CFRetained<CGMutablePath> {
-    let half = width / 2.0;
-    let (w, h) = (rect.size.width, rect.size.height);
-    let (start, end) = match side {
-        0 => ((0.0, half), (w, half)),
-        1 => ((w - half, 0.0), (w - half, h)),
-        2 => ((w, h - half), (0.0, h - half)),
-        _ => ((half, h), (half, 0.0)),
-    };
-    let path = CGMutablePath::new();
-    // SAFETY: a valid mutable path and a null transform.
-    unsafe {
-        CGMutablePath::move_to_point(Some(&path), std::ptr::null(), start.0, start.1);
-        CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), end.0, end.1);
-    }
-    path
 }
 
 /// Sets the dash pattern of a stroke `width` wide in `style`.
@@ -231,15 +215,6 @@ pub fn side_part(w: f64, h: f64, widths: [f64; 4], side: usize) -> Part {
     part
 }
 
-/// The widths [`side_part`] splits a dashed or dotted border with rounded
-/// corners by. Such a border strokes each side's line all around the box and
-/// only masks it, so a side without width keeps a part of its own (its line
-/// drawn nowhere), which hides its neighbours' dashes along its edge.
-pub fn pattern_widths(widths: [f64; 4]) -> [f64; 4] {
-    let widest = widths.iter().fold(0.0_f64, |m, &w| m.max(w));
-    widths.map(|w| if w > 0.0 { w } else { widest })
-}
-
 /// `part` where `a * x + b * y + c <= 0`.
 fn clip(part: &Part, a: f64, b: f64, c: f64) -> Part {
     let mut out = Part::default();
@@ -371,14 +346,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn patterns_keep_a_part_for_sides_without_width() {
-        // A dashed top only: the top's line is masked off the other edges.
-        let widths = pattern_widths([2.0, 0.0, 0.0, 0.0]);
-        assert_eq!(widths, [2.0; 4]);
-        assert_eq!(owner(200.0, 40.0, widths, (100.0, 39.0)), [2]);
-        assert_eq!(owner(200.0, 40.0, widths, (100.0, 1.0)), [0]);
     }
 }

@@ -1569,12 +1569,12 @@ mod tests {
         }
     }
 
-    /// A one-sided pattern is drawn whole in a box only as high as its
-    /// border, and out to the corners.
+    /// A one-sided pattern is drawn whole and with its gaps in a box only as
+    /// high as its border, and out to the corners of a square one.
     #[test]
     fn a_single_side_pattern_is_drawn_whole() {
-        let alpha = |style| {
-            let rect = CGRect::new(CGPoint::ZERO, CGSize::new(120.0, 8.0));
+        let alpha = |style, radius| {
+            let rect = CGRect::new(CGPoint::ZERO, CGSize::new(240.0, 8.0));
             let layer = CALayer::new();
             layer.setFrame(rect);
             let mut border = Borders::NONE;
@@ -1582,24 +1582,37 @@ mod tests {
             border.style = style;
             let mut decor = Decor::default();
             quiet(|| {
-                decor.set_ring(&layer, Some(&border), rect, CornerRadii::default(), false);
+                let radii = CornerRadii::all(px(radius));
+                decor.set_ring(&layer, Some(&border), rect, radii, false);
                 decor.set_border_colors(&layer, None, &border);
             });
-            let rgba = pixels(&layer, 120, 8);
+            let rgba = pixels(&layer, 240, 8);
             let alpha = rgba.as_chunks::<4>().0.iter().map(|p| u32::from(p[3]));
             alpha.collect::<Vec<u32>>()
         };
-        // Both halves of the dots are as dark.
-        let dots = alpha(BorderStyle::Dotted);
-        let half = |rows: &[u32]| rows.iter().sum::<u32>();
-        let (one, other) = (half(&dots[..480]), half(&dots[480..]));
-        assert!(
-            one > 0 && one.abs_diff(other) < one / 20,
-            "{one} and {other}"
-        );
+        for radius in [0.0, 4.0] {
+            let rows = |style| {
+                let alpha = alpha(style, radius);
+                let rows = alpha.chunks(240).map(|row| row[24..216].to_vec());
+                rows.collect::<Vec<Vec<u32>>>()
+            };
+            // Both halves of the dots are as dark.
+            let dots = rows(BorderStyle::Dotted);
+            let half = |rows: &[Vec<u32>]| rows.iter().flatten().sum::<u32>();
+            let (one, other) = (half(&dots[..4]), half(&dots[4..]));
+            assert!(
+                one > 0 && one.abs_diff(other) < one / 20,
+                "corners of {radius}: {one} and {other}"
+            );
+            // Half of every row is dashes.
+            for row in rows(BorderStyle::Dashed) {
+                let drawn = row.iter().filter(|&&a| a == 255).count();
+                assert_eq!(drawn, 96, "corners of {radius}");
+            }
+        }
         // The first dash fills the corner.
-        let dashes = alpha(BorderStyle::Dashed);
-        assert!((0..8).all(|y| dashes[y * 120 + 1] == 255));
+        let dashes = alpha(BorderStyle::Dashed, 0.0);
+        assert!((0..8).all(|y| dashes[y * 240 + 1] == 255));
     }
 
     #[test]
@@ -1645,6 +1658,30 @@ mod tests {
                     "side {side}, {style:?}: {painted}"
                 );
             }
+        }
+    }
+
+    /// The pattern of a thick side stays off the thin ones and out of the box.
+    #[test]
+    fn a_thick_rounded_pattern_stays_on_its_side() {
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(40.0, 160.0));
+        let layer = CALayer::new();
+        layer.setFrame(rect);
+        let mut decor = Decor::default();
+        let mut border = Borders::NONE;
+        border.widths = Edges::all(px(1.0));
+        border.widths.left = px(8.0);
+        for style in [BorderStyle::Dashed, BorderStyle::Dotted] {
+            border.style = style;
+            quiet(|| {
+                let radii = CornerRadii::all(px(12.0));
+                decor.set_ring(&layer, Some(&border), rect, radii, false);
+                decor.set_border_colors(&layer, None, &border);
+            });
+            let rgba = pixels(&layer, 40, 160);
+            let painted = |x: usize| (12..148).any(|y| rgba[(y * 40 + x) * 4 + 3] > 0);
+            assert!(painted(4), "{style:?}");
+            assert_eq!((9..38).find(|&x| painted(x)), None, "{style:?}");
         }
     }
 

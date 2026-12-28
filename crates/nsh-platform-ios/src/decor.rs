@@ -2286,7 +2286,9 @@ mod tests {
         let tree = TestTree::new();
         let mut two_colors = red_border("solid", [2.0; 4], 0.0);
         two_colors.borders.colors[2] = Color::rgba(0, 0, 255, 255);
-        for style in [red_border("dashed", [0.0, 0.0, 2.0, 0.0], 12.0), two_colors] {
+        // A dashed side alone draws in no other's part, so it has no mask.
+        let dashed = red_border("dashed", [0.0, 0.0, 2.0, 0.0], 12.0);
+        for (style, masked) in [(dashed, false), (two_colors, true)] {
             let view = UIView::new(mtm);
             tree.hold(&view.layer());
             let (old, new) = (CGSize::new(200.0, 160.0), CGSize::new(200.0, 80.0));
@@ -2303,8 +2305,9 @@ mod tests {
 
             assert!(!decor.ring.is_empty());
             for side in &decor.ring {
-                let mask = side.mask().expect("a mask");
-                for layer in [&***side, &*mask] {
+                let mask = side.mask();
+                assert_eq!(mask.is_some(), masked);
+                for layer in [Some(&***side), mask.as_deref()].into_iter().flatten() {
                     for key in [ns_string!("bounds"), ns_string!("path")] {
                         // SAFETY: a plain getter.
                         let a = unsafe { layer.animationForKey(key) }
