@@ -1637,15 +1637,6 @@ impl Owner {
         parent.0.map(|_| parent)
     }
 
-    /// Whether it is `other`, or goes whenever `other` does. Not so when
-    /// either went.
-    pub(crate) fn goes_with(&self, other: Owner) -> bool {
-        match (self.0, other.0) {
-            (Some(h), Some(other)) if h.live() && other.live() => graph().goes_with(h.id, other.id),
-            _ => false,
-        }
-    }
-
     /// Names the context this owner sees: two live owners have the same mark
     /// when neither sees anything provided that the other does not.
     pub(crate) fn context_mark(&self) -> ContextMark {
@@ -1716,6 +1707,25 @@ impl Owner {
         }
         if let (Some(root), Some(keeper)) = (self.0, owner.0) {
             r::dispose_with(Rust, root.id, keeper.id);
+        }
+    }
+
+    /// [`Self::dispose_with`] `run`, which made this root for the view of a
+    /// component placed in the view `keeper`: with that one as well when it
+    /// goes for sure before `run` does, though this view uses what it
+    /// provides.
+    /// Nothing when this root is gone; `run` is live.
+    pub(crate) fn dispose_with_run(&self, run: Owner, keeper: Owner) {
+        let (Some(root), Some(run)) = (self.0.filter(|h| h.live()), run.0) else {
+            return;
+        };
+        let graph = graph();
+        graph.add_companion(root.id, run.id, true);
+        if let Some(keeper) = keeper.0
+            && graph.goes_after(run.id, keeper.id)
+            && keeper.live()
+        {
+            graph.add_companion(root.id, keeper.id, false);
         }
     }
 

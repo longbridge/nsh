@@ -1159,7 +1159,7 @@ fn a_running_memo_is_not_parked() {
 /// The graph's links and arena invariants hold: every edge has its back edge,
 /// no edge names a freed slot, only computations have sources, `Kind::Free`
 /// matches `Lifecycle::Free`, the free list matches freed slots, and
-/// `companions` retains no freed or out-of-bounds owner.
+/// `ties` holds each root and owner in use once, and none that was freed.
 fn check_links() {
     check_links_of(graph());
 }
@@ -1217,12 +1217,37 @@ fn check_links_of<H: Host>(g: &Graph<H>) {
     free.dedup();
     assert_eq!(free.len(), g.free.len(), "a slot freed twice: {:?}", g.free);
     assert_eq!(free, expected_free, "free list disagrees with Free slots");
-    for &owner in g.companions.keys() {
-        assert!(
-            g.slot(owner).is_some_and(|n| !n.is_free()),
-            "companions retains freed/oob owner {owner}"
-        );
+    let mut ties = 0;
+    for (id, n) in g.nodes.iter().enumerate() {
+        let (mut prev, mut at) = (NONE, n.companions);
+        while let Some(tie) = g.ties.get(at as usize) {
+            assert_eq!(tie.owner, id as u32, "tie {at}");
+            assert!(prev == NONE || tie.prev == prev, "tie {at}");
+            assert!(
+                !g.nodes[tie.root as usize].is_free(),
+                "tie {at} of a freed root"
+            );
+            (prev, at) = (at, tie.next);
+        }
+        at = if n.kind == Kind::Root { n.linked } else { NONE };
+        while let Some(tie) = g.ties.get(at as usize) {
+            assert_eq!(tie.root, id as u32, "tie {at}");
+            let owner = tie.owner;
+            assert!(
+                owner == NONE || g.slot(owner).is_some_and(|n| !n.is_free()),
+                "tie {at} to a freed owner"
+            );
+            ties += 1;
+            at = tie.other;
+        }
+        assert!(!n.is_free() || n.companions == NONE);
     }
+    let mut at = g.free_tie;
+    while let Some(tie) = g.ties.get(at as usize) {
+        ties += 1;
+        at = tie.other;
+    }
+    assert_eq!(ties, g.ties.len(), "a tie is lost");
 }
 
 #[test]
@@ -1701,6 +1726,47 @@ fn double_dispose_and_companion_cleanup_after_compact() {
     assert_eq!(graph().listener(), NONE);
     assert_eq!(graph().owner(), NONE);
     check_links();
+}
+
+/// A root that goes on its own leaves the others with their owner, wherever
+/// it is among them, and they go the last added first.
+#[test]
+fn companions_go_on_their_own_or_with_their_owner() {
+    for gone in 0..4 {
+        reset_test_graph();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let (first, ()) = with_root(Test, || ());
+        let (second, ()) = with_root(Test, || ());
+        let roots: Vec<u32> = (0..4)
+            .map(|i| {
+                let log = log.clone();
+                let (root, ()) = with_root(Test, || {
+                    let left = Box::new(move || log.borrow_mut().push(i));
+                    assert!(graph().on_cleanup(left).is_ok());
+                });
+                dispose_with(Test, root, first);
+                dispose_with(Test, root, second);
+                root
+            })
+            .collect();
+        dispose_owner(Test, roots[gone]);
+        check_links();
+        // Its ties are used again.
+        let (late, ()) = with_root(Test, || ());
+        dispose_with(Test, late, second);
+        check_links();
+        dispose_owner(Test, first);
+        let rest: Vec<usize> = (0..4).rev().filter(|&i| i != gone).collect();
+        assert_eq!(log.borrow()[1..], rest);
+        assert!(!graph().disposed(late));
+        dispose_owner(Test, second);
+        assert!(graph().disposed(late));
+        assert_eq!(graph().slots().0, 0);
+        check_links();
+        graph().compact();
+        assert_eq!(graph().ties.capacity(), 0);
+        check_links();
+    }
 }
 
 #[test]
