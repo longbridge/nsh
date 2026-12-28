@@ -3049,13 +3049,14 @@ impl Cx {
         // Its natural size (a pixel a point, as a browser takes it), once
         // known, for what it does not say itself.
         let natural = signal(None::<Size<Points>>);
-        let ratio = match (width, height) {
-            (Some(ImageLength::Points(w)), Some(ImageLength::Points(h))) if h > px(0.0) => {
-                Some(w / h)
-            }
+        let sized = match (width, height) {
+            (Some(ImageLength::Points(w)), Some(ImageLength::Points(h))) => Some((w, h)),
             _ => None,
         };
-        if ratio.is_none() {
+        let ratio = sized
+            .filter(|&(w, h)| w > px(0.0) && h > px(0.0))
+            .map(|(w, h)| w / h);
+        if sized.is_none() {
             let src = image.src.clone();
             spawn(async move {
                 if let Ok(size) = image_size(src).await {
@@ -3070,15 +3071,14 @@ impl Cx {
         // for; in a line most of the line, or as tall as the line.
         let (blank, blank_ratio) = match (flow, width) {
             (ImageFlow::Block, _) => (px(0.0), 1.0),
-            (ImageFlow::Inline(line), Some(ImageLength::Points(w))) => (px(0.0), w / px(line)),
+            (ImageFlow::Inline(line), Some(ImageLength::Points(w))) if w > px(0.0) => {
+                (px(0.0), w / px(line))
+            }
             (ImageFlow::Inline(line), _) => (px(line * 0.75), 1.0),
         };
-        let aspect = move || {
-            let natural = || {
-                let size = natural.get()?;
-                (size.width > px(0.0) && size.height > px(0.0)).then(|| size.width / size.height)
-            };
-            ratio.or_else(natural).unwrap_or(blank_ratio)
+        let aspect = move || match natural.get() {
+            Some(s) if s.width > px(0.0) && s.height > px(0.0) => s.width / s.height,
+            _ => blank_ratio,
         };
         // As wide as it asks, else as it is, and at most as the text; the
         // height follows.
@@ -3093,8 +3093,11 @@ impl Cx {
             .on_error(move |_: &str| failed.set(true))
             .object_fit(ResizeMode::Contain)
             .label(SharedString::from(image.alt.clone()))
-            .when_some(image.title.clone(), |el, title| el.hint(title))
-            .aspect_ratio(aspect);
+            .when_some(image.title.clone(), |el, title| el.hint(title));
+        let el = match ratio {
+            Some(ratio) => el.aspect_ratio(ratio),
+            None => el.aspect_ratio(aspect),
+        };
         let el = match press {
             Some(press) => el.role(role).on_press(press),
             None => el.role(AccessibilityRole::Image),
@@ -3125,20 +3128,35 @@ impl Cx {
                     .into_element()
             }
             ImageFlow::Inline(line) => {
-                // How tall it is, up to a line: the shift looks no further.
-                let tall = signal(px(line));
-                let el = el
-                    .w(move || match failed.get() {
-                        true => px(0.0).into(),
-                        false => asked(),
-                    })
-                    .max_w(relative(1.0))
-                    .on_layout(move |b: &Bounds<Points>| tall.set(b.size.height.min(px(line))))
-                    .translate_y(move || inline_image_shift(tall.get(), line));
-                // A height in points beside a share of the text's width gives
-                // no ratio: it is the image's.
+                // How far it moves down follows from the height it asks for.
+                // One narrowed to the text's width is lower than that and
+                // sits nearer to the bottom of its line, which is all its own.
+                let shift = move |height| inline_image_shift(height, line);
                 let el = match (width, height) {
-                    (Some(ImageLength::Fraction(_)), Some(ImageLength::Points(h))) => {
+                    (_, Some(ImageLength::Points(h))) => el.translate_y(shift(h)),
+                    (Some(ImageLength::Points(w)), _) => {
+                        el.translate_y(move || shift(w / aspect()))
+                    }
+                    (None, _) => {
+                        el.translate_y(move || shift(natural.get().map_or(blank, |s| s.height)))
+                    }
+                    // As tall as it is laid out.
+                    (Some(ImageLength::Fraction(_)), _) => {
+                        let tall = signal(px(line));
+                        el.on_layout(move |b: &Bounds<Points>| {
+                            tall.set(b.size.height.min(px(line)));
+                        })
+                        .translate_y(move || shift(tall.get()))
+                    }
+                };
+                let el = el.max_w(relative(1.0)).w(move || match failed.get() {
+                    true => px(0.0).into(),
+                    false => asked(),
+                });
+                // A height in points that comes with no ratio is the image's:
+                // beside a share of the text's width, or where a side is zero.
+                let el = match height {
+                    Some(ImageLength::Points(h)) if width.is_some() && ratio.is_none() => {
                         el.h(move || match failed.get() {
                             true => px(0.0),
                             false => h,

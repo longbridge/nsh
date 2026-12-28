@@ -1079,7 +1079,8 @@ fn an_apps_images_of_a_paragraph_stand_side_by_side_where_they_fit() {
 }
 
 /// Images that say no size, or only one side of it: in a line, and several
-/// in a paragraph.
+/// in a paragraph. And some with a side of zero, as emails have them for
+/// space and to count who reads them.
 #[component]
 fn UnsizedImages() -> impl IntoElement {
     text_view().html(concat!(
@@ -1087,6 +1088,10 @@ fn UnsizedImages() -> impl IntoElement {
         "<p>Text <img src='https://example.com/b.png' alt='Tall' height='30'></p>",
         "<p><img src='https://example.com/c.png' alt='One'><img src='https://example.com/d.png' alt='Two'></p>",
         "<p>Text <img src='https://example.com/wide.png' alt='Wide'></p>",
+        "<p>Text <img src='https://example.com/e.png' alt='Thin' width='0' height='10'>",
+        "<img src='https://example.com/f.png' alt='Flat' width='10' height='0'>",
+        "<img src='https://example.com/g.png' alt='None' width='0'></p>",
+        "<p><img src='https://example.com/h.png' alt='Alone' width='0' height='10'></p>",
     ))
 }
 
@@ -1134,13 +1139,36 @@ fn an_image_in_a_line_has_its_natural_size_at_most_the_texts_width() {
         ("One", 120.0, 60.0),
         ("Two", 120.0, 60.0),
         ("Wide", 300.0, 100.0),
+        ("Thin", 0.0, 10.0),
+        ("Flat", 10.0, 0.0),
+        ("None", 0.0, 0.0),
+        ("Alone", 0.0, 0.0),
     ] {
-        assert_eq!(
-            sizes[&labels[alt]],
-            Size::new(px(width), px(height)),
-            "{alt}"
-        );
+        let size = sizes.get(&labels[alt]).copied().unwrap_or_default();
+        assert_eq!(size, Size::new(px(width), px(height)), "{alt}");
     }
+}
+
+/// The sizes an image says place it in its line: a document full of icons
+/// does not wait for their layout to be laid out again.
+#[test]
+fn an_image_that_says_its_size_is_in_place_after_one_commit() {
+    #[component]
+    fn Icon() -> impl IntoElement {
+        text_view().html("<p>Text <img src='https://example.com/a.png' width='16' height='16'></p>")
+    }
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(300.0), px(800.0)));
+    core.mount_root(&nsh_core::element::Root::of::<Icon>());
+    assert!(core.commit().is_some());
+    let mut events = Vec::new();
+    core.take_events(&mut events);
+    for event in events {
+        if let nsh_core::element::JsEvent::Event(id, kind, payload) = event {
+            core.component_event(id, kind, &payload);
+        }
+    }
+    core.run_component_tasks();
+    assert!(core.commit().is_none());
 }
 
 /// A named control as mounted for the platform, including its press handler.
