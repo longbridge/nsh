@@ -2065,10 +2065,11 @@ mod tests {
         // in no window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let tree = TestTree::new();
+        // Upward, where no sine rounds the sizes.
         for gradient in [
-            "repeating-linear-gradient(90deg, red 0 20%, blue 20% 40%)",
+            "repeating-linear-gradient(0deg, red 0 20%, blue 20% 40%)",
             // Over 100 points this has colors enough, and no picture yet.
-            "linear-gradient(90deg, red 0px, blue 1px, white 100%)",
+            "linear-gradient(0deg, red 0px, blue 1px, white 100%)",
         ] {
             let view = UIView::new(mtm);
             tree.hold(&view.layer());
@@ -2078,10 +2079,10 @@ mod tests {
                 .set("backgroundImage", StyleValue::Str(gradient))
                 .unwrap();
             let mut decor = Decor::default();
-            resize(100.0, 600.0);
+            resize(600.0, 100.0);
             decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
 
-            resize(400.0, 40.0);
+            resize(40.0, 400.0);
             let key = ns_string!("bounds.size");
             let animation = CABasicAnimation::animationWithKeyPath(Some(key));
             animation.setDuration(100.0);
@@ -2111,7 +2112,7 @@ mod tests {
             let places = places.map(|v| unsafe { v.CGPointValue() });
             assert_eq!(
                 places,
-                [CGPoint::new(50.0, 300.0), CGPoint::new(200.0, 20.0)]
+                [CGPoint::new(300.0, 50.0), CGPoint::new(20.0, 200.0)]
             );
         }
     }
