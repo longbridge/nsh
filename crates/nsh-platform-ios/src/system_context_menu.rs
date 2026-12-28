@@ -119,6 +119,10 @@ struct ActivePreview {
 /// text or ticking numbers) stay bounded without losing the final state.
 const REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Small slack added past a UIKit / Core Animation nominal `delay + run_ms` so
+/// the transaction commit and final presentation frame land before snapshotting.
+const SETTLE_SLACK: Duration = Duration::from_millis(50);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RefreshSchedule {
     generation: u64,
@@ -126,8 +130,21 @@ struct RefreshSchedule {
     delay: Duration,
 }
 
-/// Tracks one active custom preview's refresh generation, throttle window, and
-/// coalesced redraw queue.
+/// Converts a UIKit / Core Animation nominal `delay_ms + run_ms` into a settle
+/// delay (including [`SETTLE_SLACK`] for transaction commit), or `None` when
+/// the animation has no finite positive duration.
+pub(crate) fn animation_settle_delay(delay_ms: f32, run_ms: f32) -> Option<Duration> {
+    if !delay_ms.is_finite() || !run_ms.is_finite() || run_ms <= 0.0 {
+        return None;
+    }
+    let total_ms = delay_ms.max(0.0) as f64 + run_ms as f64;
+    // Cap at one hour so `DispatchTime::NOW.time(nanos as i64)` cannot overflow.
+    let secs = (total_ms / 1000.0).min(3600.0);
+    Some(Duration::from_secs_f64(secs) + SETTLE_SLACK)
+}
+
+/// Tracks one active custom preview's refresh generation, throttle window,
+/// pending UIKit animation settle deadline, and coalesced redraw queue.
 ///
 /// Each opening gets a fresh `generation`. Clearing the preview (on
 /// `willEnd`, `willPerformPreviewAction`, `detach`, or a new opening) bumps
@@ -140,8 +157,9 @@ struct PreviewRefresh {
     generation: Cell<u64>,
     token: Cell<u64>,
     dirty: Cell<bool>,
-    queued: Cell<bool>,
+    queued_at: Cell<Option<Instant>>,
     last_draw: Cell<Option<Instant>>,
+    settle_at: Cell<Option<Instant>>,
 }
 
 impl PreviewRefresh {
@@ -151,8 +169,9 @@ impl PreviewRefresh {
         self.token.set(self.token.get().wrapping_add(1));
         self.active.set(true);
         self.dirty.set(false);
-        self.queued.set(false);
+        self.queued_at.set(None);
         self.last_draw.set(None);
+        self.settle_at.set(None);
         generation
     }
 
@@ -161,8 +180,9 @@ impl PreviewRefresh {
         self.token.set(self.token.get().wrapping_add(1));
         self.active.set(false);
         self.dirty.set(false);
-        self.queued.set(false);
+        self.queued_at.set(None);
         self.last_draw.set(None);
+        self.settle_at.set(None);
     }
 
     fn is_active(&self) -> bool {
@@ -175,7 +195,7 @@ impl PreviewRefresh {
 
     #[cfg(test)]
     fn is_queued(&self) -> bool {
-        self.queued.get()
+        self.queued_at.get().is_some()
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -190,29 +210,60 @@ impl PreviewRefresh {
         true
     }
 
+    fn note_settle_at(&self, target: Instant) -> bool {
+        if !self.active.get() {
+            return false;
+        }
+        let next = self
+            .settle_at
+            .get()
+            .map_or(target, |existing| existing.max(target));
+        self.settle_at.set(Some(next));
+        true
+    }
+
     fn take_schedule(&self, now: Instant) -> Option<RefreshSchedule> {
-        if !self.active.get() || !self.dirty.get() || self.queued.get() {
+        if !self.active.get() {
             return None;
         }
-        let delay = self.last_draw.get().map_or(Duration::ZERO, |last| {
-            REFRESH_MIN_INTERVAL.saturating_sub(now.saturating_duration_since(last))
-        });
+        let throttle_at = self
+            .last_draw
+            .get()
+            .map_or(now, |last| last + REFRESH_MIN_INTERVAL);
+        let desired_at = if self.dirty.get() {
+            throttle_at.max(now)
+        } else {
+            self.settle_at.get()?.max(throttle_at).max(now)
+        };
+        if self
+            .queued_at
+            .get()
+            .is_some_and(|scheduled| scheduled <= desired_at)
+        {
+            return None;
+        }
         let token = self.token.get().wrapping_add(1);
         self.token.set(token);
-        self.queued.set(true);
+        self.queued_at.set(Some(desired_at));
         Some(RefreshSchedule {
             generation: self.generation.get(),
             token,
-            delay,
+            delay: desired_at.saturating_duration_since(now),
         })
     }
 
-    fn begin(&self, generation: u64, token: u64) -> bool {
-        if !self.is_current(generation) || !self.queued.get() || self.token.get() != token {
+    fn begin(&self, generation: u64, token: u64, now: Instant) -> bool {
+        if !self.is_current(generation)
+            || self.queued_at.get().is_none()
+            || self.token.get() != token
+        {
             return false;
         }
-        self.queued.set(false);
+        self.queued_at.set(None);
         self.dirty.set(false);
+        if self.settle_at.get().is_some_and(|target| now >= target) {
+            self.settle_at.set(None);
+        }
         true
     }
 
@@ -563,7 +614,8 @@ impl NshContextMenu {
             });
             return;
         }
-        let when = DispatchTime::NOW.time(schedule.delay.as_nanos() as i64);
+        let nanos = schedule.delay.as_nanos().min(i64::MAX as u128) as i64;
+        let when = DispatchTime::NOW.time(nanos);
         if DispatchQueue::main()
             .after(when, move || {
                 let mtm = MainThreadMarker::new().expect("the main queue");
@@ -585,7 +637,7 @@ impl NshContextMenu {
 
     fn refresh_now(&self, generation: u64, token: u64) {
         let ivars = self.ivars();
-        if !ivars.refresh.begin(generation, token) {
+        if !ivars.refresh.begin(generation, token, Instant::now()) {
             return;
         }
         let Some((controller, image_view, prev_size, _)) = self
@@ -1013,6 +1065,44 @@ impl ActivePreviews {
         }
     }
 
+    /// Marks any live preview owning `view` dirty unless a settle redraw is
+    /// already due within [`REFRESH_MIN_INTERVAL`], in which case that settle
+    /// pass captures the completed removal without adding an extra draw.
+    pub(crate) fn mark_view_removed(&self, view: &UIView) {
+        let soon = Instant::now() + REFRESH_MIN_INTERVAL;
+        for entry in &self.entries {
+            let refresh = &entry.menu.ivars().refresh;
+            if refresh.is_dirty() || refresh.settle_at.get().is_some_and(|target| target <= soon) {
+                continue;
+            }
+            if entry.owns_view(view) {
+                refresh.mark_dirty();
+            }
+        }
+    }
+
+    /// Records that a finite UIKit / Core Animation animation started inside
+    /// any live preview owning `view` will finish after `delay`, ensuring one
+    /// follow-up redraw lands on its end state.
+    pub(crate) fn mark_view_settled_after(&self, view: &UIView, delay: Duration) {
+        let target = Instant::now() + delay;
+        for entry in &self.entries {
+            if entry
+                .menu
+                .ivars()
+                .refresh
+                .settle_at
+                .get()
+                .is_some_and(|existing| existing >= target)
+            {
+                continue;
+            }
+            if entry.owns_view(view) {
+                entry.menu.ivars().refresh.note_settle_at(target);
+            }
+        }
+    }
+
     pub(crate) fn flush(&self) {
         let now = Instant::now();
         for entry in &self.entries {
@@ -1187,6 +1277,15 @@ pub(crate) fn test_refresh_now(container: &UIView, generation: u64) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_has_pending_settle(container: &UIView) -> bool {
+    container
+        .subviews()
+        .firstObject()
+        .and_then(|v| v.downcast::<NshContextMenu>().ok())
+        .is_some_and(|menu| menu.ivars().refresh.settle_at.get().is_some())
+}
+
+#[cfg(test)]
 pub(crate) fn test_clear_active_preview(container: &UIView) {
     if let Some(menu) = container
         .subviews()
@@ -1203,7 +1302,10 @@ mod tests {
 
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
-    use super::{Ending, PreviewRefresh, REFRESH_MIN_INTERVAL, contains};
+    use super::{
+        Ending, PreviewRefresh, REFRESH_MIN_INTERVAL, SETTLE_SLACK, animation_settle_delay,
+        contains,
+    };
 
     #[test]
     fn no_menu_opens_until_every_dismissal_finished() {
@@ -1249,11 +1351,11 @@ mod tests {
         assert!(refresh.mark_dirty());
         assert_eq!(refresh.take_schedule(t0), None);
 
-        assert!(refresh.begin(first.generation, first.token));
+        assert!(refresh.begin(first.generation, first.token, t0));
         assert!(!refresh.is_dirty());
         assert!(!refresh.is_queued());
         // A duplicate callback for the same pass is a no-op.
-        assert!(!refresh.begin(first.generation, first.token));
+        assert!(!refresh.begin(first.generation, first.token, t0));
         refresh.note_drawn(g1, t0);
 
         // Later changes schedule another pass (throttled until the interval expires).
@@ -1276,7 +1378,7 @@ mod tests {
         assert!(refresh.mark_dirty());
         let first = refresh.take_schedule(t0).expect("first change immediate");
         assert_eq!(first.delay, Duration::ZERO);
-        assert!(refresh.begin(first.generation, first.token));
+        assert!(refresh.begin(first.generation, first.token, t0));
         refresh.note_drawn(g1, t0 + Duration::from_millis(15));
 
         // Repeated updates within the throttle window coalesce into one trailing draw.
@@ -1297,7 +1399,7 @@ mod tests {
 
         // When the interval is up, the trailing pass draws the latest state.
         let t_draw2 = t0 + Duration::from_millis(265);
-        assert!(refresh.begin(trailing.generation, trailing.token));
+        assert!(refresh.begin(trailing.generation, trailing.token, t_draw2));
         refresh.note_drawn(g1, t_draw2 + Duration::from_millis(15));
         assert_eq!(
             refresh.take_schedule(t_draw2 + Duration::from_millis(15)),
@@ -1311,7 +1413,7 @@ mod tests {
             .take_schedule(t_quiet)
             .expect("change after quiet gap immediate");
         assert_eq!(after_quiet.delay, Duration::ZERO);
-        assert!(refresh.begin(after_quiet.generation, after_quiet.token));
+        assert!(refresh.begin(after_quiet.generation, after_quiet.token, t_quiet));
         refresh.note_drawn(g1, t_quiet);
 
         // A delayed trailing pass cancelled by dismissal draws nothing, and no
@@ -1322,9 +1424,145 @@ mod tests {
             .expect("pending trailing pass");
         assert!(pending.delay > Duration::ZERO);
         refresh.clear();
-        assert!(!refresh.begin(pending.generation, pending.token));
+        assert!(!refresh.begin(
+            pending.generation,
+            pending.token,
+            t_quiet + REFRESH_MIN_INTERVAL
+        ));
         assert!(!refresh.mark_dirty());
         assert_eq!(refresh.take_schedule(t_quiet + REFRESH_MIN_INTERVAL), None);
+    }
+
+    #[test]
+    fn preview_refresh_schedules_one_settle_redraw_after_uikit_animation_and_stops_on_dismiss() {
+        assert_eq!(animation_settle_delay(0.0, 0.0), None);
+        assert_eq!(animation_settle_delay(100.0, -5.0), None);
+        assert_eq!(animation_settle_delay(f32::NAN, 600.0), None);
+        assert_eq!(animation_settle_delay(0.0, f32::INFINITY), None);
+        assert_eq!(
+            animation_settle_delay(100.0, 600.0),
+            Some(Duration::from_millis(700) + SETTLE_SLACK)
+        );
+
+        let t0 = Instant::now();
+        let refresh = PreviewRefresh::default();
+        let g1 = refresh.activate();
+
+        // A batch starts a 600 ms UIKit layout animation (settle at +650 ms).
+        let settle = t0 + Duration::from_millis(650);
+        assert!(refresh.mark_dirty());
+        assert!(refresh.note_settle_at(settle));
+        // First pass draws immediately, catching the animation in flight.
+        let first = refresh.take_schedule(t0).expect("first draw immediate");
+        assert_eq!(first.delay, Duration::ZERO);
+        let t_draw1_start = t0 + Duration::from_millis(10);
+        let t_draw1_end = t0 + Duration::from_millis(25);
+        assert!(refresh.begin(first.generation, first.token, t_draw1_start));
+        refresh.note_drawn(g1, t_draw1_end);
+
+        // Because the draw finished before `settle`, one follow-up draw is scheduled for `settle`.
+        let settle_pass = refresh
+            .take_schedule(t_draw1_end)
+            .expect("settle redraw scheduled");
+        assert_eq!(settle_pass.delay, Duration::from_millis(625));
+
+        // A new content change arriving before `settle` preempts the long timer to draw
+        // at the 250 ms throttle boundary instead of waiting the full 650 ms.
+        let t_update = t0 + Duration::from_millis(100);
+        assert!(refresh.mark_dirty());
+        let urgent = refresh
+            .take_schedule(t_update)
+            .expect("new content change preempts distant settle timer");
+        assert_ne!(urgent.token, settle_pass.token);
+        assert_eq!(urgent.delay, Duration::from_millis(175));
+        // The superseded settle timer becomes a no-op.
+        assert!(!refresh.begin(settle_pass.generation, settle_pass.token, settle));
+
+        // After the urgent draw completes, the settle redraw is scheduled again for `settle`.
+        let t_draw2_end = t0 + Duration::from_millis(290);
+        assert!(refresh.begin(
+            urgent.generation,
+            urgent.token,
+            t0 + Duration::from_millis(275)
+        ));
+        refresh.note_drawn(g1, t_draw2_end);
+        let settle_pass2 = refresh
+            .take_schedule(t_draw2_end)
+            .expect("settle redraw rescheduled after urgent draw");
+        assert_eq!(settle_pass2.delay, Duration::from_millis(360));
+
+        // Once `settle` arrives, the redraw clears `settle_at` and nothing further is queued.
+        assert!(refresh.begin(settle_pass2.generation, settle_pass2.token, settle));
+        refresh.note_drawn(g1, settle + Duration::from_millis(15));
+        assert_eq!(
+            refresh.take_schedule(settle + Duration::from_millis(15)),
+            None
+        );
+
+        // A short animation (< 250 ms) still obeys the 250 ms throttle window.
+        let t_short = settle + Duration::from_millis(40);
+        assert!(refresh.note_settle_at(t_short + Duration::from_millis(80)));
+        let throttled = refresh
+            .take_schedule(t_short)
+            .expect("short settle scheduled");
+        assert_eq!(throttled.delay, Duration::from_millis(225));
+
+        // Dismissal cancels a pending settle timer and blocks new ones.
+        refresh.clear();
+        assert!(!refresh.begin(
+            throttled.generation,
+            throttled.token,
+            t_short + Duration::from_secs(1)
+        ));
+        assert!(!refresh.note_settle_at(t_short + Duration::from_secs(2)));
+        assert_eq!(
+            refresh.take_schedule(t_short + Duration::from_secs(2)),
+            None
+        );
+    }
+
+    #[test]
+    fn preview_refresh_keeps_settle_when_urgent_draw_spans_deadline() {
+        let t0 = Instant::now();
+        let refresh = PreviewRefresh::default();
+        let g1 = refresh.activate();
+
+        // A 600 ms animation sets settle at +650 ms; initial draw completes at +20 ms.
+        let settle = t0 + Duration::from_millis(650);
+        assert!(refresh.mark_dirty());
+        assert!(refresh.note_settle_at(settle));
+        let first = refresh.take_schedule(t0).expect("first draw scheduled");
+        assert!(refresh.begin(first.generation, first.token, t0 + Duration::from_millis(5)));
+        refresh.note_drawn(g1, t0 + Duration::from_millis(20));
+        let _settle_timer = refresh
+            .take_schedule(t0 + Duration::from_millis(20))
+            .expect("settle timer scheduled");
+
+        // An urgent update starts drawing 5 ms BEFORE `settle`, capturing the mid-animation frame,
+        // and its synchronous snapshot finishes 25 ms AFTER `settle`.
+        let t_urgent_start = settle - Duration::from_millis(5);
+        let t_urgent_end = settle + Duration::from_millis(25);
+        assert!(refresh.mark_dirty());
+        let urgent = refresh
+            .take_schedule(t_urgent_start)
+            .expect("urgent update preempts settle timer");
+        assert_eq!(urgent.delay, Duration::ZERO);
+        assert!(refresh.begin(urgent.generation, urgent.token, t_urgent_start));
+        refresh.note_drawn(g1, t_urgent_end);
+
+        // `note_drawn` must NOT have cleared `settle_at`: one final settled pass is rescheduled
+        // after the 250 ms throttle window, and clears `settle_at` once it begins.
+        let final_pass = refresh
+            .take_schedule(t_urgent_end)
+            .expect("final settle redraw must still be scheduled");
+        assert_eq!(final_pass.delay, REFRESH_MIN_INTERVAL);
+        let t_final_start = t_urgent_end + REFRESH_MIN_INTERVAL;
+        assert!(refresh.begin(final_pass.generation, final_pass.token, t_final_start));
+        refresh.note_drawn(g1, t_final_start + Duration::from_millis(15));
+        assert_eq!(
+            refresh.take_schedule(t_final_start + Duration::from_millis(15)),
+            None
+        );
     }
 
     #[test]
@@ -1338,7 +1576,7 @@ mod tests {
 
         // Menu dismissal starts while the refresh is still queued.
         refresh.clear();
-        assert!(!refresh.begin(s1.generation, s1.token));
+        assert!(!refresh.begin(s1.generation, s1.token, t0));
         // Content changes during dismissal never schedule a redraw.
         assert!(!refresh.mark_dirty());
         assert_eq!(refresh.take_schedule(t0), None);
@@ -1350,10 +1588,10 @@ mod tests {
         let s2 = refresh.take_schedule(t0).expect("s2 scheduled");
         assert_eq!(s2.generation, g2);
         assert_eq!(s2.delay, Duration::ZERO);
-        assert!(!refresh.begin(s1.generation, s1.token));
-        assert!(!refresh.begin(s2.generation, s1.token));
+        assert!(!refresh.begin(s1.generation, s1.token, t0));
+        assert!(!refresh.begin(s2.generation, s1.token, t0));
         assert!(refresh.is_queued());
-        assert!(refresh.begin(s2.generation, s2.token));
+        assert!(refresh.begin(s2.generation, s2.token, t0));
     }
 
     #[test]
@@ -1364,7 +1602,7 @@ mod tests {
         assert!(refresh.mark_dirty());
         let s1 = refresh.take_schedule(t0).expect("s1 scheduled");
 
-        assert!(refresh.begin(s1.generation, s1.token));
+        assert!(refresh.begin(s1.generation, s1.token, t0));
         assert!(refresh.mark_dirty());
         refresh.note_drawn(g1, t0);
         let s2 = refresh.take_schedule(t0).expect("s2 scheduled");
@@ -1372,7 +1610,7 @@ mod tests {
         assert_eq!(s2.delay, REFRESH_MIN_INTERVAL);
 
         // If dismissal happens mid-refresh, no follow-up pass is scheduled.
-        assert!(refresh.begin(s2.generation, s2.token));
+        assert!(refresh.begin(s2.generation, s2.token, t0 + REFRESH_MIN_INTERVAL));
         assert!(refresh.mark_dirty());
         refresh.clear();
         assert_eq!(refresh.take_schedule(t0 + REFRESH_MIN_INTERVAL), None);

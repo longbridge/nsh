@@ -574,7 +574,9 @@ define_class!(
             self.ivars()
                 .control
                 .scroll(id, point(px(offset.x as f32), px(offset.y as f32)), applied);
-            let discrete = self.ivars().discrete_scroll.get() && !scroll.isDragging();
+            let discrete = self.ivars().discrete_scroll.get()
+                && !scroll.isDragging()
+                && !scroll.isDecelerating();
             self.with_mounter(move |m| m.scrolled(id, offset, discrete));
             // The host's handle hears it in this frame, without the mounter
             // (its listener may scroll, which calls back in).
