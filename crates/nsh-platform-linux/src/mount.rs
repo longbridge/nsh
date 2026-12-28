@@ -188,8 +188,8 @@ impl Mounter {
                         parent.sync_overflow();
                         parent.moved();
                     }
+                    bars_moved(surface, child);
                 }
-                bars_moved(surface, child);
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if !already_in_place {
                     if parent.kind() == ViewKind::Stack {
@@ -316,17 +316,13 @@ impl Mounter {
             }
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
+                if view.scroll_count() > 0 && view.state().rests_elsewhere(style) {
+                    bars_moved(surface, view);
+                }
                 let was_draw_extra = view.uses_draw_extra();
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
                 crate::input::style_changed(view);
                 crate::transition::style_changed(surface, view, &old);
-                if view.scroll_count() > 0
-                    && (old.overflow_hidden != style.overflow_hidden
-                        || old.transform != style.transform
-                        || old.transform_origin != style.transform_origin)
-                {
-                    bars_moved(surface, view);
-                }
                 crate::access::style_changed(surface, view, &old);
                 crate::key_focus::changed(view);
                 view.sync_overflow();

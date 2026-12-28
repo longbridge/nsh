@@ -223,7 +223,7 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
             let frame_size = state.resting_frame().size;
             let horizontal = s.horizontal;
             drop(state);
-            shared::visible_bar_shift(frame_size, view.visible_bounds(), horizontal)
+            shared::visible_bar_shift(frame_size, view.resting_visible_bounds(), horizontal)
         } else {
             Point::default()
         }
@@ -313,11 +313,9 @@ fn wait_for_bars(surface: &Rc<Surface>) {
         let Some(surface) = weak.upgrade() else {
             return;
         };
-        let moved = surface.moved_bars.borrow_mut().settled();
-        match moved {
-            Some(moved) => pin_bars_under(&surface, &moved),
-            None => wait_for_bars(&surface),
-        }
+        let still = surface.moved_bars.borrow_mut().settled();
+        pin_bars_under(&surface, &still);
+        settle_bars(&surface);
     });
 }
 
@@ -1579,5 +1577,11 @@ mod tests {
         // At rest a transform counts.
         batch(&[at(100.0, 0.0)]);
         assert_eq!(shift(), (-100.0, 0.0), "moved by its transform");
+        batch(&[at(0.0, 0.0)]);
+        // A way out that is taken back before a frame showed any of it.
+        batch(&[at(200.0, 200.0)]);
+        assert_eq!(shift(), (-200.0, 0.0), "where it is going");
+        batch(&[at(0.0, 200.0)]);
+        assert_eq!(shift(), (0.0, 0.0), "taken back");
     }
 }

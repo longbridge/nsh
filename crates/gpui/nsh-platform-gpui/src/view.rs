@@ -243,24 +243,40 @@ impl ViewState {
         target.unwrap_or(self.frame)
     }
 
-    /// Its shift at rest: a sticky cell's. A page's or a modal's is its way
-    /// in or out.
-    fn resting_shift(&self) -> (f32, f32) {
-        match self.kind {
+    /// Its frame, shift and transform once what moves it ends: a transition, a
+    /// layout animation, appearing, a page or a modal on its way (their
+    /// shift). A bound value counts as it is now.
+    fn resting_place(&self) -> (nsh_core::Bounds<Points>, (f32, f32), Option<Mat4>) {
+        let frame = self.resting_frame();
+        let shift = match self.kind {
             ViewKind::Screen | ViewKind::Modal => (0.0, 0.0),
             _ => self.shift,
-        }
+        };
+        let own = self.transform_of(self.resting_style(), frame.size, None);
+        (frame, shift, own)
     }
 
-    /// Its transform once a transition, or its appearing, ends. A bound value
-    /// counts as it is now.
-    fn resting_transform(&self) -> Option<Mat4> {
-        let style = self.live.as_ref().and_then(|l| l.style_target());
-        self.transform_of(
-            style.unwrap_or(&self.style),
-            self.resting_frame().size,
-            None,
-        )
+    /// Its style once a running transition ends.
+    fn resting_style(&self) -> &ViewStyle {
+        let target = self.live.as_ref().and_then(|l| l.style_target());
+        target.unwrap_or(&self.style)
+    }
+
+    /// Whether `style`, about to be its style, clips or comes to rest
+    /// elsewhere than the one it has or is on its way to.
+    pub(crate) fn rests_elsewhere(&self, style: &ViewStyle) -> bool {
+        let old = self.resting_style();
+        old.overflow_hidden != style.overflow_hidden
+            || old.transform != style.transform
+            || old.transform_origin != style.transform_origin
+    }
+
+    fn size_at(&self, rest: bool) -> Size<Points> {
+        if rest {
+            self.resting_frame().size
+        } else {
+            self.frame.size
+        }
     }
 
     /// The transform `style` gives a view of `size`, its bound entries as
@@ -320,12 +336,22 @@ impl ViewState {
         frame: nsh_core::Bounds<Points>,
         shift: (f32, f32),
     ) -> (f32, f32) {
+        self.child_origin_in(self.frame.size, frame, shift)
+    }
+
+    /// [`ViewState::child_origin`] were this view of `size`.
+    fn child_origin_in(
+        &self,
+        size: Size<Points>,
+        frame: nsh_core::Bounds<Points>,
+        shift: (f32, f32),
+    ) -> (f32, f32) {
         if let Some(s) = self.scroll.as_ref().filter(|s| s.zooms() || s.zoom != 1.0) {
             let at = nsh_core::geometry::point(
                 frame.origin.x + Points(shift.0),
                 frame.origin.y + Points(shift.1),
             );
-            let p = s.to_viewport(self.frame.size, at);
+            let p = s.to_viewport(size, at);
             return (p.x.0, p.y.0);
         }
         let (sx, sy) = self.scroll.as_ref().map_or((0.0, 0.0), |s| {
@@ -334,7 +360,7 @@ impl ViewState {
         });
         let mut x = frame.origin.x.0 - sx + shift.0;
         if self.scroll.as_ref().is_some_and(|s| s.mirrored) {
-            x = self.frame.size.width.0 - x - frame.size.width.0;
+            x = size.width.0 - x - frame.size.width.0;
         }
         (x, frame.origin.y.0 - sy + shift.1)
     }
@@ -365,14 +391,9 @@ impl ViewState {
     /// [`ViewState::child_matrix`] once what moves the child or this view
     /// ends: `Err` with the move of a child that is only placed.
     fn resting_child(&self, child: &ViewState) -> Result<Mat4, (f32, f32)> {
-        let f = child.resting_frame();
-        let (mut x, y) = self.child_origin(f, child.resting_shift());
-        // `child_origin` counts from this view's right as it is now.
-        if self.scroll.as_ref().is_some_and(|s| s.mirrored) {
-            x += (self.resting_frame().size.width - self.frame.size.width).0;
-        }
+        let (f, shift, own) = child.resting_place();
+        let (x, y) = self.child_origin_in(self.resting_frame().size, f, shift);
         let z = self.child_scale();
-        let own = child.resting_transform();
         if z == 1.0 && own.is_none() {
             return Err((x, y));
         }
@@ -764,11 +785,19 @@ impl NshView {
     /// taller or wider than the scroll view it is in draws its indicator
     /// ([`ScrollState::thumb_within`]), so its bar stays in view. Its own
     /// bounds when nothing clips it.
-    ///
-    /// Counted with every view around it where it comes to rest, so a bar
-    /// placed while a page slides in is in its place when that ends.
     pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
-        let size = self.state().resting_frame().size;
+        self.visible_part(false)
+    }
+
+    /// [`NshView::visible_bounds`] with every view around it where it comes
+    /// to rest, so a built-in bar placed while a page slides in is in its
+    /// place when that ends.
+    pub(crate) fn resting_visible_bounds(&self) -> Bounds<Points> {
+        self.visible_part(true)
+    }
+
+    fn visible_part(&self, rest: bool) -> Bounds<Points> {
+        let size = self.state().size_at(rest);
         let full = Bounds::new(Default::default(), size);
         let (mut left, mut top) = (0.0f32, 0.0f32);
         let (mut right, mut bottom) = (size.width.0, size.height.0);
@@ -778,7 +807,14 @@ impl NshView {
         let mut turned: Option<Mat4> = None;
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
-            let local = parent.state().resting_child(&view.state());
+            let local = {
+                let (p, c) = (parent.state(), view.state());
+                if rest {
+                    p.resting_child(&c)
+                } else {
+                    Ok(p.child_matrix(&c))
+                }
+            };
             match (local, &mut turned) {
                 (Err((x, y)), None) => at = (at.0 + x, at.1 + y),
                 (Err((x, y)), Some(m)) => *m = Mat4::mul(m, &Mat4::new().translate(x, y)),
@@ -789,7 +825,7 @@ impl NshView {
             }
             let clip = {
                 let p = parent.state();
-                p.clips().then(|| p.resting_frame().size)
+                p.clips().then(|| p.size_at(rest))
             };
             if let Some(clip) = clip {
                 let (w, h) = (clip.width.0, clip.height.0);

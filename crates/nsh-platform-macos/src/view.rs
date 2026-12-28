@@ -46,7 +46,7 @@ use nsh_core::{
     ViewStyle,
     animation::AnimValues,
     desktop::MenuRole,
-    geometry::{Point, Size, point},
+    geometry::{Size, point},
 };
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -446,24 +446,43 @@ impl ViewState {
         target.unwrap_or(self.frame)
     }
 
-    /// Its shift at rest: a sticky cell's. A page's or a modal's is its way
-    /// in or out.
-    fn resting_shift(&self) -> (f32, f32) {
-        match self.kind {
+    /// Its frame, shift and transform as shown or, at `rest`, once what moves
+    /// it ends: a transition, a layout animation, appearing, a page or a modal
+    /// on its way (their shift). A bound value counts as it is now.
+    fn placed(&self, rest: bool) -> (nsh_core::Bounds<Points>, (f32, f32), Option<Matrix>) {
+        if !rest {
+            return (self.frame, self.shift, self.transform());
+        }
+        let frame = self.resting_frame();
+        let shift = match self.kind {
             ViewKind::Screen | ViewKind::Modal => (0.0, 0.0),
             _ => self.shift,
-        }
+        };
+        let own = self.transform_of(self.resting_style(), frame.size, None);
+        (frame, shift, own)
     }
 
-    /// Its transform once a transition, or its appearing, ends. A bound value
-    /// counts as it is now.
-    fn resting_transform(&self) -> Option<Matrix> {
-        let style = self.live.as_ref().and_then(|l| l.style_target());
-        self.transform_of(
-            style.unwrap_or(self.style()),
-            self.resting_frame().size,
-            None,
-        )
+    /// Its style once a running transition ends.
+    fn resting_style(&self) -> &ViewStyle {
+        let target = self.live.as_ref().and_then(|l| l.style_target());
+        target.unwrap_or(self.style())
+    }
+
+    /// Whether `style`, about to be its style, clips or comes to rest
+    /// elsewhere than the one it has or is on its way to.
+    pub(crate) fn rests_elsewhere(&self, style: &ViewStyle) -> bool {
+        let old = self.resting_style();
+        old.overflow_hidden != style.overflow_hidden
+            || old.transform != style.transform
+            || old.transform_origin != style.transform_origin
+    }
+
+    fn size_at(&self, rest: bool) -> Size<Points> {
+        if rest {
+            self.resting_frame().size
+        } else {
+            self.frame.size
+        }
     }
 
     /// The transform `style` gives a view of `size`, its bound entries as
@@ -5209,11 +5228,19 @@ impl NshView {
     /// the views clipping around it leave in sight: where a scroll view
     /// taller or wider than the scroll view it is in draws its indicator,
     /// so its bar stays in view. Its own bounds when nothing clips it.
-    ///
-    /// Counted with every view around it where it comes to rest, so a bar
-    /// placed while a page slides in is in its place when that ends.
     pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
-        let size = self.state().resting_frame().size;
+        self.visible_part(false)
+    }
+
+    /// [`NshView::visible_bounds`] with every view around it where it comes
+    /// to rest, so a built-in bar placed while a page slides in is in its
+    /// place when that ends.
+    pub(crate) fn resting_visible_bounds(&self) -> Bounds<Points> {
+        self.visible_part(true)
+    }
+
+    fn visible_part(&self, rest: bool) -> Bounds<Points> {
+        let size = self.state().size_at(rest);
         let full = Bounds::new(Default::default(), size);
         let (mut left, mut top) = (0.0f32, 0.0f32);
         let (mut right, mut bottom) = (size.width.0, size.height.0);
@@ -5223,7 +5250,7 @@ impl NshView {
         let mut turned: Option<Matrix> = None;
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
-            let local = resting_child(&parent, &view);
+            let local = child_place(&parent, &view, rest);
             match (local, &mut turned) {
                 (Err((x, y)), None) => at = (at.0 + x, at.1 + y),
                 (Err((x, y)), Some(m)) => *m = m.mul(&translation(x.into(), y.into(), 0.0)),
@@ -5236,7 +5263,7 @@ impl NshView {
             }
             let clip = {
                 let p = parent.state();
-                p.clips().then(|| p.resting_frame().size)
+                p.clips().then(|| p.size_at(rest))
             };
             if let Some(clip) = clip {
                 let (w, h) = (clip.width.0, clip.height.0);
@@ -6632,11 +6659,11 @@ impl NshView {
     }
 }
 
-/// `child`'s coordinates to `parent`'s once what moves either ends: `Err`
-/// with the move of a child that is only placed. Placed as
+/// `child`'s coordinates to `parent`'s, as shown or at `rest`: `Err` with the
+/// move of a child that is only placed. Placed as
 /// [`NshView::placed_rect`] and the scroll state say, not as the layers are:
 /// a batch may not have placed them yet.
-fn resting_child(parent: &NshView, child: &NshView) -> Result<Matrix, (f32, f32)> {
+fn child_place(parent: &NshView, child: &NshView, rest: bool) -> Result<Matrix, (f32, f32)> {
     let in_container = parent.container_view().is_some_and(|c| {
         child.is_leaf_layer() || unsafe { child.ns().superview() }.as_deref() == Some(&*c)
     });
@@ -6645,18 +6672,15 @@ fn resting_child(parent: &NshView, child: &NshView) -> Result<Matrix, (f32, f32)
     } else {
         ((0.0, 0.0), 1.0)
     };
-    let c = child.state();
-    let f = c.resting_frame();
-    let shift = c.resting_shift();
+    let (f, shift, own) = child.state().placed(rest);
     let mut x = f.origin.x.0 + shift.0;
     {
         let p = parent.state();
         if p.scroll.as_ref().is_some_and(|s| s.mirrored) {
-            x = p.resting_frame().size.width.0 - x - f.size.width.0;
+            x = p.size_at(rest).width.0 - x - f.size.width.0;
         }
     }
     let (x, y) = ((x - ox) * z, (f.origin.y.0 + shift.1 - oy) * z);
-    let own = c.resting_transform();
     if z == 1.0 && own.is_none() {
         return Err((x, y));
     }

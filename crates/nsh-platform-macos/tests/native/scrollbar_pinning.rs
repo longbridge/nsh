@@ -543,7 +543,9 @@ fn check_motion() {
         let list = find(&root, id).unwrap_or_else(|| panic!("{id} did not mount"));
         bar_at(&list, &find_label(&list, "Bar").unwrap()).x
     };
-    // At rest off the window's edge, by a place and by a bound transform.
+    // At rest off the window's edge, by a place and by a bound transform,
+    // whose bar is placed once the value has stood still.
+    pump(&app, 500);
     let off = [at("list"), at("bound")];
     println!("motion: the bars start at {off:?}");
     assert!(off.iter().all(|x| (x - 210.0).abs() <= 0.5), "{off:?}");

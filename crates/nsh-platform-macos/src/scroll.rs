@@ -2649,7 +2649,7 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
         )
     };
     let bar_shift = if cells.iter().any(|c| c.pinned) {
-        let d = visible_bar_shift(frame_size, view.visible_bounds(), horizontal);
+        let d = visible_bar_shift(frame_size, view.resting_visible_bounds(), horizontal);
         (d.x.0, d.y.0)
     } else {
         (0.0, 0.0)
@@ -2705,7 +2705,7 @@ fn has_bar(view: &NshView) -> bool {
     view.state()
         .scroll
         .as_ref()
-        .is_some_and(|s| s.sticky.iter().any(|c| c.pinned) || (s.indicator && s.live.alpha > 0.0))
+        .is_some_and(|s| s.sticky.iter().any(|c| c.pinned))
 }
 
 /// The batch moved views that hold scroll views ([`MovedBars`]): the bars
@@ -2729,11 +2729,9 @@ fn wait_for_bars(surface: &Rc<Surface>) {
         let Some(surface) = crate::surface::Surface::with_key(key) else {
             return;
         };
-        let moved = surface.moved_bars.borrow_mut().settled();
-        match moved {
-            Some(moved) => pin_bars_under(&surface, &moved),
-            None => wait_for_bars(&surface),
-        }
+        let still = surface.moved_bars.borrow_mut().settled();
+        crate::surface::quiet(|| pin_bars_under(&surface, &still));
+        settle_bars(&surface);
     });
 }
 
@@ -2761,7 +2759,6 @@ fn pin_bars_under(surface: &Surface, moved: &FxHashSet<NodeId>) {
         let place = &mut |view: &NshView| {
             if has_bar(view) {
                 pin_sticky(surface, view);
-                update_overlays(view);
             }
         };
         if view.state().scroll.is_some() {

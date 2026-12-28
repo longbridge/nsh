@@ -42,7 +42,7 @@ pub mod wheel_glide;
 
 use std::f32::consts::PI;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Bounds, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
@@ -613,14 +613,13 @@ pub fn visible_bar_shift(
 #[derive(Default)]
 pub struct MovedBars {
     batch: FxHashSet<NodeId>,
-    bound: FxHashSet<NodeId>,
-    /// A bound value moved one since the timer was last asked.
-    going: bool,
+    /// Moved by a bound value, and whether since the timer last fired.
+    bound: FxHashMap<NodeId, bool>,
     waiting: bool,
 }
 
 impl MovedBars {
-    /// How often it is asked whether bound values have stopped, ms.
+    /// How often it is asked which bound values have stopped, ms.
     pub const SETTLE_MS: u64 = 100;
 
     /// The batch being applied moves view `id`.
@@ -635,24 +634,28 @@ impl MovedBars {
 
     /// A bound value, which every frame of a motion writes, moves view `id`.
     pub fn bound_moved(&mut self, id: NodeId) {
-        self.bound.insert(id);
-        self.going = true;
+        self.bound.insert(id, true);
     }
 
     /// Whether to start a timer of [`Self::SETTLE_MS`] that calls
-    /// [`Self::settled`]: bound values move views and none runs.
+    /// [`Self::settled`]: bound values moved views and none runs.
     pub fn starts_waiting(&mut self) -> bool {
-        self.going && !std::mem::replace(&mut self.waiting, true)
+        !self.bound.is_empty() && !std::mem::replace(&mut self.waiting, true)
     }
 
-    /// The timer fired: the views bound values moved, which have stopped, or
-    /// `None` when one moved since and the timer starts again.
-    pub fn settled(&mut self) -> Option<FxHashSet<NodeId>> {
-        if std::mem::take(&mut self.going) {
-            return None;
-        }
+    /// The timer fired: the views bound values moved that have stood still
+    /// since it last did. Those still moving need another.
+    pub fn settled(&mut self) -> FxHashSet<NodeId> {
         self.waiting = false;
-        Some(std::mem::take(&mut self.bound))
+        let mut still = FxHashSet::default();
+        self.bound.retain(|id, moving| {
+            let moved = std::mem::take(moving);
+            if !moved {
+                still.insert(*id);
+            }
+            moved
+        });
+        still
     }
 }
 
@@ -3571,17 +3574,28 @@ mod tests {
 
     #[test]
     fn moved_bars_wait_for_bound_values_to_stop() {
+        let sorted = |ids: FxHashSet<NodeId>| {
+            let mut ids: Vec<_> = ids.into_iter().collect();
+            ids.sort_unstable();
+            ids
+        };
         let mut bars = MovedBars::default();
         assert!(!bars.starts_waiting());
         bars.moved(1);
         bars.bound_moved(2);
+        bars.bound_moved(4);
         assert!(bars.starts_waiting());
         bars.bound_moved(2);
         assert!(!bars.starts_waiting(), "one timer");
         // A batch meanwhile places only what it moved.
-        assert_eq!(bars.take().into_iter().collect::<Vec<_>>(), [1]);
-        assert!(bars.settled().is_none(), "it moved since");
-        assert_eq!(bars.settled().unwrap().into_iter().collect::<Vec<_>>(), [2]);
+        assert_eq!(sorted(bars.take()), [1]);
+        assert!(bars.settled().is_empty(), "both moved since");
+        assert!(bars.starts_waiting(), "it is asked again");
+        // One that goes on for ever keeps no other waiting.
+        bars.bound_moved(4);
+        assert_eq!(sorted(bars.settled()), [2]);
+        assert!(bars.starts_waiting());
+        assert_eq!(sorted(bars.settled()), [4]);
         assert!(!bars.starts_waiting());
         bars.bound_moved(3);
         assert!(bars.starts_waiting(), "a new motion");

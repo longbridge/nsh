@@ -949,6 +949,9 @@ impl Mounter {
             }
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
+                if view.scroll_count() > 0 && view.state().rests_elsewhere(style) {
+                    bars_moved(surface, view);
+                }
                 let next =
                     (**style != *crate::view::ViewState::default_style()).then(|| style.clone());
                 let old = std::mem::replace(&mut view.state_mut().style, next);
@@ -974,13 +977,6 @@ impl Mounter {
                 }
                 crate::input::style_changed(surface, view, old);
                 crate::transition::style_changed(surface, view, old);
-                if view.scroll_count() > 0
-                    && (old.overflow_hidden != style.overflow_hidden
-                        || old.transform != style.transform
-                        || old.transform_origin != style.transform_origin)
-                {
-                    bars_moved(surface, view);
-                }
                 view.moved();
                 crate::decor::style_changed(view, old);
                 // `backgroundClip: "text"` paints in the text's own picture.
