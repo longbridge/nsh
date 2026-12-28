@@ -243,13 +243,16 @@ impl Fragment {
     ) {
         // The children that end before the range are passed by search where
         // there is an index: reading a long document a block at a time would
-        // otherwise walk every block before each one.
+        // otherwise walk every block before each one. A range that starts in
+        // the first child needs no search.
         let first = match &self.storage {
-            Storage::Indexed(indexed) => indexed.ends.partition_point(|&end| end <= from),
-            Storage::Small(_) => 0,
+            Storage::Indexed(indexed) if from >= indexed.ends[0] => {
+                indexed.ends.partition_point(|&end| end <= from)
+            }
+            _ => 0,
         };
         let mut pos = self.offset_at(first);
-        for (i, child) in self.nodes().iter().enumerate().skip(first) {
+        for (i, child) in (first..).zip(&self.nodes()[first..]) {
             if pos >= to {
                 break;
             }
