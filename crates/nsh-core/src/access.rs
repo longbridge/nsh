@@ -1117,8 +1117,10 @@ fn whatwg_stripped(uri: &str) -> Cow<'_, str> {
 }
 
 /// Whether a browser reads `url` as a `javascript:` address, which runs code
-/// in the page shown now instead of loading one.
+/// in the page shown now instead of loading one. Android's WebView also drops
+/// Unicode spaces before the scheme.
 pub(crate) fn is_script_address(url: &str) -> bool {
+    let url = url.trim_start_matches(|c: char| c <= ' ' || c.is_whitespace());
     scheme_of(&whatwg_stripped(url)).is_some_and(|s| s.eq_ignore_ascii_case("javascript"))
 }
 

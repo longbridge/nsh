@@ -965,6 +965,11 @@ fn web_views_load_no_script_addresses() {
             " \u{1}javascript:void(0)",
             "java\tscr\r\nipt:void(0)",
             "javascript://example.com/%0Avoid(0)",
+            // Android's WebView drops these too.
+            "\u{85}javascript:void(0)",
+            "\u{a0}javascript:void(0)",
+            "\u{2028}javascript:void(0)",
+            "\u{1}\u{3000} \u{a0}java\tscript:void(0)",
         ] {
             for prop in [
                 NativeProp::Src(Some(url.into())),
