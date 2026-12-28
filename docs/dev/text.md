@@ -62,9 +62,12 @@
   On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
   the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
   though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.
-  With `Tail`, a content-width measurement of that cut line includes the paragraph and `…` (still capped
-  by any width constraint); text not cut before another paragraph keeps the single measuring pass.
-  `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line.
+  A box sized by its content holds that line and its `…`, typeset once more to know their width (still capped by
+  any width constraint). A line that wraps holds the rest of its paragraph, cut at the box, so the box takes all the
+  width there is, as on the web, and nothing else is typeset; as wide as the words before the break, it would cut the
+  line a second time.
+  `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line, and a box sized by its
+  content is as wide as that line, up to the width there is.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
   engine. A line broken inside a paragraph keeps its width within the box; a caret after its break-space stands
@@ -94,8 +97,11 @@
   it prepares in batches (`TextEngine::prepares_in_batches`) and there are 8 or more, prepares them with one
   `TextEngine::prepare_batch` call: each distinct text once, a text whose state the commit already has takes that
   state without a request, and the results are shared like the others. CoreText says so and prepares a batch of 32 texts
-  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). The other
-  engines prepare one text at a time, as layout first needs it.
+  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). Android
+  prepares a batch of 24 texts or more on up to four threads, the engine's and workers that live as long as it; each
+  takes the next text when it is done with one, as a phone's cores differ several times in speed. The other engines
+  prepare one text at a time, as layout first needs it. The texts a scroll view holds back are not in such a batch:
+  they are estimated, and measured one by one as their views are made (`Core::measure_for_real`).
 - **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
   `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
   default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile

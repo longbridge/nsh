@@ -656,10 +656,7 @@ impl Surface {
     /// Starts `config`'s app, replacing what ran.
     pub(crate) fn start(self: &Rc<Self>, mut config: EngineConfig) {
         self.stop();
-        *self.access.borrow_mut() = Arc::new(match &config.app {
-            nsh_engine::App::Js(bundle) => bundle.policy.access(),
-            nsh_engine::App::Rust(_) => nsh_engine::Policy::default().access(),
-        });
+        *self.access.borrow_mut() = Arc::new(config.app.access());
         let mut env = self.environment.get();
         // The app that ran may have left an appearance it forced, which is a
         // launch value to the one that starts.

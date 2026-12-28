@@ -40,27 +40,55 @@ impl Headless {
     /// The steps `keyboard.down(<keys>)` / `keyboard.up(<keys>)`: holds or
     /// lets go of modifier keys (`"mod"`, `"shift"`, `"alt"`, `"ctrl"`,
     /// `"meta"`, joined by `+`), which the presses, drags and hovers until
-    /// then carry, as a hand on the keyboard does while the pointer acts.
+    /// then carry. The focused view hears each change with the modifiers
+    /// held after it.
     pub fn hold_keys(&mut self, keys: &str, down: bool) -> Result<(), String> {
         self.step(format!(
             "keyboard.{}({keys})",
             if down { "down" } else { "up" }
         ));
         let apple = matches!(self.environment.os, Os::MacOs | Os::Ios);
+        // Validate the whole chord before changing the pointer's modifiers
+        // or sending any of its keys.
+        let mut held = self.held;
+        let mut changes = Vec::new();
         for name in keys.split('+') {
-            let flag = match name.trim().to_ascii_lowercase().as_str() {
-                "mod" if apple => &mut self.held.cmd,
-                "mod" | "ctrl" | "control" => &mut self.held.ctrl,
-                "alt" | "option" => &mut self.held.alt,
-                "shift" => &mut self.held.shift,
-                "meta" | "cmd" | "command" => &mut self.held.cmd,
+            let (flag, key) = match name.trim().to_ascii_lowercase().as_str() {
+                "mod" if apple => (&mut held.cmd, "Meta"),
+                "mod" | "ctrl" | "control" => (&mut held.ctrl, "Control"),
+                "alt" | "option" => (&mut held.alt, "Alt"),
+                "shift" => (&mut held.shift, "Shift"),
+                "meta" | "cmd" | "command" => (&mut held.cmd, "Meta"),
                 other => {
                     return Err(format!(
                         "`{other}` is no modifier key: mod, shift, alt, ctrl or meta"
                     ));
                 }
             };
-            *flag = down;
+            if *flag != down {
+                *flag = down;
+                changes.push((key, held));
+            }
+        }
+        self.held = held;
+        if let Some(view) = self.key_listener(None) {
+            let kind = if down {
+                EventKind::KeyDown
+            } else {
+                EventKind::KeyUp
+            };
+            // A modifier alone has no shortcut stroke. Only "all" takes it.
+            let captured = self.screen.captures_key(view, None);
+            for (key, modifiers) in changes {
+                let mut event = KeyEvent::default();
+                event.key = key.into();
+                event.modifiers = modifiers;
+                event.default_prevented = captured;
+                event.timestamp = self.event_time(self.clock.now());
+                self.engine
+                    .control()
+                    .dispatch_event(view, kind, EventPayload::Key(event));
+            }
         }
         self.done()
     }
@@ -121,21 +149,11 @@ impl Headless {
     pub fn press_char(&mut self, text: &str) -> Result<(), String> {
         self.step(format!("keyboard.type({text})"));
         self.input_with(nsh_core::platform::InputModality::Keyboard);
-        let window = self
-            .windows
-            .as_ref()
-            .and_then(|w| w.focused())
-            .unwrap_or(ROOT_ID);
-        let input = self
-            .screen
-            .focused()
-            .filter(|&view| self.screen.in_focus_scope(view));
+        let (input, _control, window, focus) = self.keymap_focus();
         let composing = input
             .and_then(|id| self.screen.input(id))
             .is_some_and(|i| i.composition.is_some());
         if !composing {
-            let mut focus = KeyFocus::default();
-            focus.editing = input.is_some();
             let taken =
                 self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
             if !taken && let Some(id) = input {
@@ -206,7 +224,7 @@ impl Headless {
             self.input_with(nsh_core::platform::InputModality::Keyboard);
         }
         let (input, control, window, focus) = self.keymap_focus();
-        let editing = input.is_some();
+        let editing = focus.editing;
         let composing = input
             .and_then(|id| self.screen.input(id))
             .is_some_and(|i| i.composition.is_some());
@@ -486,7 +504,17 @@ impl Headless {
             .screen
             .focused()
             .filter(|&view| self.screen.in_focus_scope(view));
-        let editing = input.is_some();
+        // A focused custom view listening with `onTextInput` edits text as a
+        // field does, matching the platforms' keymaps (nsh#7275, nsh#8521).
+        let text_listener = input.is_none()
+            && self.delivers_raw_input()
+            && self.screen.key_focus().is_some_and(|view| {
+                self.screen.accepts_key_focus(view)
+                    && !self.screen.hosts_native(view)
+                    && self.screen.hears(view, EventKind::TextInput)
+                    && self.screen.in_focus_scope(view)
+            });
+        let editing = input.is_some() || text_listener;
         // The control with the keyboard focus, which Return and Space press
         // (a stop that takes no presses, a `focusable` chart, hears its keys
         // through the keymap only). Only one in the newest modal over its
@@ -587,17 +615,24 @@ impl Headless {
         false
     }
 
-    /// The release of `stroke`, as a platform sends it, to the view focused
-    /// now (a default may have moved it) with the capture rule mounted now.
-    /// A native input or native content owns the release it receives.
-    fn send_release(&mut self, stroke: &Keystroke) {
-        let release = match self.screen.focused() {
-            Some(field) => self.input_passes_key(field, stroke).then_some(field),
+    /// Where to report a raw transition now. Native content owns its
+    /// keys, and a field passes on only some strokes, never a modifier.
+    fn key_listener(&self, stroke: Option<&Keystroke>) -> Option<NodeId> {
+        let target = match self.screen.focused() {
+            Some(field) => self.input_passes_key(field, stroke?).then_some(field),
             None => self.screen.key_focus().filter(|&view| {
-                self.screen.accepts_key_focus(view) && !self.screen.hosts_native(view)
+                self.delivers_raw_input()
+                    && self.screen.accepts_key_focus(view)
+                    && !self.screen.hosts_native(view)
             }),
         };
-        if let Some(view) = release.filter(|&view| self.screen.hears_keys(view)) {
+        target.filter(|&view| self.screen.hears_keys(view))
+    }
+
+    /// The release of `stroke`, as a platform sends it, to the view focused
+    /// now (a default may have moved it) with the capture rule mounted now.
+    fn send_release(&mut self, stroke: &Keystroke) {
+        if let Some(view) = self.key_listener(Some(stroke)) {
             let mut up = view_key_event(stroke);
             up.timestamp = self.event_time(self.clock.now());
             up.default_prevented = self.captures_key(view, stroke);
@@ -657,7 +692,7 @@ impl Headless {
             }
             _ => false,
         };
-        !kept && self.screen.captures_key(id, stroke)
+        !kept && self.screen.captures_key(id, Some(stroke))
     }
 
     /// Whether Tab stops at views (not only inputs), as on the desktops
@@ -841,7 +876,8 @@ impl Headless {
                 )
             };
             let delta = nsh_core::scroll::reveal_focus_delta(start, start + len, dim);
-            let to = (offset + delta).clamp(Points::ZERO, self.screen.scroll_end(view));
+            let (first, last) = self.screen.scroll_range(view);
+            let to = (offset + delta).clamp(first, last);
             if (to - offset).abs() >= Points(0.5) {
                 self.scroll_to(view, to);
             }

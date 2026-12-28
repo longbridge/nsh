@@ -397,6 +397,14 @@ impl Attrs {
         self.rare.as_mut().and_then(|r| r.component_ref.take())
     }
 
+    /// Its refs alone, without the props.
+    pub(crate) fn refs(&self) -> Self {
+        let mut refs = Self::default();
+        refs.set_element_ref(self.element_ref().cloned());
+        refs.set_component_ref(self.component_ref().cloned());
+        refs
+    }
+
     #[inline]
     pub(crate) fn insets(&self) -> (Option<EdgeInsets>, Option<EdgeInsets>) {
         match &self.rare {
@@ -2088,6 +2096,18 @@ pub trait Interactive: Element {
         self.on(
             EventKind::FileDragEnter,
             events::typed(listener.into_listener(), events::file_drag),
+        )
+    }
+
+    /// A local file drag moved over this drop destination (an element with
+    /// [`Interactive::on_file_drop`]), or a modifier key changed while it
+    /// rests there: where, in it and in its root view, and with which
+    /// modifier keys, at most once per frame, on the desktops and the Web.
+    /// The files are those [`Interactive::on_file_drag_enter`] told.
+    fn on_file_drag_over<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        self.on(
+            EventKind::FileDragOver,
+            events::typed(listener.into_listener(), events::mouse),
         )
     }
 
@@ -4144,6 +4164,13 @@ pub trait ComponentBuilder: Element {
     fn on_file_drag_enter<M>(self, listener: impl IntoListener<events::FileDragEvent, M>) -> Self {
         let listener = events::typed(listener.into_listener(), events::file_drag);
         self.__listen(EventKind::FileDragEnter, listener)
+    }
+
+    /// A local file drag moved over its root, or a modifier key changed
+    /// while it rests there, as [`Interactive::on_file_drag_over`].
+    fn on_file_drag_over<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::mouse);
+        self.__listen(EventKind::FileDragOver, listener)
     }
 
     /// A local file drag left its root, as

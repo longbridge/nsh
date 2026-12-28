@@ -79,6 +79,8 @@ const MODALITY_KEYS_SKIPPED = new Set(["Shift", "Control", "Alt", "AltGraph", "M
  * browsers decide `:focus-visible`, it leaves the input modality as it is. */
 const modalityShortcut = (e) =>
   (e.metaKey || e.ctrlKey || e.altKey) && !e.getModifierState?.("AltGraph");
+/** The `Modifiers` of a mouse, wheel or drag event `e`. */
+const modifierKeys = (e) => ({ control: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey, platform: !!e.metaKey });
 const PRESS_EVENTS = ["onPress", "onLongPress", "onPressIn", "onPressOut"];
 /** A view listening to one of these receives files dragged in from the system. */
 const FILE_DROP_EVENTS = ["onFileDrop", "onFileDragEnter", "onFileDragLeave"];
@@ -102,6 +104,9 @@ const LINK_SELECTOR = "a.nsh-v[href], a.nsh-link[href]";
 /** The schemes of the addresses a link of text is drawn as an `a` for
  * (`textLinkAddress`): what a browser opens from a page. */
 const TEXT_LINK_SCHEMES = new Set(["http:", "https:", "mailto:", "tel:"]);
+/** An address that runs code in the page (`javascript:`), as a browser reads
+ * it: past leading controls and spaces, and tabs and line breaks within. */
+const SCRIPT_ADDRESS = /^[\0- ]*j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:/i;
 
 /**
  * Whether pointer event `e` holds a modifier key. A click with one on a link
@@ -1359,6 +1364,226 @@ function zoomIn(cs) {
 }
 
 /**
+ * Scales pixel lengths in CSS `filter` (`blur`, `drop-shadow`) by `sx`, `sy`:
+ * Canvas 2D `cx.filter` interprets `px` lengths in backing-store pixels,
+ * ignoring `devicePixelRatio` and `cx`'s transform.
+ */
+function scaleFilter(filter, sx, sy = sx) {
+  if (!filter || !Number.isFinite(sx) || !Number.isFinite(sy)) return filter;
+  if (Math.abs(sx - 1) < 1e-6 && Math.abs(sy - 1) < 1e-6) return filter;
+  if (!/(?:blur|drop-shadow)\(/i.test(filter)) return filter;
+  const sb = Math.abs(sx - sy) < 1e-6 ? sx : Math.sqrt(Math.abs(sx * sy));
+  const px = (raw, k) => `${Math.round(parseFloat(raw) * k * 1e4) / 1e4 || 0}px`;
+  let out = "";
+  let i = 0;
+  while (i < filter.length) {
+    const rest = filter.slice(i);
+    const m = /(?:^|[\s)])(blur|drop-shadow)\(/i.exec(rest);
+    if (!m) {
+      out += rest;
+      break;
+    }
+    const fn = m[1].toLowerCase();
+    const start = i + m.index + m[0].length;
+    let depth = 1;
+    let end = start;
+    while (end < filter.length && depth > 0) {
+      const ch = filter[end++];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+    }
+    if (depth !== 0) {
+      out += filter.slice(i);
+      break;
+    }
+    const args = filter.slice(start, end - 1);
+    out += filter.slice(i, start);
+    if (fn === "blur") {
+      out += args.replace(/([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px(?=$|[\s)])/i, (_, n) => px(n, sb));
+    } else {
+      // Scale only top-level lengths in `drop-shadow(...)`: offset-x, offset-y, optional blur.
+      const scales = [sx, sy, sb];
+      let li = 0;
+      let d = 0;
+      let j = 0;
+      let scaled = "";
+      while (j < args.length) {
+        const ch = args[j];
+        if (ch === "(") {
+          d += 1;
+          scaled += ch;
+          j += 1;
+          continue;
+        }
+        if (ch === ")") {
+          d -= 1;
+          scaled += ch;
+          j += 1;
+          continue;
+        }
+        if (d === 0 && li < 3 && (j === 0 || /[\s)]/.test(args[j - 1]))) {
+          const lm = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?(?=$|[\s)])/i.exec(args.slice(j));
+          if (lm && (lm[2] || parseFloat(lm[1]) === 0)) {
+            scaled += lm[2] ? px(lm[1], scales[li++]) : (li++, lm[0]);
+            j += lm[0].length;
+            continue;
+          }
+        }
+        scaled += ch;
+        j += 1;
+      }
+      out += scaled;
+    }
+    out += ")";
+    i = end;
+  }
+  return out;
+}
+
+/**
+ * Pixel outset `[left, top, right, bottom]` added by an already-scaled CSS
+ * `filter` string (`blur`, `drop-shadow`) in backing-store pixels. Returns
+ * `null` for `url(...)` SVG filters whose reach cannot be determined here.
+ */
+function filterOutset(filter) {
+  if (!filter || !/(?:blur|drop-shadow|url)\(/i.test(filter)) return [0, 0, 0, 0];
+  if (/(?:^|[\s)])url\(/i.test(filter)) return null;
+  let left = 0, top = 0, right = 0, bottom = 0;
+  let i = 0;
+  while (i < filter.length) {
+    const rest = filter.slice(i);
+    const m = /(blur|drop-shadow)\(/i.exec(rest);
+    if (!m) break;
+    const matchStart = i + m.index;
+    if (matchStart > 0 && !/[\s)]/.test(filter[matchStart - 1])) {
+      i = matchStart + m[0].length;
+      continue;
+    }
+    const fn = m[1].toLowerCase();
+    const start = matchStart + m[0].length;
+    let depth = 1;
+    let end = start;
+    while (end < filter.length && depth > 0) {
+      const ch = filter[end++];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+    }
+    if (depth !== 0) return null;
+    const args = filter.slice(start, end - 1);
+    if (fn === "blur") {
+      const sigma = Math.max(0, parseFloat(args) || 0);
+      if (sigma > 0) {
+        const r = Math.ceil(sigma * 3.5) + 2;
+        left += r;
+        top += r;
+        right += r;
+        bottom += r;
+      }
+    } else {
+      const lens = [0, 0, 0];
+      let li = 0;
+      let d = 0;
+      let j = 0;
+      while (j < args.length && li < 3) {
+        const ch = args[j];
+        if (ch === "(") {
+          d += 1;
+          j += 1;
+          continue;
+        }
+        if (ch === ")") {
+          d -= 1;
+          j += 1;
+          continue;
+        }
+        if (d === 0 && (j === 0 || /[\s)]/.test(args[j - 1]))) {
+          const lm = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?(?=$|[\s)])/i.exec(args.slice(j));
+          if (lm && (lm[2] || parseFloat(lm[1]) === 0)) {
+            lens[li++] = parseFloat(lm[1]) || 0;
+            j += lm[0].length;
+            continue;
+          }
+        }
+        j += 1;
+      }
+      const [ox, oy, blur] = lens;
+      const r = blur > 0 ? Math.ceil(blur * 3.5) + 2 : 0;
+      left += Math.max(0, r - ox);
+      right += Math.max(0, r + ox);
+      top += Math.max(0, r - oy);
+      bottom += Math.max(0, r + oy);
+    }
+    i = end;
+  }
+  return [left, top, right, bottom];
+}
+
+/** Post-multiplies affine matrix `m` by a view's `zoom` and `transform`, matching `paintTree`. */
+function stepMatrix(m, at, zoom, x, y, t) {
+  let { a, b, c, d, e, f } = m;
+  if (zoom !== 1) {
+    e += a * at[0] + c * at[1];
+    f += b * at[0] + d * at[1];
+    a *= zoom;
+    b *= zoom;
+    c *= zoom;
+    d *= zoom;
+  }
+  if (at && t) {
+    const ox = x + t.x;
+    const oy = y + t.y;
+    const [ta, tb, tc, td, te, tf] = t.matrix;
+    const te2 = ox + te - ta * ox - tc * oy;
+    const tf2 = oy + tf - tb * ox - td * oy;
+    return {
+      a: a * ta + c * tb,
+      b: b * ta + d * tb,
+      c: a * tc + c * td,
+      d: b * tc + d * td,
+      e: a * te2 + c * tf2 + e,
+      f: b * te2 + d * tf2 + f,
+    };
+  }
+  return { a, b, c, d, e, f };
+}
+
+/** Maps local box `[x0, y0, x1, y1]` through affine matrix `m` into backing-store pixel AABB `[px0, py0, px1, py1]`. */
+function boxInPixels(m, x0, y0, x1, y1) {
+  const ax0 = m.a * x0, ax1 = m.a * x1;
+  const cy0 = m.c * y0, cy1 = m.c * y1;
+  const bx0 = m.b * x0, bx1 = m.b * x1;
+  const dy0 = m.d * y0, dy1 = m.d * y1;
+  return [
+    Math.min(ax0, ax1) + Math.min(cy0, cy1) + m.e,
+    Math.min(bx0, bx1) + Math.min(dy0, dy1) + m.f,
+    Math.max(ax0, ax1) + Math.max(cy0, cy1) + m.e,
+    Math.max(bx0, bx1) + Math.max(dy0, dy1) + m.f,
+  ];
+}
+
+/** Union of two nullable `[x0, y0, x1, y1]` bounds. */
+function unionBounds(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return [
+    Math.min(a[0], b[0]),
+    Math.min(a[1], b[1]),
+    Math.max(a[2], b[2]),
+    Math.max(a[3], b[3]),
+  ];
+}
+
+/** Intersection of two `[x0, y0, x1, y1]` bounds, or `null` when empty. */
+function clipBounds(a, c) {
+  if (!a || !c) return null;
+  const x0 = Math.max(a[0], c[0]);
+  const y0 = Math.max(a[1], c[1]);
+  const x1 = Math.min(a[2], c[2]);
+  const y1 = Math.min(a[3], c[3]);
+  return x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null;
+}
+
+/**
  * `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where
  * its parent's content starts (`contentOrigin`). All in `el`'s own points: a
  * CSS `zoom` of its own scales the place in its parent as it scales the box.
@@ -2119,7 +2344,7 @@ function webBridge(token) {
   const queue = [];
   window.nsh = { postMessage(data) { data = String(data); port ? port.postMessage(data) : queue.push(data); } };
   addEventListener("message", (e) => {
-    if (port || e.source !== parent || e.data !== ${JSON.stringify(token)} || !e.ports[0]) return;
+    if (port || e.source !== parent || e.data !== "nsh:web" || !e.ports[0]) return;
     e.stopImmediatePropagation();
     port = e.ports[0];
     port.onmessage = (m) => {
@@ -2127,10 +2352,20 @@ function webBridge(token) {
       if (d && d.eval != null) { try { (0, eval)(String(d.eval)); } catch (err) { console.error(err); } }
       else if (d && d.go) history.go(d.go);
     };
+    port.postMessage(${JSON.stringify(token)});
     for (const data of queue.splice(0)) port.postMessage(data);
   });
 })();`;
 }
+
+/// The most bytes of a WebSocket's messages held for an app that does not
+/// read them (`websocketStart`).
+const WEBSOCKET_HELD = 64 * 1024 * 1024;
+
+/// What a held event counts for: a message its data and what the smallest
+/// takes, the socket's other events nothing.
+const heldSize = ([kind, value]) =>
+  kind === 1 || kind === 2 ? 256 + (typeof value === "string" ? 2 * value.length : value.byteLength) : 0;
 
 /// Measurements between dropping the measuring context (see `measure_text`):
 /// 5000 ≈ 4 seconds for a table that measures on every frame, which holds
@@ -2887,6 +3122,7 @@ class Player {
     // (shaders) and an app's own UI sets this runtime has:
     // one linked for an app (`nsh package`) exports only those it uses.
     for (const name of Object.keys(instance.exports)) {
+      if (name === "nsh_feature_gpu") continue;
       if (/^nsh_(part|std|feature|ui_set)_/.test(name)) instance.exports[name]();
     }
     // An app's own runtime (Rust components: nsh.json "rust") registers
@@ -4813,11 +5049,7 @@ class Player {
       el._slots = [];
     } else if (kind === "web") {
       el = document.createElement("div");
-      const frame = document.createElement("iframe");
-      frame.className = "nsh-fill";
-      el.append(frame);
-      el._frameEl = frame;
-      frame.addEventListener("load", () => this.webLoaded(el));
+      el.append(this.webFrame(el));
     } else if (kind === "video") {
       el = document.createElement("div");
       const video = document.createElement("video");
@@ -5033,9 +5265,11 @@ class Player {
   detach(el, parent) {
     if (el._dying || el._removedFrom) return;
     if (el._kind === "screen" && parent?._kind === "stack") {
+      this.wheelGone(el);
       el._removedFrom = parent;
       this.changedStacks.add(parent);
     } else if (this.layoutAnimation?.delete && parent && !this.navigated(el, parent)) {
+      this.wheelGone(el);
       const entry = [el, this.layoutAnimation.delete];
       el._dying = entry;
       el.style.pointerEvents = "none";
@@ -5961,7 +6195,7 @@ class Player {
     return {
       position: { x: position[0], y: position[1] },
       pagePosition: { x: pageX, y: pageY },
-      modifiers: { control: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey, platform: !!e.metaKey },
+      modifiers: modifierKeys(e),
       pressedButton: held ? held[1] : null,
       pointerType: e.pointerType === "pen" ? "pen" : "mouse",
       pressure: e.pressure ?? (held ? 0.5 : 0),
@@ -6008,6 +6242,9 @@ class Player {
   op_vp([, id, props]) {
     let el = this.view(id);
     if (!el) return;
+    // A link to code (`javascript:`) is a view with no address: the browser
+    // would run it in the page on a click with a modifier.
+    if (props.href != null && SCRIPT_ADDRESS.test(props.href)) props.href = null;
     el = this.retag(el, elementTag(props));
     if (props.href != null) el.setAttribute("href", this.siteBase ? this.linkHref(props.href) : props.href);
     else el.removeAttribute("href");
@@ -6300,14 +6537,23 @@ class Player {
   /** `focus()` on a view that is a stop of Tab: it takes the keyboard
    * focus as Tab gives it, with the ring (`focusVisible`, where browsers
    * take it) and `focus:` whatever the browser's heuristics decide after a
-   * click; one a click focused becomes keyboard focused. */
+   * click; one a click focused becomes keyboard focused. On a web view
+   * that is none, its page takes the keyboard, as from a click into it: no
+   * page can take it from the app around it on its own. */
   focusPressable(el) {
-    if (el.tabIndex !== 0) return;
+    const page = el.tabIndex !== 0 && el._props?.focusable !== false && !this.keysOff(el) ? el._frameEl : null;
+    if (el.tabIndex !== 0 && !page) return;
     if (el.isConnected === false || el._leftWith) {
       // A reused popup item may still be detached or leaving with its old
       // popup when its focus command runs. Focus it after the batch puts it
       // back and finishes removals; the browser ignores or undoes it now.
       (this.focusing ??= new Set()).add(el);
+      return;
+    }
+    if (page) {
+      page.focus({ preventScroll: true });
+      if (!el._webShown) el._focusPage = true;
+      this.pressFocus = page;
       return;
     }
     if (document.activeElement === el || (el._imeProxy && document.activeElement === el._imeProxy)) {
@@ -7065,6 +7311,24 @@ class Player {
       this.dropGpu(el, id);
       return;
     }
+    // A web package defers the backend, not registration or prop updates.
+    // A whole module has the gate already and checks WebGPU in Rust.
+    const gate = "nsh_feature_gpu";
+    if (this.options.sides?.[gate]) {
+      if (!navigator.gpu) {
+        if (!this.warnedGpu) this.wasm.nsh_gpu_unavailable();
+        this.warnedGpu = true;
+        return;
+      }
+      // One shared request, one failure notification for all waiting views.
+      const first = !this.sideLoads.has(gate);
+      const load = this.loadSide(gate, this.options.sides);
+      if (first) load.catch((err) => {
+        console.warn("[nsh]", err);
+        this.wasm.nsh_gpu_load_failed();
+      });
+    } else this.wasm[gate]?.();
+    // A replacement renderer can retry a failed download on the same canvas.
     if (el._gpuCanvas) return;
     const canvas = document.createElement("canvas");
     canvas.className = "nsh-fill nsh-shader nsh-gpu";
@@ -7384,6 +7648,22 @@ class Player {
     return false;
   }
 
+  /** Whether an ancestor of `el` inside the root carries a CSS `filter`: its backdrop stops inside that group (`shareBackdrops`). */
+  filteredAbove(el) {
+    const path = [];
+    let n = el.parentElement;
+    for (; n && n !== this.root; n = n.parentElement) path.push(n);
+    if (!path.length || n !== this.root) return false;
+    let touched = 0;
+    for (let a = this.root; a; a = a.parentElement) touched = this.stampOf(a, touched);
+    for (let i = path.length - 1; i >= 0; i--) {
+      const node = path[i];
+      touched = this.stampOf(node, touched);
+      if (this.paintStyle(node, touched).filter) return true;
+    }
+    return false;
+  }
+
   /** The matrix from `el`'s own points (from its top-left) to `host`'s, which holds it: layout and transforms between them. */
   placeIn(el, host) {
     const path = [];
@@ -7517,6 +7797,7 @@ class Player {
       objectPosition: cs.objectPosition,
       transform: paintTransform(cs, el),
       zoom: zoomIn(cs),
+      filter: cs.filter && cs.filter !== "none" ? cs.filter : null,
     };
     if (!passing) el._paintStyle = style;
     return style;
@@ -7767,13 +8048,14 @@ class Player {
       d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
-    // One under a transform paints its own, in its own coordinates.
-    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el));
+    const c = (this._sharedBackdrop ??= document.createElement("canvas"));
+    const cx = c.getContext("2d");
+    const canFilter = Boolean(cx && "filter" in cx);
+    // One under a transform or a filter (where the context applies it) paints its own, in its own coordinates or filter group.
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el) && !(canFilter && this.filteredAbove(d.el)));
     if (apart.length < 2) return;
     for (const set of this.backdropSets(apart)) {
       const { x, y, w, h, at, ratio } = set;
-      const c = (this._sharedBackdrop ??= document.createElement("canvas"));
-      const cx = c.getContext("2d");
       c._letters = false;
       c._part = { width: w, height: h };
       const limit = 4 * w * h;
@@ -7879,10 +8161,209 @@ class Player {
   }
 
   /**
+   * Painted backing-store pixel bounds of `el` and its descendants (matching
+   * `paintTree`'s transforms, clipping, and stop checks without mutating a
+   * `stop` `Map`). `applyOwnFilter` expands the bounds by `el`'s own filter
+   * outset for nested filtered children.
+   */
+  elementBounds(el, cs, base, m, at, x, y, w, h, stop, owner, stamp, applyOwnFilter) {
+    const cm = stepMatrix(m, at, cs.zoom, x, y, cs.transform);
+    const tinted = el._kind === "image" && Boolean(el._tint && el._src);
+    const isRun = Boolean(el.classList?.contains("nsh-run") && el.textContent);
+    const drawsBox = (w > 0 && h > 0 && (
+      (cs.background && !tinted) ||
+      tinted ||
+      (el.tagName === "IMG" && el.complete && el.naturalWidth) ||
+      (el.tagName === "CANVAS" && el.width && el.height && !el._tainted)
+    )) || Boolean(cs.border || cs.borders);
+    let bounds = null;
+    if (cs.outline) {
+      const [ow, , offset] = cs.outline;
+      const pad = Math.max(0, offset + ow);
+      bounds = boxInPixels(cm, x - pad, y - pad, x + w + pad, y + h + pad);
+    } else if (isRun) {
+      const fontPx = parseFloat(/(\d+(?:\.\d+)?)px/.exec(cs.font)?.[1]) || 16;
+      const pad = Math.max(4, fontPx * 0.5);
+      bounds = boxInPixels(cm, x - pad, y - pad, x + w + pad, y + h + pad);
+    } else if (drawsBox) {
+      bounds = boxInPixels(cm, x, y, x + w, y + h);
+    }
+    let done = false;
+    // A clipping box with its own opaque/painted bounds already encloses every descendant.
+    if (cs.clips && cs.background && !tinted && w > 0 && h > 0) {
+      done = !(stop instanceof Map) && Boolean(stop && el.contains?.(stop));
+    } else if (el.children?.length) {
+      const sub = this.treeBounds(el, base, cm, stop, owner, stamp, at && contentOrigin(el, x, y));
+      const childBounds = sub.bounds && cs.clips
+        ? clipBounds(sub.bounds, w > 0 && h > 0 ? boxInPixels(cm, x, y, x + w, y + h) : null)
+        : sub.bounds;
+      bounds = unionBounds(bounds, childBounds);
+      done = sub.done;
+    }
+    if (applyOwnFilter && cs.filter && bounds) {
+      const sx = Math.hypot(cm.a, cm.b);
+      const sy = Math.hypot(cm.c, cm.d);
+      const out = filterOutset(scaleFilter(cs.filter, sx, sy));
+      if (!out) bounds = [-Infinity, -Infinity, Infinity, Infinity];
+      else {
+        bounds[0] -= out[0];
+        bounds[1] -= out[1];
+        bounds[2] += out[2];
+        bounds[3] += out[3];
+      }
+    }
+    return { bounds, done };
+  }
+
+  /** Painted backing-store pixel bounds of `node`'s children (`elementBounds`). */
+  treeBounds(node, base, m, stop, owner, touched, within) {
+    const stops = stop instanceof Map ? stop : null;
+    const veiled = node.classList?.contains("nsh-fx");
+    let bounds = null;
+    for (const child of node.children) {
+      if (!stops && child === stop) return { bounds, done: true };
+      if (node._kind === "image" && node._tint && node._src && (child === node._img || (child === node._ph && node._loaded))) continue;
+      if (child._shaderOutput && (child.parentElement === owner || (child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx")))) continue;
+      if (child.classList.contains("nsh-nav-shader")) continue;
+      if (veiled && !child.classList.contains("nsh-fx-out")) continue;
+      const stamp = this.stampOf(child, touched);
+      const cs = this.paintStyle(child, stamp);
+      if (!cs.shown) continue;
+      const t = cs.transform;
+      if (cs.opacity <= 0 || cs.hidden || t?.away) {
+        if (!stops && stop && child.contains?.(stop)) return { bounds, done: true };
+        continue;
+      }
+      let at = within;
+      const zoom = cs.zoom;
+      if ((t?.turns || zoom !== 1) && !at) {
+        const r = node.getBoundingClientRect();
+        at = contentOrigin(node, r.left - base.left, r.top - base.top);
+      }
+      let x, y, w, h;
+      if (at) {
+        [x, y, w, h] = layoutBox(child);
+        if (zoom === 1) {
+          x += at[0];
+          y += at[1];
+        }
+      } else {
+        const r = child.getBoundingClientRect();
+        x = r.left - base.left;
+        y = r.top - base.top;
+        w = r.width;
+        h = r.height;
+      }
+      const sub = this.elementBounds(child, cs, base, m, at, x, y, w, h, stop, owner, stamp, true);
+      bounds = unionBounds(bounds, sub.bounds);
+      if (sub.done) return { bounds, done: true };
+    }
+    return { bounds, done: false };
+  }
+
+  /**
+   * Backing-store pixel region `{ x, y, w, h, m, filter }` needed to paint
+   * and composite filtered `child` onto `cx`, bounded by its painted area
+   * and the scaled filter outset, intersected with `cx`'s active viewport
+   * while keeping any input halo needed across the viewport edge.
+   */
+  filterRegion(cx, child, cs, base, at, x, y, w, h, stop, owner, stamp) {
+    const cw = cx.canvas?._part?.width ?? cx.canvas?.width ?? 0;
+    const ch = cx.canvas?._part?.height ?? cx.canvas?.height ?? 0;
+    if (!(cw > 0 && ch > 0)) return null;
+    const rawM = cx.getTransform?.() ?? null;
+    if (!rawM || !Number.isFinite(rawM.a) || !Number.isFinite(rawM.d)) {
+      const dpr = globalThis.devicePixelRatio || 1;
+      return { x: 0, y: 0, w: cw, h: ch, m: null, filter: scaleFilter(cs.filter, dpr, dpr) };
+    }
+    const m = { a: rawM.a, b: rawM.b || 0, c: rawM.c || 0, d: rawM.d, e: rawM.e || 0, f: rawM.f || 0 };
+    const cm = stepMatrix(m, at, cs.zoom, x, y, cs.transform);
+    const sx = Math.hypot(cm.a, cm.b);
+    const sy = Math.hypot(cm.c, cm.d);
+    const scaled = scaleFilter(cs.filter, sx, sy);
+    const out = filterOutset(scaled);
+    if (!out) return { x: 0, y: 0, w: cw, h: ch, m, filter: scaled };
+    const { bounds } = this.elementBounds(child, cs, base, m, at, x, y, w, h, stop, owner, stamp, false);
+    if (!bounds) return { empty: true };
+    const bx0 = bounds[0] - 1, by0 = bounds[1] - 1, bx1 = bounds[2] + 1, by1 = bounds[3] + 1;
+    const [extL, extT, extR, extB] = out;
+    const dx0 = Math.max(0, Math.floor(bx0 - extL));
+    const dy0 = Math.max(0, Math.floor(by0 - extT));
+    const dx1 = Math.min(cw, Math.ceil(bx1 + extR));
+    const dy1 = Math.min(ch, Math.ceil(by1 + extB));
+    if (dx1 <= dx0 || dy1 <= dy0) return { empty: true };
+    // Keep input pixels just outside the viewport when a blur or drop-shadow reaches back in.
+    const sx0 = Math.max(bx0, dx0 - extR);
+    const sy0 = Math.max(by0, dy0 - extB);
+    const sx1 = Math.min(bx1, dx1 + extL);
+    const sy1 = Math.min(by1, dy1 + extT);
+    const rx0 = Math.floor(Math.min(dx0, sx0));
+    const ry0 = Math.floor(Math.min(dy0, sy0));
+    const rx1 = Math.ceil(Math.max(dx1, sx1));
+    const ry1 = Math.ceil(Math.max(dy1, sy1));
+    return { x: rx0, y: ry0, w: rx1 - rx0, h: ry1 - ry0, m, filter: scaled };
+  }
+
+  /**
+   * A scratch canvas sized to `region` for painting a CSS `filter` group at
+   * the current nesting depth (`_filterDepth`): pooled per depth so nested
+   * filtered views never clobber an outer group, and kept in main memory
+   * (`letterCanvas`) for steady pictures (`settleLetters`). Shrinks after a
+   * second of smaller demand (`fitSharedCanvas` pattern).
+   */
+  filterCanvas(cx, region) {
+    const { w: rw, h: rh } = region;
+    if (!(rw > 0 && rh > 0)) return null;
+    const steady = Boolean(cx.canvas?._steady);
+    const depth = this._filterDepth || 0;
+    const pool = (this[steady ? "_steadyFilterCanvases" : "_filterCanvases"] ??= []);
+    let c = pool[depth];
+    let fcx = c?.getContext?.("2d");
+    if (!fcx) {
+      const next = steady ? letterCanvas() : globalThis.document?.createElement?.("canvas");
+      fcx = next?.getContext?.("2d");
+      if (!fcx) return null;
+      pool[depth] = c = next;
+    }
+    const clearW = Math.min(c.width, rw + 2);
+    const clearH = Math.min(c.height, rh + 2);
+    if (c.width < rw || c.height < rh) {
+      c.width = Math.max(c.width || 0, rw);
+      c.height = Math.max(c.height || 0, rh);
+      c._smaller = null;
+    } else if (c.width * c.height <= 4 * rw * rh) {
+      c._smaller = null;
+      fcx.setTransform(1, 0, 0, 1, 0, 0);
+      fcx.clearRect(0, 0, clearW, clearH);
+    } else {
+      const now = performance.now();
+      const smaller = (c._smaller ??= { since: now, w: 0, h: 0 });
+      smaller.w = Math.max(smaller.w, rw);
+      smaller.h = Math.max(smaller.h, rh);
+      if (now - smaller.since >= 1000) {
+        c.width = smaller.w;
+        c.height = smaller.h;
+        c._smaller = null;
+      } else {
+        fcx.setTransform(1, 0, 0, 1, 0, 0);
+        fcx.clearRect(0, 0, clearW, clearH);
+      }
+    }
+    if (steady) {
+      fcx.direction = "ltr";
+      fcx.lang = "";
+    }
+    c._steady = steady;
+    c._letters = cx.canvas._letters;
+    c._part = { width: rw, height: rh };
+    return { canvas: c, cx: fcx, x: region.x, y: region.y, w: rw, h: rh, m: region.m, filter: region.filter };
+  }
+
+  /**
    * Paints `node`'s children into `cx`, in points from `base`'s top-left:
    * backgrounds, rounded corners, borders, outlines, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
-   * their opacities and transforms (perspective as it is at the
+   * their opacities, filters and transforms (perspective as it is at the
    * transform's origin). Stops at `stop` (returns true); skips `owner`'s own
    * shader canvas. Gradients and shadows are left out. Boxes are the
    * window's rectangles where nothing is transformed; from a rotated,
@@ -7950,100 +8431,149 @@ class Player {
         h = r.height;
       }
       const radii = cs.radii.map((v) => Math.min(v, w / 2, h / 2));
+      const filter = cs.filter && "filter" in cx ? cs.filter : null;
+      const region = filter ? this.filterRegion(cx, child, cs, base, at, x, y, w, h, stop, owner, stamp) : null;
+      if (region?.empty) {
+        if (stops) {
+          for (const [el, snap] of stops) {
+            if (child.contains(el)) {
+              snap();
+              stops.delete(el);
+            }
+          }
+          if (stops.size === 0) return true;
+        } else if (stop && child.contains(stop)) return true;
+        continue;
+      }
+      const scratch = region ? this.filterCanvas(cx, region) : null;
+      const dst = scratch ? scratch.cx : cx;
       const shape = () => {
-        cx.beginPath();
-        cx.roundRect(x, y, w, h, radii);
+        dst.beginPath();
+        dst.roundRect(x, y, w, h, radii);
       };
-      cx.save();
-      if (zoom !== 1) {
-        cx.translate(at[0], at[1]);
-        cx.scale(zoom, zoom);
-      }
-      if (at && t) {
-        cx.translate(x + t.x, y + t.y);
-        cx.transform(...t.matrix);
-        cx.translate(-x - t.x, -y - t.y);
-      }
-      cx.globalAlpha = alpha;
-      // `applyTint` puts `background-color` on the view to feed its CSS mask.
-      const tinted = child._kind === "image" && Boolean(child._tint && child._src);
-      if (cs.background && !tinted) {
-        cx.fillStyle = cs.background;
-        shape();
-        cx.fill();
-      }
-      if (cs.border) {
-        const [bw, color] = cs.border;
-        cx.strokeStyle = color;
-        cx.lineWidth = bw;
-        cx.beginPath();
-        cx.roundRect(x + bw / 2, y + bw / 2, Math.max(0, w - bw), Math.max(0, h - bw), radii.map((v) => Math.max(0, v - bw / 2)));
-        cx.stroke();
-      } else if (cs.borders) {
-        const [top, right, bottom, left] = cs.borders;
-        const strokeSide = (entry, x1, y1, x2, y2) => {
-          cx.strokeStyle = entry[1];
-          cx.lineWidth = entry[0];
-          cx.beginPath();
-          cx.moveTo(x1, y1);
-          cx.lineTo(x2, y2);
-          cx.stroke();
-        };
-        if (top) strokeSide(top, x, y + top[0] / 2, x + w, y + top[0] / 2);
-        if (right) strokeSide(right, x + w - right[0] / 2, y, x + w - right[0] / 2, y + h);
-        if (bottom) strokeSide(bottom, x, y + h - bottom[0] / 2, x + w, y + h - bottom[0] / 2);
-        if (left) strokeSide(left, x + left[0] / 2, y, x + left[0] / 2, y + h);
-      }
-      if (cs.outline) {
-        const [ow, color, offset] = cs.outline;
-        const delta = offset + ow / 2;
-        cx.strokeStyle = color;
-        cx.lineWidth = ow;
-        cx.beginPath();
-        cx.roundRect(
-          x - delta,
-          y - delta,
-          Math.max(0, w + 2 * delta),
-          Math.max(0, h + 2 * delta),
-          radii.map((v) => (v > 0 ? Math.max(0, v + delta) : 0)),
-        );
-        cx.stroke();
-      }
-      if (child.tagName === "IMG") {
-        if (child.complete && child.naturalWidth && this.paintable(child)) this.paintImage(cx, child, cs, x, y, w, h, radii);
-      } else if (tinted) {
-        this.paintTintedImage(cx, child, x, y, w, h, radii);
-      } else if (child.tagName === "CANVAS") {
-        const letters = node._canvas === child && node._letters && cx.canvas._letters !== undefined && reaches(cx, x, y, w, h);
-        if (letters) cx.canvas._letters = true;
-        // Its drawing once more, for this picture alone: the page's own
-        // canvas stays on the GPU, where it is redrawn fast.
-        const drawn = letters && cx.canvas._steady ? this.steadyDrawing(node) : child;
-        // One a cross-origin image tainted (`draw`) would taint the
-        // picture, which WebGL then refuses to upload.
-        if (drawn.width && drawn.height && !drawn._tainted) {
-          // A fill's canvas inherits its view's rounded corners.
-          cx.save();
+      dst.save();
+      if (scratch) this._filterDepth = (this._filterDepth || 0) + 1;
+      let done = false;
+      try {
+        if (scratch) {
+          if (scratch.canvas.width > scratch.w || scratch.canvas.height > scratch.h) {
+            dst.setTransform(1, 0, 0, 1, 0, 0);
+            dst.beginPath();
+            dst.rect(0, 0, scratch.w, scratch.h);
+            dst.clip();
+          }
+          if (scratch.m) {
+            dst.setTransform(scratch.m.a, scratch.m.b, scratch.m.c, scratch.m.d, scratch.m.e - scratch.x, scratch.m.f - scratch.y);
+          } else {
+            dst.setTransform(1, 0, 0, 1, -scratch.x, -scratch.y);
+          }
+        }
+        if (zoom !== 1) {
+          dst.translate(at[0], at[1]);
+          dst.scale(zoom, zoom);
+        }
+        if (at && t) {
+          dst.translate(x + t.x, y + t.y);
+          dst.transform(...t.matrix);
+          dst.translate(-x - t.x, -y - t.y);
+        }
+        const groupAlpha = scratch ? 1 : alpha;
+        dst.globalAlpha = groupAlpha;
+        // `applyTint` puts `background-color` on the view to feed its CSS mask.
+        const tinted = child._kind === "image" && Boolean(child._tint && child._src);
+        if (cs.background && !tinted) {
+          dst.fillStyle = cs.background;
           shape();
-          cx.clip();
-          cx.drawImage(drawn, x, y, w, h);
-          cx.restore();
+          dst.fill();
         }
-        if (drawn !== child) freeCanvas(drawn);
-      } else if (child.classList.contains("nsh-run")) {
-        // A run that only carries an attachment's copy text has no letters to paint.
-        if (child.textContent) {
-          if (cx.canvas._letters === false) cx.canvas._letters = reaches(cx, x, y, w, h);
-          this.paintRun(cx, child, cs, x, y, w);
+        if (cs.border) {
+          const [bw, color] = cs.border;
+          dst.strokeStyle = color;
+          dst.lineWidth = bw;
+          dst.beginPath();
+          dst.roundRect(x + bw / 2, y + bw / 2, Math.max(0, w - bw), Math.max(0, h - bw), radii.map((v) => Math.max(0, v - bw / 2)));
+          dst.stroke();
+        } else if (cs.borders) {
+          const [top, right, bottom, left] = cs.borders;
+          const strokeSide = (entry, x1, y1, x2, y2) => {
+            dst.strokeStyle = entry[1];
+            dst.lineWidth = entry[0];
+            dst.beginPath();
+            dst.moveTo(x1, y1);
+            dst.lineTo(x2, y2);
+            dst.stroke();
+          };
+          if (top) strokeSide(top, x, y + top[0] / 2, x + w, y + top[0] / 2);
+          if (right) strokeSide(right, x + w - right[0] / 2, y, x + w - right[0] / 2, y + h);
+          if (bottom) strokeSide(bottom, x, y + h - bottom[0] / 2, x + w, y + h - bottom[0] / 2);
+          if (left) strokeSide(left, x + left[0] / 2, y, x + left[0] / 2, y + h);
         }
+        if (cs.outline) {
+          const [ow, color, offset] = cs.outline;
+          const delta = offset + ow / 2;
+          dst.strokeStyle = color;
+          dst.lineWidth = ow;
+          dst.beginPath();
+          dst.roundRect(
+            x - delta,
+            y - delta,
+            Math.max(0, w + 2 * delta),
+            Math.max(0, h + 2 * delta),
+            radii.map((v) => (v > 0 ? Math.max(0, v + delta) : 0)),
+          );
+          dst.stroke();
+        }
+        if (child.tagName === "IMG") {
+          if (child.complete && child.naturalWidth && this.paintable(child)) this.paintImage(dst, child, cs, x, y, w, h, radii);
+        } else if (tinted) {
+          this.paintTintedImage(dst, child, x, y, w, h, radii);
+        } else if (child.tagName === "CANVAS") {
+          const letters = node._canvas === child && node._letters && dst.canvas?._letters !== undefined && reaches(dst, x, y, w, h);
+          if (letters) dst.canvas._letters = true;
+          // Its drawing once more, for this picture alone: the page's own
+          // canvas stays on the GPU, where it is redrawn fast.
+          const drawn = letters && dst.canvas._steady ? this.steadyDrawing(node) : child;
+          // One a cross-origin image tainted (`draw`) would taint the
+          // picture, which WebGL then refuses to upload.
+          if (drawn.width && drawn.height && !drawn._tainted) {
+            // A fill's canvas inherits its view's rounded corners.
+            dst.save();
+            shape();
+            dst.clip();
+            dst.drawImage(drawn, x, y, w, h);
+            dst.restore();
+          }
+          if (drawn !== child) freeCanvas(drawn);
+        } else if (child.classList.contains("nsh-run")) {
+          // A run that only carries an attachment's copy text has no letters to paint.
+          if (child.textContent) {
+            if (dst.canvas?._letters === false) dst.canvas._letters = reaches(dst, x, y, w, h);
+            this.paintRun(dst, child, cs, x, y, w);
+          }
+        }
+        // A view that clips its content (a scroll view among them) clips it here too.
+        if (cs.clips) {
+          shape();
+          dst.clip();
+        }
+        done = this.paintTree(dst, child, base, groupAlpha, stop, owner, stamp, at && contentOrigin(child, x, y));
+      } finally {
+        if (scratch) this._filterDepth -= 1;
+        dst.restore();
       }
-      // A view that clips its content (a scroll view among them) clips it here too.
-      if (cs.clips) {
-        shape();
+      if (scratch) {
+        if (scratch.canvas._letters && cx.canvas) cx.canvas._letters = true;
+        cx.save();
+        cx.setTransform(1, 0, 0, 1, 0, 0);
+        // Clip to the bounded region so Blink/Skia sizes its internal filter layer to the view instead of the full canvas.
+        cx.beginPath();
+        cx.rect(scratch.x, scratch.y, scratch.w, scratch.h);
         cx.clip();
+        cx.globalAlpha = alpha;
+        cx.filter = scratch.filter;
+        cx.drawImage(scratch.canvas, 0, 0, scratch.w, scratch.h, scratch.x, scratch.y, scratch.w, scratch.h);
+        cx.restore();
       }
-      const done = this.paintTree(cx, child, base, alpha, stop, owner, stamp, at && contentOrigin(child, x, y));
-      cx.restore();
       if (done) return true;
     }
     return false;
@@ -10519,12 +11049,12 @@ class Player {
     } else field.removeAttribute("enterkeyhint");
     field.readOnly = !config.editable;
     // A password shown as plain text (a password field that is not secure)
-    // is never capitalized or checked (the closest the browser has to
+    // is never capitalized or autocorrected (the closest the browser has to
     // Android's visible password keyboard).
     const password = !config.secure && (config.autoComplete === "current-password" || config.autoComplete === "new-password");
     const correct = config.autoCorrect && !password;
     field.autocapitalize = password || config.autoCapitalize === "none" ? "off" : config.autoCapitalize;
-    field.spellcheck = correct;
+    field.spellcheck = config.spellCheck;
     // `spellcheck` alone only stops suggestions: Chrome on Android still asks
     // the keyboard to autocorrect unless this attribute is off.
     field.setAttribute("autocorrect", correct ? "on" : "off");
@@ -11011,6 +11541,7 @@ class Player {
       restoreTransform(below);
     }
     stack._top = below ?? null;
+    this.wheelGone(screen);
     screen._popping = true;
     // The screen goes, then the app is told (and removes it); an address
     // the browser's back moved waits for the app's answer (`settlePop`).
@@ -12332,6 +12863,7 @@ class Player {
     if (el._leaving) return;
     this.endNavShader(this.root);
     this.endPresentation(el);
+    this.wheelGone(el);
     el._leaving = true;
     const motion = this.modalMotion(el);
     // Through its `transitionShader`: pictured as it shows, then gone under it at once.
@@ -12658,25 +13190,49 @@ class Player {
    */
   op_web([, id, url, html, base, before, after, scroll, js]) {
     const el = this.view(id);
-    const frame = el?._frameEl;
+    let frame = el?._frameEl;
     if (!frame) return;
     const key = JSON.stringify([url, html, base, before, after, scroll, js]);
     if (el._web === key) return;
     el._web = key;
+    this.webLoading(el);
+    // Chrome drops a source given just as the frame's first page is put in
+    // it: that page stays, and no `load` comes for the new one. Until one
+    // has loaded, a new source gets a frame of its own over the last one,
+    // which goes as the new page replaces its frame's empty document.
+    if (el._webOpening && el.isConnected) {
+      const focused = document.activeElement === frame;
+      this.dropOldFrame(el);
+      el._oldFrame = frame;
+      const next = this.webFrame(el);
+      frame.after(next);
+      next.contentWindow?.addEventListener("pagehide", () => {
+        if (next === el._frameEl) this.dropOldFrame(el);
+      });
+      if (focused) next.focus({ preventScroll: true });
+      if (this.pressFocus === frame) this.pressFocus = next;
+      frame = next;
+    }
+    if (html != null || url) el._webOpening ??= true;
+    else this.dropOldFrame(el);
     el._port?.close();
     el._port = null;
-    el._token = html != null && js ? Math.random().toString(36).slice(2) : null;
+    el._token = html != null && js ? crypto.getRandomValues(new Uint32Array(4)).join("-") : null;
     const sandbox = ["allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-downloads"];
     if (js) sandbox.push("allow-scripts");
-    let same = false;
+    // A relative URL is the site's (`linkHref`), which no `<base href>`
+    // names when the page gives it to the player.
+    const address = url && this.siteBase ? this.linkHref(url) : url;
     if (html == null && url) {
+      // Web pages of other sites keep their own origin (their storage works).
+      // One of the player's own must not reach it, nor one that would take
+      // the player's origin for its own (`about:blank`).
       try {
-        same = new URL(url, location.href).origin === location.origin;
+        const { protocol, origin } = new URL(address, this.addressBase());
+        if (/^https?:$/.test(protocol) && origin !== location.origin) sandbox.push("allow-same-origin");
       } catch {
         // Not a URL the frame can load anyway.
       }
-      // Pages of other sites keep their own origin (their storage works); one of the player's own must not reach it.
-      if (!same) sandbox.push("allow-same-origin");
     }
     frame.setAttribute("sandbox", sandbox.join(" "));
     if (html != null) {
@@ -12706,13 +13262,40 @@ class Player {
       frame.removeAttribute("srcdoc");
       if (scroll) frame.removeAttribute("scrolling");
       else frame.setAttribute("scrolling", "no");
-      // A relative URL is the site's (`linkHref`), which no `<base href>`
-      // names when the page gives it to the player.
-      if (url) frame.src = this.siteBase ? this.linkHref(url) : url;
+      if (url) frame.src = address;
       else frame.removeAttribute("src");
     }
     // After the batch: its events may come after its props.
     if (html != null || url) queueMicrotask(() => this.webNavigation(el, "onLoadStart", true));
+  }
+
+  /** A new, empty frame for web view `el`, its `_frameEl` from now on. */
+  webFrame(el) {
+    const frame = document.createElement("iframe");
+    frame.className = "nsh-fill";
+    // A browser keeps both from a frame unless the page around it gives
+    // them. Either still needs the user's press in the page, and reading
+    // the clipboard stays refused. `*`: a site that redirects to another
+    // origin, or links to one, keeps the right.
+    frame.allowFullscreen = true;
+    frame.allow = "clipboard-write *";
+    frame.addEventListener("load", () => {
+      if (frame === el._frameEl) this.webLoaded(el);
+    });
+    return (el._frameEl = frame);
+  }
+
+  /** Takes the frame a new one replaced (`op_web`) out of web view `el`. */
+  dropOldFrame(el) {
+    el._oldFrame?.remove();
+    el._oldFrame = null;
+  }
+
+  /** Web view `el` starts to load a page, which takes over the keyboard
+   * from the one there (`webLoaded`). */
+  webLoading(el) {
+    el._webShown = false;
+    if (globalThis.document?.activeElement === el._frameEl) el._focusPage = true;
   }
 
   webNavigation(el, name, loading) {
@@ -12724,14 +13307,37 @@ class Player {
   webLoaded(el) {
     const frame = el._frameEl;
     if (!frame.getAttribute("src") && !frame.hasAttribute("srcdoc")) return;
+    el._webOpening = false;
+    this.dropOldFrame(el);
+    // The frame took the focus before this page was in it, which never
+    // heard of it: typing would reach neither the page nor the app.
+    if (el._focusPage) {
+      el._focusPage = false;
+      if (document.activeElement === frame) {
+        frame.blur();
+        frame.focus({ preventScroll: true });
+      }
+    }
+    el._webShown = true;
     if (el._token) {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = (e) => {
-        if (el._events.has("onMessage")) this.event(el._id, "onMessage", { data: String(e.data) });
+      // The frame may show another site's page by now (a link of the HTML),
+      // which gets a port as well. Only the HTML's bridge knows the token:
+      // until the token comes back, the port's messages are not the app's
+      // and what the app sends waits here.
+      const token = el._token;
+      const { port1: port, port2 } = new MessageChannel();
+      const waiting = { held: [], postMessage(data) { this.held.push(data); }, close() { port.close(); } };
+      port.onmessage = (e) => {
+        if (el._port !== waiting || e.data !== token) return;
+        port.onmessage = (e) => {
+          if (el._events.has("onMessage")) this.event(el._id, "onMessage", { data: String(e.data) });
+        };
+        el._port = port;
+        for (const data of waiting.held) port.postMessage(data);
       };
       el._port?.close();
-      el._port = channel.port1;
-      frame.contentWindow?.postMessage(el._token, "*", [channel.port2]);
+      el._port = waiting;
+      frame.contentWindow?.postMessage("nsh:web", "*", [port2]);
     }
     this.webNavigation(el, "onLoad", false);
   }
@@ -12986,6 +13592,7 @@ class Player {
       case "reload": {
         const frame = el?._frameEl;
         if (!frame) break;
+        this.webLoading(el);
         // The frame is another origin: it is loaded again rather than told to.
         if (frame.hasAttribute("srcdoc")) frame.srcdoc = frame.srcdoc;
         else if (frame.getAttribute("src")) frame.src = frame.getAttribute("src");
@@ -14222,12 +14829,19 @@ class Player {
     };
     // The browser's WebSocket has no flow control: while the app's unread
     // messages fill their queue (`websocket_pause`), the socket's events
-    // wait here, in order, outside the engine's memory.
-    const hold = { paused: false, events: [], report };
+    // wait here, in order, outside the engine's memory. A peer that sends
+    // more than `WEBSOCKET_HELD` meanwhile is closed: the app reads what came
+    // before, then the error.
+    const hold = { paused: false, events: [], first: 0, size: 0, report };
     socket.nshHold = hold;
     const deliver = (...event) => {
-      if (hold.paused || hold.events.length) hold.events.push(event);
-      else report(...event);
+      if (!hold.paused && !hold.events.length) return report(...event);
+      hold.size += heldSize(event);
+      if (hold.size <= WEBSOCKET_HELD) return hold.events.push(event);
+      const message = "WebSocket closed: too many messages wait unread";
+      hold.events.push([3, message], [4, message, 1008]);
+      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+      socket.close();
     };
     socket.onopen = () => deliver(0, socket.protocol);
     socket.onmessage = (event) => deliver(typeof event.data === "string" ? 1 : 2,
@@ -14247,7 +14861,15 @@ class Player {
     // task of their own, one at a time, until it pauses the socket again.
     setTimeout(() => {
       while (!hold.paused && hold.events.length && this.websockets.get(id) === socket) {
-        hold.report(...hold.events.shift());
+        const event = hold.events[hold.first];
+        hold.events[hold.first++] = undefined;
+        // Many at once: one taken from the front of a long list moves the rest.
+        if (hold.first * 2 >= hold.events.length) {
+          hold.events.splice(0, hold.first);
+          hold.first = 0;
+        }
+        hold.size -= heldSize(event);
+        hold.report(...event);
       }
     });
   }
@@ -14881,7 +15503,7 @@ class Player {
     const releaseChain = this.ancestors(releaseView);
     const startIdx = releaseChain.findIndex((el) => this.isLiveAuxView(el) && entry.chain.includes(el));
     if (startIdx < 0) return;
-    const modifiers = { control: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey, platform: !!e.metaKey };
+    const modifiers = modifierKeys(e);
     const [pageX, pageY] = this.point(e);
     for (let i = startIdx; i < releaseChain.length; i++) {
       const el = releaseChain[i];
@@ -16281,30 +16903,29 @@ class Player {
    * `onWheel` of the nearest view around `e`'s target that listens; true
    * when it takes the wheel: no scroll view is nearer, nor is it one
    * (`input::wheel_listener`). One scroll stays where it went
-   * (`input::WheelLatch`): a view that took it keeps it while it keeps
-   * coming (events 200 ms apart, whichever way it turns, as `wheelLock`
-   * keeps a scroll view's), and a scroll going on in a scroll view
-   * (`wheelLock`) is only observed. Deltas are lines for
+   * (`input::WheelLatch`): the view that heard it first hears it while it
+   * keeps coming (events 200 ms apart, whichever way it turns, as
+   * `wheelLock` keeps a scroll view's), one that observes it while a scroll
+   * view scrolls by it (`wheelLock`), which is never taken. Deltas are lines for
    * `DOM_DELTA_LINE`, points otherwise (a page is the viewport's height).
    */
   wheelEvent(e) {
     if (!this.wheelTracked?.size) return false;
     const now = performance.now();
-    const held = this.wheelTaker;
-    let el = null;
-    let takes = false;
-    if (held && now - held.t < 200
-      && held.el.isConnected && held.el._events?.has("onWheel")) {
-      el = held.el;
-      takes = true;
-    } else {
-      [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
+    const lock = this.wheelLock;
+    const scrolling = !!lock && now - lock.t <= 200 && lock.el.isConnected;
+    let heard = this.wheelHeard;
+    if (heard && (now - heard.t >= 200 || !heard.el.isConnected || !heard.el._events?.has("onWheel")
+      || (!heard.takes && !scrolling))) heard = null;
+    if (!heard) {
+      let [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
       if (takes && !e.ctrlKey) takes = this.wheelAlong(el, e);
-      const lock = this.wheelLock;
-      if (takes && lock && now - lock.t <= 200 && lock.el.isConnected) takes = false;
+      if (el) heard = { el, takes: takes && !scrolling };
     }
-    this.wheelTaker = takes ? { el, t: now } : null;
-    if (!el) return false;
+    this.wheelHeard = heard;
+    if (!heard) return false;
+    heard.t = now;
+    const { el, takes } = heard;
     const r = el.getBoundingClientRect();
     const z = this.cssZoom(el);
     const [pageX, pageY] = this.point(e);
@@ -16317,6 +16938,12 @@ class Player {
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
     });
     return takes;
+  }
+
+  /** `el` starts to animate out: a listener in it hears no more of the
+   * scroll it has (`wheelEvent`). */
+  wheelGone(el) {
+    if (this.wheelHeard && el.contains(this.wheelHeard.el)) this.wheelHeard = null;
   }
 
   /** Whether listener `el` takes wheel `e` along its axis
@@ -16658,8 +17285,8 @@ class Player {
   }
 
   /**
-   * Files and web links dragged in (`onFileDragEnter`, `onFileDragLeave`,
-   * `onFileDrop`): the nearest view up from the one under the pointer that
+   * Files and web links dragged in (`onFileDragEnter`, `onFileDragOver`,
+   * `onFileDragLeave`, `onFileDrop`): the nearest view up from the one under the pointer that
    * listens takes the drag. Only there is the browser's default (opening
    * the file or link) cancelled; elsewhere the page behaves as without NSH.
    * Only `Files` and `text/uri-list` drags count; plain text drags are left
@@ -16677,11 +17304,15 @@ class Player {
     };
     let current = null;
     let leaveTimer = 0;
+    // What `current` last heard of where the drag is: browsers repeat
+    // `dragover` while it rests.
+    let over = "";
     const leave = () => {
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       const old = current;
       current = null;
+      over = "";
       if (old?._events.has("onFileDragLeave")) this.event(old._id, "onFileDragLeave");
     };
     const track = (e) => {
@@ -16701,6 +17332,14 @@ class Player {
       if (el?._events.has("onFileDrop")) {
         e.preventDefault();
         e.dataTransfer.dropEffect = "copy";
+        if (el._events.has("onFileDragOver")) {
+          const payload = this.mouseEvent(el, e, true);
+          const now = JSON.stringify(payload);
+          if (now !== over) {
+            over = now;
+            this.event(el._id, "onFileDragOver", payload);
+          }
+        }
       }
     };
     root.addEventListener("dragenter", track);
@@ -16719,9 +17358,11 @@ class Player {
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       current = null;
+      over = "";
       if (target && (target !== el || !el?._events.has("onFileDrop")) && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
       if (!el?._events.has("onFileDrop")) return;
       e.preventDefault();
+      const modifiers = modifierKeys(e);
       if (!hasFiles(e)) {
         // Hover acceptance of `text/uri-list` is provisional because browsers
         // hide drag data until drop; if no acceptable link survives Rust's
@@ -16736,7 +17377,7 @@ class Player {
           return;
         }
         const [x, y] = this.point(e);
-        this.fileDrop(el, 1, entered ? { mimeTypes: [], x, y, files: [], links, entered: true } : { mimeTypes: [], x, y, files: [], links }, []);
+        this.fileDrop(el, 1, entered ? { mimeTypes: [], x, y, modifiers, files: [], links, entered: true } : { mimeTypes: [], x, y, modifiers, files: [], links }, []);
         return;
       }
       // The items are only readable in this handler: keep the `File`s now.
@@ -16773,7 +17414,7 @@ class Player {
           if (b) parts.push(b);
         });
         buffers.length = 0;
-        this.fileDrop(el, 1, { mimeTypes, x, y, files: meta }, parts);
+        this.fileDrop(el, 1, { mimeTypes, x, y, modifiers, files: meta }, parts);
       });
     });
   }

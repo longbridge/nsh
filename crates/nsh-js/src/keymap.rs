@@ -36,6 +36,9 @@ struct Binding {
     options: Options,
     /// The window it fires in (`None`: every window).
     window: Option<NodeId>,
+    /// The implicit first window a `forFocus` binding was made in while it
+    /// rendered: [`Self::window`] once it opens ([`first_window_opened`]).
+    first_window: Option<NodeId>,
     handler: V,
 }
 
@@ -313,6 +316,9 @@ native! {
             // whose keys are not that focus' own.
             (None, _) => crate::window::focus_window(cx, keymap(cx).event_view.get()),
         };
+        let first_window = (options.for_focus && options.scope.is_none() && window.is_none())
+            .then(|| crate::window::rendering_first_window(cx))
+            .flatten();
         let (os, apple) = (os(cx), apple(cx));
         // Every binding is checked before any is made.
         let mut parsed = Vec::with_capacity(pairs.len());
@@ -345,6 +351,7 @@ native! {
                 keystroke,
                 options,
                 window,
+                first_window,
                 handler,
             },
         ));
@@ -360,6 +367,21 @@ native! {
         })?;
         undo_with_owner(cx, &unbind);
         Ok(unbind)
+    }
+}
+
+/// The implicit first window `id` opened: the `forFocus` bindings made in it
+/// while it rendered are its own.
+pub(crate) fn first_window_opened(cx: Ctx, id: NodeId) {
+    let mut moved = false;
+    for binding in keymap(cx).bindings.borrow_mut().iter_mut() {
+        if binding.first_window == Some(id) {
+            binding.window = binding.first_window.take();
+            moved = true;
+        }
+    }
+    if moved && let Err(js::Throw) = send(cx) {
+        js::report_exception(cx);
     }
 }
 

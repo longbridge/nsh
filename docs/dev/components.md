@@ -150,8 +150,9 @@ when what it read changes, and the core applies only what that one binding produ
 nothing is diffed. Releasing the host disposes the owner: its bindings, effects, tasks, timers, back listeners and
 child components go with it. What leaves goes as one `Delete` per view the core made, as a plain element's does
 (every platform takes a deleted view out of its parent), with no `Remove` before it, also for content that leaves
-another component's children; only JS's children placed in a component are removed and kept. The design and its
-reasons: `reactive-components.md`.
+another component's children. JS's children placed in a component stay in its deleted view as well, so one that
+animates out shows them until it is gone (`Core::leave_released`): JS deletes them next, or inserts them elsewhere. The
+design and its reasons: `reactive-components.md`.
 
 - **Names come from the type**: `Registry::register::<Chip>()` registers it under `std::any::type_name`
   (`my_app::chip::Chip` in the crate `nsh init my-app --template rust` makes: the key the JS face sets as the host's
@@ -854,7 +855,7 @@ element: at the view's first mount, before the host's native view is sent, the c
 region goes in the host view. Besides the component's own props, JS sets a view's props on the host
 (`nsh_core::element::HOST_PROPS`, declared as `ComponentHostProps`): classes, styles, `testID`, its
 accessibility, `tooltip`, `focusable`,
-`onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragLeave`, `onFileDrop`), the mouse over it
+`onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragOver`, `onFileDragLeave`, `onFileDrop`), the mouse over it
 (`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseUp`), `onContextMenu`, the keyboard focus coming in and
 leaving (`onFocusIn`, `onFocusOut`) and the actions assistive
 technologies perform (`onAccessibilityAction`), so a component is a drop
@@ -925,7 +926,8 @@ bound props, the bound parts of its style, a list's bound layout) are taken off 
 applied as they are, and each bound part becomes a render effect of the graph whose runs queue a `Patch` with the new
 value (`Text`, `Attrs`, `Style`, `Layout`, `Nested`, a list's `Rows`). The core keeps what it applied last per node
 (`BoundNode`) and applies a patch against it with the field diffs of host props and styles, so a change sends only
-what changed.
+what changed. That record is the only one of a bound node's props: its `Expanded` keeps the refs alone, as no patch
+reaches it and it would hold the first values (an image's pixels) for as long as the node is shown.
 
 - **Patches are taken at the start of each commit round**, with the events views emitted, until none are left:
   writes in one event, task or JS turn coalesce into one run of each binding (the graph's batch), and their changes
@@ -1399,7 +1401,9 @@ open on the desktops, each edit reported, until the selected day is pressed agai
 while in a sheet (touch screens, the `sheet` the content is made for) a tap on a day picks it at its time and closes,
 as a single date does: a touch has no double click (`api-naming.md`). Each pick is reported before its `"select"`,
 so an app that controls `open` and does not follow a `"select"` keeps the popup open and closes it itself (a pending
-value committed from its `footer`). The app's `header` and `footer` slots are the popup's first and last children,
+value committed from its `footer`). A draft time follows the current value through a `linked_signal`. Restoring
+the committed value on Cancel restores its time too, including for the trigger's accessibility value.
+The app's `header` and `footer` slots are the popup's first and last children,
 around the content, so their Tab stops come before and after the calendar's. The trigger's keys are bound while it has the
 focus: Return opens and closes (`gpui-base`'s `Confirm`), Delete and Backspace clear while it is closed. The value
 crosses to JS in the HTML inputs' forms (`date`, `datetime-local`), at the precision of `timePrecision`

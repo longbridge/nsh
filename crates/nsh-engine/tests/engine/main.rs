@@ -60,6 +60,8 @@ mod platform;
 mod plot;
 mod process;
 mod pump_bench;
+#[cfg(feature = "updater")]
+mod relaunch;
 mod resizable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod rich_editor_paste;
@@ -81,6 +83,7 @@ mod rust_touch;
 mod shader;
 mod share_text;
 mod shutdown;
+mod sounds;
 mod split;
 mod split_view;
 mod storage;

@@ -43,8 +43,10 @@ on:
       - "tests/compat/rust/generic-maps/**"
       - "tests/compat/rust/tagged-enum/**"
       - "tests/web/by-name/**"
+      - "tests/web/random/**"
       - "tests/web/set-shader/**"
       - "tests/web/tree/**"
+      - "tests/web/web-view-hosts/**"
       - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -116,8 +118,9 @@ jobs:
         run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - name: Setup Rust
         if: runner.environment == 'github-hosted'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
       # The self-hosted runners are shared: install the toolchain without
       # making it the machine's default (RUSTUP_TOOLCHAIN picks it).
@@ -187,8 +190,9 @@ jobs:
       # whose native entry (`cargo run`) uses GTK 4 on Linux.
       - name: Install clang, LLVM, GTK 4, WebKitGTK and GStreamer
         run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown, wasm32-wasip1
       # The script of the page `nsh package --target web` writes.
       - name: Test the packaged page's script
@@ -224,6 +228,8 @@ jobs:
         run: cargo build -p nsh-cli --locked
       - name: Test Tree row disposal in Chrome
         run: ./target/debug/nsh test tests/web/tree --target web
+      - name: Test random bytes in an app's Rust crate in Chrome
+        run: ./target/debug/nsh test tests/web/random --target web
       - name: Publish the Rust gallery for the web
         run: |
           # nsh.json "root": a Rust app, mounted with no QuickJS.
@@ -255,6 +261,11 @@ jobs:
           ./target/debug/nsh package tests/web/set-shader --target web -o target/set-shader-web
           CHROME=google-chrome NSH_SET_SHADER_SITE="target/set-shader-web/Set Shader Web" \
             node --test crates/nsh-platform-web/web/set-shader-browser.test.mjs
+      - name: Publish an app whose web views stay on the hosts nsh.json lists
+        run: |
+          ./target/debug/nsh package tests/web/web-view-hosts --target web -o target/web-view-hosts-web
+          CHROME=google-chrome NSH_WEB_VIEW_HOSTS_SITE="target/web-view-hosts-web/Web View Hosts" \
+            node --test crates/nsh-platform-web/web/web-view-hosts-browser.test.mjs
       - name: Test the Rust app and check that it builds no JS engine, bundler or WebKitGTK
         run: |
           # `nsh` describes the app's crates with the generated `describe`
@@ -359,6 +370,8 @@ jobs:
           ./target/debug/nsh test crates/nsh-platform-web/tests/selection --target web
           # One Escape in a dialog's field closes the dialog.
           ./target/debug/nsh test crates/nsh-platform-web/tests/dialog-escape --target web
+          # focus() on a web view gives its page the keyboard.
+          ./target/debug/nsh test crates/nsh-platform-web/tests/web-focus --target web
           ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-viewport --target web
           # A shader transition reads the clock as it mounts.
           ./target/debug/nsh test crates/nsh-platform-web/tests/shader-transition --target web

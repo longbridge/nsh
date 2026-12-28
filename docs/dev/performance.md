@@ -4,6 +4,20 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+RichEditor tables with a vertical merge (`nsh-base` `rich_editor/tables/map.rs`, 2026-12-26, Linux x86-64,
+Intel Xeon Platinum 8573C, release, against `9253387c7`). In `bench_table_map_rowspans` one cell spans the first
+two rows. The width pass now visits each cell once. Times are per `TableMap::compute`, ten maps per run, medians
+of seven alternating pairs on one core.
+
+| Rows × columns | Before | After |
+|---|---:|---:|
+| 256 × 8 | 7.16 ms | 294 µs |
+| 512 × 8 | 59.2 ms | 931 µs |
+| 1,024 × 8 | 363 ms | 1.86 ms |
+
+In a 256 × 4 table, inserting a character in the merged cell took 1,324 → 1,171 ms per commit
+(`nsh test --trace`, debug, medians of seven pairs). Both commits sent 2,070 mount items.
+
 Typeset a text shrunk to fit at fewer scales (`nsh-core` `core/text_measure.rs` `fitted`, 2026-12-26, against
 `84839165c`): `adjustsFontSizeToFit` found a scale by bisection, typesetting the text twice at each. It starts at the
 scale the text's size suggests now, on the same 128 steps, and tries the smallest as soon as an estimate does not fit,
@@ -2041,6 +2055,13 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   hardware layers take the slowest back frame's UI thread from 22–36 ms to 2–5 ms and missed frames from 23–32 to
   7–14 per page (p90 frame 35–58 → 14–32 ms). What remains is the RenderThread drawing both screens into their layers
   in the slide's first frames (14–29 ms). Pushes are unchanged (no push frame over 25 ms on the UI thread).
+- Android, a page's new texts on several threads (Pixel 10 Pro, Android 17, packaged release, arm64; pages mounted
+  outside a scroll view, from the signal's write to the end of its turn, median of 10 a run, both ways in one binary):
+  each of the four threads taking the next text when it is done with one, rather than a quarter each
+  (`AndroidTextEngine::prepare_batch`), takes 60 short texts from 12.9–15.3 to 11.2–12.1 ms, 600 from 56–62 to
+  51–55 ms, 20 rows of three texts from 19–22 to 15–18 ms and 100 rows from 76–83 to 72–75 ms (seven to eight runs
+  before, six after). The batch itself, against one thread: 600 short texts 61 → 33–37 ms, but 300 texts of which a
+  third wrap 43 → 42 ms: more threads do not make those faster, and that page is quickest (64–66 ms) with no batch.
 - Android, clipping to continuous corners (Pixel 10 Pro, Android 17, 120 Hz, packaged release; the gallery's index,
   whose banner of ~330 canvas dots and cards clip to continuous corners): a scrolled frame uploaded ~440 textures,
   one clip mask per draw inside those boxes, and took 7–8 ms of RenderThread; drawing their children clipped to

@@ -61,7 +61,10 @@ and one separator, so a big text with few changes lays out in time proportional 
 
 `patch.rs` reads the files of a unified diff: `git diff` and `git format-patch` (renames, copies, modes, new,
 deleted and binary files; text before the first file, a commit message, is skipped) and `diff -u`. Errors name the
-patch's line. A `DiffView` shows every file of the patch: its hunks' lines only (`FilePatch::texts`), so nothing
+patch's line. Identical paths in a `diff --git` header mean Git omitted the prefixes (`--no-prefix`), so an
+`a/` or `b/` in the path names a directory. For renames and copies the extended headers give the repository
+paths directly, with or without `--no-prefix`.
+A `DiffView` shows every file of the patch: its hunks' lines only (`FilePatch::texts`), so nothing
 collapses, each hunk under a separator of its header (the text after the second `@@`, a function's name), and the
 lines numbered as in the files (each side's `numbers`). Each file's path decides its language when `language` is not
 set (`language` is every file's). A patch's texts are excerpts, so reverting and accepting hunks act only on
@@ -81,6 +84,12 @@ only whitespace shows its header and lines with no change counted. Indexes stay 
   count across files, a file's being `firstHunk..firstHunk + hunks` (`DiffFile`); `DiffHunk.file` is its file's index
   and its lines count in that file's texts. `stats()` and `onStatsChange` are the sum of the files'.
 - **Hunk headers.** Their separators' `gap` counts across files.
+
+When Git reports a file change without a hunk, `join` keeps its summary in `FileSection`. It checks the patch's
+hunks, not the model's: `ignoreWhitespace` can leave no changes but all the source lines. `Files::rows` places one
+`Row::Summary` under the built-in file header, or includes the path in the summary when there is no header.
+With `renderFileHeader` it emits no summary row. The summary spans both sides and collapses with the file,
+but is not a `fileHeader` part and contributes no lines to selection or statistics.
 
 A header row (`Row::File`, one row tall) is above each file when the patch has several files or the app sets
 `renderFileHeader` (told the `DiffFile`: `path`, `oldPath` for renames and copies, `status`, `binary`, `added`,

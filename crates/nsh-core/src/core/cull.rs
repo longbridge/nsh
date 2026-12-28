@@ -347,7 +347,11 @@ impl<M: TextEngine> Core<M> {
                 node.id,
                 node.events.contains(EventKind::Layout),
             );
+            let moved = (node.frame.top(), node.frame.bottom()) != (frame.top(), frame.bottom());
             node.frame = frame;
+            if moved {
+                self.selected_texts_changed(key);
+            }
             self.cull_epoch += 1;
             if parent != NO_KEY {
                 self.invalidate_column(parent);

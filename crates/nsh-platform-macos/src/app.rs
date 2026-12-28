@@ -14,6 +14,7 @@ use nsh_core::{
     platform::{Appearance, Locale},
 };
 use nsh_engine::{App, Bundle, ColorScheme, EngineConfig, Environment, Idiom, Limits, Os, Root};
+use nsh_platform_apple::http_store::EmbeddedApp;
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -486,7 +487,7 @@ impl AppView {
     }
 
     /// Where the apps loaded from now on keep their caches (the images they
-    /// downloaded) and how much each keeps. The running app keeps the
+    /// downloaded and the HTTP cache of their `fetch`) and how much each keeps. The running app keeps the
     /// caches it was loaded with.
     pub fn set_cache(&self, cache: nsh_engine::CacheOptions) {
         self.options.borrow_mut().cache = cache;
@@ -495,12 +496,18 @@ impl AppView {
     /// Runs `app`, replacing what ran.
     pub fn load(&self, app: App) {
         let options = self.options.borrow();
+        let network = match &app {
+            App::Js(bundle) if !self.surface.standalone.get() => crate::net::embedded_network(
+                EmbeddedApp::new(bundle.app_id.as_deref(), &options.cache),
+            ),
+            _ => crate::net::network(),
+        };
         let config = EngineConfig {
             app,
             viewport: nsh_core::Size::new(px(0.0), px(0.0)),
             trace: options.trace,
             content_culling: true,
-            network: Some(crate::net::network()),
+            network: Some(network),
             websocket: None,
             refuse_connections: None,
             filesystem: None,
@@ -536,7 +543,10 @@ impl AppView {
             .native
             .set_asset_base(options.asset_base.clone());
         self.surface.native.set_app(&config.app);
-        crate::native::warm_web_later(&self.surface);
+        // A Rust app loads WebKit with its first web view, not before.
+        if matches!(config.app, App::Js(_)) {
+            crate::native::warm_web_later(&self.surface);
+        }
         self.surface.start(config);
     }
 
