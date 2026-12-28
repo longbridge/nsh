@@ -125,7 +125,6 @@ fn draw_edge(g: &CAGradientLayer, [from, to]: [Stop; 2], line: &Line) {
 struct Line {
     /// Its direction; `y` goes down.
     direction: CGPoint,
-    length: CGFloat,
     /// Those of its picture.
     pixels: CGFloat,
     size: CGSize,
@@ -135,10 +134,10 @@ impl Line {
     fn new(angle: Radians, size: CGSize, scale: CGFloat) -> Line {
         // Clockwise from up.
         let (x, up) = (angle.0 as f64).sin_cos();
-        let length = (size.width * x).abs() + (size.height * up).abs();
+        let direction = CGPoint::new(x, -up);
+        let length = placed(direction, size).0.size.width;
         Line {
-            direction: CGPoint::new(x, -up),
-            length,
+            direction,
             pixels: (length * scale).round().clamp(1.0, MAX_PIXELS),
             size,
         }
@@ -153,39 +152,61 @@ fn draw_picture(
     line: &Line,
     picture: Option<Retained<CALayer>>,
 ) {
-    let layer = picture.unwrap_or_else(|| {
-        let layer = CALayer::new();
-        g.addSublayer(&layer);
-        g.setMasksToBounds(true);
-        g.setLocations(None);
-        // SAFETY: no colors.
-        unsafe { g.setColors(None) };
-        layer
-    });
-    let pixels = colors_along(stops, line.pixels as usize);
-    let image = rgba::premultiplied(line.pixels as u32, 1, pixels);
-    // SAFETY: a CGImage is valid layer contents.
-    unsafe { layer.setContents(image.as_ref().map(|i| i.as_ref())) };
-    let (CGPoint { x, y }, size) = (line.direction, line.size);
-    // With the box's diagonal as its sides a square covers the box at every
-    // angle, and in an animated resize at every shape between the two.
-    let side = size.width.hypot(size.height) + 2.0;
-    layer.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(side, side)));
-    layer.setPosition(CGPoint::new(size.width / 2.0, size.height / 2.0));
-    // Past the ends of the line a layer goes on in the picture's last pixels.
-    let lines = side / line.length;
-    layer.setContentsRect(CGRect::new(
-        CGPoint::new((1.0 - lines) / 2.0, 0.0),
-        CGSize::new(lines, 1.0),
-    ));
-    layer.setAffineTransform(CGAffineTransform {
+    let CGPoint { x, y } = line.direction;
+    let turn = CGAffineTransform {
         a: x,
         b: y,
         c: -y,
         d: x,
         tx: 0.0,
         ty: 0.0,
+    };
+    // Another one for another angle: one that turns there in a transition does
+    // not cover the box on the way.
+    let picture = picture.filter(|p| p.affineTransform() == turn);
+    let layer = picture.unwrap_or_else(|| {
+        let layer = CALayer::new();
+        layer.setAffineTransform(turn);
+        g.setMasksToBounds(true);
+        g.setLocations(None);
+        // SAFETY: a layer that is nowhere else, and no colors.
+        unsafe {
+            g.setSublayers(Some(&NSArray::from_slice(&[&*layer])));
+            g.setColors(None);
+        }
+        layer
     });
+    let pixels = colors_along(stops, line.pixels as usize);
+    let image = rgba::premultiplied(line.pixels as u32, 1, pixels);
+    // SAFETY: a CGImage is valid layer contents.
+    unsafe { layer.setContents(image.as_ref().map(|i| i.as_ref())) };
+    let (bounds, position) = placed(line.direction, line.size);
+    layer.setBounds(bounds);
+    layer.setPosition(position);
+}
+
+/// The layer in `g` with the picture of its line, if [`set_colors`] made one,
+/// and the bounds and the position it has in a box of `size`.
+pub fn picture(g: &CAGradientLayer, size: CGSize) -> Option<(Retained<CALayer>, CGRect, CGPoint)> {
+    // SAFETY: a getter; the layer is retained.
+    let picture = unsafe { g.sublayers() }?.firstObject()?;
+    let turn = picture.affineTransform();
+    let (bounds, position) = placed(CGPoint::new(turn.a, turn.b), size);
+    Some((picture, bounds, position))
+}
+
+/// The bounds and the position of the picture of a line in `direction` over a
+/// box of `size`: as long as the line, and across it as wide as the box. Both
+/// change evenly with the size, so a picture that moves from one box to another
+/// is in its place over every box between them.
+fn placed(direction: CGPoint, size: CGSize) -> (CGRect, CGPoint) {
+    let CGPoint { x, y } = direction;
+    let along = (size.width * x).abs() + (size.height * y).abs();
+    let across = (size.width * y).abs() + (size.height * x).abs();
+    (
+        CGRect::new(CGPoint::ZERO, CGSize::new(along, across)),
+        CGPoint::new(size.width / 2.0, size.height / 2.0),
+    )
 }
 
 /// The premultiplied RGBA of `pixels` pixels along the line of a gradient of
@@ -376,28 +397,39 @@ mod tests {
         }
     }
 
-    /// UIKit animates both sizes evenly from the one shape to the other, and
-    /// the line toward a corner is longer between the two than at either.
+    /// UIKit animates both sides of a box evenly from one size to another.
     #[test]
     fn a_picture_covers_its_box_halfway_to_another_shape() {
-        let stripes = Gradient {
-            kind: GradientKind::LinearCorner {
-                right: true,
-                bottom: true,
-            },
-            repeating: true,
-            ..linear(0.0, &[(RED, 0.0), (RED, 0.2), (BLUE, 0.2), (BLUE, 0.4)])
+        let (wide, high) = (CGSize::new(600.0, 40.0), CGSize::new(40.0, 600.0));
+        let middle = |a: CGFloat, b: CGFloat| (a + b) / 2.0;
+        for angle in [0.0, 30.0, 90.0, 135.0, 250.0] {
+            let line = Line::new(deg(angle), wide, 1.0);
+            let [from, to, halfway] =
+                [wide, high, CGSize::new(320.0, 320.0)].map(|size| placed(line.direction, size));
+            let size = |f: (CGRect, CGPoint)| f.0.size;
+            let apart = [
+                middle(size(from).width, size(to).width) - size(halfway).width,
+                middle(size(from).height, size(to).height) - size(halfway).height,
+                middle(from.1.x, to.1.x) - halfway.1.x,
+                middle(from.1.y, to.1.y) - halfway.1.y,
+            ];
+            assert!(apart.iter().all(|a| a.abs() < 1e-6), "{angle}: {apart:?}");
+        }
+    }
+
+    #[test]
+    fn a_picture_at_another_angle_is_another_one() {
+        let size = CGSize::new(600.0, 40.0);
+        let g = CAGradientLayer::new();
+        let draw = |angle| {
+            let band = [(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)];
+            set_colors(&g, &linear(angle, &band), size, 1.0, 1.0);
+            assert_eq!(made_of(&g), (false, 1));
+            picture(&g, size).unwrap().0
         };
-        let side = |width, height| {
-            let g = CAGradientLayer::new();
-            set_colors(&g, &stripes, CGSize::new(width, height), 1.0, 1.0);
-            // SAFETY: a getter.
-            let picture = unsafe { g.sublayers() }.unwrap().firstObject().unwrap();
-            let size = picture.bounds().size;
-            size.width.min(size.height)
-        };
-        let halfway = (side(600.0, 40.0) + side(40.0, 600.0)) / 2.0;
-        assert!(halfway >= 320.0f64.hypot(320.0), "{halfway}");
+        let first = draw(30.0);
+        assert_eq!(draw(30.0), first);
+        assert_ne!(draw(60.0), first);
     }
 
     /// A pixel wide, however long the line is.
