@@ -15,7 +15,6 @@ import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.animation.AccelerateInterpolator;
-import android.view.animation.AnimationUtils;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
 import android.view.animation.PathInterpolator;
@@ -1064,40 +1063,22 @@ final class Mounter {
 
     // --- The keyboard's motion --------------------------------------------------
 
-    /** How the software keyboard last moved: what curve 5 follows (`LayoutCurve::Keyboard`). */
-    private TimeInterpolator keyboardInterpolator = new AccelerateDecelerateInterpolator();
-    private long keyboardDuration = 250;
-    /** When it started to move ({@link AnimationUtils#currentAnimationTimeMillis}). */
-    private long keyboardStart = Long.MIN_VALUE;
-
-    /** The keyboard starts to move, along {@code interpolator} for {@code duration} ms. */
-    void keyboardMotion(TimeInterpolator interpolator, long duration) {
-        keyboardInterpolator = interpolator != null ? interpolator : new AccelerateDecelerateInterpolator();
-        keyboardDuration = duration;
-        keyboardStart = AnimationUtils.currentAnimationTimeMillis();
-    }
+    /** What curve 5 follows (`LayoutCurve::Keyboard`). */
+    final KeyboardMotion keyboardMotion = new KeyboardMotion();
 
     /** What moves {@code from} to {@code to} on {@code t}'s curve, from rest. */
     private AnimatorTween tween(Transition t, float[] from, float[] to) {
         Spring spring = t.spring();
-        TimeInterpolator curve = spring != null ? null : t.curve == 5 ? keyboardInterpolator : t.interpolator();
+        TimeInterpolator curve = spring != null ? null : t.curve != 5 ? t.interpolator()
+                // After a delay it is no longer where the keyboard is: it goes by the time.
+                : t.delay > 0 ? keyboardMotion.curve.timed : keyboardMotion.curve;
         return new AnimatorTween(curve, spring, from, to, null, null);
     }
 
-    /**
-     * Starts {@code a}; on the keyboard's curve, as if it had started when
-     * the keyboard did, so that it keeps pace with the keyboard however late
-     * the batch came (the engine thread answers the insets a frame or more
-     * after the system dispatched them).
-     */
+    /** Starts {@code a}; on the keyboard's curve, along with the keyboard. */
     private void start(ValueAnimator a, Transition t) {
         a.start();
-        if (t.curve == 5) keyboardAligned(a);
-    }
-
-    private void keyboardAligned(ValueAnimator a) {
-        long elapsed = AnimationUtils.currentAnimationTimeMillis() - keyboardStart - a.getStartDelay();
-        if (elapsed > 0 && elapsed < a.getDuration()) a.setCurrentPlayTime(elapsed);
+        if (t.curve == 5) keyboardMotion.follow(a);
     }
 
     private static Transition transition(ByteBuffer b) {
@@ -3587,6 +3568,12 @@ final class Mounter {
         return null;
     }
 
+    /** Whether a dialog's window has the focus, and with it the keyboard. */
+    boolean modalFocused() {
+        for (ModalHost m : shownModals) if (m.focused()) return true;
+        return false;
+    }
+
     /** A modal closed itself (`closeOnEscape`): the back button no longer goes to it. */
     void modalClosed(ModalHost modal) {
         shownModals.remove(modal);
@@ -4931,13 +4918,13 @@ final class Mounter {
         if (scroll != null) {
             // With the keyboard: along its curve, from when it started.
             ValueAnimator a = ValueAnimator.ofFloat(0, 1);
-            a.setDuration(keyboardDuration);
-            a.setInterpolator(keyboardInterpolator);
+            a.setDuration(keyboardMotion.duration);
+            a.setInterpolator(keyboardMotion.curve);
             // Where the layout puts the scroll view: it may still be
             // moving there with the keyboard.
             if (scroll.reveal(focused, margin, laidOutHeight(scroll) - scroll.getHeight(), a)) {
                 a.start();
-                keyboardAligned(a);
+                keyboardMotion.follow(a);
             }
         } else {
             Rect r = new Rect(0, -margin, focused.getWidth(), focused.getHeight() + margin);

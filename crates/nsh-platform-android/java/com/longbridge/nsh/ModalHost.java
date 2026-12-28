@@ -305,6 +305,11 @@ final class ModalHost {
         if (focus != null && focus != container && isAncestor(container, focus)) focus.requestFocus();
     }
 
+    /** Whether the dialog's window has the focus. */
+    boolean focused() {
+        return dialog != null && container.hasWindowFocus();
+    }
+
     /** The view focused in the dialog, else null. */
     View focus() {
         return container.findFocus();
@@ -693,6 +698,8 @@ final class ModalHost {
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             touches = new TouchTracker(mounter, this);
             mounter.touchTrackers.add(touches);
+            // This window's keyboard, which the app's window hears nothing of.
+            if (Build.VERSION.SDK_INT >= 30) KeyboardAnimation.install(this, mounter);
             // The core places the root (`Box.place`) inside it.
             content = new ViewGroup(context) {
                 @Override
@@ -778,6 +785,8 @@ final class ModalHost {
         @Override
         protected void onDetachedFromWindow() {
             getViewTreeObserver().removeOnTouchModeChangeListener(keyboardFocus);
+            // Its keyboard may still be on its way out, which nothing tells of without the window.
+            mounter.keyboardMotion.end();
             super.onDetachedFromWindow();
         }
 
@@ -817,12 +826,12 @@ final class ModalHost {
                 int[] at = new int[2];
                 getLocationOnScreen(at);
                 mounter.keyboard(ime > 0 ? at[1] + getHeight() - ime : Integer.MAX_VALUE);
-                // A dialog is its own window, so from Android 11 on the
-                // activity's keyboard-inset env never sees this keyboard: the
-                // app inside the dialog reads `env(keyboard-inset-height)` as
-                // zero and lays its fields out under the keys. Report it from
-                // the window that actually holds the focus, then let go of the
-                // report when the dialog closes.
+                // A dialog is its own window, and its keyboard is its own to
+                // report, not the activity's (`NshView.publishEnvironment`):
+                // the app inside the dialog lays its fields out above it by
+                // `env(keyboard-inset-height)`. Report it from the window that
+                // actually holds the focus, then let go of the report when the
+                // dialog closes.
                 mounter.host.keyboardFromModal(ime);
                 // Shrink / grow the modal's layout area above the IME (see report).
                 requestLayout();
