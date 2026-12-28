@@ -494,7 +494,7 @@ fn a_view_rounded_anew_goes_on_moving_with_its_flat_node() {
             animation(false),
             place_high(4, 1.0, 2.0, 10.5),
             place_high(5, 3.0, 4.5, 10.0),
-            // What follows takes the batch's own animation again.
+            // What follows still applies at once.
             place(2, 0.0, 1.0),
         ],
     );

@@ -514,8 +514,10 @@ impl Flattener {
         }
     }
 
-    /// Send real `id`'s frame in its host's coordinates, unless already sent
-    /// (one of the core's goes out all the same).
+    /// Send real `id`'s frame in its host's coordinates. One that is there
+    /// already is not sent again, unless the core sent it, and one that only
+    /// rounds anew goes in place of the frame a flat node's move gave the view
+    /// in this batch (module docs).
     fn sync_frame(&mut self, id: NodeId, cause: Cause, out: &mut Vec<MountItem>) {
         let Some(node) = self.nodes.get(&id) else {
             return;

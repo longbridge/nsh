@@ -928,7 +928,9 @@ fn a_flattened_group_below_a_closing_region_moves_with_it() {
         for item in items {
             match item {
                 MountItem::LayoutAnimation(a) => current = a.update,
-                MountItem::Frame { id: 8, frame } => head.push((frame.origin.y.0, current)),
+                MountItem::Frame { id: 8, frame } => {
+                    head.push((frame.origin.y.0, frame.size.height.0 * 2.625, current));
+                }
                 _ => {}
             }
         }
@@ -936,9 +938,9 @@ fn a_flattened_group_below_a_closing_region_moves_with_it() {
     };
     let mut batch = c.commit().unwrap();
     // In the group it only rounds to another height, at once.
-    assert_eq!(head(&batch.items), [(0.0, None)]);
+    assert_eq!(head(&batch.items), [(0.0, 116.0, None)]);
     flattener.rewrite(&mut batch);
-    assert_eq!(head(&batch.items), [(0.0, Some(spring))]);
+    assert_eq!(head(&batch.items), [(0.0, 116.0, Some(spring))]);
 }
 
 #[test]
