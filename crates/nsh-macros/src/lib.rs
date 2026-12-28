@@ -41,12 +41,13 @@ mod native_components;
 mod native_module;
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::{Group, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{ToTokens, format_ident, quote};
 use syn::{
     Attribute, Data, DeriveInput, Expr, Fields, FnArg, GenericArgument, Ident, ImplItem,
-    ImplItemFn, ItemFn, ItemImpl, LitStr, Pat, PathArguments, ReturnType, Token, Type, bracketed,
-    parse::Parse, parse_macro_input, punctuated::Punctuated, spanned::Spanned,
+    ImplItemFn, ItemFn, ItemImpl, LitStr, Pat, PathArguments, ReturnType, Token, Type,
+    TypeParamBound, bracketed, parse::Parse, parse_macro_input, punctuated::Punctuated,
+    spanned::Spanned,
 };
 
 /// `text` as declaration text in generated code: left out of builds
@@ -2120,6 +2121,14 @@ fn methods_impl(mut item: ItemImpl) -> syn::Result<TokenStream2> {
 /// `nullable`, `ts`, and container-level `#[prop(exact)]` rejects unknown own
 /// enumerable keys per matched variant. Variant field doc comments are omitted
 /// in the compact single-line union arms.
+///
+/// A type whose type parameters are bound by `JsValue` (`Page<T: JsValue>`)
+/// is declared with them (`Page<T>`), and named with its arguments where it is
+/// used (`Page<User>`). Their other bounds can only be what std derives,
+/// `Send`, `Sync` and `'static`. An enum with any other type parameter does
+/// not compile. A struct with one does, but is declared without parameters,
+/// with the fields of its first use: used with two types, the second reads as
+/// the first in TypeScript.
 #[proc_macro_derive(JsObject, attributes(prop))]
 pub fn derive_js_object(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -2164,6 +2173,180 @@ fn js_object_field_optional(
     } else {
         attr.default.is_some()
     })
+}
+
+/// The type parameters a `JsObject` type is declared with in TypeScript, or
+/// why it cannot be: the types standing in for them ([`js_object_ts_type`])
+/// meet no bounds but these.
+fn js_object_type_params(generics: &syn::Generics) -> syn::Result<Vec<Ident>> {
+    const BOUNDS: [&str; 14] = [
+        "JsValue",
+        "Clone",
+        "Copy",
+        "Debug",
+        "Default",
+        "PartialEq",
+        "Eq",
+        "PartialOrd",
+        "Ord",
+        "Hash",
+        "Send",
+        "Sync",
+        "Sized",
+        "Unpin",
+    ];
+    // Each parameter, and whether it is known to be a `JsValue`.
+    let mut params: Vec<(Ident, bool)> = Vec::new();
+    for param in &generics.params {
+        let syn::GenericParam::Type(param) = param else {
+            return Err(syn::Error::new(
+                param.span(),
+                "`JsObject` supports type parameters only, no lifetimes or constants",
+            ));
+        };
+        params.push((param.ident.clone(), false));
+    }
+    let mut bound = |ident: &Ident, bounds: &Punctuated<TypeParamBound, Token![+]>| {
+        for bound in bounds {
+            let name = match bound {
+                TypeParamBound::Trait(bound) => bound.path.segments.last().map(|s| &s.ident),
+                TypeParamBound::Lifetime(lifetime) if lifetime.ident == "static" => continue,
+                _ => None,
+            };
+            if !name.is_some_and(|name| BOUNDS.iter().any(|known| name == known)) {
+                return Err(syn::Error::new(
+                    bound.span(),
+                    "a type parameter of a `JsObject` can only have `JsValue`, what std derives, \
+                     `Send`, `Sync` and `'static` as bounds",
+                ));
+            }
+            if name.is_some_and(|name| name == "JsValue")
+                && let Some(param) = params.iter_mut().find(|(param, _)| param == ident)
+            {
+                param.1 = true;
+            }
+        }
+        Ok(())
+    };
+    for param in generics.type_params() {
+        bound(&param.ident, &param.bounds)?;
+    }
+    for predicate in generics.where_clause.iter().flat_map(|w| &w.predicates) {
+        match predicate {
+            syn::WherePredicate::Type(syn::PredicateType {
+                bounded_ty: Type::Path(ty),
+                bounds,
+                ..
+            }) if let Some(ident) = ty.path.get_ident() => bound(ident, bounds)?,
+            _ => {
+                return Err(syn::Error::new(
+                    predicate.span(),
+                    "a `JsObject` can only bound its type parameters themselves",
+                ));
+            }
+        }
+    }
+    if let Some((param, _)) = params.iter().find(|(_, js_value)| !js_value) {
+        return Err(syn::Error::new(
+            param.span(),
+            format!("`{param}` needs a `JsValue` bound"),
+        ));
+    }
+    Ok(params.into_iter().map(|(param, _)| param).collect())
+}
+
+/// `JsValue::ts_type` of the `JsObject` type `this`, exported as `name`, its
+/// declaration being the expression `text` (which uses `types`).
+fn js_object_ts_type(
+    this: &TokenStream2,
+    name: &str,
+    params: &[Ident],
+    text: &TokenStream2,
+) -> TokenStream2 {
+    let ui = quote!(::nsh_core::element);
+    let declare = if params.is_empty() {
+        quote! {
+            types.declare(#name, |types| {
+                let _ = types;
+                #text
+            })
+        }
+    } else {
+        let text = replace_self(text.clone(), this);
+        quote! {
+            // Declared once for all its uses, so in terms of its parameters:
+            // the types of their names in here hide them, and are those names
+            // in TypeScript.
+            fn declaration(types: &mut #ui::TsTypes) -> ::std::string::String {
+                #(
+                    #[allow(dead_code, reason = "only its `ts_type` is used")]
+                    #[derive(
+                        ::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug,
+                        ::core::default::Default, ::core::cmp::PartialEq, ::core::cmp::Eq,
+                        ::core::cmp::PartialOrd, ::core::cmp::Ord, ::core::hash::Hash,
+                    )]
+                    struct #params;
+
+                    impl #ui::JsValue for #params {
+                        fn ts_type(_: &mut #ui::TsTypes) -> ::std::string::String {
+                            ::std::string::String::from(::core::stringify!(#params))
+                        }
+
+                        fn from_js(_: #ui::JsIn<'_>) -> ::core::result::Result<Self, #ui::PropError> {
+                            ::core::unreachable!("a type parameter's name has no values")
+                        }
+
+                        fn to_js<'a>(
+                            &self,
+                            _: &'a dyn #ui::JsHost,
+                        ) -> ::core::result::Result<#ui::JsOwned<'a>, #ui::PropError> {
+                            ::core::unreachable!("a type parameter's name has no values")
+                        }
+                    }
+                )*
+                let _ = types;
+                #text
+            }
+            let name = types.declare(#name, declaration);
+            let args: ::std::vec::Vec<::std::string::String> =
+                ::std::vec![#(<#params as #ui::JsValue>::ts_type(types)),*];
+            ::std::format!("{name}<{}>", args.join(", "))
+        }
+    };
+    quote! {
+        fn ts_type(types: &mut #ui::TsTypes) -> ::std::string::String {
+            if #ui::DECLARATIONS {
+                #declare
+            } else {
+                ::std::string::String::new()
+            }
+        }
+    }
+}
+
+/// `tokens` with `Self` spelled out as `this`, for an item inside the `impl`.
+fn replace_self(tokens: TokenStream2, this: &TokenStream2) -> TokenStream2 {
+    tokens
+        .into_iter()
+        .flat_map(|token| match token {
+            TokenTree::Ident(ident) if ident == "Self" => this.clone(),
+            TokenTree::Group(group) => {
+                let mut inner = Group::new(group.delimiter(), replace_self(group.stream(), this));
+                inner.set_span(group.span());
+                TokenTree::Group(inner).into()
+            }
+            token => token.into(),
+        })
+        .collect()
+}
+
+/// A type's name with its parameters in TypeScript (`Page<T>`).
+fn ts_type_head(name: &str, params: &[Ident]) -> String {
+    if params.is_empty() {
+        return name.to_owned();
+    }
+    let params: Vec<String> = params.iter().map(Ident::to_string).collect();
+    format!("{name}<{}>", params.join(", "))
 }
 
 fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<TokenStream2> {
@@ -2353,25 +2536,28 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
     });
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let type_name = rename.unwrap_or_else(|| name.to_string());
+    // A struct whose parameters it cannot name was always accepted: it is
+    // declared as the first use has it.
+    let params = js_object_type_params(&input.generics).unwrap_or_default();
+    let type_head = ts_type_head(&type_name, &params);
     let doc = docs(&input.attrs);
     let head = if doc.is_empty() {
-        format!("export interface {type_name} {{")
+        format!("export interface {type_head} {{")
     } else {
-        format!("/** {doc} */\nexport interface {type_name} {{")
+        format!("/** {doc} */\nexport interface {type_head} {{")
     };
+    let ts_type = js_object_ts_type(
+        &quote!(#name #ty_generics),
+        &type_name,
+        &params,
+        &quote! {{
+            let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#ts),*];
+            ::std::format!("{}\n{}\n}}", #head, fields.join("\n"))
+        }},
+    );
     Ok(quote! {
         impl #impl_generics #ui::JsValue for #name #ty_generics #where_clause {
-            fn ts_type(types: &mut #ui::TsTypes) -> ::std::string::String {
-                if #ui::DECLARATIONS {
-                    types.declare(#type_name, |types| {
-                        let _ = types;
-                        let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#ts),*];
-                        ::std::format!("{}\n{}\n}}", #head, fields.join("\n"))
-                    })
-                } else {
-                    ::std::string::String::new()
-                }
-            }
+            #ts_type
 
             fn from_js(value: #ui::JsIn<'_>) -> ::core::result::Result<Self, #ui::PropError> {
                 if value.kind() != #ui::JsKind::Object {
@@ -2415,14 +2601,9 @@ fn escape_jsdoc(doc: &str) -> String {
 }
 
 fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenStream2> {
-    if !input.generics.params.is_empty() {
-        return Err(syn::Error::new(
-            input.generics.span(),
-            "`JsObject` on an enum does not support generics",
-        ));
-    }
     let name = &input.ident;
     let ui = quote!(::nsh_core::element);
+    let params = js_object_type_params(&input.generics)?;
     let mut tag: Option<String> = None;
     let mut content: Option<String> = None;
     let mut exact = false;
@@ -3011,26 +3192,27 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             .join(" | ")
     );
     let type_name = rename.unwrap_or_else(|| name.to_string());
+    let type_head = ts_type_head(&type_name, &params);
     let doc = docs(&input.attrs);
     let head = if doc.is_empty() {
-        format!("export type {type_name} =")
+        format!("export type {type_head} =")
     } else {
-        format!("/** {doc} */\nexport type {type_name} =")
+        format!("/** {doc} */\nexport type {type_head} =")
     };
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let ts_type = js_object_ts_type(
+        &quote!(#name #ty_generics),
+        &type_name,
+        &params,
+        &quote! {{
+            let variants: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#ts_arms),*];
+            ::std::format!("{}\n{};", #head, variants.join("\n"))
+        }},
+    );
 
     Ok(quote! {
-        impl #ui::JsValue for #name {
-            fn ts_type(types: &mut #ui::TsTypes) -> ::std::string::String {
-                if #ui::DECLARATIONS {
-                    types.declare(#type_name, |types| {
-                        let _ = types;
-                        let variants: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#ts_arms),*];
-                        ::std::format!("{}\n{};", #head, variants.join("\n"))
-                    })
-                } else {
-                    ::std::string::String::new()
-                }
-            }
+        impl #impl_generics #ui::JsValue for #name #ty_generics #where_clause {
+            #ts_type
 
             fn from_js(__value: #ui::JsIn<'_>) -> ::core::result::Result<Self, #ui::PropError> {
                 if __value.kind() != #ui::JsKind::Object {
@@ -4050,14 +4232,29 @@ mod tests {
             "alias on field should be rejected"
         );
         assert!(
-            js_object_err(r#"#[prop(tag = "kind")] enum E<T> { A { x: T } }"#)
-                .contains("does not support generics"),
-            "generic type param should be rejected"
+            js_object_err(r#"#[prop(tag = "kind")] enum E<'a> { A { x: &'a str } }"#)
+                .contains("supports type parameters only"),
+            "lifetime param should be rejected"
         );
         assert!(
-            js_object_err(r#"#[prop(tag = "kind")] enum E<'a> { A { x: &'a str } }"#)
-                .contains("does not support generics"),
-            "generic lifetime param should be rejected"
+            js_object_err(r#"#[prop(tag = "kind")] enum E<const N: usize> { A { x: u32 } }"#)
+                .contains("supports type parameters only"),
+            "const param should be rejected"
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E<T> { A { x: T } }"#)
+                .contains("`T` needs a `JsValue` bound"),
+            "a param without its bound should be rejected"
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E<T: Entity> { A { x: T } }"#)
+                .contains("can only have `JsValue`"),
+            "a bound its stand-in cannot meet should be rejected"
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E<T> where Vec<T>: Clone { A { x: T } }"#)
+                .contains("can only bound its type parameters themselves"),
+            "a bound on another type should be rejected"
         );
         assert!(
             js_object_err(

@@ -46,6 +46,9 @@ sound = ["nsh-platform-linux/sound"]
 # WebP images decoded by the runtime (image-webp); without it only GDK
 # reads one, with the system's gdk-pixbuf loader.
 webp = ["nsh-platform-linux/webp"]
+# Route `zlib`, `crypto`, `shader`, `websocket`, and `nsh-extra` through Link
+# Kit aliases so `runner_link` can dead-strip unused modules without recompiling.
+link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-core/websocket-gate", "nsh-engine/link-gates", "dep:nsh-extra"]
 
 [dependencies]
 log.workspace = true
@@ -56,4 +59,6 @@ nsh-core.workspace = true
 nsh-platform-linux.workspace = true
 # Over-the-air packages of the app's code (`nsh_engine::updates`).
 nsh-engine.workspace = true
+nsh-extra = { workspace = true, optional = true, features = ["camera", "location", "photos", "push", "share", "speech"] }
+nsh-js = { workspace = true, optional = true }
 serde_json.workspace = true
