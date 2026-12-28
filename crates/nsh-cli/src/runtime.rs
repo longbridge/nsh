@@ -623,6 +623,20 @@ pub(crate) fn file(platform: Platform, runner: bool) -> anyhow::Result<PathBuf> 
     file_for(platform, runner, platform.triple())
 }
 
+/// An installed prebuilt runner binary for `platform` (from `NSH_RUNTIME` or
+/// this distribution's `runtime/`), without triggering a Cargo build.
+pub(crate) fn prebuilt_file(platform: Platform, runner: bool) -> Option<PathBuf> {
+    let file_name = platform.file_name(runner, platform.triple());
+    if let Some(root) = env::var_os("NSH_RUNTIME") {
+        let path = PathBuf::from(root).join(platform.dir()).join(&file_name);
+        return path.exists().then_some(path);
+    }
+    let exe = cli_exe().ok()?;
+    let bin = exe.parent()?;
+    let dist = bin.join("../runtime").join(platform.dir()).join(&file_name);
+    (dist.exists() && platform.component().is_none_or(distribution_current)).then_some(dist)
+}
+
 /// [`file`] built for `triple` (`None`: this machine) instead of the
 /// platform's own ([`Platform::triple`]): a macOS package for a given
 /// processor (`nsh package --arch`). A prebuilt runtime is the one there
