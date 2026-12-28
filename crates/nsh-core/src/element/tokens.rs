@@ -1,7 +1,8 @@
 //! Design tokens: colors with a light and a dark value, numbers and font
 //! families, by name (`muted-foreground`, `radius`, `font-sans`). The core
 //! gives no name a meaning but `font-sans`, the app's default font (as
-//! Tailwind's `--font-sans` is a page's), and has none of its own: a UI set
+//! Tailwind's `--font-sans` is a page's), and `font-size`, the base font
+//! size the whole interface scales with, and has none of its own: a UI set
 //! brings them (`nsh-base`'s theme, through
 //! [`super::Registry::tokens_from`]), an app sets its own, an embedding app
 //! its own over those ([`crate::Core::set_host_tokens`]).
@@ -22,13 +23,17 @@ pub use self::number::{
     MAX_EXPR_DEPTH, NumberKind, TokenNumber, find_var_open, parse_var_call, resolve_number_vars,
 };
 use super::style::AdaptiveColor;
-use crate::{color::Hsla, style::Color};
+use crate::{color::Hsla, geometry::REM_SIZE, style::Color};
 
 /// The app's default font family's token: Tailwind's `--font-sans`.
 pub const FONT_SANS: &str = "font-sans";
 
 /// The monospaced font family's token: Tailwind's `--font-mono`.
 pub const FONT_MONO: &str = "font-mono";
+
+/// The base font size's token: the interface is drawn this size over
+/// [`REM_SIZE`] times as large ([`Tokens::base_font_scale`]).
+const FONT_SIZE: &str = "font-size";
 
 /// Design tokens by name: colors with a value per appearance, numbers and
 /// font families. The default has none.
@@ -321,6 +326,14 @@ impl Tokens {
     /// The number named `name`.
     pub fn number(&self, name: &str) -> Option<f32> {
         self.numbers.get(name).copied()
+    }
+
+    /// The base font size over its default ([`REM_SIZE`]): 1.0 without one,
+    /// and for one that is not a finite number above 0.
+    pub(crate) fn base_font_scale(&self) -> f32 {
+        self.number(FONT_SIZE)
+            .filter(|size| size.is_finite() && *size > 0.0)
+            .map_or(1.0, |size| size / REM_SIZE.0)
     }
 
     /// Sets the number named `name`.

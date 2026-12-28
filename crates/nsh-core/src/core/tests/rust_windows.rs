@@ -1874,6 +1874,40 @@ fn rust_windows_fit_their_content_and_report_their_title_bars() {
     assert_eq!(handle.title_bar(), area);
 }
 
+/// Windows are sized in the screen's points: one that fits its content is
+/// as large as the content is drawn at the UI scale, and follows a new one.
+#[test]
+fn rust_windows_fit_their_content_at_the_ui_scale() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_ui_scale(1.25);
+    c.set_viewport(size(px(640.0), px(480.0)));
+    c.mount_root(&Root::of::<Fitted>());
+    let fits = |batch: &MountBatch| -> Vec<(Option<f32>, Option<f32>)> {
+        window_commands(batch)
+            .into_iter()
+            .filter_map(|(_, c)| match c {
+                DesktopCommand::Request(WindowRequest::SetContentSize { width, height }) => {
+                    Some((width.map(|w| w.0), height.map(|h| h.0)))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let opened = fits(&c.commit().unwrap());
+    assert!(opened.contains(&(None, Some(150.0))), "{opened:?}");
+    assert!(opened.contains(&(Some(375.0), Some(250.0))), "{opened:?}");
+
+    c.set_ui_scale(2.0);
+    c.set_viewport(size(px(400.0), px(300.0)));
+    let zoomed = fits(&c.commit().unwrap());
+    assert!(zoomed.contains(&(None, Some(240.0))), "{zoomed:?}");
+    assert!(zoomed.contains(&(Some(600.0), Some(400.0))), "{zoomed:?}");
+}
+
 /// Escape bound in the app root and in two windows of the app's own
 /// (#1343), Mod+K app-wide from the app root; a press closes "about".
 #[component]

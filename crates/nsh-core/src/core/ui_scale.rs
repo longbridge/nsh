@@ -84,7 +84,8 @@ impl<M: TextEngine> Core<M> {
 
     /// Scroll views keep their offsets in the app's points across a change
     /// of the scale: the content at their start stays there. Lists that
-    /// follow a target of a scroll command find it again themselves.
+    /// follow a target of a scroll command find it again themselves. The
+    /// app's own scroll commands of the turn come after, and win.
     fn keep_scrolled(&mut self) {
         let scrolled: Vec<(NodeId, (f32, f32))> = self
             .nodes
@@ -94,16 +95,17 @@ impl<M: TextEngine> Core<M> {
             .filter_map(|(_, n)| Some((n.id, n.scroll.as_ref()?.offset)))
             .filter(|&(_, (x, y))| x != 0.0 || y != 0.0)
             .collect();
-        for (id, (x, y)) in scrolled {
-            self.commands.push((
-                id,
-                Command::ScrollTo {
+        self.commands.splice(
+            0..0,
+            scrolled.into_iter().map(|(id, (x, y))| {
+                let to = Command::ScrollTo {
                     x: Points(x),
                     y: Points(y),
                     animated: false,
-                },
-            ));
-        }
+                };
+                (id, to)
+            }),
+        );
     }
 
     /// Converts the batch about to leave the core to the platform's points

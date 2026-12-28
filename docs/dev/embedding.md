@@ -383,6 +383,13 @@
   is a desktop app's zoom, which grows every length together. They multiply: text is drawn at font size × text size ×
   UI scale.
 
+  The app's own zoom is its theme's base font size, as GPUI Kit's `Theme::font_size` is the window's rem: the token
+  `font-size` over 16 points (`Core::base_font_scale`) times the host's scale is the scale the engine draws at
+  (`apply_environment`, which runs again, before the frame's commit, when the token changes; a terminal's whole cells
+  ignore it). Windows sized to their content are asked for the content's size times the scale. GPUI Kit's zoom reaches what is written in rems.
+  NSH resolves rems to points when a style is parsed, so the token drives the scale at the platform's border instead,
+  and lengths written in points follow it too.
+
   It is done once, in the core, at its border with the platform (`core/ui_scale.rs`, `text/ui_scale.rs`), so every
   backend gets it without code of its own. The app, its components and the core lay out in the app's points, in a
   viewport the scale times smaller; the engine converts what comes in (`Environment::at_ui_scale` for the window,
@@ -533,8 +540,8 @@ NSH draws (`src/layers.rs`).
   the window again); an app that sets its own appearance still wins, as over the system's. The example's
   `src/theme.rs` maps GPUI Kit's active `Theme` onto shadcn's tokens: the current mode's colors as GPUI Kit resolved
   them, each set on the token of the same role (`Theme::set_color`: `background`, `primary`, `muted-foreground`,
-  `border`, `ring`, ...) for both appearances, its radius on `radius` and its font families on `font-sans` /
-  `font-mono` (`set_number`, `set_font`), so NSH's components match GPUI Kit's widgets. It runs again on every
+  `border`, `ring`, ...) for both appearances, its radius on `radius`, its base font size on `font-size` and its font families on
+  `font-sans` / `font-mono` (`set_number`, `set_font`), so NSH's components match GPUI Kit's widgets. It runs again on every
   change, a mode switch included (`cx.observe_global::<Theme>`), so one appearance's values are always the shown
   mode's. The example's `themes/violet.json` is the host's own GPUI Kit theme, loaded into GPUI Kit's
   `ThemeRegistry`; the embedded app takes it on through this mapping.

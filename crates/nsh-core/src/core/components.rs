@@ -2456,6 +2456,15 @@ impl<M: TextEngine> Core<M> {
         &self.components.tokens
     }
 
+    /// How much larger than its default the theme's base font size is
+    /// (its `font-size` token over 16 points; 1.0 without one). The engine
+    /// draws the whole interface that much larger, times the embedding
+    /// app's UI scale ([`crate::platform::Environment::ui_scale`]).
+    #[doc(hidden)]
+    pub fn base_font_scale(&self) -> f32 {
+        self.components.tokens.base_font_scale()
+    }
+
     /// The tokens drawn with now: a signal of the surface, so only the
     /// bindings that read them run again, and only when they changed.
     fn tokens_changed(&mut self) {

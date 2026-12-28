@@ -385,6 +385,38 @@ fn changing_the_scale_remounts_and_keeps_scroll_offsets() {
     assert_eq!(c.measure(2).unwrap().frame.size, size_pt(100.0, 40.0));
 }
 
+/// A scroll command of the app's in the turn that changes the scale comes
+/// after the one that keeps the offset, so it is where the view ends up.
+#[test]
+fn a_scroll_command_wins_over_keeping_the_offset() {
+    let mut c = approx();
+    apply(&mut c, scene());
+    c.commit().unwrap();
+    c.set_scroll_offset(6, point(px(0.0), px(200.0)), u32::MAX);
+    c.commit();
+    c.apply(Op::Command {
+        id: 6,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(80.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.set_ui_scale(1.25);
+    let batch = c.commit().unwrap();
+    let scrolled: Vec<_> = (batch.items.iter())
+        .filter_map(|i| match i {
+            MountItem::Command {
+                id: 6,
+                command: Command::ScrollTo { y, .. },
+            } => Some(*y),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scrolled.last(), Some(&px(100.0)), "{scrolled:?}");
+}
+
 #[test]
 fn animated_lengths_are_bound_through_a_scaled_node() {
     let mut c = core();

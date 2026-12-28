@@ -4550,7 +4550,12 @@ expect theme radius-card 12
 style id:themed borderRadius 12
 expect theme font-weight-medium 500
 style id:themed-calc borderRadius 6
+# The base font size (24 over the default 16) scales the interface.
+expect theme zoom 1
+tap id:set-font-size
+expect theme zoom 1.5
 tap id:built
+expect theme zoom 1
 expect theme result built
 expect theme up #138a5aff
 expect theme radius-card 14

@@ -234,7 +234,7 @@ text("Today")
 
 Read `font_scale()` to adapt layout that does not follow text automatically, such as switching a row to a column when the text gets large: `.style_when(|| font_scale() > 1.3, |s| s.flex_col())` in Rust, `flexDirection: fontScale() > 1.3 ? "column" : "row"` in TSX.
 
-The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text. To grow the whole interface, an embedding app sets its [interface zoom](#interface-zoom).
+The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text. To grow the whole interface, use the [interface zoom](#interface-zoom).
 
 On Android 14 and later large text grows less than small text, as in the system's own apps: at a setting of 2, text of 14 points is drawn at 26 and a title of 24 at 36, not 48. `font_scale()` still reads 2, so size a box by its text, not by a length times `font_scale()`. A text size the app or an embedding app sets grows all text as much.
 
@@ -410,9 +410,40 @@ An app shown inside a native app follows that app's own settings when it sets th
 
 ### Interface zoom
 
-A desktop app that offers an interface zoom (as code editors and browsers do) draws the app larger or smaller as a whole: `AppView::set_ui_scale(1.25)` in Rust on GPUI, macOS, Linux and Windows, `uiScale` in Swift on iOS, `setUiScale` in Java on Android, the `uiScale` option and `player.setUiScale` on the [web](./web.md). Text, spacing, sizes, corner radii, borders, shadows, images and icons grow together, on whole device pixels, so a hairline stays one pixel thick. The scale goes from 0.5 to 3 (1 is the default); a value outside is held to the range, and one that is not a number above 0 counts as 1.
+Interface zoom draws the whole app larger or smaller, as code editors and browsers do. The app's theme sets it with its base font size, the `font-size` token. The default is 16 points, and a base font size of 20 draws the interface 1.25 times as large. Text, spacing, sizes, corner radii, borders, shadows, images and icons grow together, on whole device pixels, so a hairline stays one pixel thick.
 
-The app needs nothing for it: it keeps laying out in its own points, in a window that many times smaller. `windowSize()` and the size classes read that window, so a wide window zoomed in can reach a narrower breakpoint, as a page does under a browser's zoom; `pixelRatio()` is the display's pixels per point times the scale; positions in events, layouts and scroll offsets are the app's points. A change of the scale lays the app out again where it is: views keep their state and focus, and scroll views keep the content at their start. What the system draws keeps the system's size: menus, alerts, pickers, title bars and the text cursor; a web view's frame grows with the app and its page keeps its own zoom.
+Change the token to let users zoom while the app runs:
+
+```tsx tabs
+import { setTheme } from "nsh";
+import theme from "./theme.json"; // the file `"theme"` in nsh.json names
+
+function zoom(fontSize: number) {
+  const { cssVars } = theme;
+  setTheme({ cssVars: { ...cssVars, theme: { ...cssVars.theme, "font-size": `${fontSize}px` } } });
+}
+
+zoom(18);
+```
+
+```rust tabs
+use nsh_base::theme;
+use nsh_core::prelude::*;
+
+fn zoom(font_size: f32) {
+    let mut theme = (*theme()).clone();
+    theme.set_number("font-size", font_size);
+    set_tokens(theme);
+}
+
+zoom(18.0);
+```
+
+The app sets the token while it runs. To keep the user's choice, store it and set it again at launch.
+
+An embedding app can zoom the NSH app too: `AppView::set_ui_scale(1.25)` in Rust on GPUI, macOS, Linux and Windows, `uiScale` in Swift on iOS, `setUiScale` in Java on Android, the `uiScale` option and `player.setUiScale` on the [web](./web.md). The two multiply: a base font size of 20 under a scale of 2 draws the app 2.5 times as large. In a [terminal](./tui.md), where every frame is whole character cells, the base font size has no effect. The result goes from 0.5 to 3 (1 is the default); a value outside is held to the range, and one that is not a number above 0 counts as 1.
+
+The app needs no other code: it keeps laying out in its own points, in a window that many times smaller. `windowSize()` and the size classes read that window, so a wide window zoomed in can reach a narrower breakpoint, as a page does under a browser's zoom; `pixelRatio()` is the display's pixels per point times the scale; positions in events, layouts and scroll offsets are the app's points. A change of the scale lays the app out again where it is: views keep their state and focus, and scroll views keep the content at their start. Windows keep their size on the screen, so a zoomed window shows less content. What the system draws keeps the system's size: menus, alerts, pickers, title bars and the text cursor; a web view's frame grows with the app and its page keeps its own zoom.
 
 Interface zoom and text size are two conventions. The text size is a phone's system setting: it grows text, and boxes sized by their text, and keeps every other length. Interface zoom is a desktop app's setting: it grows the whole interface. They multiply: with a text size of 1.2 and a zoom of 1.25, text is drawn 1.5 times its size. `fontScale()` reads the text size alone.
 

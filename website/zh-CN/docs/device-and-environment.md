@@ -234,7 +234,7 @@ text("Today")
 
 对于不会自动跟随文字的布局，读取 `font_scale()` 来调整，例如文字变大时把横排改为竖排：Rust 中 `.style_when(|| font_scale() > 1.3, |s| s.flex_col())`，TSX 中 `flexDirection: fontScale() > 1.3 ? "column" : "row"`。
 
-文字大小缩放的是文字：所有允许字体缩放的 `<Text>` 和 `<Input>`，以及平台的提示框和 toast。长度保持原样：间距、宽高、圆角、边框和图片，无论写成点数还是类名（`p-4`、`rounded-lg`、`w-[2rem]`）。按内容决定大小的盒子会随文字一起变大。要放大整个界面，嵌入它的应用可以设置[界面缩放](#界面缩放)。
+文字大小缩放的是文字：所有允许字体缩放的 `<Text>` 和 `<Input>`，以及平台的提示框和 toast。长度保持原样：间距、宽高、圆角、边框和图片，无论写成点数还是类名（`p-4`、`rounded-lg`、`w-[2rem]`）。按内容决定大小的盒子会随文字一起变大。要放大整个界面，用[界面缩放](#界面缩放)。
 
 在 Android 14 及以上，大字比小字放大得少，和系统自带的应用一致：设置为 2 时，14 点的文字按 26 点绘制，24 点的标题按 36 点而不是 48 点绘制。`font_scale()` 读到的仍是 2，所以让容器由文字撑开，不要用某个长度乘以 `font_scale()` 来算尺寸。应用或宿主应用自己设置的文字大小，会把所有文字放大同样的倍数。
 
@@ -398,9 +398,40 @@ text(move || format!("Times in {}", locale_settings().time_zone))
 
 ### 界面缩放
 
-提供界面缩放的桌面应用（如代码编辑器和浏览器）可以把整个 NSH 应用放大或缩小：Rust 中 GPUI、macOS、Linux 和 Windows 的 `AppView::set_ui_scale(1.25)`，iOS 上 Swift 的 `uiScale`，Android 上 Java 的 `setUiScale`，[网页](./web.md)上的 `uiScale` 选项和 `player.setUiScale`。文字、间距、尺寸、圆角、边框、阴影、图片和图标一起放大，并对齐到整设备像素，细线仍保持一个像素宽。倍数范围是 0.5 到 3（默认 1）；超出范围的值取边界值，不是大于 0 的数时按 1 处理。
+界面缩放把整个应用放大或缩小，就像代码编辑器和浏览器的缩放。它由应用主题的基准字号决定，即 `font-size` token。默认是 16 点，设为 20 时整个界面按 1.25 倍绘制。文字、间距、尺寸、圆角、边框、阴影、图片和图标一起放大，并对齐到整设备像素，细线仍保持一个像素宽。
 
-应用不用为此做任何事：它仍按自己的点布局，窗口相应缩小为原来的几分之一。`windowSize()` 和尺寸类别读到的是这个窗口，所以宽窗口放大后可能切换到较窄的断点，和浏览器缩放网页时一样；`pixelRatio()` 是屏幕每点的像素数乘以倍数；事件中的位置、布局和滚动位置都是应用自己的点。倍数变化时应用就地重新布局：视图保留状态和焦点，滚动视图开头显示的内容不变。系统绘制的部分保持系统的大小：菜单、提示框、选择器、标题栏和文本光标；网页视图的框随应用放大，网页内容保留自己的缩放。
+要让用户在运行时缩放，修改这个 token：
+
+```tsx tabs
+import { setTheme } from "nsh";
+import theme from "./theme.json"; // nsh.json 的 `"theme"` 指向的文件
+
+function zoom(fontSize: number) {
+  const { cssVars } = theme;
+  setTheme({ cssVars: { ...cssVars, theme: { ...cssVars.theme, "font-size": `${fontSize}px` } } });
+}
+
+zoom(18);
+```
+
+```rust tabs
+use nsh_base::theme;
+use nsh_core::prelude::*;
+
+fn zoom(font_size: f32) {
+    let mut theme = (*theme()).clone();
+    theme.set_number("font-size", font_size);
+    set_tokens(theme);
+}
+
+zoom(18.0);
+```
+
+应用只在运行期间设置它。要保留用户的选择，自己保存，下次启动时再设置。
+
+宿主应用也可以缩放嵌入的 NSH 应用：Rust 中 GPUI、macOS、Linux 和 Windows 的 `AppView::set_ui_scale(1.25)`，iOS 上 Swift 的 `uiScale`，Android 上 Java 的 `setUiScale`，[网页](./web.md)上的 `uiScale` 选项和 `player.setUiScale`。两者相乘：基准字号 20、宿主缩放 2 时，应用按 2.5 倍绘制。在[终端](./tui.md)里，每个框都是整数个字符格，基准字号不起作用。结果的范围是 0.5 到 3（默认 1）；超出范围的值取边界值，不是大于 0 的数时按 1 处理。
+
+除此之外应用不用做任何事：它仍按自己的点布局，窗口相应缩小为原来的几分之一。`windowSize()` 和尺寸类别读到的是这个窗口，所以宽窗口放大后可能切换到较窄的断点，和浏览器缩放网页时一样；`pixelRatio()` 是屏幕每点的像素数乘以倍数；事件中的位置、布局和滚动位置都是应用自己的点。倍数变化时应用就地重新布局：视图保留状态和焦点，滚动视图开头显示的内容不变。窗口在屏幕上的大小不变，所以放大后窗口里能显示的内容变少。系统绘制的部分保持系统的大小：菜单、提示框、选择器、标题栏和文本光标；网页视图的框随应用放大，网页内容保留自己的缩放。
 
 界面缩放和文字大小是两种惯例。文字大小是手机的系统设置：放大文字和随文字定尺寸的框，其他长度不变。界面缩放是桌面应用的设置：放大整个界面。两者相乘：文字大小 1.2、界面缩放 1.25 时，文字按 1.5 倍绘制。`fontScale()` 只读文字大小。
 

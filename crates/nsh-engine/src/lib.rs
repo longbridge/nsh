@@ -4193,7 +4193,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         let js_tokens = core.tokens().clone();
         let js_appearance = core.appearance();
-        let state = State {
+        let mut state = State {
             core,
             late_fonts,
             published_content_height: None,
@@ -4239,6 +4239,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             environment: config.environment,
             shaders_unavailable: false,
             app_environment: HostEnvironment::default(),
+            base_font_scale: 1.0,
             host: config.host.clone(),
             url_opens: Vec::new(),
             host_requests: Vec::new(),
@@ -4260,7 +4261,13 @@ impl<M: TextEngine + 'static> Driver<M> {
 
         let mut environment = config.environment;
         environment.window = config.viewport;
-        let environment = environment.at_ui_scale();
+        state.environment = environment;
+        // An embedding app's theme and a Rust app's are known by now: the
+        // app reads its window at their base font size from the start.
+        if state.core.base_font_scale() != state.base_font_scale {
+            apply_environment(None, &mut state, environment);
+        }
+        let environment = in_app_points(environment, state.base_font_scale);
         let start = Instant::now();
         let mut driver = Driver {
             state,
@@ -5592,6 +5599,9 @@ struct State<M: TextEngine> {
     /// user's (`setLocale`, `setFontScale`), written over the platform's
     /// as an embedding app's own are.
     app_environment: HostEnvironment,
+    /// The theme's base font size over its default, as the environment was
+    /// last applied with it ([`Core::base_font_scale`]).
+    base_font_scale: f32,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
     /// What waits for the rows of a selection.
@@ -6490,6 +6500,17 @@ impl<M: TextEngine> State<M> {
         more
     }
 
+    /// Scales the interface with the theme's base font size when it changed
+    /// ([`Core::base_font_scale`]); whether it did, so that JS's views
+    /// follow the environment in another round.
+    fn follow_base_font_size(&mut self, script: Option<&Script>) -> bool {
+        let changed = self.core.base_font_scale() != self.base_font_scale;
+        if changed {
+            apply_environment(script, self, self.environment);
+        }
+        changed
+    }
+
     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
         // Timed for the performance monitor and the trace only. The paced
         // binds below keep their own clock: it bounds them.
@@ -6612,6 +6633,8 @@ impl<M: TextEngine> State<M> {
             if let Some(apply_start) = apply_start {
                 apply += apply_start.elapsed();
             }
+            // A theme with another base font size scales the frame it is in.
+            let mut rescaled = self.follow_base_font_size(script);
             if let Some(batch) = self.core.commit() {
                 if !self.screen.insets.is_empty() {
                     for item in &batch.items {
@@ -6664,6 +6687,7 @@ impl<M: TextEngine> State<M> {
             if reapplied {
                 apply_environment(script, self, self.environment);
             }
+            rescaled |= self.follow_base_font_size(script);
             // Only a display frame binds overscan (the loop above), so a
             // turn between frames does not go round for it.
             let more_paced =
@@ -6678,6 +6702,7 @@ impl<M: TextEngine> State<M> {
                 && !retheme
                 && !reappearance
                 && !reapplied
+                && !rescaled
                 && !more_paced
                 && !urls
                 && !host
@@ -6931,6 +6956,16 @@ fn moved_only(
         && shown.scale_factor == next.scale_factor
 }
 
+/// `env` in the app's points: the platform's divided by the UI scale, the
+/// embedding app's zoom times the theme's base font size over its default.
+/// A terminal's content is whole character cells, which nothing scales.
+fn in_app_points(mut env: Environment, base_font_scale: f32) -> Environment {
+    if env.cell.is_none() {
+        env.ui_scale = nsh_core::platform::clamp_ui_scale(env.ui_scale) * base_font_scale;
+    }
+    env.at_ui_scale()
+}
+
 /// Gives the core and JS the environment `env`.
 fn apply_environment<M: TextEngine>(
     script: Option<&Script>,
@@ -6949,8 +6984,8 @@ fn apply_environment<M: TextEngine>(
         Some(locale) => locale.right_to_left(),
         None => state.core.lays_out_rtl(&env),
     };
-    // The app's points: the platform's divided by the UI scale.
-    let env = env.at_ui_scale();
+    state.base_font_scale = state.core.base_font_scale();
+    let env = in_app_points(env, state.base_font_scale);
     let scaled = set_ui_scale(state, env.ui_scale);
     state.core.set_font_scaling(font_scaling(&env));
     state.core.set_class_environment(class_environment(&env));

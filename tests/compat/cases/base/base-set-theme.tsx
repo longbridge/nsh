@@ -6,8 +6,9 @@
 // its tokens follow, in each appearance, a page's `headerClass` among them;
 // a derived theme's `calc()`, `var()` and `clamp()` resolve;
 // a theme with a value NSH cannot read throws a `TypeError` and the theme
-// in force stays; `null` gives nsh.json's back. Its script checks each.
-import { Text, View, cleanup, setColorScheme, setTheme, signal, token } from "nsh";
+// in force stays; the base font size (`font-size`) scales the interface;
+// `null` gives nsh.json's back. Its script checks each.
+import { Text, View, cleanup, pixelRatio, setColorScheme, setTheme, signal, token } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
 
 const pages = createNavStack<string>(["page"]);
@@ -35,6 +36,7 @@ const malformed = [
 ] as const;
 
 function BaseSetTheme() {
+  const ratio = pixelRatio();
   const result = signal("none");
   // The next cases see nsh.json's theme in the system's appearance.
   cleanup(() => {
@@ -47,6 +49,7 @@ function BaseSetTheme() {
       <Text>{`theme primary ${token("primary")}`}</Text>
       <Text>{`theme radius-card ${token("radius-card")}`}</Text>
       <Text>{`theme font-weight-medium ${token("font-weight-medium")}`}</Text>
+      <Text>{`theme zoom ${pixelRatio() / ratio}`}</Text>
       <Text>{`theme result ${result()}`}</Text>
       <View testID="themed" class="h-4 bg-up rounded-(--radius)" />
       <View testID="themed-calc" class="h-4 rounded-[calc(var(--radius)*0.5)]" />
@@ -108,6 +111,9 @@ function BaseSetTheme() {
         }}
       >
         <Text>Set a derived theme</Text>
+      </View>
+      <View testID="set-font-size" onPress={() => setTheme({ cssVars: { theme: { "font-size": "1.5rem" } } })}>
+        <Text>Set a base font size</Text>
       </View>
       <View
         testID="built"

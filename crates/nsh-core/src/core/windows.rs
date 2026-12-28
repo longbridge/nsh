@@ -317,8 +317,9 @@ impl<M: TextEngine> Core<M> {
 
     /// A window that fits its content (`sizeToContent`), the main one or
     /// one of the app's own: its root was laid out at its content's size on
-    /// those sides; the window is sized to it when it changes. The platforms do nothing for
-    /// it but carry out the request.
+    /// those sides; the window is sized to it when it changes, in the
+    /// screen's points (the content's times the UI scale). The platforms do
+    /// nothing for it but carry out the request.
     pub(super) fn fit_window(&mut self, key: Key, layout: LayoutId) {
         let id = self.nodes[key as usize].id;
         let Some(record) = self.windows.get_mut(&id) else {
@@ -331,8 +332,8 @@ impl<M: TextEngine> Core<M> {
         }
         let laid_out = self.layout.unrounded_layout(layout).size;
         let size = crate::geometry::size(
-            Points(laid_out.width.ceil()),
-            Points(laid_out.height.ceil()),
+            Points((laid_out.width * self.ui_scale).ceil()),
+            Points((laid_out.height * self.ui_scale).ceil()),
         );
         if record.fitted == Some(size) {
             return;
@@ -369,7 +370,9 @@ impl<M: TextEngine> Core<M> {
             return Some(size);
         }
         if self.window_ids.values().any(|(id, _)| *id == node.id) {
-            return self.windows.get(&node.id).and_then(|r| r.fitted.or(r.size));
+            // Windows are sized in the screen's points, laid out in the app's.
+            let size = self.windows.get(&node.id).and_then(|r| r.fitted.or(r.size));
+            return size.map(|size| size / self.ui_scale);
         }
         let window = self.window_of(key);
         if window != crate::ROOT_ID
