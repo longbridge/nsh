@@ -1620,7 +1620,8 @@ impl LateDrag {
     /// The button went up. A pointer that did not move during the native drag leaves the
     /// window where the press found it: the window server puts it back there. It goes to
     /// its place again, by way of another one, since AppKit may still have it there and would
-    /// not send the same place. A window the app moved meanwhile stays where it is.
+    /// not send the same place. A window the app moved meanwhile is left to the window server,
+    /// as in a drag that started on time.
     pub(crate) fn released(self, window: &NSWindow) {
         // AppKit may have heard of the way back by now, or not yet.
         let at = window.frame().origin;
