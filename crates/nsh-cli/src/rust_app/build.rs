@@ -232,14 +232,6 @@ impl RustApp {
         apply_rustc_cache(&mut cmd);
         if let Some(profile) = profile {
             cmd.args(["--profile", profile]);
-            if profile == RUNNER_PROFILE && optimize_size() {
-                if env::var_os("CARGO_PROFILE_RUNNER_LTO").is_none() {
-                    cmd.env("CARGO_PROFILE_RUNNER_LTO", "fat");
-                }
-                if env::var_os("CARGO_PROFILE_RUNNER_CODEGEN_UNITS").is_none() {
-                    cmd.env("CARGO_PROFILE_RUNNER_CODEGEN_UNITS", "1");
-                }
-            }
         } else if release {
             cmd.arg("--release");
         }
@@ -2161,8 +2153,8 @@ pub(super) const DEV_OPTIMIZED_CRATES: &[&str] =
     &["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"];
 
 /// The profile the generated workspace builds release runners with
-/// (`nsh package`): `release` with rustc's default local ThinLTO (`lto = false`,
-/// `codegen-units = 16`), or fat LTO over 1 codegen unit under `--optimize-size`.
+/// (`nsh package`): `release` with fat LTO over one codegen unit and no
+/// symbol table.
 pub(super) const RUNNER_PROFILE: &str = "runner";
 /// The directory an Android runtime is written to: a Rust app's library
 /// (`rust`) has no development support, and a development session rebuilds

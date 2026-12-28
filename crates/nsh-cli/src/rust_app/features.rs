@@ -7,17 +7,6 @@ pub(crate) fn set_release_hosts() {
     RELEASE_HOSTS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Links this command's release runners with single-threaded fat LTO
-/// (`--optimize-size`, [`OPTIMIZE_SIZE`]).
-pub(crate) fn set_optimize_size(on: bool) {
-    OPTIMIZE_SIZE.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether `--optimize-size` is enabled for this command.
-pub(super) fn optimize_size() -> bool {
-    OPTIMIZE_SIZE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// What `nsh package` names and versions the app (`--id`, `--name`,
 /// `--version`, `--build`), so a Rust app's root reports the package's
 /// identity (`nsh_core::element::app_info`), as a TSX app's `appInfo()`

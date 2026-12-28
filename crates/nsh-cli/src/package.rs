@@ -1588,10 +1588,6 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) asset_url: Option<&'a str>,
     /// The web: package the shared runtime (`--shared-runtime`).
     pub(crate) shared_runtime: bool,
-    /// Optimize native packages for minimum binary size (`--optimize-size`):
-    /// compiles a feature-trimmed runner from source for TSX apps and enables
-    /// fat LTO for Rust runners.
-    pub(crate) optimize_size: bool,
     /// A development build for `nsh run`. Android: the APK is debuggable,
     /// so `AppActivity` takes the environment `nsh run` passes it.
     pub(crate) development: bool,
@@ -2443,14 +2439,14 @@ pub(crate) fn release_name_and_id(
 /// Whether a pure-TSX package builds its own runner from source instead of
 /// using the prebuilt runtime (and its link kit when available).
 ///
-/// Building a runner from source is opt-in via `--optimize-size`, except for
+/// Pure-TSX apps package from the prebuilt fat-LTO runtime (and its link kit,
+/// which dead-strips unused `nsh/base` parts in under a second), except for
 /// cross-architecture macOS packages (`--arch x86_64` / `--arch universal` on
 /// Apple silicon, or vice versa) where an installed distribution carries only
 /// this processor's slice.
 fn needs_source_trimmed_runner(options: &PackageOptions<'_>) -> bool {
-    options.optimize_size
-        || (options.target == PackageTarget::Macos
-            && options.arch.is_some_and(|arch| arch != Arch::native()))
+    options.target == PackageTarget::Macos
+        && options.arch.is_some_and(|arch| arch != Arch::native())
 }
 
 /// Whether the TSX app at `entry` builds its own release runner for
@@ -5705,7 +5701,6 @@ pub(crate) mod tests {
                 device: None,
                 asset_url: None,
                 shared_runtime: false,
-                optimize_size: false,
                 development: false,
             })
             .unwrap_err();
@@ -5748,7 +5743,6 @@ pub(crate) mod tests {
             device: None,
             asset_url: None,
             shared_runtime: false,
-            optimize_size: false,
             development: false,
         };
         let error = |options| package(options).unwrap_err().to_string();
@@ -5837,7 +5831,6 @@ pub(crate) mod tests {
             device: Some("emulator-5554"),
             asset_url: None,
             shared_runtime: false,
-            optimize_size: false,
             development: false,
         };
         for target in [
@@ -8716,8 +8709,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pure_tsx_packages_skip_source_runner_unless_optimize_size_or_cross_arch() {
-        let base = |target, arch, optimize_size| PackageOptions {
+    fn pure_tsx_packages_skip_source_runner_unless_cross_arch() {
+        let base = |target, arch| PackageOptions {
             entry: Path::new("App.tsx"),
             target,
             out: Path::new(".nsh/out"),
@@ -8734,7 +8727,6 @@ pub(crate) mod tests {
             device: None,
             asset_url: None,
             shared_runtime: false,
-            optimize_size,
             development: false,
         };
         // Default packaging uses the prebuilt runtime / link kit for every target.
@@ -8747,12 +8739,8 @@ pub(crate) mod tests {
             PackageTarget::Android,
         ] {
             assert!(
-                !needs_source_trimmed_runner(&base(target, None, false)),
+                !needs_source_trimmed_runner(&base(target, None)),
                 "{target:?} should use prebuilt runner / link kit by default"
-            );
-            assert!(
-                needs_source_trimmed_runner(&base(target, None, true)),
-                "{target:?} with --optimize-size should opt into source trimming"
             );
         }
         // Native macOS arch stays on the prebuilt runner / link kit; cross-arch
@@ -8760,12 +8748,10 @@ pub(crate) mod tests {
         assert!(!needs_source_trimmed_runner(&base(
             PackageTarget::Macos,
             Some(Arch::native()),
-            false
         )));
         assert!(needs_source_trimmed_runner(&base(
             PackageTarget::Macos,
             Some(Arch::Universal),
-            false
         )));
         let other = match Arch::native() {
             Arch::Arm64 => Arch::X86_64,
@@ -8774,7 +8760,6 @@ pub(crate) mod tests {
         assert!(needs_source_trimmed_runner(&base(
             PackageTarget::Macos,
             Some(other),
-            false
         )));
     }
 }

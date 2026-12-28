@@ -952,7 +952,6 @@ fn package_for_run(
         device: None,
         asset_url: None,
         shared_runtime: false,
-        optimize_size: false,
         development: true,
     })
 }

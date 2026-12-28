@@ -33,11 +33,11 @@ under a second. `nsh-ios-app` gates `nsh/base` parts the same way (Mach-O aliase
 `nsh package --target ios` / `ios-simulator` relinks via `runner_link::Os::Ios` (reusing `macos-linker`) whenever an iOS
 link kit (`nsh-ios-app.link/`) sits beside the prebuilt runner. `nsh package` (Linux, macOS, Windows, Android, iOS) builds a release runner with only the Cargo
 features the app can reach (`crates/nsh-cli/src/native_features.rs`, on the gates of `linked_gates`) for apps with Rust
-crates, for cross-architecture macOS builds (`--arch`), and for pure-TSX apps when `--optimize-size` is passed
-(`package.rs` `trimmed_runner`). By default, pure-TSX apps package directly from the prebuilt runner (and its link kit
-when present) without invoking Cargo, keeping packaging sub-second. Under `--optimize-size` (with `cargo` installed and
-`NSH_RUNTIME` unset), the runner builds in `.nsh/rust` from nsh's crates (the CLI's checkout, else crates.io at the
-CLI's version) with fat LTO; a failure warns and falls back to the prebuilt runner.
+crates and for cross-architecture macOS builds (`--arch`, `package.rs` `trimmed_runner`), linking with fat LTO over one
+codegen unit (`RUNNER_PROFILE`) for minimum binary size. Pure-TSX apps package directly from the prebuilt fat-LTO runner
+(and its link kit when present) without invoking Cargo, keeping packaging sub-second; a cross-arch source build builds
+in `.nsh/rust` from nsh's crates (the CLI's checkout, else crates.io at the CLI's version) and warns and falls back to
+the prebuilt runner on failure.
 
 What is kept:
 

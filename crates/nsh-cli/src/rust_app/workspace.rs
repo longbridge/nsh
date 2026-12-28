@@ -112,18 +112,16 @@ panic = \"abort\"
 [profile.web.build-override]
 strip = \"none\"
 
-# The release runners `nsh package` builds: `release` with rustc's default
-# local ThinLTO (`lto = false`, `codegen-units = 16`) and no symbol table,
-# keeping cold and incremental packaging fast while preserving full release
-# runtime performance. `--optimize-size` overrides this to single-threaded
-# fat LTO over 1 codegen unit via `CARGO_PROFILE_RUNNER_*`. A profile of
-# their own, so `nsh run --release` keeps building its host with its symbols.
-# Host proc-macro dylibs and build scripts stay unstripped so macOS's linker
-# never produces broken LINKEDIT tables.
+# The release runners `nsh package` builds: fat LTO over one codegen unit
+# and no symbol table, for minimum binary size and full release runtime
+# performance. A profile of their own, so `nsh run --release` keeps
+# building its host without LTO and with its symbols. Host proc-macro
+# dylibs and build scripts stay unstripped so macOS's linker never produces
+# broken LINKEDIT tables.
 [profile.{RUNNER_PROFILE}]
 inherits = \"release\"
-lto = false
-codegen-units = 16
+lto = \"fat\"
+codegen-units = 1
 strip = true
 
 [profile.{RUNNER_PROFILE}.build-override]

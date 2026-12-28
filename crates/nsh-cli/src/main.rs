@@ -1004,14 +1004,6 @@ struct PackageArgs {
     /// Not for an app with Rust components or wasm-bindgen glue.
     #[arg(long)]
     shared_runtime: bool,
-    /// Optimize native packages for minimum binary size: compiles a
-    /// feature-trimmed runner from source for TSX apps and links Rust
-    /// runners with single-threaded fat LTO (`lto = "fat"`,
-    /// `codegen-units = 1`). Without it, TSX apps package from the
-    /// prebuilt runtime / link kit and Rust runners build without
-    /// cross-crate LTO (`lto = false`, 16 codegen units).
-    #[arg(long)]
-    optimize_size: bool,
 }
 
 /// `nsh compat`'s actions.
@@ -1575,15 +1567,12 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
     let unify = shares_dev_build(&command);
     // A Rust app's root reports what the package names and versions it.
     if let Command::Package(args) = &command {
-        rust_app::set_optimize_size(args.optimize_size);
         rust_app::set_package_identity(rust_app::PackageIdentity {
             id: args.id.clone(),
             name: args.name.clone(),
             version: args.version.clone(),
             build: args.build,
         });
-    } else {
-        rust_app::set_optimize_size(false);
     }
     // The target whose hosts or runtime the command builds: an nshm the
     // app lists for other targets only (`"targets"`) is not linked. A
@@ -1877,7 +1866,6 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 device,
                 asset_url,
                 shared_runtime,
-                optimize_size,
             } = *args;
             check::advise(&entry);
             let mut config = package::read_config(&entry)?;
@@ -1908,7 +1896,6 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 device: device.as_deref(),
                 asset_url: asset_url.as_deref(),
                 shared_runtime,
-                optimize_size,
                 development: false,
             })
         }

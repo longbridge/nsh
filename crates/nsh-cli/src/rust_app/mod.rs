@@ -129,11 +129,6 @@ static RUNTIMES: std::sync::Mutex<Vec<(crate::runtime::Platform, bool, Option<St
 /// the app ships at ([`RustApp::host`]).
 static RELEASE_HOSTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Set by `nsh package --optimize-size`: release runners link with
-/// single-threaded fat LTO (`lto = "fat"`, `codegen-units = 1`) instead of
-/// `lto = false` (rustc's default local ThinLTO).
-static OPTIMIZE_SIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// The Rust nshm each app described by this command links through Cargo
 /// alone, by the app's directory ([`RustApp::dir`]), as describing it last
 /// found them ([`RustApp::describe`], [`nshm_linked_through_cargo`]).
