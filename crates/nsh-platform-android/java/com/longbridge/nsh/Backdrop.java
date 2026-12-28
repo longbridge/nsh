@@ -140,6 +140,19 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private static final int RETRY_MAX = 960;
     /** The wait for three or more drawn backdrops, as before this change. */
     private static final int RETRY_MANY = 30;
+    /**
+     * The most backdrops the RenderThread may visit to prepare one ({@link #walks}): six that each
+     * draw the ones before stay within it. One past it is recorded into a picture, which refers to
+     * no node and so leaves out the blur of those behind it.
+     */
+    private static final int WALKS_MAX = 32;
+    /**
+     * How many backdrops preparing this one's node visits, itself included. The RenderThread walks
+     * what a node refers to again for every reference (`RenderNode::prepareTreeImpl`) and keeps a
+     * list of the images it meets there, so backdrops that each draw the ones before double it
+     * every time: twenty on a page took gigabytes (#8715).
+     */
+    private int walks = 1;
     /** Frames recorded into the node in a row because a picture was costly. */
     private int costlyFrames;
     /** Frames to go on recording into the node before a picture is tried again; grows after each try. */
@@ -311,6 +324,11 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         recorded.inset(-reach, -reach);
         recordings++;
         pictured = !animating && !needsRenderNodes(chain, from);
+        walks = pictured ? 1 : walks(chain, from);
+        if (walks > WALKS_MAX) {
+            pictured = true;
+            walks = 1;
+        }
         if (pictured) {
             long started = System.nanoTime();
             android.graphics.Picture picture = new android.graphics.Picture();
@@ -370,6 +388,39 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             if (b.window == window && b.node.hasDisplayList()) backdrops++;
         }
         return backdrops;
+    }
+
+    /** What {@link #walks} is when what is behind, from `chain[from]` on, is recorded into the node. */
+    private int walks(java.util.List<View> chain, int from) {
+        int walks = 1;
+        for (int i = 0; i < attached.size(); i++) {
+            Backdrop b = attached.get(i);
+            if (b != this && b.window == window && b.node.hasDisplayList() && drawnBehind(b.view, chain, from)) {
+                walks += b.walks;
+            }
+        }
+        return walks;
+    }
+
+    /**
+     * Whether {@link #behind} draws `v`, from `chain[from]` on: it is a group of the chain, or in a
+     * view that a group of the chain draws before the next one.
+     */
+    private static boolean drawnBehind(View v, java.util.List<View> chain, int from) {
+        int depth = 0;
+        for (android.view.ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) depth++;
+        View at = v, below = null;
+        while (depth >= chain.size() || chain.get(depth) != at) {
+            if (depth == 0 || !(at.getParent() instanceof View)) return false;
+            below = at;
+            at = (View) at.getParent();
+            depth--;
+        }
+        if (depth < from || depth + 1 >= chain.size()) return false;
+        if (below == null) return true;
+        ViewGroup group = (ViewGroup) at;
+        return below.getVisibility() == View.VISIBLE && !onlyBlurs(below)
+                && group.indexOfChild(below) < group.indexOfChild(chain.get(depth + 1));
     }
 
     /** How many views are behind, in the blur's reach or not: those the node would refer to. */

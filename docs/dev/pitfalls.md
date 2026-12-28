@@ -882,6 +882,10 @@ Things that were found the hard way. Read the section of the area you change bef
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
   and 808 ms in the first frame. A view that draws nothing but its blurred backdrop (`Backdrop.onlyBlurs`) is left
   out of the backdrops behind it, which then blur what lies behind the whole stack: about 3 ms a frame.
+  Blurred views that draw something of their own are recorded, and each one in the reach of the next doubled the walk
+  again: 24 of them took 0.5 GB and 1.5 s of an emulator's RenderThread as a page faded in, as hwui also lists the
+  images (cached shadows, icons) it meets at every visit (#8715). A backdrop that would visit more than 32
+  (`Backdrop.walks`) is recorded into a picture instead, without the blur of those behind it.
   A press ripple drawn into the picture first would start its press or release animation there, in software,
   where Android 12+ skips it, and then draw on the RenderThread with animations that never started: a view drawn
   before any backdrop showed no ripple (#4281). NSH's ripples (`Ripple`) draw nothing into a backdrop's picture,
