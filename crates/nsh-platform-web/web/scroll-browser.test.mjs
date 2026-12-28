@@ -124,7 +124,7 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
-test('Tab goes through a right-to-left horizontal scroll view from its right', { skip: !chromium }, async (t) => {
+test('the reading order of a right-to-left horizontal scroll view starts at its right', { skip: !chromium }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-rtl-reading-browser-'));
   try {
     const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');

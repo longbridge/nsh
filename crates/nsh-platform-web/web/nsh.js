@@ -273,6 +273,17 @@ const READING_ORDER = typeof CSS !== "undefined" && !!CSS.supports?.("reading-fl
  * (negated), then by their tops. The edges are each a rounded left plus a
  * rounded width: one above the other, they can be a hair apart. */
 const fromRight = (a, b, topA, topB) => (Math.abs(a - b) < 0.01 ? topA - topB : a - b);
+/** The children of `host`, the content of a horizontal scroll view laid out
+ * right to left, in the order they are read, each with its frame. Apart from
+ * the loops for the other scroll views, which it would slow down. */
+const kidsFromRight = (host) => {
+  const kids = [];
+  for (const child of host.children) {
+    const f = (child._list ? child.lastElementChild : child)?._frame;
+    if (f && (child._id !== undefined || child._list)) kids.push([child, f]);
+  }
+  return kids.sort(([, a], [, b]) => fromRight(-(a[0] + a[2]), -(b[0] + b[2]), a[1], b[1]));
+};
 /** How far back a pointer's velocity is measured (ms). */
 const VELOCITY_WINDOW = 100;
 /** How long a tap's press on a field waits for the focus the mouse events
@@ -4690,7 +4701,6 @@ class Player {
       if (held?.intersectsNode(host)) continue;
       const scroll = host._kind === "scroll" || host._screenOrder ? host : host.parentNode;
       const horizontal = scroll?._screenOrder ? scroll._screenOrder === "horizontal" : !!scroll?._horizontal;
-      const rtl = horizontal && scroll._rightToLeft;
       // Each child's start and end along the axis, then across it, and
       // its place among them in the DOM.
       const kids = [];
@@ -4699,14 +4709,15 @@ class Player {
         const f = (child._list ? child.lastElementChild : child)?._frame;
         if (!f || (child._id === undefined && !child._list)) continue;
         const at = kids.length;
-        // Right to left, the start is the right edge.
-        if (rtl) kids.push([-(f[0] + f[2]), -f[0], f[1], f[1] + f[3], child, at]);
-        else kids.push(horizontal ? [f[0], f[0] + f[2], f[1], f[1] + f[3], child, at] : [f[1], f[1] + f[3], f[0], f[0] + f[2], child, at]);
+        kids.push(horizontal ? [f[0], f[0] + f[2], f[1], f[1] + f[3], child, at] : [f[1], f[1] + f[3], f[0], f[0] + f[2], child, at]);
       }
       if (kids.length < 2) continue;
       const after = kids[kids.length - 1][4].nextSibling;
-      if (rtl) kids.sort((a, b) => fromRight(a[0], b[0], a[2], b[2]));
-      else kids.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
+      if (scroll?._rightToLeft) {
+        // The start is the right edge.
+        for (const k of kids) [k[0], k[1]] = [-k[1], -k[0]];
+        kids.sort((a, b) => fromRight(a[0], b[0], a[2], b[2]));
+      } else kids.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
       if (kids.every((k, i) => k[5] === i)) continue;
       // Sorted along the axis, a child overlaps only those that start
       // before it ends.
@@ -4786,15 +4797,23 @@ class Player {
   orderReading() {
     for (const host of this.readingHosts) {
       const scroll = host._kind === "scroll" || host._screenOrder ? host : host.parentNode;
+      if (scroll?._rightToLeft) {
+        // Never a list, whose cells come and go: the rank is enough.
+        host.classList.add("nsh-reading");
+        kidsFromRight(host).forEach(([child], i) => {
+          if (child._readingOrder === i) return;
+          child._readingOrder = i;
+          child.style.readingOrder = String(i);
+        });
+        continue;
+      }
       const horizontal = scroll?._screenOrder ? scroll._screenOrder === "horizontal" : !!scroll?._horizontal;
-      const rtl = horizontal && scroll._rightToLeft;
       const kids = [];
       for (const child of host.children) {
         const f = (child._list ? child.lastElementChild : child)?._frame;
-        if (f && (child._id !== undefined || child._list)) kids.push(horizontal ? [rtl ? -(f[0] + f[2]) : f[0], f[1], child] : [f[1], f[0], child]);
+        if (f && (child._id !== undefined || child._list)) kids.push(horizontal ? [f[0], f[1], child] : [f[1], f[0], child]);
       }
-      if (rtl) kids.sort((a, b) => fromRight(a[0], b[0], a[1], b[1]));
-      else kids.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      kids.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
       host.classList.add("nsh-reading");
       // Each child's position along the axis is its order when those are
       // apart by a pixel or more: a cell keeps it while the list scrolls,
