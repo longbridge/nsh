@@ -1522,9 +1522,9 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
         // frame of the animation reached the screen: the alert showed only
         // once it was over, some 270 ms late (#8700).
         Some(_) => {
-            let key = surface.key();
-            DispatchQueue::main().exec_async(move || {
-                if let Some(surface) = crate::surface::find(key) {
+            let surface = Rc::downgrade(surface);
+            crate::surface::after_batch(move || {
+                if let Some(surface) = surface.upgrade() {
                     show_sheet(&surface, id);
                 }
             });
