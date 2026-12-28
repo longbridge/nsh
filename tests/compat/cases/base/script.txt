@@ -4977,7 +4977,8 @@ expect .name
 type label:Complete ,ma
 absent .name
 tap text:mapType
-expect Completed: use io; println.private(value,Map<K, V> | null)
+# The next choice has no closing delimiter and stays literal.
+expect Completed: use io; println.private(value,Map<K, V> | null ${2|a,b)
 expect Accepted: mapType
 # The fifth editor's diagnostics: the unnecessary code in its part's
 # style, the deprecated code (also a warning) struck through and underlined.
