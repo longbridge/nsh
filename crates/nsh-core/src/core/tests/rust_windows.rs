@@ -1906,6 +1906,12 @@ fn rust_windows_fit_their_content_at_the_ui_scale() {
     let zoomed = fits(&c.commit().unwrap());
     assert!(zoomed.contains(&(None, Some(240.0))), "{zoomed:?}");
     assert!(zoomed.contains(&(Some(600.0), Some(400.0))), "{zoomed:?}");
+
+    // 200 * 1.2 is a hair over 240 in `f32`.
+    c.set_ui_scale(1.2);
+    let zoomed = fits(&c.commit().unwrap());
+    assert!(zoomed.contains(&(None, Some(144.0))), "{zoomed:?}");
+    assert!(zoomed.contains(&(Some(360.0), Some(240.0))), "{zoomed:?}");
 }
 
 /// Escape bound in the app root and in two windows of the app's own

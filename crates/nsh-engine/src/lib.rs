@@ -6636,10 +6636,11 @@ impl<M: TextEngine> State<M> {
             // A theme with another base font size scales the frame it is in.
             let mut rescaled = self.follow_base_font_size(script);
             if let Some(batch) = self.core.commit() {
-                if !self.screen.insets.is_empty() {
+                if !self.screen.insets.is_empty() || !self.screen.headers.is_empty() {
                     for item in &batch.items {
                         if let nsh_core::MountItem::Delete { id } = item {
                             self.screen.insets.retain(|r| r.0 != *id);
+                            self.screen.headers.retain(|r| r.0 != *id);
                         }
                     }
                 }
@@ -7011,6 +7012,9 @@ struct ScreenLengths {
     roots: Vec<(NodeId, Size<Points>, EdgeInsets)>,
     /// The insets screens and modals last reported (`EventKind::Insets`).
     insets: Vec<(NodeId, EdgeInsets)>,
+    /// Where screens' content starts below their native headers
+    /// ([`EngineControl::set_screen_header`]).
+    headers: Vec<(NodeId, Option<Points>)>,
     /// The area overlays are placed in ([`EngineControl::set_overlay_area`]).
     overlay_area: Option<Option<nsh_core::Bounds<Points>>>,
     /// The other roots' overlay areas and rooms.
@@ -7076,6 +7080,9 @@ fn set_ui_scale<M: TextEngine>(state: &mut State<M>, scale: f32) -> bool {
             .core
             .set_root_size(id, size / scale, insets.map(|i| *i / scale));
     }
+    for &(id, height) in &screen.headers {
+        state.core.set_screen_header(id, height.map(|h| h / scale));
+    }
     if let Some(area) = screen.overlay_area {
         state.core.set_overlay_area(area.map(|a| a / scale));
     }
@@ -7110,6 +7117,10 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
                 }
             }
         }
+        Message::ScreenHeader(id, height) => match screen.headers.iter_mut().find(|r| r.0 == *id) {
+            Some(header) => header.1 = *height,
+            None => screen.headers.push((*id, *height)),
+        },
         Message::OverlayArea(area) => screen.overlay_area = Some(*area),
         Message::RootOverlayArea(id, area) => {
             match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {

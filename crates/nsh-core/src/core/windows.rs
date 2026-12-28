@@ -331,10 +331,12 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let laid_out = self.layout.unrounded_layout(layout).size;
-        let size = crate::geometry::size(
-            Points((laid_out.width * self.ui_scale).ceil()),
-            Points((laid_out.height * self.ui_scale).ceil()),
-        );
+        // Whole points of the screen; 25 at 1.2, `30.000002` in `f32`, is 30.
+        let whole = |length: f32| {
+            let fitted = super::text_measure::ceil_to_pixel(Points(length), self.ui_scale);
+            Points((fitted.0 * self.ui_scale).round())
+        };
+        let size = crate::geometry::size(whole(laid_out.width), whole(laid_out.height));
         if record.fitted == Some(size) {
             return;
         }

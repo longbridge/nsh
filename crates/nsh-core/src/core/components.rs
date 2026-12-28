@@ -1475,6 +1475,9 @@ pub(super) struct Components {
     specs: FxHashMap<&'static str, Arc<ComponentSpec>>,
     /// The design tokens drawn with.
     pub(super) tokens: Arc<Tokens>,
+    /// [`Tokens::base_font_scale`] of [`Self::tokens`], which the engine
+    /// reads on every commit.
+    base_font_scale: f32,
     /// The app's tokens (a UI set's defaults, `nsh.json`'s theme, a Rust
     /// app's root): drawn with while the embedding app sets none
     /// ([`Core::set_host_tokens`]).
@@ -1827,6 +1830,7 @@ impl Default for Components {
             registry: Registry::default(),
             specs: FxHashMap::default(),
             tokens: Arc::new(Tokens::default()),
+            base_font_scale: 1.0,
             app_tokens: Arc::new(Tokens::default()),
             host_tokens: None,
             instances: FxHashMap::default(),
@@ -2462,7 +2466,7 @@ impl<M: TextEngine> Core<M> {
     /// app's UI scale ([`crate::platform::Environment::ui_scale`]).
     #[doc(hidden)]
     pub fn base_font_scale(&self) -> f32 {
-        self.components.tokens.base_font_scale()
+        self.components.base_font_scale
     }
 
     /// The tokens drawn with now: a signal of the surface, so only the
@@ -2479,6 +2483,7 @@ impl<M: TextEngine> Core<M> {
         }
         {
             let _entered = self.components.runtime.enter();
+            self.components.base_font_scale = tokens.base_font_scale();
             self.components.tokens = tokens;
             self.components
                 .runtime
