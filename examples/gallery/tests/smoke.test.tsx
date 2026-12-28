@@ -80,3 +80,17 @@ test("an effect shows what is typed in its inputs", async () => {
     await shows(`a paragraph the app added: ${n}`);
   }
 });
+
+test("a screenshot leaves the keys to an input in an effect", async () => {
+  const app = await open("./fixtures/smoke-effect-focus.tsx", desktop);
+  // A page's effects draw no form fields.
+  if (app.count("id:web")) return;
+  await app.type("id:line", "Ada");
+  // Headless nothing is drawn, and a screenshot rejects.
+  await app.screenshot().catch((error) => {
+    if (!String(error).includes("needs a real platform")) throw error;
+  });
+  await app.keyboard.press("backspace");
+  await app.waitFor("text:/value: Ad, blurs: 0/");
+  expect(app.value("id:line")).toBe("Ad");
+});

@@ -2007,13 +2007,15 @@ fn shape_gradient_geometry(
                 .linear_angle(box_size)
                 .unwrap_or(nsh_core::geometry::deg(180.0));
             // CSS: the gradient line through the center at `angle` (0 up,
-            // clockwise), long enough that corners get the end colors.
+            // clockwise), long enough that corners get the end colors. Core
+            // Animation has a color at right angles to its line in the unit
+            // square, not in the box, so its ends are not that line's but
+            // those that give every point of the box the same color.
             let (s, c) = (angle.0 as f64).sin_cos();
-            let len = (w * s).abs() + (h * c).abs();
-            let (dx, dy) = (s * len / 2.0, -c * len / 2.0);
-            let (cx, cy) = (w / 2.0, h / 2.0);
-            g.setStartPoint(CGPoint::new((cx - dx) / w, (cy - dy) / h));
-            g.setEndPoint(CGPoint::new((cx + dx) / w, (cy + dy) / h));
+            let (x, y) = (w * s, -h * c);
+            let k = (x.abs() + y.abs()) / (2.0 * (x * x + y * y));
+            g.setStartPoint(CGPoint::new(0.5 - x * k, 0.5 - y * k));
+            g.setEndPoint(CGPoint::new(0.5 + x * k, 0.5 + y * k));
             1.0
         }
     }
@@ -2121,6 +2123,71 @@ mod tests {
     fn sublayer_count(layer: &CALayer) -> usize {
         // SAFETY: reading the layer's sublayers, which this test owns.
         unsafe { layer.sublayers() }.map_or(0, |s| s.count())
+    }
+
+    /// The colors of a linear gradient change along its line only, at any angle
+    /// in a box of any shape.
+    #[test]
+    fn a_gradient_keeps_its_angle_in_a_wide_box() {
+        use nsh_core::{ColorStop, geometry::deg};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace, CGImageAlphaInfo,
+        };
+
+        let (w, h) = (300, 100);
+        let size = CGSize::new(w as CGFloat, h as CGFloat);
+        for kind in [
+            GradientKind::Linear { angle: deg(45.0) },
+            GradientKind::Linear { angle: deg(200.0) },
+            GradientKind::LinearCorner {
+                right: true,
+                bottom: true,
+            },
+        ] {
+            let stops = [0xff00_00ff, 0x0000_ffff].map(|c| ColorStop {
+                color: Color(c),
+                position: None,
+            });
+            let gradient = Gradient {
+                kind,
+                stops: stops.to_vec(),
+                repeating: false,
+            };
+            let g = CAGradientLayer::new();
+            g.setFrame(CGRect::new(CGPoint::ZERO, size));
+            shape_gradient(&g, &gradient, size);
+            // SAFETY: CoreGraphics owns the bitmap of `h` rows of `w` RGBA
+            // pixels, copied while the context lives.
+            let pixels = unsafe {
+                let context = CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    CGColorSpace::new_device_rgb().as_deref(),
+                    CGImageAlphaInfo::PremultipliedLast.0,
+                )
+                .unwrap();
+                g.renderInContext(&context);
+                let data = CGBitmapContextGetData(Some(&context)).cast::<[u8; 4]>();
+                std::slice::from_raw_parts(data, w * h).to_vec()
+            };
+            let box_size = nsh_core::Size::new(px(w as f32), px(h as f32));
+            let (s, c) = (kind.linear_angle(box_size).unwrap().0 as f64).sin_cos();
+            // The blue of the pixel `along` the line from the box's center and
+            // `across` it. The first row is the layer's last.
+            let blue = |along: f64, across: f64| {
+                let x = size.width / 2.0 + s * along + c * across;
+                let y = size.height / 2.0 - c * along + s * across;
+                pixels[(h - 1 - y as usize) * w + x as usize][2] as i32
+            };
+            for across in [-60.0, 60.0] {
+                let apart = blue(0.0, across) - blue(0.0, 0.0);
+                assert!(apart.abs() < 4, "{kind:?}: {apart} apart at {across}");
+            }
+            assert!(blue(40.0, 0.0) - blue(-40.0, 0.0) > 40, "{kind:?}");
+        }
     }
 
     #[test]

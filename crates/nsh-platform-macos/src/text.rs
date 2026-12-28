@@ -4031,6 +4031,8 @@ pub(crate) fn selection_down(
     };
     let range = with_selection(view, |s, _| {
         s.over_press.set(over_press);
+        // A word or an extended selection over a press target still lets the
+        // press through: only a drag past the slop takes it.
         match clicks {
             0 | 1 if shift => {
                 // Extends from the end away from the press.
@@ -4041,7 +4043,7 @@ pub(crate) fn selection_down(
                 };
                 s.anchor.set(anchor);
                 s.unit.set(Unit::Char);
-                s.dragging.set(true);
+                s.dragging.set(!over_press);
                 Some(extend(&text.text, anchor, caret, Unit::Char))
             }
             0 | 1 => {
@@ -4055,7 +4057,7 @@ pub(crate) fn selection_down(
                 let range = unit_at(&text.text, at, unit);
                 s.anchor.set(range);
                 s.unit.set(unit);
-                s.dragging.set(true);
+                s.dragging.set(!over_press);
                 Some(range)
             }
         }

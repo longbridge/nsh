@@ -1248,3 +1248,13 @@ when unconsumed by `onContextMenu`, `onAuxClick`). A non-primary button is a mou
 that `button`, followed by `onAuxClick` unless back navigation consumed `"back"`) and no `onPress`, as the hosts report
 it; there is no separate `mouseDown`/`mouseUp` step because NSH has no `onMouseDown`. Headless and `--target windows`
 for now (`TestStep::PressButton` carries it to a real host; `Native::press_button` rejects on other `--target` hosts).
+
+## Picked videos
+
+`Photos.pickVideo()` (`nsh-extra`'s `photos`, #7843) is Flutter's `image_picker` `pickVideo()`, beside `Picker`'s
+`pickImages` and `pickFiles`: one video or `null`, as `Camera.takePhoto` gives one photo. It takes no options. Its
+`PickedVideo` is `PickedImage`'s `{ file, size }` and `duration` in seconds, as `<Video>`'s `onLoad` gives it. `file` is
+a `File` whose bytes stay on disk, where Flutter's `XFile` and Expo's `ImagePicker` give a path or a URI: an app reads,
+plays and uploads a `File` without a grant for a path, and nobody has to delete it. Rust's `photos::pick_video()` gives
+`PickedVideo { file, duration }`, whose `file.size` is the size in pixels, as for a picked image. GPUI Kit has no
+counterpart.

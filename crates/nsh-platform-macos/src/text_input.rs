@@ -1726,12 +1726,10 @@ macro_rules! define_field {
                 #[unsafe(method(isAccessibilitySelectorAllowed:))]
                 fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
                     crate::access::on_main(|| {
-                        if selector == sel!(accessibilityPerformConfirm) {
-                            self.ivars().get().is_some_and(Ctx::can_confirm)
-                        } else {
+                        allows(self.ivars().get(), selector).unwrap_or_else(|| {
                             // SAFETY: NSTextField's own answer.
                             unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
-                        }
+                        })
                     })
                 }
 
@@ -2720,12 +2718,10 @@ define_text_view!(
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
         fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
             crate::access::on_main(|| {
-                if selector == sel!(accessibilityPerformConfirm) {
-                    self.ivars().get().is_some_and(Ctx::can_confirm)
-                } else {
+                allows(self.ivars().get(), selector).unwrap_or_else(|| {
                     // SAFETY: NSTextView's own answer.
                     unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
-                }
+                })
             })
         }
 
@@ -3074,12 +3070,10 @@ define_text_view!(
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
         fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
             crate::access::on_main(|| {
-                if selector == sel!(accessibilityPerformConfirm) {
-                    field_ctx(self).is_some_and(|cx| cx.can_confirm())
-                } else {
+                allows(field_ctx(self).as_ref(), selector).unwrap_or_else(|| {
                     // SAFETY: NSTextView's own answer.
                     unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
-                }
+                })
             })
         }
 
@@ -3146,6 +3140,19 @@ fn cell_editor_field(cell: &NSCell) -> Option<crate::access::EditorField> {
 fn cell_combobox(cell: &NSCell) -> Option<crate::access::ComboboxField> {
     let (_, view, _) = cell_ctx(cell)?.get()?;
     crate::access::combobox_field(&view)
+}
+
+/// Whether an accessibility client may use `selector` on the input of `cx`:
+/// `None` where AppKit says it.
+fn allows(cx: Option<&Ctx>, selector: Sel) -> Option<bool> {
+    if selector == sel!(accessibilityPerformConfirm) {
+        Some(cx.is_some_and(Ctx::can_confirm))
+    } else if selector == sel!(setAccessibilityFocused:) {
+        let (surface, view, _) = cx?.get()?;
+        crate::navigation::is_behind_modal(&surface, view.ns()).then_some(false)
+    } else {
+        None
+    }
 }
 
 /// Whether `action` is AppKit's semantic `AXConfirm` action.
@@ -3359,12 +3366,10 @@ macro_rules! define_field_cell {
                 #[unsafe(method(isAccessibilitySelectorAllowed:))]
                 fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
                     crate::access::on_main(|| {
-                        if selector == sel!(accessibilityPerformConfirm) {
-                            cell_ctx(self).is_some_and(|cx| cx.can_confirm())
-                        } else {
+                        allows(cell_ctx(self).as_ref(), selector).unwrap_or_else(|| {
                             // SAFETY: NSCell's own answer.
                             unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
-                        }
+                        })
                     })
                 }
 
@@ -3803,6 +3808,18 @@ define_class!(
             }
             // SAFETY: NSScrollView's own method.
             unsafe { msg_send![super(self), scrollWheel: event] }
+        }
+
+        /// Focusing the scroll view focuses its text.
+        #[unsafe(method(isAccessibilitySelectorAllowed:))]
+        fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
+            crate::access::on_main(|| {
+                let behind = selector == sel!(setAccessibilityFocused:)
+                    && (self.ivars().surface.upgrade())
+                        .is_some_and(|surface| crate::navigation::is_behind_modal(&surface, self));
+                // SAFETY: NSScrollView's own answer.
+                !behind && unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
+            })
         }
     }
 );

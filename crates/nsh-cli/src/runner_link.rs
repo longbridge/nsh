@@ -39,6 +39,7 @@ use anyhow::Context as _;
 pub(crate) enum Os {
     Windows,
     Macos,
+    Ios,
     Linux,
 }
 
@@ -47,7 +48,7 @@ impl Os {
     fn flavor(self) -> &'static str {
         match self {
             Os::Windows => "gnu",
-            Os::Macos => "darwin",
+            Os::Macos | Os::Ios => "darwin",
             Os::Linux => "gnu",
         }
     }
@@ -56,7 +57,8 @@ impl Os {
     fn component(self) -> &'static str {
         match self {
             Os::Windows => "windows-linker",
-            Os::Macos => "macos-linker",
+            // iOS link kits run on macOS and share the same Mach-O `rust-lld`.
+            Os::Macos | Os::Ios => "macos-linker",
             Os::Linux => "linux-linker",
         }
     }
@@ -66,7 +68,7 @@ impl Os {
         match self {
             Os::Windows => kit.join("bin").join("ld.lld.exe"),
             // Next to `lib/libLLVM.dylib`, which it loads.
-            Os::Macos => kit.join("linker/bin/rust-lld"),
+            Os::Macos | Os::Ios => kit.join("linker/bin/rust-lld"),
             // With the LLVM library it loads, in `linker/lib`.
             Os::Linux => kit.join("linker/bin/ld.lld"),
         }
@@ -76,7 +78,7 @@ impl Os {
     fn toolchain_linker(self) -> &'static str {
         match self {
             Os::Windows => "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe",
-            Os::Macos => "lib/rustlib/aarch64-apple-darwin/bin/rust-lld",
+            Os::Macos | Os::Ios => "lib/rustlib/aarch64-apple-darwin/bin/rust-lld",
             Os::Linux => "lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld",
         }
     }
@@ -92,6 +94,52 @@ pub(crate) fn kit_for(runner: &Path) -> Option<PathBuf> {
     kit.join(ARGS).is_file().then_some(kit)
 }
 
+/// Whether `kit`'s `link.rsp` defines every gate in `required` (for example,
+/// `nsh_part_extra_speech` for a Link Kit built with `nsh-extra` gates).
+pub(crate) fn kit_has_gates(kit: &Path, required: &[String]) -> bool {
+    if required.is_empty() {
+        return true;
+    }
+    let Ok(template) = fs::read_to_string(kit.join(ARGS)) else {
+        return false;
+    };
+    template_has_gates(&template, required)
+}
+
+fn template_has_gates(template: &str, required: &[String]) -> bool {
+    let lines: Vec<String> = template
+        .lines()
+        .map(|line| unquote(line.trim()))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut present = std::collections::HashSet::new();
+    for i in 0..lines.len() {
+        if let Some((gate, _, _, _)) = gate_of_arg(&lines[i]) {
+            present.insert(gate.to_owned());
+            continue;
+        }
+        if lines[i] == "-alias"
+            && let Some(target) = lines.get(i + 2)
+            && let Some(source) = lines.get(i + 1)
+        {
+            if let Some(part) = target.strip_prefix("_nsh_part_")
+                && source == &format!("_nsh_have_{part}")
+            {
+                present.insert(format!("nsh_part_{part}"));
+            } else if let Some(std_mod) = target.strip_prefix("_nsh_std_")
+                && source == &format!("_nsh_have_std_{std_mod}")
+            {
+                present.insert(format!("nsh_std_{std_mod}"));
+            } else if let Some(feature) = target.strip_prefix("_nsh_feature_")
+                && source == &format!("_nsh_have_feature_{feature}")
+            {
+                present.insert(format!("nsh_feature_{feature}"));
+            }
+        }
+    }
+    required.iter().all(|g| present.contains(g))
+}
+
 /// Links `kit`'s runner to `out` with the parts whose gates are in `gates`
 /// ([`crate::web::linked_gates`]) and none of the others.
 pub(crate) fn link(
@@ -102,7 +150,12 @@ pub(crate) fn link(
 ) -> anyhow::Result<Vec<String>> {
     let template = fs::read_to_string(kit.join(ARGS))
         .with_context(|| format!("read {}", kit.join(ARGS).display()))?;
-    let (args, left_out) = args(&template, &slashes(kit), gates, &slashes(out));
+    let (mut args, left_out) = args(&template, &slashes(kit), gates, &slashes(out));
+    if matches!(os, Os::Macos | Os::Ios) && !args.iter().any(|a| a == "-dead_strip_dylibs") {
+        // Drop unused system frameworks (e.g. CoreLocation, Speech, PhotosUI,
+        // Metal) once dead-stripping removes all symbol references to them.
+        args.push("-dead_strip_dylibs".to_owned());
+    }
     let rsp = out.with_extension("rsp");
     fs::write(
         &rsp,
@@ -133,7 +186,7 @@ pub(crate) fn link(
 /// `kit` and the executable `out`; and the parts left out, those whose
 /// gate is not in `gates`.
 fn args(template: &str, kit: &str, gates: &[String], out: &str) -> (Vec<String>, Vec<String>) {
-    let kept = |part: &str| gates.iter().any(|g| *g == format!("nsh_part_{part}"));
+    let kept = |gate: &str| gates.iter().any(|g| g == gate);
     let mut left_out = Vec::new();
     let mut args: Vec<String> = template
         .lines()
@@ -142,26 +195,43 @@ fn args(template: &str, kit: &str, gates: &[String], out: &str) -> (Vec<String>,
         .map(|line| line.replace("${KIT}", kit))
         .collect();
     for i in 0..args.len() {
-        // Windows: `...alternatename:nsh_part_<part>=nsh_have_<part>`,
-        // Linux: `--defsym=nsh_part_<part>=nsh_have_<part>`.
-        if let Some(part) = part_of_gate(&args[i]).map(str::to_owned) {
-            if !kept(&part) {
-                args[i] = args[i].replace(&format!("=nsh_have_{part}"), "=nsh_part_none");
-                left_out.push(part);
+        // Windows: `...alternatename:nsh_part_<part>=nsh_have_<part>` (or
+        // `nsh_std_<name>=nsh_have_std_<name>`), Linux: `--defsym=...`.
+        if let Some((gate, name, have, none)) = gate_of_arg(&args[i]) {
+            let (gate, name, have, none) =
+                (gate.to_owned(), name.to_owned(), have.to_owned(), none);
+            if !kept(&gate) {
+                args[i] = args[i].replace(&format!("={have}"), &format!("={none}"));
+                left_out.push(name);
             }
             continue;
         }
-        // macOS: `-alias _nsh_have_<part> _nsh_part_<part>`.
+        // macOS / iOS: `-alias _nsh_have_<part> _nsh_part_<part>`,
+        // `-alias _nsh_have_std_<name> _nsh_std_<name>`, or
+        // `-alias _nsh_have_feature_<name> _nsh_feature_<name>`.
         if args[i] == "-alias"
-            && let Some(part) = args
-                .get(i + 2)
-                .and_then(|gate| gate.strip_prefix("_nsh_part_"))
-                .map(str::to_owned)
-            && args[i + 1] == format!("_nsh_have_{part}")
-            && !kept(&part)
+            && let Some(target) = args.get(i + 2).cloned()
+            && let Some(source) = args.get(i + 1)
         {
-            args[i + 1] = "_nsh_part_none".to_owned();
-            left_out.push(part);
+            if let Some(part) = target.strip_prefix("_nsh_part_")
+                && source == &format!("_nsh_have_{part}")
+                && !kept(&format!("nsh_part_{part}"))
+            {
+                args[i + 1] = "_nsh_part_none".to_owned();
+                left_out.push(part.to_owned());
+            } else if let Some(std_mod) = target.strip_prefix("_nsh_std_")
+                && source == &format!("_nsh_have_std_{std_mod}")
+                && !kept(&format!("nsh_std_{std_mod}"))
+            {
+                args[i + 1] = "_nsh_std_none".to_owned();
+                left_out.push(std_mod.to_owned());
+            } else if let Some(feature) = target.strip_prefix("_nsh_feature_")
+                && source == &format!("_nsh_have_feature_{feature}")
+                && !kept(&format!("nsh_feature_{feature}"))
+            {
+                args[i + 1] = "_nsh_feature_none".to_owned();
+                left_out.push(feature.to_owned());
+            }
         }
     }
     args.extend(["-o".to_owned(), out.to_owned()]);
@@ -189,15 +259,46 @@ fn system_library_dirs() -> Vec<String> {
     .collect()
 }
 
-/// The part whose gate the argument resolves (Windows: `...alternatename:
-/// nsh_part_<part>=nsh_have_<part>`, Linux: `--defsym=nsh_part_<part>=
-/// nsh_have_<part>`).
-fn part_of_gate(arg: &str) -> Option<&str> {
+/// The gate (`(gate_name, short_name, have_symbol, none_symbol)`) that the
+/// argument resolves on Windows (`alternatename:<gate>=<have>`) or Linux
+/// (`--defsym=<gate>=<have>`), covering both `nsh_part_<part>` and
+/// `nsh_std_<name>`.
+fn gate_of_arg(arg: &str) -> Option<(&str, &str, &str, &'static str)> {
     let (_, alias) = arg
-        .split_once("alternatename:nsh_part_")
-        .or_else(|| arg.split_once("--defsym=nsh_part_"))?;
-    let (part, have) = alias.split_once('=')?;
-    (have == format!("nsh_have_{part}")).then_some(part)
+        .split_once("alternatename:")
+        .or_else(|| arg.split_once("--defsym="))?;
+    let (gate, have) = alias.split_once('=')?;
+    if let Some(part) = gate.strip_prefix("nsh_part_") {
+        return (have == format!("nsh_have_{part}")).then_some((gate, part, have, "nsh_part_none"));
+    }
+    if let Some(std_mod) = gate.strip_prefix("nsh_std_") {
+        return (have == format!("nsh_have_std_{std_mod}")).then_some((
+            gate,
+            std_mod,
+            have,
+            "nsh_std_none",
+        ));
+    }
+    if let Some(feature) = gate.strip_prefix("nsh_feature_") {
+        return (have == format!("nsh_have_feature_{feature}")).then_some((
+            gate,
+            feature,
+            have,
+            "nsh_feature_none",
+        ));
+    }
+    None
+}
+
+/// Shared distribution linker for kits that reuse another target's linker
+/// component (iOS kits reuse `macos-linker`'s Mach-O `rust-lld`).
+fn shared_linker(os: Os, kit: &Path) -> Option<PathBuf> {
+    if os != Os::Ios {
+        return None;
+    }
+    let root = crate::component::distribution()?;
+    kit.starts_with(root.join("runtime"))
+        .then(|| root.join("runtime/macos/nsh-macos-app.link/linker/bin/rust-lld"))
 }
 
 /// Adds the kit's linker, the component `windows-linker`, `macos-linker`
@@ -209,6 +310,14 @@ pub(crate) fn ensure_linker(os: Os, kit: &Path) -> anyhow::Result<()> {
     if own.is_file() || std::env::var_os("NSH_LLD").is_some() {
         return Ok(());
     }
+    if let Some(shared) = shared_linker(os, kit) {
+        if shared.is_file() {
+            return Ok(());
+        }
+        if let Some(root) = crate::component::distribution() {
+            return crate::component::ensure(&root, os.component(), &shared);
+        }
+    }
     match crate::component::distribution() {
         Some(root) if kit.starts_with(root.join("runtime")) => {
             crate::component::ensure(&root, os.component(), &own)
@@ -217,12 +326,17 @@ pub(crate) fn ensure_linker(os: Os, kit: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// The linker: the kit's own, else `NSH_LLD`, else the `rust-lld` of a
-/// Rust toolchain.
+/// The linker: the kit's own, else a shared distribution linker (iOS reuses
+/// `macos-linker`), else `NSH_LLD`, else the `rust-lld` of a Rust toolchain.
 fn linker(os: Os, kit: &Path) -> anyhow::Result<PathBuf> {
     let own = os.own_linker(kit);
     if own.is_file() {
         return Ok(own);
+    }
+    if let Some(shared) = shared_linker(os, kit)
+        && shared.is_file()
+    {
+        return Ok(shared);
     }
     if let Some(lld) = std::env::var_os("NSH_LLD") {
         return Ok(lld.into());
@@ -349,5 +463,160 @@ mod tests {
         fs::write(kit.join(ARGS), TEMPLATE).unwrap();
         assert_eq!(kit_for(&runner), Some(kit));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ios_link_kit_uses_darwin_flavor_and_macos_linker() {
+        assert_eq!(Os::Ios.flavor(), "darwin");
+        assert_eq!(Os::Ios.component(), "macos-linker");
+        let dir = std::env::temp_dir().join(format!("nsh-ios-link-kit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let kit = dir.join("nsh-ios-app.link");
+        fs::create_dir_all(&kit).unwrap();
+        let runner = dir.join("nsh-ios-app");
+        fs::write(
+            kit.join(ARGS),
+            "-alias\n_nsh_have_editor\n_nsh_part_editor\n",
+        )
+        .unwrap();
+        assert_eq!(kit_for(&runner), Some(kit));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standard_module_gates_resolve_to_none_across_all_linkers() {
+        let keep_zlib = ["nsh_std_zlib".to_owned()];
+        // macOS / iOS Mach-O aliases
+        let darwin = "\"-alias\"\n\"_nsh_have_std_zlib\"\n\"_nsh_std_zlib\"\n\
+            \"-alias\"\n\"_nsh_have_std_crypto\"\n\"_nsh_std_crypto\"\n";
+        let (a, left) = args(darwin, "/kit", &keep_zlib, "/out/App");
+        assert_eq!(
+            a,
+            [
+                "-alias",
+                "_nsh_have_std_zlib",
+                "_nsh_std_zlib",
+                "-alias",
+                "_nsh_std_none",
+                "_nsh_std_crypto",
+                "-o",
+                "/out/App",
+            ]
+        );
+        assert_eq!(left, ["crypto"]);
+
+        // Linux --defsym
+        let linux = "\"--defsym=nsh_std_zlib=nsh_have_std_zlib\"\n\
+            \"--defsym=nsh_std_crypto=nsh_have_std_crypto\"\n";
+        let (a, left) = args(linux, "/kit", &keep_zlib, "/out/app");
+        assert_eq!(
+            a,
+            [
+                "--defsym=nsh_std_zlib=nsh_have_std_zlib",
+                "--defsym=nsh_std_crypto=nsh_std_none",
+                "-o",
+                "/out/app",
+            ]
+        );
+        assert_eq!(left, ["crypto"]);
+
+        // Windows -alternatename
+        let win = "\"-Xlink=-alternatename:nsh_std_zlib=nsh_have_std_zlib\"\n\
+            \"-Xlink=-alternatename:nsh_std_crypto=nsh_have_std_crypto\"\n";
+        let (a, left) = args(win, "C:/kit", &keep_zlib, "C:/out/App.exe");
+        assert_eq!(
+            a,
+            [
+                "-Xlink=-alternatename:nsh_std_zlib=nsh_have_std_zlib",
+                "-Xlink=-alternatename:nsh_std_crypto=nsh_std_none",
+                "-o",
+                "C:/out/App.exe",
+            ]
+        );
+        assert_eq!(left, ["crypto"]);
+    }
+
+    #[test]
+    fn feature_gates_resolve_to_none_across_all_linkers() {
+        let none: [String; 0] = [];
+        let keep_shader = ["nsh_feature_shader".to_owned()];
+
+        let darwin = "\"-alias\"\n\"_nsh_have_feature_shader\"\n\"_nsh_feature_shader\"\n";
+        let (a, left) = args(darwin, "/kit", &none, "/out/App");
+        assert_eq!(
+            a,
+            [
+                "-alias",
+                "_nsh_feature_none",
+                "_nsh_feature_shader",
+                "-o",
+                "/out/App",
+            ]
+        );
+        assert_eq!(left, ["shader"]);
+        let (a, left) = args(darwin, "/kit", &keep_shader, "/out/App");
+        assert_eq!(a[1], "_nsh_have_feature_shader");
+        assert!(left.is_empty());
+
+        let linux = "\"--defsym=nsh_feature_shader=nsh_have_feature_shader\"\n";
+        let (a, left) = args(linux, "/kit", &none, "/out/app");
+        assert_eq!(
+            a,
+            [
+                "--defsym=nsh_feature_shader=nsh_feature_none",
+                "-o",
+                "/out/app"
+            ]
+        );
+        assert_eq!(left, ["shader"]);
+
+        let win = "\"-Xlink=-alternatename:nsh_feature_shader=nsh_have_feature_shader\"\n";
+        let (a, left) = args(win, "C:/kit", &none, "C:/out/App.exe");
+        assert_eq!(
+            a,
+            [
+                "-Xlink=-alternatename:nsh_feature_shader=nsh_feature_none",
+                "-o",
+                "C:/out/App.exe",
+            ]
+        );
+        assert_eq!(left, ["shader"]);
+    }
+
+    #[test]
+    fn extra_and_websocket_gates_are_detected_and_rewritten() {
+        let darwin = "\"-alias\"\n\"_nsh_have_extra_speech\"\n\"_nsh_part_extra_speech\"\n\
+            \"-alias\"\n\"_nsh_have_extra_location\"\n\"_nsh_part_extra_location\"\n\
+            \"-alias\"\n\"_nsh_have_feature_websocket\"\n\"_nsh_feature_websocket\"\n";
+        assert!(template_has_gates(
+            darwin,
+            &[
+                "nsh_part_extra_speech".into(),
+                "nsh_feature_websocket".into()
+            ]
+        ));
+        assert!(!template_has_gates(
+            darwin,
+            &["nsh_part_extra_camera".into()]
+        ));
+        let keep = ["nsh_part_extra_speech".to_owned()];
+        let (a, left) = args(darwin, "/kit", &keep, "/out/App");
+        assert_eq!(
+            a,
+            [
+                "-alias",
+                "_nsh_have_extra_speech",
+                "_nsh_part_extra_speech",
+                "-alias",
+                "_nsh_part_none",
+                "_nsh_part_extra_location",
+                "-alias",
+                "_nsh_feature_none",
+                "_nsh_feature_websocket",
+                "-o",
+                "/out/App",
+            ]
+        );
+        assert_eq!(left, ["extra_location", "websocket"]);
     }
 }

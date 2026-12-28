@@ -595,7 +595,7 @@ statics, and `async fn`s (`this: Instance<Self>` first, for a method) members re
   so posts run in program order. `call_async` settles a
   promise the function returns; once the VM stops, queued and later calls are dropped and their replies say so.
   `nsh-js` keeps the functions in a table of the context (freed with it, so callbacks Rust keeps longer do
-  nothing). `#[class]` on the struct implements the `unsafe trait Trace` from every field whose type implements it
+  nothing). One given in a view's prop is reported to the collector by the view and goes with it. `#[class]` on the struct implements the `unsafe trait Trace` from every field whose type implements it
   (chosen by type, so aliases count); the object's mark hook reports them when it is the instance's only owner, so
   a listener that captures its own object is collected; callbacks held elsewhere are roots. Before a collected
   object's value drops, its callbacks are released: its `Drop` calling one finds it gone.
@@ -1260,6 +1260,16 @@ counts it as one place per row among the level's items, made or not, so its keys
 made yet is scrolled to and focused once the list has made it, and a disabled row is passed over as an item is. A
 `list` of the app's own in a menu is no such list: its rows are made under the app's view, out of the menu's
 reach (`crates/nsh-base/tests/base/menu_list.rs`).
+
+In a sheet, a list's row can be a `Submenu`, whose items take the place of the list. They cannot stay in the row: the
+list hides with its level (`display: none`, so it keeps its window, its cells and its place), and a row is held to a
+list with a height of its own. So the `Submenu` in the list is only the row's trigger. Opened (a press, the app's
+`open`), it has the sheet place the row a second time after its items (`menu.rs`' `Lifted`), in the context the row has
+in its cell. The `Submenu` made there is the whole submenu: it asks to open as it comes, reports, and takes the row
+away as it closes. A `Renderer` keeps what it made by key, so both placements share what `render_item` itself made (a
+signal, the app's `open`); a component in the row is made for each, so its state starts again at each opening, as when
+the list reuses its cell. A row that goes from the list takes its submenu with it, and the sheet returns to the items
+around it (`crates/nsh-base/tests/base/menu_list_submenu.rs`).
 
 **Platform material.** `popupMacos` / `popupWindows` (`Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`,
 `Combobox`, `DatePicker`) are a view's `macos={{…}}` / `windows={{…}}` for the popup view the base builds

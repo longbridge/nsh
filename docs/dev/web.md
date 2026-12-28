@@ -1030,8 +1030,9 @@ browsers' touches into what phones report:
   the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.   The thumb runs along the part of the view the scroll views and clips around it leave in sight, so a horizontal
   scroll view taller than the vertical one it is in (an `Editor`'s lines) keeps its bar at the bottom of the
   viewport; unnested views skip ancestor layout reads (`_clips` tracked on style/create), and nested updates walk
-  only live scroll views (`scrolls`) with reads batched before writes. A built-in bar is translated to that same
-  visible part.
+  only live scroll views (`scrolls`) with reads batched before writes. That part is measured in the view's own layout
+  pixels (`barScale`), so a bar placed while a transform scales the view (a dialog zooming in) is on its edge once
+  the animation ends. A built-in bar is translated to that same visible part.
   Hovering content leaves its visibility and fade timer unchanged. Views along one axis with `scrollbar`, and
   horizontal ones always, have one. A mouse press within 12 px of the edge on the thumb, faded or not, drags it
   (`grabBar`: `onScrollDragStart` / `EndDrag`, snapping off while it is held, a snapping view then settles on the
@@ -1084,9 +1085,10 @@ browsers' touches into what phones report:
   size, which hides nothing in a browser, so such a view is no stop (`tabindex=-1` where the browser would stop at it
   without one: a link's `<a href>`, a `web={{ element }}` button), nor is an input's field there (`fieldStop`:
   `tabindex=-1` while its view or its content box has no area), as on macOS (`NshView::seen_by_keys`). A view that is
-  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a view a `zIndex` moved after its siblings in the DOM, which keeps its place in the core's tree order (`MountItem::TreeOrder`, `op_tord`, #6276), for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
+  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a view a `zIndex` moved after its siblings in the DOM, which keeps its place in the core's tree order (`MountItem::TreeOrder`, `op_tord`, #6276), for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger; as the focus leaves the page, the stops the DOM still has on the way are `inert`, or the outermost scroll view around them, which a browser would stop at once it has no stop in it, and so are the scroll views without a stop that the tree has on its other side), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
-  `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
+  `reading-flow` (Chromium), it is read in the order it is on screen, from the right in a horizontal scroll view laid out
+  right to left (`ViewProps::right_to_left`) (`orderReading`: `reading-order` on its children,
   the DOM, which is also their paint order, left alone but in a selectable view as a selection starts, `orderSelecting`), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
   they are all that shows it: as the desktop backends, the runtime draws no ring of its own; a popped page gives the focus back to what had it when the page was pushed
   (`screenGone`). A click never moves the focus (`mousedown` is prevented outside fields, selectable
@@ -1141,7 +1143,9 @@ browsers' touches into what phones report:
   sent with the request): a browser paints an iframe whose scheme differs from its document's opaque. Same-origin ancestor frames are elevated together; a cross-origin immediate
   host registers `hostPlayerFrame(iframe)` and accepts requests only from that frame's window through a
   transferred MessagePort. Install this host before loading the player. The last layer's removal, stop,
-  navigation or frame removal releases the host's size, focus, inert state and scroll lock. A host that
+  navigation or frame removal releases the host's size, focus, inert state and scroll lock. The host gives the
+  iframe the focus only when it does not have it: in Chrome, `focus()` on an iframe of another origin that has it
+  already takes it from the view inside, such as the alert's button (`click-browser.test.mjs`). A host that
   itself crosses another origin needs that outer embedder's cooperation; it cannot bypass that boundary.
   `Sheet` uses a web modal root around its existing overlays, with its own animation and close lifecycle.
   The documentation player enables viewport dialogs, so the website's iframe demos use this path.
@@ -1351,7 +1355,8 @@ as the scroll bar is; a shift set from `scroll` events would trail it by a frame
 range of travel, with no breadth across it, so it takes no pointer events, at `z-index: 5` above the other cells. The
 list isolates that z-index (`nsh-sticky`): as natively, a sticky cell never covers the views after the list, such as a
 bar the content scrolls under. The next sticky cell's track starts where it pushes the cell out, the last one's ends
-with the content, and a cell no longer sticky goes back to its frame. A `bottom` / `right` sticky cell's track instead
+with the content, and a cell no longer sticky goes back to its frame (a cell with the focus in it keeps it both ways:
+`placeFocused`, which also puts the offsets back where Chromium's `moveBefore` scrolled to the focus). A `bottom` / `right` sticky cell's track instead
 runs from its containing block's start to its place, led by a spacer to that place, and the cell sticks with
 `bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
 animation already running on the cell, so its content coordinates cannot override the sticky insets. The cells of a

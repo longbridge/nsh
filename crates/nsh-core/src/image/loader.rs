@@ -1833,7 +1833,15 @@ mod http {
         let mut url = url.to_owned();
         let mut redirects = Vec::new();
         for _ in 0..=MAX_REDIRECTS {
-            let mut request = agent(&url).get(&url);
+            let agent = agent(&url);
+            let mut request = agent.get(&url);
+            #[cfg(windows)]
+            if agent.config().proxy().is_none()
+                && let Some(proxy) = crate::system_proxy::for_url(&url)
+                && let Ok(proxy) = ureq::Proxy::new(&proxy)
+            {
+                request = request.config().proxy(Some(proxy)).build();
+            }
             for (name, value) in headers {
                 request = request.header(*name, value);
             }

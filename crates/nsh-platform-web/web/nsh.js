@@ -269,6 +269,21 @@ const EASE_OUT_CUBIC = "cubic-bezier(0.333,1,0.667,1)";
 // Browsers that order Tab and screen readers by `reading-order`
 // (`orderReading`); the others keep the DOM's order.
 const READING_ORDER = typeof CSS !== "undefined" && !!CSS.supports?.("reading-flow", "source-order");
+/** Orders two views read from the right by their right edges `a` and `b`
+ * (negated), then by their tops. The edges are each a rounded left plus a
+ * rounded width: one above the other, they can be a hair apart. */
+const fromRight = (a, b, topA, topB) => (Math.abs(a - b) < 0.01 ? topA - topB : a - b);
+/** The children of `host`, the content of a horizontal scroll view laid out
+ * right to left, in the order they are read, each with its frame. Apart from
+ * the loops for the other scroll views, which it would slow down. */
+const kidsFromRight = (host) => {
+  const kids = [];
+  for (const child of host.children) {
+    const f = (child._list ? child.lastElementChild : child)?._frame;
+    if (f && (child._id !== undefined || child._list)) kids.push([child, f]);
+  }
+  return kids.sort(([, a], [, b]) => fromRight(-(a[0] + a[2]), -(b[0] + b[2]), a[1], b[1]));
+};
 /** How far back a pointer's velocity is measured (ms). */
 const VELOCITY_WINDOW = 100;
 /** How long a tap's press on a field waits for the focus the mouse events
@@ -501,15 +516,18 @@ const KEYFRAMES = `
   -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none;
   touch-action: none; }
 .nsh-root * { box-sizing: border-box; }
-.nsh-v { position: absolute; margin: 0; padding: 0; min-width: 0; min-height: 0; }
+.nsh-v { position: absolute; margin: 0; padding: 0; min-width: 0; min-height: 0; outline: 0 solid transparent; }
 /* Views drawn as document elements (headings, links, \`web={{ element }}\`) look as a view does: none of
    the browser's margins, fonts, colors, underlines or list markers. */
 :is(h1, h2, h3, h4, h5, h6, p, a, ul, ol, li, strong, em, blockquote, figure, figcaption, time, address, nav, header,
   footer, main, article, section, aside).nsh-v { display: block; font: inherit; color: inherit; text-decoration: none;
   list-style: none; }
 /* The keyboard focus shows as the app draws it (focus: styles), as
-   on the desktop backends: no ring of the browser's or the runtime's. */
-.nsh-v:focus { outline: none; }
+   on the desktop backends: no ring of the browser's or the runtime's.
+   "0 solid transparent" (rather than "none") keeps outline-color and
+   outline-width transitions starting from zero and transparent instead of
+   CSS's initial medium (3px) currentColor. */
+.nsh-v:focus { outline: 0 solid transparent; }
 .nsh-scroll { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .nsh-scroll { touch-action: pan-x pan-y; }
 /* The core places a scroll view's content and its offsets from the left in a right-to-left app too, but the browser
@@ -2731,7 +2749,8 @@ function frameViewport(frame, colorScheme) {
     placeholder?.remove(); outer?.release(); throw error;
   }
   const unlock = lockViewportPage(frame);
-  frame.focus({ preventScroll: true });
+  // Not again to a frame that has it: Chrome then takes it from the focused view of a page of another origin.
+  if (focused !== frame) frame.focus({ preventScroll: true });
   const state = frame._nshViewport = { users: 1, rect, release() {
     if (frame._nshViewport !== state || --state.users) return;
     observer.disconnect();
@@ -2740,7 +2759,7 @@ function frameViewport(frame, colorScheme) {
     if (popover === null) frame.removeAttribute("popover"); else frame.setAttribute("popover", popover);
     unlock();
     placeholder?.remove(); outer?.release(); delete frame._nshViewport;
-    if (focused?.isConnected) focused.focus({ preventScroll: true });
+    if (focused?.isConnected && focused !== doc.activeElement) focused.focus({ preventScroll: true });
   } };
   const observer = new win.MutationObserver(() => {
     if (!frame.isConnected) { state.users = 1; state.release(); }
@@ -4957,7 +4976,11 @@ class Player {
       }
       if (kids.length < 2) continue;
       const after = kids[kids.length - 1][4].nextSibling;
-      kids.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
+      if (scroll?._rightToLeft) {
+        // The start is the right edge.
+        for (const k of kids) [k[0], k[1]] = [-k[1], -k[0]];
+        kids.sort((a, b) => fromRight(a[0], b[0], a[2], b[2]));
+      } else kids.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
       if (kids.every((k, i) => k[5] === i)) continue;
       // Sorted along the axis, a child overlaps only those that start
       // before it ends.
@@ -5026,8 +5049,9 @@ class Player {
   }
 
   /** Tab and screen readers go through a scroll view's content in the
-   * order it is on screen, along the scroll axis, then across it, as on
-   * the other platforms. A list's recycled cells stay where they were
+   * order it is on screen, along the scroll axis (from the right when it is
+   * laid out right to left; a list's frames count from its start), then
+   * across it. A list's recycled cells stay where they were
    * made in the DOM, which is also the order they paint in, so the DOM is
    * not in their rows' order: `reading-order` gives the rows' order
    * without moving them (a move would blur a focused field, restart
@@ -5036,6 +5060,16 @@ class Player {
   orderReading() {
     for (const host of this.readingHosts) {
       const scroll = host._kind === "scroll" || host._screenOrder ? host : host.parentNode;
+      if (scroll?._rightToLeft) {
+        // Never a list, whose cells come and go: the rank is enough.
+        host.classList.add("nsh-reading");
+        kidsFromRight(host).forEach(([child], i) => {
+          if (child._readingOrder === i) return;
+          child._readingOrder = i;
+          child.style.readingOrder = String(i);
+        });
+        continue;
+      }
       const horizontal = scroll?._screenOrder ? scroll._screenOrder === "horizontal" : !!scroll?._horizontal;
       const kids = [];
       for (const child of host.children) {
@@ -5193,14 +5227,28 @@ class Player {
     }
   }
 
+  /** `placeChild` for a sticky cell with the focus in it. Chromium scrolls to
+   * what has the focus as `moveBefore` moves it: the views around it stay
+   * where they are scrolled. */
+  placeFocused(host, child, ref) {
+    const offsets = [];
+    for (let up = host; up; up = up.parentElement) offsets.push([up, up.scrollLeft, up.scrollTop]);
+    this.placeChild(host, child, ref);
+    for (const [up, left, top] of offsets) {
+      if (up.scrollLeft !== left) up.scrollLeft = left;
+      if (up.scrollTop !== top) up.scrollTop = top;
+    }
+  }
+
   /// Puts `child` before `ref` in `host`. Moving an already-connected view
-  /// (a `zIndex` / `sharedElement` restack, or `sharedBounds` reparenting its
-  /// fading view) uses atomic `moveBefore` when available so iframes do not
-  /// reload and focus, scroll offsets, and animations stay intact. Without
-  /// `moveBefore`, a same-parent restack preserves focus first (never moving
-  /// whichever side holds `document.activeElement`), and otherwise spares an
-  /// iframe inside `child` by moving its siblings when none of them hold
-  /// focus or an iframe.
+  /// (a `zIndex` / `sharedElement` restack, a cell that sticks or no longer
+  /// does, or `sharedBounds` reparenting its fading view) uses atomic
+  /// `moveBefore` when available so iframes do not reload and focus, scroll
+  /// offsets, and animations stay intact. Without `moveBefore`, a same-parent
+  /// restack preserves focus first (never moving whichever side holds
+  /// `document.activeElement`), and otherwise spares an iframe inside `child`
+  /// by moving its siblings when none of them hold focus or an iframe; the
+  /// focus goes back in a view moved to another parent.
   placeChild(host, child, ref) {
     ref ??= null;
     if (child.parentNode === host && (child === ref || child.nextSibling === ref)) return;
@@ -5214,7 +5262,21 @@ class Player {
       return;
     }
     if (child.parentNode !== host) {
-      host.insertBefore(child, ref);
+      const focus = child.isConnected ? document.activeElement : null;
+      if (!focus || !child.contains(focus)) {
+        host.insertBefore(child, ref);
+        return;
+      }
+      // Neither the app nor the player hears that it left and came back.
+      const quiet = (e) => e.stopImmediatePropagation();
+      const events = ["blur", "focusout", "focus", "focusin"];
+      for (const type of events) window.addEventListener(type, quiet, true);
+      try {
+        host.insertBefore(child, ref);
+        if (document.activeElement !== focus) focus.focus({ preventScroll: true });
+      } finally {
+        for (const type of events) window.removeEventListener(type, quiet, true);
+      }
       return;
     }
     const active = typeof document !== "undefined" ? document.activeElement : null;
@@ -6255,9 +6317,11 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     el._tracked = states;
-    // The focus is reported whatever is tracked (the core works out
-    // `focus-within` from it): it stays; the rest is forgotten.
-    el._states = (el._states || 0) & FOCUSED;
+    // The core keeps the states still tracked and forgets the rest
+    // (`Core::update_tracking`): so do we, or the end of a hover tracked
+    // throughout would never reach it. The focus is reported whatever is
+    // tracked (the core works out `focus-within` from it): it stays.
+    el._states = (el._states || 0) & (states | FOCUSED);
     if (states & HOVERED && !el._hoverListeners) this.installHover(el);
   }
 
@@ -6286,6 +6350,12 @@ class Player {
     this.call((w) => w.nsh_states(el._id, next));
   }
 
+  /** The press on `views` ended: on the elements they have by now, as its
+   * `onPress` may have had one drawn as another tag (`retag`). */
+  releaseStates(views) {
+    for (const v of views) this.setState(this.views?.get(v._id) ?? v, PRESSED, false);
+  }
+
   op_vp([, id, props]) {
     let el = this.view(id);
     if (!el) return;
@@ -6307,6 +6377,10 @@ class Player {
       // Found by its class as a selection starts (`orderSelecting`).
       el.classList.toggle("nsh-screen-order", !!props.screenOrder);
       this.readingChanged(el);
+    }
+    if (!!el._rightToLeft !== !!props.rightToLeft) {
+      el._rightToLeft = props.rightToLeft;
+      this.readingChanged(el._layer ?? el);
     }
     if (props.testID) el.dataset.testid = props.testID;
     else delete el.dataset.testid;
@@ -9640,7 +9714,9 @@ class Player {
           track._page = host !== own;
           if (track._page) host.classList.add("nsh-sticky");
           host.insertBefore(track, cell.parentNode === host ? cell : null);
-          track.append(cell);
+          // `placeFocused` keeps the focus in it, and costs more.
+          if (cell.contains(document.activeElement)) this.placeFocused(track, cell);
+          else track.appendChild(cell);
         }
         cell._track = track;
         this.readingChanged(track.parentNode);
@@ -9673,7 +9749,12 @@ class Player {
         track.remove();
       }
     } else if (cell.parentNode === track) {
-      track.replaceWith(cell);
+      if (cell.contains(document.activeElement)) {
+        this.placeFocused(track.parentNode, cell, track);
+        track.remove();
+      } else {
+        track.parentNode?.replaceChild(cell, track);
+      }
     } else {
       track.remove();
     }
@@ -9823,6 +9904,21 @@ class Player {
     return /(auto|scroll|hidden|clip)/.test(`${st.overflow}${st.overflowX}${st.overflowY}`);
   }
 
+  /** Window pixels per layout pixel of `el` along each axis: its CSS zoom and
+   * the scales of the transforms on it and around it, a running animation's
+   * included. `r` is its window rectangle, `width` and `height` are its client
+   * size. Reads `offsetWidth` only where a border or a scale tells the two
+   * apart. It rounds to whole pixels, so a difference under one is no scale. */
+  barScale(el, r, width, height) {
+    const z = this.cssZoom(el);
+    const along = (drawn, inner, outer) => {
+      if (Math.abs(drawn / z - inner) < 1) return z;
+      const size = el[outer];
+      return drawn > 0 && size > 0 && Math.abs(drawn / z - size) >= 1 ? drawn / size : z;
+    };
+    return [along(r.width, width, "offsetWidth"), along(r.height, height, "offsetHeight")];
+  }
+
   /** The part of `el` the scroll views and clips around it leave in sight,
    * in `el`'s coordinates: a horizontal view taller than the one it is in
    * keeps its bar on that part's bottom. Returns `null` when no ancestor
@@ -9834,15 +9930,15 @@ class Player {
       if (p === this.root) break;
     }
     if (!clippers) return null;
-    const z = this.cssZoom(el);
     const r = el.getBoundingClientRect();
     let top = 0, left = 0, bottom = el.clientHeight, right = el.clientWidth;
+    const [sx, sy] = this.barScale(el, r, right, bottom);
     for (const p of clippers) {
       const pr = p.getBoundingClientRect();
-      top = Math.max(top, (pr.top - r.top) / z);
-      left = Math.max(left, (pr.left - r.left) / z);
-      bottom = Math.min(bottom, (pr.bottom - r.top) / z);
-      right = Math.min(right, (pr.right - r.left) / z);
+      top = Math.max(top, (pr.top - r.top) / sy);
+      left = Math.max(left, (pr.left - r.left) / sx);
+      bottom = Math.min(bottom, (pr.bottom - r.top) / sy);
+      right = Math.min(right, (pr.right - r.left) / sx);
     }
     return { top, left, bottom, right };
   }
@@ -16313,10 +16409,26 @@ class Player {
       if (!near) return false;
       const passed = overlays.filter((el) => !el.inert && !el.contains(stop));
       // And the stops before it in the tree a `zIndex` put after it in the
-      // DOM (#6276).
+      // DOM (#6276), each as the outermost scroll view around it: with no
+      // stop left in it, a browser stops at the scroll view itself.
       if (this.restacked) {
+        let last = null;
         for (const el of back ? order.slice(at + 1) : order.slice(0, at)) {
-          if (!el.inert && !el.contains(stop)) passed.push(el);
+          if (last?.contains(el) || el.inert || el.contains(stop)) continue;
+          last = el;
+          for (let up = el; (up = up.parentElement?.closest(".nsh-scroll")) && !up.contains(stop); ) last = up;
+          passed.push(last);
+        }
+        // A browser also stops at a scroll view that has no stop in it: at
+        // those the DOM has on the way, though the tree has them after
+        // (going back) or before `stop`.
+        const place = stop.closest(".nsh-v")?._order;
+        if (place != null) {
+          for (const el of scope.querySelectorAll(".nsh-scroll")) {
+            if (el.inert || (back ? !(el._order > place) : !(el._order < place)) || el.contains(stop)) continue;
+            const side = stop.compareDocumentPosition(el);
+            if (side & (back ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING)) passed.push(el);
+          }
         }
       }
       for (const el of passed) el.inert = true;
@@ -16423,7 +16535,7 @@ class Player {
     const p = this.keyPress;
     this.keyPress = null;
     this.pressOut(p, inside);
-    for (const v of p.states) this.setState(v, PRESSED, false);
+    this.releaseStates(p.states);
   }
 
   /** The selectable text `el` is in. */
@@ -18518,7 +18630,7 @@ class Player {
       }
       if (p.mode || Math.hypot(tx, ty) > 10) {
         this.pressOut(p, false);
-        for (const v of p.states) this.setState(v, PRESSED, false);
+        this.releaseStates(p.states);
       }
     }
     if (p.mode === "pan") {
@@ -18761,7 +18873,7 @@ class Player {
     p.pressure = 0;
     if (p.touchPath.length) this.touchEvent(cancelled ? 3 : 2, e.pointerId);
     this.pointers.delete(e.pointerId);
-    for (const v of p.states) this.setState(v, PRESSED, false);
+    this.releaseStates(p.states);
     if (this.twoFinger) {
       this.endTwoFinger();
       return;
@@ -18964,7 +19076,7 @@ class Player {
       p.gate = null;
       p.gateScrolls = null;
       p.mode = null;
-      for (const v of p.states ?? []) this.setState(v, PRESSED, false);
+      this.releaseStates(p.states ?? []);
       p.states = [];
     }
   }
