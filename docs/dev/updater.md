@@ -242,9 +242,10 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   again, its policy kept, under the path it had when it was loaded, links resolved; only a bundle inside the app's own),
   Android from the APK's directory (`NshView.relaunch`). A host that launched nothing, such as a development host or one
   that loaded a bundle from outside its own app, has none, and `restartToPackage` rejects with
-  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. So it does while another engine of the process runs from the same updates
-  directory (a second view of the app; `updates::Running` counts them): the launch would delete the assets that one
-  reads, or its trial. The main-thread task looks, so no view loads in between. What is the process's stays: linked nshm
+  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. So it does while another app of the process runs from the same updates
+  directory (a second view; `updates::Running` counts them, from the launch that picks what runs until the engine has
+  stopped, as a view without a size starts its engine later): the launch would delete the assets that one reads, or its
+  trial. The main-thread task looks, so no view loads in between. What is the process's stays: linked nshm
   keep their statics, as when a view loads another app. Until the new app's first frame the view shows its background.
 - **Installing on quit** stages now and swaps at exit, rather than doing the whole install at exit: everything that can
   refuse the update (the archive, the id, the executable, `codesign`) refuses while the app can still say so, and
@@ -297,7 +298,9 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
 ## Limits
 
 - No revocation list reaches `updates/trust`: `TrustStore::update_revocations` is called for host apps (`NshTrust`) and
-  `nsh verify` only. An app stops trusting a key with a new app build that has other `packages.roots`.
+  `nsh verify` only. An app stops trusting a key with a new app build that has other `packages.roots`; builds accepted
+  under the old root then no longer count for rollback protection (`signed-packages.md`, "Verification"). A build that a
+  runtime up to 0.11 accepted has no recorded root and always counts.
 - iOS and Android Google Play (`.aab`) builds only check and report a link (`--link`): stores do not allow replacing
   the binary, and neither `.aab` bundles nor the embedded `nsh.aar` SDK declare `REQUEST_INSTALL_PACKAGES` or
   `UpdateApkProvider`. Direct Android `.apk` builds self-update via the system package installer; OTA packages of the

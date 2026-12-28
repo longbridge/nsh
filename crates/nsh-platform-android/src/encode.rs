@@ -118,6 +118,20 @@ impl Encoded {
         self.int(v as i32);
     }
 
+    /// Transform origins and radial gradient radii: 0 points, 1 fraction.
+    fn length(&mut self, v: DefiniteLength) {
+        match v {
+            DefiniteLength::Absolute(p) => {
+                self.int(0);
+                self.float(p.to_points(REM_SIZE).0);
+            }
+            DefiniteLength::Fraction(f) => {
+                self.int(1);
+                self.float(f.0);
+            }
+        }
+    }
+
     fn string(&mut self, s: String) {
         let index = self.objects.len() as i32;
         self.objects.push(Obj::Str(s));
@@ -1358,19 +1372,8 @@ fn view_style(e: &mut Encoded, s: &ViewStyle) {
     e.bool(s.tint_color.is_some());
     e.int(s.tint_color.map_or(0, argb));
     e.float(s.elevation.0);
-    // Transform origin: kind (0 points, 1 fraction) and value per axis.
-    for v in [s.transform_origin.x, s.transform_origin.y] {
-        match v {
-            DefiniteLength::Absolute(p) => {
-                e.int(0);
-                e.float(p.to_points(REM_SIZE).0);
-            }
-            DefiniteLength::Fraction(f) => {
-                e.int(1);
-                e.float(f.0);
-            }
-        }
-    }
+    e.length(s.transform_origin.x);
+    e.length(s.transform_origin.y);
     e.bool(s.backface_hidden);
     clip_path(e, s.clip_path());
     effects(e, s);
@@ -1454,9 +1457,14 @@ fn gradients(e: &mut Encoded, gradients: &[nsh_core::Gradient]) {
                     GradientSize::ClosestCorner => 1,
                     GradientSize::FarthestSide => 2,
                     GradientSize::FarthestCorner => 3,
+                    GradientSize::Radii { .. } => 4,
                 });
                 e.float(x.0);
                 e.float(y.0);
+                if let GradientSize::Radii { x, y } = size {
+                    e.length(x);
+                    e.length(y);
+                }
             }
             GradientKind::Conic { from, x, y } => {
                 e.int(3);
@@ -2518,6 +2526,43 @@ mod tests {
         assert_eq!(
             role_index(AccessibilityRole::Status),
             role_index(AccessibilityRole::TabPanel) + 1
+        );
+    }
+
+    #[test]
+    fn radial_radii_follow_the_center_before_the_repeat_flag() {
+        use nsh_core::{
+            Gradient, GradientKind, GradientSize,
+            color::{black, white},
+            geometry::{percentage, px},
+        };
+
+        let mut e = Encoded::default();
+        let gradient = Gradient {
+            kind: GradientKind::Radial {
+                circle: false,
+                size: GradientSize::Radii {
+                    x: percentage(0.25).into(),
+                    y: px(10.0).into(),
+                },
+                x: percentage(0.5),
+                y: percentage(0.5),
+            },
+            stops: vec![black().into(), white().into()],
+            repeating: true,
+        };
+        gradients(&mut e, &[gradient]);
+        let words: Vec<_> = e
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(&words[..4], &[1, 2, 0, 4]);
+        assert_eq!(
+            &words[6..12],
+            &[1, 0.25_f32.to_bits(), 0, 10.0_f32.to_bits(), 1, 2]
         );
     }
 

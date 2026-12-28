@@ -5474,7 +5474,6 @@ name = "nsh-js"
 version = "0.11.1"
 dependencies = [
  "futures-util",
- "getrandom 0.4.4",
  "icu_normalizer",
  "libc",
  "log",

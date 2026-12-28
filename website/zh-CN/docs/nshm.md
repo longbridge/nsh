@@ -911,6 +911,8 @@ include = ["nsh.json", "src/**"]
 
 Rust nshm 也可以导出 TSX：在 `Cargo.toml` 旁放一个带同样 `"exports"` 的 `nsh.json`，写基于其原生模块的 TSX 辅助代码。这时它的名字和版本取自 crate。
 
+自带多语言界面文案的 TSX nshm 通过 `addTranslations` 加载译文，并在 `nsh/i18n` 的 `Translations` 接口中声明自己的 key，使带有 `locales/` 的宿主应用通过 `nsh check`（[包中的翻译](./i18n.md#translations-in-packages)）。
+
 ### 依赖
 
 nshm 在自己的 `nsh.json` 的 `"dependencies"` 中列出需要的 nshm，写法与应用相同：来自 crates.io 或 Git，版本要求尽量宽到它能工作的范围，这样应用和它用到的其他 nshm 才能协调出同一个版本。已发布的 nshm 不能依赖本地目录，也不能写 `"targets"`：链接到哪些 target 由应用决定（[使用 nshm](#使用-nshm)）。某个包从哪里来由应用自己的条目决定：应用可以从 fork 或本地目录取它的 nshm 所依赖的 nshm，而这些 nshm 的版本要求依然有效。

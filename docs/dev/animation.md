@@ -134,8 +134,10 @@
   recycled cell's frame was another row's. So each list's commit leads a run of frames without animation (the rows
   that stay where they showed when the turn began, moved by what the core scrolled the list since; the cells placed
   for another row, with their content, at their new place) and, after the scroll, the turn's animation with the
-  rows' new frames, which they slide to. The engine keeps frames of one view apart in different runs
-  (`keep_last_sets`).
+  rows' new frames, which they slide to. The engine keeps a view's last frame under each animation
+  (`keep_last_sets`). What a recycled cell showed before was never at its new place, so what is taken out of it goes
+  at once as well (`Core::drop_left_rows`), where the animation's `delete` would fade it out there. That is settled
+  before the shared elements pair: an old `sharedBounds` view on its way out of the cell crossfades as any other.
 - **A physical layout spring** (`LayoutCurve::Spring(Spring)`, `LayoutTransition::spring`): gpui-base's spring,
   `Spring::new(response_ms)` (critically damped, the undamped period `response_ms`) or `Spring::from_stiffness(k)`
   (a mass of 1, as Material 3 Expressive gives its springs), shaped by `.damping_ratio(ζ)`. It is the same `Spring`
@@ -199,7 +201,9 @@
   are of different kinds (a shadow and `none`). `web/spring-browser.test.mjs` checks both. On iOS, UIKit's layout
   springs add up, so an interrupted one keeps its speed by itself; the springs NSH gives a layer (style transitions,
   and what is drawn at a view's size in `Decor::apply_along`) replace each other, and take the speed over in
-  `spring.rs` as `initialVelocity`: one number per property, as in a CSS transition.
+  `spring.rs` as `initialVelocity`: one number per property, as in a CSS transition. A press can end before the first
+  frame. When the layer already shows the requested value, `interaction.rs` cancels a transition on that property
+  headed to a different value so the pressed style cannot appear after release.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
   iOS waits for a view it has styled before, Android for one with a style to transition from). `Mounter.style` sets the

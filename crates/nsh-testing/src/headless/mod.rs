@@ -9073,6 +9073,132 @@ mod tests {
         assert_eq!(pad_hears(root(), Os::Windows, &["alt+j"], 0), "+j! -j!");
     }
 
+    fn text_input_keymap_scene(listens: bool) -> impl IntoElement {
+        let status = signal(String::from("idle"));
+        let typed = signal(String::from("none"));
+        let modal_open = signal(false);
+        on_key_with(
+            "f2",
+            KeyOptions {
+                when: When::NotEditing,
+                ..Default::default()
+            },
+            move |_| status.set("renamed".into()),
+        );
+        on_key_with(
+            "f3",
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            move |_| status.set("always".into()),
+        );
+        on_key_char(
+            KeyOptions {
+                when: When::NotEditing,
+                ..Default::default()
+            },
+            move |ch| typed.set(ch.to_owned()),
+        );
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("items")
+                    .h(px(40.0))
+                    .focusable(true)
+                    .on_focus(move |_: &()| status.set("focused".into()))
+                    .when(listens, |v| {
+                        v.on_text_input(move |t: &str| status.set(t.to_owned()))
+                    })
+                    .child(text("Files")),
+            )
+            .child(
+                view()
+                    .test_id("open-modal")
+                    .h(px(30.0))
+                    .on_press(move |_: &()| modal_open.set(true))
+                    .child(text("Open")),
+            )
+            .child(dynamic(move || {
+                modal_open.get().then(|| {
+                    nsh_base::dialog()
+                        .auto_focus(false)
+                        .child(view().h(px(80.0)).child(text("Dialog")))
+                })
+            }))
+            .child(text(move || format!("status {}", status.get())))
+            .child(text(move || format!("typed {}", typed.get())))
+    }
+
+    #[component]
+    fn TextInputKeymapListener() -> impl IntoElement {
+        text_input_keymap_scene(true)
+    }
+
+    #[component]
+    fn PlainFocusableKeymapView() -> impl IntoElement {
+        text_input_keymap_scene(false)
+    }
+
+    /// A focused custom view listening with `onTextInput` counts as editing
+    /// for keymap matching (nsh#8521), matching the platform backends (nsh#7275).
+    #[test]
+    fn a_focused_text_input_listener_counts_as_editing_for_keymap() {
+        for os in [Os::Windows, Os::MacOs, Os::Linux, Os::Web] {
+            let mut app = start_as(
+                crate::windowed_root::<TextInputKeymapListener>(),
+                os,
+                Idiom::Desktop,
+            );
+            app.first_render().unwrap();
+            app.press_key("tab").unwrap();
+            app.wait_for("status focused").unwrap();
+
+            // `notEditing` stays inactive while the `onTextInput` view holds focus.
+            app.press_key("f2").unwrap();
+            assert!(
+                app.shows("status focused"),
+                "{os:?}: {:?}",
+                app.screen().texts()
+            );
+            assert!(!app.shows("status renamed"), "{os:?}");
+
+            // Typed-character `notEditing` bindings also treat it as editing.
+            app.press_char("q").unwrap();
+            assert!(
+                app.shows("typed none"),
+                "{os:?}: {:?}",
+                app.screen().texts()
+            );
+
+            // `always` bindings still fire outside IME composition.
+            app.press_key("f3").unwrap();
+            app.wait_for("status always").unwrap();
+
+            // Once a modal covers the focused listener, it leaves the focus
+            // scope so `notEditing` bindings fire again.
+            app.press("id:open-modal").unwrap();
+            app.wait_for("Dialog").unwrap();
+            app.press_key("f2").unwrap();
+            app.wait_for("status renamed").unwrap();
+
+            // Control: without `onTextInput`, `notEditing` fires on the focused view.
+            let mut plain = start_as(
+                crate::windowed_root::<PlainFocusableKeymapView>(),
+                os,
+                Idiom::Desktop,
+            );
+            plain.first_render().unwrap();
+            plain.press_key("tab").unwrap();
+            plain.wait_for("status focused").unwrap();
+            plain.press_key("f2").unwrap();
+            plain.wait_for("status renamed").unwrap();
+            plain.press_char("q").unwrap();
+            plain.wait_for("typed q").unwrap();
+        }
+    }
+
     #[test]
     fn a_multiline_input_keeps_tab_but_lets_function_keys_go() {
         let mut app = start_linux(crate::windowed_root::<InputPanels>());
