@@ -13,7 +13,6 @@ import android.text.TextWatcher;
 import android.text.method.ArrowKeyMovementMethod;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
@@ -161,9 +160,8 @@ final class InputBox extends FrameLayout implements Node {
      */
     @Override
     protected boolean dispatchHoverEvent(MotionEvent e) {
-        boolean explores = e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
-                && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
-        if (!explores || pointerEvents == 1 || pointerEvents == 2) return super.dispatchHoverEvent(e);
+        boolean inert = (pointerEvents == 1 || pointerEvents == 2) && !Box.exploresRows(this, e);
+        if (inert || !Box.explores(e)) return super.dispatchHoverEvent(e);
         MotionEvent inside = MotionEvent.obtain(e);
         inside.offsetLocation(clamp(e.getX(), edit.getLeft(), edit.getRight() - 1) - e.getX(),
                 clamp(e.getY(), edit.getTop(), edit.getBottom() - 1) - e.getY());
