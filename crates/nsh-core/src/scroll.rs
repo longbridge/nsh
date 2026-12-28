@@ -607,11 +607,13 @@ pub fn visible_bar_shift(
 
 /// The views around (or at) scroll views that moved: their built-in bars are
 /// placed again, once the batch is applied or the motion of a bound value has
-/// stopped. A backend adds only views that hold a scroll view, so a change
-/// anywhere else costs nothing.
+/// stopped. A backend adds only views that hold a scroll view, and none is
+/// kept before the first built-in bar, so a change anywhere else costs nothing.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct MovedBars {
+    /// The surface has had a built-in bar.
+    bars: bool,
     batch: FxHashSet<NodeId>,
     /// Moved by a bound value, and whether since the timer last fired.
     bound: FxHashMap<NodeId, bool>,
@@ -622,9 +624,16 @@ impl MovedBars {
     /// How often it is asked which bound values have stopped, ms.
     pub const SETTLE_MS: u64 = 100;
 
+    /// A scroll view gets `cells`, a built-in bar maybe among them.
+    pub fn cells(&mut self, cells: &[StickyCell]) {
+        self.bars |= cells.iter().any(|c| c.pinned);
+    }
+
     /// The batch being applied moves view `id`.
     pub fn moved(&mut self, id: NodeId) {
-        self.batch.insert(id);
+        if self.bars {
+            self.batch.insert(id);
+        }
     }
 
     /// The views the batch moved.
@@ -632,9 +641,19 @@ impl MovedBars {
         std::mem::take(&mut self.batch)
     }
 
+    /// Those views' bars are placed: their set is kept for the next batch.
+    pub fn placed(&mut self, mut moved: FxHashSet<NodeId>) {
+        if self.batch.is_empty() {
+            moved.clear();
+            self.batch = moved;
+        }
+    }
+
     /// A bound value, which every frame of a motion writes, moves view `id`.
     pub fn bound_moved(&mut self, id: NodeId) {
-        self.bound.insert(id, true);
+        if self.bars {
+            self.bound.insert(id, true);
+        }
     }
 
     /// Whether to start a timer of [`Self::SETTLE_MS`] that calls
@@ -656,6 +675,35 @@ impl MovedBars {
             moved
         });
         still
+    }
+
+    /// Leaves in `views`, those with the ids `moved`, the ones that none of
+    /// the others is around: what is under these holds each bar once.
+    pub fn outermost<V: PartialEq>(
+        moved: &FxHashSet<NodeId>,
+        views: &mut Vec<V>,
+        id: impl Fn(&V) -> NodeId,
+        parent: impl Fn(&V) -> Option<V>,
+    ) {
+        if moved.len() < 2 {
+            return;
+        }
+        // The rows of a list have one parent, asked once.
+        let mut last: Option<(V, bool)> = None;
+        views.retain(|view| {
+            let Some(p) = parent(view) else { return true };
+            if let Some((_, inside)) = last.as_ref().filter(|(l, _)| *l == p) {
+                return !inside;
+            }
+            let mut inside = moved.contains(&id(&p));
+            let mut around = parent(&p);
+            while let (false, Some(v)) = (inside, &around) {
+                inside = moved.contains(&id(v));
+                around = parent(v);
+            }
+            last = Some((p, inside));
+            !inside
+        });
     }
 }
 
@@ -3580,7 +3628,12 @@ mod tests {
             ids
         };
         let mut bars = MovedBars::default();
-        assert!(!bars.starts_waiting());
+        bars.moved(1);
+        bars.bound_moved(1);
+        assert!(bars.take().is_empty() && !bars.starts_waiting(), "no bar");
+        let mut bar = StickyCell::default();
+        bar.pinned = true;
+        bars.cells(&[bar]);
         bars.moved(1);
         bars.bound_moved(2);
         bars.bound_moved(4);
@@ -3599,6 +3652,27 @@ mod tests {
         assert!(!bars.starts_waiting());
         bars.bound_moved(3);
         assert!(bars.starts_waiting(), "a new motion");
+    }
+
+    #[test]
+    fn moved_bars_go_with_the_outermost_view() {
+        // 2 and 4 in 1, 6 in 4, 10 in 8.
+        let parent = |v: &NodeId| match v {
+            2 | 4 => Some(1),
+            6 => Some(4),
+            10 => Some(8),
+            _ => None,
+        };
+        let left = |ids: &[NodeId]| {
+            let mut views = ids.to_vec();
+            let moved = ids.iter().copied().collect();
+            MovedBars::outermost(&moved, &mut views, |v| *v, parent);
+            views
+        };
+        assert_eq!(left(&[2]), [2]);
+        assert_eq!(left(&[2, 4, 10]), [2, 4, 10], "rows and another branch");
+        assert_eq!(left(&[2, 6, 4]), [2, 4]);
+        assert_eq!(left(&[6, 2, 1, 4, 10, 8]), [1, 8]);
     }
 
     #[test]

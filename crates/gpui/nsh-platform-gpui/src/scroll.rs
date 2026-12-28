@@ -254,9 +254,9 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
     }
 }
 
-/// Nested built-in bars follow a parent that scrolled or resized: only
-/// branches holding a scroll view (`scroll_count`) are walked.
-pub(crate) fn pin_descendant_bars(surface: &Surface, view: &NshView) {
+/// Nested built-in bars follow a parent that scrolled: only branches holding
+/// a scroll view (`scroll_count`) are walked.
+fn pin_descendant_bars(surface: &Surface, view: &NshView) {
     if view.scroll_count() <= u32::from(view.state().scroll.is_some()) {
         return;
     }
@@ -297,6 +297,7 @@ fn has_bar(view: &NshView) -> bool {
 pub(crate) fn pin_moved_bars(surface: &Surface) {
     let moved = surface.moved_bars.borrow_mut().take();
     pin_bars_under(surface, &moved);
+    surface.moved_bars.borrow_mut().placed(moved);
 }
 
 /// A bound value moves a view around a scroll view: the bars are placed once
@@ -324,22 +325,15 @@ fn pin_bars_under(surface: &Surface, moved: &FxHashSet<NodeId>) {
     if moved.is_empty() {
         return;
     }
-    let views: Vec<NshView> = {
+    let mut views: Vec<NshView> = {
         let Ok(mounter) = surface.mounter.try_borrow() else {
             return;
         };
         let views = moved.iter().filter_map(|id| mounter.views.get(*id));
         views.collect()
     };
+    MovedBars::outermost(moved, &mut views, NshView::id, NshView::parent_view);
     for view in views {
-        // One around it that moved too brings it along.
-        let mut around = view.parent_view();
-        while let Some(v) = around.take_if(|v| !moved.contains(&v.id())) {
-            around = v.parent_view();
-        }
-        if around.is_some() {
-            continue;
-        }
         let place = &mut |view: &NshView| {
             if has_bar(view) {
                 pin_sticky(surface, view);
@@ -441,6 +435,7 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
 /// `StickyCells`. Returns whether `view` now has any sticky cells (caller
 /// defers [`front_sticky`] to the end of the batch).
 pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) -> bool {
+    surface.moved_bars.borrow_mut().cells(&cells);
     let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();
@@ -1486,8 +1481,8 @@ mod tests {
     #[test]
     fn a_built_in_bar_goes_where_its_view_comes_to_rest() {
         use nsh_core::{
-            MountItem, ROOT_ID, StickyCell, Transform, TransformKind, ViewStyle,
-            style::{Transition, TransitionProps},
+            MountItem, ROOT_ID, StickyCell, Transform, TransformKind, Transition, TransitionProps,
+            ViewStyle,
         };
 
         let surface = Surface::new(Default::default());
@@ -1518,17 +1513,14 @@ mod tests {
         let at = |x: f32, duration: f32| {
             let mut transform = Transform::IDENTITY;
             let _ = transform.push(TransformKind::TranslateX, x);
+            let mut moving = Transition::default();
+            moving.properties = TransitionProps(TransitionProps::TRANSFORM);
+            moving.duration = duration;
             MountItem::ViewStyle {
                 id: 4,
                 style: Box::new(ViewStyle {
                     transform,
-                    transition: Some(Transition {
-                        properties: TransitionProps(TransitionProps::TRANSFORM),
-                        duration,
-                        delay: 0.0,
-                        easing: [0.0, 0.0, 1.0, 1.0],
-                        spring: None,
-                    }),
+                    transition: Some(moving),
                     ..ViewStyle::default()
                 }),
             }
@@ -1583,5 +1575,14 @@ mod tests {
         assert_eq!(shift(), (-200.0, 0.0), "where it is going");
         batch(&[at(0.0, 200.0)]);
         assert_eq!(shift(), (0.0, 0.0), "taken back");
+        // The view that clips it gets narrower.
+        batch(&[MountItem::Frame {
+            id: 2,
+            frame: nsh_core::geometry::bounds(
+                nsh_core::geometry::point(Points(0.0), Points(0.0)),
+                nsh_core::geometry::size(Points(300.0), Points(300.0)),
+            ),
+        }]);
+        assert_eq!(shift(), (-90.0, 0.0), "clipped more");
     }
 }

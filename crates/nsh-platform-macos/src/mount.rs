@@ -899,7 +899,11 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
-                bars_moved(surface, view);
+                if view.scroll_count() > 0
+                    && (carried.is_some() || view.state().moves_bars(target.unwrap_or(old), *frame))
+                {
+                    bars_moved(surface, view);
+                }
                 // Plain views go through `place_shown`, which needs no
                 // answer from anything they contain. Not a view never
                 // placed: left at its parent's origin, what it holds would

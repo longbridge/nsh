@@ -477,6 +477,17 @@ impl ViewState {
             || old.transform_origin != style.transform_origin
     }
 
+    /// Whether a new frame at rest, `to` after `from`, may move what is in
+    /// sight of what it holds. A new size alone does where it clips, scrolls
+    /// or has a transform: not in a column that grows with its last row.
+    pub(crate) fn moves_bars(
+        &self,
+        from: nsh_core::Bounds<Points>,
+        to: nsh_core::Bounds<Points>,
+    ) -> bool {
+        from.origin != to.origin || self.clips() || !self.resting_style().transform.ops().is_empty()
+    }
+
     fn size_at(&self, rest: bool) -> Size<Points> {
         if rest {
             self.resting_frame().size
@@ -6664,10 +6675,18 @@ impl NshView {
 /// [`NshView::placed_rect`] and the scroll state say, not as the layers are:
 /// a batch may not have placed them yet.
 fn child_place(parent: &NshView, child: &NshView, rest: bool) -> Result<Matrix, (f32, f32)> {
-    let in_container = parent.container_view().is_some_and(|c| {
-        child.is_leaf_layer() || unsafe { child.ns().superview() }.as_deref() == Some(&*c)
-    });
-    let ((ox, oy), z) = if in_container {
+    // Only a scroll view's container has an offset or a zoom.
+    let scrolls = parent.state().scroll.is_some();
+    let in_container = |c: Retained<NSView>| {
+        // Compared, not kept: no retain on a path every scroll frame takes.
+        // SAFETY: `superview` takes nothing and returns an object or null.
+        child.is_leaf_layer()
+            || unsafe {
+                let over: *const NSView = msg_send![child.ns(), superview];
+                std::ptr::eq(over, &*c)
+            }
+    };
+    let ((ox, oy), z) = if scrolls && parent.container_view().is_some_and(in_container) {
         crate::input::container_offset(parent)
     } else {
         ((0.0, 0.0), 1.0)

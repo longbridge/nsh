@@ -2402,6 +2402,10 @@ pub(crate) fn update_nested_bars(view: &NshView) {
 }
 
 fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
+    let mut left = view.scroll_count() - u32::from(view.state().scroll.is_some());
+    if left == 0 {
+        return;
+    }
     for sub in view.container().subviews().iter() {
         let Some(child) = NshView::from_ns(&sub) else {
             continue;
@@ -2416,6 +2420,10 @@ fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
         }
         if nested > itself {
             visit_nested_scrolls(&child, f);
+        }
+        left = left.saturating_sub(nested);
+        if left == 0 {
+            break;
         }
     }
 }
@@ -2713,6 +2721,7 @@ fn has_bar(view: &NshView) -> bool {
 pub(crate) fn pin_moved_bars(surface: &Surface) {
     let moved = surface.moved_bars.borrow_mut().take();
     pin_bars_under(surface, &moved);
+    surface.moved_bars.borrow_mut().placed(moved);
 }
 
 /// A bound value moves a view around a scroll view: the bars are placed once
@@ -2740,22 +2749,15 @@ fn pin_bars_under(surface: &Surface, moved: &FxHashSet<NodeId>) {
     if moved.is_empty() {
         return;
     }
-    let views: Vec<NshView> = {
+    let mut views: Vec<NshView> = {
         let Ok(mounter) = surface.mounter.try_borrow() else {
             return;
         };
         let views = moved.iter().filter_map(|id| mounter.views.get(id).cloned());
         views.collect()
     };
+    MovedBars::outermost(moved, &mut views, NshView::id, NshView::parent_view);
     for view in views {
-        // One around it that moved too brings it along.
-        let mut around = view.parent_view();
-        while let Some(v) = around.take_if(|v| !moved.contains(&v.id())) {
-            around = v.parent_view();
-        }
-        if around.is_some() {
-            continue;
-        }
         let place = &mut |view: &NshView| {
             if has_bar(view) {
                 pin_sticky(surface, view);
@@ -3411,6 +3413,7 @@ pub(crate) fn autoscroll(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
 /// `StickyCells`. Returns whether `view` now has any sticky cells (caller
 /// defers [`front_sticky`] to the end of the batch).
 pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]) -> bool {
+    surface.moved_bars.borrow_mut().cells(cells);
     let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();

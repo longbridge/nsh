@@ -29,7 +29,7 @@ use nsh_core::{
     Bounds, ClipPath, EdgeInsets, EventMask, Filter, NodeId, PointerEvents, Points, TransformKind,
     ViewKind, ViewProps, ViewStyle,
     animation::AnimValues,
-    geometry::{AbsoluteLength, DefiniteLength, Point, REM_SIZE, point, size},
+    geometry::{AbsoluteLength, DefiniteLength, Point, REM_SIZE, Size, point, size},
 };
 use rustc_hash::FxHashMap;
 
@@ -537,6 +537,13 @@ impl ViewState {
         old.overflow_hidden != style.overflow_hidden
             || old.transform != style.transform
             || old.transform_origin != style.transform_origin
+    }
+
+    /// Whether a new frame at rest, `to` after `from`, may move what is in
+    /// sight of what it holds. A new size alone does where it clips, scrolls
+    /// or has a transform: not in a column that grows with its last row.
+    pub(crate) fn moves_bars(&self, from: Bounds<Points>, to: Bounds<Points>) -> bool {
+        from.origin != to.origin || self.clips() || !self.resting_style().transform.ops().is_empty()
     }
 
     fn size_at(&self, rest: bool) -> Size<Points> {

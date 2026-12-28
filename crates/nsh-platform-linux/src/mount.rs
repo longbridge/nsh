@@ -281,7 +281,11 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
-                bars_moved(surface, view);
+                if view.scroll_count() > 0
+                    && (carried.is_some() || view.state().moves_bars(target.unwrap_or(old), *frame))
+                {
+                    bars_moved(surface, view);
+                }
                 if old.size.width.0 != frame.size.width.0
                     || old.size.height.0 != frame.size.height.0
                 {
