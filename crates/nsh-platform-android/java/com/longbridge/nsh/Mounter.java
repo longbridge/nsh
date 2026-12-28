@@ -2019,6 +2019,7 @@ final class Mounter {
             rippleMaskDirty(id);
             decor.borderStyle = borderStyle;
             decor.continuous = continuous;
+            if (continuous) Backdrop.continuous = true;
             decor.originX = originXFraction ? originX : originX * density;
             decor.originXFraction = originXFraction;
             decor.originY = originYFraction ? originY : originY * density;

@@ -152,6 +152,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * Boxes that draw a backdrop in {@link Box#PIECES} pieces multiply by eight: with one, fewer are free.
      */
     private static final int WALKS_FREE = 17, WALKS_FREE_IN_PIECES = 5;
+    /** Whether any box had continuous corners, without which none draws in pieces: {@link #counts} looks no further. */
+    static boolean continuous;
     /** Whether a box around it draws its children in pieces, at its last pre-draw. */
     private boolean inPieces;
     /**
@@ -187,7 +189,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     /** The one behind a {@link #flat} backdrop that covers most of it, which it draws with its blur. */
     private static Backdrop kept;
     /** Whether {@link #bound} left anything out of the recording under way: otherwise nothing below looks for it. */
-    private static boolean flattening;
+    static boolean flattening;
     /** The view being drawn without the blur behind it, into the node of a {@link #flat} backdrop. */
     private static View unblurred;
     /** Frames recorded into the node in a row because a picture was costly. */
@@ -553,7 +555,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private boolean counts(java.util.List<View> chain) {
         int size = attached.size();
         if (size > WALKS_FREE) return true;
-        if (size <= WALKS_FREE_IN_PIECES) return false;
+        if (!continuous || size <= WALKS_FREE_IN_PIECES) return false;
         inPieces = false;
         for (int i = 0; i < chain.size() && !inPieces; i++) {
             View v = chain.get(i);
@@ -1056,7 +1058,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * the node places it, but without a filter of its own. False: it does not, nothing was drawn.
      */
     static boolean drawWithoutNode(Canvas canvas, ViewGroup parent, View child) {
-        if (!flattening || Decor.drawnWithoutNode != parent || !canvas.isHardwareAccelerated() || !blurring.contains(child)) return false;
+        if (Decor.drawnWithoutNode != parent || !canvas.isHardwareAccelerated() || !blurring.contains(child)) return false;
         int save = canvas.save();
         canvas.translate(child.getLeft(), child.getTop());
         android.graphics.Matrix matrix = Skew.matrix(child);

@@ -760,7 +760,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (child != shaderTexture && child != gpuTexture && child != content) {
             Box owner = scaling();
             if (owner == null) {
-                if (BACKDROPS && Backdrop.recording && Backdrop.drawWithoutNode(canvas, this, child)) return false;
+                if (BACKDROPS && Backdrop.flattening && Backdrop.drawWithoutNode(canvas, this, child)) return false;
                 if (BACKDROPS && Backdrop.recording && Backdrop.drawKept(canvas, this, child)) return false;
                 return super.drawChild(canvas, child, drawingTime);
             }
@@ -775,7 +775,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             return more;
         }
         if (child == content) {
-            if (BACKDROPS && Backdrop.recording && Backdrop.drawWithoutNode(canvas, this, child)) return false;
+            if (BACKDROPS && Backdrop.flattening && Backdrop.drawWithoutNode(canvas, this, child)) return false;
             return super.drawChild(canvas, child, drawingTime);
         }
         Rect bounds = shaderBounds();
