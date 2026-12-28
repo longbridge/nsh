@@ -228,7 +228,8 @@ errors appear in the dismissible panel. Public `load` and `stop` disconnect the 
 reloads replace only the engine and retained tree.
 
 Apps with their own Rust UI sets get a generated `tui-host` in `.nsh/rust`, using `main_with_options` to pass
-registries and an optional Rust root. Rust roots use the development server's `Root` message; Rust edits use the
+registries and an optional Rust root. Without `--dev-server` or `--bundle` the host runs that root itself (a Rust
+app's own `main`). Rust roots use the development server's `Root` message; Rust edits use the
 CLI's existing rebuild/restart path. Embedders may select a diagnostic file with `AppView::set_dev_log_path`.
 The library neither installs a logger nor takes over terminal streams.
 
