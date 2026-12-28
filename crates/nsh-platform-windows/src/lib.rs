@@ -95,7 +95,7 @@ pub use nsh_engine::{
 };
 pub use windows;
 
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "tsl"))]
 pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;

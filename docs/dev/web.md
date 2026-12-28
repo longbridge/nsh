@@ -206,7 +206,6 @@ gives the same output as without `--vm tsl`.
   (`ui_sets()`), so an app is accepted or refused alike on both.
 - The dev server watches the files of types only, too. A type error shows as a build error and goes when it is fixed.
 - The checks ts-lite makes at run time are not there: a converted `any`, `JSON.parse<T>`, an index out of range.
-- `package` takes `--vm tsl` for the web only; native packages run on QuickJS.
 
 ## The CLI's web target
 

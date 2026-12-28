@@ -38,13 +38,10 @@
 //!   is kept under the id its bundle carries, in the system's data
 //!   directory.
 //!
-//! - `nsh-macos-host --ts-lite <App.tsx> [--dev-server <ws>]` (built with
-//!   feature `tsl` and without `js`: `nsh run --vm tsl`) compiles the app
-//!   from its TypeScript sources with ts-lite and runs it, `nsh.json`
-//!   beside the entry giving its window, id and capabilities. With a dev
-//!   server it is compiled again for every build the server sends (which
-//!   says when, and the options), the assets served by the server; without
-//!   one, once, the assets read where they are.
+//! - `nsh-macos-host --ts-lite <App.tsx>` (built with feature `tsl` and
+//!   without `js`) compiles the app from its TypeScript sources with ts-lite
+//!   and runs it, `nsh.json` beside the entry giving its window, id and
+//!   capabilities, the assets read where they are.
 //!
 //! Without arguments it connects to the dev server on this machine.
 //!
@@ -76,10 +73,9 @@ pub fn main() -> std::process::ExitCode {
     std::hint::black_box(&INFO_PLIST);
 
     use nsh_platform_macos::{
-        ActivationPolicy, AppOptions, AppSource, Limits, WindowDisplay, dev, run_app,
+        ActivationPolicy, AppOptions, AppSource, AssetBase, Bundle, Limits, WindowDisplay, dev,
+        run_app,
     };
-    #[cfg(feature = "js")]
-    use nsh_platform_macos::{AssetBase, Bundle};
 
     dev::init_logging();
     let mut source: Option<AppSource> = None;
@@ -99,7 +95,7 @@ pub fn main() -> std::process::ExitCode {
             "--dev-server" => source = args.next().map(AppSource::DevServer),
             #[cfg(feature = "tsl")]
             "--ts-lite" => entry = args.next().map(PathBuf::from),
-            #[cfg(feature = "js")]
+            // (QuickJS's, or an app ts-lite compiled.)
             "--bundle" => {
                 let path = PathBuf::from(args.next().unwrap_or_default());
                 // SAFETY: the developer names the file to run on the
@@ -176,21 +172,16 @@ pub fn main() -> std::process::ExitCode {
     }
     let _launch = nsh_engine::dev_launch(args);
     // ts-lite: the app from its entry and `nsh.json` (the window's title,
-    // size, the app's id); with a dev server, each build it sends is made
-    // from the entry again, the assets served by the server.
+    // size, the app's id). (`nsh run --vm tsl` compiles it itself: the host
+    // takes it from the dev server.)
     #[cfg(feature = "tsl")]
     if let Some(entry) = entry {
-        let app = match nsh_platform_macos::ts_lite_app(&entry, &mut options, name.take()) {
-            Ok(app) => app,
+        match nsh_platform_macos::ts_lite_app(&entry, &mut options, name.take()) {
+            Ok(app) => source = Some(app),
             Err(err) => {
                 log::error!("{err}");
                 return std::process::ExitCode::FAILURE;
             }
-        };
-        if matches!(source, Some(AppSource::DevServer(_))) {
-            dev::set_ts_lite_entry(entry);
-        } else {
-            source = Some(app);
         }
     }
     let source = source.unwrap_or_else(|| {

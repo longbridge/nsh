@@ -1,6 +1,6 @@
-//! The host side of the web globals (`runtime/globals.ts`, which reaches
-//! it through `runtime/web.ts`): `fetch`, blobs and blob URLs, `data:`
-//! URLs, UTF-8 and `crypto.randomUUID`.
+//! The host side of the web modules (`runtime/fetch.ts`, `encoding.ts`,
+//! `socket.ts`): `fetch`'s requests, blobs and blob URLs, `data:` URLs,
+//! form data, the encodings (`native:web`).
 //!
 //! `fetch`'s requests become the core's [`FetchOp`]s, which the engine
 //! takes with [`App::take_network`], checks against the app's `network`
@@ -9,30 +9,28 @@
 //! [`App::fetch_event`] and [`App::fetch_refused`] to the runtime's
 //! listener, which settles the promises and fills the bodies.
 //!
-//! Bytes cross as arrays of numbers. The bytes of blobs Rust made (a
-//! picked file, `JsHost::new_file`) stay here ([`HandleTable::blobs`]),
-//! and so do those of the blob URLs (`URL.createObjectURL`), which a
-//! source of `<Image>` names (its bytes go with it, as on nsh-js).
-//!
-//! Temporary (docs/nsh-integration.md): ts-lite has no finalizers, so
-//! blobs Rust made are kept until the app ends; bodies are read whole (no
-//! `ReadableStream`, so no back pressure: the request is never paused).
+//! The bytes of blobs Rust made (a picked file, `JsHost::new_file`) stay
+//! here: the script's `Blob` holds a [`NativeBlob`], freed with it. So do
+//! those of the blob URLs (`URL.createObjectURL`), which a source of
+//! `<Image>` names (its bytes go with it, as on nsh-js).
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
+use base64::Engine as _;
 use nsh_core::{
     ImageData, Prop,
     platform::{FetchEvent, FetchOp, HttpBody, HttpCache, HttpRequest},
+    web_body::{self, Decoder, Encoding, Multipart},
 };
 use serde_json::{Value, json};
-use ts_lite::{HostError, HostModule, Root, TsFunc};
+use ts_lite::{HostClass, HostError, HostModule, HostRef, Root, TsFunc};
 
-use crate::{App, Shared, json_host::HandleTable};
+use crate::{App, Shared};
 
 /// The function the runtime gives what happens to a request to: its id,
-/// the kind (`head`, `data`, `end`, `failed`, `refused`), JSON (a head, an
-/// error) and bytes (a chunk of the body).
-type FetchListener = TsFunc<(f64, String, String, Vec<f64>), ()>;
+/// the kind (`head`, `data`, `end`, `failed`, `refused`, `wanted`,
+/// `dropped`), JSON (a head, an error) and bytes (a chunk of the body).
+type FetchListener = TsFunc<(f64, String, String, Vec<u8>), ()>;
 
 /// The web globals' part of [`Shared`].
 #[derive(Default)]
@@ -41,6 +39,14 @@ pub(crate) struct Web {
     /// in order.
     net: Vec<(u32, FetchOp)>,
     listener: Option<Root<FetchListener>>,
+    /// The bytes of the blobs Rust made whose [`NativeBlob`] the script has
+    /// not taken yet, by handle.
+    pub(crate) blobs: HashMap<u64, ImageData>,
+    /// The requests whose response body the script dropped
+    /// ([`FetchGuard`]).
+    dropped: Rc<RefCell<Vec<u32>>>,
+    /// The blob URLs (`URL.createObjectURL`).
+    blob_urls: Vec<BlobUrl>,
 }
 
 /// A blob URL: the bytes it names, their type, and the key and bytes of an
@@ -52,14 +58,7 @@ pub(crate) struct BlobUrl {
     image: Option<(Arc<str>, ImageData)>,
 }
 
-impl HandleTable {
-    /// Keeps the bytes of a blob Rust made: its handle.
-    pub(crate) fn add_blob(&mut self, data: ImageData) -> u64 {
-        let id = self.next();
-        self.blobs.insert(id, data);
-        id
-    }
-
+impl Web {
     /// The key and bytes of the image blob URL `url` names (`None` for any
     /// other URL, or one no blob has).
     pub(crate) fn image_blob(&mut self, url: &str) -> Option<(Arc<str>, ImageData)> {
@@ -74,23 +73,48 @@ impl HandleTable {
         });
         Some((uri.clone(), data.clone()))
     }
+
+    /// A source of `<Image>` (or its placeholder) naming a blob URL, with
+    /// its bytes: the platforms show them (as nsh-js's
+    /// `resolve_image_source`).
+    pub(crate) fn resolve_image_source(&mut self, prop: &mut Prop) {
+        use nsh_core::ImageProp;
+        let source = match prop {
+            Prop::Source(Some(source)) | Prop::Image(ImageProp::Placeholder(Some(source))) => {
+                source
+            }
+            _ => return,
+        };
+        if source.data.is_some() || !source.uri.starts_with("blob:") {
+            return;
+        }
+        if let Some((uri, data)) = self.image_blob(&source.uri) {
+            source.uri = uri;
+            source.data = Some(data);
+        }
+    }
 }
 
-/// A source of `<Image>` (or its placeholder) naming a blob URL, with its
-/// bytes: the platforms show them (as nsh-js's `resolve_image_source`).
-pub(crate) fn resolve_image_source(handles: &RefCell<HandleTable>, prop: &mut Prop) {
-    use nsh_core::ImageProp;
-    let source = match prop {
-        Prop::Source(Some(source)) | Prop::Image(ImageProp::Placeholder(Some(source))) => source,
-        _ => return,
-    };
-    if source.data.is_some() || !source.uri.starts_with("blob:") {
-        return;
+/// The bytes of a blob Rust made, held by the script's `Blob`.
+struct NativeBlob(ImageData);
+
+/// Held by a response's body: once it is collected, nobody reads the
+/// response any more, and its request is cancelled.
+struct FetchGuard {
+    id: u32,
+    dropped: Rc<RefCell<Vec<u32>>>,
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        self.dropped.borrow_mut().push(self.id);
     }
-    if let Some((uri, data)) = handles.borrow_mut().image_blob(&source.uri) {
-        source.uri = uri;
-        source.data = Some(data);
-    }
+}
+
+/// Bytes with their type, made by one call (a `data:` URL's, a form's).
+struct TypedBytes {
+    bytes: Vec<u8>,
+    mime: String,
 }
 
 impl App {
@@ -98,19 +122,23 @@ impl App {
     /// `out`, in order: the engine makes them, if the app's capabilities
     /// grant them ([`App::fetch_refused`] when not).
     pub fn take_network(&mut self, out: &mut Vec<(u32, FetchOp)>) {
+        let dropped = std::mem::take(&mut *self.shared.borrow().web.dropped.borrow_mut());
+        for id in dropped {
+            self.fetch_message(id, "dropped", String::new(), Vec::new());
+        }
         out.append(&mut self.shared.borrow_mut().web.net);
     }
 
     /// Whether `fetch` asked something of its requests.
     pub fn has_network(&self) -> bool {
-        !self.shared.borrow().web.net.is_empty()
+        let shared = self.shared.borrow();
+        !shared.web.net.is_empty() || !shared.web.dropped.borrow().is_empty()
     }
 
     /// What happened to request `id`: its promise settles, its body fills.
     pub fn fetch_event(&mut self, id: u32, event: FetchEvent) {
         let (kind, json, bytes) = match event {
-            // Request bodies are sent whole.
-            FetchEvent::BodyWanted => return,
+            FetchEvent::BodyWanted => ("wanted", String::new(), Vec::new()),
             FetchEvent::Head(head) => {
                 let headers: Vec<Value> = head
                     .headers
@@ -126,7 +154,7 @@ impl App {
                 });
                 ("head", head.to_string(), Vec::new())
             }
-            FetchEvent::Data(bytes) => ("data", String::new(), numbers(&bytes)),
+            FetchEvent::Data(bytes) => ("data", String::new(), bytes),
             FetchEvent::End => ("end", String::new(), Vec::new()),
             FetchEvent::Failed(message) => ("failed", message, Vec::new()),
         };
@@ -141,29 +169,17 @@ impl App {
         self.fetch_message(id, "refused", json, Vec::new());
     }
 
-    fn fetch_message(&mut self, id: u32, kind: &str, json: String, bytes: Vec<f64>) {
+    fn fetch_message(&mut self, id: u32, kind: &str, json: String, bytes: Vec<u8>) {
         let Some(listener) = self.shared.borrow_mut().web.listener.take() else {
             return;
         };
         let result = listener.call(&mut self.vm, (f64::from(id), kind.to_owned(), json, bytes));
         self.shared.borrow_mut().web.listener = Some(listener);
         if let Err(e) = result {
-            log::error!(target: "js", "uncaught: {e}");
+            crate::failed(&self.shared, e.is_interrupt(), &e.to_string());
         }
-        if let Err(e) = self.vm.run_microtasks() {
-            log::error!(target: "js", "uncaught: {e}");
-        }
+        self.run_microtasks();
     }
-}
-
-/// Bytes as the runtime takes them.
-fn numbers(bytes: &[u8]) -> Vec<f64> {
-    bytes.iter().map(|b| f64::from(*b)).collect()
-}
-
-/// Numbers from the runtime as bytes.
-fn bytes(numbers: &[f64]) -> Vec<u8> {
-    numbers.iter().map(|n| *n as u8).collect()
 }
 
 /// `start..end` of `len` bytes, clamped.
@@ -173,60 +189,96 @@ fn range(start: f64, end: f64, len: usize) -> std::ops::Range<usize> {
     start..end
 }
 
-/// The bytes a request or a blob URL takes: those of blob `handle` (from
-/// `start` to `end`), or `body` for handle 0.
+/// The bytes a request or a blob URL takes: those of `blob` from `start` to
+/// `end`, or `body` without one.
 fn blob_or_bytes(
-    handles: &RefCell<HandleTable>,
-    handle: f64,
+    blob: Option<HostRef<NativeBlob>>,
     start: f64,
     end: f64,
-    body: &[f64],
-) -> Result<ImageData, HostError> {
-    if handle <= 0.0 {
-        return Ok(ImageData::new(bytes(body)));
-    }
-    let handles = handles.borrow();
-    let data = handles
-        .blobs
-        .get(&(handle as u64))
-        .ok_or_else(|| HostError::type_error("the blob's bytes are gone"))?;
+    body: Vec<u8>,
+) -> ImageData {
+    let Some(blob) = blob else {
+        return ImageData::new(body);
+    };
+    let data = &blob.0;
     let r = range(start, end, data.len());
     if r == (0..data.len()) {
-        return Ok(data.clone());
+        return data.clone();
     }
-    Ok(ImageData::new(data[r].to_vec()))
+    ImageData::new(data[r].to_vec())
 }
 
-/// Random bytes from the system's secure source.
-fn random<const N: usize>() -> Result<[u8; N], HostError> {
-    let mut out = [0u8; N];
+/// Random hexadecimal digits from the system's secure source.
+fn random_hex() -> Result<String, HostError> {
+    let mut out = [0u8; 16];
     getrandom::fill(&mut out).map_err(|e| HostError::msg(format!("no random source: {e}")))?;
-    Ok(out)
+    Ok(out.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-/// A version 4 UUID from the system's secure source (`crypto.randomUUID`,
-/// as nsh-js's).
-fn random_uuid() -> Result<String, HostError> {
-    let mut b = random::<16>()?;
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    ))
+/// `url`, absolute, as the URL standard writes it.
+fn parse_url(url: &str) -> Option<url::Url> {
+    url::Url::parse(url).ok()
+}
+
+/// The body of a form: `entries` is JSON (`[{ name, filename, type, size
+/// }]`), whose values are `values` one after the other.
+fn write_form(entries: &str, values: &[u8]) -> Result<TypedBytes, HostError> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        name: String,
+        filename: Option<String>,
+        #[serde(rename = "type")]
+        mime: String,
+        size: usize,
+    }
+    let entries: Vec<Entry> =
+        serde_json::from_str(entries).map_err(|e| HostError::type_error(format!("form: {e}")))?;
+    let mut form = Multipart::new(&random_hex()?);
+    let mut rest = values;
+    for e in entries {
+        let (value, after) = rest.split_at(e.size.min(rest.len()));
+        rest = after;
+        match e.filename {
+            Some(filename) => form.file(&e.name, &filename, &e.mime, value),
+            None => form.text(&e.name, &String::from_utf8_lossy(value)),
+        }
+    }
+    let (bytes, mime) = form.finish();
+    Ok(TypedBytes { bytes, mime })
+}
+
+/// The entries of form `body` (JSON `[{ name, filename, type, start, end
+/// }]`); `None` when it is malformed.
+fn read_form(body: &[u8], boundary: &str) -> Option<String> {
+    let parts = web_body::parse_multipart(body, boundary)?;
+    let parts: Vec<Value> = parts
+        .iter()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "filename": p.filename,
+                "type": p.mime,
+                "start": p.value.start,
+                "end": p.value.end,
+            })
+        })
+        .collect();
+    Some(Value::Array(parts).to_string())
 }
 
 /// The request `fetchStart` gets besides its body: JSON `{ method, url,
-/// headers: [[name, value], ...], redirect, cache }`.
-fn request_of(json: &str, body: HttpBody) -> Result<HttpRequest, HostError> {
+/// headers: [[name, value], ...], redirect, cache, streamed }`.
+fn request_of(json: &str, body: Vec<u8>) -> Result<HttpRequest, HostError> {
     let v: Value =
         serde_json::from_str(json).map_err(|e| HostError::type_error(format!("fetch: {e}")))?;
     let text = |key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default();
+    let body = if v.get("streamed").and_then(Value::as_bool) == Some(true) {
+        HttpBody::Stream
+    } else if body.is_empty() {
+        HttpBody::Empty
+    } else {
+        HttpBody::Bytes(body)
+    };
     let headers = v
         .get("headers")
         .and_then(Value::as_array)
@@ -252,33 +304,38 @@ fn request_of(json: &str, body: HttpBody) -> Result<HttpRequest, HostError> {
     })
 }
 
-/// `native:web`: what `runtime/web.ts` hands the web globals.
+/// `native:web`.
 pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
-    let module = HostModule::new("native:web");
-    // Request `id` (JSON, `RequestJson`) with body `body`, or the bytes of
-    // blob `blob` from `start` to `end` (a picked file's).
+    // (The class of blobs first: requests take them.)
+    let module = blobs(HostModule::new("native:web"), shared);
+    let module = requests(module, shared);
+    let module = bodies(encodings(module));
+    let s = shared.clone();
+    // Throws what the global `WebSocket` does past the VM's limit.
+    module.func("webSocketRoom", move |cx: &mut ts_lite::HostCx| {
+        let bridge = s.borrow().bridge.clone();
+        bridge.web_socket_room(cx)
+    })
+}
+
+/// `fetch`'s requests.
+fn requests(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostModule {
+    // Request `id` (JSON, [`request_of`]) with body `body`, or the bytes of
+    // `blob` from `start` to `end`.
     let s = shared.clone();
     let module = module.func(
         "fetchStart",
         move |id: f64,
               request: String,
-              body: Vec<f64>,
-              blob: f64,
+              blob: Option<HostRef<NativeBlob>>,
               start: f64,
-              end: f64|
+              end: f64,
+              body: Vec<u8>|
               -> Result<(), HostError> {
-            let handles = s.borrow().handles.clone();
-            let data = blob_or_bytes(&handles, blob, start, end, &body)?;
-            let body = if data.is_empty() {
-                HttpBody::Empty
-            } else {
-                HttpBody::Bytes(data.to_vec())
-            };
-            let request = request_of(&request, body)?;
-            s.borrow_mut()
-                .web
-                .net
-                .push((id as u32, FetchOp::Start(request)));
+            let data = blob_or_bytes(blob, start, end, body);
+            let request = request_of(&request, data.to_vec())?;
+            let op = FetchOp::Start(request);
+            s.borrow_mut().web.net.push((id as u32, op));
             Ok(())
         },
     );
@@ -290,11 +347,26 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         let queued = net
             .iter()
             .any(|(r, op)| *r == id && matches!(op, FetchOp::Start(_)));
-        if queued {
-            net.retain(|(r, _)| *r != id);
-        } else {
+        net.retain(|(r, _)| *r != id);
+        if !queued {
             net.push((id, FetchOp::Cancel));
         }
+    });
+    // Stops reading request `id`'s response, or goes on.
+    let s = shared.clone();
+    let module = module.func("fetchPause", move |id: f64, paused: bool| {
+        let op = FetchOp::Pause(paused);
+        s.borrow_mut().web.net.push((id as u32, op));
+    });
+    // The next chunk of request `id`'s streamed body, and its end.
+    let s = shared.clone();
+    let module = module.func("fetchSend", move |id: f64, chunk: Vec<u8>| {
+        let op = FetchOp::Send(chunk);
+        s.borrow_mut().web.net.push((id as u32, op));
+    });
+    let s = shared.clone();
+    let module = module.func("fetchFinish", move |id: f64| {
+        s.borrow_mut().web.net.push((id as u32, FetchOp::Finish));
     });
     let s = shared.clone();
     let module = module.func(
@@ -303,32 +375,60 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
             s.borrow_mut().web.listener = Some(Root::new(cx, &f));
         },
     );
-    // The bytes of blob `handle` from `start` to `end`.
+    let dropped = shared.borrow().web.dropped.clone();
+    module
+        .class(
+            HostClass::<FetchGuard>::new("FetchGuard")
+                .constructor(move |id: f64| FetchGuard {
+                    id: id as u32,
+                    dropped: dropped.clone(),
+                })
+                .method("id", |g: &mut FetchGuard| f64::from(g.id)),
+        )
+        // A request's URL as it is sent; throws for one it cannot have.
+        .func("requestUrl", |url: String| -> Result<String, HostError> {
+            let parsed = parse_url(&url)
+                .ok_or_else(|| HostError::type_error(format!("Invalid URL: {url}")))?;
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(HostError::type_error(
+                    "a request URL cannot have credentials",
+                ));
+            }
+            Ok(parsed.to_string())
+        })
+        .func("normalizeUrl", |url: String| {
+            parse_url(&url).map(|u| u.to_string())
+        })
+}
+
+/// Blobs Rust made, and blob URLs.
+fn blobs(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostModule {
     let s = shared.clone();
-    let module = module.func(
-        "blobBytes",
-        move |handle: f64, start: f64, end: f64| -> Result<Vec<f64>, HostError> {
-            let handles = s.borrow().handles.clone();
-            let data = blob_or_bytes(&handles, handle, start, end, &[])?;
-            Ok(numbers(&data))
-        },
+    let module = module.class(
+        HostClass::<NativeBlob>::new("NativeBlob")
+            .constructor(move |handle: f64| -> Result<NativeBlob, HostError> {
+                let blob = s.borrow_mut().web.blobs.remove(&(handle as u64));
+                blob.map(NativeBlob)
+                    .ok_or_else(|| HostError::type_error("the blob's bytes are gone"))
+            })
+            .method("bytes", |b: &mut NativeBlob, start: f64, end: f64| {
+                b.0[range(start, end, b.0.len())].to_vec()
+            }),
     );
-    // A new blob URL naming blob `handle` (from `start` to `end`), or the
-    // bytes `body` for handle 0, of type `mime`.
+    // A new blob URL naming `blob` from `start` to `end` (the bytes `body`
+    // without one), of type `mime`.
     let s = shared.clone();
     let module = module.func(
         "createObjectUrl",
-        move |handle: f64,
+        move |blob: Option<HostRef<NativeBlob>>,
               start: f64,
               end: f64,
-              body: Vec<f64>,
+              body: Vec<u8>,
               mime: String|
               -> Result<String, HostError> {
-            let handles = s.borrow().handles.clone();
-            let data = blob_or_bytes(&handles, handle, start, end, &body)?;
-            let hex: String = random::<16>()?.iter().map(|x| format!("{x:02x}")).collect();
-            let url = format!("blob:nsh://app/{hex}");
-            handles.borrow_mut().blob_urls.push(BlobUrl {
+            let data = blob_or_bytes(blob, start, end, body);
+            let url = format!("blob:nsh://app/{}", random_hex()?);
+            s.borrow_mut().web.blob_urls.push(BlobUrl {
                 url: url.clone(),
                 data,
                 mime,
@@ -338,146 +438,104 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         },
     );
     let s = shared.clone();
-    let module = module.func("revokeObjectUrl", move |url: String| {
-        let key = url.split('#').next().unwrap_or(&url).to_owned();
-        let handles = s.borrow().handles.clone();
-        handles.borrow_mut().blob_urls.retain(|e| e.url != key);
-    });
-    // The bytes and type of `data:` URL `url` (JSON `{ type, bytes }`),
-    // `""` when it is not a valid one.
-    let module = module.func("dataUrl", move |url: String| -> String {
-        match data_url(&url) {
-            Some((bytes, mime)) => json!({ "type": mime, "bytes": bytes }).to_string(),
-            None => String::new(),
-        }
-    });
-    // UTF-8 without a BOM, bad sequences replaced (`text()`).
-    let module = module.func("decodeUtf8", move |b: Vec<f64>| -> String {
-        let b = bytes(&b);
-        let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b);
-        String::from_utf8_lossy(b).into_owned()
-    });
-    let module = module.func("encodeUtf8", move |text: String| -> Vec<f64> {
-        numbers(text.as_bytes())
-    });
-    module.func("randomUuid", random_uuid)
+    module.func("revokeObjectUrl", move |url: String| {
+        s.borrow_mut().web.blob_urls.retain(|e| e.url != url);
+    })
 }
 
-/// The `data:` URL `url`'s bytes and type (`None`: not a valid one), as
-/// nsh-js's `fetch` reads one.
-fn data_url(url: &str) -> Option<(Vec<u8>, String)> {
-    let rest = url.strip_prefix("data:")?;
-    let rest = rest.split('#').next().unwrap_or(rest);
-    let (meta, data) = rest.split_once(',')?;
-    let mut mime = meta.trim().to_owned();
-    let bytes = percent_decode(data.as_bytes());
-    let base64 = mime
-        .to_ascii_lowercase()
-        .trim_end()
-        .strip_suffix("base64")
-        .is_some_and(|m| m.trim_end().ends_with(';'));
-    let bytes = if base64 {
-        let cut = mime
-            .to_ascii_lowercase()
-            .rfind("base64")
-            .unwrap_or(mime.len());
-        mime.truncate(cut);
-        mime = mime.trim_end().trim_end_matches(';').trim_end().to_owned();
-        forgiving_base64(&bytes)?
-    } else {
-        bytes
-    };
-    if mime.starts_with(';') {
-        mime = format!("text/plain{mime}");
-    }
-    if mime.is_empty() || !mime.contains('/') {
-        mime = "text/plain;charset=US-ASCII".to_owned();
-    }
-    Some((bytes, mime))
+/// `data:` URLs and form data.
+fn bodies(module: HostModule) -> HostModule {
+    module
+        .class(
+            HostClass::<TypedBytes>::new("TypedBytes")
+                // A `data:` URL's, or a form's (`form`: its entries, whose
+                // values are `values`).
+                .constructor(
+                    |url: String,
+                     form: Option<String>,
+                     values: Vec<u8>|
+                     -> Result<TypedBytes, HostError> {
+                        if let Some(form) = form {
+                            return write_form(&form, &values);
+                        }
+                        let (bytes, mime) = web_body::data_url(&url).ok_or_else(|| {
+                            HostError::type_error("Network request failed: invalid data: URL")
+                        })?;
+                        Ok(TypedBytes { bytes, mime })
+                    },
+                )
+                .method("take", |t: &mut TypedBytes| std::mem::take(&mut t.bytes))
+                .method("type", |t: &mut TypedBytes| t.mime.clone()),
+        )
+        .func("parseMultipart", |body: Vec<u8>, boundary: String| {
+            read_form(&body, &boundary)
+        })
+        .func("headerParam", |value: String, name: String| {
+            web_body::header_param(&value, &name)
+        })
 }
 
-/// `%XX` escapes decoded (others kept as they are).
-fn percent_decode(input: &[u8]) -> Vec<u8> {
-    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == b'%'
-            && let (Some(h), Some(l)) = (
-                input.get(i + 1).copied().and_then(hex),
-                input.get(i + 2).copied().and_then(hex),
-            )
-        {
-            out.push(h << 4 | l);
-            i += 3;
-            continue;
-        }
-        out.push(input[i]);
-        i += 1;
-    }
-    out
-}
-
-/// The infra standard's forgiving-base64 decode.
-fn forgiving_base64(input: &[u8]) -> Option<Vec<u8>> {
-    let mut data: Vec<u8> = input
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if data.len().is_multiple_of(4) {
-        if data.ends_with(b"==") {
-            data.truncate(data.len() - 2);
-        } else if data.ends_with(b"=") {
-            data.truncate(data.len() - 1);
-        }
-    }
-    if data.len() % 4 == 1 {
-        return None;
-    }
-    let value = |b: u8| -> Option<u32> {
-        Some(match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
-    let mut out = Vec::with_capacity(data.len() * 3 / 4);
-    let (mut buffer, mut bits) = (0u32, 0u32);
-    for b in data {
-        buffer = (buffer << 6) | value(b)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-        }
-    }
-    Some(out)
+/// `TextDecoder`, UTF-8 and base64.
+fn encodings(module: HostModule) -> HostModule {
+    module
+        .class(
+            HostClass::<Decoder>::new("Decoder")
+                .constructor(
+                    |label: String, fatal: bool, ignore_bom: bool| -> Result<Decoder, HostError> {
+                        let encoding = Encoding::from_label(&label).ok_or_else(|| {
+                            HostError::range_error(format!(
+                                "The encoding \"{label}\" is not supported"
+                            ))
+                        })?;
+                        Ok(Decoder::new(encoding, fatal, ignore_bom))
+                    },
+                )
+                .method("encoding", |d: &mut Decoder| d.encoding.name().to_owned())
+                .method(
+                    "decode",
+                    |d: &mut Decoder, bytes: Vec<u8>, stream: bool| -> Result<String, HostError> {
+                        d.decode(&bytes, stream)
+                            .map_err(|_| HostError::type_error("The encoded data was not valid"))
+                    },
+                ),
+        )
+        // UTF-8 without a BOM, bad sequences replaced (`text()`).
+        .func("decodeUtf8", |b: Vec<u8>| {
+            let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b);
+            String::from_utf8_lossy(b).into_owned()
+        })
+        .func("encodeUtf8", |text: String| text.into_bytes())
+        // As much of `text` in whole characters as `max` bytes have room for.
+        .func("encodeUtf8Into", |text: String, max: f64| {
+            let end = text.floor_char_boundary(max.max(0.0) as usize);
+            text.as_bytes()[..end].to_vec()
+        })
+        .func("decodeBase64", |text: String| -> Option<String> {
+            let bytes = web_body::forgiving_base64(text.as_bytes())?;
+            Some(bytes.into_iter().map(char::from).collect())
+        })
+        .func("encodeBase64", |text: String| -> Option<String> {
+            let bytes: Option<Vec<u8>> = text.chars().map(|c| u8::try_from(c).ok()).collect();
+            bytes.map(|b| base64::engine::general_purpose::STANDARD.encode(b))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn data_urls() {
-        let (b, m) = super::data_url("data:text/plain;base64,aGk=").unwrap();
-        assert_eq!((b.as_slice(), m.as_str()), (&b"hi"[..], "text/plain"));
-        let (b, m) = super::data_url("data:,a%20b").unwrap();
-        assert_eq!(
-            (b.as_slice(), m.as_str()),
-            (&b"a b"[..], "text/plain;charset=US-ASCII")
-        );
-        assert!(super::data_url("data:;base64,a").is_none());
-    }
-
-    #[test]
-    fn uuids_are_version_4() {
-        let u = super::random_uuid().unwrap();
-        assert_eq!(u.len(), 36);
-        assert_eq!(&u[14..15], "4");
-        assert!(matches!(&u[19..20], "8" | "9" | "a" | "b"), "{u}");
-        assert_ne!(u, super::random_uuid().unwrap());
+    fn forms_are_read_as_written() {
+        let entries = r#"[{"name":"a","filename":null,"type":"","size":2},{"name":"f","filename":"x.bin","type":"","size":3}]"#;
+        let form = super::write_form(entries, b"hi\0\x01\x02").unwrap();
+        let boundary = nsh_core::web_body::header_param(&form.mime, "boundary").unwrap();
+        let json = super::read_form(&form.bytes, &boundary).unwrap();
+        let parts: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let value = |i: usize| {
+            let at = |key| parts[i][key].as_u64().unwrap() as usize;
+            &form.bytes[at("start")..at("end")]
+        };
+        assert_eq!(value(0), b"hi");
+        assert_eq!(value(1), b"\0\x01\x02");
+        assert_eq!(parts[1]["filename"], "x.bin");
+        assert_eq!(parts[1]["type"], "application/octet-stream");
     }
 }

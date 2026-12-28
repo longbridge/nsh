@@ -8,7 +8,7 @@ use nsh_core::{
     ApproxTextEngine, Command, EventKind, EventPayload, JsonValue, MountBatch, MountItem, Size,
     ViewKind, geometry::px,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig};
+use nsh_engine::{Engine, EngineConfig};
 use serde_json::json;
 
 use crate::ChannelSink;
@@ -67,7 +67,7 @@ fn start_in(
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -75,7 +75,7 @@ fn start_in(
         ..Default::default()
     })
     .unwrap();
-    let mut app = Bundle::source(bundle.code);
+    let mut app = crate::vm::source(bundle.code);
     app.policy.declared = declared;
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {

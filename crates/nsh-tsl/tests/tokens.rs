@@ -28,8 +28,10 @@ fn tokens_follow_the_appearance() {
     assert!(color.starts_with('#') && color.len() == 9, "{light}");
     assert!(radius.parse::<f64>().is_ok(), "{light}");
 
-    let mut env = nsh_core::platform::Environment::default();
-    env.color_scheme = ColorScheme::Dark;
+    let env = nsh_core::platform::Environment {
+        color_scheme: ColorScheme::Dark,
+        ..Default::default()
+    };
     app.set_environment(&env);
     let dark = text(&mut app).expect("a text");
     assert_ne!(dark, light);

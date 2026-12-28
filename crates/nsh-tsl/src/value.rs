@@ -5,11 +5,18 @@
 //! Both read as `JSON.stringify` would write them: `undefined` properties
 //! and functions are not there, and numbers that are not finite are `null`.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
-use nsh_core::js::host::{HostInput, HostList};
+use nsh_core::{
+    element::CallbackHandle,
+    js::host::{HostInput, HostList},
+};
 use serde_json::Value;
-use ts_lite::{ValueRef, ValueView};
+use ts_lite::{HostError, ValueRef, ValueView};
 
 /// What a [`PropValue`] is.
 pub(crate) enum Kind<'a> {
@@ -30,6 +37,11 @@ pub(crate) trait PropValue: Clone {
     /// The properties of an object, in order.
     fn each(&self, f: &mut dyn FnMut(&str, Self));
 
+    /// Whether it is `undefined`, which reads as `null` otherwise.
+    fn is_undefined(&self) -> bool {
+        false
+    }
+
     fn number(&self) -> Option<f64> {
         match self.kind() {
             Kind::Number(n) => Some(n),
@@ -40,7 +52,11 @@ pub(crate) trait PropValue: Clone {
     /// The animated value it is (`{ "__av": id }`).
     fn animated(&self) -> Option<nsh_core::animation::NodeId> {
         match self.kind() {
-            Kind::Object => self.get("__av")?.number().map(|n| n as _),
+            Kind::Object => {
+                let node = self.get("__av")?.number()?;
+                ANIMATED.set(true);
+                Some(node as _)
+            }
             _ => None,
         }
     }
@@ -93,6 +109,62 @@ impl PropValue for &Value {
     }
 }
 
+/// The most items the arrays of a value have in all (nsh-js's
+/// `MAX_ARRAY_ITEMS`).
+pub(crate) const MAX_ITEMS: usize = 1 << 20;
+
+thread_local! {
+    /// The items [`Js::list`] may still read, of the value [`reading`].
+    static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// Whether the value being read has animated values.
+    static ANIMATED: Cell<bool> = const { Cell::new(false) };
+    /// Why the value being read is refused (the first reason stays).
+    static REFUSED: RefCell<Option<HostError>> = const { RefCell::new(None) };
+}
+
+/// What `read` makes of a value of the app's, which is refused when its
+/// arrays have more than [`MAX_ITEMS`] items or it is nested too deeply: no
+/// time budget applies to reading it.
+pub(crate) fn reading<T>(read: impl FnOnce() -> T) -> Result<T, HostError> {
+    LEFT.set(MAX_ITEMS);
+    REFUSED.take();
+    let out = read();
+    LEFT.set(usize::MAX);
+    REFUSED.take().map_or(Ok(out), Err)
+}
+
+/// What `read` makes, and whether it read an animated value
+/// ([`PropValue::animated`]): what was read then keeps the value.
+pub(crate) fn with_animated<T>(read: impl FnOnce() -> T) -> (T, bool) {
+    ANIMATED.set(false);
+    let out = read();
+    (out, ANIMATED.take())
+}
+
+/// Refuses the value [`reading`] for `why`.
+pub(crate) fn refuse(why: HostError) {
+    REFUSED.with_borrow_mut(|r| {
+        r.get_or_insert(why);
+    });
+}
+
+/// Whether an array of `len` may be read (else the value is refused).
+fn take_len(len: usize) -> bool {
+    let left = LEFT.get().checked_sub(len);
+    LEFT.set(left.unwrap_or(0));
+    if left.is_none() {
+        refuse(HostError::range_error(too_many(len)));
+    }
+    left.is_some()
+}
+
+/// Why an array of `len` items is not read.
+pub(crate) fn too_many(len: usize) -> String {
+    format!(
+        "nsh: arrays of more than {MAX_ITEMS} items in all cannot be read (one says it has {len})"
+    )
+}
+
 /// A value of the runtime.
 #[derive(Clone, Copy)]
 pub(crate) struct Js<'a>(pub(crate) ValueRef<'a>);
@@ -107,16 +179,22 @@ impl Js<'_> {
         matches!(self.0.view(), ValueView::Undefined | ValueView::Other)
     }
 
-    fn json_at(&self, depth: u32) -> Value {
-        if depth > MAX_DEPTH {
+    /// [`PropValue::to_json`] of a value nested up to `left` deep.
+    pub(crate) fn json_within(&self, left: u32) -> Value {
+        if left == 0 {
+            refuse(HostError::range_error("nsh: a value is nested too deeply"));
             return Value::Null;
         }
         match self.kind() {
-            Kind::List => self.list().iter().map(|v| v.json_at(depth + 1)).collect(),
+            Kind::List => self
+                .list()
+                .iter()
+                .map(|v| v.json_within(left - 1))
+                .collect(),
             Kind::Object => {
                 let mut out = serde_json::Map::new();
                 self.each(&mut |k, v| {
-                    out.insert(k.to_owned(), v.json_at(depth + 1));
+                    out.insert(k.to_owned(), v.json_within(left - 1));
                 });
                 Value::Object(out)
             }
@@ -130,6 +208,10 @@ impl Js<'_> {
 }
 
 impl PropValue for Js<'_> {
+    fn is_undefined(&self) -> bool {
+        matches!(self.0.view(), ValueView::Undefined)
+    }
+
     fn kind(&self) -> Kind<'_> {
         match self.0.view() {
             ValueView::Undefined | ValueView::Null | ValueView::Other => Kind::Null,
@@ -142,7 +224,8 @@ impl PropValue for Js<'_> {
         }
     }
     fn list(&self) -> Vec<Self> {
-        (0..self.0.len())
+        let len = self.0.len();
+        (0..if take_len(len) { len } else { 0 })
             .filter_map(|i| self.0.item(i))
             .map(Js)
             .collect()
@@ -159,7 +242,7 @@ impl PropValue for Js<'_> {
         });
     }
     fn to_json(&self) -> Value {
-        self.json_at(0)
+        self.json_within(MAX_DEPTH)
     }
 }
 
@@ -204,7 +287,7 @@ impl<'a> HostInput for Js<'a> {
         self.get(key)
     }
     fn as_list(&self) -> Option<JsList<'a>> {
-        matches!(self.kind(), Kind::List).then_some(JsList(*self))
+        (matches!(self.kind(), Kind::List) && take_len(self.0.len())).then_some(JsList(*self))
     }
     fn entries(&self) -> Vec<(String, Js<'a>)> {
         let mut out = Vec::new();
@@ -222,5 +305,65 @@ impl<'a> HostInput for Js<'a> {
     }
     fn json(&self) -> Option<nsh_core::JsonValue> {
         Some(self.to_json())
+    }
+    fn node(&self) -> Option<nsh_core::NodeId> {
+        (self.0.class_name() == Some("ViewNode"))
+            .then(|| self.number_field("id"))
+            .flatten()
+            .map(|id| id as nsh_core::NodeId)
+    }
+}
+
+impl Js<'_> {
+    fn number_field(&self, key: &str) -> Option<f64> {
+        self.0.field(key).and_then(|v| Js(v).number())
+    }
+}
+
+/// A function as host props read it: they keep it for Rust to call.
+pub(crate) struct Function(pub(crate) Rc<dyn CallbackHandle>);
+
+impl HostList for Function {
+    type Item = Function;
+    fn len(&self) -> usize {
+        0
+    }
+    fn item(&self, _: usize) -> Option<Function> {
+        None
+    }
+}
+
+impl HostInput for Function {
+    type List = Function;
+
+    fn is_nullish(&self) -> bool {
+        false
+    }
+    fn is_object(&self) -> bool {
+        true
+    }
+    fn as_bool(&self) -> Option<bool> {
+        None
+    }
+    fn as_number(&self) -> Option<f64> {
+        None
+    }
+    fn as_string(&self) -> Option<String> {
+        None
+    }
+    fn field(&self, _: &str) -> Option<Function> {
+        None
+    }
+    fn as_list(&self) -> Option<Function> {
+        None
+    }
+    fn entries(&self) -> Vec<(String, Function)> {
+        Vec::new()
+    }
+    fn truthy(&self) -> bool {
+        true
+    }
+    fn callback(&self) -> Option<Rc<dyn CallbackHandle>> {
+        Some(self.0.clone())
     }
 }

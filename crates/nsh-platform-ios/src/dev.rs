@@ -264,9 +264,12 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             let mut bundle = match format {
                 // SAFETY: compiled for this runtime's bytecode version (the
                 // handshake) by the dev server the developer connected to.
-                BundleFormat::Bytecode => {
-                    unsafe { Bundle::bytecode(bytes) }.with_policy(Policy::development())
-                }
+                BundleFormat::Bytecode => match unsafe { Bundle::compiled(bytes) } {
+                    Ok(bundle) => bundle.with_policy(Policy::development()),
+                    Err(err) => {
+                        return show_error(ui, container, "Invalid bundle", &err.to_string(), true);
+                    }
+                },
                 BundleFormat::Source => match String::from_utf8(bytes) {
                     Ok(code) => Bundle::source(code).with_policy(Policy::development()),
                     Err(_) => {

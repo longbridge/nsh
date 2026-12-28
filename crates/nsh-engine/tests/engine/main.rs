@@ -88,6 +88,7 @@ mod test_ui;
 mod theme;
 mod ui_scale;
 mod url_scheme;
+mod vm;
 mod web_url_schemes;
 mod websocket;
 

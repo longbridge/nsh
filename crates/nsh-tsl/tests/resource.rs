@@ -41,10 +41,10 @@ fn loads_states_and_the_boundary() {
     );
     assert_eq!(
         frame(&mut app).last().map(String::as_str),
-        Some("refreshing true [Moon@Earth] Moon@Earth 2/1 4 MARS")
+        Some("refreshing true [Moon@Earth] Moon@Earth 2/0 4 MARS")
     );
     assert_eq!(
         frame(&mut app).last().map(String::as_str),
-        Some("ready false [Phobos@Mars,Deimos@Mars] Phobos@Mars 2/1 4 MARS")
+        Some("ready false [Phobos@Mars,Deimos@Mars] Phobos@Mars 2/0 4 MARS")
     );
 }

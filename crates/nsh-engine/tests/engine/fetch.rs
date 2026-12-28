@@ -8,8 +8,8 @@ use std::{
 
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, geometry::px};
 use nsh_engine::{
-    Bundle, Engine, EngineConfig, FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead,
-    HttpRequest, LocalEngine, MountSink, Network,
+    Engine, EngineConfig, FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead, HttpRequest,
+    LocalEngine, MountSink, Network,
 };
 
 struct Sink(mpsc::Sender<MountBatch>);
@@ -108,7 +108,7 @@ fn fetch_round_trips_through_the_platform_network() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -122,7 +122,7 @@ fn fetch_round_trips_through_the_platform_network() {
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
         app: nsh_engine::App::Js(unsafe {
-            Bundle::bytecode(nsh_js::compile_bytecode(&bundle.code, false).unwrap())
+            crate::vm::bytecode(nsh_js::compile_bytecode(&bundle.code, false).unwrap())
         }),
         viewport: Size::new(px(320.0), px(480.0)),
         trace: false,
@@ -178,7 +178,7 @@ fn dropping_a_local_engine_cancels_in_flight_fetches() {
     let app = r#"fetch("https://a.example/slow"); fetch("https://b.example/slow");"#;
     let config = EngineConfig {
         network: Some(network.clone()),
-        ..EngineConfig::new(Bundle::source(app.into()))
+        ..EngineConfig::new(crate::vm::source(app.into()))
     };
     let (tx, _rx) = mpsc::channel();
     let engine = LocalEngine::start(config, ApproxTextEngine, Sink(tx)).unwrap();
@@ -232,11 +232,11 @@ impl Network for RedirectNetwork {
 const CHECKED_APP: &str = r#"
 import { mount, registerFont, signal, Text } from "nsh";
 const text = signal("loading");
-const outcome = (p) => p.then(
-  (r) => r.text().then((t) => `${t}${r.redirected ? " (redirected)" : ""}`),
+const outcome = (p: Promise<any>) => p.then(
+  (r) => r.text().then((t: string) => `${t}${r.redirected ? " (redirected)" : ""}`),
   (e) => `${e.name} ${e.code} ${e.permission} ${e.resource}: ${e.message}`,
 );
-const font = (p) => p.then(
+const font = (p: Promise<any>) => p.then(
   ({ family }) => `registered ${family}`,
   (e) => `${e.name} ${e.code} ${e.permission} ${e.resource}`,
 );
@@ -256,7 +256,7 @@ fn fetch_stays_within_the_capabilities() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, CHECKED_APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -269,7 +269,7 @@ fn fetch_stays_within_the_capabilities() {
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
         app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(nsh_js::compile_bytecode(&bundle.code, false).unwrap()) }
+            unsafe { crate::vm::bytecode(nsh_js::compile_bytecode(&bundle.code, false).unwrap()) }
                 .with_capabilities_json(Some(r#"{ "network": { "hosts": ["api.example.com"] } }"#))
                 .unwrap(),
         ),
@@ -343,8 +343,8 @@ fn fetch_stays_within_the_capabilities() {
 const PATH_APP: &str = r#"
 import { mount, registerFont, signal, Text } from "nsh";
 const text = signal("loading");
-const outcome = (p) => p.then((r) => r.text(), (e) => `${e.code} ${e.resource}`);
-const font = (p) => p.then(({ family }) => `registered ${family}`, (e) => `${e.code ?? e.name}`);
+const outcome = (p: Promise<any>) => p.then((r) => r.text(), (e) => `${e.code} ${e.resource}`);
+const font = (p: Promise<any>) => p.then(({ family }) => `registered ${family}`, (e) => `${e.code ?? e.name}`);
 Promise.all([
   outcome(fetch("https://api.example.com/public/../private")),
   font(registerFont("https://api.example.com/public/../private.woff2")),
@@ -363,7 +363,7 @@ fn path_rules_hold_for_every_request() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, PATH_APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -376,7 +376,7 @@ fn path_rules_hold_for_every_request() {
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
         app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(nsh_js::compile_bytecode(&bundle.code, false).unwrap()) }
+            unsafe { crate::vm::bytecode(nsh_js::compile_bytecode(&bundle.code, false).unwrap()) }
                 .with_capabilities_json(Some(
                     r#"{ "network": { "http": [{ "host": "api.example.com", "pathPrefix": "/public" }] } }"#,
                 ))

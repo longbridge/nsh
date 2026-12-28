@@ -14,8 +14,9 @@ import {
   onAction as onActionId,
   unbind,
 } from "native:nsh-keymap";
-import { currentOwner, onCleanup } from "nsh-reactive";
+import { undoWithOwner } from "nsh-reactive";
 import { setRootHandler } from "nsh:rt";
+import { currentWindowNode } from "nsh:windows";
 // The declarations' types (the module imports `nsh:impl`, which imports
 // this one: types only).
 import type { ActionEvent, KeyBindingOptions, Keymap, KeymapSection } from "nsh:decl.d.ts";
@@ -82,11 +83,6 @@ function onKeyCommand(id: number): void {
   }
 }
 
-/** `remove` runs when the current owner (a component, an effect) goes. */
-function undoWithOwner(remove: () => void): void {
-  if (currentOwner() !== null) onCleanup(remove);
-}
-
 function optionsJson(options: any): string {
   if (options === undefined || options === null) return "";
   if (typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
@@ -127,7 +123,7 @@ function bindAny(first: any, second: any, third: any): (() => void) | null {
       throw new TypeError(`keymap.bind: the handler of ${JSON.stringify(keys[i])} is not a function`);
     }
   }
-  const firstId = bindKeys(JSON.stringify(keys), json);
+  const firstId = bindKeys(JSON.stringify(keys), json, currentWindowNode());
   const count = keys.length;
   for (let i = 0; i < count; i++) {
     bindings.set(firstId + i, new Binding(firstId + i, keys[i], handlers[i]));

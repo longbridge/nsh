@@ -96,11 +96,11 @@ const HANIDEC: [char; 10] = [
 
 /// A numbering system: its name as CLDR writes it (`latn`, as
 /// `resolvedOptions()` reports it) and its ten digits.
-pub(crate) type System = (&'static str, [char; 10]);
+pub type System = (&'static str, [char; 10]);
 
 /// The numbering system `name` is (`fa-u-nu-LATN`, in any case). `None`
 /// for an algorithmic system, one CLDR does not have, or an empty name.
-pub(crate) fn system(name: &str) -> Option<System> {
+pub fn system(name: &str) -> Option<System> {
     let &(name, first) = SYSTEMS
         .iter()
         .find(|(system, _)| system.eq_ignore_ascii_case(name))?;

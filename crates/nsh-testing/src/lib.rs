@@ -59,6 +59,8 @@ mod storage;
 mod style_protocol;
 mod touch;
 mod trace;
+#[cfg(feature = "tsl")]
+pub mod ts_lite;
 #[cfg(feature = "js")]
 mod values;
 #[cfg(any(feature = "agent", feature = "js"))]

@@ -53,74 +53,74 @@ use super::{Part, numbering, plural::Forms, relative::Relative};
 /// What a language (and its region) formats numbers with.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Numbers {
-    pub(crate) decimal: String,
-    pub(crate) group: String,
+pub struct Numbers {
+    pub decimal: String,
+    pub group: String,
     /// Integer digits needed before the first separator is written, less
     /// three: 1 (`1,234`) or 2 (Spanish `1234`, `12.345`).
-    pub(crate) min_grouping: u8,
+    pub min_grouping: u8,
     /// Groups of two after the first three (`12,34,567`, India).
-    pub(crate) indian: bool,
-    pub(crate) minus: String,
+    pub indian: bool,
+    pub minus: String,
     /// Before a positive number a sign asks to show (`+`).
     #[serde(default = "plus")]
-    pub(crate) plus: String,
+    pub plus: String,
     /// After the number (`12%`, `12 %`), or before it where
     /// `percentBefore` says so (Turkish `%12`).
-    pub(crate) percent: String,
+    pub percent: String,
     /// The percent sign before the number, after its sign (`-%50`), where
     /// CLDR's percent pattern starts with it (`%#,##0`).
     #[serde(default)]
-    pub(crate) percent_before: bool,
+    pub percent_before: bool,
     /// `NaN`, in the language's words where it has them.
     #[serde(default = "not_a_number")]
-    pub(crate) nan: String,
+    pub nan: String,
     /// Between a scientific mantissa and its exponent (`E`).
     #[serde(default = "exponential")]
-    pub(crate) exponential: String,
+    pub exponential: String,
     /// The currency before the number (`$1.00`) or after (`1,00 €`).
-    pub(crate) currency_before: bool,
+    pub currency_before: bool,
     /// Between the currency and the number.
-    pub(crate) currency_space: String,
+    pub currency_space: String,
     /// The grouping separator of a currency amount, where CLDR gives one
     /// of its own (`currencyGroup`, Austria's `€ 1.234,50` beside its
     /// `1 234,5`); `group` where there is none.
     #[serde(default)]
-    pub(crate) currency_group: Option<String>,
+    pub currency_group: Option<String>,
     /// The decimal separator of a currency amount, where CLDR gives one
     /// of its own (`currencyDecimal`, Swiss French `1'234.50 $US` beside
     /// its `1'234,5`); `decimal` where there is none.
     #[serde(default)]
-    pub(crate) currency_decimal: Option<String>,
+    pub currency_decimal: Option<String>,
     /// Before a currency written first, where CLDR's currency pattern
     /// starts with a left-to-right mark (U+200E) keeping the currency on
     /// the number's side in right-to-left text (Persian's pattern starts
     /// with one). Written as a part of its own, as browsers do.
     #[serde(default)]
-    pub(crate) currency_mark: String,
+    pub currency_mark: String,
     /// Currency symbols by ISO 4217 code: the symbol and the narrow one
     /// (`("US$", "$")`), from the file's `currencies` with its region's
     /// `currencyRegions` entries over them ([`currencies`]). A code not
     /// here is written as itself.
     #[serde(skip)]
-    pub(crate) currencies: HashMap<String, (String, String)>,
+    pub currencies: HashMap<String, (String, String)>,
     /// Compact notation: the power of ten of each unit and its suffix.
-    pub(crate) compact_short: Vec<(u8, String)>,
+    pub compact_short: Vec<(u8, String)>,
     /// `compactDisplay: "long"` (the short ones where there are none).
-    pub(crate) compact_long: Vec<(u8, String)>,
+    pub compact_long: Vec<(u8, String)>,
     /// The digits numbers are written with: the language's own, which its
     /// `numbers` states with `digits` and `numberingSystem`, or the ones
     /// the tag asks for ([`numbering_keyword`]); [`read`] resolves them.
     #[serde(skip)]
-    pub(crate) numbering: Numbering,
+    pub numbering: Numbering,
     /// Unit patterns (`style: "unit"`), from the file's `units` with its
     /// region's `unitRegions` entries over them ([`units`]).
     #[serde(skip)]
-    pub(crate) units: Rc<Units>,
+    pub units: Rc<Units>,
     /// The language and region whose plural rules pick a unit's pattern
     /// (`pt-PT`).
     #[serde(skip)]
-    pub(crate) plural_tag: String,
+    pub plural_tag: String,
 }
 
 /// CLDR's unit patterns by display and unit (`hour`, as
@@ -128,15 +128,15 @@ pub(crate) struct Numbers {
 /// `{0}` is the number, the text around it the unit's, its spaces
 /// literals. `nsh-i18n`'s `units.py` writes them from CLDR.
 #[derive(Clone, Debug, Default, Deserialize)]
-pub(crate) struct Units {
-    pub(crate) long: HashMap<String, Forms>,
-    pub(crate) short: HashMap<String, Forms>,
-    pub(crate) narrow: HashMap<String, Forms>,
+pub struct Units {
+    pub long: HashMap<String, Forms>,
+    pub short: HashMap<String, Forms>,
+    pub narrow: HashMap<String, Forms>,
 }
 
 /// English's unit patterns: every unit `Intl.NumberFormat` knows, and
 /// what a language without one of them writes.
-pub(crate) fn english_units() -> &'static Units {
+pub fn english_units() -> &'static Units {
     static UNITS: OnceLock<Units> = OnceLock::new();
     UNITS.get_or_init(|| units(english(), "US").expect("English data"))
 }
@@ -158,12 +158,12 @@ const LATIN: [char; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
 /// The digits a language writes numbers with.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Numbering {
+pub struct Numbering {
     /// Their numbering system, as `resolvedOptions()` reports it (`latn`,
     /// Persian's `arabext`).
-    pub(crate) system: String,
+    pub system: String,
     /// The digits `0`…`9` are written with.
-    pub(crate) digits: [char; 10],
+    pub digits: [char; 10],
 }
 
 impl Default for Numbering {
@@ -227,7 +227,7 @@ impl Numbers {
     /// a Korean month keeping the `1` of `1월` under `-u-nu-fullwide`, as
     /// browsers write them. A language with Latin digits is given back
     /// its text.
-    pub(crate) fn in_digits(&self, text: String) -> String {
+    pub fn in_digits(&self, text: String) -> String {
         if !self.own_digits() || !text.bytes().any(|b| b.is_ascii_digit()) {
             return text;
         }
@@ -237,7 +237,7 @@ impl Numbers {
     /// `parts` with every digit written in the numbering system: the pass
     /// a language with digits of its own pays, once, where number parts
     /// leave their formatter. One with Latin digits is given back as it is.
-    pub(crate) fn write_digits(&self, parts: &mut [Part]) {
+    pub fn write_digits(&self, parts: &mut [Part]) {
         if !self.own_digits() {
             return;
         }
@@ -252,62 +252,62 @@ impl Numbers {
 /// What a language formats dates and times with.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Dates {
-    pub(crate) hour12: bool,
+pub struct Dates {
+    pub hour12: bool,
     /// 24-hour times pad the hour (`09:05`).
-    pub(crate) pad_hour24: bool,
-    pub(crate) am: String,
-    pub(crate) pm: String,
+    pub pad_hour24: bool,
+    pub am: String,
+    pub pm: String,
     /// The day period before the time (`오후 3:04`).
-    pub(crate) period_first: bool,
+    pub period_first: bool,
     /// Between the time and the day period after it.
-    pub(crate) period_space: String,
+    pub period_space: String,
     /// After an hour formatted alone in 24-hour time (`15 Uhr`, `15時`).
-    pub(crate) hour_suffix: String,
+    pub hour_suffix: String,
     /// A numeric date: the fields in order and what follows each.
-    pub(crate) numeric: Vec<(Field, String)>,
+    pub numeric: Vec<(Field, String)>,
     /// `dateStyle: "short"` writes a two-digit year.
     #[serde(rename = "shortYear2digit")]
-    pub(crate) short_year_2digit: bool,
+    pub short_year_2digit: bool,
     /// A date with a month name; `None`: written numerically.
-    pub(crate) text: Option<Vec<(Field, String)>>,
+    pub text: Option<Vec<(Field, String)>>,
     /// With `month: "long"`, where it differs (Spanish `16 de octubre de`).
-    pub(crate) text_long: Option<Vec<(Field, String)>>,
+    pub text_long: Option<Vec<(Field, String)>>,
     /// The weekday's place: before the date (and what follows it) or after.
-    pub(crate) weekday_first: bool,
-    pub(crate) weekday_sep: String,
+    pub weekday_first: bool,
+    pub weekday_sep: String,
     /// Between the date and the time.
-    pub(crate) date_time_sep: String,
+    pub date_time_sep: String,
     /// `None`: English's ([`english_names`]).
-    pub(crate) names: Option<Names>,
+    pub names: Option<Names>,
     /// The calendar dates are in where a tag asks for none: CLDR's
     /// `calendarPreference` for the language's territory (Thai's
     /// `buddhist`). Gregorian where the file leaves it out.
     #[serde(default)]
-    pub(crate) calendar: Calendar,
+    pub calendar: Calendar,
     /// The Buddhist era's name (`พ.ศ.`), written before a year standing
     /// alone and in `dateStyle: "full"`. A language with one can be asked
     /// for the Buddhist calendar (`-u-ca-buddhist`); one without writes
     /// Gregorian dates.
     #[serde(default)]
-    pub(crate) buddhist_era: String,
+    pub buddhist_era: String,
     /// `dateStyle: "short"`'s fields in order, where they differ from
     /// [`Self::numeric`]'s (Dari: `y/M/d` beside `M/d/y`).
     #[serde(default)]
-    pub(crate) short: Option<Vec<(Field, String)>>,
+    pub short: Option<Vec<(Field, String)>>,
     /// Chinese, Japanese and Korean: a date keeps its last field's unit
     /// (`16일`), and a month with a name is its number and the unit after
     /// it (`10月`) where the language has no month names. Korean's are
     /// that number and `월` (`1월`), a name that keeps its digits under
     /// another numbering system.
-    pub(crate) cjk: bool,
+    pub cjk: bool,
 }
 
 /// A calendar dates can be written in: the Gregorian one, or the Buddhist
 /// one (its year 543 more, CLDR's `buddhist`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Calendar {
+pub enum Calendar {
     #[default]
     Gregory,
     Buddhist,
@@ -316,7 +316,7 @@ pub(crate) enum Calendar {
 impl Calendar {
     /// The calendar a `-u-ca-` keyword or the `calendar` option names
     /// (any case), of those this formats; `None` for another.
-    pub(crate) fn named(name: &str) -> Option<Self> {
+    pub fn named(name: &str) -> Option<Self> {
         if name.eq_ignore_ascii_case("gregory") {
             Some(Self::Gregory)
         } else if name.eq_ignore_ascii_case("buddhist") {
@@ -327,7 +327,7 @@ impl Calendar {
     }
 
     /// Its name, as `resolvedOptions()` reports it.
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Gregory => "gregory",
             Self::Buddhist => "buddhist",
@@ -337,7 +337,7 @@ impl Calendar {
     /// The calendar a format writes in: `requested` (by the `calendar`
     /// option, else the tag's `-u-ca-`) where the language can write it,
     /// else the language's own. Buddhist dates need the era's name.
-    pub(crate) fn resolve(requested: Option<Self>, dates: &Dates) -> Self {
+    pub fn resolve(requested: Option<Self>, dates: &Dates) -> Self {
         match requested {
             Some(Self::Gregory) => Self::Gregory,
             Some(Self::Buddhist) if !dates.buddhist_era.is_empty() => Self::Buddhist,
@@ -349,7 +349,7 @@ impl Calendar {
 /// A field of a date pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum Field {
+pub enum Field {
     Year,
     Month,
     Day,
@@ -358,63 +358,63 @@ pub(crate) enum Field {
 /// Month and weekday names (weekdays from Sunday).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Names {
-    pub(crate) months: [String; 12],
-    pub(crate) months_short: [String; 12],
-    pub(crate) weekdays: [String; 7],
-    pub(crate) weekdays_short: [String; 7],
+pub struct Names {
+    pub months: [String; 12],
+    pub months_short: [String; 12],
+    pub weekdays: [String; 7],
+    pub weekdays_short: [String; 7],
     /// Narrow month names, where they are not the short name's first
     /// letter (Vietnamese and Chinese write the number: `10`).
     #[serde(default)]
-    pub(crate) months_narrow: Option<[String; 12]>,
+    pub months_narrow: Option<[String; 12]>,
     /// Long month names standing alone, where they differ from a date's
     /// (Chinese `十月` beside `2026年10月16日`).
     #[serde(default)]
-    pub(crate) months_alone: Option<[String; 12]>,
+    pub months_alone: Option<[String; 12]>,
 }
 
 /// The patterns `Intl.ListFormat` joins a list with (CLDR's
 /// `listPatterns`), by type and style.
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Lists {
-    pub(crate) conjunction: Patterns,
-    pub(crate) disjunction: Patterns,
-    pub(crate) unit: Patterns,
+pub struct Lists {
+    pub conjunction: Patterns,
+    pub disjunction: Patterns,
+    pub unit: Patterns,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Patterns {
-    pub(crate) long: Joint,
-    pub(crate) short: Joint,
-    pub(crate) narrow: Joint,
+pub struct Patterns {
+    pub long: Joint,
+    pub short: Joint,
+    pub narrow: Joint,
 }
 
 /// A list's patterns: the separator's place in the first pair, the pairs
 /// between, the last pair, and a list of two. `{0}` and `{1}` are the
 /// items, in order.
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Joint {
-    pub(crate) start: String,
-    pub(crate) middle: String,
-    pub(crate) end: String,
-    pub(crate) pair: String,
+pub struct Joint {
+    pub start: String,
+    pub middle: String,
+    pub end: String,
+    pub pair: String,
 }
 
 /// A resolved locale: its tag and data (shared: formats keep a clone).
 #[derive(Clone, Debug)]
-pub(crate) struct Locale {
+pub struct Locale {
     /// As requested, without extensions (`de-AT`).
-    pub(crate) tag: nsh_core::platform::Locale,
+    pub tag: nsh_core::platform::Locale,
     /// The tag `resolvedOptions()` reports: [`Self::tag`], ending with the
     /// numbering system it honored (`de-AT-u-nu-arab`).
-    pub(crate) name: Rc<str>,
+    pub name: Rc<str>,
     /// The calendar the tag asks for (`-u-ca-gregory`), of those this
     /// formats ([`Calendar::named`]).
-    pub(crate) calendar: Option<Calendar>,
-    pub(crate) numbers: Rc<Numbers>,
-    pub(crate) dates: Rc<Dates>,
-    pub(crate) lists: Rc<Lists>,
-    pub(crate) relative: Rc<Relative>,
+    pub calendar: Option<Calendar>,
+    pub numbers: Rc<Numbers>,
+    pub dates: Rc<Dates>,
+    pub lists: Rc<Lists>,
+    pub relative: Rc<Relative>,
 }
 
 /// English's data, built into the runtime.
@@ -425,14 +425,14 @@ fn english() -> &'static Value {
 
 /// English's month and weekday names, which languages without names of
 /// their own use.
-pub(crate) fn english_names() -> &'static Names {
+pub fn english_names() -> &'static Names {
     static NAMES: OnceLock<Names> = OnceLock::new();
     NAMES.get_or_init(|| Names::deserialize(&english()["dates"]["names"]).expect("English data"))
 }
 
 /// A VM's language data: English and the languages the app registered.
 #[derive(Default)]
-pub(crate) struct Languages {
+pub struct Languages {
     /// By language (`de`), as the app's bundle carries it.
     data: HashMap<String, Value>,
     /// Resolved locales by tag, numbering system and calendar: `toLocaleString`
@@ -452,7 +452,7 @@ impl Languages {
     /// language had. Data that does not read (a field missing or of the
     /// wrong type, in the language or one of its regions) is left out with
     /// a warning.
-    pub(crate) fn add(&mut self, languages: serde_json::Map<String, Value>) {
+    pub fn add(&mut self, languages: serde_json::Map<String, Value>) {
         for (lang, value) in languages {
             let lang = lang.to_ascii_lowercase();
             if lang == "en" {
@@ -503,7 +503,7 @@ impl Languages {
     }
 
     /// Whether `tag`'s language has data.
-    pub(crate) fn supported(&self, tag: &str) -> bool {
+    pub fn supported(&self, tag: &str) -> bool {
         let lang = language(tag);
         lang == "en" || self.data.contains_key(&lang)
     }
@@ -514,7 +514,7 @@ impl Languages {
     /// which the locale then writes and its name ends with
     /// (`fa-u-nu-latn`). One CLDR has no digits for (`roman`, or a
     /// misspelt name) is ignored, as browsers do.
-    pub(crate) fn resolve(&mut self, requested: &[String], default: &str) -> Locale {
+    pub fn resolve(&mut self, requested: &[String], default: &str) -> Locale {
         let (tag, system, calendar) = requested
             .iter()
             .filter_map(|t| {
@@ -565,14 +565,14 @@ impl Languages {
 /// one value of its `nu` keyword. `None` for a tag without the keyword,
 /// for a value that is not three to eight letters and digits, and where the
 /// keyword has several values, of which browsers honor none.
-pub(crate) fn numbering_keyword(tag: &str) -> Option<&str> {
+pub fn numbering_keyword(tag: &str) -> Option<&str> {
     unicode_keyword(tag, "nu")
 }
 
 /// The one value of the Unicode extension keyword `name` in `tag`
 /// (`th-u-ca-gregory`, `ca`: `gregory`), as [`numbering_keyword`] reads
 /// `nu`.
-pub(crate) fn unicode_keyword<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+pub fn unicode_keyword<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     // Whether the tag is in its Unicode extension, and the keyword read there.
     let (mut in_unicode, mut key) = (false, "");
     let mut value = None;
@@ -827,7 +827,7 @@ fn region(tag: &str) -> String {
 
 /// Every language `nsh-i18n` has data for, registered.
 #[cfg(test)]
-pub(crate) fn all_languages() -> Languages {
+pub fn all_languages() -> Languages {
     let mut map = serde_json::Map::new();
     for lang in nsh_i18n::LANGUAGES {
         let data = nsh_i18n::language_data(lang).expect(lang);
@@ -840,7 +840,7 @@ pub(crate) fn all_languages() -> Languages {
 
 /// [`Languages::resolve`] with every language registered.
 #[cfg(test)]
-pub(crate) fn resolve(requested: &[String], default: &str) -> Locale {
+pub fn resolve(requested: &[String], default: &str) -> Locale {
     all_languages().resolve(requested, default)
 }
 

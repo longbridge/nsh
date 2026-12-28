@@ -48,10 +48,9 @@ fn start(root: Root) -> (Engine, Receiver<MountBatch>) {
         login_item: None,
         data_dir: None,
     };
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::vm::started(&rx);
+    (engine, rx)
 }
 
 /// What the batches built: texts, parents, kinds, and the list cells'
@@ -374,7 +373,7 @@ fn start_js(app: &str) -> (Engine, Receiver<MountBatch>) {
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
     let ui_sets = vec![crate::test_ui::registry()];
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -391,7 +390,7 @@ fn start_js(app: &str) -> (Engine, Receiver<MountBatch>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: App::Js(unsafe { nsh_engine::Bundle::bytecode(bytecode) }),
+        app: App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -419,10 +418,9 @@ fn start_js(app: &str) -> (Engine, Receiver<MountBatch>) {
         login_item: None,
         data_dir: None,
     };
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::vm::started(&rx);
+    (engine, rx)
 }
 
 const APP_LIST_VIEW: &str = r#"import { mount, signal, Text, View } from "nsh";

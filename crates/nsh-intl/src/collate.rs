@@ -28,7 +28,7 @@ use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed}
 
 /// How many levels compare (`sensitivity`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Sensitivity {
+pub enum Sensitivity {
     /// Letters only: `a` = `á` = `A`.
     Base,
     /// Letters and accents: `a` ≠ `á`, `a` = `A`.
@@ -40,18 +40,18 @@ pub(crate) enum Sensitivity {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum CaseFirst {
+pub enum CaseFirst {
     Upper,
     Lower,
     False,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Options {
-    pub(crate) sensitivity: Sensitivity,
-    pub(crate) numeric: bool,
-    pub(crate) case_first: CaseFirst,
-    pub(crate) ignore_punctuation: bool,
+pub struct Options {
+    pub sensitivity: Sensitivity,
+    pub numeric: bool,
+    pub case_first: CaseFirst,
+    pub ignore_punctuation: bool,
 }
 
 impl Default for Options {
@@ -337,7 +337,7 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
 }
 
 /// Compares `a` and `b` in `language` (`"de"`).
-pub(crate) fn compare(a: &str, b: &str, language: &str, options: &Options) -> Ordering {
+pub fn compare(a: &str, b: &str, language: &str, options: &Options) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }

@@ -606,6 +606,13 @@ fn drive(
         config,
         move || {
             CURRENT.set(Some(vm_session));
+            nsh_core::time::set_performance_now(|| {
+                let now = Session::current().and_then(|session| session.performance_now());
+                now.unwrap_or_else(|error| {
+                    log::error!(target: "js", "{error}");
+                    None
+                })
+            });
             ApproxTextEngine
         },
         sink,
@@ -650,7 +657,7 @@ fn drive(
 /// other members, `timeOrigin` included, stay the system's. It runs after
 /// the test file's top level (the file is imported first), so the file
 /// reads `performance.now()` as its tests run.
-const PERFORMANCE: &str = "{\n  const system = globalThis.performance;\n  const now = () => performanceNow() ?? system.now();\n  globalThis.performance = Object.create(system, { now: { value: now, enumerable: true } });\n}\n";
+pub(crate) const PERFORMANCE: &str = "{\n  const system = globalThis.performance;\n  const now = () => performanceNow() ?? system.now();\n  globalThis.performance = Object.create(system, { now: { value: now, enumerable: true } });\n}\n";
 
 /// The test file bundled under the entry made for it, and compiled: the
 /// VM's app, its source map and the directory its assets are named from.

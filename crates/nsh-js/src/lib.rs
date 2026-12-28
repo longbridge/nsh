@@ -53,11 +53,6 @@ mod resource;
 mod sandbox;
 mod standard;
 mod state;
-/// Engine-internal runtime extension plumbing (`nsh-js` <-> `nsh-engine`).
-#[doc(hidden)]
-pub mod runtime_extensions {
-    pub use crate::extensions::{Event, MAX_PACKAGE_BYTES, Source};
-}
 #[doc(hidden)]
 pub mod surface;
 mod timers;
@@ -99,17 +94,6 @@ pub use crate::{
     },
     net::{FetchEvent, FetchOp, HttpBody, HttpHead, HttpRequest, NetworkQueue, RequestId},
 };
-
-/// Marks an engine context to mount plain JS roots on the host's surface
-/// instead of opening an implicit desktop window. Explicit windows and
-/// the platform environment are unchanged.
-#[doc(hidden)]
-#[must_use]
-pub fn with_inline_root(
-    context: nsh_core::element::EngineContext,
-) -> nsh_core::element::EngineContext {
-    context.with(dom::InlineRoot)
-}
 
 /// The names native module `specifier` exports, if it is one: nsh's own
 /// modules, the runtime's and those of `ui_sets` (a bundler checks named

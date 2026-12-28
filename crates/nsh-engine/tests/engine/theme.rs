@@ -85,6 +85,7 @@ fn start_root(
         },
     )
     .unwrap();
+    crate::vm::started(&rx);
     (engine, rx)
 }
 
@@ -141,7 +142,7 @@ fn a_tsx_apps_token_classes_follow_the_host_theme() {
          mount(() => <View class=\"h-10 w-10 bg-primary\" />);\n",
     )
     .unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -153,7 +154,7 @@ fn a_tsx_apps_token_classes_follow_the_host_theme() {
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: App::Js(unsafe { nsh_engine::Bundle::bytecode(bytecode) }),
+        app: App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -182,6 +183,7 @@ fn a_tsx_apps_token_classes_follow_the_host_theme() {
         data_dir: None,
     };
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::vm::started(&rx);
     assert_eq!(backgrounds(&rx), vec![default_primary()]);
     engine
         .control()
@@ -231,7 +233,7 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
          ));\n",
     )
     .unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -243,7 +245,7 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: App::Js(unsafe { nsh_engine::Bundle::bytecode(bytecode) }),
+        app: App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -283,6 +285,7 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
         |control| control.set_tokens(Some(overrides)),
     )
     .unwrap();
+    crate::vm::started(&rx);
     let colors = |seen: BTreeMap<u32, Color>| seen.into_values().collect::<Vec<_>>();
     // The host's primary; the app's own background stays.
     assert_eq!(
@@ -397,7 +400,7 @@ fn start_branded(
          mount(() => <Text>{`${atStart} ${token(\"brand\")}`}</Text>);\n",
     )
     .unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -410,7 +413,7 @@ fn start_branded(
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: App::Js(unsafe { nsh_engine::Bundle::bytecode(bytecode) }),
+        app: App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -588,7 +591,7 @@ fn set_theme_refuses_malformed_themes_without_changing_tokens_or_views() {
     let source = r##"import { mount, setTheme, signal, Text, token, View } from "nsh";
 const status = signal("start");
 setTimeout(() => {
-  const invalid = [
+  const invalid: any[] = [
     { cssVars: null },
     { cssVars: [] },
     { cssVars: true },
@@ -669,7 +672,7 @@ setTimeout(() => {
       },
     },
   });
-  status.set(`numbers ${token("radius")} ${token("radius-card")} ${token("radius-popover")}`);
+  status.set(`numbers ${token("radius")} ${(token as any)("radius-card")} ${token("radius-popover")}`);
 }, 100);
 mount(() => (
   <View>

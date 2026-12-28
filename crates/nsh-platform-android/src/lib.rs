@@ -35,7 +35,7 @@ mod keymap;
 mod logger;
 mod net;
 pub mod notifications;
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "tsl"))]
 mod package;
 pub mod permissions;
 pub mod picker;
@@ -105,21 +105,21 @@ fn ui_sets() -> Vec<nsh_core::element::Registry> {
 /// ([`ui_sets`]). Verifying a package (`NshTrust.openPackage`) and choosing
 /// a downloaded one checks against it, and `NshTrust.getHostProfile` hands
 /// it to Java.
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "tsl"))]
 pub(crate) fn host_profile() -> nsh_engine::package::HostProfile {
     nsh_engine::host_profile(&ui_sets())
 }
 
 /// `nsh/base` for a library that exports no sets: every part for JS apps,
 /// which make components by name. A Rust app always exports its sets
-/// ([`ui_sets!`]), so without `js` only the core part is registered and the
+/// ([`ui_sets!`]), so without `js` and `tsl` only the core part is registered and the
 /// linker can drop the components the app never makes.
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "tsl"))]
 fn fallback_sets() -> Vec<nsh_core::element::Registry> {
     vec![nsh_base::registry()]
 }
 
-#[cfg(not(feature = "js"))]
+#[cfg(not(any(feature = "js", feature = "tsl")))]
 fn fallback_sets() -> Vec<nsh_core::element::Registry> {
     vec![nsh_base::registry_of([
         nsh_base::parts::core as nsh_base::parts::Part

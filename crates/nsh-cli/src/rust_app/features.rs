@@ -202,6 +202,17 @@ pub(super) fn runner_features(platform: &str) -> &'static [&'static str] {
 /// (`net` is not macOS's, `sound` only Linux's, `media` only Windows',
 /// `webp` only Linux's and Windows').
 pub(super) fn runner_feature_args(platform: &str) -> Vec<String> {
+    // ts-lite in place of QuickJS, with every part.
+    if crate::tsl::packages_apps() {
+        let parts = (runner_features(platform).iter().copied())
+            .filter(|f| !matches!(*f, "js" | "zlib" | "crypto"));
+        let features: Vec<&str> = std::iter::once("tsl").chain(parts).collect();
+        return vec![
+            "--no-default-features".into(),
+            "--features".into(),
+            features.join(","),
+        ];
+    }
     let Some(chosen) = RUNNER_FEATURES
         .lock()
         .unwrap_or_else(|e| e.into_inner())

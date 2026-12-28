@@ -90,7 +90,7 @@ pub use objc2;
 pub use objc2_app_kit;
 pub use objc2_foundation;
 
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "tsl"))]
 pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;

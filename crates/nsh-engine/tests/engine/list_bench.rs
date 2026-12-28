@@ -29,7 +29,7 @@ enum Gap {
 fn bench_gallery_scroll() {
     let entry =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/gallery/Bench.tsx");
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,

@@ -8,7 +8,7 @@ use crossbeam_channel::Receiver;
 use nsh_core::{
     ApproxTextEngine, EventKind, EventPayload, MountBatch, MountItem, Points, Size, geometry::px,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig};
+use nsh_engine::{Engine, EngineConfig};
 
 use crate::ChannelSink;
 
@@ -47,7 +47,7 @@ fn start() -> (Engine, Receiver<MountBatch>) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("App.tsx"), APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry: dir.join("App.tsx"),
         minify: true,
         split: false,
@@ -61,7 +61,7 @@ fn start() -> (Engine, Receiver<MountBatch>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }),
+        app: nsh_engine::App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -89,10 +89,9 @@ fn start() -> (Engine, Receiver<MountBatch>) {
         login_item: None,
         data_dir: None,
     };
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::vm::started(&rx);
+    (engine, rx)
 }
 
 fn texts(batch: &MountBatch) -> Vec<String> {
@@ -218,7 +217,7 @@ fn start_app_culling(
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("App.tsx"), app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry: dir.join("App.tsx"),
         minify: false,
         split: false,
@@ -241,7 +240,7 @@ fn start_app_culling(
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }),
+        app: nsh_engine::App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling,
@@ -269,10 +268,9 @@ fn start_app_culling(
         login_item: None,
         data_dir: None,
     };
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::vm::started(&rx);
+    (engine, rx)
 }
 
 /// The next batch `wanted` accepts (releases of popped screens' views may
@@ -689,7 +687,7 @@ mount(() => (
     </Wrap>
     <Wrap>
       <Input testID="c" />
-      <Each of={saved() ? ["saved c"] : []}>{(t: string) => <Text>{t}</Text>}</Each>
+      <Each of={saved() ? ["saved c"] : []}>{(t: () => string) => <Text>{t()}</Text>}</Each>
     </Wrap>
     <Text onPress={() => saved.set(true)}>save</Text>
   </View>
@@ -1535,7 +1533,12 @@ mount(() => (
 #[test]
 fn sheet_detents_reach_the_platform_and_the_users_moves_the_app() {
     use nsh_core::{SheetDetent, geometry::Percentage};
-    let (engine, rx) = start_app(SHEET_DETENTS);
+    // (ts-lite refuses a value that is not of the prop's type where it is
+    // given; the detents that are of it are checked by the core.)
+    let (engine, rx) = start_app(&match crate::vm::ts_lite() {
+        true => SHEET_DETENTS.replace("\"bogus\", ", ""),
+        false => SHEET_DETENTS.to_owned(),
+    });
     let control = engine.control();
     let first = rx
         .recv_timeout(Duration::from_secs(5))
@@ -2555,10 +2558,18 @@ fn header_item_badges_other_than_strings_throw() {
         .expect("first frame");
     let wrong = "TypeError(nsh: ios.headerRightItems: a header item's badge is a string \
                  (`\"\"`: a dot))";
+    // (ts-lite checks the value where the app says it is a string.)
+    let (number, object) = match crate::vm::ts_lite() {
+        true => (
+            "TypeError(cannot convert a number to `string`)",
+            "TypeError(cannot convert an object to `string`)",
+        ),
+        false => (wrong, wrong),
+    };
     assert_eq!(
         texts(&first),
         [format!(
-            "text:rendered dot:rendered none:rendered number:{wrong} object:{wrong}"
+            "text:rendered dot:rendered none:rendered number:{number} object:{object}"
         )],
         "{:?}",
         texts(&first)
@@ -2569,7 +2580,7 @@ const SPARSE_ARRAYS: &str = r#"
 import { Animated, mount, nativeComponent, PanResponder, Path2D, split, Text, View } from "nsh";
 import { createNavStack } from "nsh/base";
 
-const huge = () => new Array(2 ** 32 - 1);
+const huge = (): any => new Array(2 ** 32 - 1);
 function Children() {
   return <View>{huge()}</View>;
 }
@@ -2602,7 +2613,7 @@ function Cycle() {
 // A proxy whose length grows after it was checked.
 function Growing() {
   let reads = 0;
-  const array = new Proxy([1, 2, 3], {
+  const array = new Proxy([1, 2, 3] as number[], {
     get: (target, key, receiver) =>
       key === "length" ? (++reads > 1 ? 2 ** 32 - 1 : 3) : Reflect.get(target, key, receiver),
   });
@@ -2655,6 +2666,10 @@ mount(() => <Text>{results.join(" ")}</Text>);
 /// engine thread for billions of reads.
 #[test]
 fn arrays_too_long_to_render_are_refused() {
+    // (ts-lite has no `Proxy`, and no array longer than what it holds.)
+    if crate::vm::quickjs_only() {
+        return;
+    }
     let (_engine, rx) = start_app(SPARSE_ARRAYS);
     let first = rx
         .recv_timeout(Duration::from_secs(10))
@@ -2697,7 +2712,7 @@ const theme: Record<string, unknown> = {};
 theme.theme = theme;
 const keys: Record<string, number> = {};
 for (let i = 0; i < 2 ** 16; i++) keys[`k${i}`] = i;
-const outputs = huge();
+const outputs: any = huge();
 outputs[0] = "red";
 const Probe = nativeComponent("Probe", { props: ["data"] } as never) as never as (props: { data: unknown }) => never;
 const value = createAnimatedValue(0);
@@ -2716,7 +2731,7 @@ const results = [
   `transform:${attempt(() => <View style={{ transform: huge() as never }} />)}`,
   `translate:${attempt(() => <View style={{ translate: huge() as never }} />)}`,
   `outputRange:${attempt(() => value.interpolate({ inputRange: [0, 1], outputRange: outputs }))}`,
-  `inputRange:${attempt(() => value.interpolate({ inputRange: huge(), outputRange: [0, 1] }))}`,
+  `inputRange:${attempt(() => value.interpolate({ inputRange: huge() as any, outputRange: [0, 1] }))}`,
   `native:${attempt(() => <Probe data={huge()} />)}`,
   `scrollbar:${attempt(() => <Scroll scrollbar={theme as never}><Text>x</Text></Scroll>)}`,
   `sticky:${attempt(() => <List each={[1]} stickyHeaderIndices={huge() as never}>{() => <Text>x</Text>}</List>)}`,
@@ -2747,7 +2762,11 @@ Promise.all([
 /// theme holding itself are read.
 #[test]
 fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
-    let (_engine, rx) = start_app(DECODED_VALUES);
+    // (An array of ts-lite's has every element it is long.)
+    let (_engine, rx) = start_app(&match crate::vm::ts_lite() {
+        true => DECODED_VALUES.replace("2 ** 32 - 1", "2 ** 21"),
+        false => DECODED_VALUES.to_owned(),
+    });
     // The results are mounted once the starts settled: a start that did not
     // reject would run its animation, and frames of it come first.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -2758,17 +2777,26 @@ fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
             break;
         }
     }
+    // (On ts-lite what a native component and `clamp` are given is refused as
+    // any other.)
+    let (native, clamp) = match crate::vm::ts_lite() {
+        true => ("RangeError", "RangeError"),
+        false => (
+            "RangeError(a native component value is nested deeper than 64 or has more than \
+             1048576 entries)",
+            "TypeError(decay: `clamp` must be [min, max])",
+        ),
+    };
     assert_eq!(
         shown,
-        [
+        [format!(
             "styleSelf:TypeError(nsh: styles nested too deeply) styleSparse:RangeError \
              styleKeys:rendered fontVariant:RangeError boxShadow:RangeError \
              transform:RangeError translate:RangeError outputRange:RangeError \
-             inputRange:RangeError native:RangeError(a native component value is nested \
-             deeper than 64 or has more than 1048576 entries) scrollbar:rendered \
-             sticky:RangeError captureKeys:RangeError easing:RangeError clamp:TypeError(decay: `clamp` must be \
-             [min, max]) shared:RangeError keyframes:RangeError"
-        ],
+             inputRange:RangeError native:{native} scrollbar:rendered \
+             sticky:RangeError captureKeys:RangeError easing:RangeError clamp:{clamp} \
+             shared:RangeError keyframes:RangeError"
+        )],
         "{:?}",
         shown
     );

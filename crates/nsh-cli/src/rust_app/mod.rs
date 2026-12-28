@@ -555,12 +555,16 @@ impl RustApp {
 
     /// The app's headless runner (`nsh test`), built for this machine.
     pub(crate) fn test_runner(&self) -> anyhow::Result<PathBuf> {
+        let features: &[&str] = match crate::tsl::runs_tests() {
+            true => &["--features", "tsl"],
+            false => &[],
+        };
         self.build(
             &self.workspace,
             &self.bin("test"),
             None,
             false,
-            &[],
+            features,
             &format!("the headless runner of {}", self.packages()),
         )
     }

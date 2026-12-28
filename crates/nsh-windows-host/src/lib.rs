@@ -28,13 +28,10 @@
 //!   answer input as shown ones do, with `--background`'s effects (`nsh test
 //!   --target windows --headless` passes it).
 //!
-//! - `nsh-windows-host --ts-lite <App.tsx> [--dev-server <ws>]` (built with
-//!   feature `tsl` and without `js`: `nsh run --vm tsl`) compiles the app
-//!   from its TypeScript sources with ts-lite and runs it, `nsh.json`
-//!   beside the entry giving its window, id and capabilities. With a dev
-//!   server it is compiled again for every build the server sends (which
-//!   says when, and the options), the assets served by the server; without
-//!   one, once, the assets read where they are.
+//! - `nsh-windows-host --ts-lite <App.tsx>` (built with feature `tsl` and
+//!   without `js`) compiles the app from its TypeScript sources with ts-lite
+//!   and runs it, `nsh.json` beside the entry giving its window, id and
+//!   capabilities, the assets read where they are.
 //!
 //! Without arguments it connects to the dev server on this machine.
 //!
@@ -120,21 +117,16 @@ pub fn main() -> std::process::ExitCode {
     }
     let _launch = nsh_engine::dev_launch(args);
     // ts-lite: the app from its entry and `nsh.json` (the window's title,
-    // size, the app's id); with a dev server, each build it sends is made
-    // from the entry again, the assets served by the server.
+    // size, the app's id). (`nsh run --vm tsl` compiles it itself: the host
+    // takes it from the dev server.)
     #[cfg(feature = "tsl")]
     if let Some(entry) = entry {
-        let app = match nsh_platform_windows::ts_lite_app(&entry, &mut options, name.take()) {
-            Ok(app) => app,
+        match nsh_platform_windows::ts_lite_app(&entry, &mut options, name.take()) {
+            Ok(app) => source = Some(app),
             Err(err) => {
                 log::error!("{err}");
                 return std::process::ExitCode::FAILURE;
             }
-        };
-        if matches!(source, Some(AppSource::DevServer(_))) {
-            dev::set_ts_lite_entry(entry);
-        } else {
-            source = Some(app);
         }
     }
     let source = source.unwrap_or_else(|| {

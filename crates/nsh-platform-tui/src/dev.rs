@@ -146,7 +146,9 @@ impl DevSession {
                     let mut bundle = match format {
                         // SAFETY: the connected developer's server compiled this for the
                         // bytecode version negotiated by DevClient's handshake.
-                        BundleFormat::Bytecode => unsafe { Bundle::bytecode(bytes) },
+                        BundleFormat::Bytecode => {
+                            unsafe { Bundle::compiled(bytes) }.map_err(|e| e.to_string())?
+                        }
                         BundleFormat::Source => {
                             Bundle::source(String::from_utf8(bytes).map_err(|e| e.to_string())?)
                         }

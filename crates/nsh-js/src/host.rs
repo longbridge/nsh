@@ -682,7 +682,7 @@ impl Host {
     #[doc(hidden)]
     pub fn set_extension_runtime_handler(
         &self,
-        handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
+        handler: Rc<dyn Fn(nsh_core::runtime::extension_requests::Event)>,
     ) {
         self.cx.with(|cx| {
             // SAFETY: the context's state, for this call.

@@ -17,7 +17,7 @@ use super::{
 
 /// What is formatted besides the number.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Style {
+pub enum Style {
     Decimal,
     Percent,
     Currency {
@@ -31,7 +31,7 @@ pub(crate) enum Style {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CurrencyDisplay {
+pub enum CurrencyDisplay {
     Symbol,
     NarrowSymbol,
     Code,
@@ -39,14 +39,14 @@ pub(crate) enum CurrencyDisplay {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UnitDisplay {
+pub enum UnitDisplay {
     Short,
     Narrow,
     Long,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Notation {
+pub enum Notation {
     Standard,
     Scientific,
     Engineering,
@@ -54,7 +54,7 @@ pub(crate) enum Notation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SignDisplay {
+pub enum SignDisplay {
     Auto,
     Never,
     Always,
@@ -63,7 +63,7 @@ pub(crate) enum SignDisplay {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Grouping {
+pub enum Grouping {
     Always,
     /// The locale's (`true`).
     Auto,
@@ -73,7 +73,7 @@ pub(crate) enum Grouping {
 
 /// How digits are rounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Rounding {
+pub enum Rounding {
     Fraction {
         min: u8,
         max: u8,
@@ -95,21 +95,21 @@ pub(crate) enum Rounding {
 
 /// Resolved options.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Format {
-    pub(crate) style: Style,
-    pub(crate) notation: Notation,
-    pub(crate) sign: SignDisplay,
-    pub(crate) grouping: Grouping,
-    pub(crate) min_integer: u8,
-    pub(crate) rounding: Rounding,
+pub struct Format {
+    pub style: Style,
+    pub notation: Notation,
+    pub sign: SignDisplay,
+    pub grouping: Grouping,
+    pub min_integer: u8,
+    pub rounding: Rounding,
     /// `trailingZeroDisplay: "stripIfInteger"`.
-    pub(crate) strip_if_integer: bool,
+    pub strip_if_integer: bool,
 }
 
 #[cfg(test)]
 impl Format {
     /// `toLocaleString()`'s: up to three fraction digits, grouped.
-    pub(crate) const DEFAULT: Format = Format {
+    pub const DEFAULT: Format = Format {
         style: Style::Decimal,
         notation: Notation::Standard,
         sign: SignDisplay::Auto,
@@ -123,7 +123,7 @@ impl Format {
 /// The fraction digits of a currency (ISO 4217): two unless listed, as
 /// CLDR 49 has them, which is what browsers format with (`IQD` has none
 /// where ISO 4217 gives three). Codes ISO 4217 has withdrawn are left out.
-pub(crate) fn currency_digits(code: &str) -> u8 {
+pub fn currency_digits(code: &str) -> u8 {
     match code {
         "JPY" | "KRW" | "VND" | "CLP" | "ISK" | "UGX" | "PYG" | "XAF" | "XOF" | "RWF" | "KMF"
         | "GNF" | "DJF" | "VUV" | "AFN" | "ALL" | "BIF" | "COP" | "HUF" | "IDR" | "IQD" | "IRR"
@@ -136,7 +136,7 @@ pub(crate) fn currency_digits(code: &str) -> u8 {
 
 /// A number to format.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Value {
+pub enum Value {
     Nan,
     Infinite { negative: bool },
     Finite(Decimal),
@@ -145,15 +145,15 @@ pub(crate) enum Value {
 /// A finite decimal: `0.d₁d₂… × 10^point`, without leading or trailing
 /// zeros (zero has no digits).
 #[derive(Clone, Debug, PartialEq, Default)]
-pub(crate) struct Decimal {
-    pub(crate) negative: bool,
-    pub(crate) digits: Vec<u8>,
-    pub(crate) point: i32,
+pub struct Decimal {
+    pub negative: bool,
+    pub digits: Vec<u8>,
+    pub point: i32,
 }
 
 impl Value {
     /// A double, by its shortest representation.
-    pub(crate) fn from_f64(x: f64) -> Value {
+    pub fn from_f64(x: f64) -> Value {
         if x.is_nan() {
             return Value::Nan;
         }
@@ -177,7 +177,7 @@ impl Value {
 
     /// A decimal string (`"-1234.5"`, `"1e21"`, a BigInt's digits); `None`
     /// when it is not one.
-    pub(crate) fn parse(text: &str) -> Option<Value> {
+    pub fn parse(text: &str) -> Option<Value> {
         let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
         if text.is_empty() {
             return Some(Value::Finite(Decimal {
@@ -446,7 +446,7 @@ fn spaced_from_digits(c: char) -> bool {
 }
 
 /// Whether `unit` is one this formatter knows (else a `RangeError`).
-pub(crate) fn known_unit(unit: &str) -> bool {
+pub fn known_unit(unit: &str) -> bool {
     english_units().long.contains_key(unit)
 }
 
@@ -491,13 +491,13 @@ fn push_unit(parts: &mut Vec<Part>, text: &str) {
 }
 
 /// The parts of `value`, their digits the language's.
-pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers) -> Vec<Part> {
+pub fn format(value: &Value, f: &Format, numbers: &Numbers) -> Vec<Part> {
     format_with_operands(value, f, numbers).0
 }
 
 /// The parts of `value` and, for finite numbers, the plural operands of the
 /// rounded digits as written.
-pub(crate) fn format_with_operands(
+pub fn format_with_operands(
     value: &Value,
     f: &Format,
     numbers: &Numbers,
@@ -762,7 +762,7 @@ fn digits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::web::format::locale::resolve;
+    use crate::locale::resolve;
 
     fn fmt(tag: &str, x: f64, f: &Format) -> String {
         let locale = resolve(&[tag.to_owned()], "en-US");

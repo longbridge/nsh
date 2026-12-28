@@ -12,7 +12,7 @@ use nsh_core::{
     animation::{AnimationProp, NodeId},
 };
 
-use crate::value::{Kind, PropValue};
+use crate::value::{Kind, PropValue, refuse};
 
 /// Style `value` decoded: the resolved style and its declarations; what it
 /// could not take goes to `warn`.
@@ -33,14 +33,19 @@ pub(crate) fn decode<V: PropValue>(
     (style, patch)
 }
 
-/// Styles nested deeper are left out (one holding itself).
+/// Styles nested deeper are refused (one holding itself).
 const MAX_DEPTH: u32 = 64;
 
 /// The properties of a style: an object's, or an array's styles' (falsy
 /// items skipped), a later style's value replacing an earlier one's.
 fn entries_of<V: PropValue>(value: &V, out: &mut Vec<(String, V)>, depth: u32) {
     match value.kind() {
-        Kind::List if depth < MAX_DEPTH => {
+        Kind::List if depth > MAX_DEPTH => {
+            refuse(ts_lite::HostError::type_error(
+                "nsh: styles nested too deeply",
+            ));
+        }
+        Kind::List => {
             for item in value.list() {
                 entries_of(&item, out, depth + 1);
             }

@@ -10,7 +10,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
-    Op, Prop, ROOT_ID,
+    NodeId, Op, Prop, ROOT_ID,
     actions::{Action, ActionKeymap},
     keymap::{KeyBinding, Keystroke, OverFocused, When, apple_keys},
     platform::Environment,
@@ -25,6 +25,8 @@ struct Binding {
     id: u32,
     keystroke: Keystroke,
     options: Options,
+    /// The window it fires in, as its root node (`None`: any).
+    window: Option<NodeId>,
 }
 
 /// How a binding fires: `keymap.bind`'s options.
@@ -35,6 +37,15 @@ struct Options {
     pass_through: bool,
     for_focus: bool,
     over_focused: OverFocused,
+    /// Where it fires (`None`: in the window it is bound in, if any).
+    scope: Option<Scope>,
+}
+
+/// `keymap.bind`'s `scope`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    App,
+    Window,
 }
 
 impl Default for Options {
@@ -45,6 +56,7 @@ impl Default for Options {
             pass_through: false,
             for_focus: false,
             over_focused: OverFocused::Never,
+            scope: None,
         }
     }
 }
@@ -120,10 +132,14 @@ impl Keymap {
             .map(|(i, key)| KeyBinding::new(ACTION_IDS + i as u32, *key, When::Auto, false))
             .collect();
         table.extend(self.bindings.iter().map(|b| {
-            KeyBinding::new(b.id, b.keystroke, b.options.when, b.options.repeat)
+            let binding = KeyBinding::new(b.id, b.keystroke, b.options.when, b.options.repeat)
                 .passing_through(b.options.pass_through)
                 .focus_keys(b.options.for_focus)
-                .over_focused(b.options.over_focused)
+                .over_focused(b.options.over_focused);
+            match b.window {
+                Some(window) => binding.in_window(window),
+                None => binding,
+            }
         }));
         nsh_core::keymap::Keymap::new(table)
     }
@@ -171,19 +187,18 @@ fn parse_options(json: &str) -> Result<Options, HostError> {
         _ if truthy("overFocused") => OverFocused::Always,
         _ => OverFocused::Never,
     };
-    // Every binding fires in the main window, the one window on ts-lite:
-    // `scope` is only checked.
-    match field("scope") {
-        Value::Null => {}
-        scope => match text(&scope).as_str() {
-            "app" | "window" => {}
+    let scope = match field("scope") {
+        Value::Null => None,
+        scope => Some(match text(&scope).as_str() {
+            "app" => Scope::App,
+            "window" => Scope::Window,
             other => {
                 return Err(error(format!(
                     "keymap.bind: scope must be \"app\" or \"window\", not {other:?}"
                 )));
             }
-        },
-    }
+        }),
+    };
     let when = match field("when") {
         Value::Null => When::Auto,
         when => match text(&when).as_str() {
@@ -202,6 +217,7 @@ fn parse_options(json: &str) -> Result<Options, HostError> {
         pass_through: truthy("passThrough"),
         for_focus: truthy("forFocus"),
         over_focused,
+        scope,
     })
 }
 
@@ -228,13 +244,24 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         Value::Array(keys.iter().map(|k| json!(k.to_string())).collect()).to_string()
     });
     // Binds the keystrokes of `keys` (a JSON array) with `options` (JSON,
-    // `""`: none): the id of the first (the others follow it). Every one is
-    // checked before any is made.
+    // `""`: none) in window `window` (0: at the app root): the id of the
+    // first (the others follow it). Every one is checked before any is made.
     let s = shared.clone();
     let module = module.func(
         "bind",
-        move |keys: String, options: String| -> Result<f64, HostError> {
+        move |keys: String, options: String, window: f64| -> Result<f64, HostError> {
             let options = parse_options(&options)?;
+            let window = Some(window as NodeId).filter(|&w| w != 0);
+            let window = match options.scope {
+                Some(Scope::App) => None,
+                Some(Scope::Window) if window.is_none() => {
+                    return Err(error(
+                        "keymap.bind: scope \"window\" needs a window: bind it in a component \
+                         inside <Window>, or use scope \"app\"",
+                    ));
+                }
+                _ => window,
+            };
             let keys: Vec<String> =
                 serde_json::from_str(&keys).map_err(|e| error(format!("keymap.bind: {e}")))?;
             let mut s = s.borrow_mut();
@@ -263,6 +290,7 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
                         id: first + i as u32,
                         keystroke,
                         options,
+                        window,
                     }),
             );
             send(&mut s);

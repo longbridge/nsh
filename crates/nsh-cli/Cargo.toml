@@ -17,9 +17,9 @@ name = "nsh"
 path = "src/main.rs"
 
 [features]
-# `--vm tsl` with `--target web`: apps checked by ts-lite (`nsh-tsl`, an
-# experiment).
-tsl = ["dep:nsh-tsl"]
+# `--vm tsl` (an experiment): apps checked by ts-lite (`nsh-tsl`) for
+# `--target web`, and those `nsh test` opens run on it.
+tsl = ["dep:nsh-tsl", "nsh-engine/tsl", "nsh-testing/tsl"]
 
 [dependencies]
 nsh-tsl = { path = "../nsh-tsl", optional = true }

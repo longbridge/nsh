@@ -1,10 +1,11 @@
 //! Apps compiled from TypeScript by ts-lite (`nsh-tsl`) in place of QuickJS:
 //! the entry module (`App.tsx`) is compiled from its sources on disk, with
-//! no `nsh build` bundle (feature `tsl`, without `js-core`). What the
+//! no `nsh build` bundle (feature `tsl`). What the
 //! desktop hosts share; each sets its own options from it.
 
 use std::path::{Path, PathBuf};
 
+use nsh_core::geometry::{Points, Size, size};
 use serde_json::Value;
 
 use crate::Bundle;
@@ -19,12 +20,12 @@ pub struct TsLiteApp {
     /// The window's title: the window's, else the app's name, else the
     /// entry's file name.
     pub title: String,
-    /// The window's default width and height, in points.
-    pub size: Option<(f64, f64)>,
+    /// The window's default size.
+    pub size: Option<Size<Points>>,
     /// The app's id.
     pub app_id: Option<String>,
-    /// The entry's directory: the `asset:/` URLs of its imports are paths
-    /// from there.
+    /// The app's directory (`nsh_tsl::app_dir`): the `asset:/` URLs of its
+    /// imports are paths from there.
     pub dir: Option<PathBuf>,
 }
 
@@ -32,7 +33,7 @@ impl TsLiteApp {
     /// The app whose entry module is `entry`, read from disk.
     pub fn read(entry: &Path) -> Result<Self, String> {
         let (path, shown, source) = read_entry(entry)?;
-        let dir = Path::new(&shown).parent().map(Path::to_path_buf);
+        let dir = Some(nsh_tsl::app_dir(Path::new(&shown)));
         let manifest: Value = match dir.as_ref().map(|dir| dir.join("nsh.json")) {
             Some(file) if file.is_file() => std::fs::read_to_string(&file)
                 .map_err(|e| e.to_string())
@@ -51,7 +52,8 @@ impl TsLiteApp {
             });
         let size = window["defaultSize"]["width"]
             .as_f64()
-            .zip(window["defaultSize"]["height"].as_f64());
+            .zip(window["defaultSize"]["height"].as_f64())
+            .map(|(width, height)| size(Points(width as f32), Points(height as f32)));
         let json = |key: &str| manifest.get(key).map(Value::to_string);
         let schemes: Vec<String> = manifest["schemes"]
             .as_array()

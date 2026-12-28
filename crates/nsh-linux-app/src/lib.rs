@@ -7,17 +7,17 @@
 //! `"rust"`) builds the release runner with them: its `main` calls
 //! `nsh_platform_linux::set_ui_sets` and then [`main`]. A Rust app
 //! (`nsh.json` `"root"`) calls [`run_rust`] with its root instead, built
-//! without the feature `js`: the runner then links no QuickJS.
+//! without the features `js` and `tsl`: the runner then links no VM.
 
 /// Runs the release runner (until its window closes).
-#[cfg(all(target_os = "linux", feature = "js"))]
+#[cfg(all(target_os = "linux", any(feature = "js", feature = "tsl")))]
 pub fn main() -> std::process::ExitCode {
     use nsh_platform_linux::{AppSource, AssetBase, Bundle};
 
     let Some((dir, mut options)) = setup(None) else {
         return std::process::ExitCode::FAILURE;
     };
-    // SAFETY: the bytecode is a resource of this app's own package.
+    // SAFETY: the code is a resource of this app's own package.
     let bundle = match unsafe { Bundle::read_trusted(&dir.join("bundle.nshc")) } {
         Ok(bundle) => bundle,
         Err(err) => {
@@ -186,8 +186,9 @@ fn run(
     }
 }
 
-/// Built without the feature `js`: runs Rust apps only ([`run_rust`]).
-#[cfg(all(target_os = "linux", not(feature = "js")))]
+/// Built without the features `js` and `tsl`: runs Rust apps only
+/// ([`run_rust`]).
+#[cfg(all(target_os = "linux", not(any(feature = "js", feature = "tsl"))))]
 pub fn main() -> std::process::ExitCode {
     eprintln!("this runner was built without the feature `js`: it runs Rust apps (run_rust)");
     std::process::ExitCode::FAILURE

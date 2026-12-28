@@ -3,10 +3,10 @@
 //! reports.
 
 use nsh_core::{
-    Command, EventKind, EventPayload, NodeId, Op, PayloadValue, ROOT_ID,
+    Command, EventKind, EventPayload, NodeId, Op, PayloadValue, Prop, ROOT_ID,
     desktop::{
-        CloseReason, DesktopCommand, MenuAction, MenuItem, Tray, WindowEvent, WindowRequest,
-        WindowState,
+        CloseReason, DesktopCommand, Display, MenuAction, MenuItem, Tray, WindowAttributes,
+        WindowCloseCause, WindowEvent, WindowRequest, WindowState,
     },
     geometry::{Edges, Points, point},
     platform::{Environment, Idiom, Os},
@@ -77,17 +77,27 @@ fn choose(app: &mut nsh_tsl::App, id: u32) {
     menu_event(app, vec![("id", PayloadValue::Number(f64::from(id)))]);
 }
 
-/// The node of the implicit first window `mount` opens around the app.
-fn main_window(ops: &[Op]) -> NodeId {
+/// The node of the open window `id`.
+fn window(ops: &[Op], id: &str) -> NodeId {
     commands(ops)
         .into_iter()
-        .find_map(|(id, c)| match c {
-            DesktopCommand::OpenWindow(open) if open.implicit && open.options.id == "main" => {
-                Some(id)
-            }
+        .find_map(|(node, c)| match c {
+            DesktopCommand::OpenWindow(open) if open.options.id == id => Some(node),
             _ => None,
         })
-        .expect("the main window")
+        .unwrap_or_else(|| panic!("no window {id}: {ops:#?}"))
+}
+
+fn main_window(ops: &[Op]) -> NodeId {
+    window(ops, "main")
+}
+
+fn window_event(app: &mut nsh_tsl::App, id: NodeId, event: WindowEvent) {
+    app.dispatch_event(
+        id,
+        EventKind::Window,
+        &EventPayload::Window(Box::new(event)),
+    );
 }
 
 fn requested(ops: &[Op], main: NodeId, request: &WindowRequest) -> bool {
@@ -108,25 +118,19 @@ fn desktop_sets_its_window_and_menus() {
     let mut app = start("desktop/App.tsx", &desktop());
     let ops = take(&mut app);
     let commands = commands(&ops);
-    // `win.set({ title })` while the app renders: with the implicit main
-    // window's opening; the title bar the effect sets after, on its node.
+    // `win.set({ title })` while the window's content renders, and the
+    // title bar the effect sets after, on its node.
     let main = main_window(&ops);
-    assert!(
-        commands.iter().any(|(id, c)| *id == main
-            && matches!(c, DesktopCommand::OpenWindow(o)
-                if o.options.attributes.title.as_deref() == Some("nsh desktop"))),
-        "{commands:#?}"
-    );
-    assert!(
+    let set = |f: fn(&WindowAttributes) -> bool| {
         commands
             .iter()
-            .any(|(id, c)| matches!(c, DesktopCommand::SetAttributes(a)
-            if a.title_bar.is_some())
-                || (*id == main
-                    && matches!(c, DesktopCommand::OpenWindow(o)
-                    if o.options.attributes.title_bar.is_some()))),
+            .any(|(id, c)| *id == main && matches!(c, DesktopCommand::SetAttributes(a) if f(a)))
+    };
+    assert!(
+        set(|a| a.title.as_deref() == Some("nsh desktop")),
         "{commands:#?}"
     );
+    assert!(set(|a| a.title_bar.is_some()), "{commands:#?}");
     assert!(
         ops.iter().any(|op| matches!(
             op,
@@ -210,15 +214,14 @@ fn popup_menus_answer() {
 #[test]
 fn desktop_follows_the_title_bar() {
     let mut app = start("desktop/App.tsx", &desktop());
-    take(&mut app);
-    let mut env = desktop();
-    env.title_bar = Edges {
+    let main = main_window(&take(&mut app));
+    let area = Edges {
         top: Points(40.0),
         right: Points(138.0),
         bottom: Points(0.0),
         left: Points(0.0),
     };
-    app.set_environment(&env);
+    window_event(&mut app, main, WindowEvent::TitleBar(area));
     let ops = take(&mut app);
     assert!(texts(&ops).iter().any(|t| t == "138"), "{ops:#?}");
 }
@@ -235,12 +238,12 @@ fn tray_sets_its_icon_and_answers() {
     // Not shown yet: no state reported.
     let show = action(&tray.menu, "Show Focus").expect("Show Focus");
     // The close button hides the window (`closePress`).
-    app.dispatch_event(
+    window_event(
+        &mut app,
         main,
-        EventKind::Window,
-        &EventPayload::Window(Box::new(WindowEvent::ClosePress {
+        WindowEvent::ClosePress {
             reason: CloseReason::CloseButton,
-        })),
+        },
     );
     assert!(requested(&take(&mut app), main, &WindowRequest::Hide));
     // The menu's item and the icon's click focus it.
@@ -252,53 +255,168 @@ fn tray_sets_its_icon_and_answers() {
     );
     assert!(requested(&take(&mut app), main, &WindowRequest::Focus));
     // The window shows: the menu follows `state()`.
-    let mut env = desktop();
     let mut state = WindowState::default();
     state.visible = true;
-    env.window_state = Some(state);
-    app.set_environment(&env);
+    window_event(&mut app, main, WindowEvent::State(Box::new(state)));
     let tray = last_tray(&take(&mut app)).expect("the tray again");
     assert!(action(&tray.menu, "Hide Focus").is_some(), "{tray:#?}");
 }
 
-#[test]
-fn application_hears_quit_requests_and_quitting() {
-    let mut app = start("../crates/nsh-tsl/tests/fixtures/quit.tsx", &desktop());
-    let ops = take(&mut app);
-    // Listening to quit requests: the platform's come to the app.
-    assert!(
-        commands(&ops)
-            .iter()
-            .any(|(id, c)| *id == ROOT_ID && matches!(c, DesktopCommand::SetQuitOnRequest(false))),
-        "{ops:#?}"
-    );
-    let window = |app: &mut nsh_tsl::App, event: WindowEvent| {
-        app.dispatch_event(
-            ROOT_ID,
-            EventKind::Window,
-            &EventPayload::Window(Box::new(event)),
-        );
+/// The node pressed by the element with text `label`.
+fn pressable(ops: &[Op], label: &str) -> NodeId {
+    let text = ops
+        .iter()
+        .find_map(|op| match op {
+            Op::CreateText { id, text } if text == label => Some(*id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no text {label}: {ops:#?}"));
+    let parent = |id: NodeId| {
+        ops.iter().find_map(|op| match op {
+            Op::Insert { parent, child, .. } if *child == id => Some(*parent),
+            _ => None,
+        })
     };
-    window(&mut app, WindowEvent::QuitRequest);
-    assert!(texts(&take(&mut app)).iter().any(|t| t == "asked 1"));
-    // The second stops listening: quit requests quit again.
-    window(&mut app, WindowEvent::QuitRequest);
-    let ops = take(&mut app);
-    assert!(texts(&ops).iter().any(|t| t == "asked 2"), "{ops:#?}");
+    let element = parent(text).expect("the text's element");
+    parent(element).expect("the pressed view")
+}
+
+fn shows(ops: &[Op], text: &str) {
     assert!(
-        commands(&ops)
-            .iter()
-            .any(|(_, c)| matches!(c, DesktopCommand::SetQuitOnRequest(true))),
+        texts(ops).iter().any(|t| t == text),
+        "no {text:?} in {:?}",
+        texts(ops)
+    );
+}
+
+#[test]
+fn windows_open_follow_and_close() {
+    let macos = Environment {
+        os: Os::MacOs,
+        ..desktop()
+    };
+    let mut app = start("../crates/nsh-tsl/tests/fixtures/windows.tsx", &macos);
+    let first = take(&mut app);
+    let main = main_window(&first);
+    shows(&first, "main none");
+    shows(&first, "windows main");
+    shows(&first, "focused none");
+    shows(&first, "displays 0");
+    // The key bound in the window fires there only, the app's anywhere.
+    let table = first
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Op::SetProp {
+                prop: Prop::Keymap(k),
+                ..
+            } => Some(k.clone()),
+            _ => None,
+        })
+        .expect("the keymap");
+    let scopes: Vec<_> = table.bindings().iter().map(|b| b.window).collect();
+    assert!(
+        scopes.contains(&Some(main)) && scopes.contains(&None),
+        "{scopes:?}"
+    );
+
+    // A global shortcut: taken by the platform, then pressed.
+    let shortcut = commands(&first)
+        .into_iter()
+        .find_map(|(_, c)| match c {
+            DesktopCommand::RegisterGlobalShortcut { id, .. } => Some(id),
+            _ => None,
+        })
+        .expect("the global shortcut");
+    menu_event(
+        &mut app,
+        vec![
+            ("id", PayloadValue::Number(f64::from(shortcut))),
+            ("registered", PayloadValue::Bool(true)),
+        ],
+    );
+    shows(&take(&mut app), "log registered true");
+    choose(&mut app, shortcut);
+    shows(&take(&mut app), "log shortcut");
+
+    // The element's context menu.
+    let copy = first
+        .iter()
+        .find_map(|op| match op {
+            Op::SetProp {
+                prop: Prop::ContextMenu(Some(items)),
+                ..
+            } => action(items, "Copy").map(|a| a.id),
+            _ => None,
+        })
+        .expect("the context menu");
+    choose(&mut app, copy);
+    shows(&take(&mut app), "log copied");
+
+    // Its state, as the platform reports it.
+    let mut state = WindowState::default();
+    state.focused = true;
+    window_event(&mut app, main, WindowEvent::State(Box::new(state)));
+    let ops = take(&mut app);
+    shows(&ops, "main true");
+    shows(&ops, "focused main");
+
+    let bounds = nsh_core::geometry::Bounds::default();
+    app.set_displays(&[Display::new(Default::default(), bounds, bounds, true)]);
+    shows(&take(&mut app), "displays 1");
+
+    let press = |app: &mut nsh_tsl::App, label: &str| {
+        app.dispatch_event(
+            pressable(&first, label),
+            EventKind::Press,
+            &EventPayload::None,
+        );
+        take(app)
+    };
+    // `<Window open>`: opened by the app, closed by the user, opened again.
+    let ops = press(&mut app, "settings");
+    let settings = window(&ops, "settings");
+    shows(&ops, "the settings");
+    shows(&ops, "windows main,settings");
+    window_event(
+        &mut app,
+        settings,
+        WindowEvent::Closed {
+            cause: WindowCloseCause::ClosePress,
+        },
+    );
+    let ops = take(&mut app);
+    shows(&ops, "log settings false closePress");
+    shows(&ops, "windows main");
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Op::Remove { child, .. } if *child == settings)),
         "{ops:#?}"
     );
-    window(&mut app, WindowEvent::Reopen);
-    assert!(texts(&take(&mut app)).iter().any(|t| t == "reopened 1"));
-    // The app quits: its listener's promise keeps it pending until the
-    // timer it waits for runs.
-    assert!(app.has_quit_listeners());
-    app.quit();
-    assert!(app.quit_pending());
-    let at = app.next_timer().expect("the listener's timer");
-    app.run_timers(at + std::time::Duration::from_millis(60));
-    assert!(!app.quit_pending());
+    window(&press(&mut app, "settings"), "settings");
+
+    // `Window.open` and its ref.
+    let ops = press(&mut app, "about");
+    let about = window(&ops, "about");
+    shows(&ops, "log opened about about");
+    shows(&ops, "about in about");
+    shows(&ops, "windows main,settings,about");
+    // Open already: brought forward.
+    assert!(requested(
+        &press(&mut app, "about"),
+        about,
+        &WindowRequest::Focus
+    ));
+    shows(&press(&mut app, "close about"), "windows main,settings");
+
+    // The Dock's menu.
+    let dock = commands(&press(&mut app, "dock"))
+        .into_iter()
+        .find_map(|(_, c)| match c {
+            DesktopCommand::SetDockMenu(Some(items)) => action(&items, "New").map(|a| a.id),
+            _ => None,
+        })
+        .expect("the Dock's menu");
+    choose(&mut app, dock);
+    shows(&take(&mut app), "log dock");
 }

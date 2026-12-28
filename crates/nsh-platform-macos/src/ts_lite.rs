@@ -20,8 +20,8 @@ pub fn ts_lite_app(
 ) -> Result<AppSource, String> {
     let app = TsLiteApp::read(entry)?;
     options.title = title.unwrap_or(app.title);
-    if let Some((w, h)) = app.size {
-        options.size = (w as i32, h as i32);
+    if let Some(size) = app.size {
+        options.size = (size.width.as_f32() as i32, size.height.as_f32() as i32);
     }
     if let Some(id) = app.app_id {
         options.app_id = id;

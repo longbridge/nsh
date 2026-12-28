@@ -11,7 +11,7 @@ use std::{
 use nsh_core::element::{Registry, description::SetDescription};
 use ts_lite::{JsOptions, Vm};
 
-use crate::{Error, RUNTIME_MODULES, Shared, new_vm, tokens, ui_sets};
+use crate::{Error, RUNTIME_MODULES, Shared, add_sources, manifest::Manifest, new_vm, ui_sets};
 
 /// The specifier the sources import [`RUNTIME`] by, those that need it.
 pub const RUNTIME_SPECIFIER: &str = "ts-lite/runtime";
@@ -49,9 +49,14 @@ pub fn check(entry: &Path, sets: &[SetDescription]) -> Result<Checked, Error> {
         .iter()
         .filter(|r| r.specifier().is_some_and(|s| RUNTIME_MODULES.contains(&s)))
         .collect();
-    let mut vm: Vm = new_vm(&path, &shared, &tokens::app_tokens(&path), |known| {
+    let manifest = Manifest::read(&path);
+    let mut vm: Vm = new_vm(&shared, &manifest, None)?;
+    add_sources(&mut vm, &manifest, |known| {
         let mut modules = ui_sets::modules(&runtime, known);
-        modules.extend(ui_sets::described(sets, known));
+        let sets = ui_sets::described(sets, known);
+        // (`nsh/base` stands in where the app is given no such set.)
+        modules.retain(|(name, _)| !sets.iter().any(|(set, _)| set == name));
+        modules.extend(sets);
         modules
     })?;
     let options = JsOptions {

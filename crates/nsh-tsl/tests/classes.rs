@@ -126,9 +126,6 @@ fn instances_members_callbacks() {
         "{shown:?}"
     );
     assert!(shown.contains(&"none".to_owned()), "{shown:?}");
-    assert!(app.has_posted());
-    app.run_posted();
-    assert_eq!(texts(&take(&mut app)), ["changed 5"]);
     let calls: Vec<u32> = ops
         .iter()
         .filter_map(|op| match op {
@@ -137,6 +134,12 @@ fn instances_members_callbacks() {
         })
         .collect();
     assert_eq!(calls.len(), 1, "{ops:?}");
+    // A call posted during one from TypeScript waits for its op.
+    assert!(!app.has_posted());
+    drop(ops);
+    assert!(app.has_posted());
+    app.run_posted();
+    assert_eq!(texts(&take(&mut app)), ["changed 5"]);
     app.deliver(JsEvent::Reply {
         call: calls[0],
         result: Ok(Box::new(4.0)),

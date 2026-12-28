@@ -10,14 +10,14 @@ use super::{
 
 /// What a list is joined with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Type {
+pub enum Type {
     Conjunction,
     Disjunction,
     Unit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Style {
+pub enum Style {
     Long,
     Short,
     Narrow,
@@ -25,9 +25,9 @@ pub(crate) enum Style {
 
 /// Resolved options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Format {
-    pub(crate) kind: Type,
-    pub(crate) style: Style,
+pub struct Format {
+    pub kind: Type,
+    pub style: Style,
 }
 
 impl Format {
@@ -54,7 +54,7 @@ fn separator(pattern: &str) -> &str {
 }
 
 /// `items`, joined as `format` asks.
-pub(crate) fn format(items: &[String], format: &Format, lists: &Lists) -> Vec<Part> {
+pub fn format(items: &[String], format: &Format, lists: &Lists) -> Vec<Part> {
     let patterns = format.patterns(lists);
     let element = |s: &str| Part {
         kind: "element",
@@ -93,7 +93,7 @@ pub(crate) fn format(items: &[String], format: &Format, lists: &Lists) -> Vec<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::web::format::locale;
+    use crate::locale;
 
     fn joint(list: &[&str], kind: Type, style: Style, lang: &str) -> String {
         let locale = locale::resolve(&[lang.to_owned()], "en-US");

@@ -15,11 +15,14 @@ use std::{cell::RefCell, fmt::Write as _, rc::Rc, sync::Arc};
 
 use nsh_core::{
     FontVariant, NodeId, Op,
-    canvas::{CanvasFont, CanvasOp, FillRule, PathOp, point_in_path, point_in_stroke},
+    canvas::{
+        CanvasFont, CanvasOp, FillRule, Path, PathOp, point_in_path, point_in_stroke,
+        render::{ImageFormat, RenderRequest},
+    },
     element::TsTypes,
     geometry::Points,
     js::{
-        canvas::{CODES, CV_STROKE, decode},
+        canvas::{self as codes, CODES, CV_STROKE, decode},
         host::{HostInput, HostList},
         ops::JsOps,
     },
@@ -97,6 +100,26 @@ impl Rec {
     }
 }
 
+/// The path of SVG data `data` (`new Path2D("M0 0 …")`): parsed once while a
+/// drawing has it, so that copies and redraws share it.
+fn shared_svg_path(data: &Rc<str>) -> Path {
+    type Parsed = std::collections::HashMap<Rc<str>, std::sync::Weak<[PathOp]>>;
+    thread_local! {
+        static PARSED: std::cell::RefCell<Parsed> = Default::default();
+    }
+    PARSED.with_borrow_mut(|parsed| {
+        if let Some(path) = parsed.get(data).and_then(std::sync::Weak::upgrade) {
+            return path;
+        }
+        let path = nsh_core::canvas::svg_path(data);
+        if parsed.len() == parsed.capacity() {
+            parsed.retain(|_, path| path.strong_count() > 0);
+        }
+        parsed.insert(data.clone(), Arc::downgrade(&path));
+        path
+    })
+}
+
 /// A recorded list, read by index.
 struct RecList(Rc<Vec<Rec>>);
 
@@ -169,6 +192,13 @@ impl HostInput for Rec {
         }
     }
 
+    fn canvas_path(&self) -> Option<Path> {
+        match self {
+            Rec::Str(data) => Some(shared_svg_path(data)),
+            _ => None,
+        }
+    }
+
     fn animated_node(&self) -> Option<nsh_core::animation::NodeId> {
         match self {
             Rec::Node(node) => Some(*node),
@@ -226,6 +256,149 @@ fn hit(
     }
 }
 
+/// How many arguments operation `code` records after it.
+fn arity(code: i32) -> Option<usize> {
+    thread_local! {
+        static SPECS: std::collections::HashMap<i32, usize> = {
+            let mut types = TsTypes::default();
+            let (mut methods, mut properties) = (Vec::new(), Vec::new());
+            PathOp::methods(&mut types, &mut methods);
+            CanvasOp::methods(&mut types, &mut methods);
+            CanvasOp::properties(&mut types, &mut properties);
+            let methods = methods.iter().map(|m| (m.code, m.params.len()));
+            let properties = properties.iter().map(|p| (p.code, 1));
+            // What `canvas.ts` records itself.
+            let own = [
+                (codes::CV_SAVE, 0),
+                (codes::CV_RESTORE, 0),
+                (codes::CV_SET_TRANSFORM, 6),
+                (codes::CV_FILL_STYLE, 1),
+                (codes::CV_STROKE_STYLE, 1),
+                (codes::CV_SHADOW_OFFSET, 2),
+                (codes::CV_LINE_DASH, 1),
+                (codes::CV_FILL, 2),
+                (codes::CV_CLIP, 2),
+                (codes::CV_STROKE, 1),
+                (codes::CV_FILL_TEXT, 4),
+                (codes::CV_STROKE_TEXT, 4),
+                (codes::CV_DRAW_IMAGE, 6),
+                (codes::CV_ROUND_RECT, 8),
+                (codes::CV_SVG_PATH, 1),
+            ];
+            methods.chain(properties).chain(own).collect()
+        };
+    }
+    SPECS.with(|specs| specs.get(&code).copied())
+}
+
+/// The numbers of `args`, when they are all `N` numbers.
+fn constants<const N: usize>(args: &[Rec]) -> Option<[f64; N]> {
+    let mut out = [0.0; N];
+    if args.len() != N {
+        return None;
+    }
+    for (o, a) in out.iter_mut().zip(args) {
+        match a {
+            Rec::Num(n) => *o = *n,
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Whether `rec` reads an animated value.
+fn animated(rec: &Rec) -> bool {
+    match rec {
+        Rec::Node(_) => true,
+        Rec::List(items) => items.iter().any(animated),
+        _ => false,
+    }
+}
+
+/// What the recording `out` of an offscreen canvas of `width` × `height`
+/// points, which ends with a `clearRect`, still needs when that clears the
+/// whole canvas: the ranges of it to keep, `None` when all of it.
+///
+/// An app reusing one `OffscreenCanvas` (an export per item) otherwise
+/// records every earlier drawing again in each image. A clear covering the
+/// canvas under the identity transform, with no clip and no `save` open,
+/// leaves it transparent: what was drawn before is invisible, and only what
+/// the context's state holds matters (HTML keeps the state across
+/// `clearRect`): the last value of each property that took effect and the
+/// current path. Where that state cannot be written again exactly (a path
+/// added under another transform, an animated value) nothing is dropped.
+/// (nsh-js's `Reuse`.)
+fn kept_by_clear(out: &[Rec], width: f64, height: f64) -> Option<Vec<std::ops::Range<usize>>> {
+    use codes::*;
+    const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let (mut identity, mut clipped) = (true, false);
+    let mut saved: Vec<(bool, bool)> = Vec::new();
+    // The current path's operations, and whether each was added under the
+    // identity transform.
+    let (mut path, mut path_exact) = (Vec::new(), true);
+    let mut properties: Vec<(i32, std::ops::Range<usize>)> = Vec::new();
+    let mut at = 0;
+    while let Some(Rec::Num(code)) = out.get(at) {
+        let code = *code as i32;
+        let end = at + 1 + arity(code)?;
+        let args = out.get(at + 1..end)?;
+        match code {
+            CV_SAVE => saved.push((identity, clipped)),
+            CV_RESTORE => {
+                if let Some(state) = saved.pop() {
+                    (identity, clipped) = state;
+                }
+            }
+            CV_TRANSLATE => identity &= constants(args) == Some([0.0, 0.0]),
+            CV_SCALE => identity &= constants(args) == Some([1.0, 1.0]),
+            CV_ROTATE => identity &= constants(args) == Some([0.0]),
+            CV_TRANSFORM => identity &= constants(args) == Some(IDENTITY),
+            CV_SET_TRANSFORM => identity = constants(args) == Some(IDENTITY),
+            CV_CLIP => clipped = true,
+            CV_BEGIN_PATH => {
+                path.clear();
+                path_exact = true;
+            }
+            CV_MOVE_TO..=CV_CLOSE => {
+                path.push(at..end);
+                path_exact &= identity;
+            }
+            CV_FILL_STYLE..=CV_TEXT_BASELINE | CV_FONT_VARIANT_NUMERIC => {
+                // Kept only when it takes effect: the decoder drops a value
+                // it cannot read, and the one before stays.
+                let op = Rc::new(out[at..end].to_vec());
+                if decode(&RecList(op), 0, end - at).is_ok_and(|d| d.ops.len() == 1) {
+                    match properties.iter_mut().find(|(c, _)| *c == code) {
+                        Some(slot) => slot.1 = at..end,
+                        None => properties.push((code, at..end)),
+                    }
+                }
+            }
+            CV_CLEAR_RECT if end == out.len() => {
+                let [x, y, w, h] = constants(args)?;
+                let covers = [x, y, w, h].iter().all(|n| n.is_finite())
+                    && x.min(x + w) <= 0.0
+                    && y.min(y + h) <= 0.0
+                    && x.max(x + w) >= width
+                    && y.max(y + h) >= height;
+                if !covers || !identity || clipped || !saved.is_empty() || !path_exact {
+                    return None;
+                }
+                let kept: Vec<_> = properties
+                    .into_iter()
+                    .map(|(_, op)| op)
+                    .chain(path)
+                    .collect();
+                let moving = kept.iter().any(|r| out[r.clone()].iter().any(animated));
+                return (!moving).then_some(kept);
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    None
+}
+
 /// `native:nsh-canvas`: what `runtime/canvas.ts` asks the host.
 pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = HostModule::new("native:nsh-canvas");
@@ -233,16 +406,77 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let s = shared.clone();
     let module = module.func(
         "drawCanvas",
-        move |cx: &mut HostCx, id: f64, recorded: AnyValue| -> Result<(), HostError> {
-            let list = Rec::list(recorded.read(cx));
+        move |cx: &mut HostCx, id: f64, recorded: AnyValue| -> Result<bool, HostError> {
+            let (list, animated) = crate::value::with_animated(|| Rec::list(recorded.read(cx)));
             let len = list.len();
+            {
+                let s = s.borrow();
+                let max = s.max_canvas_ops;
+                if len > max {
+                    let reason = format!(
+                        "a canvas drawing recorded {len} values (limit {max}) and the app was \
+                         stopped"
+                    );
+                    s.budget.stop(reason.clone());
+                    return Err(HostError::range_error(reason));
+                }
+            }
             let drawing = decode(&RecList(list), 0, len)
                 .map_err(|e| HostError::type_error(format!("nsh canvas: {e}")))?;
             s.borrow_mut().ops.push(Op::Draw {
                 id: id as NodeId,
                 drawing: Arc::new(drawing),
             });
-            Ok(())
+            Ok(animated)
+        },
+    );
+    // `OffscreenCanvas.convertToBlob`: the call the core answers with the
+    // image.
+    let s = shared.clone();
+    let module = module.func(
+        "renderCanvas",
+        move |cx: &mut HostCx,
+              recorded: AnyValue,
+              width: f64,
+              height: f64,
+              mime: String,
+              scale: Option<f64>|
+              -> Result<f64, HostError> {
+            let list = Rec::list(recorded.read(cx));
+            let len = list.len();
+            let max = s.borrow().max_canvas_ops;
+            if len > max {
+                return Err(HostError::range_error(format!(
+                    "an offscreen canvas recorded {len} values (limit {max})"
+                )));
+            }
+            let mut request = RenderRequest::default();
+            request.drawing = decode(&RecList(list), 0, len)
+                .map_err(|e| HostError::type_error(format!("nsh canvas: {e}")))?;
+            request.size = nsh_core::Size::new(Points(width as f32), Points(height as f32));
+            request.scale = scale.map(|scale| scale as f32);
+            // As HTML: a type it does not encode gives a PNG.
+            request.format = ImageFormat::from_mime(&mime).unwrap_or_default();
+            let mut s = s.borrow_mut();
+            let call = s.next_call();
+            s.ops.push(Op::RenderCanvas {
+                call,
+                request: Box::new(request),
+            });
+            Ok(f64::from(call))
+        },
+    );
+    // What the clear `recorded` ends with leaves of it (`[from, to, ...]`).
+    let module = module.func(
+        "keptByClear",
+        |cx: &mut HostCx, recorded: AnyValue, width: f64, height: f64| -> Option<Vec<f64>> {
+            let list = Rec::list(recorded.read(cx));
+            let kept = kept_by_clear(&list, width, height)?;
+            Some(
+                (kept.iter())
+                    .flat_map(|r| [r.start as f64, r.end as f64])
+                    .collect(),
+            )
         },
     );
     let module = module.func(

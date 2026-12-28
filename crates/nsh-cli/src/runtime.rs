@@ -255,6 +255,9 @@ pub(crate) fn test_android(abis: &[String]) -> anyhow::Result<PathBuf> {
 /// else only `abis` (none named: xtask's defaults, every ABI).
 fn android_xtask_args(release: bool, dev: bool, abis: &[String], dex_only: bool) -> Vec<&str> {
     let mut args = vec!["android"];
+    if crate::tsl::packages_apps() {
+        args.push("--tsl");
+    }
     if release {
         args.push("--release");
     }
@@ -282,10 +285,15 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
     let exe = cli_exe()?;
     let bin = exe.parent().context("cli has no parent directory")?;
     let dist = bin.join("../runtime/android").join(variant);
-    if dist.join("classes.dex").exists() && distribution_current("android") {
+    // (No distribution has a library of ts-lite: [`locate`].)
+    let ts_lite = crate::tsl::packages_apps() && !dex_only;
+    if ts_lite && cli_build().is_none() {
+        bail!("--vm tsl packages with a runner built from an nsh checkout (or NSH_RUNTIME)");
+    }
+    if !ts_lite && dist.join("classes.dex").exists() && distribution_current("android") {
         return Ok(dist);
     }
-    if add_component("android", &dist.join("classes.dex"))? {
+    if !ts_lite && add_component("android", &dist.join("classes.dex"))? {
         return Ok(dist);
     }
     // Cargo checkout: `cargo xtask android [--release] [--dev]` output.
@@ -310,11 +318,14 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
         };
         cargo(root, &args, what)?;
     }
-    let name = if dev {
+    let mut name = if dev {
         format!("{profile}-dev")
     } else {
         profile.into_owned()
     };
+    if crate::tsl::packages_apps() {
+        name.push_str("-tsl");
+    }
     let built = bin
         .parent()
         .context("cli is not in a target directory")?
@@ -642,12 +653,19 @@ pub(crate) fn locate(
     }
     let exe = cli_exe()?;
     let bin = exe.parent().context("cli has no parent directory")?;
+    // No distribution ships a runner or host of ts-lite apps: a checkout
+    // builds it.
+    let ts_lite = crate::tsl::packages_apps();
+    if ts_lite && cli_build().is_none() {
+        bail!("--vm tsl runs apps in a host or runner built from an nsh checkout (or NSH_RUNTIME)");
+    }
     // Distribution: bin/nsh + runtime/.
     let dist = bin.join("../runtime").join(platform.dir()).join(&file_name);
-    if dist.exists() && platform.component().is_none_or(distribution_current) {
+    if !ts_lite && dist.exists() && platform.component().is_none_or(distribution_current) {
         return Ok(prebuilt(dist));
     }
-    if let Some(component) = platform.component()
+    if !ts_lite
+        && let Some(component) = platform.component()
         && add_component(component, &dist)?
     {
         return Ok(prebuilt(dist));
@@ -663,8 +681,14 @@ pub(crate) fn locate(
         let mut args = vec!["build", "-p", name];
         // Web views need WebKitGTK 6.0 to build: without it, the host shows
         // a placeholder instead (#2377).
-        if matches!(platform, Platform::Linux) && !runner && !linux_web_views() {
-            args.push("--no-default-features");
+        let web_views = !matches!(platform, Platform::Linux) || runner || linux_web_views();
+        if ts_lite {
+            args.extend(["--no-default-features", "--features", "tsl"]);
+            if matches!(platform, Platform::Linux) && !runner && web_views {
+                args.extend(["--features", "webview"]);
+            }
+        } else if !web_views {
+            args.extend(["--no-default-features", "--features", "js"]);
         }
         // GPUI has its own workspace. Run there so Cargo reads its config,
         // and ask Cargo where it builds rather than imposing the CLI's target.
@@ -714,7 +738,11 @@ pub(crate) fn locate(
     let path = match &root {
         Some(root) if cfg!(target_os = "macos") && triple.is_none() => stable_copy(
             &path,
-            &root.join(".nsh/hosts").join(profile).join(&file_name),
+            &root.join(".nsh/hosts").join(profile).join(if ts_lite {
+                format!("{file_name}-tsl")
+            } else {
+                file_name
+            }),
         )?,
         _ => path,
     };
@@ -722,54 +750,6 @@ pub(crate) fn locate(
         path,
         built: root.is_some(),
     })
-}
-
-/// The development host of `platform` (Windows or macOS) built with ts-lite
-/// in place of QuickJS (`nsh run --vm tsl`): `NSH_TSL_HOST` when set, the
-/// app's workspace's `windows-host-tsl` or `macos-host-tsl` for an app with
-/// crates of its own, else built from this checkout (`nsh-windows-host
-/// --no-default-features --features tsl`, the CLI's profile) and copied
-/// beside the QuickJS one as `nsh-windows-host-tsl.exe`, which the next build
-/// of either replaces. No distribution ships one yet.
-pub(crate) fn ts_lite_host(platform: Platform) -> anyhow::Result<PathBuf> {
-    if let Some(path) = env::var_os("NSH_TSL_HOST") {
-        return Ok(PathBuf::from(path));
-    }
-    // An app with crates of its own: its workspace's host on ts-lite.
-    if let Some(app) = crate::rust_app::current() {
-        return app.ts_lite_host(platform);
-    }
-    let (package, exe, what) = match platform {
-        Platform::Windows => ("nsh-windows-host", ".exe", "the Windows host with ts-lite"),
-        Platform::MacOs => ("nsh-macos-host", "", "the macOS host with ts-lite"),
-        _ => bail!("no host of this platform is built with ts-lite yet"),
-    };
-    let Some(build) = cli_build() else {
-        bail!(
-            "--vm tsl runs a host built from an nsh checkout (or NSH_TSL_HOST): \
-             cargo build -p {package} --no-default-features --features tsl"
-        );
-    };
-    let profile = build.bin.file_name().context("cli profile dir")?;
-    let mut args = vec![
-        "build",
-        "-p",
-        package,
-        "--no-default-features",
-        "--features",
-        "tsl",
-    ];
-    match profile.to_str() {
-        Some("debug") => {}
-        Some("release") => args.push("--release"),
-        Some(other) => args.extend(["--profile", other]),
-        None => bail!("cli profile dir is not UTF-8"),
-    }
-    cargo(&build.root, &args, what)?;
-    stable_copy(
-        &build.bin.join(format!("{package}{exe}")),
-        &build.bin.join(format!("{package}-tsl{exe}")),
-    )
 }
 
 /// A copy of the executable `built` at `copy` that changes only when the

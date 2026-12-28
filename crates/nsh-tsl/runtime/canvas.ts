@@ -8,7 +8,16 @@
 // the list (`drawCanvas`) and the core decodes it. Paths and
 // gradients are taken as they are when a drawing uses them (`fill(path)`,
 // `fillStyle = gradient`), as a browser draws at once.
-import { canvasHit, drawCanvas, measureText as measureWidth, textExtent } from "native:nsh-canvas";
+import {
+  canvasHit,
+  drawCanvas,
+  keptByClear,
+  measureText as measureWidth,
+  renderCanvas,
+  textExtent,
+} from "native:nsh-canvas";
+import { later } from "nsh:components";
+import type { Blob } from "nsh:fetch";
 import {
   CanvasContextRecorder,
   CanvasRecorder,
@@ -30,6 +39,7 @@ import {
   CV_SVG_PATH,
 } from "nsh:canvas-ops";
 import { element, prop, spread } from "nsh:rt";
+import { keep } from "nsh:dom";
 import { AnimatedNode } from "nsh:animated";
 import { Cell, renderEffect, track, write } from "nsh-reactive";
 import type {
@@ -40,6 +50,7 @@ import type {
   CanvasProperties,
   CanvasProps,
   CanvasSize,
+  ImageEncodeOptions,
   TextMetrics,
 } from "nsh:decl.d.ts";
 import type { Bounds, ImageAsset, JSX } from "nsh:types";
@@ -383,6 +394,77 @@ export class CanvasRenderingContext2D
   }
 }
 
+/** An offscreen canvas's context: a clear of the whole canvas drops what it
+ * recorded before. */
+class OffscreenContext extends CanvasRenderingContext2D {
+  clearRect(x: CanvasNumber, y: CanvasNumber, w: CanvasNumber, h: CanvasNumber): void {
+    super.clearRect(x, y, w, h);
+    const recorded = this.recorded;
+    const kept = keptByClear(recorded, this.canvas.width, this.canvas.height);
+    if (kept === null) return;
+    const out: unknown[] = [];
+    for (let i = 0; i < kept.length; i += 2) {
+      for (let k = kept[i]; k < kept[i + 1]; k++) out.push(recorded[k]);
+    }
+    this.recorded = out;
+  }
+}
+
+/** A size as WebIDL's `[EnforceRange] unsigned long long` reads it: a
+ * finite number, truncated, not negative. */
+function dimension(value: number, name: string): number {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new TypeError(`OffscreenCanvas: ${name} must be a finite number not below 0`);
+  }
+  return Math.trunc(n);
+}
+
+/** A canvas of its own size with no view, rendered into an image by the
+ * platform. */
+export class OffscreenCanvas {
+  /** Its width in points. */
+  readonly width: number;
+  /** Its height in points. */
+  readonly height: number;
+  private context: OffscreenContext | null = null;
+
+  /** A canvas `width` × `height` points. */
+  constructor(width: number, height: number) {
+    this.width = dimension(width, "width");
+    this.height = dimension(height, "height");
+  }
+
+  /** Its 2D context, the same object each time; `null` for other kinds. */
+  getContext(contextId: "2d"): CanvasRenderingContext2D;
+  getContext(contextId: string): CanvasRenderingContext2D | null;
+  getContext(contextId: string): CanvasRenderingContext2D | null {
+    if (contextId !== "2d") return null;
+    let context = this.context;
+    if (context === null) {
+      context = new OffscreenContext({ width: this.width, height: this.height });
+      this.context = context;
+    }
+    return context;
+  }
+
+  /** What the context drew as an image (PNG), `scale` pixels per point. */
+  convertToBlob(options?: ImageEncodeOptions): Promise<Blob> {
+    const recorded: unknown[] = this.context === null ? [] : this.context.recorded;
+    const type = options?.type;
+    const scale = options?.scale;
+    return later<Blob>((): any =>
+      renderCanvas(
+        recorded,
+        this.width,
+        this.height,
+        type === undefined ? "" : String(type),
+        scale === undefined ? null : Number(scale),
+      ),
+    );
+  }
+}
+
 /** The props the canvas itself handles. */
 const OWN_PROPS: Record<string, number> = { children: 1, draw: 1, onLayout: 1 };
 
@@ -416,7 +498,9 @@ export function Canvas(props: CanvasProps): JSX.Element {
       const draw: any = p.draw;
       draw(cx, s);
     } finally {
-      drawCanvas(node.id, cx.close());
+      // (The animated values it reads live as long as it is drawn.)
+      const recorded = cx.close();
+      keep(node, "drawing", drawCanvas(node.id, recorded) ? recorded : undefined);
     }
   });
   return node;

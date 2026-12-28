@@ -17,7 +17,7 @@ use super::{
 
 /// A unit of relative time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Unit {
+pub enum Unit {
     Second,
     Minute,
     Hour,
@@ -30,7 +30,7 @@ pub(crate) enum Unit {
 
 impl Unit {
     /// The unit of `text`: its name, with or without the plural `s`.
-    pub(crate) fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         Some(match text.strip_suffix('s').unwrap_or(text) {
             "second" => Unit::Second,
             "minute" => Unit::Minute,
@@ -44,7 +44,7 @@ impl Unit {
         })
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Unit::Second => "second",
             Unit::Minute => "minute",
@@ -60,14 +60,14 @@ impl Unit {
 
 /// The length of a relative time (`style`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Style {
+pub enum Style {
     Long,
     Short,
     Narrow,
 }
 
 impl Style {
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Style::Long => "long",
             Style::Short => "short",
@@ -79,13 +79,13 @@ impl Style {
 /// Whether a number is written as a count or replaced by a named time
 /// such as "yesterday" (`numeric`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Numeric {
+pub enum Numeric {
     Always,
     Auto,
 }
 
 impl Numeric {
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Numeric::Always => "always",
             Numeric::Auto => "auto",
@@ -95,17 +95,17 @@ impl Numeric {
 
 /// A resolved relative time format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Format {
-    pub(crate) style: Style,
-    pub(crate) numeric: Numeric,
+pub struct Format {
+    pub style: Style,
+    pub numeric: Numeric,
 }
 
 /// CLDR 49's `fields` relative time patterns, by style and unit.
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Relative {
-    pub(crate) long: Units,
-    pub(crate) short: Units,
-    pub(crate) narrow: Units,
+pub struct Relative {
+    pub long: Units,
+    pub short: Units,
+    pub narrow: Units,
 }
 
 impl Relative {
@@ -119,15 +119,15 @@ impl Relative {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Units {
-    pub(crate) second: UnitPatterns,
-    pub(crate) minute: UnitPatterns,
-    pub(crate) hour: UnitPatterns,
-    pub(crate) day: UnitPatterns,
-    pub(crate) week: UnitPatterns,
-    pub(crate) month: UnitPatterns,
-    pub(crate) quarter: UnitPatterns,
-    pub(crate) year: UnitPatterns,
+pub struct Units {
+    pub second: UnitPatterns,
+    pub minute: UnitPatterns,
+    pub hour: UnitPatterns,
+    pub day: UnitPatterns,
+    pub week: UnitPatterns,
+    pub month: UnitPatterns,
+    pub quarter: UnitPatterns,
+    pub year: UnitPatterns,
 }
 
 impl Units {
@@ -148,16 +148,16 @@ impl Units {
 /// One unit's patterns: past and future counts, and the named times
 /// (`-1`: "yesterday") a language has.
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct UnitPatterns {
-    pub(crate) past: Forms,
-    pub(crate) future: Forms,
+pub struct UnitPatterns {
+    pub past: Forms,
+    pub future: Forms,
     #[serde(default)]
-    pub(crate) relative: BTreeMap<i32, String>,
+    pub relative: BTreeMap<i32, String>,
 }
 
 /// The parts of `value` in `unit`: the named time when `numeric` is
 /// `auto` and the language names it, else the count in its pattern.
-pub(crate) fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -> Vec<Part> {
+pub fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -> Vec<Part> {
     let patterns = locale.relative.units(format.style).get(unit);
     if format.numeric == Numeric::Auto
         && value.fract() == 0.0
@@ -212,7 +212,7 @@ pub(crate) fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::web::format::{join, locale};
+    use crate::{join, locale};
 
     fn text(locale_tag: &str, value: f64, unit: Unit, style: Style, numeric: Numeric) -> String {
         let locale = locale::resolve(&[locale_tag.to_owned()], "en-US");

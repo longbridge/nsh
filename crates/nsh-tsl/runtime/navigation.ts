@@ -13,11 +13,15 @@
 import { ViewNode, bindProp, each, element, insert, prop } from "nsh:rt";
 import {
   Cell,
+  Computation,
   batch,
+  computation,
   memo,
   onCleanup,
   provide,
   renderEffect,
+  runNew,
+  settle,
   track,
   untracked,
   userEffect,
@@ -188,6 +192,8 @@ const MAX_PAGES = 1 << 20;
  * (`any`: what `<NavStack>` reads of a state whatever its routes' type.) */
 class Entry {
   route: any;
+  /** What sends its page's `animation`. */
+  animation: Computation | null = null;
   constructor(route: any) {
     this.route = route;
   }
@@ -212,6 +218,10 @@ class Pages {
   keep(count: number): void {
     const current = this.entries.value;
     if (count >= current.length) return;
+    // The transition is the last page's `animation` as it is now: its page
+    // goes before the effects of this turn run.
+    const last = current[current.length - 1].animation;
+    if (last !== null) untracked((): void => settle(last));
     write(this.entries, current.slice(0, count));
   }
 
@@ -382,6 +392,9 @@ function spreadExcept(node: ViewNode, props: any, skip: string[]): void {
 
 // ----- the stack -----
 
+/** What sends the `animation` of each page. */
+const animations: Map<number, Computation> = new Map<number, Computation>();
+
 /** The callbacks telling the stacks that the user popped a page, by page. */
 const popped: Map<number, () => void> = new Map<number, () => void>();
 
@@ -442,13 +455,13 @@ export function NavStack(props: NavStackAnyProps): JSX.Element {
             let r: JSX.Element = accessor();
             while (typeof r === "function") r = r();
             const inner = r;
-            return untracked((): JSX.Element => pageFor(inner, pop));
+            return untracked((): JSX.Element => pageFor(inner, pop, entry));
           },
           null,
           false,
         );
       }
-      return pageFor(rendered, pop);
+      return pageFor(rendered, pop, entry);
     },
   );
   insert(node, rows);
@@ -457,7 +470,7 @@ export function NavStack(props: NavStackAnyProps): JSX.Element {
 
 /** The page for what a route rendered: itself when it is one (alone in a
  * list included), else a page around it; told about native pops (`pop`). */
-function pageFor(rendered: JSX.Element, pop: () => void): JSX.Element {
+function pageFor(rendered: JSX.Element, pop: () => void, entry: Entry): JSX.Element {
   let page: ViewNode | undefined = undefined;
   if (rendered instanceof ViewNode && rendered.tag === "screen") {
     page = rendered;
@@ -469,10 +482,29 @@ function pageFor(rendered: JSX.Element, pop: () => void): JSX.Element {
   const node = page === undefined ? screen({ children: rendered }) : page;
   const id = node.id;
   popped.set(id, pop);
+  entry.animation = animations.get(id) ?? null;
   onCleanup((): void => {
     popped.delete(id);
   });
   return node;
+}
+
+/** Sends page `node` its `animation`, by a computation a pop brings up to
+ * date before the page goes ([`Pages.keep`]). */
+function followAnimation(node: ViewNode, props: any): void {
+  let last: any = undefined;
+  const send = computation((): void => {
+    const value: any = props.animation;
+    if (value === last) return;
+    last = value;
+    prop(node, "animation", value);
+  }, false);
+  runNew(send);
+  const id = node.id;
+  animations.set(id, send);
+  onCleanup((): void => {
+    animations.delete(id);
+  });
 }
 
 /** One page of a `<NavStack>`: its `header` (desktops, the web) and the
@@ -490,10 +522,12 @@ function screen(props: NavPageProps): ViewNode {
     "headerLeft",
     "headerRight",
     "headerTitle",
+    "animation",
     "onDismiss",
     "onBackPress",
     "onInsets",
   ]);
+  followAnimation(node, props);
   const insets = new Insets();
   insets.listen(node);
   // A native pop tells the stack, then the app.

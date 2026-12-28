@@ -8,7 +8,7 @@
 // starts a load; the effect's cleanup aborts the load and marks it as no
 // longer counting, so a load superseded or orphaned changes nothing when it
 // ends. The load's `signal` is an `AbortController`'s (`nsh:globals`).
-import { batch, Cell, computation, derive, lookup, memo, notify, onCleanup, provide, renderEffect, run as runComputation, settle, track, untracked, write } from "nsh-reactive";
+import { batch, Cell, computation, derive, lookup, memo, notify, onCleanup, provide, renderEffect, runNew as runComputation, settle, track, untracked, write } from "nsh-reactive";
 import type { Resource, ResourceInfo, ResourceState } from "nsh:decl.d.ts";
 import type { JSX } from "nsh:types";
 
@@ -28,6 +28,8 @@ class Loader<T> {
   state: Cell<ResourceState>;
   trigger: Cell<number> = new Cell<number>(0, null, false);
   refetching: boolean = false;
+  /** Whether the latest load is still to end. */
+  loads: boolean = false;
   /** The boundary the first load holds, until it ends. */
   held: Cell<number> | null = null;
 
@@ -58,13 +60,25 @@ class Loader<T> {
   info(): { info: ResourceInfo; current: () => boolean } {
     const abort = new AbortController();
     let live = true;
+    this.loads = true;
     onCleanup((): void => {
       live = false;
-      abort.abort(new Error("superseded"));
+      // (One that has ended is not aborted.)
+      if (this.loads) abort.abort(new Error("superseded"));
     });
     const info: ResourceInfo = { signal: abort.signal, refetching: this.refetching };
     this.refetching = false;
     return { info: info, current: (): boolean => live };
+  }
+
+  /** A load failed with `e`. */
+  fail(e: unknown): void {
+    this.loads = false;
+    batch((): void => {
+      write(this.error, e);
+      write(this.state, "errored");
+      this.release();
+    });
   }
 
   /** Follows a load's result: settles only while it still counts. */
@@ -76,6 +90,7 @@ class Loader<T> {
       Promise.resolve<unknown>(result as unknown).then(
         (v: unknown): void => {
           if (!current()) return;
+          this.loads = false;
           batch((): void => {
             write(this.value, v as T);
             write(this.error, undefined);
@@ -84,15 +99,11 @@ class Loader<T> {
           });
         },
         (e: unknown): void => {
-          if (!current()) return;
-          batch((): void => {
-            write(this.error, e);
-            write(this.state, "errored");
-            this.release();
-          });
+          if (current()) this.fail(e);
         },
       );
     } else {
+      this.loads = false;
       write(this.value, result as T);
       write(this.error, undefined);
       write(this.state, "ready");
@@ -151,35 +162,52 @@ export function resource(a: any, b?: any, c?: any): any {
       return;
     }
     const run = loader.info();
-    loader.follow(
-      untracked((): unknown => fetcher(s, run.info)),
-      run.current,
-    );
+    let result: unknown;
+    try {
+      result = untracked((): unknown => fetcher(s, run.info));
+    } catch (e) {
+      loader.fail(e);
+      return;
+    }
+    loader.follow(result, run.current);
   });
   return loader.face();
+}
+
+/** `info` for a function taking an `A`: `undefined` for one that takes the
+ * value before, which is none yet. */
+function infoAs<A>(info: any): A | undefined {
+  try {
+    return info as A;
+  } catch {
+    return undefined;
+  }
 }
 
 /** `computed(fn, options)`: a resource when `fn` returns a promise, else a
  * memo (`equals` / `always` from the options). ts-lite cannot tell an
  * `async` function at run time, so `fn`'s first run decides: it is given
- * the load's info, which a sync `fn` gets as `previous` instead of
- * `undefined` (temporary, docs/nsh-integration.md). What `fn` reads (an
- * async one: before its first `await`) is tracked either way. */
-export function computedOrResource<T>(
-  fn: (arg: any) => T | Promise<T>,
+ * the load's info where it takes one (`A`). What `fn` reads (an async one:
+ * before its first `await`) is tracked either way. (`T` is what `fn`
+ * returns, a promise or not: most are memos, which make no loader and
+ * convert nothing.) */
+export function computedOrResource<T, A>(
+  fn: (arg: A) => T,
   options: any,
   equals: ((a: T, b: T) => boolean) | null,
   always: boolean,
 ): any {
   const has = options !== undefined && options !== null && options.initialValue !== undefined;
-  const loader = new Loader<unknown>(has ? options.initialValue : undefined, has);
+  const newLoader = (): Loader<unknown> => new Loader<unknown>(has ? options.initialValue : undefined, has);
+  let loader: Loader<unknown> | null = null;
   const cell = new Cell<T | undefined>(undefined, null, always);
-  // 0: not run yet; 1: a memo; 2: a resource.
-  let mode = 0;
+  const takes = fn.length > 0;
+  const nothing = undefined as any as A;
+  let ran = false;
+  let memo = false;
   const c = derive(cell, (): void => {
-    track(loader.trigger);
-    if (mode === 1) {
-      const next = fn(cell.value) as T;
+    if (memo) {
+      const next = fn(takes ? (cell.value as any as A) : nothing);
       const prev = cell.value as T;
       const changed = always || (equals !== null ? !equals(prev, next) : prev !== next);
       if (changed) {
@@ -188,26 +216,35 @@ export function computedOrResource<T>(
       }
       return;
     }
-    const run = loader.info();
-    const result = fn(run.info);
-    if (mode === 0 && !(result instanceof Promise)) {
-      mode = 1;
-      cell.value = result as T;
+    let l = loader;
+    if (l === null && takes) l = newLoader();
+    const before = l === null ? null : l.info();
+    const value = fn(before === null ? nothing : (infoAs<A>(before.info) as A));
+    const result: unknown = value;
+    if (!ran && !(result instanceof Promise)) {
+      ran = true;
+      memo = true;
+      if (l !== null) l.loads = false;
+      cell.value = value;
       return;
     }
-    mode = 2;
-    loader.follow(result, run.current);
+    ran = true;
+    if (l === null) l = newLoader();
+    loader = l;
+    track(l.trigger);
+    l.follow(result, (before === null ? l.info() : before).current);
   });
   runComputation(c);
-  if (mode === 1) {
+  const made = loader as Loader<unknown> | null;
+  if (made === null) {
     return (): T => {
       settle(c);
       track(cell);
       return cell.value as T;
     };
   }
-  loader.hold();
-  return loader.face();
+  made.hold();
+  return made.face();
 }
 
 /** `linkedSignal(fn)`: a signal set to `fn()` again whenever what it reads

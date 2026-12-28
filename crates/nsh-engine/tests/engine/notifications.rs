@@ -16,7 +16,7 @@ const APP: &str = r#"
 import { mount, Notifications, signal, Text } from "nsh";
 function App() {
   const said = signal("");
-  const say = (s) => said.set(`${said()} ${s}`);
+  const say = (s: string) => said.set(`${said()} ${s}`);
   Notifications.on("press", ({ id }) => say(`pressed:${id}`));
   (async () => {
     await Notifications.setBadge(4);
@@ -39,7 +39,7 @@ const DENIED: &str = r#"
 import { mount, Notifications, signal, Text } from "nsh";
 function App() {
   const said = signal("");
-  const say = (e) => said.set(`${said()} ${e.code}/${e.permission}`);
+  const say = (e: any) => said.set(`${said()} ${e.code}/${e.permission}`);
   try {
     Notifications.on("press", () => {});
   } catch (e) {
@@ -61,7 +61,7 @@ fn bundle(app: &str, name: &str) -> Bundle {
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
     let ui_sets = [nsh_base::registry()];
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -76,7 +76,7 @@ fn bundle(app: &str, name: &str) -> Bundle {
     )
     .unwrap();
     // SAFETY: compiled just now by this runtime.
-    unsafe { Bundle::bytecode(bytecode) }
+    unsafe { crate::vm::bytecode(bytecode) }
 }
 
 /// Plays a platform that shows notifications until a text contains `end`,

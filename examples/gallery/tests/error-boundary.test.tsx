@@ -7,7 +7,8 @@ test("a failing binding shows the fallback, and reset renders the view again", a
   const app = await open("./fixtures/error-boundary.tsx");
   await app.waitFor("Hello, ADA");
   await app.press("Forget name");
-  await app.waitFor("Failed: cannot read property 'toUpperCase' of undefined");
+  // (The message is the engine's own.)
+  await app.waitFor("text:/^Failed: cannot read propert.*toUpperCase/i");
   expect(app.texts()).toContain("Header");
   expect(app.texts()).not.toContain("Throw");
   await app.press("Try again");

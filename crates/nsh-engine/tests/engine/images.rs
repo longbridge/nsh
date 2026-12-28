@@ -11,7 +11,7 @@ use nsh_core::{
     ApproxTextEngine, Command, EventKind, EventPayload, MountBatch, MountItem, NodeId,
     PayloadValue, ROOT_ID,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
+use nsh_engine::{Engine, EngineConfig, Environment};
 
 use crate::ChannelSink;
 
@@ -43,7 +43,7 @@ fn start_with(
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -65,7 +65,9 @@ fn start_with(
         },
         ui_sets,
         // SAFETY: compiled just now by this runtime.
-        ..EngineConfig::new(nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }))
+        ..EngineConfig::new(nsh_engine::App::Js(unsafe {
+            crate::vm::bytecode(bytecode)
+        }))
     };
     (
         Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),

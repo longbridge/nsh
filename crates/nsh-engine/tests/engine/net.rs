@@ -11,7 +11,7 @@ use std::{
 
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, Size};
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
+use nsh_engine::{Engine, EngineConfig, Environment};
 
 use crate::{ChannelSink, rust_classes::shown};
 
@@ -32,14 +32,14 @@ fn start(body: &str, capabilities: &str) -> (Engine, Receiver<MountBatch>) {
             r#"import {{ mount, signal, Text }} from "nsh";
 import net, {{ connect }} from "net";
 const shown = signal("waiting");
-const report = (text) => shown.set(`done ${{text}}`);
+const report = (text: string) => shown.set(`done ${{text}}`);
 {body}
 mount(() => <Text>{{shown()}}</Text>);
 "#
         ),
     )
     .unwrap();
-    let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundled = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -48,7 +48,7 @@ mount(() => <Text>{{shown()}}</Text>);
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let bundle = Bundle::source(bundled.code)
+    let bundle = crate::vm::source(bundled.code)
         .with_capabilities_json(Some(capabilities))
         .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -111,7 +111,7 @@ fn a_socket_round_trips_bytes_and_rejects_past_its_limits() {
   const socket = await net.connect({{ host: "127.0.0.1", port: {port} }});
   if (net.connect !== connect) throw Error("default and named exports differ");
   if (await socket.read(0) !== null) throw Error("a zero read is null");
-  const refused = (p) => p.then(() => "done", (e) => `${{e.constructor.name}}:${{e.code}}`);
+  const refused = (p: Promise<any>) => p.then(() => "done", (e) => `${{e.constructor.name}}:${{e.code}}`);
   if (await refused(socket.read(1048577)) !== "RangeError:ERR_OUT_OF_RANGE") throw Error("the read limit rejects");
   if (await refused(socket.write("x".repeat(1048577))) !== "RangeError:ERR_OUT_OF_RANGE") throw Error("the write limit rejects");
   await socket.write("ping");
@@ -223,8 +223,9 @@ fn dropping_the_engine_closes_its_sockets() {
     });
     let (engine, rx) = start(
         &format!(
-            r#"connect({{ host: "127.0.0.1", port: {port} }}).then((s) => {{
-  globalThis.socket = s;
+            r#"const held: unknown[] = [];
+connect({{ host: "127.0.0.1", port: {port} }}).then((s) => {{
+  held.push(s);
   s.read().catch(() => {{}});
   report("connected");
 }}, (e) => report(String(e)));"#

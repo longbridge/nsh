@@ -190,8 +190,8 @@ pub(crate) fn root() -> PathBuf {
 
 /// Builds `libnsh.so` for `abis` (unless `dex_only`, for an app that
 /// builds its own library) and `classes.dex` into
-/// `target/android/<profile>[-dev]`, returning that directory. With
-/// `runtime`, `libnsh.so` is that crate's library, and the directory is in
+/// `target/android/<profile>[-dev][-tsl]` (`tsl`: with ts-lite in place of
+/// QuickJS), returning that directory. With `runtime`, `libnsh.so` is that crate's library, and the directory is in
 /// its target directory: `nsh/android/<profile>[-dev]`.
 ///
 /// Release libraries go into `lib/<abi>` without their symbol tables and
@@ -203,6 +203,7 @@ pub(crate) fn root() -> PathBuf {
 pub(crate) fn build(
     release: bool,
     dev: bool,
+    tsl: bool,
     abis: &[String],
     dex_only: bool,
     runtime: Option<&RuntimeCrate>,
@@ -210,11 +211,14 @@ pub(crate) fn build(
     let sdk = Sdk::find()?;
     let android_jar = sdk.android_jar()?;
     let profile = if release { "release" } else { "debug" };
-    let variant = if dev {
+    let mut variant = if dev {
         format!("{profile}-dev")
     } else {
         profile.to_owned()
     };
+    if tsl {
+        variant.push_str("-tsl");
+    }
     let out = match runtime {
         Some(runtime) => runtime.target_dir.join("nsh/android").join(variant),
         // The checkout's `target/`, wherever Cargo builds: a checkout's `nsh`
@@ -224,7 +228,7 @@ pub(crate) fn build(
     if !dex_only {
         for abi in abis {
             let triple = triple(abi)?;
-            let so = cargo_lib(&sdk, triple, abi, release, dev, runtime)?;
+            let so = cargo_lib(&sdk, triple, abi, release, dev, tsl, runtime)?;
             check_elf(&sdk, &so)?;
             check_exports(&sdk, &so, runtime.is_some())?;
             let dest = out.join("lib").join(abi);
@@ -522,6 +526,7 @@ fn cargo_lib(
     abi: &str,
     release: bool,
     dev: bool,
+    tsl: bool,
     runtime: Option<&RuntimeCrate>,
 ) -> anyhow::Result<PathBuf> {
     let profile = if release { "release" } else { "debug" };
@@ -535,7 +540,8 @@ fn cargo_lib(
             cmd.arg("--release");
         }
         if dev {
-            cmd.arg("--features").arg(runtime.features(&["dev"]));
+            cmd.arg("--features")
+                .arg(runtime.features(&["js", "zlib", "crypto", "dev"]));
         }
         cmd.arg("--");
         for arg in LINK_ARGS {
@@ -553,9 +559,12 @@ fn cargo_lib(
     if release {
         cmd.arg("--release");
     }
-    if dev {
-        cmd.args(["--features", "dev"]);
-    }
+    match (tsl, dev) {
+        (true, true) => cmd.args(["--no-default-features", "--features", "tsl,dev"]),
+        (true, false) => cmd.args(["--no-default-features", "--features", "tsl,parts"]),
+        (false, true) => cmd.args(["--features", "dev"]),
+        (false, false) => &mut cmd,
+    };
     term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;
     Ok(crate::cargo::target_dir()?
         .join(triple)
@@ -722,7 +731,7 @@ pub(crate) fn embed(options: EmbedOptions) -> anyhow::Result<PathBuf> {
         &[(false, "nsh.aar"), (true, "nsh-dev.aar")]
     };
     for &(dev, name) in variants {
-        let built = build(true, dev, &abis, false, runtime.as_ref())?;
+        let built = build(true, dev, false, &abis, false, runtime.as_ref())?;
         let aar = out.join(name);
         make_aar(&built, &abis, dev, &aar)?;
         term::done(format!(

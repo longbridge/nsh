@@ -486,9 +486,9 @@ impl ComponentSpec {
     /// itself. Its own prop or event of a host prop's name is the one apps
     /// get (`DataTable`'s `onContextMenu` reports a row and column).
     pub fn host_props(&self) -> impl Iterator<Item = &'static str> + '_ {
-        HOST_PROPS.iter().copied().filter(|&name| {
-            !self.props.iter().any(|p| p.name == name)
-                && !self.events.iter().any(|e| handler_name(e.name) == name)
+        let handlers: Vec<_> = self.events.iter().map(|e| handler_name(e.name)).collect();
+        HOST_PROPS.iter().copied().filter(move |&name| {
+            !self.props.iter().any(|p| p.name == name) && !handlers.iter().any(|h| *h == name)
         })
     }
 
@@ -2016,10 +2016,11 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
         };
         // A component with methods: its ref is an object of them. Host
         // props it declares itself are its own.
+        let own: Vec<_> = spec.host_props().collect();
         let mut hidden: Vec<&str> = HOST_PROPS
             .iter()
             .copied()
-            .filter(|&h| !spec.host_props().any(|p| p == h))
+            .filter(|&h| !own.contains(&h))
             .collect();
         if !spec.methods.is_empty() {
             hidden.insert(0, "ref");

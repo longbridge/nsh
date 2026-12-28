@@ -24,7 +24,7 @@ mount(() => (
       <Button onPress={() => {}}><Text>Forward</Text></Button>
     </Toolbar>
     <ToggleGroup>
-      <Toggle pressed={bold()} onPressedChange={(on) => bold.set(on)}><Text>B</Text></Toggle>
+      <Toggle pressed={bold()} onChange={(e) => bold.set(e.pressed)}><Text>B</Text></Toggle>
       <Toggle><Text>I</Text></Toggle>
     </ToggleGroup>
     <Tabs>

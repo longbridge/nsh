@@ -11,7 +11,7 @@ use std::{
 
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, Size, element::Registry, prelude::*};
-use nsh_engine::{Bundle, Engine, EngineConfig, EngineContext, Environment};
+use nsh_engine::{Engine, EngineConfig, EngineContext, Environment};
 use tokio::sync::watch;
 
 use crate::{ChannelSink, rust_classes::shown};
@@ -141,7 +141,7 @@ fn start_configured(
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -153,7 +153,7 @@ fn start_configured(
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }),
+        app: nsh_engine::App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -344,9 +344,10 @@ fn directory_paths() -> String {
 fn native_modules_can_read_their_engines_directories_at_startup_and_in_tasks() {
     let app = r#"import { mount, signal, Text, nativeModule } from "nsh";
 import process from "process";
-const { Directories } = nativeModule("host/dirs");
+interface Dirs { now(): string; later(): Promise<string> }
+const { Directories } = nativeModule<{ Directories: Dirs }>("host/dirs");
 const initial = Directories.now();
-const later = signal(null);
+const later = signal<string | null>(null);
 Directories.later().then((value) => later.set(value));
 mount(() => <Text>{later() === null ? "waiting" : `done ${process.dataDir} ${initial} ${later()}`}</Text>);
 "#;

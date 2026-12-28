@@ -1,6 +1,8 @@
 //! nsh's examples on ts-lite, as they are: they compile, render and answer
 //! events.
 
+mod common;
+
 use nsh_core::{EventKind, EventPayload, KeyEvent, Op};
 
 fn start(example: &str) -> nsh_tsl::App {
@@ -115,14 +117,7 @@ fn base_components_render_and_answer() {
     );
     assert!(texts(&ops).iter().any(|t| t == "0"), "{ops:#?}");
     for _ in 0..3 {
-        app.dispatch_event(
-            button,
-            EventKind::NativeEvent,
-            &EventPayload::Native {
-                name: "press".into(),
-                data: serde_json::Value::Null,
-            },
-        );
+        common::component_event(&mut app, button, "press");
     }
     let mut ops = Vec::new();
     app.take_ops(&mut ops);
@@ -279,14 +274,7 @@ fn navigation_pushes_pops_and_closes() {
     // (Buttons: a `<View onPress>`'s handler takes a `PressEvent`, which
     // ts-lite cannot call by reflection yet.)
     let press = |app: &mut nsh_tsl::App, button: u32| {
-        app.dispatch_event(
-            button,
-            EventKind::NativeEvent,
-            &EventPayload::Native {
-                name: "press".into(),
-                data: serde_json::Value::Null,
-            },
-        );
+        common::component_event(app, button, "press");
     };
     let push = path[2];
     press(&mut app, push);
@@ -364,6 +352,19 @@ fn survey() {
         .unwrap();
 }
 
+/// The UI sets of an example (`counter/App.tsx`): `nsh/base` and its own
+/// crate's.
+fn ui_sets(example: &str) -> Vec<nsh_core::element::Registry> {
+    let mut sets = vec![nsh_base::registry()];
+    match example.split('/').next() {
+        Some("rust-exports") => sets.push(rust_exports_native::registry()),
+        Some("post-editor") => sets.push(post_editor_native::registry()),
+        Some("extra") => sets.push(nsh_extra::registry()),
+        _ => {}
+    }
+    sets
+}
+
 fn survey_examples() {
     let root = format!("{}/../../examples", env!("CARGO_MANIFEST_DIR"));
     let mut entries: Vec<_> = std::fs::read_dir(&root)
@@ -376,8 +377,9 @@ fn survey_examples() {
     let mut started = 0;
     for path in &entries {
         let path = path.to_string_lossy().replace('\\', "/");
+        let sets = ui_sets(path.rsplit_once("/examples/").unwrap().1);
         let source = std::fs::read_to_string(&path).unwrap();
-        match nsh_tsl::App::start_with(&path, &source, &[nsh_base::registry()], &desktop()) {
+        match nsh_tsl::App::start_with(&path, &source, &sets, &desktop()) {
             Ok(_) => {
                 started += 1;
                 println!("ok    {path}");
@@ -512,16 +514,7 @@ fn one() {
             let path = format!("{}/../../examples/{example}", env!("CARGO_MANIFEST_DIR"))
                 .replace('\\', "/");
             let source = std::fs::read_to_string(&path).unwrap();
-            let mut sets = vec![nsh_base::registry()];
-            if example.starts_with("rust-exports/") {
-                sets.push(rust_exports_native::registry());
-            }
-            if example.starts_with("post-editor/") {
-                sets.push(post_editor_native::registry());
-            }
-            if example.starts_with("extra/") {
-                sets.push(nsh_extra::registry());
-            }
+            let sets = ui_sets(&example);
             // `NSH_CACHE_DIR`: the compiled app is kept there, as an engine
             // keeps it.
             let mut dirs = nsh_core::element::AppDirs::default();

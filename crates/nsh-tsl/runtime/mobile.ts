@@ -1,6 +1,7 @@
 // `nsh/mobile`'s hand-written exports (nsh-js's `platform_modules.rs`):
 // `InputAccessoryView` (the `inputaccessory` host element on iOS, nothing
 // elsewhere) and `isAvailable`. The generated `nsh/mobile` re-exports them.
+import { tabBarShown } from "native:nsh";
 import { element, insert, spread } from "nsh:rt";
 import { platform } from "nsh:impl";
 import type { JSX, StyleProp, ViewStyle } from "nsh:types";
@@ -25,6 +26,16 @@ export function InputAccessoryView(props: InputAccessoryViewProps): JSX.Element 
   return node;
 }
 
-/** True on iOS and Android (where the system tab bar shows; ts-lite's
- * platform facts do not say whether a platform built outside NSH has one). */
-export const isAvailable: boolean = platform.os === "ios" || platform.os === "android";
+/** A tab's icon, a value `TabBar.setItems` and `TabBarController.items`
+ * take: a platform symbol by name, an SVG document, or both (the symbol
+ * where the platform has symbols). It is not an element of the tree. */
+export function Icon(props: { symbol: string; svg?: string } | { svg: string; symbol?: string }): JSX.Element {
+  const icon: any = {};
+  if (props.svg !== undefined) icon.svg = props.svg;
+  if (props.symbol !== undefined) icon.symbol = props.symbol;
+  return icon;
+}
+
+/** True on iOS (and Mac Catalyst) and Android, unless a platform built
+ * outside NSH shows no system tab bar there. */
+export const isAvailable: boolean = tabBarShown();

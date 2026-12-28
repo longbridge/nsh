@@ -4,7 +4,7 @@
 use std::{sync::mpsc, time::Duration};
 
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, ViewKind, geometry::px};
-use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
+use nsh_engine::{Engine, EngineConfig, MountSink};
 
 /// Sends batches to the test, and answers a request for a display frame
 /// at once, as a display would at its next refresh.
@@ -100,7 +100,7 @@ fn config(app: &str) -> (EngineConfig, std::path::PathBuf) {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -111,7 +111,7 @@ fn config(app: &str) -> (EngineConfig, std::path::PathBuf) {
     let bytecode = nsh_js::compile_bytecode(&bundle.code, false).unwrap();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }),
+        app: nsh_engine::App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(320.0), px(500.0)),
         trace: false,
         content_culling: false,
@@ -516,6 +516,17 @@ impl Paced {
         panic!("the list never settled");
     }
 
+    /// Settles, and until what `seen` reads is `expected` (at most 5 s):
+    /// ts-lite lets removed views go when it collects them, a moment later.
+    fn settle_until<T: PartialEq>(&mut self, expected: &T, seen: impl Fn(&Self) -> T) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        self.settle(|_, _| {});
+        while seen(self) != *expected && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            self.settle(|_, _| {});
+        }
+    }
+
     fn scroll_to(&self, y: f32) {
         self.engine.control().scroll(
             self.list.expect("a list"),
@@ -616,7 +627,7 @@ mount(App);
             nsh_core::EventKind::Press,
             nsh_core::EventPayload::None,
         );
-        paced.settle(|_, _| {});
+        paced.settle_until(&expected.iter().map(|s| (*s).to_owned()).collect(), shown);
         assert_eq!(shown(&paced), expected);
     }
     assert_eq!(paced.errors(), Vec::<String>::new());
@@ -659,7 +670,7 @@ mount(App);
             nsh_core::EventKind::Press,
             nsh_core::EventPayload::None,
         );
-        paced.settle(|_, _| {});
+        paced.settle_until(&expected, separators);
         assert_eq!(separators(&paced), expected);
     }
     assert_eq!(paced.errors(), Vec::<String>::new());

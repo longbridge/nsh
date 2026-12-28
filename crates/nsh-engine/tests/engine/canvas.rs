@@ -8,7 +8,7 @@ use nsh_core::{
     canvas::{CanvasOp, Drawing, LineCap, Num, PathOp},
     geometry::px,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig};
+use nsh_engine::{Engine, EngineConfig};
 
 use crate::ChannelSink;
 
@@ -54,7 +54,7 @@ pub(crate) fn start(app: &str) -> (Engine, crossbeam_channel::Receiver<MountBatc
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -65,7 +65,7 @@ pub(crate) fn start(app: &str) -> (Engine, crossbeam_channel::Receiver<MountBatc
     let bytecode =
         nsh_js::compile_bytecode_with(&bundle.code, false, &[nsh_base::registry().into()]).unwrap();
     // SAFETY: compiled just now by this runtime.
-    let app = unsafe { Bundle::bytecode(bytecode) };
+    let app = unsafe { crate::vm::bytecode(bytecode) };
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         app: nsh_engine::App::Js(app),
@@ -176,7 +176,7 @@ const DRAW: &str = r##"(cx, size) => {
   cx.textBaseline = "middle";
   cx.globalAlpha = 0.25;
   cx.globalCompositeOperation = "multiply";
-  cx.fillText(42, 5, 6);
+  cx.fillText("42", 5, 6);
   cx.strokeText("hi", 7, 8, 100);
   log.push(cx.font, cx.measureText("abc").width);
   cx.restore();

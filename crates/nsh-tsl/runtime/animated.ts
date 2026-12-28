@@ -4,15 +4,17 @@
 // motions (`createMotion`, `motions`), `Easing` and `LayoutAnimation`.
 //
 // Everything runs in the core's animation graph; this module only
-// describes it. Operations cross as JSON arrays (`[ANIMATION_*, node, ...]`,
-// the codes of nsh-js's `nsh/animated`), decoded by the host
+// describes it. Operations cross as arrays (`[ANIMATION_*, node, ...]`, the
+// codes of nsh-js's `nsh/animated`), read and decoded by the host
 // (`native:nsh-animated`, src/animation.rs) with the core's decoders. A node
 // crosses as its fields, `{ "__av": id }`, which is how the props and
 // styles it is bound to name it. The promise of a started animation (or a
 // value read) settles when the core reports its end (`setFinishedListener`).
 //
-// Temporary (docs/nsh-integration.md): ts-lite has no finalizers, so nodes
-// and composites are never released.
+// Nodes and composites hold a `HeldValue`: the core releases theirs once
+// they are collected. A derived node keeps the nodes it reads, a composite
+// the values it animates, a view those bound to it (`prop`, runtime/dom.ts).
+import { HeldValue } from "native:nsh";
 import {
   configureLayout,
   derive,
@@ -55,6 +57,7 @@ import type {
   StepPosition,
   TimingConfig,
 } from "nsh:decl.d.ts";
+import { presets } from "nsh:motions";
 
 // The codes of the operations (`nsh_core::js::protocol`'s `ANIMATION_*`).
 const VALUE = 0;
@@ -85,10 +88,44 @@ export type Easing =
   | EasingSteps;
 
 /** The core's tables: the curves of `Easing`, the layout animations'
- * presets and names, the motion presets and a motion's channels. */
-const tables: any = JSON.parse(tablesJson());
+ * presets and names, the motion presets and a motion's channels. (Read when
+ * something needs them: many apps use none.) */
+let tablesRead: any = null;
+function tables(): any {
+  if (tablesRead === null) tablesRead = JSON.parse(tablesJson());
+  return tablesRead;
+}
 
-/** `JSON.stringify` of an operation (or a config). */
+/** What an animation may hold of arrays, those in it counted together (as
+ * nsh-js reads them): one shared many times over is as many. */
+const MAX_ITEMS = 1 << 20;
+/** How deep a value may be nested. */
+const MAX_NESTING = 256;
+
+/** Counts the items of the arrays in `v`, which may have `left`: those left
+ * then. */
+function counted(v: any, left: number, depth: number): number {
+  if (typeof v !== "object" || v === null || v instanceof AnimatedNode) return left;
+  if (depth > MAX_NESTING) throw new TypeError("nsh: an animation is nested too deeply");
+  let rest = left;
+  if (Array.isArray(v)) {
+    const n: number = v.length;
+    rest -= n;
+    if (rest < 0) throw new RangeError(`nsh: arrays of more than ${MAX_ITEMS} items in all cannot be read (one says it has ${n})`);
+    for (let i = 0; i < n; i++) rest = counted(v[i], rest, depth + 1);
+    return rest;
+  }
+  for (const k in v) rest = counted(v[k], rest, depth + 1);
+  return rest;
+}
+
+/** [`json`] of what the app gave. */
+function givenJson(v: any): string {
+  counted(v, MAX_ITEMS, 0);
+  return json(v);
+}
+
+/** `JSON.stringify` of a config. */
 function json(v: unknown): string {
   const s: any = JSON.stringify(v);
   return typeof s === "string" ? s : "null";
@@ -112,18 +149,28 @@ function newAnimation(): number {
   return id;
 }
 
-/** The id the next node object takes instead of a new one (a derived
- * node the host made, or found made by the same operation). */
-let givenId = 0;
+/** What the next node object takes instead of a new id: a derived node the
+ * host made (or found made by the same operation), or one Rust made. */
+let given: { id: number; held: HeldValue } | null = null;
 
 /** A node of the native animation graph: evaluated on the UI thread. */
 export class AnimatedNode {
   /** Its id in the graph: what props, styles and operations name it by. */
   readonly __av: number;
+  // (Private: a node crosses to Rust, and to JSON, as its id alone.)
+  /** Releases the core's node with the last object of it. */
+  readonly #held: HeldValue;
+  /** The nodes it reads, which live as long as it does. */
+  readonly #inputs: AnimatedNode[] | undefined;
+  /** The `diffClamp`s made of it. */
+  #clamps: { min: number | AnimatedNode; max: number | AnimatedNode; snap: boolean; node: AnimatedNode }[] | null = null;
 
   constructor(inputs?: AnimatedNode[]) {
-    this.__av = givenId !== 0 ? givenId : newNode();
-    givenId = 0;
+    const from = given;
+    given = null;
+    this.__av = from !== null ? from.id : newNode();
+    this.#held = from !== null ? from.held : new HeldValue("node", this.__av);
+    this.#inputs = inputs;
   }
 
   /** Maps this node through piecewise ranges: numbers, colors or angles
@@ -141,14 +188,25 @@ export class AnimatedNode {
     const left: Extrapolation = config.extrapolateLeft === undefined ? both : config.extrapolateLeft;
     const right: Extrapolation = config.extrapolateRight === undefined ? both : config.extrapolateRight;
     const easing: Easing = config.easing === undefined ? "linear" : config.easing;
-    return derived([INTERPOLATE, 0, this.__av, config.inputRange, config.outputRange, left, right, easing]);
+    return derived([INTERPOLATE, 0, this.__av, config.inputRange, config.outputRange, left, right, easing], [this]);
   }
 
   /** Follows this node's changes, kept within `min..max`; `snap` settles
    * at the nearer bound when the scroll view it follows comes to rest. */
   diffClamp(min: number | AnimatedNode, max: number | AnimatedNode, options?: { snap?: boolean }): AnimatedNode {
     const snap = options !== undefined && options.snap === true;
-    return derived([DIFF_CLAMP, 0, this.__av, min, max, snap]);
+    // (Made once: a node of its own would start where it is asked for.)
+    const clamps = this.#clamps ?? [];
+    for (const c of clamps) {
+      if (c.min === min && c.max === max && c.snap === snap) return c.node;
+    }
+    const inputs: AnimatedNode[] = [this];
+    if (min instanceof AnimatedNode) inputs.push(min);
+    if (max instanceof AnimatedNode) inputs.push(max);
+    const node = derived([DIFF_CLAMP, 0, this.__av, min, max, snap], inputs);
+    clamps.push({ min, max, snap, node });
+    this.#clamps = clamps;
+    return node;
   }
 
   add(b: AnimatedNode | number): AnimatedNode {
@@ -169,17 +227,18 @@ export class AnimatedNode {
   }
 }
 
-/** The node derived by operation `op` (its node, index 1, filled in): the
- * one the host made, or found made by the same operation. */
-function derived(op: unknown[]): AnimatedNode {
+/** The node derived by operation `op` (its node, index 1, filled in) from
+ * `inputs`: the one the host made, or found made by the same operation. */
+function derived(op: unknown[], inputs: AnimatedNode[]): AnimatedNode {
   op[1] = newNode();
-  givenId = derive(json(op));
-  return new AnimatedNode();
+  const id = derive(op);
+  given = { id: id, held: new HeldValue("node", id) };
+  return new AnimatedNode(inputs);
 }
 
 /** `a op b`: a node of two operands (nodes or numbers). */
 function math(op: string, a: AnimatedNode, b: AnimatedNode | number): AnimatedNode {
-  return derived([MATH, 0, op, a, b]);
+  return derived([MATH, 0, op, a, b], b instanceof AnimatedNode ? [a, b] : [a]);
 }
 
 /** What a started animation or a value read settles. */
@@ -188,12 +247,14 @@ class End {
   /** A read resolves with the value, an animation with `{ finished }`. */
   read: boolean;
   callback: ((result: { finished: boolean }) => void) | undefined;
-  composite: CompositeImpl | undefined;
+  /** The composite it is a run of. Not kept by it: a run must not keep the
+   * values it animates (an endless loop would outlive its component). */
+  composite: WeakRef<CompositeImpl> | undefined;
   constructor(
     resolve: (v: any) => void,
     read: boolean,
     callback: ((result: { finished: boolean }) => void) | undefined,
-    composite: CompositeImpl | undefined,
+    composite: WeakRef<CompositeImpl> | undefined,
   ) {
     this.resolve = resolve;
     this.read = read;
@@ -211,7 +272,7 @@ function wait<T>(
   start: (id: number) => void,
   read: boolean,
   callback?: (result: { finished: boolean }) => void,
-  composite?: CompositeImpl,
+  composite?: WeakRef<CompositeImpl>,
 ): Promise<T> {
   const id = newAnimation();
   let resolve: (v: any) => void = (v: any): void => {};
@@ -241,7 +302,7 @@ setFinishedListener((list: string): void => {
     const end = pending.get(id);
     if (end === undefined) continue;
     pending.delete(id);
-    const c = end.composite;
+    const c = end.composite?.deref();
     if (c !== undefined && c.running === id) c.running = 0;
     try {
       const callback = end.callback;
@@ -263,20 +324,28 @@ function driverSpec(kind: string, to: number | undefined, config: unknown): unkn
 /** A settable, animatable animated value. */
 export class AnimatedValue extends AnimatedNode {
   constructor(value: number) {
+    const made = given !== null;
     super();
-    send(json([VALUE, this.__av, Number(value)]));
+    if (!made) send([VALUE, this.__av, Number(value)]);
+  }
+
+  /** The value of node `id`, which Rust made: `held` is what Rust keeps
+   * with it. */
+  static wrap(id: number, held: HeldValue): AnimatedValue {
+    given = { id: id, held: held };
+    return new AnimatedValue(0);
   }
 
   /** Jumps to `value`, stopping any animation. */
   set(value: number): void {
-    send(json([SET, this.__av, value]));
+    send([SET, this.__av, value]);
   }
 
   /** Stops the running animation where it is; resolves with `{ value }`,
    * the value there. */
   stop(): Promise<{ value: number }> {
     try {
-      send(json([STOP, this.__av]));
+      send([STOP, this.__av]);
     } catch (e) {
       return Promise.reject(e);
     }
@@ -287,22 +356,22 @@ export class AnimatedValue extends AnimatedNode {
    * thread): settles within a frame. */
   getValue(): Promise<number> {
     const node = this.__av;
-    return wait<number>((id: number): void => send(json([READ, node, id])), true);
+    return wait<number>((id: number): void => send([READ, node, id]), true);
   }
 
   /** An offset added to the value: bindings see value + offset. */
   setOffset(offset: number): void {
-    send(json([SET_OFFSET, this.__av, offset]));
+    send([SET_OFFSET, this.__av, offset]);
   }
 
   /** Adds the offset to the value and makes it 0. */
   flattenOffset(): void {
-    send(json([FLATTEN_OFFSET, this.__av]));
+    send([FLATTEN_OFFSET, this.__av]);
   }
 
   /** Moves the value into the offset and makes the value 0. */
   extractOffset(): void {
-    send(json([EXTRACT_OFFSET, this.__av]));
+    send([EXTRACT_OFFSET, this.__av]);
   }
 
   /** Animates to `to` over `duration` ms. Resolves with `{ finished }`. */
@@ -322,12 +391,12 @@ export class AnimatedValue extends AnimatedNode {
 
   /** Plays `keyframes` as CSS keyframes play. Resolves with `{ finished }`. */
   keyframes(keyframes: KeyframeValue[], options?: KeyframeTiming): Promise<{ finished: boolean }> {
-    return new CompositeImpl({ type: "keyframes", node: this.__av, keyframes: keyframes, config: options }).start();
+    return new CompositeImpl({ type: "keyframes", node: this.__av, keyframes: keyframes, config: options }, [this]).start();
   }
 
   private start(driver: unknown): Promise<{ finished: boolean }> {
     const node = this.__av;
-    return wait<{ finished: boolean }>((id: number): void => send(json([START, node, id, driver])), false);
+    return wait<{ finished: boolean }>((id: number): void => send([START, node, id, driver]), false);
   }
 }
 
@@ -343,13 +412,19 @@ export function createAnimatedValue(value?: number): AnimatedValue {
 class CompositeImpl implements CompositeAnimation {
   readonly key: number;
   readonly spec: unknown;
+  /** The values it animates, which live as long as it does. */
+  readonly values: AnimatedNode[];
+  /** Releases what the core keeps of it. */
+  private readonly held: HeldValue;
   /** The running animation's id (0: none). */
   running: number = 0;
 
-  constructor(spec: unknown) {
+  constructor(spec: unknown, values: AnimatedNode[]) {
     this.key = nextComposite;
     nextComposite += 2;
     this.spec = spec;
+    this.values = values;
+    this.held = new HeldValue("composite", this.key);
   }
 
   /** Runs it (again, stopping a run of it first). */
@@ -363,31 +438,39 @@ class CompositeImpl implements CompositeAnimation {
     return wait<{ finished: boolean }>(
       (id: number): void => {
         self.running = id;
-        send(json([START_COMPOSITE, id, self.key, self.spec]));
+        send([START_COMPOSITE, id, self.key, self.spec]);
       },
       false,
       typeof callback === "function" ? callback : undefined,
-      this,
+      new WeakRef<CompositeImpl>(this),
     );
   }
 
   /** Stops it where it is. */
   stop(): void {
-    if (this.running !== 0) send(json([STOP_ANIMATION, this.running]));
+    if (this.running !== 0) send([STOP_ANIMATION, this.running]);
   }
 
   /** Stops it and puts its values back where they were when it started. */
   reset(): void {
-    send(json([RESET_COMPOSITE, this.key]));
+    send([RESET_COMPOSITE, this.key]);
   }
 }
 
-/** The specs of the composites of `list` (others are left out). */
-function specs(list: CompositeAnimation[]): unknown[] {
-  const out: unknown[] = [];
-  if (!Array.isArray(list)) return out;
-  for (const c of list) if (c instanceof CompositeImpl) out.push(c.spec);
-  return out;
+/** A composite of kind `type` of those in `list` (others are left out),
+ * with `more` in its spec. */
+function group(type: string, list: CompositeAnimation[], more?: { stopTogether: boolean }): CompositeAnimation {
+  const children: unknown[] = [];
+  // (Each kept once: a child placed many times over holds as many.)
+  const values = new Set<AnimatedNode>();
+  if (Array.isArray(list)) {
+    for (const c of list) {
+      if (!(c instanceof CompositeImpl)) continue;
+      children.push(c.spec);
+      for (const v of c.values) values.add(v);
+    }
+  }
+  return new CompositeImpl({ type: type, children: children, ...more }, [...values]);
 }
 
 function valueId(value: AnimatedNode): number {
@@ -396,26 +479,26 @@ function valueId(value: AnimatedNode): number {
 }
 
 function driverComposite(kind: string, value: AnimatedValue, config: unknown): CompositeAnimation {
-  return new CompositeImpl({ type: "run", node: valueId(value), driver: driverSpec(kind, undefined, config) });
+  return new CompositeImpl({ type: "run", node: valueId(value), driver: driverSpec(kind, undefined, config) }, [value]);
 }
 
 function sequence(list: CompositeAnimation[]): CompositeAnimation {
-  return new CompositeImpl({ type: "sequence", children: specs(list) });
+  return group("sequence", list);
 }
 
 function parallel(list: CompositeAnimation[], config?: { stopTogether?: boolean }): CompositeAnimation {
   const together = config === undefined || config.stopTogether === undefined ? true : config.stopTogether;
-  return new CompositeImpl({ type: "parallel", children: specs(list), stopTogether: together });
+  return group("parallel", list, { stopTogether: together });
 }
 
 function delay(ms: number): CompositeAnimation {
-  return new CompositeImpl({ type: "delay", ms: ms });
+  return new CompositeImpl({ type: "delay", ms: ms }, []);
 }
 
 /** A driver's samples: `{ kind, config }` from `from` (0) at `fps` (60). */
 function samples(kind: string, config: any, fps?: number): number[] {
   const from: number = config !== undefined && typeof config.from === "number" ? config.from : 0;
-  const parsed: number[] = JSON.parse(sampleDriver(json(driverSpec(kind, undefined, config)), from, fps === undefined ? 60 : fps));
+  const parsed: number[] = JSON.parse(sampleDriver(givenJson(driverSpec(kind, undefined, config)), from, fps === undefined ? 60 : fps));
   return parsed;
 }
 
@@ -432,7 +515,7 @@ export const Animated: AnimatedModule = {
     list: CompositeAnimation[],
     config?: { from?: "first" | "last" | "center" | number },
   ): CompositeAnimation => {
-    const from = json(config === undefined ? null : config.from === undefined ? null : config.from);
+    const from = givenJson(config === undefined ? null : config.from === undefined ? null : config.from);
     const staged: CompositeAnimation[] = [];
     const count = Array.isArray(list) ? list.length : 0;
     for (let i = 0; i < count; i++) {
@@ -449,10 +532,13 @@ export const Animated: AnimatedModule = {
     const iterations = config === undefined || config.iterations === undefined ? -1 : config.iterations;
     const reset =
       config === undefined || config.resetBeforeIteration === undefined ? true : config.resetBeforeIteration;
-    return new CompositeImpl({ type: "loop", child: animation.spec, iterations: iterations, reset: reset });
+    return new CompositeImpl(
+      { type: "loop", child: animation.spec, iterations: iterations, reset: reset },
+      animation.values,
+    );
   },
   keyframes: (value: AnimatedValue, config: KeyframesConfig): CompositeAnimation =>
-    new CompositeImpl({ type: "keyframes", node: valueId(value), config: config }),
+    new CompositeImpl({ type: "keyframes", node: valueId(value), config: config }, [value]),
   add: (a: AnimatedNode, b: AnimatedNode | number): AnimatedNode => math("add", a, b),
   subtract: (a: AnimatedNode, b: AnimatedNode | number): AnimatedNode => math("sub", a, b),
   multiply: (a: AnimatedNode, b: AnimatedNode | number): AnimatedNode => math("mul", a, b),
@@ -472,7 +558,7 @@ export const Animated: AnimatedModule = {
 
 /** The default parameter of curve `name` (the core's table). */
 function curveDefault(name: string): number {
-  const curves: any = tables.curves;
+  const curves: any = tables().curves;
   const count: number = curves.length;
   for (let i = 0; i < count; i++) {
     const c: any = curves[i];
@@ -524,7 +610,7 @@ export const Easing: EasingModule = {
   out: (e: Easing): Easing => withMode(e, "out"),
   inOut: (e: Easing): Easing => withMode(e, "inOut"),
   sample: (easing: Easing, count: number): number[] => {
-    const parsed: number[] = JSON.parse(sampleEasing(json(easing), Number(count)));
+    const parsed: number[] = JSON.parse(sampleEasing(givenJson(easing), Number(count)));
     return parsed;
   },
   quad: curve("quad"),
@@ -541,14 +627,15 @@ export const Easing: EasingModule = {
 // ----- motions -----
 
 /** The ready-made motions as data. */
-export const motions: Readonly<Record<MotionName, MotionPreset>> = tables.motions;
+export const motions: Readonly<Record<MotionName, MotionPreset>> = presets((name: MotionName): MotionPreset => tables().motions[name]);
 
 /** A motion's channels, in the core's order (the order of a motion's
  * `nodes`), and where each rests. */
 const channelNames: string[] = [];
 const channelRest: number[] = [];
-{
-  const list: any = tables.channels;
+function readChannels(): void {
+  if (channelNames.length > 0) return;
+  const list: any = tables().channels;
   const count: number = list.length;
   for (let i = 0; i < count; i++) {
     const name: string = list[i][0];
@@ -587,6 +674,7 @@ class MotionImpl implements Motion {
   readonly style: { opacity: AnimatedValue; transform: MotionTransform };
 
   constructor(starts: (number | null)[], initial: any) {
+    readChannels();
     const values: AnimatedValue[] = [];
     for (let i = 0; i < channelNames.length; i++) {
       const start = i < starts.length ? starts[i] : null;
@@ -628,7 +716,10 @@ class MotionImpl implements Motion {
       !ignoresReduceMotion(motion);
     const nodes: number[] = [];
     for (const v of this.values) nodes.push(v.__av);
-    return new CompositeImpl({ type: "motion", nodes: nodes, motion: motion, options: options, reduced: reduced });
+    return new CompositeImpl(
+      { type: "motion", nodes: nodes, motion: motion, options: options, reduced: reduced },
+      this.values,
+    );
   }
 
   /** Plays a preset or a motion of your own; a new one interrupts the one
@@ -643,7 +734,7 @@ class MotionImpl implements Motion {
 
   /** Stops it where it is. */
   stop(): void {
-    for (const v of this.values) send(json([STOP, v.__av]));
+    for (const v of this.values) send([STOP, v.__av]);
   }
 
   /** Stops it and puts every channel back at rest. */
@@ -656,7 +747,7 @@ class MotionImpl implements Motion {
  * `initial` says; where `enter` starts, which then plays at once). */
 export function createMotion(options?: MotionOptions): Motion {
   const enter = options === undefined ? undefined : options.enter;
-  const starts: (number | null)[] = enter === undefined ? [] : JSON.parse(motionStart(json(enter)));
+  const starts: (number | null)[] = enter === undefined ? [] : JSON.parse(motionStart(givenJson(enter)));
   const m = new MotionImpl(starts, options === undefined ? undefined : options.initial);
   if (enter !== undefined) m.play(enter, options);
   return m;
@@ -665,7 +756,7 @@ export function createMotion(options?: MotionOptions): Motion {
 // ----- LayoutAnimation -----
 
 function configureNext(config: LayoutAnimationConfig, onEnd?: () => void): void {
-  const ms = configureLayout(json(config));
+  const ms = configureLayout(givenJson(config));
   if (typeof onEnd === "function") setTimeout(onEnd, ms);
 }
 
@@ -677,10 +768,16 @@ export const LayoutAnimation: LayoutAnimationModule = {
     const p: LayoutAnimationProperty = property === undefined ? "opacity" : property;
     return { duration: duration, create: { type: t, property: p }, update: { type: t }, delete: { type: t, property: p } };
   },
-  Types: tables.types as LayoutAnimationTypes,
-  Properties: tables.properties as LayoutAnimationProperties,
-  Presets: tables.presets as LayoutAnimationPresets,
-  easeInEaseOut: (onEnd?: () => void): void => configureNext(tables.presets.easeInEaseOut, onEnd),
-  linear: (onEnd?: () => void): void => configureNext(tables.presets.linear, onEnd),
-  spring: (onEnd?: () => void): void => configureNext(tables.presets.spring, onEnd),
+  get Types(): LayoutAnimationTypes {
+    return tables().types;
+  },
+  get Properties(): LayoutAnimationProperties {
+    return tables().properties;
+  },
+  get Presets(): LayoutAnimationPresets {
+    return tables().presets;
+  },
+  easeInEaseOut: (onEnd?: () => void): void => configureNext(tables().presets.easeInEaseOut, onEnd),
+  linear: (onEnd?: () => void): void => configureNext(tables().presets.linear, onEnd),
+  spring: (onEnd?: () => void): void => configureNext(tables().presets.spring, onEnd),
 };

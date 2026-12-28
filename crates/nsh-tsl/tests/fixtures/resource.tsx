@@ -28,8 +28,8 @@ mount(() => (
     </Loading>
   </View>
 ));
-// Frame 1: the first load ends. Frame 2: the planet changes (a second load,
-// the first's signal aborted). Frame 3: it ends.
+// Frame 1: the first load ends. Frame 2: the planet changes (a second load;
+// the first, which has ended, is not aborted). Frame 3: it ends.
 requestAnimationFrame(() => {
   resolvers[0](["Moon"]);
   requestAnimationFrame(() => {

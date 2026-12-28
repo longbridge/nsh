@@ -41,6 +41,8 @@ mod url_scheme;
 mod websocket;
 mod webview;
 
+#[doc(hidden)]
+pub use extensions::requests as extension_requests;
 pub use extensions::{ExtensionInfo, ExtensionState};
 pub use fs::grant_user_files;
 pub use updater::{

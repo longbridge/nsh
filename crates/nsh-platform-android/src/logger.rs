@@ -11,9 +11,16 @@ unsafe extern "C" {
 struct Logger;
 
 impl log::Log for Logger {
-    /// Info and up: nsh's, JS's and a Rust app's own logs.
+    /// Info and up: nsh's, JS's and a Rust app's own logs; of the compiler
+    /// of ts-lite's native code, which tells of every function, only
+    /// warnings.
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Info
+        let level = if metadata.target().starts_with("cranelift") {
+            log::Level::Warn
+        } else {
+            log::Level::Info
+        };
+        metadata.level() <= level
     }
 
     fn log(&self, record: &log::Record<'_>) {

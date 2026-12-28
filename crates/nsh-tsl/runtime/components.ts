@@ -3,9 +3,46 @@
 // spec; filled slots are holders inside it (`componentSlot`), its value
 // props are decoded in Rust by the spec (`setRustProp`), its events come
 // as `onNativeEvent` on the host.
-import { callRustFunction, classCall, classDispose, componentCall, componentSpec, setRustProp, setListened, moduleCall, setCallbackListener, setReplyListener } from "native:nsh";
-import { ViewNode, element, insert, insertBefore, prop, replies, spread } from "nsh:rt";
-import { Cell, renderEffect, track, untracked, write } from "nsh-reactive";
+import {
+  beginProps,
+  endProps,
+  HeldValue,
+  callHeld,
+  classCall,
+  classDispose,
+  componentCall,
+  componentSpec,
+  moduleCall,
+  setEventListener,
+  setListened,
+  setMakers,
+  setRenderListeners,
+  setRowsListener,
+  setReplyListener,
+  setRustProp,
+  settled,
+  takeBytes,
+} from "native:nsh";
+import { AnimatedValue } from "nsh:animated";
+import { list } from "nsh:list";
+import { ViewNode, awaitReply, crossed, element, insert, insertBefore, nodeOf, prop, remove, renderRows, replies, spread } from "nsh:dom";
+import {
+  Cell,
+  Owner,
+  batch,
+  currentOwner,
+  flushWrites,
+  guarded,
+  memo,
+  onCleanup,
+  undoWithOwner,
+  renderEffect,
+  root,
+  runWithOwner,
+  track,
+  untracked,
+  write,
+} from "nsh-reactive";
 
 const specs: Map<string, any> = new Map<string, any>();
 
@@ -24,29 +61,243 @@ function handlerName(event: string): string {
   return "on" + event.charAt(0).toUpperCase() + event.slice(1);
 }
 
-function json(v: any): string {
-  if (v === undefined) return "";
-  const s: any = JSON.stringify(v);
-  return s === undefined ? "" : s;
-}
-
 /** Method `method` of the ref of component `name` on `node`, run by the
  * core in order with the UI (`void` methods). */
 export function componentOp(name: string, method: string, node: ViewNode, args: unknown[]): void {
-  const out: any = JSON.parse(componentCall(name, method, node.id, JSON.stringify(encode(args)), false));
-  if (out.error !== undefined) throw thrownError(out.error);
+  flushWrites();
+  componentCall(name, method, node.id, args, false);
 }
 
 /** Method `method` of the ref of component `name` on `node`: a promise of
  * its answer. */
 export function componentAsync<R>(name: string, method: string, node: ViewNode, args: unknown[]): Promise<R> {
-  return later<R>((): any => JSON.parse(componentCall(name, method, node.id, JSON.stringify(encode(args)), true)));
+  flushWrites();
+  return later<R>((): any => componentCall(name, method, node.id, args, true));
 }
 
 /** Whether `props` has `key`, without reading it (a getter's elements are
  * made each read). */
 export function hasProp(props: any, key: string): boolean {
   return Object.keys(props).includes(key);
+}
+
+/** What a component's render function gets: the function, the value, and
+ * whether the value (an array) is its arguments. */
+interface RenderCall {
+  f: any;
+  value: any;
+  spread: boolean;
+}
+
+/** What was rendered for a prop and key, in a holder the core places. */
+class Rendered {
+  holder: ViewNode;
+  dispose: () => void;
+  inline: boolean;
+  /** Shows another value. */
+  update: (f: any, value: any, spread: boolean) => void;
+  constructor(holder: ViewNode, dispose: () => void, inline: boolean, update: (f: any, value: any, spread: boolean) => void) {
+    this.holder = holder;
+    this.dispose = dispose;
+    this.inline = inline;
+    this.update = update;
+  }
+}
+
+/** What the core's events of a component need. */
+class ComponentHost {
+  node: ViewNode;
+  props: any;
+  /** What it was made under: its handlers' failures go to the error
+   * boundary there, and what its render functions make sees its context. */
+  owner: Owner | null = currentOwner();
+  /** What its render functions rendered, by slot (prop U+001F key). */
+  renders: Map<string, Rendered> = new Map<string, Rendered>();
+  /** Whether the core places its lazy children. */
+  children: Cell<boolean> | null = null;
+  constructor(node: ViewNode, props: any) {
+    this.node = node;
+    this.props = props;
+  }
+
+  listens(name: string): boolean {
+    return typeof this.props[handlerName(name)] === "function";
+  }
+
+  event(name: string, data: any): void {
+    const handler: any = this.props[handlerName(name)];
+    if (typeof handler === "function") handler(data);
+  }
+
+  /** Renders `value` for `slot` with `given`, a function the component
+   * holds (`once`: called once, with props reading the latest value), else
+   * with prop `name`'s: in the slot's holder, made the first time. */
+  render(name: string, slot: string, value: any, spread: boolean, inline: boolean, given: any, once: boolean): void {
+    const f: any = given === undefined ? this.props[name] : given;
+    if (typeof f !== "function") return;
+    const old = this.renders.get(slot);
+    if (old !== undefined && old.inline === inline) {
+      old.update(f, value, spread);
+      return;
+    }
+    if (old !== undefined) this.unrender(slot);
+    runWithOwner<void>(this.owner, (): void => {
+      root<void>((dispose: () => void): void => {
+        const holder = element(inline ? "text" : "view");
+        prop(holder, "componentRender", slot);
+        const update = once ? renderedOnce(holder, f, value) : renderedEach(holder, f, value, spread);
+        insertBefore(this.node, holder, null);
+        this.renders.set(slot, new Rendered(holder, dispose, inline, update));
+      });
+    });
+  }
+
+  /** What was rendered for `slot` goes. */
+  unrender(slot: string): void {
+    const r = this.renders.get(slot);
+    if (r === undefined) return;
+    this.renders.delete(slot);
+    r.dispose();
+    remove(this.node, r.holder);
+  }
+
+  dispose(): void {
+    const all = [...this.renders.values()];
+    this.renders.clear();
+    for (const r of all) r.dispose();
+  }
+}
+
+/** Shows `f(value)` in `holder`; the function returned shows another. */
+function renderedEach(holder: ViewNode, f: any, value: any, spread: boolean): (f: any, value: any, spread: boolean) => void {
+  const shown = new Cell<RenderCall>({ f, value, spread }, null, true);
+  insert(
+    holder,
+    memo<any>(
+      (): any => {
+        track(shown);
+        const { f, value, spread } = shown.value;
+        return untracked<any>((): any => (spread ? f(value[0], value[1]) : f(value)));
+      },
+      null,
+      true,
+    ),
+  );
+  return (f: any, value: any, spread: boolean): void => write<RenderCall>(shown, { f, value, spread });
+}
+
+/** Shows `f(props)` in `holder`, the props reading the latest value; the
+ * function returned gives them another. */
+function renderedOnce(holder: ViewNode, f: any, first: any): (f: any, value: any, spread: boolean) => void {
+  if (instanceClass(first) !== undefined) {
+    const follower = follow(first);
+    insert(holder, untracked<any>((): any => f(follower.object)));
+    return (f: any, value: any, spread: boolean): void => follower.give(value);
+  }
+  const latest = new Cell<any>(first, null, true);
+  const props: any = {};
+  // (The properties of the first value, and those another adds.)
+  const define = (value: any): void => {
+    for (const key in value) {
+      if (hasProp(props, key)) continue;
+      Object.defineProperty(props, key, {
+        get: (): any => {
+          track(latest);
+          const now: any = latest.value;
+          return now === null || now === undefined ? undefined : now[key];
+        },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  };
+  define(first);
+  insert(holder, untracked<any>((): any => f(props)));
+  return (f: any, value: any, spread: boolean): void => {
+    define(value);
+    write<any>(latest, value);
+  };
+}
+
+/** How a value is rendered (`src/calls.rs`): it is the function's
+ * arguments; into a span; once, with props reading the latest value. */
+const SPREAD = 1;
+const INLINE = 2;
+const ONCE = 4;
+
+/** The Rust components there are. */
+const componentHosts: WeakMap<ViewNode, ComponentHost> = new WeakMap();
+
+/** Runs `run` with the component of node `id`, if it is there. */
+function onHost(id: number, run: (host: ComponentHost) => void): void {
+  const node = nodeOf(id);
+  const host = node === undefined ? undefined : componentHosts.get(node);
+  if (host !== undefined) guarded(host.owner, (): void => run(host));
+}
+
+setEventListener(
+  (id: number, name: string): boolean => {
+    const node = nodeOf(id);
+    const host = node === undefined ? undefined : componentHosts.get(node);
+    return host !== undefined && host.listens(name);
+  },
+  (id: number, name: string, data: any): void => {
+    onHost(id, (host: ComponentHost): void => host.event(name, data));
+  },
+);
+
+setRenderListeners(
+  (id: number, name: string, slot: string, value: any, given: any, how: number): void => {
+    onHost(id, (host: ComponentHost): void =>
+      host.render(name, slot, value, (how & SPREAD) !== 0, (how & INLINE) !== 0, given, (how & ONCE) !== 0),
+    );
+  },
+  (id: number, slot: string): void => {
+    onHost(id, (host: ComponentHost): void => host.unrender(slot));
+  },
+  (id: number, placed: boolean): void => {
+    onHost(id, (host: ComponentHost): void => {
+      const children = host.children;
+      if (children !== null) write<boolean>(children, placed);
+    });
+  },
+);
+
+// The rows of `<Each>`s the core asks for.
+setRowsListener((ids: number[]): void => batch((): void => renderRows(ids)));
+
+/** The props of a list a component with rows passes on. */
+const ITEMS_PROPS: string[] = [
+  "each",
+  "children",
+  "keyExtractor",
+  "estimatedItemSize",
+  "stickyHeaderIndices",
+  "initialScrollIndex",
+  "initialScrollAtEnd",
+  "onViewableItemsChange",
+  "viewabilityConfig",
+  "refreshing",
+  "onRefresh",
+  "onLoadMore",
+  "loadMoreThreshold",
+  "onLoadMoreAtStart",
+  "loadMoreAtStartThreshold",
+  "header",
+  "footer",
+  "empty",
+];
+
+/** The app's rows as a list, in the slot `slot` of a component. */
+function itemsOf(props: any, slot: string): ViewNode {
+  const given: any = {};
+  for (const key of ITEMS_PROPS) {
+    if (!hasProp(props, key)) continue;
+    Object.defineProperty(given, key, { get: (): any => props[key], enumerable: true, configurable: true });
+  }
+  const made: any = list<any>(given);
+  prop(made, "componentSlot", slot);
+  return made;
 }
 
 export function rustComponent(name: string, props: any, makeRef?: (node: ViewNode) => unknown): ViewNode {
@@ -59,39 +310,66 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
     if (!hasProp(props, slot)) continue;
     const holder = element("view");
     prop(holder, "componentSlot", slot);
-    insert(holder, (): any => props[slot]);
+    insert(holder, memo<any>((): any => props[slot], null, true));
     insertBefore(node, holder, null);
     if (anchor === undefined) anchor = holder;
   }
-  // Events: the handlers the app passes, called with the event's data.
+  if (spec.items !== null) {
+    const holder = itemsOf(props, spec.items);
+    insertBefore(node, holder, null);
+    if (anchor === undefined) anchor = holder;
+  }
   const events: string[] = spec.events;
   let handles = false;
   for (const e of events) {
-    if (typeof props[handlerName(e)] === "function") handles = true;
+    if (hasProp(props, handlerName(e))) handles = true;
   }
-  if (handles) {
-    setListened(node.id, true);
-    prop(node, "onNativeEvent", (event: any): void => {
-      const handler: any = props[handlerName(event.name)];
-      if (typeof handler === "function") handler(event.data);
-    });
-  }
+  // (The core tells other Rust components too that the app listens.)
+  if (handles) setListened(node.id, true);
+  const takesChildren: boolean = spec.children && hasProp(props, "children");
+  const lazy: boolean = spec.lazy && takesChildren;
+  // (Any may be asked to render: with a function in a prop's data, a table
+  // column's `renderCell`, or one an object it is given holds, the node
+  // views of an editor.)
+  const host = new ComponentHost(node, props);
+  if (lazy) host.children = new Cell<boolean>(false, null, false);
+  componentHosts.set(node, host);
+  crossed(node);
+  onCleanup((): void => {
+    componentHosts.delete(node);
+    host.dispose();
+    if (handles) setListened(node.id, false);
+  });
   // One effect reads every prop and sends those that changed.
   const keys: any[] = spec.keys;
   const prev: any[] = [];
   renderEffect((): void => {
-    for (let i = 0; i < keys.length; i++) {
-      const key: string = keys[i][0];
-      const decoded: boolean = keys[i][1];
-      const value: any = props[key];
-      if (i < prev.length && prev[i] === value) continue;
-      if (decoded) {
-        setRustProp(node.id, name, key, json(value));
-      } else if (value !== undefined || i < prev.length) {
-        prop(node, key, value);
+    // (What one update writes, the component sees at once.)
+    // (A prop whose conversion fails holds back no other: its error comes
+    // after them.)
+    let failed: Error | undefined = undefined;
+    beginProps();
+    try {
+      for (let i = 0; i < keys.length; i++) {
+        const key: string = keys[i][0];
+        const decoded: boolean = keys[i][1];
+        const value: any = props[key];
+        if (i < prev.length && prev[i] === value) continue;
+        if (decoded) {
+          try {
+            setRustProp(node.id, name, key, value);
+          } catch (e) {
+            failed ??= e;
+          }
+        } else if (value !== undefined || i < prev.length) {
+          prop(node, key, value);
+        }
+        prev[i] = value;
       }
-      prev[i] = value;
+    } finally {
+      endProps();
     }
+    if (failed !== undefined) throw failed;
   });
   if (typeof props.ref === "function") {
     // (The ref of a component with methods: an object of its own, which
@@ -105,8 +383,22 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
       ref(target);
     });
   }
-  if (spec.children && hasProp(props, "children")) {
-    insert(node, (): any => props.children, anchor);
+  if (takesChildren) {
+    // (A memo: it runs again only when what the children's expression reads
+    // changes, not each time what they show does.)
+    const placed = host.children;
+    const children = memo<any>(
+      (): any => {
+        if (placed !== null) {
+          track(placed);
+          if (!placed.value) return undefined;
+        }
+        return props.children;
+      },
+      null,
+      true,
+    );
+    insert(node, children, anchor);
   }
   return node;
 }
@@ -125,25 +417,13 @@ export function hostComponent<P>(tag: string, children: boolean): (props: P) => 
 }
 
 // ----- module functions and classes of UI sets (`AlertDialog.show`, `Account`) -----
-// Arguments and results cross as JSON; class instances as `{ $instance, $class }`,
-// blobs whose bytes stay in Rust as `{ $blob }`, Rust functions as `{ $function }` and functions as `{ $callback }`
-// handles (docs/nsh-integration.md in the ts-lite repository). Nodes do not
-// cross.
-
-/** The error a module function threw (`{ class, message, fields }`). */
-function thrownError(t: any): Error {
-  const message: string = typeof t.message === "string" ? t.message : String(t.message);
-  const e: Error = t.class === "TypeError" ? new TypeError(message) : t.class === "RangeError" ? new RangeError(message) : new Error(message);
-  const any: any = e;
-  const fields: any = t.fields;
-  if (fields !== undefined && fields !== null) for (const k in fields) any[k] = fields[k];
-  return e;
-}
+// Arguments and results cross as they are (`src/bridge.rs`, which reads and
+// makes the values); errors are thrown by the native functions.
 
 /** The id the next `new` of a class wraps (0: it makes an instance). */
 let wrapping = 0;
 
-/** The id a class's constructor wraps, if a result made it (0: none). */
+/** The id a class's constructor wraps, if Rust made the instance (0: none). */
 export function takeWrapped(): number {
   const w = wrapping;
   wrapping = 0;
@@ -152,8 +432,8 @@ export function takeWrapped(): number {
 
 /** The objects of the classes, by name: made for an instance's id. */
 const makers: Map<string, (id: number) => object> = new Map();
-/** The objects of the instances, by id: one object each. */
-const objects: Map<number, object> = new Map();
+/** The objects of the instances, by id: one object each, while it lives. */
+const objects: Map<number, WeakRef<object>> = new Map();
 
 /** Registers class `name`: `make` makes an object for an id. */
 export function registerClass(name: string, make: (id: number) => object): void {
@@ -161,246 +441,218 @@ export function registerClass(name: string, make: (id: number) => object): void 
     wrapping = id;
     const o = make(id);
     wrapping = 0;
+    classes.set(o, name);
     return o;
   });
 }
+/** The class of the objects of instances Rust made. */
+const classes: WeakMap<object, string> = new WeakMap();
 
-/** Keeps `o` as the object of instance `id`. */
-export function adopt(id: number, o: object): void {
-  objects.set(id, o);
+function instanceClass(o: any): string | undefined {
+  return typeof o === "object" && o !== null ? classes.get(o) : undefined;
 }
 
-/** A result's value: instances' handles made objects. */
-function revive(v: any): any {
-  if (typeof v !== "object" || v === null) return v;
-  if (Array.isArray(v)) {
-    const out: any[] = [];
-    const n: number = v.length;
-    for (let i = 0; i < n; i++) out.push(revive(v[i]));
-    return out;
+/** An object of `first`'s class that is the instance given last: what reads
+ * it runs again when it is given another. */
+class Follower {
+  object: any;
+  private shown: Cell<any>;
+  constructor(object: any, first: any) {
+    this.object = object;
+    this.shown = new Cell<any>(first, null, false);
   }
-  const sid: any = v.$signal;
-  if (typeof sid === "number") {
-    // A signal Rust writes (an `Accessor<T>`): its reader.
-    const cell = new Cell<any>(revive(v.value), null, true);
-    cells.set(sid, cell);
-    return (): any => {
+  give(o: any): void {
+    this.object.$instance = o.$instance;
+    write<any>(this.shown, o);
+  }
+  track(): void {
+    track(this.shown);
+  }
+}
+const followers: WeakMap<object, Follower> = new WeakMap();
+/** Whether there are any followers ([`classCall`]s look for one then). */
+let following = false;
+/** Whether the object being made only follows an instance. */
+let borrowing = false;
+
+function follow(first: any): Follower {
+  const name = instanceClass(first);
+  const make = name === undefined ? undefined : makers.get(name);
+  if (make === undefined) throw new TypeError("not an instance of a class");
+  borrowing = true;
+  const object = make(first.$instance);
+  borrowing = false;
+  const follower = new Follower(object, first);
+  followers.set(object, follower);
+  following = true;
+  return follower;
+}
+
+/** Makes `o` the object of instance `id`: what it holds of the instance. */
+export function adopt(id: number, o: object): HeldValue {
+  if (borrowing) return new HeldValue("none", 0);
+  if (objects.size >= swept * 2 + 64) {
+    for (const [k, r] of objects) if (r.deref() === undefined) objects.delete(k);
+    swept = objects.size;
+  }
+  objects.set(id, new WeakRef<object>(o));
+  return new HeldValue("instance", id);
+}
+/** How many objects were alive when the dead ones were last left out. */
+let swept = 0;
+
+/** `v[name](...args)`. (The standard library's methods are called by a name
+ * known as the program compiles: those Rust calls.) */
+function invoke(v: any, name: string, args: any[]): any {
+  switch (name) {
+    case "search":
+      return v.search(args[0]);
+    case "toString":
+      return v.toString();
+    case "toISOString":
+      return v.toISOString();
+  }
+  switch (args.length) {
+    case 0:
+      return v[name]();
+    case 1:
+      return v[name](args[0]);
+    case 2:
+      return v[name](args[0], args[1]);
+    default:
+      return v[name](args[0], args[1], args[2]);
+  }
+}
+
+/** A `Blob` or `File` of the bytes Rust holds. */
+type Blobs = (handle: number, size: number, type: string, name: string | null, lastModified: number) => any;
+let blobs: Blobs | undefined;
+/** `make` makes the files Rust gives (`nsh:fetch`'s, in apps that say they
+ * use them; others see what is known of one). */
+export function setBlobs(make: Blobs): void {
+  blobs = make;
+}
+
+setMakers({
+  bytes: (): any => new Uint8Array(__adoptBytes(takeBytes())),
+  date: (ms: number): any => new Date(ms),
+  error: (cls: string, message: string, fields: any): any => {
+    const e: Error = cls === "TypeError" ? new TypeError(message) : cls === "RangeError" ? new RangeError(message) : new Error(message);
+    const out: any = e;
+    for (const k in fields) out[k] = fields[k];
+    return e;
+  },
+  // A Rust function (`Storage.on`'s unsubscribe).
+  function: (id: number): any => {
+    const f = new HeldValue("function", id);
+    return (): void => callHeld(f);
+  },
+  // A signal Rust writes (an `Accessor<T>`): its reader and its writer,
+  // which does not keep it.
+  signal: (value: any): any => {
+    const cell = new Cell<any>(value, null, true);
+    const kept = new WeakRef<Cell<any>>(cell);
+    const read = (): any => {
       track(cell);
       return cell.value;
     };
-  }
-  const fid: any = v.$function;
-  if (typeof fid === "number") {
-    // A Rust function (`Storage.on`'s unsubscribe).
-    const handle: number = fid;
-    return (): void => callRustFunction(handle);
-  }
-  const blob: any = v.$blob;
-  if (typeof blob === "number") {
-    // A blob whose bytes stay in Rust (a picked file): a `Blob` or `File`.
-    const size: number = v.size;
-    const type: string = v.type;
-    const name: any = v.name;
-    const lastModified: any = v.lastModified;
-    return __nshNativeBlob(blob, size, type, typeof name === "string" ? name : null, typeof lastModified === "number" ? lastModified : 0);
-  }
-  const id: any = v.$instance;
-  if (typeof id === "number") {
-    const known = objects.get(id);
+    const set = (next: any): boolean => {
+      const c = kept.deref();
+      if (c === undefined) return false;
+      write(c, next);
+      return true;
+    };
+    return [read, set];
+  },
+  instance: (cls: string, id: number): any => {
+    const known = objects.get(id)?.deref();
     if (known !== undefined) return known;
-    const make = makers.get(String(v.$class));
-    if (make === undefined) return v;
-    const o = make(id);
-    objects.set(id, o);
-    return o;
-  }
-  // (A new object: `v` could be any, and ts-lite would take every object that
-  // becomes `any` to be written to here.)
-  const out: any = {};
-  for (const k in v) out[k] = revive(v[k]);
-  return out;
-}
-
-/** The signals Rust writes, by id. */
-const cells: Map<number, Cell<any>> = new Map();
-
-/** The functions Rust holds, by id. */
-const callbacks: Map<number, any> = new Map();
-let lastCallback = 0;
-
-/** Function `f` as an argument: a handle Rust calls it by. */
-export function cb(f: any): unknown {
-  if (f === null || f === undefined) return f;
-  lastCallback++;
-  callbacks.set(lastCallback, f);
-  return { $callback: lastCallback };
-}
-
-/** Argument `a` as it crosses: a function as a handle (`cb`). */
-function fnArg(a: any): any {
-  if (typeof a !== "function") return a;
-  // A UI set's class (`StarterKit` in `extensions`): its name, which Rust
-  // reads as the class's.
-  const name: any = a.name;
-  if (typeof name === "string" && makers.has(name)) return { $class: name, name: name };
-  return cb(a);
-}
-
-/** Whether `a` holds a function (in arrays and objects). */
-function holdsFunction(a: any, depth: number): boolean {
-  if (typeof a === "function") return true;
-  // (A view crosses by its id: `ViewNode.toJSON`.)
-  if (depth > 16 || typeof a !== "object" || a === null || a instanceof ViewNode) return false;
-  if (Array.isArray(a)) {
-    const n: number = a.length;
-    for (let i = 0; i < n; i++) if (holdsFunction(a[i], depth + 1)) return true;
-    return false;
-  }
-  for (const k of Object.keys(a)) if (holdsFunction(a[k], depth + 1)) return true;
-  return false;
-}
-
-/** `a` with its functions (in arrays and objects) as handles. */
-function encodeValue(a: any, depth: number): any {
-  if (!holdsFunction(a, depth)) return a;
-  if (typeof a === "function") return fnArg(a);
-  if (Array.isArray(a)) {
+    const make = makers.get(cls);
+    if (make === undefined) throw new TypeError(`no class ${cls}`);
+    return make(id);
+  },
+  blob: (handle: number, type: string, size: number, name: string | null, lastModified: number): any =>
+    blobs?.(handle, size, type, name, lastModified) ?? { size, type, name, lastModified },
+  crossed: (node: any): void => crossed(node),
+  node: (id: number): any => nodeOf(id) ?? null,
+  animated: (id: number, kept: number): any => AnimatedValue.wrap(id, new HeldValue("kept", kept)),
+  cleanup: (f: () => void): void => undoWithOwner(f),
+  iterate: (v: any): any => {
+    if (Array.isArray(v)) return v;
+    if (typeof v !== "object" || v === null || typeof v[Symbol.iterator] !== "function") return null;
     const out: any[] = [];
-    const n: number = a.length;
-    for (let i = 0; i < n; i++) out.push(encodeValue(a[i], depth + 1));
+    for (const x of v) out.push(x);
     return out;
-  }
-  const out: any = {};
-  for (const k of Object.keys(a)) out[k] = encodeValue(a[k], depth + 1);
-  return out;
-}
-
-/** A call's arguments as they cross (functions as handles, in arrays and
- * objects too). */
-function encode(args: unknown[]): unknown[] {
-  const out: unknown[] = [];
-  for (const a of args) out.push(encodeValue(a, 0));
-  return out;
-}
-
-/** `f(...args)` of a function held as `any` (no spread through `any` on
- * ts-lite). */
-function callAny(f: any, args: any[]): unknown {
-  switch (args.length) {
-    case 0:
-      return f();
-    case 1:
-      return f(args[0]);
-    case 2:
-      return f(args[0], args[1]);
-    case 3:
-      return f(args[0], args[1], args[2]);
-    case 4:
-      return f(args[0], args[1], args[2], args[3]);
-    default:
-      return f(args[0], args[1], args[2], args[3], args[4]);
-  }
-}
-
-setCallbackListener((id: number, json: string): string => {
-  if (id < 0) {
-    // A signal's writer.
-    const cell = cells.get(-id);
-    if (json === "") {
-      cells.delete(-id);
-      return "";
-    }
-    if (cell === undefined) return JSON.stringify({ ok: false });
-    const args: any[] = revive(JSON.parse(json));
-    write(cell, args[0]);
-    return JSON.stringify({ ok: true });
-  }
-  if (json === "") {
-    callbacks.delete(id);
-    return "";
-  }
-  const f = callbacks.get(id);
-  if (f === undefined) return JSON.stringify({ error: { message: "the function was let go" } });
-  try {
-    const args: any[] = revive(JSON.parse(json));
-    const r: unknown = callAny(f, args);
-    return JSON.stringify({ ok: r === undefined ? null : r });
-  } catch (e) {
-    return JSON.stringify({ error: { message: e instanceof Error ? e.message : String(e) } });
-  }
+  },
+  invoke: invoke,
+  // Tells Rust how promise `p` settles, as `id`.
+  settle: (p: any, id: number): void => {
+    const promise: Promise<any> = p;
+    promise.then(
+      (v: any): void => settled(id, true, v),
+      (e: any): void => settled(id, false, e),
+    );
+  },
+  handled: (p: any): void => {
+    const promise: Promise<any> = p;
+    promise.catch((): void => {});
+  },
 });
 
-setReplyListener((call: number, ok: boolean, json: string): void => {
+setReplyListener((call: number, ok: boolean, value: any): void => {
   const r = replies.get(call);
   if (r === undefined) return;
   replies.delete(call);
-  const v: any = JSON.parse(json);
-  if (ok) r.resolve(revive(v));
-  else r.reject(thrownError(v));
+  if (ok) r.resolve(value);
+  else r.reject(value);
 });
 
-/** A call's answer (`{ ok }`, `{ error }`, `{ call }`) as its value. */
-function sync(out: any): any {
-  if (out.error !== undefined) throw thrownError(out.error);
-  return revive(out.ok);
-}
-
-/** A call's answer as a promise of the core's answer. */
-function later<R>(run: () => any): Promise<R> {
-  return new Promise<R>((resolve, reject): void => {
-    const out: any = run();
-    if (out.error !== undefined) {
-      reject(thrownError(out.error));
-      return;
-    }
-    replies.set(out.call, { resolve: (v: any): void => resolve(v), reject });
-  });
-}
-
-function call(module: string, name: string, args: unknown[], wait: boolean): any {
-  return JSON.parse(moduleCall(module, name, JSON.stringify(encode(args)), wait));
+/** A promise of the core's answer to the call `run` makes. */
+export function later<R>(run: () => any): Promise<R> {
+  try {
+    const call: number = run();
+    return awaitReply<R>(call);
+  } catch (e) {
+    return Promise.reject(e);
+  }
 }
 
 /** A module function run in the call: its value, or what it throws. */
 export function rustSync<R>(module: string, name: string, args: unknown[]): R {
-  return sync(call(module, name, args, false));
+  return moduleCall(module, name, args, false);
 }
 
 /** A module function the core runs, whose answer nothing waits for. */
 export function rustOp(module: string, name: string, args: unknown[]): void {
-  const out: any = call(module, name, args, false);
-  if (out.error !== undefined) throw thrownError(out.error);
+  moduleCall(module, name, args, false);
 }
 
 /** A module function the core runs: a promise of its answer. */
 export function rustAsync<R>(module: string, name: string, args: unknown[]): Promise<R> {
-  return later<R>((): any => call(module, name, args, true));
-}
-
-function member(cls: string, name: string, kind: string, self: number, args: unknown[], wait: boolean): any {
-  return JSON.parse(classCall(cls, name, kind, self, JSON.stringify(encode(args)), wait));
+  return later<R>((): any => moduleCall(module, name, args, true));
 }
 
 /** A new instance of class `cls`: its id. */
 export function classNew(cls: string, args: unknown[]): number {
-  const out: any = member(cls, "", "new", 0, args, false);
-  if (out.error !== undefined) throw thrownError(out.error);
-  return out.ok.$instance;
+  return classCall(cls, "", "new", undefined, args, false);
 }
 
 /** A class's member (`kind`: `method`, `get`, `set`, `static`) run in the call. */
-export function classSync<R>(cls: string, name: string, kind: string, self: number, args: unknown[]): R {
-  return sync(member(cls, name, kind, self, args, false));
+export function classSync<R>(cls: string, name: string, kind: string, self: unknown, args: unknown[]): R {
+  if (following && kind === "get") {
+    const o: any = self;
+    followers.get(o)?.track();
+  }
+  return classCall(cls, name, kind, self, args, false);
 }
 
 /** A class's `async` member: a promise of the core's answer. */
-export function classAsync<R>(cls: string, name: string, kind: string, self: number, args: unknown[]): Promise<R> {
-  return later<R>((): any => member(cls, name, kind, self, args, true));
+export function classAsync<R>(cls: string, name: string, kind: string, self: unknown, args: unknown[]): Promise<R> {
+  return later<R>((): any => classCall(cls, name, kind, self, args, true));
 }
 
 /** Frees instance `id` (`dispose()`). */
 export function classFree(id: number): void {
   objects.delete(id);
-  const why = classDispose(id);
-  if (why !== "") throw new TypeError(why);
+  classDispose(id);
 }

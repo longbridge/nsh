@@ -121,6 +121,7 @@ impl RustApp {
     ) -> Option<(IosBinary, PathBuf)> {
         [
             (IosBinary::Host, "ios-host"),
+            (IosBinary::Host, "ios-host-tsl"),
             (IosBinary::App, "ios-app"),
             (IosBinary::RustApp, "rust-ios"),
         ]
@@ -346,19 +347,107 @@ impl RustApp {
         self.host(platform, runner, triple)
     }
 
-    /// The development host of `platform` on ts-lite with the app's crates
-    /// (`nsh run --vm tsl`): the workspace's `windows-host-tsl` or
-    /// `macos-host-tsl`.
-    pub(crate) fn ts_lite_host(&self, platform: Platform) -> anyhow::Result<PathBuf> {
-        let (dir, what) = match platform {
-            Platform::Windows => ("windows-host-tsl", "the Windows host with ts-lite"),
-            Platform::MacOs => ("macos-host-tsl", "the macOS host with ts-lite"),
-            _ => anyhow::bail!("no host of this platform is built with ts-lite yet"),
-        };
-        let triple = crate::runtime::build_target(platform, None, None)?;
-        let package = self.bin(dir);
-        let release = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed) && !self.shared;
-        self.build_profiled(&self.workspace, &package, triple, release, None, &[], what)
+    /// Compiles the app of entry `entry` with ts-lite and the app's crates
+    /// (`nsh package --vm tsl`): the bytes its runner reads. `info`: what
+    /// `appInfo()` reports, as JSON (`None`: what `nsh.json` says, as a
+    /// development build).
+    #[cfg(feature = "tsl")]
+    pub(crate) fn ts_lite_package(
+        &self,
+        entry: &Path,
+        info: Option<&str>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let (_, bytes) = self.ts_lite_compile(entry, info.map(std::ffi::OsStr::new))?;
+        Ok(bytes)
+    }
+
+    /// [`Self::ts_lite_package`] for an update over the air, with the app's
+    /// sources (`nsh_tsl::App::publish`).
+    #[cfg(feature = "tsl")]
+    pub(crate) fn ts_lite_publish(
+        &self,
+        entry: &Path,
+        info: &str,
+    ) -> anyhow::Result<(Vec<u8>, String)> {
+        let file = self.workspace.join("compile-tsl").join("app.sources");
+        let mut sources = std::ffi::OsString::from("--sources=");
+        sources.push(&file);
+        let (_, bytes) = self.ts_lite_compile(entry, [std::ffi::OsStr::new(info), &sources])?;
+        let text =
+            std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+        let _ = std::fs::remove_file(&file);
+        Ok((bytes, text))
+    }
+
+    /// Compiles extension `id` with entry module `entry` for apps with this
+    /// one's crates: its code (`nsh_tsl::extensions::ExtensionCode`) and the
+    /// files it was compiled from.
+    #[cfg(feature = "tsl")]
+    pub(crate) fn ts_lite_extension(
+        &self,
+        entry: &Path,
+        id: &str,
+    ) -> anyhow::Result<(Vec<u8>, Vec<PathBuf>)> {
+        let arg = std::ffi::OsString::from(format!("--extension={id}"));
+        let (said, code) = self.ts_lite_compile(entry, [&arg])?;
+        Ok((code, said.lines().map(PathBuf::from).collect()))
+    }
+
+    /// Compiles the app of entry `entry` as [`Self::ts_lite_package`] for a
+    /// development host: whether one running the build before can go on with
+    /// it, and the bytes; `None` when nothing changed since. `restart`: the
+    /// build is no update of the one before.
+    #[cfg(feature = "tsl")]
+    pub(crate) fn ts_lite_dev_build(
+        &self,
+        entry: &Path,
+        restart: bool,
+    ) -> anyhow::Result<Option<(bool, Vec<u8>)>> {
+        // What the program goes on from.
+        let state = self.workspace.join("compile-tsl").join("app.state");
+        if restart {
+            let _ = std::fs::remove_file(&state);
+        }
+        let mut arg = std::ffi::OsString::from("--hot=");
+        arg.push(&state);
+        let (said, bytes) = self.ts_lite_compile(entry, Some(&arg))?;
+        Ok(match said.trim() {
+            "unchanged" => None,
+            said => Some((said == "update", bytes)),
+        })
+    }
+
+    /// Runs the app's compiler (`nsh_tsl::package_main`): what it printed and
+    /// wrote.
+    #[cfg(feature = "tsl")]
+    fn ts_lite_compile(
+        &self,
+        entry: &Path,
+        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        let program = self.build_profiled(
+            &self.workspace,
+            &self.bin("compile-tsl"),
+            None,
+            true,
+            None,
+            &[],
+            "the app's compiler with ts-lite",
+        )?;
+        let out = self.workspace.join("compile-tsl").join("app.nshc");
+        let output = std::process::Command::new(&program)
+            .arg(entry)
+            .arg(&out)
+            .args(args)
+            .output()
+            .with_context(|| format!("run {}", program.display()))?;
+        if !output.status.success() {
+            anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim_end());
+        }
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        let bytes = std::fs::read(&out).with_context(|| format!("read {}", out.display()))?;
+        let _ = std::fs::remove_file(&out);
+        Ok((said, bytes))
     }
 
     /// The development host `nsh test --target` runs the app in: a Rust
@@ -377,10 +466,13 @@ impl RustApp {
         triple: Option<&str>,
     ) -> anyhow::Result<PathBuf> {
         let name = match (platform, runner) {
+            (Platform::Linux, false) if crate::tsl::packages_apps() => "linux-host-tsl",
             (Platform::Linux, false) => "linux-host",
             (Platform::Linux, true) => "linux-app",
+            (Platform::MacOs, false) if crate::tsl::packages_apps() => "macos-host-tsl",
             (Platform::MacOs, false) => "macos-host",
             (Platform::MacOs, true) => "macos-app",
+            (Platform::Windows, false) if crate::tsl::packages_apps() => "windows-host-tsl",
             (Platform::Windows, false) => "windows-host",
             (Platform::Windows, true) => "windows-app",
             (Platform::Tui, false) => "tui-host",
@@ -389,6 +481,7 @@ impl RustApp {
             }
             (Platform::Gpui, false) => "gpui-host",
             (Platform::Gpui, true) => unreachable!("GPUI apps are embedded, never packaged"),
+            (_, false) if crate::tsl::packages_apps() => "ios-host-tsl",
             (_, false) => "ios-host",
             (_, true) => "ios-app",
         };
@@ -639,7 +732,9 @@ impl RustApp {
                 Vec::new()
             };
             let trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
-            let features: &[&str] = if dev && !rust {
+            let features: &[&str] = if dev && !rust && crate::tsl::packages_apps() {
+                &["--no-default-features", "--features", "tsl,dev"]
+            } else if dev && !rust {
                 &["--features", "dev"]
             } else {
                 &trimmed

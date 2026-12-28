@@ -7,7 +7,7 @@ use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{
     ApproxTextEngine, EventKind, EventPayload, MountBatch, MountItem, NodeId, Size, geometry::px,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig, HotUpdate, MountSink};
+use nsh_engine::{Engine, EngineConfig, HotUpdate, MountSink};
 
 struct ChannelSink(Sender<MountBatch>, Sender<()>, Sender<String>);
 
@@ -117,18 +117,68 @@ fn drain(rx: &Receiver<MountBatch>, screen: &mut Screen) {
     }
 }
 
-fn update(dir: &Path, previous: &mut nsh_bundler::HotBundle, n: u32) -> Option<HotUpdate> {
-    let next =
-        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
-    let patch = next.patch(previous);
-    *previous = next;
-    match patch {
-        nsh_bundler::HotPatch::Update { code, source_map } => Some(HotUpdate {
+/// The development builds of the app of a directory, for the VM the tests
+/// run on.
+enum Builds {
+    QuickJs(Box<nsh_bundler::HotBundle>),
+    #[cfg(feature = "tsl")]
+    TsLite(Box<nsh_tsl::hot::Builder>),
+}
+
+impl Builds {
+    /// The first, as `nsh dev` compiles it.
+    fn start(dir: &Path) -> (nsh_engine::App, Self) {
+        let entry = dir.join("App.tsx");
+        #[cfg(feature = "tsl")]
+        if crate::vm::ts_lite() {
+            let entry = entry.canonicalize().unwrap();
+            let sets = [nsh_base::registry()];
+            let mut builder = nsh_tsl::hot::Builder::new(&entry.to_string_lossy(), &sets, None);
+            let nsh_tsl::hot::Build::Start(package) = builder.build().unwrap() else {
+                panic!("the first build starts the app");
+            };
+            let bundle = nsh_engine::Bundle::ts_lite_package(package.to_bytes());
+            return (
+                nsh_engine::App::Js(bundle.unwrap()),
+                Self::TsLite(Box::new(builder)),
+            );
+        }
+        let sets = [nsh_base::registry().into()];
+        let bundle = nsh_bundler::bundle_hot(&entry, &sets).unwrap();
+        let (code, map) = bundle.script();
+        // Without the functions' source text.
+        let bytecode = nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &sets).unwrap();
+        // SAFETY: compiled just now by this runtime.
+        let app = unsafe { crate::vm::bytecode(bytecode) }.with_source_map(map.unwrap());
+        (nsh_engine::App::Js(app), Self::QuickJs(Box::new(bundle)))
+    }
+
+    /// Build `n`, an update of the one before.
+    fn update(&mut self, dir: &Path, n: u32) -> HotUpdate {
+        let (code, source_map) = match self {
+            Self::QuickJs(previous) => {
+                let sets = [nsh_base::registry().into()];
+                let next = nsh_bundler::bundle_hot(&dir.join("App.tsx"), &sets).unwrap();
+                let patch = next.patch(previous);
+                **previous = next;
+                match patch {
+                    nsh_bundler::HotPatch::Update { code, source_map } => (code, source_map),
+                    other => panic!("expected an update, got {other:?}"),
+                }
+            }
+            #[cfg(feature = "tsl")]
+            Self::TsLite(builder) => match builder.build().unwrap() {
+                nsh_tsl::hot::Build::Update(package) => {
+                    (nsh_tsl::update_code(&package.to_bytes()), None)
+                }
+                other => panic!("expected an update, got {other:?}"),
+            },
+        };
+        HotUpdate {
             name: format!("hot-{n}.js"),
             code,
             source_map: source_map.map(Into::into),
-        }),
-        other => panic!("expected an update, got {other:?}"),
+        }
     }
 }
 
@@ -152,21 +202,12 @@ fn edits_replace_modules_and_keep_unrelated_state() {
     )
     .unwrap();
 
-    let mut bundle =
-        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
-    let (code, map) = bundle.script();
-    // As `nsh dev` compiles it: without the functions' source text.
-    let bytecode =
-        nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &[nsh_base::registry().into()])
-            .unwrap();
+    let (app, mut builds) = Builds::start(&dir);
     let (tx, rx) = crossbeam_channel::unbounded();
     let (failed_tx, failed) = crossbeam_channel::unbounded();
     let (errors_tx, errors) = crossbeam_channel::unbounded();
     let config = EngineConfig {
-        // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
-        ),
+        app,
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -219,21 +260,21 @@ fn edits_replace_modules_and_keep_unrelated_state() {
         COUNTER.replace("{greeting} {c()}", "{greeting}: {c()}"),
     )
     .unwrap();
-    control.hot_update(update(&dir, &mut bundle, 1).unwrap());
+    control.hot_update(builds.update(&dir, 1));
     drain(&rx, &mut screen);
     assert_eq!(screen.texts(), ["app 2", "counter: 0"]);
 
     // A plain module edit reaches the components that import it.
     press(screen.find("counter").unwrap());
     std::fs::write(dir.join("words.ts"), WORDS.replace("counter", "taps")).unwrap();
-    control.hot_update(update(&dir, &mut bundle, 2).unwrap());
+    control.hot_update(builds.update(&dir, 2));
     drain(&rx, &mut screen);
     assert_eq!(screen.texts(), ["app 2", "taps: 0"]);
 
     // An edit of the root component renders it again, and what it renders:
     // their own state starts afresh.
     std::fs::write(dir.join("App.tsx"), APP.replace("app {n()}", "app! {n()}")).unwrap();
-    control.hot_update(update(&dir, &mut bundle, 3).unwrap());
+    control.hot_update(builds.update(&dir, 3));
     drain(&rx, &mut screen);
     assert_eq!(screen.texts(), ["app! 0", "taps: 0"]);
 
@@ -245,19 +286,20 @@ fn edits_replace_modules_and_keep_unrelated_state() {
         "const c = signal(0);\n  if (c() === 0) throw new Error(\"broken counter\");",
     );
     std::fs::write(dir.join("Counter.tsx"), &broken).unwrap();
-    control.hot_update(update(&dir, &mut bundle, 4).unwrap());
+    control.hot_update(builds.update(&dir, 4));
     drain(&rx, &mut screen);
     assert_eq!(screen.texts(), ["app! 0"]);
     let error = errors.try_recv().expect("the error is reported");
     assert!(error.contains("broken counter"), "{error}");
     assert!(error.contains("Counter.tsx:"), "not symbolicated: {error}");
     std::fs::write(dir.join("Counter.tsx"), &counter).unwrap();
-    control.hot_update(update(&dir, &mut bundle, 5).unwrap());
+    control.hot_update(builds.update(&dir, 5));
     drain(&rx, &mut screen);
     assert_eq!(screen.texts(), ["app! 0", "taps: 0"]);
     assert!(failed.try_recv().is_err(), "no update needed a reload");
 
-    // A native module the running bundle does not import: a reload.
+    // A native module the running bundle does not import: a reload, unless
+    // the app is one program.
     std::fs::write(
         dir.join("Counter.tsx"),
         format!(
@@ -265,9 +307,20 @@ fn edits_replace_modules_and_keep_unrelated_state() {
         ),
     )
     .unwrap();
-    let next =
-        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
-    assert!(matches!(next.patch(&bundle), nsh_bundler::HotPatch::Reload));
+    match &mut builds {
+        Builds::QuickJs(bundle) => {
+            let sets = [nsh_base::registry().into()];
+            let next = nsh_bundler::bundle_hot(&dir.join("App.tsx"), &sets).unwrap();
+            assert!(matches!(next.patch(bundle), nsh_bundler::HotPatch::Reload));
+        }
+        #[cfg(feature = "tsl")]
+        Builds::TsLite(_) => {
+            control.hot_update(builds.update(&dir, 6));
+            drain(&rx, &mut screen);
+            assert_eq!(screen.texts(), ["app! 0", "taps: 0"]);
+            assert!(failed.try_recv().is_err(), "no update needed a reload");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -318,20 +371,18 @@ fn entry_edits_keep_navigation_and_state() {
         .into_iter()
         .enumerate()
     {
-        let app = NAV_APP.replace("MOUNT", mount);
+        let source = NAV_APP.replace("MOUNT", mount);
         let dir = std::env::temp_dir().join(format!("nsh-hot-nav-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("App.tsx"), &app).unwrap();
+        std::fs::write(dir.join("App.tsx"), &source).unwrap();
         let sets = [nsh_base::registry()];
-        let described: Vec<_> = sets.iter().map(Into::into).collect();
-        let mut bundle = nsh_bundler::bundle_hot(&dir.join("App.tsx"), &described).unwrap();
-        let (code, map) = bundle.script();
+        let (app, mut builds) = Builds::start(&dir);
         let (tx, rx) = crossbeam_channel::unbounded();
         let (failed_tx, failed) = crossbeam_channel::unbounded();
         let (errors_tx, errors) = crossbeam_channel::unbounded();
         let config = EngineConfig {
-            app: nsh_engine::App::Js(Bundle::source(code).with_source_map(map.unwrap())),
+            app,
             viewport: Size::new(px(390.0), px(844.0)),
             trace: false,
             content_culling: false,
@@ -394,9 +445,9 @@ fn entry_edits_keep_navigation_and_state() {
 
         // An edit of another component of the entry: only it renders again
         // (the state of the others stays).
-        let edited = app.replace("label {props.route}", "label: {props.route}");
+        let edited = source.replace("label {props.route}", "label: {props.route}");
         std::fs::write(dir.join("App.tsx"), &edited).unwrap();
-        control.hot_update(update(&dir, &mut bundle, 1).unwrap());
+        control.hot_update(builds.update(&dir, 1));
         drain(&rx, &mut screen);
         let labelled = state.map(|t| t.replace("label ", "label: "));
         assert_eq!(screen.texts(), labelled, "{mount}");
@@ -409,7 +460,7 @@ fn entry_edits_keep_navigation_and_state() {
             "<NavStack state={nav} style={{ flex: 1, gap: 1 }}>",
         );
         std::fs::write(dir.join("App.tsx"), &edited).unwrap();
-        control.hot_update(update(&dir, &mut bundle, 2).unwrap());
+        control.hot_update(builds.update(&dir, 2));
         drain(&rx, &mut screen);
         let fresh = labelled.map(|t| t.replace("local 1", "local 0"));
         assert_eq!(screen.texts(), fresh, "{mount}");
@@ -417,7 +468,7 @@ fn entry_edits_keep_navigation_and_state() {
         // A changed initializer starts afresh.
         let edited = edited.replace("signal(0)", "signal(10)");
         std::fs::write(dir.join("App.tsx"), &edited).unwrap();
-        control.hot_update(update(&dir, &mut bundle, 3).unwrap());
+        control.hot_update(builds.update(&dir, 3));
         drain(&rx, &mut screen);
         assert!(
             screen.texts().contains(&"taps 10".to_owned()),
@@ -472,14 +523,12 @@ fn nested_hot_components_render_the_stacks_screen() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("App.tsx"), NESTED_NAV_APP).unwrap();
     let sets = [nsh_base::registry()];
-    let described: Vec<_> = sets.iter().map(Into::into).collect();
-    let mut bundle = nsh_bundler::bundle_hot(&dir.join("App.tsx"), &described).unwrap();
-    let (code, map) = bundle.script();
+    let (app, mut builds) = Builds::start(&dir);
     let (tx, rx) = crossbeam_channel::unbounded();
     let (failed_tx, _failed) = crossbeam_channel::unbounded();
     let (errors_tx, errors) = crossbeam_channel::unbounded();
     let config = EngineConfig {
-        app: nsh_engine::App::Js(Bundle::source(code).with_source_map(map.unwrap())),
+        app,
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -549,9 +598,7 @@ fn nested_hot_components_render_the_stacks_screen() {
         "<View><Text>shell</Text>{props.children}</View>",
     );
     std::fs::write(dir.join("App.tsx"), edited).unwrap();
-    engine
-        .control()
-        .hot_update(update(&dir, &mut bundle, 1).unwrap());
+    engine.control().hot_update(builds.update(&dir, 1));
     drain(&rx, &mut screen);
     assert_eq!(screen.texts(), ["home page", "shell"]);
     assert!(errors.try_recv().is_err(), "no errors");
@@ -591,21 +638,12 @@ fn modules_awaiting_at_the_top_level_start_and_update() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("App.tsx"), AWAITING_APP).unwrap();
     std::fs::write(dir.join("store.ts"), AWAITING_STORE).unwrap();
-    let mut bundle =
-        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
-    let (code, map) = bundle.script();
-    // As `nsh dev` compiles it.
-    let bytecode =
-        nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &[nsh_base::registry().into()])
-            .unwrap();
+    let (app, mut builds) = Builds::start(&dir);
     let (tx, rx) = crossbeam_channel::unbounded();
     let (failed_tx, failed) = crossbeam_channel::unbounded();
     let (errors_tx, errors) = crossbeam_channel::unbounded();
     let config = EngineConfig {
-        // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
-        ),
+        app,
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -654,7 +692,7 @@ fn modules_awaiting_at_the_top_level_start_and_update() {
     // An edit of the entry, which awaits: the tree and its signal stay.
     let app = AWAITING_APP.replace("{label} {n()}", "{label}! {n()}");
     std::fs::write(dir.join("App.tsx"), &app).unwrap();
-    control.hot_update(update(&dir, &mut bundle, 1).unwrap());
+    control.hot_update(builds.update(&dir, 1));
     drain(&rx, &mut screen);
     assert_eq!(screen.texts(), ["app! 1", "store"]);
 
@@ -664,7 +702,7 @@ fn modules_awaiting_at_the_top_level_start_and_update() {
         AWAITING_STORE.replace("\"store\"", "\"second\""),
     )
     .unwrap();
-    control.hot_update(update(&dir, &mut bundle, 2).unwrap());
+    control.hot_update(builds.update(&dir, 2));
     drain(&rx, &mut screen);
     assert_eq!(screen.texts(), ["app! 1", "second"]);
     assert!(failed.try_recv().is_err(), "no update needed a reload");
@@ -726,21 +764,13 @@ fn start_hot(
     for (file, source) in files {
         std::fs::write(dir.join(file), source).unwrap();
     }
-    let bundle =
-        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
-    let (code, map) = bundle.script();
-    let bytecode =
-        nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &[nsh_base::registry().into()])
-            .unwrap();
+    let (app, _) = Builds::start(&dir);
     let (tx, rx) = crossbeam_channel::unbounded();
     let (failed_tx, _failed) = crossbeam_channel::unbounded();
     let (errors_tx, errors) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        // SAFETY: compiled just now by this runtime.
-        ..EngineConfig::new(nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
-        ))
+        ..EngineConfig::new(app)
     };
     let engine = Engine::start(
         config,

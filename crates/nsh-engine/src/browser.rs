@@ -386,8 +386,12 @@ impl Script {
         self.0.fetch_refused(id, message, url);
     }
     pub(crate) fn collect_garbage(&self) {}
+    pub(crate) fn trim_memory(&self) {}
     pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
         (0, std::time::Duration::ZERO)
+    }
+    pub(crate) fn keeps_garbage(&self) -> bool {
+        false
     }
     pub(crate) fn heap_usage(&self) -> (u64, u64) {
         (0, 0)

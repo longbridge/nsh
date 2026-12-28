@@ -258,3 +258,120 @@ fn fetch_goes_through_the_engines_network() {
         ["https://api.example.com/hello"]
     );
 }
+
+/// `Application.on`: the platform's quit requests and reopening reach the
+/// app, and the engine's stop waits for what its quit listener does.
+#[test]
+fn application_events_and_the_quit_listeners() {
+    use nsh_core::{
+        EventPayload, ROOT_ID,
+        desktop::{DesktopCommand, WindowEvent},
+        platform::{Idiom, Os},
+    };
+    let _ = env_logger::builder().is_test(true).try_init();
+    let mut config = config("../crates/nsh-engine/tests/tsl/quit.tsx");
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let network = std::sync::Arc::new(EchoNetwork(std::sync::Mutex::default()));
+    config.network = Some(network.clone());
+    let (engine, rx) = start_with(config);
+    // The platform leaves quitting to the app (`false`), or no longer.
+    let quits_on_request = |batch: &MountBatch, on: bool| {
+        let command = format!("{:?}", DesktopCommand::SetQuitOnRequest(on));
+        batch
+            .items
+            .iter()
+            .any(|i| format!("{i:?}").contains(&command))
+    };
+    let mut listens = false;
+    while let Ok(batch) = rx.recv_timeout(Duration::from_secs(20)) {
+        listens |= quits_on_request(&batch, false);
+        if listens {
+            break;
+        }
+    }
+    assert!(listens, "the app hears quit requests");
+    let send = |event: WindowEvent| {
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::Window,
+            EventPayload::Window(Box::new(event)),
+        );
+    };
+    send(WindowEvent::QuitRequest);
+    assert!(wait_for(&rx, "asked 1").0.contains(&"asked 1".to_owned()));
+    // The second stops listening: quit requests quit again.
+    send(WindowEvent::QuitRequest);
+    let mut quits = false;
+    while let Ok(batch) = rx.recv_timeout(Duration::from_secs(2)) {
+        quits |= quits_on_request(&batch, true);
+        if quits {
+            break;
+        }
+    }
+    assert!(quits, "quit requests quit again");
+    send(WindowEvent::Reopen);
+    assert!(
+        wait_for(&rx, "reopened 1")
+            .0
+            .contains(&"reopened 1".to_owned())
+    );
+    drop(engine);
+    assert_eq!(*network.0.lock().unwrap(), ["https://api.example.com/bye"]);
+}
+
+/// A call into the app that runs over its budget ends and is reported; the
+/// app goes on. `process.exit` asks the platform to exit.
+#[test]
+fn calls_over_their_budget_end() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let mut config = config("../crates/nsh-engine/tests/tsl/budget.tsx");
+    config.limits.call_budget = Duration::from_millis(100);
+    config.limits.load_budget = Duration::MAX;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (errors, reported) = crossbeam_channel::unbounded();
+    struct Sink(Sender<MountBatch>, Sender<String>);
+    impl MountSink for Sink {
+        fn submit(&self, batch: MountBatch) {
+            let _ = self.0.send(batch);
+        }
+
+        fn report(&self, error: &nsh_engine::AppError) {
+            let _ = self.1.send(error.message.clone());
+        }
+    }
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(tx, errors)).unwrap();
+    let (_, pressed) = wait_for(&rx, "count 0");
+    let press = |id| {
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, nsh_core::EventPayload::None);
+    };
+    press(pressed[0]);
+    let error = reported.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(error.contains("budget of 100 ms"), "{error}");
+    press(pressed[1]);
+    assert!(wait_for(&rx, "count 1").0.contains(&"count 1".to_owned()));
+}
+
+/// The root of an app embedded in another one is on the host's surface; a
+/// desktop app of its own gets a window for it.
+#[test]
+fn an_embedded_root_opens_no_window() {
+    let opens = |standalone: bool| {
+        let mut config = config("../crates/nsh-engine/tests/tsl/inline.tsx");
+        config.environment.os = nsh_core::platform::Os::MacOs;
+        config.context = nsh_engine::desktop_context(standalone);
+        let (engine, rx) = start_with(config);
+        let mut opens = false;
+        let mut wait = Duration::from_secs(30);
+        while let Ok(batch) = rx.recv_timeout(wait) {
+            opens |= format!("{:?}", batch.items).contains("OpenWindow");
+            wait = Duration::from_millis(300);
+        }
+        drop(engine);
+        opens
+    };
+    assert!(opens(true));
+    assert!(!opens(false));
+}

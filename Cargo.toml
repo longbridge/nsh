@@ -50,6 +50,7 @@ unicode-linebreak = "0.1.5"
 nsh-core = { version = "=0.11.0", path = "crates/nsh-core" }
 nsh-package = { version = "=0.11.0", path = "crates/nsh-package" }
 nsh-i18n = { version = "=0.11.0", path = "crates/nsh-i18n" }
+nsh-intl = { version = "=0.11.0", path = "crates/nsh-intl" }
 nsh-updater = { version = "=0.11.0", path = "crates/nsh-updater" }
 # Without `highlight`: the platforms turn it on, the CLI and the bundler leave it off.
 nsh-base = { version = "=0.11.0", path = "crates/nsh-base", default-features = false }

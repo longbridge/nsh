@@ -100,7 +100,7 @@ function broken(sources: Source[]): string {
   lines.push(`batch: ${log.join(", ")}`);
 }
 
-// An error leaves the queue usable.
+// An error leaves the queue usable; what else is to run runs.
 {
   const a = cell(0);
   let ran = 0;
@@ -145,6 +145,49 @@ function broken(sources: Source[]): string {
   if (stop !== null) stop();
   write(a, 2);
   lines.push(`dispose: ${before} then ${a.observers.length}, cleaned ${cleaned}`);
+}
+
+// An effect writes a signal before it reads it: only a write after the read
+// of the same run concerns it. One that throws or goes half way through its
+// run keeps no link it did not make.
+{
+  const go = cell(0);
+  const own = cell(0);
+  const late = cell(0);
+  let ran = 0;
+  let stop: (() => void) | null = null;
+  root((d: () => void): void => {
+    stop = d;
+    renderEffect((): void => {
+      const turn = get(go);
+      ran++;
+      write(own, own.value + 1);
+      get(own);
+      if (turn === 2) throw new Error("half way");
+      if (turn === 4 && stop !== null) stop();
+      get(late);
+    });
+  });
+  const counts: number[] = [ran];
+  const set = (c: Cell<number>, v: number): void => {
+    try {
+      write(c, v);
+    } catch {
+      counts.push(-1);
+    }
+    counts.push(ran);
+  };
+  set(go, 1);
+  set(late, 1);
+  set(go, 2);
+  set(late, 2);
+  set(go, 3);
+  set(late, 3);
+  set(own, 100);
+  set(go, 4);
+  set(late, 4);
+  set(go, 5);
+  lines.push(`own writes: ${counts.join(" ")}, links ${broken([go, own, late])} ${go.observers.length + own.observers.length + late.observers.length}`);
 }
 
 // Random graphs whose memos read other sources at each run, against the same

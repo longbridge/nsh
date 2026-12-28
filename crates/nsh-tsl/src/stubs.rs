@@ -24,6 +24,27 @@ pub(crate) fn exported_names(source: &str) -> HashSet<String> {
     out
 }
 
+/// The values among [`exported_names`]: no types.
+pub(crate) fn exported_values(source: &str) -> Vec<String> {
+    let types = |line: &str| {
+        let rest = line.strip_prefix("export ").unwrap_or(line);
+        let rest = rest.strip_prefix("declare ").unwrap_or(rest);
+        rest.starts_with("type ") || rest.starts_with("interface ")
+    };
+    let mut out: Vec<String> = source
+        .lines()
+        .filter(|line| !types(line))
+        .flat_map(|line| match declared_name(line) {
+            Some(name) => vec![name],
+            None => reexported_names(line).map_or_else(Vec::new, Iterator::collect),
+        })
+        .collect();
+    out.sort();
+    // (Overloads.)
+    out.dedup();
+    out
+}
+
 /// The names a one-line `export { … }` (or `export type { … }`) statement
 /// starting `line` exports.
 fn reexported_names(line: &str) -> Option<impl Iterator<Item = String> + '_> {

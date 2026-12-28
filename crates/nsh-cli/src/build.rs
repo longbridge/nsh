@@ -532,6 +532,8 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
     }
     for (name, bytes) in files {
         let path = out.join(name);
+        // (A new file: an app that runs may use the one there.)
+        let _ = fs::remove_file(&path);
         fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
     }
     // The app's id, which names where it keeps its data, and the links it

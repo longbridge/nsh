@@ -82,7 +82,7 @@ const APP: &str = r#"import { mount, signal, Text } from "nsh";
 import { Loader } from "test/loader";
 
 const shown = signal("waiting");
-const settled = async (p) => { try { return String(await p); } catch (e) { return `${e.constructor.name}: ${e.message}`; } };
+const settled = async (p: any) => { try { return String(await p); } catch (e) { return `${e.constructor.name}: ${e.message}`; } };
 setTimeout(async () => {
   const lines = [];
   // async fn: nothing has run when the call returns, nor after a microtask.

@@ -46,6 +46,8 @@ pub(crate) struct DevSession {
     hot: std::cell::RefCell<Option<nsh_bundler::HotBundle>>,
     /// Persistent incremental hot bundler reused across edits.
     hot_bundler: std::cell::RefCell<Option<nsh_bundler::HotBundler>>,
+    /// The app as ts-lite compiles it, for hosts built with it.
+    ts_lite: std::cell::RefCell<crate::tsl::DevApp>,
     /// Cached `(code, source_map)` of the last `hot.script()` so unchanged
     /// rebuilds skip re-joining all modules and source maps.
     last_script: std::cell::RefCell<Option<(String, Option<String>)>>,
@@ -176,6 +178,7 @@ impl DevSession {
             devices,
             hot: Default::default(),
             hot_bundler: Default::default(),
+            ts_lite: Default::default(),
             last_script: Default::default(),
             watch_files: Default::default(),
             builds: Cell::new(0),
@@ -455,7 +458,15 @@ impl DevSession {
                 .or_else(|| crate::package::app_id(&self.entry).ok())
         };
         if self.release {
-            match build::compile_with_id(&self.entry, true, self.app_id.as_deref()) {
+            let built = build::compile_with_id(&self.entry, true, self.app_id.as_deref()).and_then(
+                |mut built| {
+                    if crate::tsl::packages_apps() {
+                        built.bytecode = self.ts_lite_code()?;
+                    }
+                    Ok(built)
+                },
+            );
+            match built {
                 Ok(built) => {
                     self.note_web_view(built.native_use.as_ref().is_none_or(|u| u.web_view));
                     self.watch_files.replace(
@@ -547,7 +558,22 @@ impl DevSession {
                         .collect(),
                 );
                 self.serve_assets(&built);
+                // ts-lite's code comes of the sources, types included, not of
+                // the script: the server keeps none for the next build.
+                let mut ts_lite = None;
+                if crate::tsl::packages_apps() {
+                    self.server.forget_compiled();
+                    let restart = hot_patch.is_none();
+                    match (self.ts_lite.borrow_mut()).build(&self.entry, restart) {
+                        Ok(build) => ts_lite = Some(build),
+                        Err(err) => return self.failed(build::BuildError::other(err)),
+                    }
+                }
                 let patch = match hot_patch {
+                    _ if ts_lite.is_some() => {
+                        let update = ts_lite.as_mut().and_then(|b| b.update.take());
+                        update.map(|code| (code, None))
+                    }
                     Some(nsh_bundler::HotPatch::Update { code, source_map }) => {
                         Some((code, source_map))
                     }
@@ -573,7 +599,13 @@ impl DevSession {
                     },
                     patch,
                     built.ui_sets,
-                    |script| build::hot_bytecode(script).inspect(|b| bytecode = b.len()),
+                    |script| {
+                        match ts_lite {
+                            Some(build) => Ok(build.code),
+                            None => build::hot_bytecode(script),
+                        }
+                        .inspect(|b| bytecode = b.len())
+                    },
                 );
                 // Hosts may run its update even when its bytecode did not
                 // compile: the next update is computed from it.
@@ -589,6 +621,11 @@ impl DevSession {
             }
             Err(err) => self.failed(err),
         }
+    }
+
+    /// The app as ts-lite compiles it, for hosts built with it.
+    fn ts_lite_code(&self) -> Result<Vec<u8>, build::BuildError> {
+        crate::tsl::package(&self.entry, None).map_err(build::BuildError::other)
     }
 
     /// Builds the session's extensions for the API the app offers and
@@ -820,7 +857,7 @@ fn start_server(
     let addr = SocketAddr::from((host, port));
     DevServer::start(
         addr,
-        nsh_js::BYTECODE_VERSION,
+        crate::tsl::code_version(),
         Some(assets_root.to_path_buf()),
         move |event| devices.on_event(event),
     )

@@ -255,7 +255,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         .into_iter()
         .filter(|_| android)
     {
-        let built = android::build(true, dev, &abis, false, None)?;
+        let built = android::build(true, dev, false, &abis, false, None)?;
         let dest = out.join("runtime/android").join(name);
         copy(&built.join("classes.dex"), &dest.join("classes.dex"))?;
         for abi in &abis {

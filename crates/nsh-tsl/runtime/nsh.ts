@@ -2,9 +2,12 @@
 // far; see docs/nsh-integration.md in the ts-lite repository).
 import {
   batch as batchFn,
+  currentOwner,
+  hotHooks,
   memo,
   onCleanup,
   root,
+  inEffect,
   untracked as untrackedFn,
   userEffect,
   lookup,
@@ -13,31 +16,36 @@ import {
   track,
   write,
 } from "nsh-reactive";
-import { ViewNode, bindProp, element, insert, prop, rootNode, spread } from "nsh:rt";
-import { beginMainWindow, openMainWindow, windowsSupported } from "native:nsh-desktop";
+import { bindProp, element, insert, prop, setRootHandler, spread } from "nsh:rt";
+import { mountRoot } from "nsh:windows";
 import {
   appInfoJson,
   colorScheme as colorSchemeName,
   environmentJson,
   hostAvailable,
   inputModality as inputModalityName,
-  hostCall,
   hostParams,
-  hostPost,
   perfMonitor,
   perfStatsJson,
   platformJson,
   setEnvironmentListener,
+  reportsWrites as hostReportsWrites,
+  reportUncaught,
+  reportWrite,
   setHostListener,
   setPerfMonitor,
   setAppearance,
+  setAppFontScale,
+  setAppTheme,
   setPerfMonitorMode,
+  setSnapMargin,
   tokenJson,
 } from "native:nsh";
 import { reduceMotion as reduceMotionNow } from "native:nsh-animated";
+import { nativeSet } from "nsh:natives";
 import { insetsKey } from "nsh:navigation";
 import { computedOrResource, linkedSignal as linkedSignalImpl, resource as resourceImpl } from "nsh:resource";
-import { Image as imageModule, WebView as webViewModule } from "nsh:rust:impl";
+import { host as platformHost, Image as imageModule, WebView as webViewModule } from "nsh:rust:impl";
 // The declarations' types (the module imports this one's values back).
 import type {
   AppInfo,
@@ -49,15 +57,19 @@ import type {
   GpuViewProps,
   ImageModule,
   InitializedResource,
+  LocaleSettings,
   NativeComponentProps,
   NativeComponentSpec,
+  NetworkState,
   PerfStats,
   PlatformInfo,
+  ReservedRegion,
   Resource,
   ResourceInfo,
   ResourceOptions,
   ResourceSource,
   SizeClass,
+  Theme,
   Tokens,
   VideoProps,
   WebViewModule,
@@ -87,7 +99,7 @@ import type {
 // The types of elements, props and events (nsh's declarations).
 export * from "nsh:types";
 // `Canvas` and its context (`runtime/canvas.ts`).
-export { Canvas, CanvasGradient, CanvasRenderingContext2D, Path2D } from "nsh:canvas";
+export { Canvas, CanvasGradient, CanvasRenderingContext2D, OffscreenCanvas, Path2D } from "nsh:canvas";
 // Animated values, `Animated`, `Easing`, motions (`runtime/animated.ts`).
 export { Animated, AnimatedNode, AnimatedValue, createAnimatedValue, createMotion, Easing, LayoutAnimation, motions } from "nsh:animated";
 // The app's keyboard shortcuts (`runtime/keymap.ts`).
@@ -117,16 +129,45 @@ function always<T>(options?: SignalOptions<T>): boolean {
   return options !== undefined && options.equals === false;
 }
 
-export function signal<T>(value: T, options?: SignalOptions<T>): Signal<T> {
+const reportsWrites = hostReportsWrites();
+/** The signals written in effects that were reported, and where. */
+const reported = new WeakSet<object>();
+const reportedAt = new Set<string>();
+
+/** The stack here (an error has one once it is thrown). */
+function callers(): string {
+  try {
+    throw new Error();
+  } catch (e) {
+    return e.stack ?? "";
+  }
+}
+
+/** Debug builds: reports, once, that the app writes `cell` in an effect. */
+function noteWrite(cell: object): void {
+  if (!inEffect() || reported.has(cell)) return;
+  reported.add(cell);
+  const stack = callers();
+  if (reportedAt.has(stack)) return;
+  reportedAt.add(stack);
+  reportWrite(stack);
+}
+
+export function signal<T>(): Signal<T | undefined>;
+export function signal<T>(value: T, options?: SignalOptions<T>): Signal<T>;
+export function signal<T>(given?: T, options?: SignalOptions<T>): Signal<T> {
+  const value = given as T;
   const cell = new Cell<T>(value, equalsOf<T>(options), always<T>(options));
   const read = (): T => {
     track(cell);
     return cell.value;
   };
   read.set = (next: T): void => {
+    if (reportsWrites) noteWrite(cell);
     write(cell, next);
   };
   read.update = (fn: (value: T) => T): void => {
+    if (reportsWrites) noteWrite(cell);
     write(cell, fn(cell.value));
   };
   return read;
@@ -137,9 +178,10 @@ export function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options: Res
 export function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
 export function computed<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>;
 // (Generic: a memo's accessor is made as a function of the type its readers
-// call, without conversions.)
-export function computed<T>(fn: (arg: any) => T | Promise<T>, options?: any): any {
-  return computedOrResource<T>(fn, options, equalsOf<T>(options), always<T>(options));
+// call, without conversions; and in what `fn` takes, the load's info or the
+// value before.)
+export function computed<R, A>(fn: (arg: A) => R, options?: any): any {
+  return computedOrResource<R, A>(fn, options, equalsOf<R>(options), always<R>(options));
 }
 
 export function resource<T>(fetcher: (info: ResourceInfo) => T | Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>;
@@ -155,8 +197,19 @@ export function linkedSignal<T>(fn: () => T, options?: SignalOptions<T>): Signal
 }
 
 export { Loading } from "nsh:resource";
+export { ErrorBoundary } from "nsh:rt";
 
 export function effect(fn: () => void | (() => void)): void {
+  const hooks = hotHooks();
+  if (hooks !== null && currentOwner() === null && hooks.running()) {
+    // Made by a module's top-level code, with no owner: it goes when a new
+    // version of the module runs.
+    root((dispose: () => void): void => {
+      hooks.undo(dispose);
+      effect(fn);
+    });
+    return;
+  }
   userEffect((): void => {
     const r: any = fn();
     if (typeof r === "function") onCleanup((): void => r());
@@ -171,8 +224,10 @@ export function untracked<T>(fn: () => T): T {
   return untrackedFn(fn);
 }
 
-export function cleanup(fn: () => void): void {
+/** (Returns `fn`: QuickJS's does, undeclared.) */
+export function cleanup(fn: () => void): () => void {
   onCleanup(fn);
+  return fn;
 }
 
 export interface Context<T> {
@@ -183,10 +238,21 @@ export interface Context<T> {
 
 export function context<T>(defaultValue: T): Context<T> {
   const key = {};
+  let otherwise = defaultValue;
   const read = (): T => {
     const found = lookup(key);
-    return found.found ? (found.value as T) : defaultValue;
+    return found.found ? (found.value as T) : otherwise;
   };
+  const hooks = hotHooks();
+  if (hooks !== null) {
+    hooks.context(
+      key,
+      (): unknown => otherwise,
+      (value: any): void => {
+        otherwise = value;
+      },
+    );
+  }
   read.key = key;
   // `<Ctx.Provider value={…}>`: an owner that sets the value, then reads
   // the children under it (once: they do not run it again).
@@ -209,26 +275,15 @@ export function provideContext<T>(ctx: Context<T>, value: T): void {
 
 /** Renders `app` as the app root; returns a function that removes it. */
 export function mount(app: (props: any) => unknown, props?: unknown): () => void {
-  return root((dispose: () => void): (() => void) => {
-    // On a desktop the app's content goes in the implicit first window, a
-    // modal in the root the platform opens as the main window (nsh-js's
-    // `begin_implicit` / `finish_implicit`); elsewhere in the root itself.
-    // (What the app sets and asks of the main window while it renders goes
-    // with the window's opening.)
-    const win: ViewNode | null = windowsSupported() ? element("modal") : null;
-    if (win !== null) {
-      beginMainWindow(win.id);
-      insert(rootNode, win);
-    }
-    const out: any = untrackedFn((): unknown => app(props === undefined ? {} : props));
-    if (win === null) {
-      insert(rootNode, out);
-    } else {
-      insert(win, out);
-      openMainWindow(win.id);
-    }
+  const hooks = hotHooks();
+  const kept = hooks === null ? null : hooks.reuse(app, props !== undefined);
+  if (kept !== null) return kept;
+  const remove = root((dispose: () => void): (() => void) => {
+    mountRoot((): any => app(props === undefined ? {} : props));
     return dispose;
   });
+  if (hooks !== null) hooks.mounted(app, remove);
+  return remove;
 }
 
 // The primitives: compiled in place by the JSX compiler (`nsh-jsx`); their
@@ -273,9 +328,7 @@ export function Video(props: VideoProps): JSX.Element {
 export function Overlay(props: OverlayProps): JSX.Element {
   return hostElement("overlay", props);
 }
-export function List(props: any): any {
-  return undefined;
-}
+export { list as List } from "nsh:list";
 export function Shader(props: ShaderProps): JSX.Element {
   return hostElement("shader", props);
 }
@@ -469,7 +522,9 @@ class Platform implements PlatformInfo {
 
   // `spec` read by name (its platforms are any names): dynamic.
   select<T>(spec: any): T | undefined {
-    const keys: string[] = [this.name, this.os, this.desktop ? "desktop" : "mobile"];
+    // (A platform of its own name first; each key is read once.)
+    const keys: string[] = this.name === this.os ? [this.os] : [this.name, this.os];
+    keys.push(this.desktop ? "desktop" : "mobile");
     if (this.os !== "web") keys.push("native");
     keys.push("default");
     for (const key of keys) {
@@ -515,7 +570,6 @@ const colorScheme$ = computed<"light" | "dark">((): "light" | "dark" => {
 });
 export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" => colorScheme$();
 
-/** Whether the user asked for less motion (reactive). */
 /** The environment's facts the accessors below read, as `environmentJson()` gives them. */
 interface EnvironmentFacts {
   window: Size;
@@ -528,6 +582,12 @@ interface EnvironmentFacts {
   verticalSizeClass: SizeClass;
   screenReader: boolean;
   lifecycle: "active" | "inactive" | "background";
+  accentColor: string | null;
+  reservedRegions: ReservedRegion[];
+  localeSettings: LocaleSettings;
+  network: NetworkState;
+  wakeCount: number;
+  shaders: boolean;
 }
 
 /** The environment now, read again when the platform reports a change. */
@@ -576,6 +636,24 @@ type Lifecycle = "active" | "inactive" | "background";
 const lifecycle$ = computed<Lifecycle>((): Lifecycle => facts$().lifecycle);
 export const lifecycle: Accessor<"active" | "inactive" | "background"> = (): "active" | "inactive" | "background" =>
   lifecycle$();
+/** Whether two values of the environment read the same. */
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+const accentColor$ = computed<string | null>((): string | null => facts$().accentColor);
+export const accentColor: Accessor<string | null> = (): string | null => accentColor$();
+const reservedRegions$ = computed<readonly ReservedRegion[]>((): readonly ReservedRegion[] => facts$().reservedRegions, {
+  equals: sameJson,
+});
+export const reservedRegions: Accessor<readonly ReservedRegion[]> = (): readonly ReservedRegion[] => reservedRegions$();
+const localeSettings$ = computed<LocaleSettings>((): LocaleSettings => facts$().localeSettings, { equals: sameJson });
+export const localeSettings: Accessor<LocaleSettings> = (): LocaleSettings => localeSettings$();
+const network$ = computed<NetworkState>((): NetworkState => facts$().network, { equals: sameJson });
+export const network: Accessor<NetworkState> = (): NetworkState => network$();
+const wakeCount$ = computed<number>((): number => facts$().wakeCount);
+export const wakeCount: Accessor<number> = (): number => wakeCount$();
+const shaders$ = computed<boolean>((): boolean => facts$().shaders);
+export const shadersAvailable: Accessor<boolean> = (): boolean => shaders$();
 /** What the user last gave the surface input with (reactive), `null`
  * until the first input. */
 export const inputModality: Accessor<"keyboard" | "pointer" | null> = (): "keyboard" | "pointer" | null => {
@@ -584,10 +662,37 @@ export const inputModality: Accessor<"keyboard" | "pointer" | null> = (): "keybo
   return name === "keyboard" ? "keyboard" : name === "pointer" ? "pointer" : null;
 };
 
+/** What the environment says changed here (`setLocale`). */
+export function environmentChanged(): void {
+  bump(environment);
+}
+
 /** Shows the app in `scheme`'s appearance (`"system"`: the system's). */
 export function setColorScheme(scheme: "light" | "dark" | "system"): void {
   if (!setAppearance(scheme)) throw new TypeError('setColorScheme: expected "light", "dark" or "system"');
   bump(environment);
+}
+
+/** Shows text at `scale` times its size (`"system"`: the system's scale). */
+export function setFontScale(scale: number | "system"): void {
+  if (scale === "system") {
+    setAppFontScale(null);
+    return;
+  }
+  // (Checked as the f32 the core keeps: 1e300 is no scale.)
+  if (typeof scale !== "number" || !Number.isFinite(Math.fround(scale)) || !(Math.fround(scale) > 0)) {
+    throw new TypeError('setFontScale: expected a finite number above 0 or "system"');
+  }
+  setAppFontScale(scale);
+  bump(environment);
+}
+
+/** The distance overlays without a `margin` keep from the window's edges. */
+export function setSnapToWindowMargin(points: number): void {
+  if (typeof points !== "number" || !Number.isFinite(points) || points < 0) {
+    throw new TypeError("setSnapToWindowMargin: expected a number of points, 0 or more");
+  }
+  setSnapMargin(points);
 }
 
 /** The app as it was built: `nsh.json`'s `"id"`, `"name"`, `"version"`
@@ -621,16 +726,32 @@ const tokenValues: Map<string, any> = new Map<string, any>();
 
 /** The design token `name` of the app's theme in the appearance shown
  * (reactive): a color as `#rrggbbaa`, a number, a font family. */
-export function token<K extends keyof Tokens>(name: K): Tokens[K] {
+export function token<K extends keyof Tokens>(name: K): Tokens[K];
+export function token(name: string): any {
+  // (Any name: `token as any` reads what `setTheme` added.)
   tokens();
   const dark = colorScheme$() === "dark";
   const key = dark ? `dark ${name}` : name;
   let value: any = tokenValues.get(key);
   if (value === undefined) {
     value = JSON.parse<any>(tokenJson(name, dark));
+    // (None of the theme's.)
+    if (value === null) value = undefined;
     tokenValues.set(key, value);
   }
-  return value as Tokens[K];
+  return value;
+}
+
+/** The app's theme from now on, as if `nsh.json` had it (`null`: the one it
+ * was built with). */
+export function setTheme(theme: Theme | null): void {
+  if (theme !== null && theme !== undefined && typeof theme !== "object") {
+    throw new TypeError("setTheme: expected a theme ({ cssVars }) or null");
+  }
+  const refused = setAppTheme(theme === null || theme === undefined ? null : JSON.stringify(theme));
+  if (refused !== "") throw new TypeError(`setTheme: ${refused}`);
+  tokenValues.clear();
+  bump(tokens);
 }
 
 // ----- the performance monitor -----
@@ -668,14 +789,6 @@ export const reduceMotion: Accessor<boolean> = (): boolean => reduceMotion$();
 
 // ----- the embedding app (`host`) -----
 
-/** An `Error` with a `code` (`ERR_NSH_HOST_ERROR`, ...). */
-function codeError(message: string, code: string): Error {
-  const e = new Error(message);
-  const any: any = e;
-  any.code = code;
-  return e;
-}
-
 /** A name the embedding app's handlers go by: 1 to 128 characters. */
 function checkName(name: string): void {
   if (name.length === 0 || name.length > 128) throw new TypeError(`invalid host name "${name}"`);
@@ -684,19 +797,17 @@ function checkName(name: string): void {
 /** Events kept until a listener of their name is added. */
 const INBOX_LIMIT = 256;
 
-/** `host`: the channel with the app embedding nsh (calls, posts, events
- * and launch parameters). Calls wait for their answers without a timeout
- * and `capabilities.host` is not checked yet (docs/nsh-integration.md in
- * the ts-lite repository). */
+/** `host`: the channel with the app embedding nsh. Calls and posts are the
+ * core's (`nsh-core`'s `runtime::host`: names, grants, timeouts, and where
+ * they go); the events and launch parameters are the runtime's. */
 class HostChannel {
   readonly params: any = JSON.parse(hostParams());
   private listeners: Map<string, ((data: any) => void)[]> = new Map();
   private inbox: { name: string; data: any }[] = [];
-  private calls: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }> = new Map();
-  private nextId = 1;
+  private listening = 0;
 
   constructor() {
-    setHostListener((kind: string, key: string, data: string): void => this.receive(kind, key, data));
+    setHostListener((name: string, data: string): void => this.receive(name, JSON.parse(data)));
   }
 
   available(): boolean {
@@ -704,6 +815,7 @@ class HostChannel {
   }
 
   on<T = unknown>(name: string, listener: (data: T) => void): () => void {
+    checkName(name);
     const f = (data: any): void => listener(data);
     let list = this.listeners.get(name);
     if (list === undefined) {
@@ -711,73 +823,76 @@ class HostChannel {
       this.listeners.set(name, list);
     }
     list.push(f);
+    // The events of a platform that has a host of its own (a web page's).
+    if (this.listening++ === 0) {
+      setRootHandler("onHost", (e: any): void => {
+        if (e.type === "event" && typeof e.event === "string") this.emit(e.event, e.payload);
+      });
+    }
     // What came before the first listener, once the code adding it ran.
     if (this.inbox.some((m) => m.name === name)) {
       Promise.resolve().then((): void => {
-        const kept = this.inbox.filter((m) => m.name === name);
-        this.inbox = this.inbox.filter((m) => m.name !== name);
-        for (const m of kept) this.emit(m.name, m.data);
+        while (this.listens(name)) {
+          const i = this.inbox.findIndex((m) => m.name === name);
+          if (i < 0) break;
+          this.emit(name, this.inbox.splice(i, 1)[0].data);
+        }
       });
     }
     const stop = (): void => {
       const now = this.listeners.get(name);
       if (now === undefined) return;
       const i = now.indexOf(f);
-      if (i >= 0) now.splice(i, 1);
+      if (i < 0) return;
+      now.splice(i, 1);
+      if (--this.listening === 0) setRootHandler("onHost", undefined);
     };
     onCleanup(stop);
     return stop;
   }
 
   call<T = unknown>(name: string, data?: unknown, options?: { timeout?: number }): Promise<T> {
-    return new Promise<T>((resolve: (v: T) => void, reject: (e: Error) => void): void => {
-      if (name.length === 0 || name.length > 128) {
-        reject(new TypeError(`invalid host name "${name}"`));
-        return;
-      }
-      if (!hostAvailable()) {
-        reject(codeError(`no host answers "${name}" on this platform`, "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"));
-        return;
-      }
-      const id = this.nextId++;
-      this.calls.set(id, { resolve: (v: any): void => resolve(v), reject });
-      const why = hostCall(id, name, JSON.stringify(data === undefined ? null : data));
-      if (why !== "") {
-        this.calls.delete(id);
-        reject(codeError(why, "ERR_NSH_HOST_ERROR"));
-      }
-    });
+    return platformHost.call(name, data, options) as Promise<any>;
   }
 
   post(name: string, data?: unknown): void {
     checkName(name);
-    hostPost(name, JSON.stringify(data === undefined ? null : data));
+    if (hostAvailable()) platformHost.post(name, data);
   }
 
+  private listens(name: string): boolean {
+    const list = this.listeners.get(name);
+    return list !== undefined && list.length > 0;
+  }
+
+  /** Calls the listeners of `name`, oldest first; one that throws is
+   * reported and the others still run. */
   private emit(name: string, data: any): void {
     const list = this.listeners.get(name);
     if (list === undefined) return;
-    for (const f of list.slice()) f(data);
+    for (const f of list.slice()) {
+      try {
+        batchFn((): void => f(data));
+      } catch (e) {
+        reportUncaught(e.stack ?? `${e.name}: ${e.message}`);
+      }
+    }
   }
 
-  private receive(kind: string, key: string, json: string): void {
-    if (kind === "event") {
-      const data: any = JSON.parse(json);
-      const list = this.listeners.get(key);
-      if (list === undefined || list.length === 0) {
-        this.inbox.push({ name: key, data });
-        if (this.inbox.length > INBOX_LIMIT) this.inbox.shift();
-        return;
-      }
-      this.emit(key, data);
+  /** The embedding app's event `name`: to its listeners, or kept until one
+   * is added. */
+  private receive(name: string, data: any): void {
+    if (this.listens(name)) {
+      this.emit(name, data);
       return;
     }
-    const id = Number(key);
-    const call = this.calls.get(id);
-    if (call === undefined) return;
-    this.calls.delete(id);
-    if (kind === "reply") call.resolve(JSON.parse(json));
-    else call.reject(codeError(json, "ERR_NSH_HOST_ERROR"));
+    this.inbox.push({ name, data });
+    if (this.inbox.length > INBOX_LIMIT) {
+      const gone = this.inbox.splice(0, 1)[0];
+      console.warn(
+        `nsh/host: the app did not listen to the embedding app's events; the oldest kept ("${gone.name}") was dropped`,
+      );
+    }
   }
 }
 
@@ -841,4 +956,18 @@ function nativeRenderer(
     }
     return node;
   };
+}
+
+/** The exports of the UI set the embedding app registered as `specifier`,
+ * as one object, the same on every call. */
+export function nativeModule<T extends object>(specifier: string): T {
+  const given: unknown = specifier;
+  if (typeof given !== "string") throw new TypeError("nativeModule: a specifier string");
+  const set = nativeSet(specifier);
+  if (set === undefined) {
+    throw new ReferenceError(
+      `nativeModule: nothing is registered under "${specifier}"; the embedding app registers its functions as a UI set of that name (\`Registry::ui_set("${specifier}")\` in its engines' UI sets)`,
+    );
+  }
+  return set as T;
 }

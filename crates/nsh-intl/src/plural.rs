@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 /// The plural categories the shipped languages' patterns use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Category {
+pub enum Category {
     One,
     Few,
     Many,
@@ -20,15 +20,15 @@ pub(crate) enum Category {
 /// integer digits; `v`, how many fraction digits are shown (`1.0`: 1);
 /// whether those digits are all zero (`n = 1` holds for `1.0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Operands {
-    pub(crate) i: u64,
-    pub(crate) v: usize,
-    pub(crate) zero_fraction: bool,
+pub struct Operands {
+    pub i: u64,
+    pub v: usize,
+    pub zero_fraction: bool,
 }
 
 impl Operands {
     /// `value` as its shortest digits write it (`1.5`, `2`).
-    pub(crate) fn of_f64(value: f64) -> Self {
+    pub fn of_f64(value: f64) -> Self {
         let value = value.abs();
         let fraction = value.fract() != 0.0;
         Operands {
@@ -42,18 +42,18 @@ impl Operands {
 /// A pattern by plural category. A language without a category's own
 /// pattern uses its `other` one.
 #[derive(Clone, Debug, Default, Deserialize)]
-pub(crate) struct Forms {
+pub struct Forms {
     #[serde(default)]
-    pub(crate) one: Option<String>,
+    pub one: Option<String>,
     #[serde(default)]
-    pub(crate) few: Option<String>,
+    pub few: Option<String>,
     #[serde(default)]
-    pub(crate) many: Option<String>,
-    pub(crate) other: String,
+    pub many: Option<String>,
+    pub other: String,
 }
 
 impl Forms {
-    pub(crate) fn get(&self, category: Category) -> &str {
+    pub fn get(&self, category: Category) -> &str {
         match category {
             Category::One => self.one.as_deref().unwrap_or(&self.other),
             Category::Few => self.few.as_deref().unwrap_or(&self.other),
@@ -66,7 +66,7 @@ impl Forms {
 /// The category of `n` in `tag`'s language: the CLDR cardinal rules of
 /// the shipped languages. European Portuguese (`pt-PT`) counts as English
 /// does, Brazilian (`pt`) as French.
-pub(crate) fn category(tag: &str, n: Operands) -> Category {
+pub fn category(tag: &str, n: Operands) -> Category {
     let mut subtags = tag.split(['-', '_']);
     let language = subtags.next().unwrap_or("en");
     let portugal = language == "pt" && subtags.any(|s| s.eq_ignore_ascii_case("PT"));

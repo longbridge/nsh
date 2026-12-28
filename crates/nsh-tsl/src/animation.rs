@@ -2,19 +2,19 @@
 //! (`AnimatedNode`, `AnimatedValue`, `Animated`, `Easing`, `createMotion`,
 //! `motions`, `LayoutAnimation`). As on nsh-js, everything runs in the
 //! core's animation graph: TypeScript only describes it. Its operations
-//! cross as JSON arrays (`[ANIMATION_*, node, ...]`, the codes nsh-js's
+//! cross as arrays (`[ANIMATION_*, node, ...]`, the codes nsh-js's
 //! `nsh/animated` encodes with) and are decoded here into
 //! [`AnimationOp`]s, the easings, keyframes, motions and layout animations
 //! with the core's decoders (`nsh_core::js::animation`). The core reports
 //! an animation's end (or a value read) to [`App::animations_finished`],
 //! which settles its promise in TypeScript.
 //!
-//! Temporary (docs/nsh-integration.md): ts-lite has no finalizers, so
-//! nodes and composites are never released; derived nodes made by the
-//! same operation are one node (as nsh-js's while both live), which keeps
-//! a binding that derives again on each run from growing the graph.
+//! A node is released with the last TypeScript object of it, a composite
+//! with its own ([`Animations::hold`], [`Animations::released`]). Derived
+//! nodes made by the same operation are one node while an object of it
+//! lives, as nsh-js's are.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, fmt::Write as _, rc::Rc};
 
 use nsh_core::{
     Color, Command, LayoutAnimation, Op,
@@ -29,9 +29,12 @@ use nsh_core::{
     },
 };
 use serde_json::{Value, json};
-use ts_lite::{HostError, HostModule, Root, TsFunc};
+use ts_lite::{AnyValue, HostError, HostModule, Root, TsFunc};
 
-use crate::{App, Json, Shared, value::PropValue};
+use crate::{
+    App, Json, Shared,
+    value::{Js, PropValue, reading},
+};
 
 /// The function the runtime gives the ends of animations and value reads
 /// to: `[[id, finished, value], ...]` as JSON.
@@ -42,7 +45,37 @@ type FinishedListener = TsFunc<(String,), ()>;
 pub(crate) struct Animations {
     /// Live derived nodes by their operation (made with node 0).
     derived: HashMap<String, NodeId>,
+    /// The nodes TypeScript has objects of.
+    held: HashMap<NodeId, HeldNode>,
     listener: Option<Root<FinishedListener>>,
+}
+
+/// A node TypeScript has objects of.
+#[derive(Default)]
+struct HeldNode {
+    objects: usize,
+    /// Its key in [`Animations::derived`].
+    derived: Option<String>,
+}
+
+impl Animations {
+    /// Another object of node `id` was made.
+    pub(crate) fn hold(&mut self, id: NodeId) {
+        self.held.entry(id).or_default().objects += 1;
+    }
+
+    /// An object of node `id` was collected: the node goes with the last.
+    pub(crate) fn released(&mut self, id: NodeId) -> Option<AnimationOp> {
+        let node = self.held.get_mut(&id)?;
+        node.objects = node.objects.saturating_sub(1);
+        if node.objects > 0 {
+            return None;
+        }
+        if let Some(key) = self.held.remove(&id)?.derived {
+            self.derived.remove(&key);
+        }
+        Some(AnimationOp::Release { node: id })
+    }
 }
 
 impl App {
@@ -62,11 +95,9 @@ impl App {
         let result = listener.call(&mut self.vm, (Value::Array(list).to_string(),));
         self.shared.borrow_mut().animations.listener = Some(listener);
         if let Err(e) = result {
-            log::error!(target: "js", "uncaught: {e}");
+            crate::failed(&self.shared, e.is_interrupt(), &e.to_string());
         }
-        if let Err(e) = self.vm.run_microtasks() {
-            log::error!(target: "js", "uncaught: {e}");
-        }
+        self.run_microtasks();
     }
 }
 
@@ -119,9 +150,12 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decodes encoded operation `json` (`[ANIMATION_*, node, ...]`).
-fn decode_op(json: &str) -> Result<AnimationOp, HostError> {
-    let value = parse(json)?;
+/// How deep an operation is nested at most: a composite of composites.
+const MAX_NESTING: u32 = 256;
+
+/// Decodes encoded operation `op` (`[ANIMATION_*, node, ...]`).
+fn decode_op(cx: &mut ts_lite::HostCx, op: &AnyValue) -> Result<AnimationOp, HostError> {
+    let value = reading(|| Js(op.read(cx)).json_within(MAX_NESTING))?;
     let items = value
         .as_array()
         .ok_or_else(|| error("expected an operation"))?;
@@ -312,7 +346,7 @@ fn motion_with(motion: &Value, options: &Value) -> Value {
         return motion.clone();
     };
     let base = match motion {
-        Value::String(name) => match tables()["motions"].get(name) {
+        Value::String(name) => match motions().get(name) {
             Some(preset) => preset.clone(),
             None => return motion.clone(),
         },
@@ -410,16 +444,36 @@ fn composite(spec: &Value, depth: u32) -> Result<Composite, HostError> {
     )
 }
 
-/// The core's tables (`nsh_core::js::animation::tables`), made once.
-fn tables() -> &'static Value {
-    static TABLES: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    TABLES.get_or_init(decode::tables)
+/// The motion presets by name (of the core's tables), kept when an app
+/// animates with one.
+fn motions() -> &'static Value {
+    static MOTIONS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    MOTIONS.get_or_init(|| decode::tables()["motions"].take())
 }
 
-/// [`tables`] as the runtime takes them: `types` and `properties` as
-/// objects naming each name as itself (`LayoutAnimation.Types`).
+/// What `runtime/animated.ts` makes `motions` of (`nsh:motions`): an object
+/// that reads each preset when the app does.
+pub(crate) fn motions_module() -> String {
+    let mut out = String::from(
+        "// Generated by nsh-tsl (src/animation.rs) from nsh-core's motions.\n\
+         import type { MotionName, MotionPreset } from \"nsh:decl.d.ts\";\n\n\
+         export const presets = (read: (name: MotionName) => MotionPreset): Readonly<Record<MotionName, MotionPreset>> => ({\n",
+    );
+    for name in motions().as_object().into_iter().flat_map(|m| m.keys()) {
+        let _ = writeln!(
+            out,
+            "  get {name:?}(): MotionPreset {{\n    return read({name:?});\n  }},"
+        );
+    }
+    out.push_str("});\n");
+    out
+}
+
+/// The core's tables (`nsh_core::js::animation::tables`) as the runtime
+/// takes them, once: `types` and `properties` as objects naming each name as
+/// itself (`LayoutAnimation.Types`).
 fn runtime_tables() -> String {
-    let mut t = tables().clone();
+    let mut t = decode::tables();
     for key in ["types", "properties"] {
         let names: serde_json::Map<String, Value> = t[key]
             .as_array()
@@ -450,39 +504,46 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = HostModule::new("native:nsh-animated");
     // A value's, a composite's or a read's operation.
     let s = shared.clone();
-    let module = module.func("send", move |json: String| -> Result<(), HostError> {
-        let op = decode_op(&json)?;
-        s.borrow_mut().ops.push(Op::Animation(op));
-        Ok(())
-    });
+    let module = module.func(
+        "send",
+        move |cx: &mut ts_lite::HostCx, op: AnyValue| -> Result<(), HostError> {
+            let op = decode_op(cx, &op)?;
+            s.borrow_mut().ops.push(Op::Animation(op));
+            Ok(())
+        },
+    );
     // A derived node's operation, made with candidate node `node`: the id
     // of the node it makes (an earlier node made by the same operation).
     let s = shared.clone();
-    let module = module.func("derive", move |json: String| -> Result<f64, HostError> {
-        let mut op = decode_op(&json)?;
-        let (AnimationOp::CreateInterpolate { node, .. }
-        | AnimationOp::CreateDiffClamp { node, .. }
-        | AnimationOp::CreateMath { node, .. }) = &mut op
-        else {
-            return Err(error("expected a derived node"));
-        };
-        let id = std::mem::replace(node, 0);
-        let key = format!("{op:?}");
-        let mut s = s.borrow_mut();
-        if let Some(&existing) = s.animations.derived.get(&key) {
-            return Ok(f64::from(existing));
-        }
-        s.animations.derived.insert(key, id);
-        let (AnimationOp::CreateInterpolate { node, .. }
-        | AnimationOp::CreateDiffClamp { node, .. }
-        | AnimationOp::CreateMath { node, .. }) = &mut op
-        else {
-            unreachable!()
-        };
-        *node = id;
-        s.ops.push(Op::Animation(op));
-        Ok(f64::from(id))
-    });
+    let module = module.func(
+        "derive",
+        move |cx: &mut ts_lite::HostCx, op: AnyValue| -> Result<f64, HostError> {
+            let mut op = decode_op(cx, &op)?;
+            let (AnimationOp::CreateInterpolate { node, .. }
+            | AnimationOp::CreateDiffClamp { node, .. }
+            | AnimationOp::CreateMath { node, .. }) = &mut op
+            else {
+                return Err(error("expected a derived node"));
+            };
+            let id = std::mem::replace(node, 0);
+            let key = format!("{op:?}");
+            let mut s = s.borrow_mut();
+            if let Some(&existing) = s.animations.derived.get(&key) {
+                return Ok(f64::from(existing));
+            }
+            s.animations.held.entry(id).or_default().derived = Some(key.clone());
+            s.animations.derived.insert(key, id);
+            let (AnimationOp::CreateInterpolate { node, .. }
+            | AnimationOp::CreateDiffClamp { node, .. }
+            | AnimationOp::CreateMath { node, .. }) = &mut op
+            else {
+                unreachable!()
+            };
+            *node = id;
+            s.ops.push(Op::Animation(op));
+            Ok(f64::from(id))
+        },
+    );
     let module = module.func("tables", runtime_tables);
     // The values driver `json` (`{ kind, config }`) moves through from
     // `from`, one per frame at `fps`.

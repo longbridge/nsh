@@ -49,8 +49,10 @@ fn environment_accessors() {
     app.set_input_modality(InputModality::Keyboard);
     assert_eq!(text(&take(&mut app))[1], "reader false active keyboard");
 
-    let mut env = nsh_core::platform::Environment::default();
-    env.screen_reader = true;
+    let env = nsh_core::platform::Environment {
+        screen_reader: true,
+        ..Default::default()
+    };
     app.set_environment(&env);
     let lines = text(&take(&mut app));
     assert!(lines[1].starts_with("reader true"));

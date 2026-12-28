@@ -1,92 +1,10 @@
 //! The rows of `<Each>` (`runtime/rt.ts`): moved with as few ops as it
 //! takes, in the right order whatever changed, and freed once collected.
 
-use std::collections::{HashMap, HashSet};
+use nsh_core::{EventKind, EventPayload, Op};
 
-use nsh_core::{EventKind, EventPayload, NodeId, Op};
-
-/// The nodes as the ops make them.
-#[derive(Default)]
-struct Tree {
-    children: HashMap<NodeId, Vec<NodeId>>,
-    parent: HashMap<NodeId, NodeId>,
-    text: HashMap<NodeId, String>,
-    alive: HashSet<NodeId>,
-    pressable: Vec<NodeId>,
-}
-
-impl Tree {
-    fn apply(&mut self, op: Op) {
-        match op {
-            Op::Create { id, .. } => assert!(self.alive.insert(id)),
-            Op::CreateText { id, text } => {
-                assert!(self.alive.insert(id));
-                self.text.insert(id, text);
-            }
-            Op::SetText { id, text } => {
-                assert!(self.alive.contains(&id));
-                self.text.insert(id, text);
-            }
-            Op::SetStyle { id, .. } | Op::SetProp { id, .. } => {
-                assert!(id == 1 || self.alive.contains(&id));
-            }
-            Op::Listen {
-                id,
-                event: EventKind::Press,
-                enabled: true,
-            } => self.pressable.push(id),
-            Op::Insert {
-                parent,
-                child,
-                before,
-            } => {
-                assert!(parent == 1 || self.alive.contains(&parent));
-                assert!(self.alive.contains(&child));
-                self.detach(child);
-                let siblings = self.children.entry(parent).or_default();
-                let at = before.map_or(siblings.len(), |b| {
-                    siblings.iter().position(|&c| c == b).expect("a sibling")
-                });
-                siblings.insert(at, child);
-                self.parent.insert(child, parent);
-            }
-            Op::Remove { parent, child } => {
-                assert_eq!(self.parent.get(&child), Some(&parent));
-                self.detach(child);
-            }
-            Op::Release { id } => {
-                assert!(self.alive.remove(&id), "{id} freed twice");
-                self.detach(id);
-                self.text.remove(&id);
-                for child in self.children.remove(&id).unwrap_or_default() {
-                    self.parent.remove(&child);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn detach(&mut self, child: NodeId) {
-        if let Some(parent) = self.parent.remove(&child)
-            && let Some(siblings) = self.children.get_mut(&parent)
-        {
-            siblings.retain(|&c| c != child);
-        }
-    }
-
-    fn words(&self, id: NodeId, out: &mut Vec<String>) {
-        out.extend(self.text.get(&id).cloned());
-        for &child in self.children.get(&id).into_iter().flatten() {
-            self.words(child, out);
-        }
-    }
-
-    /// The nodes in the tree under `id`.
-    fn count(&self, id: NodeId) -> usize {
-        let children = self.children.get(&id).into_iter().flatten();
-        children.map(|&c| 1 + self.count(c)).sum()
-    }
-}
+mod common;
+use common::Tree;
 
 #[test]
 fn moved_and_freed() {

@@ -12,26 +12,26 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Text {
+pub enum Text {
     Long,
     Short,
     Narrow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Num {
+pub enum Num {
     Numeric,
     TwoDigit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Month {
+pub enum Month {
     Num(Num),
     Text(Text),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HourCycle {
+pub enum HourCycle {
     H11,
     H12,
     H23,
@@ -39,7 +39,7 @@ pub(crate) enum HourCycle {
 }
 
 impl HourCycle {
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             HourCycle::H11 => "h11",
             HourCycle::H12 => "h12",
@@ -51,7 +51,7 @@ impl HourCycle {
 
 /// The time zone times are written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Zone {
+pub enum Zone {
     Local,
     Utc,
     /// Minutes east of UTC.
@@ -63,7 +63,7 @@ pub(crate) enum Zone {
 
 /// How `timeZoneName` writes a zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ZoneName {
+pub enum ZoneName {
     Short,
     Long,
     ShortOffset,
@@ -73,7 +73,7 @@ pub(crate) enum ZoneName {
 }
 
 impl ZoneName {
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             ZoneName::Short => "short",
             ZoneName::Long => "long",
@@ -87,30 +87,30 @@ impl ZoneName {
 
 /// Resolved options: the fields to write.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub(crate) struct Format {
-    pub(crate) weekday: Option<Text>,
-    pub(crate) year: Option<Num>,
-    pub(crate) month: Option<Month>,
-    pub(crate) day: Option<Num>,
-    pub(crate) hour: Option<Num>,
-    pub(crate) minute: Option<Num>,
-    pub(crate) second: Option<Num>,
+pub struct Format {
+    pub weekday: Option<Text>,
+    pub year: Option<Num>,
+    pub month: Option<Month>,
+    pub day: Option<Num>,
+    pub hour: Option<Num>,
+    pub minute: Option<Num>,
+    pub second: Option<Num>,
     /// Digits of the second's fraction (0–3), after the language's decimal
     /// separator.
-    pub(crate) fraction: u8,
+    pub fraction: u8,
     /// `None`: the locale's.
-    pub(crate) hour_cycle: Option<HourCycle>,
-    pub(crate) zone_name: Option<ZoneName>,
+    pub hour_cycle: Option<HourCycle>,
+    pub zone_name: Option<ZoneName>,
     /// `None`: the language's ([`Calendar::resolve`]).
-    pub(crate) calendar: Option<Calendar>,
+    pub calendar: Option<Calendar>,
     /// The `dateStyle` the fields came from, where one did: `short` may
     /// order them otherwise, `full` writes the era.
-    pub(crate) date_style: Option<&'static str>,
+    pub date_style: Option<&'static str>,
 }
 
 impl Format {
     /// The hour cycle used: asked for, or the locale's.
-    pub(crate) fn cycle(&self, dates: &Dates) -> HourCycle {
+    pub fn cycle(&self, dates: &Dates) -> HourCycle {
         self.hour_cycle.unwrap_or(if dates.hour12 {
             HourCycle::H12
         } else {
@@ -219,7 +219,7 @@ fn zone_name(
 /// follows the language's decimal separator. The fields' digits and the
 /// offset's are the numbering system's; the names are the language's as
 /// they are, a Korean month keeping the `1` of `1월` under `-u-nu-fullwide`.
-pub(crate) fn format(
+pub fn format(
     ms: f64,
     offset: i32,
     zone: Zone,
@@ -528,7 +528,7 @@ fn time_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::web::format::locale::resolve;
+    use crate::locale::resolve;
 
     /// 2026-10-16 (a Friday) 15:04:05.678 UTC.
     const T: f64 = 1_792_163_045_678.0;

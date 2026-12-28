@@ -64,3 +64,44 @@ impl ExtensionInfo {
         )
     }
 }
+
+/// What `nsh/extensions` asks of the engine while the app runs, whichever VM
+/// it runs on.
+#[doc(hidden)]
+pub mod requests {
+    /// Maximum accepted raw `.nshpkg` payload passed to `Extensions.install(bytes)`.
+    pub const MAX_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
+
+    /// What `Extensions.install(source)` installs from.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Source {
+        /// Raw bytes of a signed `.nshpkg` extension package.
+        Bytes(Vec<u8>),
+        /// Extension id whose signed `.nshpkg` was already staged by
+        /// `nsh/updater`'s `downloadExtension` (`updates/extensions/<id>/next.nshpkg`).
+        Staged(String),
+    }
+
+    /// Engine-internal runtime extension events emitted from the app to `nsh-engine`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Event {
+        /// `Extensions.install(source)` reached the head of the FIFO queue.
+        Install {
+            /// Request identifier passed back to `complete_extension_install`.
+            request_id: u64,
+            /// Raw `.nshpkg` bytes or staged extension id.
+            source: Source,
+        },
+        /// `Extensions.uninstall(id)` ran any disposer and asks the host to remove disk files.
+        Uninstall {
+            /// Request identifier passed back to `complete_extension_uninstall`.
+            request_id: u64,
+            /// Validated extension id to remove.
+            id: String,
+        },
+        /// A hot-installed extension's `activate(api)` completed without throwing.
+        Activated(String),
+        /// A failed runtime upgrade preserved or restored the previous working generation.
+        Restored(String),
+    }
+}

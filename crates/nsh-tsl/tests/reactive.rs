@@ -27,8 +27,9 @@ fn order_links_and_disposal() {
             "owner first: ran 90, 0 wrong",
             "memos: 1 3 2 3",
             "batch: render 5, user 5",
-            "error: no, ran 2",
+            "error: no, ran 3",
             "dispose: 10 then 0, cleaned 20",
+            "own writes: 1 2 3 -1 4 4 5 6 7 8 8 8, links ok 0",
             "random: 0 wrong, links ok",
             "many: 4558500",
         ]

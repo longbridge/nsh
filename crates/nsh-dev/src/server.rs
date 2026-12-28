@@ -506,6 +506,12 @@ impl DevServer {
         Ok(())
     }
 
+    /// Has the next [`DevServer::publish_hot`] compile its build even when its
+    /// source is the last one's.
+    pub fn forget_compiled(&self) {
+        *self.compiled.lock().expect("compiled lock") = None;
+    }
+
     /// Numbers a build and publishes it: its hot update first, to the hosts
     /// running the build before it, then its bundle, whose bytecode
     /// `bytecode` makes from its source. Past an error of `bytecode` only the

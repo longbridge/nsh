@@ -332,8 +332,10 @@ mod tests {
 
     #[test]
     fn the_page_the_app_opened_opens_its_scheme() {
-        use crate::WebSource;
-        use crate::access::{Access, Capabilities};
+        use crate::{
+            WebSource,
+            access::{Access, Capabilities},
+        };
         let schemes = ["app-assets", "app-image"]
             .map(|s| WebUrlScheme::new(s, |request| request.fail()).unwrap());
         let html = |base: Option<&str>| WebSource::Html {

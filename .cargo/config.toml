@@ -3,6 +3,10 @@
 # target; `nsh package` writes the same `MinimumOSVersion` (`IOS_MINIMUM` in
 # crates/nsh-cli/src/apple.rs) unless the app raises it.
 IPHONEOS_DEPLOYMENT_TARGET = "15.0"
+# The oldest macOS NSH runs on (`MACOS_MINIMUM` there): the linker then lets
+# the system fix pointers in constant data page by page as it is read, which
+# keeps some 2 MB out of an app's memory.
+MACOSX_DEPLOYMENT_TARGET = "14.0"
 
 [alias]
 xtask = "run -q -p xtask --"

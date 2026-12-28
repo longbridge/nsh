@@ -13,7 +13,11 @@ stop = Application.on("quitRequest", () => {
 });
 Application.on("reopen", () => reopened.set(reopened() + 1));
 
-Application.on("quit", () => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+// Kept waiting for the timer, then for the request.
+Application.on("quit", async () => {
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  await fetch("https://api.example.com/bye");
+});
 
 function App() {
   return (

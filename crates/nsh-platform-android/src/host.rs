@@ -618,7 +618,7 @@ impl MountSink for Sink {
         });
     }
 
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "tsl"))]
     fn installed_extension_assets(&self, dirs: &[std::path::PathBuf]) {
         with_env(|env| {
             let dirs: Vec<_> = dirs.iter().map(|dir| dir.as_path()).collect();
@@ -1468,7 +1468,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     let mut bundle = if bytecode != 0 {
         // SAFETY: Java passes bytecode only from the APK's own (signed)
         // assets (`NshView.loadAssetBundle`).
-        unsafe { Bundle::bytecode(code) }
+        match unsafe { Bundle::compiled(code) } {
+            Ok(bundle) => bundle,
+            Err(err) => return log::error!("cannot load the bundle: {err}"),
+        }
     } else {
         Bundle::source(String::from_utf8_lossy(&code).into_owned())
     };
@@ -1488,21 +1491,21 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     {
         bundle = with_app_json(bundle, &String::from(app));
     }
-    #[cfg_attr(not(feature = "js"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "js", feature = "tsl")), allow(unused_mut))]
     let mut bundle = match bundle.with_capabilities_json(declared.as_deref()) {
         Ok(bundle) => bundle,
         Err(err) => return log::error!("cannot load the bundle: {err}"),
     };
     // A packaged app (`AppActivity`) runs a newer signed package of its code
     // it downloaded instead, and its extensions beside either.
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "tsl"))]
     if bytecode != 0 && !updater.is_null() {
         if let Some(run) = crate::package::downloaded(&mut env, host, &mut bundle, &updater) {
             bundle = run;
         }
         crate::package::extensions(&mut env, host, &mut bundle, &extensions);
     }
-    #[cfg(not(feature = "js"))]
+    #[cfg(not(any(feature = "js", feature = "tsl")))]
     let _ = (updater, extensions);
     host.load(bundle);
 }
