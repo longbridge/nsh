@@ -1061,14 +1061,23 @@ Things that were found the hard way. Read the section of the area you change bef
   `setLineSpacing` / `setLineHeight` put all extra space below each line (no top half-leading, no space on the last
   line, whole-pixel rounding per line that drifts from `TextLayouts.linePixels`, and no shrinking below the font's
   height). A single `LineHeightSpan` across the whole `Editable` matches `TextLayouts`, but because `LineHeightSpan`
-  extends `WrapTogetherSpan`, `DynamicLayout` then reflows every paragraph in the document on every keystroke.
-  `InputBox` therefore attaches one `LineHeightSpan` per paragraph (`SPAN_INCLUSIVE_EXCLUSIVE` on lines ending in `\n`,
-  `SPAN_INCLUSIVE_INCLUSIVE` on the last line and an empty trailing anchor) and a matching span on the placeholder
-  `hint`, reading fixed paint `FontMetricsInt` so wrapped lines stay symmetric across `StaticLayout`'s reused metrics
-  and offsetting single-paragraph `DynamicLayout` reflows by the paragraph's existing `lineTop`. Single-line fields
-  keep natural metrics (`#480`, `#1929`). Android's `StaticLayout` / `DynamicLayout` never invokes `LineHeightSpan` on
-  a 0-character final line (an empty field without a placeholder, or the empty line after a trailing `\n`), which
-  keeps the font's natural height until a character is typed (`tests/input-line-height/run.py`).
+  extends `WrapTogetherSpan`, `DynamicLayout` then reflows every paragraph on every keystroke; conversely, one span
+  per paragraph makes `SpannableStringBuilder.sendToSpanWatchers` walk every later paragraph on every keystroke and
+  re-sort quadratically on large pastes. `InputBox` combines two paths:
+  - On API 35+, loose line heights (`lineHeight >= natural`) use `TextView.setMinimumFontMetrics` (invalidating any
+    existing `DynamicLayout` via `setBreakStrategy`, since `setMinimumFontMetrics` only calls `requestLayout()`).
+    Whole-pixel loose heights need zero `LineHeightSpan`s and reach empty fields and trailing `\n` lines natively;
+    fractional loose heights pair a `floor` minimum with chunked spans for exact `TextLayouts.linePixels` spacing.
+  - Elsewhere (API 26–34, fractional loose on API 35+, and tight `lineHeight < natural`), `InputBox` groups contiguous
+    paragraphs into chunk spans (~8 paragraphs / 1024 chars per chunk, splitting past 16 paragraphs / 2048 chars so
+    ordinary typing and most Enters mutate zero spans), pre-attaches interior chunk spans in an `InputFilter` before
+    large multi-line insertions, reads fixed paint `FontMetricsInt` so wrapped lines stay symmetric across
+    `StaticLayout`'s reused metrics, and caches the reflow block's existing `lineTop` on `v == 0`. On API 26–34 loose
+    line heights, an empty field carries top padding equal to line 0's top half-leading (with a matching offset on the
+    placeholder span) so the empty caret and placeholder sit on the typed baseline without jumping. Single-line fields
+    keep natural metrics (`#480`, `#1929`). Android's `StaticLayout` / `DynamicLayout` still keeps the font's natural
+    height on a 0-character final line after a trailing `\n` on API 26–34, and on empty / trailing-`\n` lines under a
+    tight `lineHeight < natural` on all APIs (`tests/input-line-height/run.py`).
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on

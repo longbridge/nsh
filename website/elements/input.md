@@ -232,6 +232,9 @@ view()
   included, so an input as tall as its text does not scroll while the text fits. With a font that has a leading of its
   own (Times New Roman) and a `lineHeight`, the lines after the first stay as far apart as the first is tall, about a
   point closer than in a `Text`.
+- On Android, multiline inputs apply `lineHeight` to match layout measurement. On Android 14 and earlier, an empty last
+  line after a trailing newline keeps the font's natural height until a character is typed on it (Android 15+ sizes it
+  to loose line heights as well); a tight `lineHeight` smaller than the font's natural height cannot shrink empty lines.
 - Inputs inside a [scroll view](./scroll.md#keyboard) are kept clear of the keyboard natively. Elsewhere use
   a bottom padding or margin of [`env(keyboard-inset-height)`](./keyboard.md).
 - `disabled` disables the input (no focus) as well as applying the disabled styles; a `readonly` input keeps its
