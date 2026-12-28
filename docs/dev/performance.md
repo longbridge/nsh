@@ -2426,7 +2426,10 @@ Before, a page of sections that fade and slide in (the gallery's `Appear`, every
 section in one frame.
 
 A deleted subtree leaves its window with its root at once; on macOS the views are freed over the next frames, at most
-1 ms a frame (`nsh-platform-macos` `mount.rs`, `release_later`), not in the frame that shows what replaced them.
+1 ms a frame (`nsh-platform-macos` `mount.rs`, `release_later`), not in the frame that shows what replaced them. If
+what waits does not get fewer from one 4 s (`RELEASE_WITHIN`) to the next, as in a hidden app the system slows down, a
+frame frees more: the share of what waits that the time since the last frame is of those 4 s (a display frame a sixtieth
+at most). What waits then stays at about what the app deletes in 4 s.
 
 Reproduce: `cargo test -p nsh-core --release --lib -- --ignored big_rows_bench --nocapture` (a 480 pt list of rows of
 420 views each, 5 rows bound). Linux x64, release:
@@ -2775,11 +2778,16 @@ first frames and commits are cold and not counted. Without a monitor nothing is 
 per frame). Other platforms need only call `record_work` / `vsync` / `record_latency` where the macOS surface does and
 draw a panel.
 
-Android (`nsh-platform-android`'s `fps.rs`) logs the `nsh::fps` line iOS does, with no panel. The UI thread's work is
-Java's, so `NshView` times it while `measuring`: a batch applied (`Mounter.apply`, `drain`), the native animations of a
+Android (`nsh-platform-android`'s `fps.rs`) logs the same frame and commit statistics as iOS in `nsh::fps`, plus the
+time batches wait for the UI thread (`hop`). There is no panel. Java does the UI thread's work, so `NshView` times it
+while `measuring`: a batch applied (`Mounter.apply`, `drain`), the native animations of a
 `Choreographer` frame with their bound values (`tick`) and a scroll view's move with what follows it (`scroll`),
 each reported with `Native.perfWork`; a frame callback of its own closes a frame at every display refresh
-(`Native.perfVsync`, the period from `Display.getRefreshRate`). Off, the cost is one field read per batch, frame and
+(`Native.perfVsync`, the period from `Display.getRefreshRate`). `NshView.submit` also stamps a batch on the engine
+thread, and `Native.perfHop` reports how long it waited for the UI thread (`hop`, the macOS panel's `HOP`). A batch
+can wait for earlier batches to finish applying or for other work on the UI thread. The log cannot distinguish
+the two. A long `drain` means the batch itself took a long time to apply. The bytes are
+encoded before the stamp, so their cost is in neither. Off, the cost is two volatile field reads per batch and one per frame and
 scroll event. `NSH_FPS` (an `nsh.env.NSH_FPS` extra from `nsh run --fps` / `nsh test --fps`) turns it on when the
 view is made; the app's `setFpsEnabled` arrives as `Mounter` command kind 73; an engine started while it runs gets it
 in its setup.
@@ -2794,12 +2802,13 @@ lap is one branch. `WorkCounts` also counts cache hits beside the misses it had 
 `text_cache_hits`), the class styles resolved or taken from `resolved_styles` (`style_cache_misses`,
 `style_cache_hits`) and the list cells handed out to bind (`list_binds`), an add each, always on. `CommitTiming::work`
 holds a wake-up's counts and `PerfSnapshot` gives each phase's distribution (`phases`) and the window's counts (`work`).
-`--trace` prints two lines after each `commit:` line:
+`--trace` prints two lines after each `commit:` line. In `work`, `typeset` is `text_prepares`: more of them than texts
+measured says that texts were typeset again, as shrinking to fit does (the `work` line is from 2026-12-27):
 
 ```text
 perf commit: 56 ops, 559µs (list js 6µs), 50 mount items, 15 nodes
 perf phases: apply 274µs, components 12µs, flush 71µs, layout 154µs, cull 0µs, lists 2µs, text 27µs, commands 3µs, mount 0µs
-perf work: layouts 39 computed / 7 cached, texts 10 measured / 18 cached, class styles 0 resolved / 0 cached, 0 list cells bound
+perf work: layouts 39 computed / 7 cached, texts 10 measured / 22 cached, 8 typeset, class styles 0 resolved / 0 cached, 0 list cells bound
 ```
 
 `printf 'await app.press("+1");\n' | nsh test examples/counter/App.tsx --trace` (debug, three runs) keeps 56 ops,

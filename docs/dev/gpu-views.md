@@ -81,8 +81,9 @@ running for it. On the web a panic ends the page's engine.
     `try_borrow_mut()` contention.
   - **iOS**: `DispatchQueue::main().exec_async` → `Mounter::gpu_ready` (delivers events, calls `reveal`); re-schedules on
     `try_borrow_mut()` contention.
-  - **Linux**: `glib::idle_add_once` (strictly asynchronous, avoiding `MainContext::invoke` main-thread reentrancy) →
-    `ready(&surface)`; `ticking_active` mirrors `ticking: Option<NshView>`.
+  - **Linux**: `glib::idle_add_full` at `DRAIN_PRIORITY`, before the frame clock paints (strictly asynchronous, avoiding
+    `MainContext::invoke` main-thread reentrancy) → `ready(&surface)`; `ticking_active` mirrors
+    `ticking: Option<NshView>`.
   - **Android**: `NshView.gpuReady` when `!ticking`; `tick()` clears `ticking` then re-checks both `take_view_events()` and
     `wants_frame() || due_out_of_sight()`.
   - **Windows**: existing `surface.gpu_waker()` → `WM_NSH_SHADER_READY` → `ready(&surface)` (delivers events and calls
@@ -125,6 +126,15 @@ which wgpu does not survive on a surface never configured. Frames come only from
 window does not show; a renderer's events after the last tick ask Java for one (`NshView.gpuReady`). The `GpuViews` of a
 surface are dropped on a thread of their own: the render thread may be waiting for one of the window's buffers, which
 HWUI releases, and the UI thread never waits for it.
+
+OpenGL ES is taken only from the entry of `backend_order` that offers it alone (`reaches_windows`): wgpu makes a
+window's surface for every backend of its instance, and Vulkan's loader connects to the window even without a device,
+which then refuses EGL.
+
+On OpenGL ES (a phone without Vulkan, or whose Vulkan driver is passed over) the UI thread does not poll the device
+(`main_thread_polls`): a poll takes the lock of the GL context, which the render thread holds while `eglSwapBuffers`
+waits for the GPU and for a free buffer, and HWUI frees one only once the UI thread draws. The render thread polls
+instead, until the GPU finished each frame, as it does for `on_gpu_done` callbacks.
 
 ## Tests
 

@@ -541,9 +541,13 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   around (`gateBlocked`) and disallows their
   interception; a scroll view that intercepts first (past its touch slop) wins as before, and one inside a non-edge
   pan that can still move for the drag along the pan's axis (`TouchTracker.innerScrollTakes`) wins too when one quick
-  move passes its slop and the pan's offset together: the gate fails. A scroll view inside that the activation
-  blocks also gives up the touch it claimed on the down (`ScrollBox.letGo`), or the gated `Box` could not intercept
-  the drag for its own pan. The gated `Box` takes the
+  move passes its slop and the pan's offset together: the gate fails. An edge pan goes before the scroll views inside:
+  from a finger down at its edge until the gate decides, those that scroll along its axis wait (`ScrollBox.gateWaits`),
+  then scroll the whole drag if it fails, and come to rest if it activates (a page caught turning); a second finger ends
+  the wait. The tracker decides an edge pan also when nothing on the finger's path listens to touches (a drawer with
+  only `onPanStart`); without an edge, such a view's pan is left to `Box.panStarts`, after the scroll views inside. A
+  scroll view inside that the activation blocks also gives up the touch it claimed on the down (`ScrollBox.letGo`), or
+  the gated `Box` could not intercept the drag for its own pan. The gated `Box` takes the
   touches that go down on it, so a scroll view it lies over (a sibling under it) never gets them, and hands a tap
   (no activation, within the touch slop) to the nearest pressable `Box` around it. Web: `nsh.js` defers its
   drag scrolling while the gate is undecided. The activation travels with the touches (`TouchEvent::activated`; the
@@ -584,8 +588,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
-  their disclosure level, `current` and a heading's level are not exposed (AppKit has no attribute for the first, and a
-  heading's value is its text, which VoiceOver reads), `invalid` is WebKit's `AXInvalid` attribute, which the view
+  their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
+  then its label (without a level its text is its value, as static text's), `current` is not exposed
+  (AppKit has no attribute for it), `invalid` is WebKit's `AXInvalid` attribute, which the view
   answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
   trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /

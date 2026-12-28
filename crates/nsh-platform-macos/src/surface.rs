@@ -2907,6 +2907,44 @@ mod tests {
     }
 
     #[test]
+    fn views_deleted_faster_than_frames_free_them_do_not_pile_up() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        // A chart built again every second in a window that does not show,
+        // with a frame a second: the system slows a hidden app down (#8563).
+        const COLUMNS: u32 = 200;
+        const EACH: u32 = COLUMNS * 3;
+        let start = surface.now();
+        let mut most = 0;
+        for second in 1..=40 {
+            let first = second * 1000;
+            for column in 0..COLUMNS {
+                let id = first + column * 3;
+                idle_view(&surface, id, nsh_core::ROOT_ID);
+                // The column still holds its bars when their turn comes.
+                idle_view(&surface, id + 1, id);
+                idle_view(&surface, id + 2, id);
+            }
+            surface.apply(&MountBatch {
+                items: (first..first + EACH)
+                    .map(|id| MountItem::Delete { id })
+                    .collect(),
+            });
+            surface.frame(start + f64::from(second), 1.0, false);
+            most = most.max(surface.mounter.borrow().waiting_to_be_freed());
+        }
+        // What eight seconds delete, until freeing is found to be behind.
+        assert!(
+            most <= 10 * EACH as usize,
+            "{most} deleted views waited to be freed, {EACH} deleted a second"
+        );
+        for frame in 1..=600 {
+            surface.frame(start + 40.0 + f64::from(frame) / 60.0, 1.0 / 60.0, true);
+        }
+        assert_eq!(surface.mounter.borrow().waiting_to_be_freed(), 0);
+    }
+
+    #[test]
     fn other_frame_callbacks_still_hold_batches() {
         let _guard = detached_views_lock();
         let surface = detached_surface();

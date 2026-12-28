@@ -249,6 +249,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      */
     boolean rowsLayer;
 
+    /**
+     * Its {@code pointerEvents} and accessibility role. A table's rows are a row group that is none, or box-none: the
+     * core mounts that, with none on the views beside, once a view in a cell sets a value of its own.
+     */
+    void setPointerEvents(int value, int role) {
+        pointerEvents = value;
+        rowsLayer = (value == 1 || value == 2) && role == A11y.ROLE_ROW_GROUP;
+    }
+
     /** {@link A11y#saysSteps} of its properties: services hear what is in it from it ({@link Mounter#saidAround}). */
     boolean saysSteps;
 
@@ -289,6 +298,21 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
     }
 
+    /**
+     * Whether hover {@code e} is a finger's that explores {@code v} in a table's rows ({@link #rowsLayer}). None and
+     * box-none do not keep it out there: they are about the pointer, which the scroll view over the rows takes. A view
+     * hidden from services (one that fades out after its removal, {@code Mounter.retire}) stays out of its way.
+     */
+    static boolean exploresRows(View v, MotionEvent e) {
+        if (!explores(e)) return false;
+        for (Object at = v; at instanceof View; at = ((View) at).getParent()) {
+            View view = (View) at;
+            if (view.getImportantForAccessibility() == IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) return false;
+            if (view instanceof Box && ((Box) view).rowsLayer) return ((Box) view).rowsScroll() != null;
+        }
+        return false;
+    }
+
     boolean clip;
     /** Whether its style clips its children ({@link #clip} also does while a shared element's move runs). */
     private boolean styleClip;
@@ -324,7 +348,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * its frame is the outer box's, so every touch it would take is the
      * outer box's to take.
      */
-    private boolean contentWrapper;
+    boolean contentWrapper;
     private Path clipPath;
 
     private Path clipPath() {
@@ -1867,7 +1891,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      *
      * A table's rows are read where a finger explores them, though they
      * take no pointer: the scroll view over them lets that hover through
-     * (ScrollBox.dispatchHoverEvent), and rowsLayer passes it to them.
+     * (ScrollBox.dispatchHoverEvent), and exploresRows to what is in them.
      */
 
     /** The last hover this box passed on, to its children or itself, was not an exit. */
@@ -1982,7 +2006,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     private boolean dispatchHoverRouted(MotionEvent e) {
         boolean exit = e.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT;
-        if (pointerEvents == 1 && !(rowsLayer && explores(e))) {
+        if (pointerEvents == 1 && !exploresRows(this, e)) {
             if (!hoverPassed) return false;
             hoverPassed = false;
             if (exit) return super.dispatchHoverEvent(e);
@@ -2003,7 +2027,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     public boolean onHoverEvent(MotionEvent e) {
         int action = e.getActionMasked();
         boolean exit = action == MotionEvent.ACTION_HOVER_EXIT;
-        if (pointerEvents == 2) {
+        if (pointerEvents == 2 && !exploresRows(this, e)) {
             if (!hoverSelf) return false;
             hoverSelf = false;
             if (exit) return super.onHoverEvent(e);
@@ -2036,6 +2060,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         boolean handled = dispatchTouch(e);
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
             tookDown = handled ? e.getDownTime() : -1;
+        } else if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+            tookDown = -1;
         }
         // Interactive glass follows the touches this view or a view inside it took.
         if (decor.glass != null) decor.glass.touch(e, handled);
@@ -2044,7 +2070,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     /**
      * Whether this view, or a view inside it, took the DOWN of a touch: the views on the touch's path, which a
-     * scroll view around asks about to find the pan the touch went to.
+     * scroll view around asks about to find the pan the touch went to. Not once a view around took the touch over.
      *
      * @param downTime the down time of the touch
      * @return whether the touch's DOWN went to this view or into it
@@ -2435,7 +2461,6 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     private void track(MotionEvent e) {
-        if (velocity == null) return;
         MotionEvent screen = MotionEvent.obtain(e);
         screen.setLocation(e.getRawX(), e.getRawY());
         velocity.addMovement(screen);
@@ -2613,6 +2638,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
                 return true;
             case MotionEvent.ACTION_MOVE: {
+                // The DOWN went to a child that has since left the touch: it was removed, or a second finger made this
+                // box take over (onInterceptTouchEvent).
+                if (velocity == null) velocity = VelocityTracker.obtain();
                 track(e);
                 if (transforming && e.getPointerCount() >= 2) {
                     moveTransform(e, 1);

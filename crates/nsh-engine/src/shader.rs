@@ -60,7 +60,7 @@ use crate::frames::{FrameTarget, Submission, Writes, texture_format};
 use crate::frames::{WindowFrame, write};
 #[cfg(windows)]
 pub use crate::shader_frame::SharedTexture;
-pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat};
+pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat, SizeChange};
 #[doc(hidden)]
 pub use crate::vulkan_guard::{ExitReason, PendingLookup, PreviousExit, VulkanGuard};
 
@@ -68,6 +68,14 @@ pub use crate::vulkan_guard::{ExitReason, PendingLookup, PreviousExit, VulkanGua
 /// `Environment::shaders` from it as it starts (`false` without the
 /// feature), and [`Renderer::new`] says whether a GPU answers.
 pub const LINKED: bool = true;
+
+/// Whether this runtime links the shader renderer (`LINKED`, or dynamically
+/// determined by the `nsh_feature_shader` Link Kit gate when `link-gates` is
+/// enabled).
+#[doc(hidden)]
+pub fn linked() -> bool {
+    LINKED
+}
 
 /// [`Renderer::new`] found no GPU adapter or device in this process: the
 /// machine's answer, the same for every surface, so engines started after
@@ -1093,18 +1101,6 @@ impl Clock {
         }
         self.next += step;
     }
-}
-
-/// How a call to [`ShaderView::update_size`] changed the view's geometry.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SizeChange {
-    /// Same size and scale as before.
-    Unchanged,
-    /// New non-zero size or scale.
-    Resized,
-    /// Collapsed to zero pixels: frames and active transitions were retired.
-    Collapsed,
 }
 
 /// A shader view's state on the main thread: what it shows, at what size,

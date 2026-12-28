@@ -230,3 +230,35 @@ test('a text that comes with a spring transition shows its color at once', { ski
     return [getComputedStyle(p.view(2)).color + document.getAnimations().length];`);
   assert.equal(shown, 'rgb(255, 255, 255)0');
 });
+
+test('an outline transition from no outline starts at 0px transparent, not 3px text color', { skip: !chromium }, async () => {
+  const t = 'transition-property:outline-color,outline-width;transition-duration:200ms;transition-timing-function:linear;';
+  const ring = 'outline:2px solid rgb(0, 100, 255);outline-offset:0px;';
+  const [both, onlyNew, focused, fadeOut] = await film(`
+    p.root.style.color = 'rgb(255, 255, 255)';
+    p.apply([
+      ['css', 'plain', ''],
+      ['css', 'plain_t', '${t}'],
+      ['css', 'ring_t', '${ring}${t}'],
+    ]);
+    const sample = (id, from, to, focus, atMs) => {
+      p.apply([['c', id, 'view'], ['i', 1, id, null], ['f', id, 0, 0, 100, 50], ['s', id, from, null, null, null]]);
+      const el = p.view(id);
+      if (focus) { el.tabIndex = 0; el.focus(); }
+      void getComputedStyle(el).outlineWidth;
+      p.apply([['s', id, to, null, null, null]]);
+      for (const a of el.getAnimations()) { a.pause(); a.currentTime = atMs; }
+      const cs = getComputedStyle(el);
+      return [cs.outlineWidth, cs.outlineColor];
+    };
+    return [
+      sample(2, 'plain_t', 'ring_t', false, 0),
+      sample(3, 'plain', 'ring_t', false, 0),
+      sample(4, 'plain', 'ring_t', true, 0),
+      sample(5, 'ring_t', 'plain_t', false, 100),
+    ];`);
+  for (const [label, got] of [['both styles transition', both], ['only new style transitions', onlyNew], ['focused view', focused]]) {
+    assert.deepEqual(got, ['0px', 'rgba(0, 0, 0, 0)'], label);
+  }
+  assert.deepEqual(fadeOut, ['1px', 'rgba(0, 100, 255, 0.5)'], 'fade out midpoint');
+});

@@ -662,7 +662,7 @@ fn initial_environment() -> Environment {
         web_input: cfg!(feature = "webview"),
         web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
-        shaders: nsh_engine::shader::LINKED,
+        shaders: nsh_engine::shader::linked(),
         // UI Automation reports `accessibilityActiveDescendant` as the
         // focused element while keyboard focus stays on the owning control.
         reads_active_descendants: true,
