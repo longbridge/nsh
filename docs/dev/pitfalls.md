@@ -602,6 +602,11 @@ Things that were found the hard way. Read the section of the area you change bef
   it last left it, since UIKit may still move it too.
   `UIPanGestureRecognizer.translationInView:` of a scroll view counts its own scrolling (its bounds' origin), so the
   finger's movement is read in the window and turned by each view's scale, or moving the pager fed back into the drag.
+- **`PHPickerViewController` is presented late, and silently not at all**: another process draws it, so
+  `presentingViewController` stays nil for over a second after `presentViewController` (iOS 26.3 simulator), and a check
+  on the next turn takes that for a refusal. When the sheet it was asked over closes meanwhile, UIKit drops it with only
+  a log line ("whose view is not in the window hierarchy"). `nsh-extra`'s `ios_present.rs` looks until it is up and
+  presents it again over what is there then. Dismissed by other code, it tells its delegate nothing either.
 
 ## Android
 
