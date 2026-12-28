@@ -80,6 +80,7 @@ import BaseRichEditorTableFullWidth from "./base-rich-editor-table-full-width";
 import BaseRichEditorView from "./base-rich-editor-view";
 import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
+import BaseComboboxOverTitle from "./base-combobox-over-title";
 import BaseComboboxParts from "./base-combobox-parts";
 import BaseCalendar from "./base-calendar";
 import BaseCalendarParts from "./base-calendar-parts";
@@ -217,6 +218,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-progress": BaseProgress,
   "base-terminal": BaseTerminal,
   "base-combobox": BaseCombobox,
+  "base-combobox-over-title": BaseComboboxOverTitle,
   "base-combobox-parts": BaseComboboxParts,
   "base-calendar": BaseCalendar,
   "base-calendar-parts": BaseCalendarParts,

@@ -2470,6 +2470,13 @@ covers [props] accessibilityLabel
 covers [events] onChange
 covers [events] Combobox.onConfirm
 covers [events] Combobox.onQueryChange
+# base-combobox-over-title
+tap id:case-base-combobox-over-title
+# The title is selected as a platform reports it, then pasted over.
+event id:currency onSelectionChange start=0 end=2
+type id:currency D
+expect Query: USD
+covers [events] Combobox.onQueryChange
 # base-combobox-parts
 tap id:case-base-combobox-parts
 # Open at first (`defaultOpen`); Escape or back closes it.

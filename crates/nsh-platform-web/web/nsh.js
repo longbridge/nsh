@@ -11087,7 +11087,15 @@ class Player {
   }
 
   wireInput(el, field) {
-    field.addEventListener("beforeinput", (e) => this.beforeInput(field, e));
+    field.addEventListener("beforeinput", (e) => {
+      // Where the edit is made: a click moves the caret after its
+      // `pointerup`, a key before its `keyup`. Where the last edit left it,
+      // the text reported since says so. `caretMoved` measures the text, so
+      // it waits for the events after the edit.
+      const left = !el._selection && field.selectionStart === field._edited && field.selectionEnd === field._edited;
+      if (!field._composing && !left) this.reportSelection(el, field);
+      this.beforeInput(field, e);
+    });
     field.addEventListener("input", () => this.textChanged(el, field));
     field.addEventListener("scroll", () => this.inputScrolled(el, field), { passive: true });
     if (typeof ResizeObserver === "function") {
@@ -11098,6 +11106,7 @@ class Player {
     // and commits its text as typed (pinyin letters instead of the
     // characters chosen).
     field.addEventListener("compositionstart", (e) => {
+      this.reportSelection(el, field);
       field._composing = true;
       this.fieldLimit(field);
       this.compositionChanged(el, field, e.data ?? "");
@@ -11278,6 +11287,9 @@ class Player {
     if (field.value === field._known) return;
     field._known = field.value;
     field._count++;
+    // The last selection reported was in the text before.
+    el._selection = null;
+    field._edited = field.selectionStart;
     this.event(el._id, "onChangeText", { text: field.value, count: field._count });
   }
 
@@ -11291,6 +11303,10 @@ class Player {
 
   selectionChanged(el, field) {
     this.caretMoved(el, field);
+    this.reportSelection(el, field);
+  }
+
+  reportSelection(el, field) {
     if (!el._events.has("onSelectionChange")) return;
     const sel = [field.selectionStart ?? 0, field.selectionEnd ?? 0];
     if (el._selection && el._selection[0] === sel[0] && el._selection[1] === sel[1]) return;
@@ -11451,6 +11467,7 @@ class Player {
       // The app's value is never cut to `maxLength`, as on every platform
       // (the browser's `maxlength` limits only the user's edits).
       field.value = text;
+      field._edited = undefined;
       // Keep the caret as core and the native platforms do, at the end if it was there.
       if (document.activeElement === field && field.selectionStart != null) {
         let caret = atEnd ? text.length : Math.min(end, text.length);
@@ -11459,6 +11476,9 @@ class Player {
             text.charCodeAt(caret) >= 0xdc00 && text.charCodeAt(caret) <= 0xdfff) caret--;
         field.setSelectionRange(caret, caret);
         this.selectionChanged(el, field);
+      } else {
+        // The last selection reported was in the text before.
+        el._selection = null;
       }
       this.fieldLimit(field);
     }
