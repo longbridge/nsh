@@ -106,6 +106,8 @@ struct SheetState {
     app: Option<SheetDetent>,
     /// `grabber`.
     grabber: bool,
+    /// What is behind it takes touches (`largestUndimmedDetent`).
+    undimmed: bool,
 }
 
 impl SheetState {
@@ -128,6 +130,7 @@ impl SheetState {
             detents: config.detents.clone(),
             app: config.detent,
             grabber: config.grabber,
+            undimmed: config.largest_undimmed_detent.is_some(),
         })
     }
 
@@ -3515,6 +3518,18 @@ impl Screen {
             }
             id = self.nodes.get(&id).and_then(|v| v.parent)?;
         }
+    }
+
+    /// The view of a dialog over `target` that takes a pointer at the middle
+    /// of what shows of it. A sheet that leaves what is behind it usable is no
+    /// such dialog.
+    pub(crate) fn dialog_over(&self, target: NodeId) -> Option<NodeId> {
+        let at = self.visible_bounds_in_root(target)?.center();
+        let hit = self.hit_pointer_for(target, at);
+        let dialog = self.up_to(hit, |v| v.kind == Some(ViewKind::Modal))?;
+        let sheet = self.nodes.get(&dialog)?.sheet.as_ref();
+        let is_over = !self.is_inside(target, dialog) && !sheet.is_some_and(|s| s.undimmed);
+        is_over.then_some(hit)
     }
 
     /// `id` as a selector a test would write: its test id, else the first
