@@ -529,8 +529,12 @@ pub struct Headless {
     /// ([`Headless::start_at_page`]).
     history: Option<browser::History>,
     /// The app's turn to have its fakes installed, while its sets give
-    /// any; last, so it ends after the engine stopped.
+    /// any; after the engine, so it ends once that stopped.
     _fakes_turn: Option<FakesTurn>,
+    /// The app's data directory ([`Headless::keep_data_dir`]), removed
+    /// after the engine stopped too.
+    #[cfg(feature = "js")]
+    _data_dir: Option<crate::data_dir::DataDir>,
 }
 
 /// The fakes installed for the headless apps running in the process, and
@@ -782,7 +786,15 @@ impl Headless {
             windows,
             history: None,
             _fakes_turn: fakes_turn,
+            #[cfg(feature = "js")]
+            _data_dir: None,
         })
+    }
+
+    /// Keeps `dir`, the one the app's config names, until the app closed.
+    #[cfg(feature = "js")]
+    pub(crate) fn keep_data_dir(&mut self, dir: crate::data_dir::DataDir) {
+        self._data_dir = Some(dir);
     }
 
     /// The app's clock (`EngineConfig::clock`).

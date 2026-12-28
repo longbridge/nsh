@@ -181,6 +181,11 @@ starts it on a 390×844 viewport and resolves once it rendered and is quiet. Wit
 options as the test gives them: one the target's platform cannot honor makes `open` reject with
 `ERR_NSH_TEST_UNSUPPORTED`, naming it (see [On a real platform](#on-a-real-platform)).
 
+Headless, each app gets a data directory of its own in the system's temporary directory, empty at the start and removed
+when the app closes. The app writes and reads real files under `process.dataDir` and `${dataDir}`, an `<Image>` may name
+one that `capabilities.fs.read` grants (headless runs check the grant and load no images), and the programs it runs start
+there unless it gives a `cwd`. With `platform: "web"` there is none, as in a browser.
+
 | Option | Default | Description |
 |---|---|---|
 | `storage` | empty | What `Storage` holds at the start: `{ todos: "[]" }`. |
