@@ -24,7 +24,7 @@
 //!   About with a handler of its own.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashSet,
     ptr::NonNull,
     sync::{Arc, Weak},
@@ -36,7 +36,7 @@ use nsh_core::{
     keymap::shifted,
 };
 use objc2::{
-    MainThreadMarker, MainThreadOnly, Message,
+    MainThreadMarker, MainThreadOnly, Message, ProtocolType,
     rc::Retained,
     runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
     sel,
@@ -48,7 +48,7 @@ use objc2_ui_kit::{
     UIKeyInputRightArrow, UIKeyInputUpArrow, UIKeyModifierFlags, UIMenu, UIMenuApplication,
     UIMenuBuilder, UIMenuEdit, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
     UIMenuFile, UIMenuFormat, UIMenuHelp, UIMenuIdentifier, UIMenuOptions, UIMenuSystem,
-    UIMenuView, UIMenuWindow, UIView, UIWindowScene,
+    UIMenuView, UIMenuWindow, UITextInput, UIView, UIWindowScene,
 };
 
 use crate::{
@@ -63,12 +63,14 @@ struct Installed {
     /// The items of the last build; a command's property list is its
     /// item's place here after `first`.
     built: Vec<MenuAction>,
-    /// The number of the first of [`Self::built`]. It grows with every
-    /// build, so a command of an older menu chooses nothing.
+    /// The number of the first of [`Self::built`].
     first: isize,
 }
 
 thread_local! {
+    /// The number of the next command. It grows with every build, so a
+    /// command of an older menu chooses nothing.
+    static NEXT: Cell<isize> = const { Cell::new(0) };
     static MENU: RefCell<Option<Installed>> = const { RefCell::new(None) };
 }
 
@@ -85,12 +87,11 @@ pub(crate) fn set(mounter: &SharedMounter, items: Option<Arc<[MenuItem]>>, mtm: 
                 if own && menu.as_ref().is_some_and(|m| m.items == items) {
                     return false;
                 }
-                let first = menu.as_ref().map_or(0, Installed::next);
                 *menu = Some(Installed {
                     owner,
                     items,
                     built: Vec::new(),
-                    first,
+                    first: 0,
                 });
                 true
             }
@@ -103,10 +104,6 @@ pub(crate) fn set(mounter: &SharedMounter, items: Option<Arc<[MenuItem]>>, mtm: 
 }
 
 impl Installed {
-    fn next(&self) -> isize {
-        self.first + self.built.len() as isize
-    }
-
     fn item(&self, command: &AnyObject) -> Option<&MenuAction> {
         let number = command
             .downcast_ref::<UICommand>()?
@@ -134,7 +131,8 @@ pub(crate) fn choose(command: &UICommand) {
 }
 
 /// Whether the item of `sender` can be chosen now: not while an input
-/// method composes, nor while text is edited when its `when` says so.
+/// method composes, nor while text is edited when its `when` says so. UIKit
+/// asks the same for a key and for the menu bar, which grays the item out.
 pub(crate) fn can_choose(sender: Option<&AnyObject>, mtm: MainThreadMarker) -> bool {
     let Some((_, action)) = sender.and_then(item) else {
         return false;
@@ -142,8 +140,8 @@ pub(crate) fn can_choose(sender: Option<&AnyObject>, mtm: MainThreadMarker) -> b
     let Some(focused) = focused(mtm) else {
         return action.enabled;
     };
-    let text = <dyn objc2_ui_kit::UITextInput as objc2::ProtocolType>::protocol()
-        .is_some_and(|p| focused.class().conforms_to(p));
+    // Asked of the view: the inputs inherit the protocol.
+    let text = <dyn UITextInput>::protocol().is_some_and(|p| focused.conformsToProtocol(p));
     action.enabled
         && !(text
             && (crate::input::marked_text(&focused).is_some() || !action.fires_while_editing()))
@@ -170,12 +168,10 @@ pub(crate) fn build(builder: &ProtocolObject<dyn UIMenuBuilder>) {
     {
         return;
     }
-    let Some((items, first)) = MENU.with_borrow(|menu| {
-        let menu = menu.as_ref()?;
-        Some((menu.items.clone(), menu.next()))
-    }) else {
+    let Some(items) = MENU.with_borrow(|menu| Some(menu.as_ref()?.items.clone())) else {
         return;
     };
+    let first = NEXT.get();
     let mut commands = Commands {
         mtm,
         first,
@@ -246,6 +242,7 @@ pub(crate) fn build(builder: &ProtocolObject<dyn UIMenuBuilder>) {
             ),
         }
     }
+    NEXT.set(first + commands.built.len() as isize);
     MENU.with_borrow_mut(|menu| {
         if let Some(menu) = menu {
             menu.first = first;
@@ -436,7 +433,8 @@ fn same_key(shortcut: &Shortcut, key: &str, held: UIKeyModifierFlags) -> bool {
         return wanted == held;
     }
     let shift = UIKeyModifierFlags::Shift;
-    matches!(shortcut.key, Key::Char(c) if key.chars().eq([shifted(c)]))
+    let typed = |c| key.chars().eq([shifted(c)]) && (shortcut.shift || c == '=');
+    matches!(shortcut.key, Key::Char(c) if typed(c))
         && wanted.difference(shift) == held.difference(shift)
 }
 
@@ -530,7 +528,7 @@ mod tests {
         assert!(same_key(&shortcut("mod+shift+z"), "z", command | shift));
         assert!(same_key(&shortcut("mod+shift+["), "{", command));
         assert!(same_key(&shortcut("mod+plus"), "+", command));
-        assert!(!same_key(&shortcut("mod+["), "z", command));
+        assert!(!same_key(&shortcut("mod+["), "{", command));
     }
 
     #[test]

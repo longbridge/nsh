@@ -602,7 +602,8 @@ fn a_rust_application_menu_reaches_ios() {
             _ => None,
         })
         .expect("the menu");
-    assert!(action.shortcut.is_some_and(|s| s.meta && s.shift && !s.ctrl));
+    let shortcut = action.shortcut.expect("its shortcut");
+    assert!(shortcut.meta && shortcut.shift && !shortcut.ctrl);
     let choice = crate::EventPayload::Map(vec![(
         "id",
         crate::PayloadValue::Number(f64::from(action.id)),
