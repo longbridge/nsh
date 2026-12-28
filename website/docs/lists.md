@@ -952,6 +952,6 @@ pub fn settings_list(settings: Rc<Vec<Setting>>, on_select: impl Fn(&Setting) + 
 ## Related
 
 - [`List` element](../elements/list.md): the reference.
-- [Scrolling](./scrolling.md): the scrolling props lists share with scroll views.
+- [Scrolling](./scrolling.md): the scrolling props lists share with scroll views, and [rows that swipe open](./scrolling.md#rows-that-swipe-open).
 - [Reactivity](./reactivity.md): why rows read their position in bindings.
 - [Performance](./performance.md): measuring lists.
