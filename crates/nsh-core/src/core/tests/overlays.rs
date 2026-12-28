@@ -2162,6 +2162,41 @@ fn overlays_cover_the_middle_of_a_zoomed_anchor() {
 }
 
 #[test]
+fn overlays_cover_an_anchor_with_a_view_zoomed_inside_them() {
+    use StyleValue::Number;
+    for zoom in [0.5, 1.0, 2.0] {
+        // The anchor shows at (50, 80), 48 × 24: its middle is at y 92.
+        let mut c = beside_a_zoomed_anchor(1.0, crate::overlay::OverlayAnchor::Node(4), |c| {
+            add(c, 4, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+        });
+        // Below the overlay's 16-point view, a scroll view of its own holds
+        // the cover view, 20 high and 10 down its content.
+        add(
+            &mut c,
+            12,
+            Tag::Scroll,
+            8,
+            &[("width", Number(100.0)), ("height", Number(80.0))],
+        );
+        add(&mut c, 14, Tag::View, 12, &at(10.0, 10.0, 40.0, 20.0));
+        c.commit().unwrap();
+        c.set_zoom(12, zoom);
+        apply(
+            &mut c,
+            vec![overlay_prop(8, crate::OverlayProp::Cover(Some(14)))],
+        );
+        c.commit();
+        // The cover view's middle as it shows, 16 + 20 * zoom down the
+        // overlay, is on the anchor's.
+        assert_eq!(
+            shown_at(&c, 8),
+            rect(50.0, 92.0 - 16.0 - 20.0 * zoom, 100.0, 96.0),
+            "at {zoom}"
+        );
+    }
+}
+
+#[test]
 fn overlays_with_a_cover_lay_that_view_over_the_anchor() {
     use StyleValue::Number;
     let mut c = core();
