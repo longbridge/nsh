@@ -7,7 +7,8 @@
 // Skipped without a site or a Chromium, unless `CHROME` names one.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, normalize } from 'node:path';
@@ -80,6 +81,7 @@ test('a web view of a published app stays on the hosts nsh.json lists',
       proc.kill();
       await exited;
       server.close();
-      rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      // Not `rmSync`: in Node 22 its retries leave what Chromium's last processes wrote since, and all fail.
+      await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
