@@ -1155,21 +1155,31 @@ impl Host {
         });
     }
 
-    /// Settles call `id` with its answer: the embedding app's (`host.call`),
-    /// whose error is a message, or the test's to a stand-in's call, which
-    /// rejects with what the test's function threw
-    /// ([`Exception::thrown`](nsh_core::element::Exception::thrown)).
-    pub fn host_reply(
-        &self,
-        id: u64,
-        result: Result<nsh_core::JsonValue, nsh_core::element::Exception>,
-    ) {
+    /// Settles call `id` (`host.call`) with the embedding app's answer, or
+    /// rejects it with the message.
+    pub fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
         if !self.cx.is_live() {
             return;
         }
         self.guarded(Phase::Call, || {
             self.cx.with(|cx| {
                 crate::host_channel::settle(cx.as_raw().as_ptr(), id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Rejects call `id` of a stand-in with what the test's function threw
+    /// ([`Exception::thrown`](nsh_core::element::Exception::thrown)).
+    /// `nsh test`'s hook, not part of the embedding API.
+    #[doc(hidden)]
+    pub fn throw_module_fake(&self, id: u64, e: &nsh_core::element::Exception) {
+        if !self.cx.is_live() {
+            return;
+        }
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::host_channel::throw_fake(cx.as_raw().as_ptr(), id, e);
             });
             self.run_jobs();
         });

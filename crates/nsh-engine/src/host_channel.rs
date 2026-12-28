@@ -715,9 +715,17 @@ impl HostCall {
     /// `nsh test`'s hook, not part of the embedding API.
     #[doc(hidden)]
     pub fn throw(mut self, exception: Exception) {
-        if let Some(reply) = self.reply.take() {
-            reply.answer(Err(exception));
+        let Some(mut reply) = self.reply.take() else {
+            return;
+        };
+        // Only JS calls stand-ins: the core takes a message.
+        if reply.to_core {
+            return reply.reject(exception.message);
         }
+        if let Some(tx) = reply.tx.take() {
+            let _ = tx.send(Message::ModuleFakeThrew(reply.id, Box::new(exception)));
+        }
+        reply.answered();
     }
 
     /// The reply alone, to answer from elsewhere (`None` for a post).
@@ -983,22 +991,18 @@ impl HostReply {
     }
 
     /// Answers with `result`. An app that stopped meanwhile drops it.
-    pub fn reply(self, result: Result<JsonValue, String>) {
-        self.answer(result.map_err(Exception::from));
-    }
-
-    fn answer(mut self, result: Result<JsonValue, Exception>) {
+    pub fn reply(mut self, result: Result<JsonValue, String>) {
         self.send(result);
         self.answered();
     }
 
     /// Puts `result` on the queue of the engine that made the call, once.
-    fn send(&mut self, result: Result<JsonValue, Exception>) {
+    fn send(&mut self, result: Result<JsonValue, String>) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(if self.to_core {
-                Message::CoreHostReply(self.id, result.map_err(|e| e.message))
+                Message::CoreHostReply(self.id, result)
             } else {
-                Message::HostReply(self.id, result.map_err(Box::new))
+                Message::HostReply(self.id, result)
             });
         }
     }
@@ -1019,7 +1023,7 @@ impl Drop for HostReply {
                 "host.call(\"{}\"): the embedding app did not answer",
                 self.name
             );
-            self.send(Err(message.into()));
+            self.send(Err(message));
         }
         self.answered();
     }

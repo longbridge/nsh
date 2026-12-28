@@ -456,8 +456,8 @@ pub(crate) fn expire(cx: Ctx, now: nsh_core::time::Instant) {
             (id, nsh_core::host_channel::timed_out(&call.name, timeout))
         })
         .collect();
-    for (id, e) in expired {
-        finish(cx, id, Err(error(cx, e)));
+    for (id, error) in expired {
+        finish(cx, id, Err(error));
     }
 }
 
@@ -516,16 +516,31 @@ pub(crate) fn deliver(cx: Ctx, name: &str, data: JsonValue) {
     }
 }
 
-/// Settles call `id` with the embedding app's answer or its error message
-/// (`ERR_NSH_HOST_ERROR`), or a stand-in's with what it threw.
-pub(crate) fn settle(cx: Ctx, id: u64, result: Result<JsonValue, Exception>) {
-    let result = result.map_err(|e| match &e.thrown {
-        // Only an error has a stack.
-        Some(properties) if e.stack.is_some() => rethrown(cx, &e.message, properties),
-        Some(value) => from_json(cx, value),
-        None => error(cx, nsh_core::host_channel::host_error(&e.message)),
-    });
-    finish(cx, id, result);
+/// Settles call `id` with the embedding app's answer, or its error
+/// message (`ERR_NSH_HOST_ERROR`).
+pub(crate) fn settle(cx: Ctx, id: u64, result: Result<JsonValue, String>) {
+    finish(
+        cx,
+        id,
+        result.map_err(|message| nsh_core::host_channel::host_error(&message)),
+    );
+}
+
+/// Rejects call `id` of a stand-in with what the test's function threw.
+pub(crate) fn throw_fake(cx: Ctx, id: u64, e: &Exception) {
+    let Some(properties) = &e.thrown else {
+        return settle(cx, id, Err(e.message.clone()));
+    };
+    let Some(call) = channel(cx).calls.borrow_mut().remove(&id) else {
+        return;
+    };
+    // Told by the stack: an error has one, unless the test emptied it.
+    let thrown = if e.stack.is_some() {
+        rethrown(cx, &e.message, properties)
+    } else {
+        from_json(cx, properties)
+    };
+    call.deferred.reject(cx, thrown.raw());
 }
 
 /// The error that a test's function threw in the VM of the test, of its class
@@ -550,7 +565,7 @@ fn rethrown(cx: Ctx, message: &str, properties: &JsonValue) -> V {
 }
 
 /// Settles call `id` with `result`.
-fn finish(cx: Ctx, id: u64, result: Result<JsonValue, V>) {
+fn finish(cx: Ctx, id: u64, result: Result<JsonValue, JsError>) {
     let Some(call) = channel(cx).calls.borrow_mut().remove(&id) else {
         return;
     };
@@ -560,7 +575,10 @@ fn finish(cx: Ctx, id: u64, result: Result<JsonValue, V>) {
             let value = from_json(cx, &value);
             deferred.resolve(cx, value.raw());
         }
-        Err(e) => deferred.reject(cx, e.raw()),
+        Err(e) => {
+            let e = error(cx, e);
+            deferred.reject(cx, e.raw());
+        }
     }
 }
 
@@ -745,7 +763,7 @@ host.post("seen", "home");
         assert_eq!(calls[1].2, json!([1, 2]));
         assert_eq!(*bridge.posts.borrow(), [("seen".to_owned(), json!("home"))]);
         assert_eq!(pending_calls(&host), 2);
-        host.host_reply(calls[1].0, Err("disk full".to_owned().into()));
+        host.host_reply(calls[1].0, Err("disk full".into()));
         host.host_reply(calls[0].0, Ok(json!({ "name": "Ada" })));
         // A second answer, or one for no call, is ignored.
         host.host_reply(calls[0].0, Ok(json!(null)));
@@ -831,7 +849,7 @@ for (let i = 0; i < 4; i++)
             let mut exception = Exception::from(message.unwrap_or("404").to_owned());
             exception.stack = is_error.then(|| "    at load (test.js:1:1)".to_owned());
             exception.thrown = Some(thrown);
-            host.host_reply(call.0, Err(exception));
+            host.throw_module_fake(call.0, &exception);
         }
         assert_eq!(
             reported(&host),
