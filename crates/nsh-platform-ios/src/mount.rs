@@ -3391,7 +3391,7 @@ impl Mounter {
     /// surface) up by what the keyboard still covers of it after the app
     /// laid out, with a margin, along `motion`; moves it back when the
     /// keyboard hides, the input loses focus, or the app made room itself.
-    /// An editor's sink moves it no further than its viewport's end
+    /// An editor's sink counts only as far as its viewport's end
     /// ([`Self::sink_viewport`]): an editor above the keyboard stays where
     /// it is, wherever its caret is scrolled to.
     fn pan_for_keyboard(&mut self, motion: KeyboardMotion) {
@@ -3409,15 +3409,20 @@ impl Mounter {
             let container = self.pan_container(id)?;
             let view = self.slot(container)?.native.view();
             let rect = laid_out_in_window(input.editor_view());
-            let margin = 12.0;
-            let mut bottom = rect.origin.y + rect.size.height + margin;
-            if let Some(viewport) = self.sink_viewport(id) {
-                let rect = laid_out_in_window(viewport);
-                bottom = bottom.min(rect.origin.y + rect.size.height);
-            }
             // Where it would be unmoved.
-            let bottom = bottom + view.bounds().origin.y;
-            let covered = (bottom - self.keyboard_top()?).clamp(0.0, self.keyboard as CGFloat);
+            let end = |r: CGRect| r.origin.y + r.size.height + view.bounds().origin.y;
+            let mut bottom = end(rect);
+            let top = self.keyboard_top()?;
+            if let Some(viewport) = self.sink_viewport(id) {
+                let viewport = end(laid_out_in_window(viewport));
+                // The app made room, to within a rounded point.
+                if viewport <= top + 0.5 {
+                    return Some((container, 0.0));
+                }
+                bottom = bottom.min(viewport);
+            }
+            let margin = 12.0;
+            let covered = (bottom + margin - top).clamp(0.0, self.keyboard as CGFloat);
             Some((container, covered))
         });
         if let Some((previous, _)) = self.panned
@@ -9282,11 +9287,11 @@ mod tests {
         }
     }
 
-    /// The keyboard moves the page for an editor's sink only as far as the
+    /// The keyboard moves the page for an editor's sink only while the
     /// editor's viewport is under it: an editor the app keeps above the
     /// keyboard stays where it is when its caret is scrolled out, though the
-    /// sink then reaches past the viewport. An input the app draws keeps its
-    /// margin above the keyboard.
+    /// sink then reaches past the viewport. One under the keyboard, and an
+    /// input the app draws, keep their margin above it.
     #[test]
     #[allow(clippy::field_reassign_with_default)]
     fn a_sink_moves_the_page_no_further_than_its_viewport() {
@@ -9413,9 +9418,14 @@ mod tests {
             "with a margin while the viewport has it"
         );
         assert_eq!(
-            panned(vec![frame(input, 399.0, 16.0)]),
-            100.0,
-            "no further than the viewport's end"
+            panned(vec![frame(viewport, 0.0, 340.0), frame(input, 324.0, 16.0)]),
+            52.0,
+            "the last line keeps the margin too"
+        );
+        assert_eq!(
+            panned(vec![frame(input, 339.0, 16.0)]),
+            52.0,
+            "scrolled out: no further than the viewport's end and the margin"
         );
         assert_eq!(
             panned(vec![frame(viewport, 0.0, 300.0)]),
