@@ -205,6 +205,13 @@ impl Handlers {
         self.by_node.entry(node).or_default().push((kind, listener));
     }
 
+    /// Drops `listener` from node `node`'s.
+    fn remove_listener(&mut self, node: NodeId, listener: &Listener<EventPayload>) {
+        if let Some(handlers) = self.by_node.get_mut(&node) {
+            handlers.retain(|(_, l)| !l.ptr_eq(listener));
+        }
+    }
+
     /// Drops node `node`'s handlers.
     pub(super) fn remove(&mut self, node: NodeId) {
         self.by_node.remove(&node);
@@ -1717,6 +1724,9 @@ pub(super) struct Components {
     /// Elements to measure once this commit is laid out
     /// ([`crate::element::ElementRef::measure`]).
     pub(super) measures: Vec<(NodeId, AnswerSlot<Option<crate::Measurement>>)>,
+    /// The nodes that listen to an event only for listeners refs added
+    /// ([`Core::listen_by_ref`]).
+    pub(super) ref_listening: Vec<(NodeId, EventKind)>,
     /// Lists to tell where their viewports start once this commit is laid
     /// out ([`crate::element::ElementRef::measure_scroll_position`]).
     pub(super) scroll_positions: Vec<(NodeId, AnswerSlot<Option<crate::ListScrollPosition>>)>,
@@ -1920,6 +1930,7 @@ impl Default for Components {
             next_fetch: 1,
             animations: FxHashMap::default(),
             measures: Vec::new(),
+            ref_listening: Vec::new(),
             scroll_positions: Vec::new(),
             transition_times: Vec::new(),
             text_contents: Vec::new(),
@@ -9519,11 +9530,74 @@ impl<M: TextEngine> Core<M> {
         false
     }
 
+    /// Adds a ref's `listener` of `kind` to node `id`, or takes it off
+    /// ([`crate::element::ElementRef::listen_mouse_move`]).
+    fn listen_by_ref(
+        &mut self,
+        id: NodeId,
+        kind: EventKind,
+        listener: Listener<EventPayload>,
+        on: bool,
+    ) {
+        let id = self.base_of(id);
+        let listening = &mut self.components.ref_listening;
+        let entry = listening.iter().position(|&(n, k)| n == id && k == kind);
+        let host = self.key(id).ok().zip(self.host_of(id));
+        let inst = host.and_then(|(_, host)| self.components.instances.get_mut(&host));
+        let (Some((key, host)), Some(inst)) = (host, inst) else {
+            // The node may be gone by the time its listener is.
+            if let Some(entry) = entry {
+                self.components.ref_listening.swap_remove(entry);
+            }
+            return;
+        };
+        if on {
+            inst.handlers.push(id, kind, listener);
+            if self.nodes[key as usize].events.contains(kind) {
+                return;
+            }
+            if entry.is_none() {
+                self.components.ref_listening.push((id, kind));
+            }
+        } else {
+            inst.handlers.remove_listener(id, &listener);
+            let Some(entry) = entry else {
+                return;
+            };
+            // Another ref's is still there, or the node's own.
+            if inst.handlers.of(id).iter().any(|(k, _)| *k == kind) {
+                return;
+            }
+            self.components.ref_listening.swap_remove(entry);
+        }
+        let op = if id == host {
+            // A listener the app gives the component, or takes back,
+            // meanwhile leaves the root's own.
+            if let Some(root) = inst.root.as_mut() {
+                root.events.set(kind, on);
+            }
+            self.host_listen(id, kind)
+        } else {
+            Op::Listen {
+                id,
+                event: kind,
+                enabled: on,
+            }
+        };
+        let _ = self.apply_op(op);
+    }
+
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
                 let _ = self.apply_op(Op::Command { id, command });
             }
+            Action::Listen {
+                id,
+                kind,
+                listener,
+                on,
+            } => self.listen_by_ref(id, kind, listener, on),
             // Answered as the command leaves for the platform
             // (`Core::take_commands`) or when the platform reports it.
             Action::WriteClipboard(command, answer) => {

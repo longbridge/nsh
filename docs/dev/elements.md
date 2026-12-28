@@ -74,8 +74,11 @@ holding a JS function (`HostInput::callback`) asked once per drag with `Callback
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
 sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
-also steps the scroll view or list near whose edge the pointer is. While a drag goes on, the core binds Escape in its
-window with every combination of modifiers, over the app's, the views' and the overlays' bindings.
+also steps the scroll view or list near whose edge the pointer is. Both skip what the views around it clip under the
+pointer (`Core::shows_at`): each clip counts where it is drawn, translations and sticky pinning included, and not at all
+where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). While a drag goes on, the
+core binds Escape in its window with every combination of modifiers, over the app's, the views' and the overlays'
+bindings.
 
 ## WebView downloads
 
@@ -417,9 +420,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   platform reports the span's node `FOCUSED` (`set_states`, so `focus:` and `focus-within` follow) and `Focus` /
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
   headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
-  elements) and Android too (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link,
-  drawn in the highlight color as Android's own texts draw theirs); macOS, Windows, Linux and GPUI follow in a later
-  change, drawing their focus cue over the link's rects.
+  elements), Android (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link, drawn in
+  the highlight color as Android's own texts draw theirs) and Windows (`keyboard::focus_link`: `Keyboard` holds the
+  owning text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed
+  line rects, and UI Automation exposes the link's keyboard-focusable and focused state); macOS, Linux and GPUI follow
+  in a later change, drawing their focus cue over the link's rects.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
@@ -429,7 +434,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   root's (`dismiss_keyboard`) ends any editing. On macOS a web view has the focus while its page does
   (`native::focused_web`), so its `blur()` takes the keyboard back from the page, and its `focus()` makes the
   `WKWebView` the first responder (`input::focus_page`; `focusable={false}` keeps it out): one asked for before the
-  `WKWebView` is made waits for it, unless a later `focus()`, `blur()` or `dismiss_keyboard`, or the user, moves the focus first (`native::WaitingFocus`). Linux grabs the
+  `WKWebView` is made waits for it, unless a later `focus()`, `blur()` or `dismiss_keyboard`, or the user, moves the focus first (`native::WaitingFocus`). A page that takes the
+  keyboard by itself, as from a click, is a focus of its web view too, which `focus-within`, `onFocusIn` and `onFocusOut` around it hear: the
+  `WKWebView`s are of a subclass that reports it (`native::web_view_class`). Linux grabs the
   stop's widget (`key_focus::focus`), Android requests the native focus on a managed stop
   (`Mounter.focusManaged`, focusable in touch mode for that session), and keeps a request for a view not shown yet (a
   page in the batch that pushes it or under its transition shader, a dialog's content before its window shows) until

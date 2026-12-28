@@ -520,6 +520,7 @@ impl<M: TextEngine> Core<M> {
                 .root
                 .as_ref()
                 .is_some_and(|r| r.held);
+        self.list_motion.taken_from = None;
         if old_parent != NO_KEY {
             self.unlink_inner(
                 child,
@@ -823,6 +824,9 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
         self.note_departure(key);
+        if !self.lists.is_empty() {
+            self.note_taken_out(key);
+        }
         self.unlink_inner(key, emit_remove, false, true)
     }
 

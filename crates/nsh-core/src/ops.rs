@@ -4658,8 +4658,10 @@ pub enum Prop {
     DocumentLine(Option<u32>),
     /// The view's children take its own position among its siblings
     /// (`first:`, `last:`, `odd:`, `even:`, `only:`), not theirs among
-    /// its children: a node that only wraps its content. Set by
-    /// components (`Element::__pass_position`), never by JS.
+    /// its children: a node that only wraps its content. In a text it is
+    /// aligned and copied as its one child is, whose percentages are of the
+    /// text's width. Set by components (`Element::__pass_position`), never
+    /// by JS.
     PassPosition(bool),
     /// The view's `onContextMenu` is a fallback: a secondary click on it
     /// goes to the nearest view around it that listens, when one does,

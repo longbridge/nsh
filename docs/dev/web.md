@@ -610,6 +610,9 @@ engine has nothing due.
 - **Local time** is the browser's own: app code runs on its engine. Rust's default zone is the page's
   (`nsh.time_zone`: `timeZoneName`, `format/mod.rs` `local_zone_name`).
 - `nsh-package` cannot generate keys there (no `getrandom`); verifying works.
+- **Random bytes** for the crates of an app come from the page: `random.rs` defines getrandom's custom backend (0.3 and
+  0.4), which the CLI selects for every web build, on `crypto.getRandomValues`. Every web runtime links this crate, so
+  a Rust app has it too (`tests/web/random`).
 
 ## Standard modules in the browser
 
@@ -991,6 +994,9 @@ browsers' touches into what phones report:
   way to scroll, the mouse has the wheel, the keyboard and the scroll bar. Its drags go to pans, the responder system
   and selectable text (`pointerDown` only takes touches and pens in zoomable views, which pan themselves; a press
   elsewhere has its `mousedown` prevented, so it selects no page text).
+- **Selection of fields** (`selectionChanged`): reported on `select`, `keyup` and `pointerup`, and before an edit
+  (`beforeinput`, `compositionstart`), so that the core hears where a text goes before the text: a click in a selected
+  text moves the caret after its `pointerup`, a key before its `keyup`.
 - **Presses on fields**: a field takes its own presses (the caret, a selection, the focus are the browser's), and so
   does its input's padding around it, which gives the field the focus (`mouseDown`); only an `Input` that listens to
   presses hears them, after the focus the press gives, and no view around it does, as on Linux and Windows
@@ -1435,7 +1441,10 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player
   carrying a random token hands it a `MessageChannel` port, over which `window.nsh.postMessage` reaches
   `onMessage` and `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
-  message. The injected scripts are `<script>`s at the start and end (after a doctype). A URL loads as it is, keeping
+  message. The injected scripts are `<script>`s at the start and end (after a doctype). A source that comes before
+  a first page has loaded gets a new `<iframe>` over the last one, which goes as the new page comes in (`op_web`):
+  Chrome drops a navigation that starts as the first page commits in a process of its own, and that page stays.
+  A URL loads as it is, keeping
   its origin unless it is the player's own (which must not reach it either); the browser hides what such a page
   does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
   the frame again. The core checks the source it is given against the `webview` capability; the
@@ -1452,6 +1461,11 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   came first, and when a new source or `reload` replaces the page that had the keyboard. The frame has
   `allowfullscreen` and `allow="clipboard-write *"`, without which the browser refuses a page's full-screen control and
   "Copy" button (`click-browser.test.mjs`). Both need the user's press in the page; reading the clipboard is not given.
+  A page (or a `<video>`) that has the whole screen gives it up when a dialog or an alert opens outside it
+  (`leaveFullScreen`, also on a `fullscreenchange` that comes after): the browser draws the full-screen element over
+  the root and makes everything around it inert, a layer raised over it with `dialogs: "viewport"` included, which
+  shows and takes no press. The focus asked for meanwhile, and covering the page around the app (`coverHost`), wait
+  until the screen is left.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source

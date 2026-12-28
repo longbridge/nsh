@@ -304,11 +304,17 @@ when the pixel scale changes.
 - **Navigation** (`navigation::key_pressed`): Escape (which leaves a focused field outside the newest dialog instead;
   in a dialog's field it goes back in that dialog), Alt+Left and the Browser Back key (also from a field) go back.
 - **Scrolling** (`scroll.rs`), then **Tab / Shift+Tab** (`input::tab`): the next focus stop in tree order — a text
-  field or a focusable custom view (`keyboard::is_stop`) — (a scroll view's content as it is on screen,
+  field, a focusable custom view (`keyboard::is_stop`), or an eligible visible inline text link (`TextLink::focus_stop`
+  via `text::visible_link_stops`, immediately after its owning text view in document order, excluding links hidden or
+  truncated away by `numberOfLines`) — (a scroll view's content as it is on screen,
   `nsh_core::scroll::reading_order`: a list's recycled cells are not in their rows' order) within
   `navigation::focus_scope` (the newest dialog of the window the input is in, else the surface); a field's text is
-  selected as in Windows' dialogs, a custom view reports its focus and scrolls into view. A stop has an area: what a
-  `display: none` view holds is laid out at no size and passed by (`keyboard::has_area`).
+  selected as in Windows' dialogs, a custom view reports its focus and scrolls into view, and a focused inline link
+  scrolls its own box into view (`scroll::reveal_rect`), draws a rounded accent focus ring over its trimmed line
+  rectangles (`text::draw`), activates on Return / Numpad Enter / Space (`keyboard::activate`), opens its context menu
+  on Shift+F10 / Menu (`input::show_context_menu_span`), and exposes keyboard focus through UI Automation
+  (`access/uia.rs`). A stop has an area: what a `display: none` view holds is laid out at no size and passed by
+  (`keyboard::has_area`).
 
 A handled Alt combination swallows its `WM_SYSCHAR` (Alt+Return makes one, which `DefWindowProc` would beep at) and
 the Alt release (which would open the window menu). Shortcuts read virtual keys, which follow the key's US letter
@@ -544,6 +550,12 @@ text and native content keep the whole clip. On opaque targets with no open tran
 `DrawCx::clip_rounded` applies the partial-damage fast path uniformly to both circular and continuous rounded clips
 of any size: whenever every damage rectangle stays clear of the four curved corners and any fractional straight edge,
 an axis-aligned clip matches the rounded geometry layer byte-for-byte without pushing a Direct2D layer.
+
+For Chinese and Japanese, `words.rs` installs the system ICU word iterator through `nsh_core::words`.
+`RichEditor`, selectable views and individual selectable texts use it. The first press in text containing
+an ideograph or kana starts a worker that looks up a word to load the dictionary. Checking the text
+avoids a second hit test. Only the short run around the press is segmented. While the dictionary loads
+or without ICU, each caller keeps its own selection rules.
 
 Drag-selection updates stay local to the changed lines and avoid repeated subtree walks (`selectable_view.rs`,
 `text.rs`, `mount.rs`). `Texts::of` collects text frames in one top-down `O(N)` pass accumulating `to_area: Mat4`
