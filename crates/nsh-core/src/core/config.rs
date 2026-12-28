@@ -181,6 +181,7 @@ impl<M: TextEngine> Core<M> {
             scoped_layout: Vec::new(),
             resized: Vec::new(),
             restructured: Vec::new(),
+            put_back: Vec::new(),
             env_styled: Default::default(),
             parent_cornered: Default::default(),
             env_scratch: Vec::new(),

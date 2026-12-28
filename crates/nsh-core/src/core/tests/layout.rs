@@ -962,6 +962,158 @@ fn a_scoped_layout_animation_closes_before_the_batch_ends() {
     );
 }
 
+/// What each frame item of `batch` animates with.
+fn frame_motions(batch: &MountBatch) -> Vec<(NodeId, Option<crate::LayoutTransition>)> {
+    let mut current = None;
+    let mut frames = Vec::new();
+    for item in &batch.items {
+        match item {
+            MountItem::LayoutAnimation(a) => current = a.update,
+            MountItem::Frame { id, .. } => frames.push((*id, current)),
+            _ => {}
+        }
+    }
+    frames
+}
+
+/// A closed region (2) over a view after it (4). Its content (6), with the
+/// rows 8 and 10, is out of the tree and keeps its views; `ops` then come
+/// with the region opening in a layout animation of its own.
+fn reopened(ops: Vec<Op>) -> Vec<(NodeId, bool)> {
+    let mut c = core();
+    let mut made = Vec::new();
+    for (id, parent, height) in [
+        (2, 1, None),
+        (4, 1, Some(10.0)),
+        (6, 2, None),
+        (8, 6, Some(10.0)),
+        (10, 6, Some(10.0)),
+    ] {
+        made.push(Op::Create { id, tag: Tag::View });
+        if let Some(height) = height {
+            made.push(style_op(id, &[("height", StyleValue::Number(height))]));
+        }
+        made.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, made);
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 6,
+        }],
+    );
+    c.commit().unwrap();
+    let spring = crate::LayoutTransition::new(
+        crate::LayoutCurve::FittedSpring { damping_ratio: 1.0 },
+        265.0,
+    );
+    let mut all = vec![Op::Command {
+        id: 2,
+        command: Command::LayoutAnimation(crate::LayoutAnimation {
+            update: Some(spring),
+            ..Default::default()
+        }),
+    }];
+    all.extend(ops);
+    apply(&mut c, all);
+    frame_motions(&c.commit().unwrap())
+        .into_iter()
+        .map(|(id, motion)| (id, motion == Some(spring)))
+        .collect()
+}
+
+/// #8703: a row put before the others while a reveal's content was out of
+/// the tree moved them on their way from where they were before it closed.
+#[test]
+fn content_put_back_in_a_scoped_layout_animation_shows_in_its_place() {
+    let frames = reopened(vec![
+        Op::Create {
+            id: 12,
+            tag: Tag::View,
+        },
+        style_op(12, &[("height", StyleValue::Number(10.0))]),
+        Op::Insert {
+            parent: 6,
+            child: 12,
+            before: Some(8),
+        },
+        Op::Insert {
+            parent: 2,
+            child: 6,
+            before: None,
+        },
+    ]);
+    for (id, animated) in [(2, true), (4, true), (6, false), (8, false), (10, false)] {
+        assert!(frames.contains(&(id, animated)), "{id}: {frames:?}");
+        assert!(!frames.contains(&(id, !animated)), "{id}: {frames:?}");
+    }
+}
+
+/// Views that showed before the commit still move from where they were: a
+/// row that changes places, and one that comes from another parent.
+#[test]
+fn views_moved_in_a_scoped_layout_animation_still_animate() {
+    let mut c = core();
+    let mut ops = Vec::new();
+    for (id, parent, height) in [
+        (2, 1, None),
+        (4, 1, None),
+        (6, 2, Some(10.0)),
+        (8, 2, Some(10.0)),
+        (10, 4, Some(5.0)),
+        (12, 4, Some(10.0)),
+    ] {
+        ops.push(Op::Create { id, tag: Tag::View });
+        if let Some(height) = height {
+            ops.push(style_op(id, &[("height", StyleValue::Number(height))]));
+        }
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let transition = crate::LayoutAnimation::EASE_IN_EASE_OUT.update;
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: 2,
+                command: Command::LayoutAnimation(crate::LayoutAnimation {
+                    update: transition,
+                    ..Default::default()
+                }),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 8,
+                before: Some(6),
+            },
+            Op::Remove {
+                parent: 4,
+                child: 12,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 12,
+                before: None,
+            },
+        ],
+    );
+    let frames = frame_motions(&c.commit().unwrap());
+    for id in [2, 6, 8, 12] {
+        assert!(frames.contains(&(id, transition)), "{id}: {frames:?}");
+    }
+}
+
 #[test]
 fn modals_lay_out_at_the_reported_size() {
     let mut c = core();

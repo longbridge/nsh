@@ -83,12 +83,19 @@ fn start(reveal: bool, reduce_motion: bool) -> App {
 }
 
 fn start_with(props: HarnessProps, reduce_motion: bool) -> App {
+    start_root(
+        EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+            props.clone()
+        })),
+        reduce_motion,
+    )
+}
+
+fn start_root(config: EngineConfig, reduce_motion: bool) -> App {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
         clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
-        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
-            props.clone()
-        }))
+        ..config
     };
     config.environment.reduce_motion = reduce_motion;
     let mut app = Headless::start(config).expect("the engine starts");
@@ -331,6 +338,74 @@ fn a_reveal_animates_only_the_frames_it_moves() {
             "{step}: a row of the board changed in the same commit, at once: {batches:#?}"
         );
     }
+}
+
+/// A revealed list and a trigger for each step: opening and closing it, and
+/// putting a row before the others.
+#[component]
+fn RowsHarness() -> impl IntoElement {
+    let open = signal(true);
+    let rows = signal(vec!["A", "B"]);
+    view()
+        .child(
+            collapsible()
+                .open(open)
+                .reveal(true)
+                .content(view().child(each(
+                    rows,
+                    |row| *row,
+                    |row, _| {
+                        view()
+                            .test_id(row.get_untracked())
+                            .h(px(30.0))
+                            .child(text(move || row.get()))
+                    },
+                )))
+                .child(
+                    view()
+                        .test_id("trigger")
+                        .h(px(20.0))
+                        .on_press(move || open.update(|o| *o = !*o))
+                        .child(text("Summary")),
+                ),
+        )
+        .child(
+            view()
+                .test_id("prepend")
+                .h(px(20.0))
+                .on_press(move || rows.update(|r| r.insert(0, "New")))
+                .child(text("Prepend")),
+        )
+}
+
+/// #8703: the rows of a reveal opening again slid from where they were
+/// before it closed when a row came before them meanwhile.
+#[test]
+fn a_list_changed_while_closed_shows_in_place_when_revealed() {
+    let mut app = start_root(
+        EngineConfig::new(nsh_testing::windowed_root_with::<RowsHarness>(
+            Default::default,
+        )),
+        false,
+    );
+    let first = app.items();
+    let (a, b, prepend) = (
+        app.id(&first, "A"),
+        app.id(&first, "B"),
+        app.id(&first, "prepend"),
+    );
+    app.toggle();
+    app.app
+        .run_for(std::time::Duration::from_millis(500))
+        .unwrap();
+    app.app.press("id:prepend").unwrap();
+    let batches = app.toggle_batches();
+    let opened: Vec<MountItem> = batches.iter().flatten().cloned().collect();
+    assert_eq!(frame(&opened, a).map(|f| f.0), Some(30.0), "below New");
+    assert_eq!(frame(&opened, b).map(|f| f.0), Some(60.0), "below A");
+    assert_eq!(frame_motion(&batches, a), Some(false), "{batches:#?}");
+    assert_eq!(frame_motion(&batches, b), Some(false), "{batches:#?}");
+    assert_eq!(frame_motion(&batches, prepend), Some(true), "moved along");
 }
 
 #[test]
