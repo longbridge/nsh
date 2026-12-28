@@ -43,6 +43,7 @@ mod keys;
 mod link;
 mod link_hint;
 mod listbox;
+mod mdast_parse;
 mod mdast_tree;
 mod menu;
 mod menu_button;
@@ -124,8 +125,8 @@ pub use crate::emoji_picker::{
 pub use crate::term::{
     Terminal, TerminalAnsi, TerminalApi, TerminalColor, TerminalCursor, TerminalElement,
     TerminalEmulator, TerminalEmulatorEvent, TerminalEmulatorFactory, TerminalEvent, TerminalLine,
-    TerminalModes, TerminalPalette, TerminalProps, TerminalRun, TerminalSize, TerminalStyle,
-    VtEmulator, terminal,
+    TerminalModes, TerminalMouseTracking, TerminalPalette, TerminalProps, TerminalRun,
+    TerminalSize, TerminalStyle, VtEmulator, terminal,
 };
 pub use crate::{
     accordion::{
@@ -301,15 +302,15 @@ pub use crate::{
         DiffViewStyles, DiffVisibleLines, DiffVisibleRange, diff_view,
     },
     editor::{
-        Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,
-        EditorCommand, EditorContextMenuEvent, EditorDecoration, EditorDiagnostic,
+        Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorChange,
+        EditorClasses, EditorCommand, EditorContextMenuEvent, EditorDecoration, EditorDiagnostic,
         EditorDiagnosticCodeDescription, EditorDiagnosticRelatedInformation,
-        EditorDiagnosticSeverity, EditorDiagnosticTag, EditorElement, EditorEvent, EditorFoldRange,
-        EditorGutterMark, EditorGutterPlacement, EditorHoverEvent, EditorLineNumbers,
-        EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPart,
-        EditorPosition, EditorProps, EditorRange, EditorRect, EditorReplaceAll, EditorScrollBeyond,
-        EditorSearch, EditorSearchResult, EditorSelection, EditorStyles, EditorTextPressEvent,
-        EditorToken, editor,
+        EditorDiagnosticSeverity, EditorDiagnosticTag, EditorEdit, EditorElement, EditorEvent,
+        EditorFoldRange, EditorGutterMark, EditorGutterPlacement, EditorHoverEvent,
+        EditorLineNumbers, EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark,
+        EditorPart, EditorPosition, EditorProps, EditorRange, EditorRect, EditorReplaceAll,
+        EditorScrollBeyond, EditorSearch, EditorSearchResult, EditorSelection, EditorStyles,
+        EditorTextPressEvent, EditorToken, editor,
     },
 };
 
@@ -689,6 +690,18 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "editor")]
+    #[test]
+    fn editor_token_declares_bold_italic_and_operator() {
+        let declarations = nsh_core::element::declarations(&super::registry(), &[]);
+        assert!(
+            declarations.contains(
+                r#"export type EditorToken = "comment" | "keyword" | "string" | "number" | "title" | "attr" | "built" | "deletion" | "bold" | "italic" | "operator";"#
+            ),
+            "{declarations}"
+        );
+    }
+
     #[test]
     fn select_item_declares_keywords() {
         let declarations = nsh_core::element::declarations(&super::registry(), &[]);

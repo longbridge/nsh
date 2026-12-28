@@ -136,7 +136,7 @@ click.play();                                          // fire and forget
 click.play({ volume: 0.5, rate: 1.2 });                // overlaps the one above
 click.stop();                                          // every playback of this sound
 click.duration;                                        // seconds, known after load
-click.dispose();                                       // frees the PCM; also when its owner goes
+click.dispose();                                       // stops it and frees the PCM
 
 // Long audio
 const player = new AudioPlayer("https://example.com/voice.m4a", { loop: false });
@@ -182,9 +182,12 @@ player.dispose();
   muted, the platform dropped a voice past its polyphony).
 - `sound.stop(): void`: stops every playback of this sound.
 - `sound.duration: number`: seconds.
-- `sound.dispose(): void`: frees the decoded PCM on the platform. A sound is
-  disposed when the JS owner that loaded it goes (a component unmounts, a
-  module re-runs under hot module replacement) and with the engine.
+- `sound.dispose(): void`: stops its plays and frees the decoded PCM on the
+  platform, unless another `Sound` holds the same source. A sound also goes
+  when its object is collected, when the JS owner that loaded it goes (a
+  component unmounts, a module re-runs under hot module replacement) and with
+  the engine; but for the engine, the plays under way are heard to their end
+  first ("A sound let go while it plays", below).
 
 ### `AudioPlayer` (a `#[class]`)
 
@@ -226,8 +229,8 @@ Errors' `code`s name the Web's `MediaError` and the Speech module's words:
 `audio_player(src, settings) -> AudioPlayer` and `audio_available()`
 (`nsh_core::element::audio`), the same objects without the JS wrapping. A
 player's events come from `player.next().await`, as `nsh-extra`'s speech
-recognition's do. A Rust handle releases its sound (with the last `Sound` over its source)
-or player on `Drop`;
+recognition's do. A Rust handle releases its sound (with the last `Sound` over its source,
+after the plays under way end: `stop()` cuts them) or player on `Drop`;
 the JS classes queue `Command::Audio` from their methods, and `play`'s range checks throw synchronously before anything is queued.
 The rest of the Rust face is the builder's.
 
@@ -287,12 +290,35 @@ The rest of the Rust face is the builder's.
   engine (same resolved URL or digest of inline bytes) shares the platform's
   decoded buffer behind a count, as Zed's `source_cache` and the image
   loader's in-flight dedup do; the buffer is unloaded when the last `Sound`
-  over it is disposed. Two components playing the same click cost one
+  over it goes. Two components playing the same click cost one
   decode and one buffer.
+- A sound let go while it plays: the platforms' `Unload` stops the voices, so
+  the core sends it at once only for `dispose()`, a stopped sound or one that
+  does not play. Else (`Sound.load(src).then((s) => s.play())` keeps nothing,
+  and QuickJS frees the object as the callback returns) it waits until the
+  last play's end: its start, the length divided by the rate, and 1 s for the
+  output to open and drain (`PLAY_LATENCY`), as platforms do not report a
+  voice's end. Until then the sound counts in the 64 sounds and the 16 MiB,
+  but it never keeps a load out: a load that decoded and needs its room
+  unloads the ones that end first. Loading its source again takes it back
+  without a decode. An object whose owner went plays no more, but its `stop`
+  and `dispose` still end what goes on.
 - `AudioPlayer`'s `src` is handed to the platform as `Video`'s is: the
   platform's engine streams it (HTTP ranges, buffering, its own cache). One
   check in the core (`allows_media`, the same as `Prop::Source` for a video).
   The disk cache does not apply to players.
+- Players open neither a `data:` URI nor a `blob:` URL (`core/audio_source.rs`,
+  not on the web): the runtime takes a `blob:` URL's bytes in the constructor,
+  so revoking it later changes nothing, and the core holds the `Open` and the
+  commands after it. The first `preload` or `play` writes the bytes to a
+  temporary file off the engine thread (`core/temp_media.rs`, shared with
+  `<Video>`); then the platform gets `Open` with its path and what was asked
+  meanwhile (the last settings, the last of successive seeks). The file goes
+  with `dispose` or the core. A malformed URI is `not-supported`, a failed
+  write `failed`, and the next `play()` tries again. An `AudioBackend` gets
+  `src` as written.
+- `Sound.load` of a `blob:` URL takes the blob's bytes in the call and loads
+  them as bytes the app gave.
 - Threads: every command goes in the commit's batch; every event comes back
   on the root as `EventKind::Audio`, dispatched to the sound's or player's
   listeners in the next JS turn (`Callback::post`).
@@ -303,7 +329,7 @@ The rest of the Rust face is the builder's.
 |---|---|---|---|
 | iOS, macOS | `AVAudioEngine` with one `AVAudioPlayerNode` per playback over a shared mixer; `AVAudioFile` / `AVAudioPCMBuffer` decoded once at `Load` | `AVPlayer`, the class `Video` uses in `native.rs`, with no layer | one `AVAudioEngine` per NSH engine (`AppView` / `NshAppView`), made with the first sound's decode on its background queue (making it opens the output device), started at the first play, stopped two seconds after the last voice finishes or stops (the next play starts it again), and stopped with the NSH engine; sounds' plays, stops and unloads run on a serial queue of the engine's own (`Sounds`), so the main thread only hands them over and a play never holds up a frame; `AVAudioSession` `.ambient` (mixes with others, honours the silent switch) set once on iOS at the first sound only if the category is still `.soloAmbient`; an existing non-default category is preserved; a player pauses on `UIApplication.didEnterBackground`; `AVPlayer` also pauses by itself (headphones unplugged, a call), and the player's `state` follows |
 | Android | `SoundPool` (one per NSH engine, max 32 streams), `load` from a temp file or an `AssetFileDescriptor`; the duration read from the container with `MediaExtractor` before `load`, off the UI thread as writing the file is (`SoundPool` reports none) — under the 5 s cap its own decoded-size limit (about 1.5 MiB) is never hit | `MediaPlayer`, the class `VideoBox.java` uses, with its `AudioFocusRequest` handling repeated | `Audio.java` next to `VideoBox.java`; events through the same JNI event map (`Native.java`'s key list updated) |
-| Windows | `XAudio2` (one engine per NSH engine; `IXAudio2SourceVoice` per playback over a mastering voice), Media Foundation's `IMFSourceReader` decodes to PCM at `Load`, on one decoding thread for the process | `IMFMediaEngine`, the class `native/video.rs` uses, audio-only (no video output) | |
+| Windows | `XAudio2` (one engine per NSH engine; `IXAudio2SourceVoice` per playback over a mastering voice), Media Foundation's `IMFSourceReader` decodes to PCM at `Load`, on one decoding thread for the process | `IMFMediaEngine`, the class `native/video.rs` uses, audio-only (no video output) | the output opens at the first play, and again after it failed, on a short-lived thread (it takes longer than a frame); the plays asked meanwhile start when it is open, and are silence when it cannot |
 | Linux | GStreamer (`sound.rs`): decoded once off the main thread (`decodebin` into 48 kHz stereo floats, cut at the length allowed), played from memory by one live pipeline per engine, an `appsrc` per voice into an `audiomixer` pad (its volume; another rate resamples the samples once) | `gtk::MediaFile`, as `native.rs`'s video; GTK media streams have no rate, so a player's `rate` is ignored there | the `gstreamer`, `gstreamer-app` and `gstreamer-audio` crates (GTK already plays media through GStreamer; the review of #955 showed a stream per play could not keep `Sound`'s promise of decoding once and starting within a frame); GTK has no buffering signal, so `buffer` is reported only while a play waits for its load |
 | GPUI | not yet: `Environment::audio` off | not yet | |
 | Web | the core sends `AudioCommand::LoadUrl` (the browser fetches; the image loader has no threads there), checking the source first; `AudioContext` (one per NSH engine) + `decodeAudioData` at `Load`, an `AudioBufferSourceNode` per playback | an `HTMLAudioElement` as the `<video>` path in `nsh.js` | the `AudioContext` is created and resumed on the page's first user gesture the engine observes; `play` before it is `not-allowed` |

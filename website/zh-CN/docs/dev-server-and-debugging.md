@@ -232,7 +232,8 @@ Mac 应用还会把日志写到它的标准错误所指向的地方：启动它�
 运行时 Xcode 控制台也会显示，scheme 中设了 `OS_ACTIVITY_MODE=disable` 时也一样。
 
 Android 应用写入 logcat（`adb logcat -s nsh`），Windows 应用写入调试器输出（`OutputDebugString`，DebugView 和 Visual
-Studio 会显示），Linux 应用写入标准错误。
+Studio 会显示），Linux 应用写入标准错误。在 Android 上，Rust 代码 panic 时也会记录一条以 `panic:` 开头的错误，包含线程、位置和
+消息，应用装了自己的日志器时也一样。
 
 应用也可以自己收集这些日志：应用自己的 crate 在 `#[native_module]` 入口中安装的 `log` 日志器（`log::set_logger`）会取代 NSH 的日志器，
 并沿用它设置的级别，未捕获的异常和未处理的 Promise 拒绝也会交给它。macOS、iOS、Windows、Linux 和 Android 都支持。
@@ -270,8 +271,9 @@ if let Some(file) = log_file() {
 }
 ```
 
-默认情况下，打包应用记录它的警告、错误和 `js` 日志（`nsh run` 下记录 info 及以上的所有日志）。环境变量 `RUST_LOG`
-可以改为指定级别，语法与 `env_logger` 相同，对日志文件和平台日志同样生效：
+默认情况下，打包应用记录它的警告、错误和 `js` 日志，HTML 解析器的警告除外，它们说的是应用所显示文档的写法。
+`nsh run` 下记录 info 及以上的所有日志。环境变量 `RUST_LOG` 可以改为指定级别，语法与 `env_logger` 相同，
+对日志文件和平台日志同样生效：
 
 ```sh
 RUST_LOG=info ./notes                                  # info 及以上的所有日志

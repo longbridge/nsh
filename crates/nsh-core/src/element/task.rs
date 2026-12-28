@@ -10,7 +10,7 @@
 //! under.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     future::Future,
     pin::Pin,
@@ -73,10 +73,27 @@ pub(crate) enum Action {
         takes: bool,
     },
     Command(NodeId, Command),
+    /// A listener a ref adds to its element's node, or takes off it
+    /// ([`super::ElementRef::listen_mouse_move`]).
+    Listen {
+        id: NodeId,
+        kind: crate::EventKind,
+        listener: super::Listener<crate::EventPayload>,
+        on: bool,
+    },
     /// The temporary file of a video's `blob:` or `data:` source is written,
     /// or could not be.
     #[cfg(not(target_arch = "wasm32"))]
     VideoWritten(crate::core::VideoWritten),
+    /// The temporary file of a player's `blob:` or `data:` source is written,
+    /// or could not be.
+    #[cfg(not(target_arch = "wasm32"))]
+    AudioWritten(crate::core::AudioWritten),
+    /// The key that fired binding `binding` goes on to the bindings below it
+    /// ([`super::KeyBindingHandle::pass_on`]).
+    PassKey {
+        binding: u32,
+    },
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`
     /// ([`super::ElementRef::focus_back`]). With `past`, to the stop after
@@ -328,6 +345,8 @@ pub(crate) enum AudioAction {
     Open {
         command: crate::audio::AudioCommand,
         sink: crate::audio::AudioSink,
+        /// The media type and bytes of a player's `blob:` URL.
+        blob: Option<(String, crate::image::ImageData)>,
     },
     /// A command of an open sound or player; an unload or close ends it.
     Command(crate::audio::AudioCommand),
@@ -570,7 +589,7 @@ pub(crate) struct Executor {
     inner: RefCell<Inner>,
     ready: Arc<Ready>,
     /// The task being polled.
-    current: std::cell::Cell<Option<u64>>,
+    current: Cell<Option<u64>>,
     /// The runtime tasks are polled in the context of.
     runtime: RefCell<TaskRuntime>,
     /// Native animation nodes and animations made so far (their ids are
@@ -1217,6 +1236,16 @@ pub(crate) fn spawn_future<R: 'static>(
         output,
         detached: true,
     }
+}
+
+/// [`spawn_future`], cancelled when the task is dropped.
+pub(crate) fn spawn_scoped(
+    executor: &Rc<Executor>,
+    future: impl Future<Output = ()> + 'static,
+) -> Task<()> {
+    let mut task = spawn_future(executor, future);
+    task.detached = false;
+    task
 }
 
 /// What cancels a task, apart from its handle.

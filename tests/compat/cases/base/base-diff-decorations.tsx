@@ -16,6 +16,9 @@ const decorations: DiffDecoration[] = [
   { side: "new", range: range(0, 4, 9), class: "text-[#00ff00]" },
   { side: "new", range: range(1, 4, 8), token: "number" },
   { side: "new", range: range(1, 0, 0), lineStyle: { backgroundColor: "#0000ff" } },
+  { side: "new", range: range(2, 0, 6), token: "bold" },
+  { side: "new", range: range(2, 7, 12), token: "italic" },
+  { side: "new", range: range(2, 13, 15), token: "operator" },
 ];
 
 export default function BaseDiffDecorations() {
@@ -24,12 +27,12 @@ export default function BaseDiffDecorations() {
       <DiffView
         testID="diff-decorations"
         oldValue={"let stale = 1;\n"}
-        newValue={"let fresh = 1;\nlet more = 2;\n"}
+        newValue={"let fresh = 1;\nlet more = 2;\nstrong slant as x;\n"}
         language="rust"
         layout="unified"
         highlighting={false}
         decorations={decorations}
-        style={{ width: 390, height: 120 }}
+        style={{ width: 390, height: 140 }}
       />
     </View>
   );

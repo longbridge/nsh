@@ -9,7 +9,7 @@ use std::time::Duration;
 use crossbeam_channel::Receiver;
 use nsh_core::{
     ApproxTextEngine, Command, EventKind, EventPayload, MountBatch, MountItem, NativeProps, NodeId,
-    PayloadValue, ROOT_ID,
+    PayloadValue, ROOT_ID, audio::AudioCommand,
 };
 use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
 
@@ -32,6 +32,19 @@ fn start(app: &str, pixel_ratio: f32) -> (Engine, Receiver<MountBatch>) {
 fn start_with(
     app: &str,
     pixel_ratio: f32,
+    ui_sets: Vec<nsh_core::element::Registry>,
+) -> (Engine, Receiver<MountBatch>) {
+    let environment = Environment {
+        pixel_ratio,
+        ..Environment::default()
+    };
+    start_in(app, environment, ui_sets)
+}
+
+/// [`start_with`] in `environment`.
+fn start_in(
+    app: &str,
+    environment: Environment,
     ui_sets: Vec<nsh_core::element::Registry>,
 ) -> (Engine, Receiver<MountBatch>) {
     static APPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -59,10 +72,7 @@ fn start_with(
     .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
-        environment: Environment {
-            pixel_ratio,
-            ..Environment::default()
-        },
+        environment,
         ui_sets,
         // SAFETY: compiled just now by this runtime.
         ..EngineConfig::new(nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }))
@@ -585,4 +595,50 @@ URL.revokeObjectURL(url);
             (Some("mp4"), vec![5, 6, 7])
         ]
     );
+}
+
+/// A player of a `blob:` URL is opened on a file of its bytes, and a sound of
+/// one loads them, though the URL is revoked right after.
+#[test]
+fn blob_urls_play_as_audio_once_revoked() {
+    const APP: &str = r#"import { AudioPlayer, mount, Sound, View } from "nsh";
+
+const url = URL.createObjectURL(new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/wav" }));
+const player = new AudioPlayer(url);
+player.play();
+Sound.load(url);
+URL.revokeObjectURL(url);
+
+// The view's handler keeps the player: one collected is closed.
+mount(() => <View onPress={() => player.pause()} />);
+"#;
+    let environment = Environment {
+        audio: true,
+        ..Environment::default()
+    };
+    let (_engine, rx) = start_in(APP, environment, Vec::new());
+    let (mut path, mut sound) = (None, None);
+    let deadline = std::time::Instant::now() + WAIT;
+    while path.is_none() || sound.is_none() {
+        let batch = rx
+            .recv_deadline(deadline)
+            .expect("the player and the sound reach the platform");
+        for item in batch.items {
+            match item {
+                MountItem::Command {
+                    command: Command::Audio(AudioCommand::Open { src, .. }),
+                    ..
+                } => path = Some(src),
+                MountItem::Command {
+                    command: Command::Audio(AudioCommand::Load { bytes, .. }),
+                    ..
+                } => sound = Some(bytes),
+                _ => {}
+            }
+        }
+    }
+    let path = path.unwrap();
+    assert!(path.ends_with(".wav"), "{path}");
+    assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3, 4]);
+    assert_eq!(&*sound.unwrap(), [1, 2, 3, 4]);
 }

@@ -272,6 +272,10 @@ fn string_at(env: &mut JNIEnv<'_>, array: &JObjectArray<'_>, i: usize) -> String
 /// The bytes a reading of an unknown length grows by at first.
 const CHUNK: usize = 64 * 1024;
 
+/// The bytes counted at most of a source already found too large: a
+/// provider's pipe may never end.
+const COUNTED: u64 = 1 << 30;
+
 /// The bytes of descriptor `fd` from `offset`: `length` of them (negative:
 /// unknown, to its end), at most `max`. One larger answers
 /// [`Opened::TooLarge`] with its size, told before reading or else counted
@@ -352,9 +356,10 @@ fn read_at_most(source: &mut impl Read, length: Option<u64>, max: u64) -> io::Re
 }
 
 /// A source whose first `read` bytes were let go: its size, the rest
-/// counted without holding it.
+/// counted without holding it, up to [`COUNTED`] (then it is larger than
+/// told).
 fn too_large(source: &mut impl Read, read: u64) -> io::Result<Opened> {
-    let rest = io::copy(source, &mut io::sink())?;
+    let rest = io::copy(&mut source.take(COUNTED), &mut io::sink())?;
     Ok(Opened::TooLarge(read + rest))
 }
 
@@ -420,6 +425,9 @@ mod tests {
         assert_eq!(over, Opened::TooLarge(len + 1));
         let far_over = read_at_most(&mut pieces(10 * len), None, 10).unwrap();
         assert_eq!(far_over, Opened::TooLarge(10 * len));
+        // A pipe that never ends.
+        let endless = read_at_most(&mut io::repeat(7), None, 10).unwrap();
+        assert!(matches!(endless, Opened::TooLarge(size) if size > COUNTED));
     }
 
     #[test]

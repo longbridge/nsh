@@ -90,7 +90,7 @@ final class Effects {
             switch (g.kind) {
                 case 0: g.angle = b.getFloat(); b.getInt(); b.getInt(); break;
                 case 1: b.getFloat(); g.right = b.getInt() != 0; g.bottom = b.getInt() != 0; break;
-                case 2: g.circle = b.getInt() != 0; g.size = b.getInt(); g.x = b.getFloat(); g.y = b.getFloat(); break;
+                case 2: g.readRadial(b, density); break;
                 default: g.angle = b.getFloat(); g.x = b.getFloat(); g.y = b.getFloat(); break;
             }
             g.repeating = b.getInt() != 0;
@@ -306,6 +306,7 @@ final class Effects {
             case 16: type = PointerIcon.TYPE_NULL; break;
             case 17: type = PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW; break;
             case 18: type = PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW; break;
+            case 19: type = PointerIcon.TYPE_VERTICAL_TEXT; break;
             default: type = PointerIcon.TYPE_ARROW;
         }
         v.setPointerIcon(PointerIcon.getSystemIcon(v.getContext(), type));

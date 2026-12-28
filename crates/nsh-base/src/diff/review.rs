@@ -865,14 +865,20 @@ impl Dv {
             };
             (st.geometry.top(row), st.geometry.text_height(row))
         };
-        let view = self.viewport.get_untracked().height;
-        if let Some(y) = reveal_y(top, height, self.row_scroll_y(), view, vertical) {
+        // Insets scroll with the rows, while the controls they reserve stay over the viewport.
+        let inset = self.content_inset_untracked();
+        let view = self.viewport.get_untracked().height - inset.top - inset.bottom;
+        if view <= Points::ZERO {
+            return;
+        }
+        let scrolled = self.content_scroll_y.get_untracked();
+        if let Some(y) = reveal_y(top, height, scrolled, view, vertical) {
             // The line is a target, as a change is: the view aims at it again
             // while the annotations above it show.
             let target = Target::Line {
                 side,
                 line,
-                above: top - y,
+                above: top - y + inset.top,
             };
             if let Some(offset) = self.scroll_to_target(target, animated)
                 && !animated

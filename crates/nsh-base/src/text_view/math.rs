@@ -39,6 +39,11 @@ struct Formula {
 /// including negative (`None`) results for rejected TeX fragments.
 const CACHE_SIZE: usize = 512;
 
+/// Maximum number of `(tex, display) -> bool` validity entries retained by
+/// [`CACHE`] so large documents with more than [`CACHE_SIZE`] formulas do not
+/// repeat typesetting during selection matching.
+const VALID_CACHE_SIZE: usize = 16384;
+
 /// Maximum TeX source length eligible for caching so oversized or malformed
 /// inputs cannot pin large strings in cache slots.
 const MAX_CACHED_TEX_LEN: usize = 4096;
@@ -53,6 +58,8 @@ struct CachedFormula {
 struct FormulaCache {
     /// Separate maps for inline (`0`) and display (`1`) formulas.
     entries: [Option<HashMap<Box<str>, CachedFormula>>; 2],
+    /// Bounded validity cache for inline (`0`) and display (`1`) formulas.
+    valid: [Option<HashMap<Box<str>, bool>>; 2],
     tick: u64,
 }
 
@@ -60,8 +67,49 @@ impl FormulaCache {
     const fn new() -> Self {
         Self {
             entries: [None, None],
+            valid: [None, None],
             tick: 0,
         }
+    }
+
+    fn valid_len(&self) -> usize {
+        self.valid
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(HashMap::len)
+            .sum()
+    }
+
+    fn get_valid(&self, tex: &str, display: bool) -> Option<bool> {
+        let bucket = usize::from(display);
+        if let Some(&ok) = self.valid[bucket].as_ref()?.get(tex) {
+            return Some(ok);
+        }
+        self.entries[bucket]
+            .as_ref()?
+            .get(tex)
+            .map(|entry| entry.formula.is_some())
+    }
+
+    fn record_valid(&mut self, tex: &str, display: bool, ok: bool) {
+        if tex.len() > MAX_CACHED_TEX_LEN {
+            return;
+        }
+        let bucket = usize::from(display);
+        if self.valid[bucket]
+            .as_ref()
+            .is_some_and(|m| m.contains_key(tex))
+        {
+            return;
+        }
+        if self.valid_len() >= VALID_CACHE_SIZE
+            && let Some(map) = self.valid[bucket].as_mut()
+        {
+            map.clear();
+        }
+        self.valid[bucket]
+            .get_or_insert_with(HashMap::new)
+            .insert(Box::from(tex), ok);
     }
 
     fn len(&self) -> usize {
@@ -154,7 +202,9 @@ fn typeset(tex: &str, display: bool) -> Option<Arc<Formula>> {
     }
     // Release the cache lock while RaTeX parses and lays out the TeX.
     let formula = typeset_uncached(tex, display).map(Arc::new);
-    lock_cache().insert(tex, display, formula.clone());
+    let mut cache = lock_cache();
+    cache.record_valid(tex, display, formula.is_some());
+    cache.insert(tex, display, formula.clone());
     formula
 }
 
@@ -325,10 +375,10 @@ impl OutlinePen for Outline {
     }
 }
 
-/// Draws `list` at `size` points per em, its top `top` points below the
-/// canvas's.
-fn draw(list: &DisplayList, size: f32, top: f32) -> Painter {
-    let mut p = Painter::new();
+/// Draws `list` at `size` points per em inside `view_box`, its top `top`
+/// points below the view box's.
+fn draw(list: &DisplayList, size: f32, top: f32, view_box: Bounds<Points>) -> Painter {
+    let mut p = Painter::new().fit_view_box(view_box);
     let pt = |v: f64| v as f32 * size;
     for item in &list.items {
         p = match item {
@@ -424,6 +474,9 @@ fn draw(list: &DisplayList, size: f32, top: f32) -> Painter {
     p
 }
 
+/// Reference points per em a formula's view box is drawn in.
+const REFERENCE_SIZE: f32 = 15.0;
+
 /// How far the math axis is above the baseline, in ems (TeX's
 /// `axis_height`, KaTeX's 0.25): where an inline formula's middle goes.
 const AXIS: f64 = 0.25;
@@ -433,10 +486,11 @@ const AXIS: f64 = 0.25;
 /// the baseline and cap height, and the canvas clips what leaves it.
 const OVERSHOOT: f64 = 0.05;
 
-/// `formula` drawn at `size` points per em. Inline (not `display`), the box
-/// is padded so its middle is the formula's math axis, which
+/// `formula` drawn in a view box at [`REFERENCE_SIZE`] points per em, scaled
+/// by the surrounding text's resolved font size. Inline (not `display`), the
+/// box is padded so its middle is the formula's math axis, which
 /// `align-middle` puts at the middle of the text's x height.
-fn render(formula: &Formula, size: f32, display: bool) -> AnyElement {
+fn render(formula: &Formula, display: bool) -> AnyElement {
     let list = &formula.list;
     let (above, below) = if display {
         (list.height + OVERSHOOT, list.depth + OVERSHOOT)
@@ -444,20 +498,35 @@ fn render(formula: &Formula, size: f32, display: bool) -> AnyElement {
         let half = (list.height - AXIS).max(list.depth + AXIS) + OVERSHOOT;
         (half + AXIS, half - AXIS)
     };
-    let top = ((above - list.height) as f32) * size;
-    let width = list.width as f32 * size;
-    let height = (above + below) as f32 * size;
-    let painter = draw(list, size, top);
+    let top = ((above - list.height) as f32) * REFERENCE_SIZE;
+    let width = (list.width.max(0.0) as f32) * REFERENCE_SIZE;
+    let height = ((above + below).max(0.0) as f32) * REFERENCE_SIZE;
+    let view_box = Bounds::new(Point::default(), size(px(width), px(height)));
+    let painter = draw(list, REFERENCE_SIZE, top, view_box);
     canvas(painter)
-        .w(px(width))
-        .h(px(height))
+        .scale_by_font_size(px(REFERENCE_SIZE))
+        .self_center()
         .flex_none()
         .into_element()
 }
 
-/// `tex` typeset and drawn at `size` points per em.
-pub(super) fn formula(tex: &str, display: bool, size: f32) -> Option<AnyElement> {
-    Some(render(typeset(tex, display)?.as_ref(), size, display))
+/// `tex` typeset and drawn at the surrounding text's font size.
+pub(super) fn formula(tex: &str, display: bool) -> Option<AnyElement> {
+    Some(render(typeset(tex, display)?.as_ref(), display))
+}
+
+/// Cached result of [`can_typeset`] without invoking RaTeX on a miss.
+pub(super) fn cached_can_typeset(tex: &str, display: bool) -> Option<bool> {
+    lock_cache().get_valid(tex, display)
+}
+
+/// Whether `tex` can be typeset (cached in [`CACHE`]'s validity and
+/// display-list caches).
+pub(super) fn can_typeset(tex: &str, display: bool) -> bool {
+    if let Some(ok) = lock_cache().get_valid(tex, display) {
+        return ok;
+    }
+    typeset(tex, display).is_some()
 }
 
 #[cfg(test)]
@@ -605,10 +674,12 @@ mod tests {
         assert!(cache.get("overflow", false).is_some());
 
         let huge = "{".repeat(MAX_CACHED_TEX_LEN + 1);
-        let len_before = lock_cache().len();
         assert!(typeset(&huge, false).is_none());
-        assert_eq!(lock_cache().len(), len_before);
-        assert!(lock_cache().get(&huge, false).is_none());
+        // Other tests can cache formulas while this one is parsed.
+        // Check this key in both the display list and validity caches.
+        let mut shared = lock_cache();
+        assert!(shared.get(&huge, false).is_none());
+        assert!(shared.get_valid(&huge, false).is_none());
     }
 
     /// `cargo test --release -p nsh-base --features math --lib

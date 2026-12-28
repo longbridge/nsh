@@ -20,6 +20,7 @@ import BaseDataTable from "./base-data-table";
 import BaseDataTableActivate from "./base-data-table-activate";
 import BaseDataTableScroll from "./base-data-table-scroll";
 import BaseDataTableFitGrow from "./base-data-table-fit-grow";
+import BaseDataTableLateSelection from "./base-data-table-late-selection";
 import BaseDataTableRender from "./base-data-table-render";
 import BaseDiff from "./base-diff";
 import BaseDock from "./base-dock";
@@ -34,6 +35,8 @@ import BaseEditorPaste from "./base-editor-paste";
 import BaseEditorViewState from "./base-editor-view-state";
 import BaseEditorProps from "./base-editor-props";
 import BaseEditorOffset from "./base-editor-offset";
+import BaseEditorEdits from "./base-editor-edits";
+import BaseEditorValueSelection from "./base-editor-value-selection";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
 import BaseHostProps from "./base-host-props";
@@ -69,6 +72,7 @@ import BaseRichEditorKit from "./base-rich-editor-kit";
 import BaseRichEditorPasteHooks from "./base-rich-editor-paste-hooks";
 import BaseRichEditorReadonlyInput from "./base-rich-editor-readonly-input";
 import BaseRichEditorDecorationView from "./base-rich-editor-decoration-view";
+import BaseRichEditorConceal from "./base-rich-editor-conceal";
 import BaseRichEditorNodeView from "./base-rich-editor-node-view";
 import BaseRichEditorSession from "./base-rich-editor-session";
 import BaseRichEditorTables from "./base-rich-editor-tables";
@@ -77,6 +81,7 @@ import BaseRichEditorTableFullWidth from "./base-rich-editor-table-full-width";
 import BaseRichEditorView from "./base-rich-editor-view";
 import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
+import BaseComboboxOverTitle from "./base-combobox-over-title";
 import BaseComboboxParts from "./base-combobox-parts";
 import BaseCalendar from "./base-calendar";
 import BaseCalendarParts from "./base-calendar-parts";
@@ -139,6 +144,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-data-table-activate": BaseDataTableActivate,
   "base-data-table-scroll": BaseDataTableScroll,
   "base-data-table-fit-grow": BaseDataTableFitGrow,
+  "base-data-table-late-selection": BaseDataTableLateSelection,
   "base-data-table-render": BaseDataTableRender,
   "base-diff": BaseDiff,
   "base-dock": BaseDock,
@@ -153,6 +159,8 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor-view-state": BaseEditorViewState,
   "base-editor-props": BaseEditorProps,
   "base-editor-offset": BaseEditorOffset,
+  "base-editor-edits": BaseEditorEdits,
+  "base-editor-value-selection": BaseEditorValueSelection,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
   "base-host-props": BaseHostProps,
@@ -189,6 +197,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-paste-hooks": BaseRichEditorPasteHooks,
   "base-rich-editor-readonly-input": BaseRichEditorReadonlyInput,
   "base-rich-editor-decoration-view": BaseRichEditorDecorationView,
+  "base-rich-editor-conceal": BaseRichEditorConceal,
   "base-rich-editor-node-view": BaseRichEditorNodeView,
   "base-rich-editor-session": BaseRichEditorSession,
   "base-rich-editor-view": BaseRichEditorView,
@@ -211,6 +220,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-progress": BaseProgress,
   "base-terminal": BaseTerminal,
   "base-combobox": BaseCombobox,
+  "base-combobox-over-title": BaseComboboxOverTitle,
   "base-combobox-parts": BaseComboboxParts,
   "base-calendar": BaseCalendar,
   "base-calendar-parts": BaseCalendarParts,

@@ -144,6 +144,9 @@ web; a relative path plays only on the web, as the page's.
 - On iOS, `audioSession="playback"` or `"mixWithOthers"` allows playback to continue in the background when the app's
   `Info.plist` includes `UIBackgroundModes: ["audio"]` (set through `ios.infoPlist` in `nsh.json` for packaged apps).
   Switching back to `"default"` restores the system's automatic background playback policy.
-- Android plays with MediaPlayer on a TextureView, with a MediaController for `controls`. The screen stays on while a video
-  plays. A video that is heard pauses when the headphones are unplugged or a Bluetooth headset disconnects; it plays again
-  when `paused` changes to `false`.
+- On Android, a video pauses while the app is in the background, or while another activity covers it, and plays on once
+  it is back. With `audioSession="playback"` or `"mixWithOthers"` it is still heard there, as is a source without a
+  picture.
+- Android plays with MediaPlayer on a TextureView; `controls` shows NSH's own control bar, on a tap or for as long as
+  TalkBack is on. The screen stays on while a video plays. A video that is heard pauses when the headphones are
+  unplugged or a Bluetooth headset disconnects; it plays again when `paused` changes to `false`.

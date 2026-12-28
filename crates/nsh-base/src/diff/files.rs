@@ -1,7 +1,8 @@
 //! The files of a patch: each file's texts diffed on their own, then joined
 //! into the view's two sides, so the rows, cells, highlighting and ref work
 //! on one pair of texts as they do for one file; each file shows under a
-//! header row (`Row::File`) and collapses to it.
+//! header row (`Row::File`) and collapses to it. Without a custom header,
+//! files with no source hunks show the change in a `Row::Summary`.
 //!
 //! How indexes stay coherent across files:
 //!
@@ -191,6 +192,8 @@ pub(crate) fn finish(
 pub(crate) struct FileSection {
     /// What the ref and the header are told (`collapsed` aside).
     file: DiffFile,
+    /// Git's file change when the patch has no hunk for it.
+    summary: Option<SharedString>,
     model: DiffModel,
     /// Its old and new texts, as byte ranges of the joined texts.
     old: Range<usize>,
@@ -289,6 +292,7 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
         }));
         let (added, deleted) = model.stats();
         let moved = file.renamed || file.copied;
+        let status = status(file);
         let section = FileSection {
             file: DiffFile {
                 index: index as u32,
@@ -298,7 +302,7 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
                     .clone()
                     .filter(|_| moved)
                     .map(SharedString::from),
-                status: status(file),
+                status,
                 binary: file.binary,
                 added: added as u32,
                 deleted: deleted as u32,
@@ -306,6 +310,7 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
                 first_hunk: first_hunk as u32,
                 collapsed: false,
             },
+            summary: summary(file, status),
             headers,
             old_at,
             new_at,
@@ -369,6 +374,44 @@ fn status(file: &FilePatch) -> DiffFileStatus {
         _ if file.renamed => DiffFileStatus::Renamed,
         _ if file.copied => DiffFileStatus::Copied,
         _ => DiffFileStatus::Modified,
+    }
+}
+
+/// The file change, binary marker and modes. Check the patch's
+/// hunks, not the model's: ignoring whitespace can leave no changes even
+/// though the patch supplies lines to show.
+fn summary(file: &FilePatch, status: DiffFileStatus) -> Option<SharedString> {
+    if !file.hunks.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    match status {
+        DiffFileStatus::Added => parts.push("Added".to_string()),
+        DiffFileStatus::Deleted => parts.push("Deleted".to_string()),
+        DiffFileStatus::Renamed | DiffFileStatus::Copied => {
+            let action = if file.renamed { "Renamed" } else { "Copied" };
+            parts.push(match file.similarity {
+                Some(score) => format!("{action} ({score}%)"),
+                None => action.to_string(),
+            });
+        }
+        DiffFileStatus::Modified => {}
+    }
+    if file.binary {
+        parts.push("Binary file".to_string());
+    }
+    match (&file.old_mode, &file.new_mode) {
+        (Some(old), Some(new)) => parts.push(format!("Mode {old} → {new}")),
+        (Some(mode), None) | (None, Some(mode)) => parts.push(format!("Mode {mode}")),
+        (None, None) => {}
+    }
+    (!parts.is_empty()).then(|| parts.join(" · ").into())
+}
+
+fn file_name(file: &DiffFile) -> String {
+    match &file.old_path {
+        Some(old) => format!("{old} → {}", file.path),
+        None => file.path.to_string(),
     }
 }
 
@@ -441,15 +484,34 @@ impl Files {
         self.sections.len()
     }
 
-    /// The rows: each file's (its header first when `headers`), unless it
-    /// is collapsed, moved into the joined texts.
-    pub(crate) fn rows(&self, old: &str, new: &str, layout: Layout, headers: bool) -> Vec<Row> {
+    /// A custom header shows the file change itself, even for a single file.
+    pub(crate) fn rows(
+        &self,
+        old: &str,
+        new: &str,
+        layout: Layout,
+        custom_header: bool,
+    ) -> Vec<Row> {
+        let headers = self.count() > 1 || custom_header;
         let mut rows = Vec::new();
         for (i, f) in self.sections.iter().enumerate() {
             if headers {
                 rows.push(Row::File { file: i });
             }
             if self.collapsed.contains(f.file.path.as_str()) {
+                continue;
+            }
+            if let Some(summary) = &f.summary {
+                if custom_header {
+                    continue;
+                }
+                rows.push(Row::Summary {
+                    text: if headers {
+                        summary.clone()
+                    } else {
+                        format!("{summary}  {}", file_name(&f.file)).into()
+                    },
+                });
                 continue;
             }
             let options = Options {
@@ -579,7 +641,13 @@ pub(crate) fn file_row(rows: &[Row], index: usize) -> Option<usize> {
         .position(|row| matches!(row, Row::File { file } if *file == index))
 }
 
-/// The file headers in view, across the view.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum FileRow {
+    Header(DiffFile),
+    Summary(SharedString),
+}
+
+/// File headers and summaries in view, across both sides.
 pub(crate) fn headers(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
     let list = {
         let dv = dv.clone();
@@ -589,7 +657,8 @@ pub(crate) fn headers(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
             rows.get()
                 .into_iter()
                 .filter_map(|row| match st.rows.get(row)? {
-                    Row::File { file } => Some((row, st.files.file(*file)?)),
+                    Row::File { file } => Some((row, FileRow::Header(st.files.file(*file)?))),
+                    Row::Summary { text } => Some((row, FileRow::Summary(text.clone()))),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -597,7 +666,7 @@ pub(crate) fn headers(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
     };
     each(
         list,
-        |(row, file): &(usize, DiffFile)| (*row, file.clone()),
+        |(row, file): &(usize, FileRow)| (*row, file.clone()),
         move |item, _| {
             let (row, file) = item.get_untracked();
             header(dv.clone(), row, file)
@@ -605,7 +674,7 @@ pub(crate) fn headers(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
     )
 }
 
-fn header(dv: Dv, row: usize, file: DiffFile) -> AnyElement {
+fn header(dv: Dv, row: usize, content: FileRow) -> AnyElement {
     let props = dv.props;
     let lh = {
         let dv = dv.clone();
@@ -624,15 +693,24 @@ fn header(dv: Dv, row: usize, file: DiffFile) -> AnyElement {
         .right_0()
         .top(move || Length::from(top()))
         .h(move || Length::from(lh()));
+    let file = match content {
+        FileRow::Header(file) => file,
+        FileRow::Summary(label) => {
+            return place
+                .justify_center()
+                .px(px(PAD))
+                .bg(move || theme().background)
+                .text_color(move || theme().muted_foreground)
+                .child(text(label).number_of_lines(1))
+                .into_element();
+        }
+    };
     if let Some(render) = props.render_file_header.get_untracked() {
         return place
             .child(render.render(format!("file:{}", file.path), file).flex_1())
             .into_element();
     }
-    let name = match &file.old_path {
-        Some(old) => format!("{old} → {}", file.path),
-        None => file.path.to_string(),
-    };
+    let name = file_name(&file);
     let path = file.path.to_string();
     part(
         place
@@ -862,15 +940,60 @@ Binary files a/logo.png and b/logo.png differ
     }
 
     #[test]
+    fn summaries_use_only_the_changes_git_reports() {
+        let patch = "\
+diff --git a/a b/b
+copy from a
+copy to b
+diff --git a/c b/c
+deleted file mode 100755
+diff --git a/image b/image
+new file mode 100644
+GIT binary patch
+diff --git a/d b/e
+similarity index 90%
+rename from d
+rename to e
+--- a/d
++++ b/e
+@@ -1 +1 @@
+-old
++ old
+";
+        let joined = join(patch, None, true);
+        // No similarity was given for the copy. The rename still has
+        // source lines, even though ignoring whitespace left no changes.
+        assert!(joined.model.hunks.is_empty());
+        assert_eq!(joined.sections[0].summary.as_deref(), Some("Copied"));
+        assert_eq!(
+            joined.sections[1].summary.as_deref(),
+            Some("Deleted · Mode 100755")
+        );
+        assert_eq!(
+            joined.sections[2].summary.as_deref(),
+            Some("Added · Binary file · Mode 100644")
+        );
+        assert_eq!(joined.sections[3].summary, None);
+    }
+
+    #[test]
     fn rows_put_each_file_under_its_header_and_collapse() {
         let joined = join(PATCH, None, false);
         let mut files = Files::default();
         files.set(joined.sections);
-        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, true);
+        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
         assert_eq!(rows[0], Row::File { file: 0 });
         assert_eq!(file_row(&rows, 1), Some(10));
         assert_eq!(file_row(&rows, 2), Some(14));
-        assert_eq!(rows.len(), 15);
+        assert_eq!(rows.len(), 16);
+        assert_eq!(
+            rows[15],
+            Row::Summary {
+                text: "Binary file".into()
+            }
+        );
+        let custom = files.rows(&joined.old, &joined.new, Layout::Unified, true);
+        assert_eq!(custom, rows[..15]);
         // c.txt's hunk header is the third of all; its deleted line is
         // joined old line 5, in hunk 2.
         assert_eq!(
@@ -897,17 +1020,34 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(files.set_collapsed("a.rs", Some(true)), None);
         assert_eq!(files.collapsed_file_of_hunk(1).as_deref(), Some("a.rs"));
         assert_eq!(files.collapsed_file_of_hunk(2), None);
-        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, true);
+        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
         assert_eq!(&rows[..2], &[Row::File { file: 0 }, Row::File { file: 1 }]);
-        assert_eq!(rows.len(), 6);
-        // Without headers there is no header row.
-        files.set_collapsed("a.rs", Some(false));
-        assert!(
-            !files
-                .rows(&joined.old, &joined.new, Layout::Split, false)
-                .contains(&Row::File { file: 0 })
-        );
+        assert_eq!(rows.len(), 7);
         assert_eq!(files.set_collapsed("missing", None), None);
+    }
+
+    #[test]
+    fn paths_that_differ_by_a_trailing_space_collapse_separately() {
+        // Git puts a tab after a path containing spaces in the --- and +++ lines.
+        let patch = "\
+diff --git a/notes b/notes
+--- a/notes
++++ b/notes
+@@ -1 +1 @@
+-old
++new
+diff --git a/notes  b/notes\x20
+--- a/notes \t
++++ b/notes \t
+@@ -1 +1 @@
+-before
++after
+";
+        let mut files = Files::default();
+        files.set(join(patch, None, false).sections);
+        files.set_collapsed("notes", Some(true)).unwrap();
+        assert!(!files.file(1).unwrap().collapsed);
+        assert_eq!(files.index("notes "), Some(1));
     }
 
     #[test]

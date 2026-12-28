@@ -58,6 +58,18 @@ marks and keeps schema order for ties. Closing both and reopening bold would wri
 literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
 internal space or tab inside the reopened emphasis.
 
+The Markdown writer moves leading and trailing spaces, tabs, Unicode spaces and soft breaks outside
+emphasis and strikethrough delimiters. A mark that spans both lines stays open across the break.
+The delimiters touch the text, and adjacent words stay searchable in the Markdown source.
+If moving a space would leave a delimiter against a soft break, a character reference keeps
+that space inside the mark. A link whose label consists of Unicode spaces moves with its label
+when the enclosing mark has to close before it.
+
+CommonMark cannot open emphasis or strikethrough between a letter and punctuation, or close it
+between punctuation and a letter. The writer encodes the letter next to the delimiter as a
+character reference. For example, `**Plan.**&#78;ext` keeps the period bold and `Next` plain.
+The writer and `TextView` share the Unicode punctuation and symbol check in `mdast_parse.rs`.
+
 ## Steps and transactions
 
 Every change is a step: it applies to a document or fails, has a `StepMap` that maps positions across it, inverts
@@ -89,7 +101,11 @@ leaves its letter too. They are counted in the textblock's text before the caret
 text deleted, since the sink can start inside a cluster of it, and in the sink's text otherwise, as for
 a range iOS announces away from the caret; the last of them takes the rest of a cluster that goes whole.
 A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
-line wrap or a bidi boundary the caret shows. Positions shift with every change: anything that must outlive edits
+line wrap or a bidi boundary the caret shows. Left and Right (with
+Shift too) go through the text in its stored order, except on Linux in a textblock with right-to-left text:
+there the caret goes the way the key points on screen, as in `GtkTextView` (`Geometry::visual_step`, from the
+painted carets), and leaves a line at the side its paragraph reads to. Deleting and moving by words keep the
+stored order. Positions shift with every change: anything that must outlive edits
 (comments, anchors, collaboration) keeps an id in a node's attributes or a mark, never a position, or maps its
 positions through each transaction's `mapping`.
 
@@ -120,7 +136,15 @@ created. Its hooks:
 - Events: `handle_key_down`, `handle_text_input`, `handle_paste` are asked in plugin order and the first that returns
   `true` consumes the event; the view's default handling runs only when none does. Keymaps and input rules are plugins
   of this kind, so their order in the plugin list is their priority.
-- `decorations`: inline, view and node decorations the view draws without changing the document.
+- `decorations`: inline, replacement, view and node decorations change how the view draws the document.
+  An inline decoration with `display: none` in `attrs.style` hides text like Rust's `Decoration::conceal(from, to)`.
+  The editor checks the style directly, not `attrs.class`. Inline leaves such as images and mentions stay visible.
+  Both the native transaction and its JSON form carry the range and its `spec`. The view maps each run of
+  hidden text to a single drawn offset. The keyboard uses the inline map's zero-width text runs:
+  arrow keys step from the far edge in the direction of travel. When only hidden text separates a caret
+  from the block edge, the Backspace and Delete keymaps see the caret at that edge so they can join
+  blocks or lift list items without a separate selection transaction. Word deletion includes any hidden
+  text inside the deleted span. Linux visual movement keeps one caret stop per hidden range.
 - `view_created` / `view_updated` / `view_destroyed`: the plugin's part of a view's life.
 
 Asynchronous work (a link preview, a spell check, a server's answer) never edits a stored state: when the result comes
@@ -277,8 +301,10 @@ followed by a `Backspace` whose replacement `InputValue` is dropped when the nex
 keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
 the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text, or is a
 shorter end of it that is not empty (a held Delete in a sink of 128 bytes leaves it shorter than the context, which reaches
-further back): setting it again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
-`Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
+further back): setting it again would stop the held Delete. Once a held Delete has emptied the sink, or was a key that
+left the deleted text in it, Android's `InputBox` edits the sink's text into the next context (`refill`): `setText` would
+restart the keyboard, which stops the held Delete as well. A platform drops a value that arrives after the user typed
+(iOS's `Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
 50 ms for the text of an edit made there, as a forward move waits for an insertion's; a move followed without one shows
 the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Android and GPUI report an edit's caret
 after its text (UIKit and AppKit before it), so an app that answers the edit with a transaction (a space put before an "@")
@@ -331,8 +357,12 @@ start stays on that line. Left or Right onto a selectable inline atom a node vie
 first and the next press moves past it (`inline_node_beside`, prosemirror-view's `selectHorizontally`): the node view
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
-a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it (Escape
-stays bound for the plugins' own, a suggestion's). What follows the plugins is `key_default`. A key a JS plugin
+a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it, and elsewhere it
+passes the key on to the binding below the editor's (`KeyBindingHandle::pass_on`), so the app's Escape shortcut
+runs (Escape stays bound for the plugins' own, a suggestion's). With no such binding, an Escape inside a dialog goes
+back in its window (`Command::Back` to the window's root, from the core's `pass_key`), as one nothing used would: the
+platform took the key for the editor's. Any other key left at the end goes on to the app's bindings the same way, an app's
+Command+S, unless it repeats while held (`Rv::pass_on`). What follows the plugins is `key_default`. A key a JS plugin
 captured (`captureKeys`) is taken at once, so the press never waits for JS; `hand_back_later` awaits the handler's
 answer and, when it is `false` (ProseMirror's `handleKeyDown` returning `false`), runs `key_default` for the key in
 the focused view, outside a composition, unless the document or selection changed meanwhile (a key typed after it):
@@ -357,15 +387,20 @@ view's box is the range box the text engine placed its attachment at);
 a caret the pointer places at the caret's own position (a press or tap on it) keeps the stored marks, as in
 prosemirror-view, which dispatches no equal selection (`updateSelection`); the position decides, since such a press
 may change the caret's affinity;
-a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step;
+a drag extends through `create_selection_between`. After a double or triple press, `DragOrigin` keeps both ends of
+the pressed word or textblock. As in a long press's sweep, dragging back past it anchors at its end.
+Past the viewport's top or bottom the drag scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step;
 a drag from a press that selected a node keeps the node selected, and moves nothing, until the pointer gets past the
 node (`at_pressed_node`), so a click whose pointer wobbles is still a click. Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
-`data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again),
+`data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again,
+at most as deep as HTML is read),
 other HTML is fitted to the selection (`parse_with_context`); else text through `transform_pasted_text`,
 `clipboard_text_parser` (else `slice_from_text`, its text with the stored marks when set and only else the marks at the
 selection: a format chosen with nothing selected goes on pasted text as on typed text, where ProseMirror's paste takes
 only the latter); then `transform_pasted`, `handle_paste`, else a replace of the selection (origin `Paste`).
+A paste with nothing in it (a terminal's, with only an image on the clipboard) asks `handle_paste` alone, with an empty
+slice, as ProseMirror does; unhandled, it changes nothing.
 A JS plugin's paste hooks (`RichEditorPlugin.transformPasted` / `handlePaste`; `PluginSpec::__js_hooks` hands them
 to the view) cannot run in the paste event, where JS is not running: when a plugin has one, pastes queue
 (`Rv::pastes`) and one task (`drain_pastes`) takes them in order through the same steps, awaiting each JS hook
@@ -727,9 +762,13 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
 
 - `TableMap` (`map.rs`): the grid of a table, each slot the offset of the cell covering it, computed as
   prosemirror-tables does with its `problems` (`TableProblem`: collisions, missing cells, overlong row spans,
-  disagreeing column widths, zero size). Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
+  disagreeing column widths, zero size). The width pass visits each cell once. It carries the column count of
+  active rowspans forward and subtracts each span's columns at the first row it no longer covers.
+  Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
   1..=65534), and a grid past `TableMap::MAX_SLOTS` (2^20) maps empty with `TableProblem::TooLarge`, which
-  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. `TableMap::get` computes it on every call so
+  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. What makes or grows a table refuses to go
+  past it too: `create_table`, adding a row or column, a paste of cells (its content then goes in as any other), a
+  repair, and the empty cells that fill a Markdown table's short rows. `TableMap::get` computes it on every call so
   no process-wide cache keeps table subtrees and schemas alive; `EditorState::table_map` (`state/editor_state.rs`)
   caches up to two recent tables by node identity across calls on the same document (shared across `fix_tables`,
   commands, `can()` checks, and view seeding), and the view keeps each drawn table's `TableData` (`TableMemo`) per

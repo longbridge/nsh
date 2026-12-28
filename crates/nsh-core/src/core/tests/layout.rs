@@ -721,6 +721,77 @@ fn a_layout_animation_on_a_node_animates_the_frames_it_moves() {
     );
 }
 
+/// The layout animation a change of view 2's height comes with, asked for
+/// with `curve` on view `target` (the root: the whole commit) with reduced
+/// motion.
+fn animation_with_reduced_motion(
+    target: NodeId,
+    curve: crate::LayoutCurve,
+) -> Option<crate::LayoutAnimation> {
+    let mut c = core();
+    c.set_class_environment(crate::tailwind::ClassEnvironment {
+        reduce_motion: true,
+        ..Default::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("height", StyleValue::Number(100.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: target,
+                command: Command::LayoutAnimation(crate::LayoutAnimation {
+                    update: Some(crate::LayoutTransition::new(curve, 300.0)),
+                    ..Default::default()
+                }),
+            },
+            style_op(2, &[("height", StyleValue::Number(56.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|m| matches!(m, MountItem::Frame { id: 2, .. })),
+        "{:?}",
+        batch.items
+    );
+    batch.items.iter().find_map(|m| match m {
+        MountItem::LayoutAnimation(animation) => Some(*animation),
+        _ => None,
+    })
+}
+
+#[test]
+fn reduced_motion_changes_the_layout_at_once() {
+    use crate::LayoutCurve::{EaseOut, Keyboard};
+    // The whole commit's still comes, without its phases: `onEnd` waits for
+    // it in a browser.
+    let empty = Some(crate::LayoutAnimation::default());
+    assert_eq!(animation_with_reduced_motion(ROOT_ID, EaseOut), empty);
+    assert_eq!(animation_with_reduced_motion(2, EaseOut), None);
+    for target in [ROOT_ID, 2] {
+        // The keyboard still slides in, and what makes room for it along.
+        let animation = animation_with_reduced_motion(target, Keyboard);
+        assert!(animation.is_some_and(|a| a.update.is_some()), "{target}");
+    }
+}
+
 /// A header (2) that collapses with a scoped layout animation over a
 /// `flex-1` list (4) that gains a row (12) at its top in the same commit:
 /// the list grows along with the header, but its rows move because of the
@@ -3015,8 +3086,8 @@ fn aspect_ratio_follows_the_flexed_size() {
 }
 
 /// What is sized by a percentage of an item that `aspectRatio` sizes, what
-/// its content adds to it, and how wide a column around it is; the sizes
-/// are Chrome's.
+/// its content adds to it, how wide a column around it is, and what is left
+/// of both by a minimum or a maximum; the sizes are Chrome's.
 #[test]
 fn aspect_ratio_items_and_what_is_in_and_around_them() {
     use StyleValue::{Number as N, Str as S};
@@ -3198,6 +3269,92 @@ fn aspect_ratio_items_and_what_is_in_and_around_them() {
             vec![of(3.0, 3.0)],
         )),
         &[(800.0, 200.0), (400.0, 200.0), (3.0, 3.0)],
+    );
+
+    // Of a size across with a minimum or a maximum, the ratio is of what
+    // they leave: for the item, and for the container it is in.
+    let around = |child| {
+        let style = [("width", N(240.0)), ("alignSelf", S("flex-start"))];
+        view(&style, vec![child])
+    };
+    let (wide, most) = (("width", N(640.0)), ("maxWidth", N(150.0)));
+    let held = [wide, ("maxWidth", S("100%")), ratio(1.5)];
+    check(
+        "a width held to its maximum",
+        around(view(&held, vec![view(&fill, vec![])])),
+        &[(240.0, 160.0), (240.0, 160.0), (240.0, 160.0)],
+    );
+    check(
+        "an image held to its maximum",
+        around(image((30.0, 90.0), &held)),
+        &[(240.0, 160.0), (240.0, 160.0)],
+    );
+    check(
+        "a percentage held to its maximum",
+        around(view(
+            &[("width", S("100%")), most, ratio(1.5)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    check(
+        "a width held to its minimum",
+        around(view(
+            &[("width", N(90.0)), ("minWidth", N(150.0)), ratio(1.5)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    check(
+        "a maximum of the content box",
+        around(view(
+            &[
+                wide,
+                most,
+                ("boxSizing", S("content-box")),
+                ("padding", N(10.0)),
+                ratio(1.5),
+            ],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 120.0), (170.0, 120.0), (3.0, 3.0)],
+    );
+    check(
+        "a maximum of an item with no basis",
+        around(view(&[wide, most, flex, ratio(1.5)], vec![of(3.0, 3.0)])),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    // Nor is what the ratio has no say in taken from them.
+    let margin = ("margin", N(5.0));
+    let far = [wide, ("maxWidth", N(640.0)), ("maxHeight", N(90.0))];
+    check(
+        "a maximum height, with margins",
+        around(view(
+            &[&far[..], &[flex, margin, ratio(2.0)]].concat(),
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (640.0, 90.0), (3.0, 3.0)],
+    );
+    let least = [("width", N(40.0)), ("minWidth", N(150.0))];
+    let basis = [("flexGrow", N(1.0)), ("flexBasis", N(60.0))];
+    check(
+        "a basis, with margins",
+        around(view(
+            &[&least[..], &basis, &[margin, ratio(2.0)]].concat(),
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 70.0), (150.0, 60.0), (3.0, 3.0)],
+    );
+    let style = [
+        ("flexDirection", S("row")),
+        ("height", N(100.0)),
+        ("alignSelf", S("flex-start")),
+    ];
+    let held = [("height", N(640.0)), ("maxHeight", S("100%")), ratio(1.5)];
+    check(
+        "a height held to its maximum in a row",
+        view(&style, vec![view(&held, vec![view(&fill, vec![])])]),
+        &[(150.0, 100.0), (150.0, 100.0), (150.0, 100.0)],
     );
 }
 

@@ -1282,30 +1282,17 @@ fn shape_gradient_geometry(
             // SAFETY: an immutable Core Animation constant.
             g.setType(unsafe { kCAGradientLayerRadial });
             let (cx, cy) = (x.0 as CGFloat * w, y.0 as CGFloat * h);
-            let (dx, dy) = match extent {
-                GradientSize::ClosestSide => (cx.min(w - cx), cy.min(h - cy)),
-                GradientSize::FarthestSide => (cx.max(w - cx), cy.max(h - cy)),
-                GradientSize::ClosestCorner => {
-                    let (a, b) = (cx.min(w - cx), cy.min(h - cy));
-                    (a * std::f64::consts::SQRT_2, b * std::f64::consts::SQRT_2)
-                }
-                GradientSize::FarthestCorner => {
-                    let (a, b) = (cx.max(w - cx), cy.max(h - cy));
-                    (a * std::f64::consts::SQRT_2, b * std::f64::consts::SQRT_2)
-                }
-            };
-            let (rx, ry) = if circle {
-                let r = match extent {
-                    GradientSize::ClosestSide => dx.min(dy),
-                    GradientSize::FarthestSide => dx.max(dy),
-                    _ => {
-                        let (a, b) = (dx / std::f64::consts::SQRT_2, dy / std::f64::consts::SQRT_2);
-                        (a * a + b * b).sqrt()
-                    }
-                };
-                (r, r)
+            let radii = extent.radii(
+                circle,
+                nsh_core::geometry::point(x, y),
+                nsh_core::Size::new(nsh_core::Points(w as f32), nsh_core::Points(h as f32)),
+            );
+            let (rx, ry) = (radii.width.0 as CGFloat, radii.height.0 as CGFloat);
+            // Avoid a singular layer for an explicit zero radius.
+            let (rx, ry) = if matches!(extent, GradientSize::Radii { .. }) {
+                (rx.max(0.01), ry.max(0.01))
             } else {
-                (dx, dy)
+                (rx, ry)
             };
             // The farthest corner, in radii of the ending shape.
             let reach = if gradient.repeating && rx > 0.0 && ry > 0.0 {

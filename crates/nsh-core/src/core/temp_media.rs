@@ -1,4 +1,5 @@
-//! Temporary files holding media bytes for players that open only a path.
+//! Temporary files holding media bytes for players that open only a path,
+//! written off the engine thread.
 //!
 //! `<root>/<session>/<n>.<ext>`, beside `<root>/<session>.lock`: a core
 //! holds that lock while its session lives, so a session whose lock can be
@@ -11,7 +12,14 @@ use std::{
     hash::{BuildHasher, RandomState},
     io::{self, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, Mutex, MutexGuard},
+};
+
+use super::Core;
+use crate::{
+    element::task::{self, Action},
+    image::ImageData,
 };
 
 const LOCK: &str = "lock";
@@ -277,6 +285,112 @@ impl Drop for TempFile {
     }
 }
 
+/// The bytes a file is written from.
+#[derive(Clone)]
+pub(super) enum Bytes {
+    Blob { data: ImageData, mime: String },
+    Data(Arc<str>),
+}
+
+/// Why a file was not written.
+pub(super) enum WriteError {
+    Decode(String),
+    Io(io::Error),
+    NotUtf8,
+    /// The job went without a result.
+    Lost,
+}
+
+impl WriteError {
+    /// In words, of the file of a `what`.
+    pub(super) fn message(&self, what: &str) -> String {
+        match self {
+            Self::Decode(e) => format!("the {what}'s source does not decode: {e}"),
+            Self::Io(e) => format!("cannot write the {what} to a temporary file: {e}"),
+            Self::NotUtf8 => "the temporary file's path is not UTF-8".into(),
+            Self::Lost => format!("the {what} was not written"),
+        }
+    }
+
+    pub(super) fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Io(e) => crate::element::io_code(e),
+            _ => None,
+        }
+    }
+}
+
+/// A file and its path, or why there is none.
+pub(super) type Written = Result<(Arc<str>, TempFile), WriteError>;
+
+pub(super) fn is_data_uri(uri: &str) -> bool {
+    uri.get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+}
+
+fn write(session: &Arc<Session>, bytes: Bytes) -> Written {
+    let decoded;
+    let (mime, data): (&str, &[u8]) = match &bytes {
+        Bytes::Blob { data, mime } => (mime, data.bytes()),
+        Bytes::Data(uri) => {
+            let (mime, data) = crate::image::decode_data(&uri[5..]).map_err(WriteError::Decode)?;
+            decoded = data;
+            (mime, &decoded)
+        }
+    };
+    let file = session
+        .write(extension(mime, data), data)
+        .map_err(WriteError::Io)?;
+    let path = file.path().to_str().ok_or(WriteError::NotUtf8)?.into();
+    Ok((path, file))
+}
+
+impl<M: crate::TextEngine> Core<M> {
+    /// Writes `bytes` to a temporary file on a blocking thread; the action
+    /// `done` makes of the result comes back to the core.
+    pub(super) fn write_temp(
+        &mut self,
+        bytes: Bytes,
+        done: impl FnOnce(Written) -> Action + 'static,
+    ) {
+        let session = self
+            .temp_session
+            .get_or_insert_with(|| Session::new(root()))
+            .clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let job = move || {
+            let result = write(&session, bytes);
+            // Before the send: the core's drop then removes the session at once.
+            drop(session);
+            // A result nothing receives is dropped, and its file with it.
+            drop(sender.send(result));
+        };
+        match self.components.executor.runtime() {
+            Some(runtime) => drop(runtime.spawn_blocking(job)),
+            // A core driven without a runtime (tests).
+            None => {
+                if let Err(err) = std::thread::Builder::new()
+                    .name("nsh-media".into())
+                    .spawn(job)
+                {
+                    log::warn!("media: cannot start a thread: {err}");
+                }
+            }
+        }
+        let executor = Rc::downgrade(&self.components.executor);
+        task::spawn_raw(
+            &self.components.executor,
+            crate::ROOT_ID,
+            Box::pin(async move {
+                let result = receiver.await.unwrap_or(Err(WriteError::Lost));
+                if let Some(executor) = executor.upgrade() {
+                    executor.act(done(result));
+                }
+            }),
+        );
+    }
+}
+
 /// The extension of a file of media type `mime` holding `bytes`: players
 /// may go by it. Only from this table, never from the page's text.
 pub(super) fn extension(mime: &str, bytes: &[u8]) -> &'static str {
@@ -292,12 +406,13 @@ pub(super) fn extension(mime: &str, bytes: &[u8]) -> &'static str {
         "video/ogg" | "application/ogg" => "ogv",
         "video/mp2t" => "ts",
         "video/3gpp" => "3gp",
-        "audio/mpeg" => "mp3",
+        "audio/mpeg" | "audio/mp3" => "mp3",
         "audio/mp4" | "audio/x-m4a" => "m4a",
-        "audio/aac" => "aac",
-        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/aac" | "audio/x-aac" => "aac",
+        "audio/wav" | "audio/x-wav" | "audio/vnd.wave" | "audio/wave" => "wav",
         "audio/ogg" => "ogg",
-        "audio/flac" => "flac",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/aiff" | "audio/x-aiff" => "aiff",
         _ if mime.starts_with("video/") => "mp4",
         _ => sniff(bytes),
     }
@@ -306,6 +421,21 @@ pub(super) fn extension(mime: &str, bytes: &[u8]) -> &'static str {
 fn sniff(bytes: &[u8]) -> &'static str {
     match bytes {
         [_, _, _, _, b'f', b't', b'y', b'p', b'q', b't', ..] => "mov",
+        [
+            _,
+            _,
+            _,
+            _,
+            b'f',
+            b't',
+            b'y',
+            b'p',
+            b'M',
+            b'4',
+            b'A',
+            b' ',
+            ..,
+        ] => "m4a",
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => "mp4",
         [0x1a, 0x45, 0xdf, 0xa3, ..] => "webm",
         [b'O', b'g', b'g', b'S', ..] => "ogv",
@@ -325,6 +455,14 @@ fn sniff(bytes: &[u8]) -> &'static str {
             ..,
         ] => "avi",
         [b'I', b'D', b'3', ..] => "mp3",
-        _ => "bin",
+        _ => match crate::audio::sniff(bytes) {
+            "audio/wav" => "wav",
+            "audio/aiff" => "aiff",
+            "audio/x-caf" => "caf",
+            "audio/flac" => "flac",
+            "audio/aac" => "aac",
+            "audio/mpeg" => "mp3",
+            _ => "bin",
+        },
     }
 }

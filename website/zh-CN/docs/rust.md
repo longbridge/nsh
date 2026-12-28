@@ -127,6 +127,9 @@ crate。`nsh test` 在同样构建的、包含你的 crate 的运行器中以无
 `cargo run` 在桌面后端上直接启动同一个根组件（`src/main.rs`）；嵌入 NSH 的原生应用在 macOS、Windows、Linux、GPUI 和
 iOS 的 `AppView` 上用 `AppSource::Rust` 挂载 Rust 根组件。
 
+也可以直接从 `src/main.rs` 构建并分发自己的 Windows 可执行文件，而不使用 `nsh package`。关于 Windows 清单与资源、
+`run_app` 的退出清理以及 `--nsh-unregister`，见[使用自己的 Rust 可执行文件](./windows.md#使用自己的-rust-可执行文件)。
+
 要在包括 Web 在内的所有平台上运行的代码，使用 NSH 提供的服务：HTTP 用 `fetch`（[网络](./networking.md#在-rust-组件中)），
 等待用 `timer`、`set_timeout` 和 `set_interval`，时钟用 `nsh_core::time::Instant` 和 `nsh_core::time::unix_ms()`。
 `background` 和 `blocking` 在原生目标的线程上运行任务。`run_on_main_thread(f)` 在平台的主线程上运行 `f`，用于只能在主线程调用的 API
@@ -183,7 +186,7 @@ fn window_bar() -> impl IntoElement {
 Android 上的默认路径分别为 `filesDir/nsh/<app id>` 和 `cacheDir/nsh/<app id>`。
 
 在 Web 上或未配置目录的无界面测试中，相应的函数返回 `None`。关闭磁盘缓存时，`cache_dir()` 返回 `None`。
-写入前请先创建目录。需要在后台任务中使用时，请先在引擎线程读取路径，再将返回的 `PathBuf` 传给后台任务。
+写入前请先创建目录。在 `blocking` 中也可以直接调用 `nsh_core::data_dir()` 和 `nsh_core::cache_dir()`。在 `background` 中或自己创建的线程上，它们返回 `None`：请先读取路径，再将返回的 `PathBuf` 传过去。
 
 ```rust
 let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));

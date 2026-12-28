@@ -1169,6 +1169,65 @@ fn disabling_during_drag_ends_active_drag_and_blocks_subsequent_moves() {
     assert!(app.shows("Ends [30]"));
 }
 
+/// The finger `id` goes down on `target`, moves 40 points right in two
+/// steps, and `end`s there.
+fn drag_ending(app: &mut Headless, id: u32, target: &str, end: TouchAction) {
+    app.touch(&[TouchPointer::new(
+        id,
+        vec![
+            TouchAction::Down {
+                target: target.into(),
+                position: Some(point(px(4.0), px(50.0))),
+            },
+            TouchAction::Move {
+                position: point(px(24.0), px(50.0)),
+            },
+            TouchAction::Move {
+                position: point(px(44.0), px(50.0)),
+            },
+            end,
+        ],
+    )])
+    .unwrap();
+}
+
+#[test]
+fn a_drag_the_system_cancels_goes_back_to_where_it_started() {
+    // 1. A group: its panels take their sizes again, and nothing is reported.
+    let mut app = start::<DisabledGroupHarness>();
+    app.wait_for("Widths 150 249").unwrap();
+    drag_ending(
+        &mut app,
+        1,
+        "label:Group divider",
+        TouchAction::Pause { duration: None },
+    );
+    app.wait_for("Widths 190 209").unwrap();
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Cancel])])
+        .unwrap();
+    app.wait_for("Widths 150 249").unwrap();
+    app.wait_for("Handle Idle").unwrap();
+    assert!(app.shows("Reports 0 []"));
+    assert!(app.shows("PanelReports 0"));
+
+    // The next drag is a normal one.
+    drag_ending(&mut app, 2, "label:Group divider", TouchAction::Up);
+    app.wait_for("Widths 190 209").unwrap();
+    app.wait_for("Reports 1 [190, 209]").unwrap();
+
+    // 2. A handle of its own: a move back to 0, then its end at 0.
+    let mut app = start::<DisabledStandaloneHandleHarness>();
+    app.wait_for("Width 200").unwrap();
+    drag_ending(&mut app, 1, "label:Sidebar edge", TouchAction::Cancel);
+    app.wait_for("Ends [0]").unwrap();
+    app.wait_for("Width 200").unwrap();
+    app.wait_for("States [Pressed, Dragging, Idle]").unwrap();
+
+    drag_ending(&mut app, 2, "label:Sidebar edge", TouchAction::Up);
+    app.wait_for("Ends [0, 40]").unwrap();
+    app.wait_for("Width 240").unwrap();
+}
+
 /// `C` on a desktop headless surface 400 wide (with a mouse for hover tests).
 fn start_desktop<C: Component>() -> Headless
 where

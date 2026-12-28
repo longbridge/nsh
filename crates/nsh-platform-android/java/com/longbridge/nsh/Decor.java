@@ -359,6 +359,18 @@ final class Decor extends Drawable {
         return !hasOuterShadows() && !hasVisibleOutline();
     }
 
+    /** How far past its view's bounds this decoration may draw, its outer shadows and its outline (px). */
+    int reach() {
+        float reach = hasVisibleOutline() ? Math.max(0, outlineOffset) + outlineWidth : 0;
+        for (int n = 0; n < boxShadowColors.length; n++) {
+            int i = n * 5;
+            if (boxShadows[i + 4] != 0 || Color.alpha(boxShadowColors[n]) == 0) continue;
+            reach = Math.max(reach, Math.max(Math.abs(boxShadows[i]), Math.abs(boxShadows[i + 1]))
+                    + Math.max(0, boxShadows[i + 3]) + boxShadows[i + 2] * 2);
+        }
+        return reach == 0 ? 0 : (int) Math.ceil(reach) + 2;
+    }
+
     /** Whether this decoration draws anything of its own. */
     boolean hasAnyDecoration() {
         return Color.alpha(fill) > 0
@@ -540,8 +552,11 @@ final class Decor extends Drawable {
         int kind;
         float angle;
         boolean right, bottom, circle;
-        /** Radial: 0 closest side, 1 closest corner, 2 farthest side, 3 farthest corner. */
+        /** Radial: 0 closest side, 1 closest corner, 2 farthest side, 3 farthest corner, 4 explicit radii. */
+        static final int RADII = 4;
         int size;
+        private float radiusX, radiusY;
+        private boolean fractionX, fractionY;
         float x = 0.5f, y = 0.5f;
         int[] colors;
         /** Fractions of the gradient line, placed by {@link #resolve} when {@link #units} is set. */
@@ -556,6 +571,23 @@ final class Decor extends Drawable {
         float[] drawnPositions;
         /** What {@link #drawnColors} and {@link #drawnPositions} were placed for. */
         private float placedLine = Float.NaN, placedReach = Float.NaN;
+
+        /** The radial geometry in `encode.rs`'s `gradients`. Only explicit sizes carry two lengths. */
+        void readRadial(java.nio.ByteBuffer b, float density) {
+            circle = b.getInt() != 0;
+            size = b.getInt();
+            x = b.getFloat();
+            y = b.getFloat();
+            if (size != RADII) return;
+            fractionX = b.getInt() == 1;
+            radiusX = b.getFloat() * (fractionX ? 1 : density);
+            fractionY = b.getInt() == 1;
+            radiusY = b.getFloat() * (fractionY ? 1 : density);
+        }
+
+        // Keep both axes at least half a pixel for the shader and its scale, even for a zero radius.
+        float radiusX(float width) { return Math.max(0.5f, fractionX ? radiusX * width : radiusX); }
+        float radiusY(float height) { return Math.max(0.5f, fractionY ? radiusY * height : radiusY); }
 
         /** Most stops {@link #place} repeats a gradient's into, as the core's `MAX_UNROLLED_STOPS`. */
         private static final int MAX_UNROLLED_STOPS = 16384;
@@ -830,10 +862,12 @@ final class Decor extends Drawable {
      * (Skia caches it by subpixel position), and clip it by the box's path:
      * while boxes as large as the screen slid, their shadows, a 1 px inset
      * rim included, took most of each frame. Each layer is drawn once into
-     * small bitmaps instead ({@link #drawCachedShadow}).
+     * small bitmaps instead ({@link #drawCachedShadow}). So it is into a
+     * backdrop's picture, which the RenderThread draws: 30 cards scrolling
+     * under blurs took it 21 ms a frame on a Pixel 10 Pro, 10 ms from bitmaps.
      */
     private static boolean cachedShadows(Canvas canvas) {
-        return canvas.isHardwareAccelerated();
+        return canvas.isHardwareAccelerated() || Build.VERSION.SDK_INT >= 31 && Backdrop.recording;
     }
 
     /** Shadow bitmaps, shared by boxes that look the same. */
@@ -1248,12 +1282,16 @@ final class Decor extends Drawable {
                 float ax = g.x * w, ay = g.y * h;
                 float dx, dy;
                 switch (g.size) {
+                    case Gradient.RADII:
+                        dx = g.radiusX(w);
+                        dy = g.radiusY(h);
+                        break;
                     case 0: dx = Math.min(ax, w - ax); dy = Math.min(ay, h - ay); break;
                     case 2: dx = Math.max(ax, w - ax); dy = Math.max(ay, h - ay); break;
                     case 1: dx = Math.min(ax, w - ax) * 1.4142135f; dy = Math.min(ay, h - ay) * 1.4142135f; break;
                     default: dx = Math.max(ax, w - ax) * 1.4142135f; dy = Math.max(ay, h - ay) * 1.4142135f;
                 }
-                if (g.circle) {
+                if (g.circle && g.size != Gradient.RADII) {
                     float r = g.size == 0 ? Math.min(dx, dy) : g.size == 2 ? Math.max(dx, dy)
                             : (float) Math.hypot(dx / 1.4142135f, dy / 1.4142135f);
                     dx = dy = r;
@@ -1739,7 +1777,9 @@ final class Decor extends Drawable {
             away = Math.cos(rx) * Math.cos(ry) < 0;
         }
         int visibility = away ? View.INVISIBLE : View.VISIBLE;
-        if (view.getVisibility() != visibility) view.setVisibility(visibility);
+        if (view.getVisibility() == visibility) return;
+        view.setVisibility(visibility);
+        if (view.getParent() instanceof View) Box.changedEmpty((View) view.getParent());
     }
 
     private Path outlineProviderPath;

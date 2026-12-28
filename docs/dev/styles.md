@@ -47,7 +47,7 @@
   `alignContent: flex-start` outside grids, minimum sizes of 0: Yoga's, which spare measuring every item's
   min-content size; `min-width: auto` written out is CSS's automatic minimum). Colors (`crates/nsh-core/src/css.rs`) are hex, `rgb()`, `hsl()`, `oklch()`, `oklab()`, names and
   `color-mix()` of any of them (CSS Color 5: `in srgb`, `srgb-linear`, `xyz`, `oklab`, `oklch` or `hsl`, hue methods
-  for the polar spaces, premultiplied alpha), packed to sRGB with clamped channels.
+  for the polar spaces, premultiplied alpha; functions nested at most `MAX_EXPR_DEPTH` deep), packed to sRGB with clamped channels.
 - **Tailwind** (`class` / `classList` on every element): JS only passes the strings; the core resolves them (how, and
   what is cached: `crates/nsh-core/src/tailwind/mod.rs`, `core/classes.rs`). The inline `style` always wins over classes; a key set to `undefined` sets nothing, so the class value (or the default) stays, while `null` sets the default.
   Later utilities win over earlier ones (components append a `class` prop, no `tailwind-merge`); variant rules apply
@@ -196,8 +196,10 @@
   context isolates it); `block` boxes never collapse margins with their children (an unset `align-content` resolves to
   `flex-start`, which makes taffy's block a formatting context); strings keep their whitespace (`whitespace-*` sets
   wrapping only; the JSX compiler collapses literal JSX text); `transition` / `transition-all` animate their groups
-  (`TransitionProps`: colors, opacity, transform, shadows, shape; `transition-all` adds the clip path and the mask), and filters, backdrop filters, gradients and layout
-  take their new values at once; `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
+  (`TransitionProps`: colors, opacity, transform, shadows and filters; `transition-all` adds shape, clip path and mask).
+  Windows and Linux interpolate matching filter functions in order, using each function's identity for `none`;
+  the web delegates to CSS. Backdrop filters, gradients and layout take their new values at once;
+  `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
   browsers' `:focus-visible`: the platforms report only how the user last gave input (`InputModality`: a key, or a
   pointer, pen or finger going down; `EngineControl::set_input_modality`), and the core decides (`classes.rs`
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so
@@ -241,7 +243,10 @@
   the barred, single-arrow or open-hand cursors it has); GPUI its column, row, single-arrow and double-arrow
   styles (its diagonals are double arrows); Windows and Android, which have only double arrows, their axis's.
   iPad and Mac Catalyst use UIKit's pointer effects. The terminal treats every horizontal or vertical resize
-  cursor as a divider.
+  cursor as a divider. `vertical-text` is `text`'s I-beam on its side (#8022): AppKit, GTK, Android, GPUI (except on
+  Windows, where its style shows the upright one) and the web have one, UIKit's beam takes the horizontal axis, and
+  Windows, whose system cursors lack it, turns the user's own I-beam a quarter turn, from the image and at the size
+  Windows shows it for the window's DPI and the user's pointer settings (`cursor.rs`), again when any changes.
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
@@ -306,7 +311,10 @@
   `backgroundClip: "text"` (`Effects::background_clip_text`; the web emits CSS `background-clip: text`, GPUI skips the
   background box and colors the glyphs with the first visible gradient stop, Windows uses only the top layer, a terminal colors each glyph with the background sampled at its Cells; Apple, Android and Linux clip every layer to the glyphs),
   `backgroundImage` (linear / radial / conic gradients and their `repeating-` forms,
-  drawn over `backgroundColor` as in CSS; a repeating gradient's stops repeat with period last − first both ways
+  drawn over `backgroundColor` as in CSS; `GradientSize::radii` resolves a radial gradient's size keyword or explicit
+  radii against the box, for both painting and the line length. A circle takes one length for both axes; an ellipse
+  takes two `DefiniteLength`s, fractions of the width and height or lengths. Android receives both axes after the
+  center for size 4 only, the web emits CSS. A repeating gradient's stops repeat with period last − first both ways
   over the whole box, a radial one's rings out to its farthest corner: Core Animation's gradient layers and Android's
   shaders repeat nothing, so macOS and iOS take `Gradient::unrolled_stops` (the stops repeated over the line, cut at
   its ends with the colors there, at most 16384; a period of at most 1e-4 of the line is drawn once) and Android's

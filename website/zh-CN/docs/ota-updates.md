@@ -12,7 +12,7 @@ OTA（over-the-air，空中下发）更新把打包应用的 TSX 作为[签名�
 | 平台 | OTA 的行为 |
 | --- | --- |
 | macOS、Windows、Linux | 检查并下载；`restartToPackage()` 重启应用进入新包，或在下次启动时运行 |
-| iOS、Android | 检查并下载；包在应用下次冷启动时运行，`restartToPackage()` 会拒绝 |
+| iOS、Android | 检查并下载；`restartToPackage()` 让新包就地接替应用运行，或在下次冷启动时运行 |
 | Web | 无需处理：部署即更新应用，`checkForPackage()` 返回 `null` |
 
 ## OTA 还是新的应用构建
@@ -44,7 +44,7 @@ nsh keygen keys/update    # 给清单签名，放在 CI 中
 nsh certify --root keys/root.secret --key keys/release.pub --apps com.example.notes -o keys/release.cert
 ```
 
-根密钥为应用 id 认证发布密钥；应用只信任根密钥，所以更换发布密钥或证书都不需要更新应用。证书默认有效 365 天（可用 `--days` 指定），到期前请重新认证发布密钥。密钥的说明，以及如何吊销发布密钥或包，见[签名包](./signed-packages.md#密钥两个层级)。
+根密钥为应用 id 认证发布密钥；应用只信任根密钥，所以更换发布密钥或证书都不需要更新应用。证书默认有效 365 天（可用 `--days` 指定），到期前请重新认证发布密钥。密钥的说明见[签名包](./signed-packages.md#密钥两个层级)，如何不再信任某个密钥见[停用密钥](#停用密钥)。
 
 > [!CAUTION]
 > 请离线保管 `root.secret`，例如放在保险柜里的加密硬盘上：拿到它的人可以让每一台安装了该应用的设备运行他的代码。不要提交任何 `.secret` 文件。
@@ -251,7 +251,6 @@ jobs:
 ```tsx
 // updates.ts
 import { openUrl, signal } from "nsh";
-import { isAvailable as canRestart } from "nsh/desktop";
 import {
   checkForPackage,
   checkForUpdate,
@@ -262,7 +261,7 @@ import {
   type AppUpdate,
 } from "nsh/updater";
 
-/** 包已下载，应用可以重启进入它（桌面端）。 */
+/** 包已下载，应用可以重启进入它。 */
 export const packageReady = signal(false);
 /** 新应用，用于包无法承载的改动。 */
 export const appUpdate = signal<AppUpdate | null>(null);
@@ -271,8 +270,7 @@ export async function checkForUpdates() {
   try {
     if (await checkForPackage()) {
       await downloadPackage();
-      // iOS 和 Android：无需提示，包在下次冷启动时运行。
-      packageReady.set(canRestart);
+      packageReady.set(true);
     }
     // `shell`: the code is current, only the installed app is behind; offer it quietly.
     appUpdate.set(await checkForUpdate());
@@ -292,7 +290,7 @@ export async function installApp() {
 }
 ```
 
-应用启动后调用一次 `checkForUpdates()`；如果应用会长时间开着，隔一段时间再调用。在桌面端提示用户重启：
+应用启动后调用一次 `checkForUpdates()`；如果应用会长时间开着，隔一段时间再调用。然后提示用户重启：
 
 ```tsx
 import { Text, View } from "nsh";
@@ -313,7 +311,7 @@ export function UpdateBanner() {
 }
 ```
 
-`restartToPackage()` 像 `Application.restart()` 一样重启应用：本次运行像用户退出时那样结束，应用再次启动并进入新包。用户不重启的话，下次打开应用时就会运行新包。
+`restartToPackage()` 像用户退出应用时那样结束本次运行，然后启动新包。在桌面端，应用会像调用 `Application.restart()` 一样重新启动。iOS 和 Android 上的应用无法自己重新启动，新包会在同一个进程中接替它：应用从第一个页面开始，已保存的数据都在，只存在于内存中的内容会丢失，所以请先保存未发送的草稿，并在用户要求时再重启。如果同一进程中还有另一个视图在运行该应用，调用会被拒绝。用户不重启的话，下次打开应用时就会运行新包。
 
 `runningPackage()` 说明本次运行的是哪份代码，`shellInfo()` 说明由什么来运行它：已安装应用自己的版本、构建号和 NSH 运行时。两者都可用于“关于”页面或错误报告：
 
@@ -337,7 +335,7 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 | `next.nshpkg` | 已下载并验证，尚未运行 |
 | `trying.nshpkg` | 已启动，正在试运行 |
 | `current.nshpkg` | 最近一个证明运行正常的包 |
-| `trust/` | 之前接受过的构建号和吊销列表 |
+| `trust/` | 之前接受过的构建号 |
 | `packages/` | 正在运行的包的图片和字体 |
 
 | 平台 | 应用数据目录 |
@@ -351,7 +349,7 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 ### 每次启动时
 
 1. 如果 `trying.nshpkg` 还在，说明上次启动没能证明运行正常：应用在试运行期间崩溃或被强制结束。它会被删除。
-2. `next.nshpkg` 会再验证一次：由某个根密钥认证的发布密钥签名、未被吊销、属于本应用、适用于当前运行时、构建号高于应用自带的构建号，并且不低于之前接受过的任何构建号。通过后它变成 `trying.nshpkg` 并开始试运行；被拒绝则删除。
+2. `next.nshpkg` 会再验证一次：由某个根密钥认证的发布密钥签名、属于本应用、适用于当前运行时、构建号高于应用自带的构建号，并且不低于之前接受过的任何构建号。通过后它变成 `trying.nshpkg` 并开始试运行；被拒绝则删除。
 3. 否则，如果 `current.nshpkg` 仍能通过验证且构建号高于应用自带的构建号，就运行它；否则删除它。
 
    需要应用当前构建所没有的[原生代码](./signed-packages.md#包需要的原生代码)（某个 nshm、它的更新版本、某个运行时部件）
@@ -364,11 +362,17 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 
 ### 试运行
 
-试运行中的包从第一帧起运行 10 秒，且应用代码和界面线程仍有响应，或用户在此之前退出应用，就算运行正常。它随后成为 `current.nshpkg`，其构建号被记录为已接受。如果它的代码加载失败（例如模块顶层抛出异常），或它的 VM 被停止（超出内存或时间限制），就算失败：包被删除，下次启动运行之前的版本。试运行期间崩溃或被强制结束会留下 `trying.nshpkg`，下次启动时被删除。界面失去响应时也一样：包不会被证明运行正常，应用结束后，下次启动运行之前的版本。之后才抛出的错误（例如在事件处理函数中）照常报告，不会结束试运行。
+试运行中的包从第一帧起运行 10 秒，且应用代码和界面线程仍有响应，或用户在此之前退出应用，就算运行正常。它随后成为 `current.nshpkg`，其构建号被记录为已接受。如果它的代码加载失败（例如模块顶层抛出异常），或它的 VM 被停止（超出内存或时间限制），就算失败：包被删除，下次启动运行之前的版本。试运行期间崩溃或被强制结束会留下 `trying.nshpkg`，下次启动时被删除。用户退出时，应用代码（例如 `quit` listener）阻塞超过 200 毫秒而被强行中止，也是如此。界面失去响应时也一样：包不会被证明运行正常，应用结束后，下次启动运行之前的版本。之后才抛出的错误（例如在事件处理函数中）照常报告，不会结束试运行。
 
 ### 回滚保护
 
-被接受的构建号会抬高下限：此后应用拒绝更旧的构建，即使它由受信任的密钥签名，因此带有已知缺陷的旧包无法再被运行。要撤回有问题的包，请发布修复后更高的构建号；如果它在任何地方都不能再运行，再[吊销](./signed-packages.md#吊销密钥和包)它。
+被接受的构建号会抬高下限：此后应用拒绝更旧的构建，即使它由受信任的密钥签名，因此带有已知缺陷的旧包无法再被运行。要撤回有问题的包，请发布修复后更高的构建号：应用下载后，从下次启动起运行它。
+
+### 停用密钥
+
+应用信任哪些密钥，在构建时就确定了。要不再信任某个发布密钥（例如它泄露了），请新建一个根密钥，用它认证新的发布密钥，再发布一个 `"packages": { "roots" }` 里只有新根密钥的应用构建。这个构建不会运行旧根密钥认证的任何包，包括已经安装的。用户手上的应用在更新到这个构建之前，仍然信任旧的根密钥。在旧根密钥下接受过的构建号不再计入[回滚保护](#回滚保护)，但由 NSH 0.11 或更早版本构建的应用接受的构建号仍然计入。
+
+OTA 更新不会应用[吊销列表](./signed-packages.md#吊销密钥和包)：`nsh revoke` 用于通过 `NshTrust` 打开包、并把列表交给它的宿主应用。
 
 ## 问题排查
 
@@ -393,7 +397,6 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 | ``signed by key `…`, which is not trusted`` | 发布密钥的证书来自应用不信任的根密钥 |
 | `the signature does not verify` | 包在签名后被改过 |
 | `the release key's certificate does not cover this package: …` | 证书已过期或覆盖的是其他应用 id：重新认证密钥 |
-| `revoked: …` | 发布密钥或包已被吊销 |
 | ``app `…` build 13 is older than build 14, which was accepted before`` | 回滚保护：发布更高的构建号 |
 | `its build 13 is not newer than the app's 13` | 调高 `build` |
 | `it is com.example.other, the app is com.example.notes` | 这是其他应用的包 |

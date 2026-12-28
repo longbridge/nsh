@@ -166,6 +166,14 @@ pub(crate) enum Loaded {
         generation: u64,
         result: Result<(Picture, Natural, Lease), String>,
     },
+    /// A refreshed unbundled file for an image view already showing one.
+    Refresh {
+        id: NodeId,
+        generation: u64,
+        picture: Picture,
+        natural: Natural,
+        lease: Lease,
+    },
     /// A picture fitted and encoded for its kitty placement.
     Encoded {
         view: NodeId,
@@ -396,6 +404,7 @@ pub(crate) struct ImageView {
     /// Counts source changes: a load of an earlier source is dropped.
     generation: u64,
     load: Option<Ticket>,
+    refresh: Option<Ticket>,
     /// The content box, in Cells, of the load running or the last one.
     asked: (i32, i32),
     shown: Option<Shown>,
@@ -458,6 +467,7 @@ impl ImageView {
             self.source = source;
             self.generation += 1;
             self.load = None;
+            self.refresh = None;
             self.asked = (0, 0);
             self.shown = None;
             self.failed = false;
@@ -484,6 +494,30 @@ impl ImageView {
             Ok((picture, natural, lease)) => self.show(id, picture, natural, lease, events),
             Err(message) => self.fail(id, message, events),
         }
+    }
+
+    fn refreshed(&mut self, generation: u64, picture: Picture, natural: Natural, lease: Lease) {
+        if generation != self.generation {
+            return;
+        }
+        self.refresh = None;
+        let density = self
+            .source
+            .as_ref()
+            .map_or(1.0, |s| nsh_core::image::density(&s.uri));
+        let declared = self
+            .source
+            .as_ref()
+            .and_then(|s| s.size)
+            .filter(|s| s.width.0 > 0.0 && s.height.0 > 0.0);
+        self.shown = Some(Shown {
+            picture,
+            natural: declared.unwrap_or_else(|| natural.points(density)),
+            _lease: lease,
+        });
+        self.blocks = None;
+        self.placed = None;
+        self.encoding = None;
     }
 
     fn show(
@@ -585,7 +619,8 @@ impl ImageView {
                 .events
                 .push((id, EventKind::LoadStart, EventPayload::None));
         }
-        if let Some((decoded, lease)) = images().cached(&request) {
+        self.refresh = None;
+        if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
             self.show(
                 id,
                 decoded.value,
@@ -593,13 +628,34 @@ impl ImageView {
                 lease,
                 &mut loader.events,
             );
+            let generation = self.generation;
+            self.refresh = images().revalidate(
+                &request,
+                &key.source,
+                Some(Box::new(move |result| {
+                    let Ok((decoded, _, lease)) = result else {
+                        return;
+                    };
+                    let loaded = Loaded::Refresh {
+                        id,
+                        generation,
+                        picture: decoded.value,
+                        natural: decoded.natural,
+                        lease,
+                    };
+                    if tx.send(Message::Image(loaded)).is_ok() {
+                        wake.notify();
+                    }
+                })),
+            );
             return;
         }
         let generation = self.generation;
-        self.load = Some(images().load(
+        self.load = Some(images().load_keyed(
             request,
             Box::new(move |result| {
-                let result = result.map(|(decoded, lease)| (decoded.value, decoded.natural, lease));
+                let result =
+                    result.map(|(decoded, _, lease)| (decoded.value, decoded.natural, lease));
                 let loaded = Loaded::View {
                     id,
                     generation,
@@ -663,6 +719,17 @@ pub(crate) fn deliver(views: &mut crate::mount::Views, loaded: Loaded, loader: &
         } => {
             if let Some(image) = image(views, id) {
                 image.loaded(id, generation, result, events);
+            }
+        }
+        Loaded::Refresh {
+            id,
+            generation,
+            picture,
+            natural,
+            lease,
+        } => {
+            if let Some(image) = image(views, id) {
+                image.refreshed(generation, picture, natural, lease);
             }
         }
         Loaded::Info { request, result } => {

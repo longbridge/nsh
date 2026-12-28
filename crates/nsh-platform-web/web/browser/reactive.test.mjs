@@ -963,6 +963,40 @@ test("a keyed row a filter leaves at another index lives in one cell", () => {
   assert.equal(live.filter(item => item().id === "r3").length, 1);
 });
 
+test("an Each in a cell the shrinking list lets go while the Each runs ends with it", { skip: !path }, async () => {
+  const { createLists } = await import("./list.js");
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
+  const all = Array.from({ length: 8 }, (_, id) => ({ id, tags: [`${id}a`, `${id}b`] }));
+  const even = api.signal(false), made = [], gone = [];
+  let node, dispose;
+  api.root(stop => {
+    dispose = stop;
+    const rows = api.computed(() => even() ? all.filter(row => row.id % 2 === 0) : all);
+    // Read before the row, so the change runs the `<Each>` first; the row it reads next brings the list
+    // up to date, which lets the cell of row 6 go: the row is at index 3 now.
+    const shown = api.computed(() => rows().length > 4 ? 2 : 1);
+    node = lists.render({ get each() { return rows(); }, keyExtractor: row => row.id,
+      children: row => dom.rt.each(() => { const count = shown(); return row().tags.slice(0, count); }, tag => {
+        const text = tag();
+        made.push(text);
+        api.cleanup(() => gone.push(text));
+        return dom.rt.text(text);
+      }) });
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, [[0, 6], [1, 7]]);
+  assert.deepEqual(made, ["6a", "6b", "7a", "7b"]);
+  even.set(true);
+  assert.deepEqual(gone.toSorted(), ["6a", "6b", "7b"]);
+  // The list goes on: the rows left take cells.
+  lists.bind(id, [[2, 2], [3, 3]]);
+  assert.deepEqual(made.slice(4), ["4a", "6a"]);
+  dispose();
+  assert.deepEqual(gone.toSorted(), made.toSorted());
+  close();
+});
+
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
   const { api, invoke, values, dom, close, live } = await fixture();
@@ -2069,17 +2103,19 @@ test("native file drops preserve URIs, links and optional page position", { skip
   try {
     const uris = ["file:///tmp/hello.txt", "file:///tmp/world.txt"];
     const mimeTypes = ["text/plain", "text/plain"];
+    const modifiers = { control: false, alt: false, shift: false, platform: false, altGraph: false };
     assert.deepEqual(f.fileDropEvents(), [
-      { uris, mimeTypes, files: [], links: [] },
-      { uris, mimeTypes, files: [], links: [], pagePosition: { x: 30, y: 40 } },
+      { uris, mimeTypes, files: [], links: [], modifiers },
+      { uris, mimeTypes, files: [], links: [], pagePosition: { x: 30, y: 40 }, modifiers: { ...modifiers, shift: true } },
       {
         uris: ["file:///tmp/notes.pdf"],
         mimeTypes: ["application/pdf", "image/png"],
         files: [],
         links: ["https://example.com/a.png", "http://example.org/page"],
         pagePosition: { x: 12, y: 34 },
+        modifiers,
       },
-      { uris: [], mimeTypes: ["text/plain"], files: [], links: [] },
+      { uris: [], mimeTypes: ["text/plain"], files: [], links: [], modifiers },
     ]);
   } finally { f.close(); }
 });

@@ -271,7 +271,9 @@ pipe. An iOS app embedding `NativeShell.xcframework` logs the same lines under i
 console shows them while Xcode runs it, also with `OS_ACTIVITY_MODE=disable` in the scheme.
 
 Android apps log to logcat (`adb logcat -s nsh`), Windows apps to the debugger's output (`OutputDebugString`, which
-DebugView and Visual Studio show) and Linux apps to their standard error.
+DebugView and Visual Studio show) and Linux apps to their standard error. On Android a panic of Rust code is logged
+too, as an error starting with `panic:` with the thread, the place and the message, also when the app has a logger of
+its own.
 
 An app can collect these lines itself: a `log` logger its own crate installs in its `#[native_module]` entry
 (`log::set_logger`) takes the place of NSH's in the app, with the level it sets, and also gets the app's uncaught
@@ -314,9 +316,9 @@ if let Some(file) = log_file() {
 }
 ```
 
-By default a packaged app logs its warnings, errors and `js` lines (every line from info up under `nsh run`). The
-`RUST_LOG` environment variable sets the levels instead, in `env_logger`'s syntax, for the file and the platform's
-log alike:
+By default a packaged app logs its warnings, errors and `js` lines, but not the HTML parser's warnings, which describe
+the markup of the documents it shows. Under `nsh run` it logs every line from info up. The `RUST_LOG` environment
+variable sets the levels instead, in `env_logger`'s syntax, for the file and the platform's log alike:
 
 ```sh
 RUST_LOG=info ./notes                                  # every line from info up

@@ -1342,9 +1342,36 @@ fn record_reported_focus(surface: &Surface, window: NodeId, id: NodeId) {
     });
 }
 
+fn link_focus_item(view: &NshView, link_node: NodeId) -> FocusedItem {
+    let span = text_spans::SpanId {
+        node: Some(link_node),
+        ordinal: 0,
+    };
+    if view.try_state().is_some_and(|s| text_spans::has_spans(&s))
+        && text_spans::resolve(view, span).is_some()
+    {
+        FocusedItem::TextSpan(view.clone(), span)
+    } else {
+        FocusedItem::View(view.clone())
+    }
+}
+
 fn keyboard_focus_owner_in(surface: &Surface, window: NodeId) -> Option<NshView> {
     crate::text_input::focused_in(surface, window)
         .or_else(|| crate::keyboard::focused_in(surface, window))
+}
+
+/// The element or inline text span holding keyboard focus in `window` (before
+/// any `accessibilityActiveDescendant` redirect or explicit UIA focus).
+pub(crate) fn keyboard_focus_item_in(surface: &Surface, window: NodeId) -> Option<FocusedItem> {
+    if let Some(field) = crate::text_input::focused_in(surface, window) {
+        return Some(FocusedItem::View(field));
+    }
+    let stop = crate::keyboard::focused_stop_in(surface, window)?;
+    Some(match stop.link {
+        Some(link_node) => link_focus_item(&stop.view, link_node),
+        None => FocusedItem::View(stop.view),
+    })
 }
 
 /// The element or inline text span holding the accessibility focus in
@@ -1355,13 +1382,15 @@ fn keyboard_focus_owner_in(surface: &Surface, window: NodeId) -> Option<NshView>
 /// control: a list reuses its rows' nodes, so the mark may be another row's by
 /// now.
 fn focus_owner_in(surface: &Surface, window: NodeId) -> Option<FocusedItem> {
-    let keyboard = keyboard_focus_owner_in(surface, window);
+    let keyboard = keyboard_focus_item_in(surface, window);
     match (explicit_focus_in(surface, window), keyboard) {
-        (Some((FocusedItem::View(view), by)), Some(owner)) if is_mark_inside(&owner, &view, by) => {
+        (Some((FocusedItem::View(view), by)), Some(FocusedItem::View(owner)))
+            if is_mark_inside(&owner, &view, by) =>
+        {
             Some(FocusedItem::View(owner))
         }
         (Some((item, _)), _) => Some(item),
-        (None, keyboard) => keyboard.map(FocusedItem::View),
+        (None, keyboard) => keyboard,
     }
 }
 
@@ -1525,6 +1554,40 @@ pub(crate) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+/// The keyboard focus moved to inline link `link_node` inside `view`: tells
+/// assistive technologies.
+pub(crate) fn link_focus_changed(surface: &Rc<Surface>, view: &NshView, link_node: NodeId) {
+    let window = crate::app_window::window_of(surface, view);
+    FOCUS.with_borrow_mut(|f| f.remove(&(surface.key(), window)));
+    REPORTED_FOCUS.with_borrow_mut(|r| r.remove(&(surface.key(), window)));
+    if !clients_listening() {
+        return;
+    }
+    let Ok(Some(element)) = exposed(view) else {
+        return;
+    };
+    if element == *view
+        && let FocusedItem::TextSpan(_, span) = link_focus_item(view, link_node)
+    {
+        uia::span_focus_changed(surface, view, span);
+    } else {
+        let target = effective_focus(surface, &element);
+        record_reported_focus(surface, window, target.id());
+        uia::focus_changed(surface, &target);
+    }
+}
+
+/// Inline link `link_node` inside `view` was given the keyboard focus it
+/// already has: returns accessibility focus to it if explicit UIA focus had
+/// moved elsewhere.
+pub(crate) fn keyboard_link_focus_kept(surface: &Rc<Surface>, view: &NshView, link_node: NodeId) {
+    let window = crate::app_window::window_of(surface, view);
+    if FOCUS.with_borrow(|f| !f.contains_key(&(surface.key(), window))) {
+        return;
+    }
+    link_focus_changed(surface, view, link_node);
+}
+
 /// `view` was given the keyboard focus it already has (a press, `focus()`): the
 /// accessibility focus comes back to it, unless it is there already, as while
 /// the app marks an element inside `view` (a tree's current row), which keeps
@@ -1550,19 +1613,29 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>) {
     {
         return;
     }
-    if let Some(owner) = keyboard_focus_owner_in(surface, window)
-        && !uia::is_behind_modal(surface, &owner)
-        && !matches!(focus_owner_in(surface, window), Some(FocusedItem::View(v)) if v == owner)
-    {
-        focus_changed(surface, &owner);
+    match keyboard_focus_item_in(surface, window) {
+        Some(FocusedItem::View(owner))
+            if !uia::is_behind_modal(surface, &owner)
+                && !matches!(focus_owner_in(surface, window), Some(FocusedItem::View(v)) if v == owner) =>
+        {
+            focus_changed(surface, &owner);
+        }
+        Some(FocusedItem::TextSpan(owner, span)) if !uia::is_behind_modal(surface, &owner) => {
+            if let Some(link_node) = span.node {
+                link_focus_changed(surface, &owner, link_node);
+            }
+        }
+        _ => {}
     }
 }
 
 /// The element with keyboard focus in `window`, redirected to its valid
 /// `accessibilityActiveDescendant`.
 pub(crate) fn keyboard_focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
-    let owner = keyboard_focus_owner_in(surface, window)?;
-    Some(effective_focus(surface, &owner))
+    match keyboard_focus_item_in(surface, window)? {
+        FocusedItem::View(owner) => Some(effective_focus(surface, &owner)),
+        FocusedItem::TextSpan(..) => None,
+    }
 }
 
 /// The element or inline text span with the accessibility focus in `window`
@@ -1627,8 +1700,12 @@ pub(crate) fn clear_sibling_cache() {
 }
 
 /// A drawn alert dialog or action sheet opened over `surface`: updates UIA
-/// structure and moves focus to its default button (or dialog).
-pub(crate) fn system_dialog_shown(surface: &Rc<Surface>, serial: u64, focus: Option<usize>) {
+/// structure and moves focus to its input field or default button (or dialog).
+pub(crate) fn system_dialog_shown(
+    surface: &Rc<Surface>,
+    serial: u64,
+    focus: Option<crate::system::DialogFocus>,
+) {
     uia::clear_sibling_cache();
     if !clients_listening() {
         return;
@@ -1641,10 +1718,30 @@ pub(crate) fn system_dialog_shown(surface: &Rc<Surface>, serial: u64, focus: Opt
 pub(crate) fn system_dialog_focus_changed(
     surface: &Rc<Surface>,
     serial: u64,
-    focus: Option<usize>,
+    focus: Option<crate::system::DialogFocus>,
 ) {
     if clients_listening() {
         uia::system_dialog_focus_changed(surface, serial, focus);
+    }
+}
+
+/// The text, selection, or required-button enabled state of an active drawn
+/// dialog's input changed.
+pub(crate) fn system_dialog_input_changed(
+    surface: &Rc<Surface>,
+    serial: u64,
+    value: Option<&str>,
+    selection_changed: bool,
+    enabled_changes: &[(usize, bool)],
+) {
+    if clients_listening() {
+        uia::system_dialog_input_changed(
+            surface,
+            serial,
+            value,
+            selection_changed,
+            enabled_changes,
+        );
     }
 }
 
@@ -1711,6 +1808,19 @@ pub(crate) fn dev_prompt_focus(surface: &Rc<Surface>, focused: bool) {
     }
     if focused {
         uia::prompt_focused(surface);
+    } else if let Some(item) = focused_item_in(surface, surface.input_root().id()) {
+        match item {
+            FocusedItem::View(view) => {
+                if let Ok(Some(view)) = exposed(&view) {
+                    let window = crate::app_window::window_of(surface, &view);
+                    record_reported_focus(surface, window, view.id());
+                    uia::focus_changed(surface, &view);
+                }
+            }
+            FocusedItem::TextSpan(view, span) => {
+                uia::span_focus_changed(surface, &view, span);
+            }
+        }
     } else if let Some(view) = focused_view(surface) {
         let window = crate::app_window::window_of(surface, &view);
         record_reported_focus(surface, window, view.id());

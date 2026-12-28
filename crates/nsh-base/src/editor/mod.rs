@@ -21,6 +21,7 @@ mod data;
 mod definition;
 mod diagnostics;
 mod display;
+mod edit_log;
 mod fold;
 mod fold_set;
 pub(crate) mod highlight;
@@ -47,7 +48,7 @@ pub use completion::{
     EditorCompletionRequest, EditorCompletionTrigger, EditorInlineCompletionRequest,
 };
 pub use data::{
-    EditorBlock, EditorBlockPlacement, EditorDecoration, EditorDiagnostic,
+    EditorBlock, EditorBlockPlacement, EditorChange, EditorDecoration, EditorDiagnostic,
     EditorDiagnosticCodeDescription, EditorDiagnosticRelatedInformation, EditorDiagnosticSeverity,
     EditorDiagnosticTag, EditorEdit, EditorFoldRange, EditorGutterMark, EditorGutterPlacement,
     EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPosition, EditorRange,
@@ -238,9 +239,9 @@ pub struct EditorProps {
 /// The events of an [`Editor`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum EditorEvent {
-    /// The text changed (the whole new text).
-    #[args(value)]
-    Change(SharedString),
+    /// The text changed: the whole new text, and the edits that made it.
+    #[args(event)]
+    Change(EditorChange),
     /// The selections changed: every one, the primary (newest) last.
     #[args(selections)]
     SelectionChange(Vec<EditorSelection>),
@@ -823,8 +824,8 @@ impl EditorApi {
     }
 
     /// Answers inline completion request `id` with `text`, shown at the
-    /// caret until Tab inserts it or an edit or a move clears it; dropped
-    /// when stale (the caret or the text changed since).
+    /// caret. Mod+Right inserts one word, Tab the rest. Escape, a move
+    /// or an edit clears the suggestion. Stale answers are dropped.
     pub fn present_inline_completion(&self, id: u32, text: String) {
         self.ed().present_inline_completion(id, text);
     }

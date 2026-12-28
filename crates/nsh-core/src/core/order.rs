@@ -424,7 +424,10 @@ impl<M: TextEngine> Core<M> {
     /// `allowFontScaling` / `maxFontSizeMultiplier` changed on `key`.
     pub(super) fn font_settings_changed(&mut self, key: Key) {
         match self.nodes[key as usize].kind {
-            Kind::Text => self.mark_text_block(key),
+            Kind::Text => {
+                self.mark_text_block(key);
+                self.font_sized_changed(key);
+            }
             Kind::Input => {
                 self.measure_input(key);
                 self.mark(key, dirty::INPUT);

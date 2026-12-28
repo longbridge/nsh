@@ -27,11 +27,16 @@ final class InputContent {
     private static ContentInfo receive(InputBox box, ContentInfo payload) {
         int source = payload.getSource();
         if (source != ContentInfo.SOURCE_CLIPBOARD && source != ContentInfo.SOURCE_INPUT_METHOD) return payload;
-        // Without a listener a paste that inserts is the EditText's own.
-        if (!box.pasted(payload.getClip()) && box.pasteInserts) return payload;
+        ClipData clip = payload.getClip();
+        // Without a listener a paste that inserts is the EditText's own, but for what the app does not read.
+        if (!box.pasted(clip) && box.pasteInserts) {
+            String kept = ClipboardReads.textIfRefused(box.getContext(), clip);
+            if (kept == null) return payload;
+            return kept.isEmpty() ? null
+                    : new ContentInfo.Builder(payload).setClip(ClipData.newPlainText(null, kept)).build();
+        }
         if (!box.pasteInserts) return null;
         // The text goes on to the EditText; what else there was is consumed.
-        ClipData clip = payload.getClip();
         ClipData text = null;
         for (int i = 0; i < clip.getItemCount(); i++) {
             ClipData.Item item = clip.getItemAt(i);

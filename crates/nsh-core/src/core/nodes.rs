@@ -82,7 +82,9 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn create(&mut self, id: NodeId, tag: Tag) -> Result<(), ApplyError> {
         let kind = Kind::of(tag);
         let key = self.alloc(id, kind)?;
-        let layout = self.layout.new_default_leaf(leaf_context(kind));
+        let layout = self
+            .layout
+            .new_default_leaf(leaf_context(kind, self.merge_paint_spans()));
         self.layout.set_tag(layout, key);
         self.nodes[key as usize].layout = Some(layout);
         self.take_shader_role(key, tag);
@@ -513,6 +515,7 @@ impl<M: TextEngine> Core<M> {
         }
         node.kind = kind;
         node.scroll = fresh.scroll;
+        node.prop_bits &= !prop_bit::OWN_SMOOTH_WHEEL;
         node.list = fresh.list;
         node.input = fresh.input;
         node.root = fresh.root;
@@ -538,7 +541,8 @@ impl<M: TextEngine> Core<M> {
         // alignment and indent only).
         self.repass(key);
         self.note_explicit_anchor_id(id, false);
-        self.layout.set_node_context(layout, leaf_context(kind));
+        self.layout
+            .set_node_context(layout, leaf_context(kind, self.merge_paint_spans()));
         self.take_shader_role(key, tag);
         self.became(key);
         // A native component made in its place reads its style's accent.
@@ -749,9 +753,13 @@ impl<M: TextEngine> Core<M> {
             placeholder,
         );
         let field = self.input_text(key, FIELD_SAMPLE, false);
+        let merge_paint_spans = self.merge_paint_spans();
         let cx = self.text_cx(layout);
-        let same = cx.text.layout_eq(&text);
-        let same_field = cx.field.as_ref().is_some_and(|f| f.text.layout_eq(&field));
+        let same = cx.text.layout_eq_for(&text, merge_paint_spans);
+        let same_field = cx
+            .field
+            .as_ref()
+            .is_some_and(|f| f.text.layout_eq_for(&field, merge_paint_spans));
         let was_held = cx.held;
         let input = self.nodes[key as usize]
             .input
@@ -766,11 +774,14 @@ impl<M: TextEngine> Core<M> {
         let cx = self.text_cx(layout);
         if !same {
             let kept = cx.field.take();
-            *cx = TextContext::new(Arc::new(text));
+            *cx = TextContext::new_for(Arc::new(text), merge_paint_spans);
             cx.field = kept;
         }
         if !same_field {
-            cx.field = Some(Box::new(TextContext::new(Arc::new(field))));
+            cx.field = Some(Box::new(TextContext::new_for(
+                Arc::new(field),
+                merge_paint_spans,
+            )));
         }
         let node = &self.nodes[key as usize];
         let can_skip = same_field
@@ -818,10 +829,12 @@ impl<M: TextEngine> Core<M> {
             locale: Some(self.components.shaping_locale),
             ..AttributedText::default()
         };
-        let mut style = scaled(
-            self.inherited_text_style(key).inherit(&node.text_style),
-            node.rare().paragraph.font_multiplier(self.font_scale),
-        );
+        let style = self.inherited_text_style(key).inherit(&node.text_style);
+        let multiplier = node
+            .rare()
+            .paragraph
+            .font_multiplier(&self.font_scaling, style.font_size);
+        let mut style = scaled(style, multiplier);
         if !placeholder && !self.text_engine.supports_input_font_features() {
             style.font_feature_settings = Default::default();
             style.font_variation_settings = Default::default();

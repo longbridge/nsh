@@ -2,7 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    io::Write as _,
+    path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -181,11 +182,24 @@ pub fn revoke(
 struct State {
     /// The newest revocation list accepted (as signed).
     revocations: Option<Revocations>,
-    /// The highest build accepted per app id.
+    /// The highest build accepted per app id, whichever root certified it.
     builds: BTreeMap<String, u64>,
+    /// The same by root: app id, the id of the root that certified the
+    /// build's release key, build. Runtimes that do not know this field
+    /// write `builds` only: what this one lacks of it is of
+    /// [`UNKNOWN_ROOT`].
+    #[serde(default)]
+    builds_by_root: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
+/// In [`State::builds_by_root`], a build of which only the number is known.
+/// It always counts. No key has this id.
+const UNKNOWN_ROOT: &str = "";
+
 const STATE_FILE: &str = "nsh-trust.json";
+/// A second copy of the state, read when [`STATE_FILE`] is damaged or
+/// missing.
+const BACKUP_FILE: &str = "nsh-trust.json.bak";
 
 /// The keys an app trusts, the revocations it knows and the builds it
 /// accepted: verifies packages ([`TrustStore::verify`]).
@@ -204,13 +218,27 @@ impl TrustStore {
     }
 
     /// A store whose revocations and accepted builds persist in `dir`
-    /// (`nsh-trust.json`; the directory is created).
+    /// (`nsh-trust.json`; the directory is created). A damaged or missing
+    /// file is read from its second copy (`nsh-trust.json.bak`); with that
+    /// one damaged too this fails, as starting over would accept old builds
+    /// and revoked packages.
     pub fn open(dir: impl Into<PathBuf>) -> Result<TrustStore, Error> {
         let dir = dir.into();
-        let state = match std::fs::read_to_string(dir.join(STATE_FILE)) {
-            Ok(json) => serde_json::from_str(&json).map_err(|e| Error::State(e.to_string()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-            Err(e) => return Err(Error::State(e.to_string())),
+        // `None`: the file is not there.
+        let read = |name: &str| match std::fs::read(dir.join(name)) {
+            Ok(json) => {
+                Some(serde_json::from_slice(&json).map_err(|e| Error::State(e.to_string())))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(Err(Error::State(e.to_string()))),
+        };
+        let state = match read(STATE_FILE) {
+            Some(Ok(state)) => state,
+            Some(Err(err)) => match read(BACKUP_FILE) {
+                Some(Ok(state)) => state,
+                _ => return Err(err),
+            },
+            None => read(BACKUP_FILE).unwrap_or_else(|| Ok(State::default()))?,
         };
         Ok(TrustStore {
             roots: Vec::new(),
@@ -260,8 +288,9 @@ impl TrustStore {
     /// Verifies a package: its release key's certificate (signed by a
     /// trusted root, covering the app id and the signing time, not revoked),
     /// its signature, every file's hash, its build against the builds
-    /// accepted before, and the runtime it needs. Bytecode is kept only when
-    /// it was compiled for `bytecode_version` (the runtime's).
+    /// accepted before ([`TrustStore::accepted_build`]), and the runtime it
+    /// needs. Bytecode is kept only when it was compiled for
+    /// `bytecode_version` (the runtime's).
     ///
     /// A compressed package's signature is over what it decompresses to, so
     /// a file not verified yet is decompressed and hashed first, in bounded
@@ -277,12 +306,15 @@ impl TrustStore {
         if revoked.packages.contains(&package.sha256) {
             return Err(Error::Revoked(format!("package {}", package.sha256)));
         }
-        if let Some(&accepted) = self.state.builds.get(&package.app.id)
-            && package.app.build < accepted
+        let build = package.app.build;
+        // Which roots count matters only below the highest build.
+        if self.state.builds.get(&package.app.id) > Some(&build)
+            && let Some(accepted) = self.accepted_build(&package.app.id)
+            && build < accepted
         {
             return Err(Error::Rollback {
                 app: package.app.id.clone(),
-                build: package.app.build,
+                build,
                 accepted,
             });
         }
@@ -312,29 +344,67 @@ impl TrustStore {
         if revoked.packages.contains(&receipt.sha256) {
             return Err(Error::Revoked(format!("package {}", receipt.sha256)));
         }
-        let build = self.state.builds.entry(receipt.app.id.clone()).or_insert(0);
-        if receipt.app.build > *build {
-            *build = receipt.app.build;
-            self.save()?;
+        let build = receipt.app.build;
+        let highest = self.state.builds.entry(receipt.app.id.clone()).or_insert(0);
+        let by_root = self
+            .state
+            .builds_by_root
+            .entry(receipt.app.id.clone())
+            .or_default();
+        if by_root.get(&receipt.root_id).is_some_and(|&b| b >= build) {
+            return Ok(());
         }
-        Ok(())
+        // Recorded by a runtime that knows no roots. Even when it is this
+        // build's number, another root may have certified one near it.
+        let known = by_root.values().max().copied().unwrap_or(0);
+        if *highest > known {
+            by_root.insert(UNKNOWN_ROOT.to_owned(), *highest);
+        }
+        by_root.insert(receipt.root_id.clone(), build);
+        *highest = build.max(*highest);
+        self.save()
     }
 
-    /// The highest build of app `id` accepted so far: older ones are
-    /// refused.
+    /// The highest build of app `id` accepted so far, of those a root the
+    /// store trusts certified: older ones are refused. A build of a root the
+    /// store no longer trusts does not count, as nothing of that root runs
+    /// any more.
     pub fn accepted_build(&self, id: &str) -> Option<u64> {
-        self.state.builds.get(id).copied()
+        let highest = self.state.builds.get(id)?;
+        let by_root = self.state.builds_by_root.get(id);
+        let known = by_root.and_then(|builds| builds.values().max());
+        if known < Some(highest) {
+            return Some(*highest);
+        }
+        by_root?
+            .iter()
+            .filter(|(root, _)| {
+                *root == UNKNOWN_ROOT || self.roots.iter().any(|trusted| trusted.id() == **root)
+            })
+            .map(|(_, build)| *build)
+            .max()
     }
 
     fn save(&self) -> Result<(), Error> {
         let Some(dir) = &self.dir else { return Ok(()) };
         std::fs::create_dir_all(dir).map_err(|e| Error::State(e.to_string()))?;
         let json = serde_json::to_vec_pretty(&self.state).expect("serializable");
-        // Written whole, then renamed: a crash never leaves half a file.
-        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
-        std::fs::write(&tmp, json).map_err(|e| Error::State(e.to_string()))?;
-        std::fs::rename(&tmp, dir.join(STATE_FILE)).map_err(|e| Error::State(e.to_string()))
+        write_whole(dir, STATE_FILE, &json).map_err(|e| Error::State(e.to_string()))?;
+        // The state is saved: without this copy only a damaged file is lost.
+        let _ = write_whole(dir, BACKUP_FILE, &json);
+        Ok(())
     }
+}
+
+/// Writes file `name` of `dir` whole, on disk before it replaces the one
+/// there: neither a crash nor a power cut leaves half a file.
+fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, dir.join(name))
 }
 
 impl Certified {

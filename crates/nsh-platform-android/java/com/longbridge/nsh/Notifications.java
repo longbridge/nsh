@@ -10,6 +10,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.net.Uri;
@@ -22,12 +25,14 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.function.Consumer;
 
 /**
  * {@code Notifications} of {@code nsh}: the system's notifications. They show in one channel; a press opens the app's
@@ -49,8 +54,11 @@ final class Notifications {
     private static final String EXTRA = "com.longbridge.nsh.NOTIFICATION";
     /** With {@link #EXTRA}, the id of the button pressed. */
     private static final String ACTION_EXTRA = "com.longbridge.nsh.NOTIFICATION_ACTION";
+    /** With {@link #EXTRA}, this installation's {@link #mark}, which only the intents of NSH's notifications carry. */
+    private static final String MARK_EXTRA = "com.longbridge.nsh.NOTIFICATION_MARK";
     private static final String PREFERENCES = "com.longbridge.nsh.notifications";
     private static final String ASKED = "asked";
+    private static final String MARK = "mark";
     /** The id of every notification, the app's id being its tag. */
     private static final int NOTIFICATION_ID = 1;
     /** The group of silent notifications, which has no summary to alert. */
@@ -64,6 +72,11 @@ final class Notifications {
     private static int badge;
     /** The permission requests waiting for the prompt showing: their mounters and ids. UI thread. */
     private static final List<Object[]> waiting = new ArrayList<>();
+    /**
+     * The request that shows each notification waiting for its icon, by its id: one shown again or closed since is not
+     * shown once its icon arrives. UI thread.
+     */
+    private static final Map<String, Object> iconWaits = new HashMap<>();
     /** The intents {@link #foreign} looked at, by identity, for as long as their activities keep them. UI thread. */
     private static final Set<Intent> foreignHandled = Collections.newSetFromMap(new WeakHashMap<>());
 
@@ -97,12 +110,27 @@ final class Notifications {
                 for (int i = 0; i < actions.length; i++) {
                     actions[i] = new String[] {(String) objects[b.getInt()], (String) objects[b.getInt()]};
                 }
-                boolean shown = show(context, id, title, body, silent, sound, actions);
-                mounter.eventMap(1, Native.NOTIFICATION, new String[] {"id", "shown"}, new Object[] {(double) request, shown});
+                String icon = (String) objects[b.getInt()];
+                boolean pixels = b.getInt() != 0;
+                if (icon.isEmpty()) {
+                    iconWaits.remove(id);
+                    answerShown(mounter, request, show(context, id, title, body, silent, sound, actions, null));
+                    return;
+                }
+                Object wait = new Object();
+                iconWaits.put(id, wait);
+                loadIcon(mounter, icon, pixels, bitmap -> {
+                    // Shown again or closed since: it counts as shown and replaced.
+                    boolean shown = !iconWaits.remove(id, wait)
+                            || show(context, id, title, body, silent, sound, actions, bitmap);
+                    answerShown(mounter, request, shown);
+                });
                 return;
             }
             case 2: {
-                manager(context).cancel((String) objects[b.getInt()], NOTIFICATION_ID);
+                String id = (String) objects[b.getInt()];
+                iconWaits.remove(id);
+                manager(context).cancel(id, NOTIFICATION_ID);
                 return;
             }
             case 3: {
@@ -117,6 +145,7 @@ final class Notifications {
                 return;
             }
             case 5: {
+                iconWaits.clear();
                 // NSH's own, those an earlier run left included; an embedding app's notifications stay.
                 NotificationManager manager = manager(context);
                 for (StatusBarNotification n : manager.getActiveNotifications()) {
@@ -140,11 +169,12 @@ final class Notifications {
     /**
      * Reports the press an activity's {@code intent} carries, if any: one of NSH's notifications to the app, one that
      * other code showed (an intent {@link ForeignIntents#isPress} takes for one) to the handler Rust code set
-     * ({@code notifications.rs}). UI thread.
+     * ({@code notifications.rs}). An intent that names a notification without this installation's {@link #mark} is no
+     * press: it opens the app and nothing more. UI thread.
      */
     static void handleIntent(Context context, Intent intent) {
         if (intent == null) return;
-        String id = intent.getStringExtra(EXTRA);
+        String id = stringExtra(intent, EXTRA);
         if (id == null) {
             foreign(intent);
             return;
@@ -153,11 +183,31 @@ final class Notifications {
         if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         // Once: an activity recreated with the same intent has not been pressed again.
         intent.removeExtra(EXTRA);
-        String action = intent.getStringExtra(ACTION_EXTRA);
+        String action = stringExtra(intent, ACTION_EXTRA);
         intent.removeExtra(ACTION_EXTRA);
+        String mark = stringExtra(intent, MARK_EXTRA);
+        intent.removeExtra(MARK_EXTRA);
+        if (mark == null || !mark.equals(preferences(context).getString(MARK, null))) {
+            Log.w(TAG, "the activity's intent names a notification, but NSH did not make it");
+            return;
+        }
         // The system removes a notification that was pressed itself (`setAutoCancel`), not one whose button was.
         if (action != null) manager(context).cancel(id, NOTIFICATION_ID);
         pressed(id, action);
+    }
+
+    /**
+     * The extra {@code name} of {@code intent}, null for none or one that cannot be read. The activity is exported, so
+     * any app makes its intents, and reading one extra may unpack them all: a class this process does not have throws,
+     * lists nested deep enough overflow the stack, and a length made up asks for more memory than there is.
+     */
+    private static String stringExtra(Intent intent, String name) {
+        try {
+            return intent.getStringExtra(name);
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            Log.w(TAG, "cannot read the extras of the activity's intent", e);
+            return null;
+        }
     }
 
     /**
@@ -167,56 +217,51 @@ final class Notifications {
      */
     private static void foreign(Intent intent) {
         if (!foreignHandled.add(intent)) return;
-        Bundle extras;
-        Set<String> keys;
+        String json;
         try {
-            extras = intent.getExtras();
-            keys = extras == null ? null : extras.keySet();
-        } catch (RuntimeException e) {
-            // A value of a class this process cannot load fails the whole bundle on older Android versions.
+            Bundle extras = intent.getExtras();
+            Set<String> keys = extras == null ? null : extras.keySet();
+            if (!ForeignIntents.isPress(intent.getAction(), intent.getFlags(), keys)) return;
+            json = ForeignIntents.json(extras, Notifications::plain);
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            // As in `stringExtra`: a value of a class this process cannot load fails the whole bundle on older Android
+            // versions.
             Log.w(TAG, "cannot read the extras of the activity's intent", e);
             return;
         }
-        if (!ForeignIntents.isPress(intent.getAction(), intent.getFlags(), keys)) return;
         String action = intent.getAction();
         String data = intent.getDataString();
-        nativeForeignPressed(ForeignIntents.json(plain(extras)), action == null ? "" : action, data == null ? "" : data);
+        nativeForeignPressed(json, action == null ? "" : action, data == null ? "" : data);
     }
 
     /**
-     * {@code extras} as plain Java values for {@link ForeignIntents#json}, without NSH's own: bundles as maps,
-     * parcelable arrays and lists as lists. A value that cannot be read is {@code null}.
+     * {@code value} for {@link ForeignIntents#json}: a bundle as a map of its values, without NSH's own, any other as it
+     * is. A value that cannot be read is {@code null}.
      */
     @SuppressWarnings("deprecation")
-    private static Map<String, Object> plain(Bundle extras) {
+    private static Object plain(Object value) {
+        if (!(value instanceof Bundle)) return value;
+        Bundle extras = (Bundle) value;
+        Set<String> keys;
+        try {
+            keys = extras.keySet();
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            Log.w(TAG, "cannot read a bundle in the extras of the activity's intent", e);
+            return null;
+        }
         Map<String, Object> map = new LinkedHashMap<>();
-        for (String key : extras.keySet()) {
+        for (String key : keys) {
             if (key == null || ForeignIntents.own(key)) continue;
-            Object value;
+            Object item;
             try {
-                value = extras.get(key);
-            } catch (RuntimeException e) {
+                item = extras.get(key);
+            } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
                 Log.w(TAG, "cannot read the extra " + key + " of the activity's intent", e);
-                value = null;
+                item = null;
             }
-            map.put(key, plainValue(value));
+            map.put(key, item);
         }
         return map;
-    }
-
-    private static Object plainValue(Object value) {
-        if (value instanceof Bundle) return plain((Bundle) value);
-        if (value instanceof Object[]) {
-            List<Object> list = new ArrayList<>();
-            for (Object item : (Object[]) value) list.add(plainValue(item));
-            return list;
-        }
-        if (value instanceof List) {
-            List<Object> list = new ArrayList<>();
-            for (Object item : (List<?>) value) list.add(plainValue(item));
-            return list;
-        }
-        return value;
     }
 
     /** The extras ({@code extras}, JSON), action and data URI ({@code ""} for none) of a press. UI thread. */
@@ -238,6 +283,43 @@ final class Notifications {
                 new Object[] {(double) request, permission(mounter.context)});
     }
 
+    private static void answerShown(Mounter mounter, int request, boolean shown) {
+        mounter.eventMap(1, Native.NOTIFICATION, new String[] {"id", "shown"}, new Object[] {(double) request, shown});
+    }
+
+    /**
+     * Loads the image {@code uri} at the size of a large icon for {@code done}, which gets null when it does not load
+     * and may run before this returns. UI thread.
+     */
+    private static void loadIcon(Mounter mounter, String uri, boolean pixels, Consumer<Bitmap> done) {
+        int side = mounter.context.getResources().getDimensionPixelSize(android.R.dimen.notification_large_icon_width);
+        Images.Image cached = mounter.images.request(uri, side, 0, 0, 0, pixels, (image, error) -> {
+            if (image == null) Log.w(TAG, "a notification shows without its icon " + uri + ": " + error);
+            done.accept(image == null ? null : bitmap(image, side));
+        });
+        if (cached != null) done.accept(bitmap(cached, side));
+    }
+
+    /**
+     * {@code image} as a bitmap at most {@code side} pixels long, an animation's first frame: the system takes a copy
+     * of its pixels through a transaction of limited size.
+     */
+    private static Bitmap bitmap(Images.Image image, int side) {
+        boolean still = image.content instanceof Bitmap;
+        Bitmap bitmap = still ? (Bitmap) image.content : null;
+        Drawable drawable = still ? null : (Drawable) image.content;
+        int width = still ? bitmap.getWidth() : drawable.getIntrinsicWidth();
+        int height = still ? bitmap.getHeight() : drawable.getIntrinsicHeight();
+        float scale = Math.min(1, side / (float) Math.max(1, Math.max(width, height)));
+        if (still && scale == 1) return bitmap;
+        int w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+        if (still) return Bitmap.createScaledBitmap(bitmap, w, h, true);
+        Bitmap frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        drawable.setBounds(0, 0, w, h);
+        drawable.draw(new Canvas(frame));
+        return frame;
+    }
+
     private static NotificationManager manager(Context context) {
         return (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
     }
@@ -256,9 +338,23 @@ final class Notifications {
         return context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
     }
 
+    /**
+     * The random value the intents of this installation's notifications carry, made with the first one. It is kept, so
+     * a notification that outlives the process still opens the app with its press.
+     */
+    private static String mark(Context context) {
+        SharedPreferences preferences = preferences(context);
+        String mark = preferences.getString(MARK, null);
+        if (mark == null) {
+            mark = UUID.randomUUID().toString();
+            preferences.edit().putString(MARK, mark).apply();
+        }
+        return mark;
+    }
+
     @SuppressWarnings("deprecation")
     private static boolean show(Context context, String id, String title, String body, boolean silent, String sound,
-            String[][] actions) {
+            String[][] actions, Bitmap largeIcon) {
         if (!permission(context).equals("granted")) return false;
         NotificationManager manager = manager(context);
         // The app's sound, a raw resource `nsh package` added; none found plays the default.
@@ -312,6 +408,7 @@ final class Notifications {
             // Without the style the text is cut after a line or two, also when the user expands the notification.
             builder.setContentText(body).setStyle(new Notification.BigTextStyle().bigText(body));
         }
+        if (largeIcon != null) builder.setLargeIcon(largeIcon);
         if (badge > 0) builder.setNumber(badge);
         PendingIntent press = pressIntent(context, id, null, id.hashCode());
         if (press != null) builder.setContentIntent(press);
@@ -341,6 +438,7 @@ final class Notifications {
         if (launch == null) return null;
         launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         launch.putExtra(EXTRA, id);
+        launch.putExtra(MARK_EXTRA, mark(context));
         if (action != null) launch.putExtra(ACTION_EXTRA, action);
         return PendingIntent.getActivity(context, code, launch,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);

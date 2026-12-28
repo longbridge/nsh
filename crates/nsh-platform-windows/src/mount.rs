@@ -109,10 +109,10 @@ pub(crate) struct Mounter {
     /// structure, or hover tracking and should schedule a coalesced hover and
     /// cursor repick at [`Self::end_batch`].
     content_changed: bool,
-    /// The views that lost the keyboard focus as this batch took them out of
-    /// the tree, and whether it put them in a parent again
+    /// The focused stops that lost the keyboard focus as this batch took their
+    /// view out of the tree, and whether it put them in a parent again
     /// ([`Self::report_moved_blurs`]).
-    unfocused: Vec<(NshView, bool)>,
+    unfocused: Vec<(crate::keyboard::FocusedStop, bool)>,
 }
 
 /// Items known never to alter text content, tree topology, or view geometry.
@@ -230,18 +230,18 @@ impl Mounter {
         self.unfocused.clear();
     }
 
-    /// The focused views the batch moved, taken out of the tree and put back
+    /// The focused stops the batch moved, taken out of the tree and put back
     /// in it, hear their blur. The core blurs a view left out of any window
     /// itself (one still in it only as its removal animates too), and a
     /// deleted one hears none.
     fn report_moved_blurs(&mut self, surface: &Surface) {
         let views = &self.views;
-        let moved = self.unfocused.extract_if(.., |(view, moved)| {
-            *moved && view.attached() && !crate::transition::animating_out(view)
+        let moved = self.unfocused.extract_if(.., |(stop, moved)| {
+            *moved && stop.view.attached() && !crate::transition::animating_out(&stop.view)
         });
-        for (view, _) in moved {
-            if views.get(view.id()).as_ref() == Some(&view) {
-                surface.event(view.id(), EventKind::Blur, EventPayload::None);
+        for (stop, _) in moved {
+            if views.get(stop.view.id()).as_ref() == Some(&stop.view) {
+                surface.event(stop.node(), EventKind::Blur, EventPayload::None);
             }
         }
     }
@@ -338,8 +338,8 @@ impl Mounter {
                     self.bars_moved = true;
                 }
                 self.content_changed = true;
-                for (view, moved) in &mut self.unfocused {
-                    *moved |= crate::input::holds(child, view);
+                for (stop, moved) in &mut self.unfocused {
+                    *moved |= crate::input::holds(child, &stop.view);
                 }
                 match child.kind() {
                     ViewKind::Modal => return crate::navigation::present(surface, child),
@@ -672,6 +672,13 @@ impl Mounter {
             MountItem::ViewProps { id, props } => {
                 let Some(view) = &self.get(*id) else { return };
                 let mut old = std::mem::replace(&mut view.state_mut().props, props.clone());
+                if old.selection_margins != props.selection_margins {
+                    self.mark_selection_dirty(surface);
+                    old.selection_margins = props.selection_margins;
+                    if old == *props {
+                        return;
+                    }
+                }
                 if old.selectable_view != props.selectable_view
                     || old.continues_text != props.continues_text
                     || old.selection_document != props.selection_document
@@ -679,6 +686,7 @@ impl Mounter {
                     self.mark_selection_dirty(surface);
                 }
                 crate::input::props_changed(surface, view);
+                crate::text_input::props_changed(surface, view, &old, props);
                 crate::access::props_changed(view);
 
                 // Moving a Select highlight changes the trigger's active descendant.

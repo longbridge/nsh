@@ -15,6 +15,10 @@ fn main() {
 fn main() {}
 
 #[cfg(target_os = "macos")]
+#[path = "support/window.rs"]
+mod test_window;
+
+#[cfg(target_os = "macos")]
 mod macos {
     use std::time::{Duration, Instant};
 
@@ -101,7 +105,7 @@ mod macos {
         );
         let view = app.view();
         window.setContentView(Some(&view));
-        window.orderFrontRegardless();
+        crate::test_window::show_background(&window);
         app.load(root.into());
         until("the first mount", || has(&view, "content"));
         // The batch that mounted it has ended: the background follows it.

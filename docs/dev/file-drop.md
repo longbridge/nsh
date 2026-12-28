@@ -26,6 +26,14 @@ the drag of another app in split screen or a freeform window, or the app's own
 selected text, which `TextView` drags when held. It reads only the text the drag
 carries (an item's text, or its HTML as text), never a content URI.
 
+On Android an app may read a dropped file from then on, so another app's drag, like the clipboard
+(`ClipboardReads.java`, `InputBox.pasted`), gives only that app's own content: `file:` paths and URIs of
+this app's own providers are left out (`ShareReceiver.foreign`), except for the image it copied with
+`Clipboard.writeImage` and in a drag that started in the same window with a local state
+(`DragEvent.getLocalState`, null for every other drag). A text input leaves them out of a paste and a drop
+too, where `TextView` inserts the text of any URI whose provider streams it (`ClipboardReads.textIfRefused`); what
+another app's provider or intent throws there ends the paste, not the app (`ClipEditText`).
+
 The web backend hands over contents instead of paths, and also delivers web
 links from `text/uri-list` when a drop carries no `Files`. A browser gives a
 page only each item's kind and MIME type while a drag hovers (names, contents
@@ -40,8 +48,26 @@ the read files in `files` or classified web links in `links` at the drop, and
   `FileDragEvent { uris, mime_types, links }` for the active drop destination
   (unit listeners still work); `on_file_drag_leave(listener)` receives a unit
   event.
+- `Interactive::on_file_drag_over(listener)` receives a `MouseEvent` (the
+  position in the destination and in its window, the modifier keys) as the
+  drag comes over the destination, moves in it, or a modifier key changes
+  while it rests there. It repeats no files: entry told them, and a drag can
+  carry thousands. The systems repeat a resting drag's updates (OLE's
+  `DragOver`, AppKit's `draggingUpdated:`, the DOM's `dragover`), so each
+  backend sends one only when `nsh_core::input::file_drag_moved` says it is
+  new, and nothing is read or converted for a destination that does not
+  listen. The engine merges them as mouse moves: the latest per frame, and
+  always before the event after it (`State::mouse_moves`). iOS, Android and
+  the GPUI backend do not raise it.
 - `Interactive::on_file_drop(listener)` receives
-  `FileDropEvent { uris, mime_types, page_position, files, links }`.
+  `FileDropEvent { uris, mime_types, page_position, files, links, modifiers }`.
+  `modifiers` are the keys held at the release: OLE's `grfKeyState` of
+  `Drop` (it has no bit for the Windows key, which is asked of the system)
+  and the DOM event's, and on AppKit and GTK, whose drops carry none, the
+  state as the drop arrives (GTK holds a drop back until its file list has
+  loaded, which it mostly has by then). A promised or converted file keeps the
+  keys of its release however long it takes. iOS, Android and the GPUI
+  backend report none. The operation told to the source stays a copy.
   `page_position` is where the files were let go, in the coordinates of a mouse
   event's `page_position` (the root view of the window, in points): a drop
   carries it as `EventPayload::FileDropAt` (or `FileContents` with a point);

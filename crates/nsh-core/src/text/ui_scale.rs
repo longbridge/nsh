@@ -201,6 +201,13 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
         }
     }
 
+    fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
+        match self.scaled() {
+            Some(s) => self.inner.measure_advance(prepared) / s,
+            None => self.inner.measure_advance(prepared),
+        }
+    }
+
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
         match self.scaled() {
             Some(s) => self
@@ -225,6 +232,10 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
 
     fn draws_colors_from_text(&self) -> bool {
         self.inner.draws_colors_from_text()
+    }
+
+    fn shapes_across_paint_spans(&self) -> bool {
+        self.inner.shapes_across_paint_spans()
     }
 
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {

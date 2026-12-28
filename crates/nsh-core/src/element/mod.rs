@@ -109,6 +109,7 @@ pub use nsh_macros::{
     native_components, native_module,
 };
 
+pub(crate) use self::audio::{Released as ReleasedSound, audio_player_with};
 // The core's parts of `nsh_base`'s navigation and dialogs.
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
@@ -175,8 +176,8 @@ pub use self::{
     engine_context::{EngineContext, EngineContextGuard, engine_context},
     env::Environment,
     events::{
-        CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
-        ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
+        CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, GpuViewErrorEvent,
+        HintReason, ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
         ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
         WebNavigation,
     },
