@@ -633,6 +633,9 @@ const KEYFRAMES = `
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
 .nsh-track { position: absolute; z-index: 5; }
 .nsh-track > .nsh-v { position: sticky; margin-right: auto; }
+/* The track of a cell held at the viewport's bottom or right ends at the cell's place: the cell rests at its end. */
+.nsh-track-bottom, .nsh-track-right { display: flex; justify-content: flex-end; align-items: flex-start; }
+.nsh-track-bottom { flex-direction: column; }
 /* A scroll view's border stays on its edges as the content scrolls. It is the only box there with a height in the
    flow, the viewport's, so it adds nothing to scroll. */
 .nsh-scroll > .nsh-border { position: sticky; box-sizing: border-box; width: 100%; height: 100%; }
@@ -9686,6 +9689,7 @@ class Player {
         cell._frameAnimation = null;
         const track = document.createElement("div");
         track.className = "nsh-track";
+        track._held = "";
         track._list = el;
         if (range[2]) {
           // A built-in bar pins to the viewport in both axes: outside the
@@ -9759,6 +9763,8 @@ class Player {
       track.remove();
     }
     if (cell.style.margin) cell.style.margin = "";
+    // In a right-to-left view it would win over the frame's `left`.
+    if (cell.style.right) cell.style.right = "";
     this.placeFrame(cell);
     this.readingChanged(cell.parentNode);
   }
@@ -9812,17 +9818,12 @@ class Player {
     const t = cell._track.style;
     const s = cell.style;
     const travel = range[1] - range[0];
+    const held = travel < 0 ? (horizontal ? " nsh-track-right" : " nsh-track-bottom") : "";
+    if (cell._track._held !== held) cell._track.className = "nsh-track" + (cell._track._held = held);
     if (travel < 0) {
       // `bottom` / `right`: the track reaches from the containing block's
       // start to the cell's normal place, and the cell is held at the
       // viewport's end less its inset while that place is past it.
-      const lead = -travel;
-      cell._trackLead ??= document.createElement("div");
-      if (cell._trackLead.parentNode !== cell._track) {
-        cell._track.insertBefore(cell._trackLead, cell);
-      }
-      cell._trackLead.style.width = `${horizontal ? lead : 0}px`;
-      cell._trackLead.style.height = `${horizontal ? 0 : lead}px`;
       t.left = `${horizontal ? f[0] + travel : f[0]}px`;
       t.top = `${horizontal ? f[1] : f[1] + travel}px`;
       t.width = `${horizontal ? size - travel : 0}px`;
@@ -9833,6 +9834,8 @@ class Player {
           ? list.clientWidth
           : list.clientHeight;
       const inset = `${range[0] - (at + origin) - size + viewport}px`;
+      // The auto margin of a cell in a track would take the room before it.
+      s.margin = horizontal ? "0" : "";
       s.left = "auto";
       s.top = "auto";
       s.right = horizontal ? inset : "auto";
@@ -9841,7 +9844,6 @@ class Player {
       s.height = `${f[3]}px`;
       return;
     }
-    cell._trackLead?.remove();
     const content = list._content?.[horizontal ? 0 : 1] ?? 0;
     const length = size + Math.max(0, page ? travel : Math.min(travel, content - at - size));
     // A mirrored list's cells travel to the left, from the track's right.

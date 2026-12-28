@@ -1357,8 +1357,8 @@ list isolates that z-index (`nsh-sticky`): as natively, a sticky cell never cove
 bar the content scrolls under. The next sticky cell's track starts where it pushes the cell out, the last one's ends
 with the content, and a cell no longer sticky goes back to its frame (a cell with the focus in it keeps it both ways:
 `placeFocused`, which also puts the offsets back where Chromium's `moveBefore` scrolled to the focus). A `bottom` / `right` sticky cell's track instead
-runs from its containing block's start to its place, led by a spacer to that place, and the cell sticks with
-`bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
+runs from its containing block's start to its place, the cell rests at its end (`nsh-track-bottom`, `nsh-track-right`)
+and sticks with `bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
 animation already running on the cell, so its content coordinates cannot override the sticky insets. The cells of a
 list in the scroll view's viewport (`viewport="parent"`) are in that list: their tracks go there, the list isolates
 their z-index, and their insets add where the list is in the scroll view's content (`trackOrigin`, the frames
