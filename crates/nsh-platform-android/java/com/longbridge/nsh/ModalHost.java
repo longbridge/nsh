@@ -45,6 +45,8 @@ final class ModalHost {
     private ValueAnimator backSettle;
     /** The panels the preview shows over, until it is reset. */
     private final java.util.ArrayList<BackPanel> backHeld = new java.util.ArrayList<>();
+    /** How many children the root had as `backHeld` was found ({@link #heldAll}). */
+    private int backChildren;
     /**
      * Ends the presentation or dismissal through the shader that runs (or
      * waits for its layout to start), or the entrance waiting for the
@@ -544,14 +546,30 @@ final class ModalHost {
         }
     }
 
-    /** `view` as the preview holds it, from its first follow on. */
-    private BackPanel held(View view) {
+    /** Whether `backHeld` is found, and the root still has the children it was found among. */
+    private boolean heldAll() {
+        if (backHeld.isEmpty() || root.getChildCount() != backChildren) return false;
         for (int i = 0; i < backHeld.size(); i++) {
-            if (backHeld.get(i).view == view) return backHeld.get(i);
+            if (backHeld.get(i).view.getParent() != root) return false;
         }
-        BackPanel panel = new BackPanel(view);
-        backHeld.add(panel);
-        return panel;
+        return true;
+    }
+
+    /**
+     * The panels the preview shows over: once found, they are not looked for
+     * at every step of the gesture, only as the root's children change.
+     */
+    private java.util.ArrayList<BackPanel> held() {
+        if (heldAll()) return backHeld;
+        backChildren = root.getChildCount();
+        java.util.List<View> panels = backPanels();
+        for (int i = backHeld.size() - 1; i >= 0; i--) {
+            View view = backHeld.get(i).view;
+            // One that is no panel any more, but still there, is to be given its own place back.
+            if (!panels.remove(view) && view.getParent() != root) backHeld.remove(i);
+        }
+        for (int i = 0; i < panels.size(); i++) backHeld.add(new BackPanel(panels.get(i)));
+        return backHeld;
     }
 
     /** Puts each panel where the preview's follow puts it, from its own place and about its bottom edge. */
@@ -561,14 +579,15 @@ final class ModalHost {
         float translationY = backPreview.translationY(density, fade);
         float scale = backPreview.scale(fade);
         float alpha = backPreview.alpha();
-        java.util.List<View> panels = backPanels();
+        java.util.ArrayList<BackPanel> panels = held();
         for (int i = 0; i < panels.size(); i++) {
-            View panel = panels.get(i);
-            if (panel.getWidth() > 0) {
-                panel.setPivotX(panel.getWidth() / 2f);
-                panel.setPivotY(panel.getHeight());
+            BackPanel panel = panels.get(i);
+            int width = panel.view.getWidth();
+            if (width > 0) {
+                panel.view.setPivotX(width / 2f);
+                panel.view.setPivotY(panel.view.getHeight());
             }
-            held(panel).follow(translationY, scale, alpha);
+            panel.follow(translationY, scale, alpha);
         }
     }
 
@@ -612,7 +631,7 @@ final class ModalHost {
      */
     private boolean backTakenOver() {
         if (backHeld.isEmpty()) return false;
-        if (backPanels().size() != backHeld.size()) return true;
+        if (!heldAll()) return true;
         for (int i = 0; i < backHeld.size(); i++) {
             BackPanel panel = backHeld.get(i);
             if (panel.translationY.takenOver(panel.view.getTranslationY())) return true;
