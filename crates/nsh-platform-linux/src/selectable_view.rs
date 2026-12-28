@@ -797,7 +797,8 @@ fn set_primary(surface: &Surface, area: &NshView) {
     if text.is_empty() {
         return;
     }
-    area.primary_clipboard().set_text(&text);
+    area.primary_clipboard()
+        .set_text(&crate::text::sanitize_nul(&text));
     let (key, reach) = (surface.key(), model.reach());
     surface.control(|c| {
         c.selection_texts(id, model, move |texts| {
@@ -813,7 +814,7 @@ fn set_primary(surface: &Surface, area: &NshView) {
                     && clipboard.is_local()
                     && let Some((text, _)) = a.model.copy_in(&texts)
                 {
-                    clipboard.set_text(&text);
+                    clipboard.set_text(&crate::text::sanitize_nul(&text));
                 }
             });
         });
@@ -861,7 +862,7 @@ fn copy(surface: &Rc<Surface>, id: NodeId) {
     match selected(surface, id) {
         // Bold, italic and links are kept in a rich text editor.
         Some((_, text, Some(html))) => crate::system::set_clipboard_html(&text, &html),
-        Some((area, text, None)) => area.clipboard().set_text(&text),
+        Some((area, text, None)) => area.clipboard().set_text(&crate::text::sanitize_nul(&text)),
         None => {}
     }
 }

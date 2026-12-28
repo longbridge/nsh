@@ -74,7 +74,8 @@ holding a JS function (`HostInput::callback`) asked once per drag with `Callback
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
 sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
-also steps the scroll view or list near whose edge the pointer is.
+also steps the scroll view or list near whose edge the pointer is. While a drag goes on, the core binds Escape in its
+window with every combination of modifiers, over the app's, the views' and the overlays' bindings.
 
 ## WebView downloads
 
@@ -242,12 +243,19 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   when no scroll view (nor a multiline field on Windows / GPUI, nor a hosted widget scrolling itself on Linux / macOS)
   is nearer or is the listener itself, and, when its `panActivation` names one axis (`PanActivation::axis`), the
   wheel goes along that axis or Ctrl is held (`input::wheel_along`); otherwise the scroll views around it take it. A listening scroll view, or a listener around one, only observes. One scroll
-  stays where it went, as a scroll view's does (`input::WheelLatch`, every backend's `wheel_event`): a view that took
-  it keeps the rest of it wherever the pointer goes, a trackpad gesture from its first move through the system's
-  momentum (macOS, GPUI), steps while they keep coming (`WHEEL_LATCH`; mouse notches along their axis, a touchpad's
-  whichever way they turn; Linux until the touchpad scroll stops); and a scroll a scroll view has started is not
-  taken over by a listener that comes under the pointer meanwhile, which only observes it. There is no
-  `preventDefault`: events reach JS after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
+  stays where it went, as a scroll view's does (`input::WheelLatch`, every backend's `wheel_event`): the view that
+  hears its first move, whether it takes the scroll or observes it, hears the rest of it whatever moves under the
+  pointer (rows of the list it scrolls), a trackpad gesture through the system's momentum (macOS, GPUI), steps while
+  they keep coming (`WHEEL_LATCH`; mouse notches along their axis, a touchpad's whichever way they turn; Linux until
+  the touchpad scroll stops). On macOS, Windows and Linux, and within a GPUI surface, a mouse notch at least 10 points
+  from the first starts a new scroll under the pointer. Call `WheelLatch::retarget` before routing the notch and
+  release the scroll view latch too. Smaller movements keep the target. Touchpad gestures including momentum and
+  precise steps keep it wherever the pointer goes, as do consecutive notches on the web. A scroll a scroll view has
+  started is not taken over by a listener that comes under the pointer meanwhile, which observes it only if no view
+  heard it before. Steps nothing scrolls by go to the listener under the pointer, one by one, until one takes them. A
+  view that leaves the tree hears no more of the scroll, though a removal animation still shows it
+  (`WheelLatch::removed`), and the next one found observes the rest. There is no `preventDefault`: events reach JS
+  after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
   `scroll_event`, macOS `scroll_event` (momentum included; a gesture going on still ends), Windows `input::wheel`
   (`WM_MOUSEWHEEL` notches as lines of 16 points), GPUI `events.rs` (GPUI's `ScrollDelta` unit), the web `nsh.js`
   `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height), Android `Mounter.wheel` (a mouse's `ACTION_SCROLL`
@@ -409,9 +417,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   platform reports the span's node `FOCUSED` (`set_states`, so `focus:` and `focus-within` follow) and `Focus` /
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
   headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
-  elements) and Android too (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link,
-  drawn in the highlight color as Android's own texts draw theirs); macOS, Windows, Linux and GPUI follow in a later
-  change, drawing their focus cue over the link's rects.
+  elements), Android (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link, drawn in
+  the highlight color as Android's own texts draw theirs) and Windows (`keyboard::focus_link`: `Keyboard` holds the
+  owning text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed
+  line rects, and UI Automation exposes the link's keyboard-focusable and focused state); macOS, Linux and GPUI follow
+  in a later change, drawing their focus cue over the link's rects.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
@@ -421,7 +431,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   root's (`dismiss_keyboard`) ends any editing. On macOS a web view has the focus while its page does
   (`native::focused_web`), so its `blur()` takes the keyboard back from the page, and its `focus()` makes the
   `WKWebView` the first responder (`input::focus_page`; `focusable={false}` keeps it out): one asked for before the
-  `WKWebView` is made waits for it, unless a later `focus()`, `blur()` or `dismiss_keyboard`, or the user, moves the focus first (`native::WaitingFocus`). Linux grabs the
+  `WKWebView` is made waits for it, unless a later `focus()`, `blur()` or `dismiss_keyboard`, or the user, moves the focus first (`native::WaitingFocus`). A page that takes the
+  keyboard by itself, as from a click, is a focus of its web view too, which `focus-within`, `onFocusIn` and `onFocusOut` around it hear: the
+  `WKWebView`s are of a subclass that reports it (`native::web_view_class`). Linux grabs the
   stop's widget (`key_focus::focus`), Android requests the native focus on a managed stop
   (`Mounter.focusManaged`, focusable in touch mode for that session), and keeps a request for a view not shown yet (a
   page in the batch that pushes it or under its transition shader, a dialog's content before its window shows) until

@@ -29,6 +29,7 @@ use std::{
 
 use nsh_core::{
     element::{Os, Style, measure_text},
+    platform::FontScaling,
     prelude::*,
     time::{Instant, now},
 };
@@ -564,12 +565,12 @@ fn font_family(family: Option<SharedString>) -> SharedString {
         .unwrap_or_else(|| "monospace".into())
 }
 
-/// How much the core grows the terminal's font sizes: the user's text size
-/// (`fontScale`), 1 in a terminal (its Cells stay as they are).
-fn text_scale() -> f32 {
+/// How the core grows the terminal's font sizes: the user's text size
+/// (`fontScale`), not at all in a terminal (its Cells stay as they are).
+fn font_scaling() -> FontScaling {
     match crate::terminal::is_terminal() {
-        true => 1.0,
-        false => nsh_core::element::font_scale(),
+        true => FontScaling::NONE,
+        false => nsh_core::element::font_scaling(),
     }
 }
 
@@ -650,9 +651,12 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     }
 
     let family = move || font_family(props.font_family.get());
-    let font = computed(move || font_css(&family(), props.font_size.get() * text_scale()));
+    let font = computed(move || font_css(&family(), font_scaling().drawn(props.font_size.get())));
     let cell_width = computed(move || measure_text(&font.get(), "0000000000") / 10.0);
-    let lh = computed(move || crate::terminal::row_height(props.line_height.get() * text_scale()));
+    let lh = computed(move || {
+        let grown = font_scaling().multiplier(props.font_size.get());
+        crate::terminal::row_height(props.line_height.get() * grown)
+    });
 
     {
         let term = term.clone();

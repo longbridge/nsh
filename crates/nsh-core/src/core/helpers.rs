@@ -138,6 +138,28 @@ pub(super) fn scaled(mut style: ResolvedTextStyle, multiplier: f32) -> ResolvedT
     style
 }
 
+/// [`scaled`] for a text under a font curve: each span grows by the factor
+/// of its own size, the text's own font by `block`. A span's line height may
+/// be the text's, which grows with the text's font, not with a smaller one
+/// that grows more. Out of line: most text has no curve.
+#[cold]
+#[inline(never)]
+pub(super) fn scale_by_curve(
+    text: &mut AttributedText,
+    paragraph: &Paragraph,
+    scaling: &crate::platform::FontScaling,
+    block: f32,
+) {
+    if let Some(strut) = &mut text.paragraph_strut {
+        *strut = scaled(*strut, block);
+    }
+    for span in &mut text.spans {
+        let own = paragraph.font_multiplier(scaling, span.style.font_size);
+        span.style.font_size *= own;
+        span.style.line_height *= own.min(block);
+    }
+}
+
 pub(super) fn root_style(viewport: Size<Points>) -> taffy::Style {
     let mut style = taffy::Style {
         size: taffy::Size {

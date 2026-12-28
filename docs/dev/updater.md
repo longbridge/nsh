@@ -297,7 +297,9 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
 ## Limits
 
 - No revocation list reaches `updates/trust`: `TrustStore::update_revocations` is called for host apps (`NshTrust`) and
-  `nsh verify` only. An app stops trusting a key with a new app build that has other `packages.roots`.
+  `nsh verify` only. An app stops trusting a key with a new app build that has other `packages.roots`; builds accepted
+  under the old root then no longer count for rollback protection (`signed-packages.md`, "Verification"). A build that a
+  runtime up to 0.11 accepted has no recorded root and always counts.
 - iOS and Android Google Play (`.aab`) builds only check and report a link (`--link`): stores do not allow replacing
   the binary, and neither `.aab` bundles nor the embedded `nsh.aar` SDK declare `REQUEST_INSTALL_PACKAGES` or
   `UpdateApkProvider`. Direct Android `.apk` builds self-update via the system package installer; OTA packages of the

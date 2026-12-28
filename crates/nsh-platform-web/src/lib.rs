@@ -41,6 +41,8 @@ mod ffi;
 mod filesystem;
 mod gpu;
 mod net;
+#[cfg(target_os = "unknown")]
+mod random;
 mod shader;
 mod storage;
 #[cfg(test)]
@@ -2369,7 +2371,7 @@ fn key_of(code: u32) -> Option<Key> {
 /// key goes on). JS reports a firing binding with [`nsh_key_command`].
 ///
 /// `f64` keeps every `u32` binding ID positive in JS, including Rust
-/// shortcuts (`1 << 31` and up) and overlay Escape (`u32::MAX`), while
+/// shortcuts (`1 << 31` and up) and the core's Escape (up to `u32::MAX`), while
 /// leaving the negative sentinels distinct.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_key(key: u32, modifiers: u32, focus: u32, repeat: u32) -> f64 {

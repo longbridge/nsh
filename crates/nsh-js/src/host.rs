@@ -2236,46 +2236,84 @@ fn map_object<'js>(
 
 /// JSON as a JS value (owned), for natives.
 pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -> qjs::JSValue {
-    // SAFETY: a context reference; the value's ownership moves out.
-    let cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
-    match json_value(&cx, json) {
-        // A value of our own; the wrapper (and its context reference) go.
-        Ok(v) => unsafe { qjs::JS_DupValue(raw, v.as_raw()) },
-        Err(_) => qjs::JS_UNDEFINED,
+    let value = json_root(raw, json);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(value) } {
+        qjs::JS_UNDEFINED
+    } else {
+        value
     }
 }
 
 /// JSON (a native component's event data) as a JS value.
-fn json_value<'js>(cx: &Ctx<'js>, value: &nsh_core::JsonValue) -> rquickjs::Result<Value<'js>> {
+fn json_value<'js>(cx: &Ctx<'js>, json: &nsh_core::JsonValue) -> rquickjs::Result<Value<'js>> {
+    let raw = cx.as_raw().as_ptr();
+    let value = json_root(raw, json);
+    // SAFETY: a value of this context, whose ownership moves in.
+    unsafe {
+        if qjs::JS_IsException(value) {
+            Err(rquickjs::Error::Exception)
+        } else {
+            Ok(Value::from_raw(cx.clone(), value))
+        }
+    }
+}
+
+/// [`json_raw`] with the buffer its lists share, as QuickJS returns values:
+/// owned, or `JS_EXCEPTION`. In a `Result` the value could lie across a cache
+/// line, which made copies of small ones slower.
+fn json_root(cx: web::js::Ctx, json: &nsh_core::JsonValue) -> qjs::JSValue {
+    let mut buffer = web::js::ITEM_BUFFER;
+    let mut lists = web::js::Items::new(cx, &mut buffer);
+    let value = match json {
+        // Directly: an event's payload is one object, most often a small one.
+        nsh_core::JsonValue::Object(fields) => json_object(cx, fields, &mut lists),
+        json => json_raw(cx, json, &mut lists),
+    };
+    match value {
+        Ok(value) => value.take(),
+        Err(web::js::Throw) => qjs::JS_EXCEPTION,
+    }
+}
+
+/// JSON as `JSON.parse` makes it: every item and key is a property of its
+/// own. Assigned, `__proto__` would be the object's prototype, and a key or
+/// an index that a prototype has an accessor for would go to its setter.
+fn json_raw(
+    cx: web::js::Ctx,
+    json: &nsh_core::JsonValue,
+    lists: &mut web::js::Items,
+) -> web::js::R<web::js::V> {
     use nsh_core::JsonValue as J;
-    Ok(match value {
-        J::Null => Value::new_null(cx.clone()),
-        J::Bool(b) => Value::new_bool(cx.clone(), *b),
-        J::Number(n) => Value::new_float(cx.clone(), n.as_f64().unwrap_or(0.0)),
-        J::String(s) => rquickjs::String::from_str(cx.clone(), s)?.into_value(),
-        J::Array(items) => {
-            let array = rquickjs::Array::new(cx.clone())?;
-            for (i, item) in items.iter().enumerate() {
-                array.set(i, json_value(cx, item)?)?;
-            }
-            array.into_value()
-        }
-        J::Object(fields) => {
-            let object = rquickjs::Object::new(cx.clone())?;
-            for (key, item) in fields {
-                let item = json_value(cx, item)?;
-                if key == "__proto__" {
-                    // A property as `JSON.parse` makes it: assigned, it
-                    // would be the object's prototype.
-                    let own = rquickjs::object::Property::from(item);
-                    object.prop(key.as_str(), own.writable().enumerable().configurable())?;
-                } else {
-                    object.set(key.as_str(), item)?;
-                }
-            }
-            object.into_value()
-        }
+    use web::js::{self, V};
+    Ok(match json {
+        J::Null => V::null(),
+        J::Bool(b) => V::bool(*b),
+        J::Number(n) => V::num(n.as_f64().unwrap_or(0.0)),
+        J::String(s) => js::string(cx, s)?,
+        J::Array(items) => return lists.array_of(items, |lists, item| json_raw(cx, item, lists)),
+        J::Object(fields) => return json_object(cx, fields, lists),
     })
+}
+
+/// [`json_raw`] of an object. Not inlined: a level of lists would hold its
+/// stack too.
+#[inline(never)]
+fn json_object(
+    cx: web::js::Ctx,
+    fields: &serde_json::Map<String, nsh_core::JsonValue>,
+    lists: &mut web::js::Items,
+) -> web::js::R<web::js::V> {
+    let object = web::js::new_object(cx)?;
+    for (key, item) in fields {
+        let item = match item {
+            // Directly: two calls a level make deep objects slower.
+            nsh_core::JsonValue::Object(fields) => json_object(cx, fields, lists)?,
+            item => json_raw(cx, item, lists)?,
+        };
+        web::js::define(cx, object.raw(), key, item, true)?;
+    }
+    Ok(object)
 }
 
 /// A `Point` (`{ x, y }`).
@@ -4672,6 +4710,29 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// UTC's offset is written as another zone's at that offset is, and its
+    /// other names stay `UTC`.
+    #[test]
+    fn utcs_offset_is_written_as_an_offset() {
+        let host = host_with_zones(&["America/New_York"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const zone of ["UTC", "Etc/GMT", "+00:00"])
+                report(["shortOffset", "longOffset", "short", "long"]
+                    .map(style => time(zone, style).format(0)).join());
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "00:00 GMT,00:00 GMT,00:00 UTC,00:00 UTC",
+                "00:00 GMT,00:00 GMT,00:00 UTC,00:00 UTC",
+                "00:00 GMT,00:00 GMT,00:00 GMT,00:00 GMT",
+            ]
+        );
+    }
+
     /// `timeZoneName: "short"` writes what it did before long names.
     #[test]
     fn short_zone_names_are_unchanged() {
@@ -6189,6 +6250,158 @@ source.set(2);"#,
             seen,
             "focus:1:undefined|detent:large:undefined:__proto__,detent|size:size:width,height:320x48.5"
         );
+    }
+
+    /// JSON handed to the app has every key and item as its own property, as
+    /// `JSON.parse` makes it, whatever the prototypes have by those names.
+    #[test]
+    fn json_keys_and_items_are_own_properties_whatever_the_prototypes_have() {
+        let json = serde_json::json!({
+            "__proto__": 1,
+            "__defineGetter__": 2,
+            "constructor": 3,
+            "taken": 4,
+            "readOnly": 5,
+            "list": [{ "taken": 6 }, "b", 7.5],
+            "": null,
+        });
+        for harden in [false, true] {
+            let host = Host::with_options(HostOptions {
+                harden,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            // Hardened, the prototypes are frozen and refuse these.
+            host.eval_source(
+                r#"
+                "use strict";
+                globalThis.calls = 0;
+                const accessor = { get() { return "theirs"; }, set() { calls++; }, configurable: true };
+                Reflect.defineProperty(Object.prototype, "taken", accessor);
+                Reflect.defineProperty(Object.prototype, "readOnly", { value: 0, configurable: true });
+                Reflect.defineProperty(Array.prototype, 1, accessor);
+                "#,
+            )
+            .unwrap();
+            host.cx.with(|cx| {
+                let value = json_value(&cx, &json).unwrap();
+                assert_eq!(cx.eval::<i32, _>("calls").unwrap(), 0, "harden: {harden}");
+                cx.globals().set("value", value).unwrap();
+                cx.globals().set("text", json.to_string()).unwrap();
+                let out: String = cx
+                    .eval(
+                        r#"
+                        const own = (o) => Reflect.ownKeys(o).map((k) => {
+                            const d = Object.getOwnPropertyDescriptor(o, k);
+                            const v = typeof d.value === "object" && d.value ? own(d.value) : d.value;
+                            return [k, v, d.writable, d.enumerable, d.configurable];
+                        });
+                        const [made, parsed] = [own(value), own(JSON.parse(text))].map((v) => JSON.stringify(v));
+                        `${made === parsed} ${made.includes('["taken",6,true,true,true]')}`
+                        "#,
+                    )
+                    .unwrap();
+                assert_eq!(out, "true true", "harden: {harden}");
+            });
+        }
+    }
+
+    /// The same for a list too long to go through a buffer, by whatever its
+    /// prototypes are.
+    #[test]
+    fn a_long_json_list_has_its_own_items_whatever_the_prototypes_have() {
+        let numbers: Vec<_> = (0..10_000).collect();
+        let json = serde_json::json!(numbers);
+        for prototypes in [
+            "",
+            "Object.defineProperty(Array.prototype, 9000, accessor);",
+            "Object.defineProperty(Object.prototype, 9000, accessor);",
+            "Object.defineProperty(Object.prototype, 9000, { value: 0 });",
+            "Object.setPrototypeOf(Array.prototype, new Proxy({}, { set() { calls++; return true; } }));",
+            "Object.setPrototypeOf(Array.prototype, new String('text'));",
+            "Object.setPrototypeOf(Array.prototype, null);",
+        ] {
+            let host = Host::with_options(HostOptions {
+                harden: false,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            host.eval_source(&format!(
+                r#"
+                globalThis.calls = 0;
+                const accessor = {{ get() {{ return -1; }}, set() {{ calls++; }} }};
+                {prototypes}
+                "#
+            ))
+            .unwrap();
+            host.cx.with(|cx| {
+                let value = json_value(&cx, &json).unwrap();
+                cx.globals().set("value", value).unwrap();
+                let out: String = cx
+                    .eval(
+                        r#"
+                        let own = 0;
+                        for (let i = 0; i < value.length; i++) {
+                            const d = Object.getOwnPropertyDescriptor(value, i);
+                            if (d && d.value === i && d.writable && d.enumerable && d.configurable) own++;
+                        }
+                        `${value.length} ${own} ${calls}`
+                        "#,
+                    )
+                    .unwrap();
+                assert_eq!(out, "10000 10000 0", "{prototypes}");
+            });
+        }
+    }
+
+    /// Lists in lists, whose items wait in one buffer together: around as many
+    /// as it holds, and more than one holds.
+    #[test]
+    fn nested_json_lists_keep_their_items() {
+        let wide = |len: usize, depth: usize, last: bool| {
+            (0..depth).fold(serde_json::json!("end"), |inner, level| {
+                let mut items: Vec<_> = (1..len).map(|i| (level * 1000 + i).into()).collect();
+                items.insert(if last { items.len() } else { 0 }, inner);
+                items.into()
+            })
+        };
+        let host = Host::with_options(HostOptions {
+            harden: false,
+            ..HostOptions::default()
+        })
+        .unwrap();
+        host.cx.with(|cx| {
+            for (len, depth) in [
+                (1, 100),
+                (2, 100),
+                (9, 60),
+                (64, 3),
+                (65, 3),
+                (128, 3),
+                (511, 3),
+                (512, 3),
+                (513, 3),
+            ] {
+                for last in [false, true] {
+                    let json =
+                        serde_json::json!({ "a": wide(len, depth, last), "b": [[], [1], {}] });
+                    // Refuses an item assigned to an array that has none there.
+                    let refuse = "Object.defineProperty(Array.prototype, 3,
+                        { set() { throw Error('assigned'); }, configurable: true }); 0";
+                    cx.eval::<i32, _>(refuse).unwrap();
+                    let value = json_value(&cx, &json).unwrap();
+                    cx.globals().set("value", value).unwrap();
+                    let out: String = cx
+                        .eval("delete Array.prototype[3]; JSON.stringify(value)")
+                        .unwrap();
+                    assert_eq!(
+                        out,
+                        json.to_string(),
+                        "{len} items, {depth} deep, last: {last}"
+                    );
+                }
+            }
+        });
     }
 
     #[test]
