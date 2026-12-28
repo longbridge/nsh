@@ -422,6 +422,7 @@ impl EditorSession {
         let made = composed_transaction(&state, &edit)
             .and_then(|tr| state.apply_transaction(tr).ok())
             .filter(|(_, applied)| !applied.is_empty())
+            .map(|(made, applied)| (made.read_over(&state), applied))
             .unwrap_or_else(|| (state.clone(), Vec::new()));
         drop(applying);
         let read = made.0.clone();
@@ -496,6 +497,25 @@ impl EditorSession {
         });
     }
 
+    /// `state`, to follow the session's while what an input method composes
+    /// stays apart from it: read again, that text is in another document.
+    fn keep_composed(inner: &mut Inner, state: EditorState) -> EditorState {
+        let Some(composed) = &mut inner.composed else {
+            return state;
+        };
+        let read = composed.made.take().is_some_and(|(_, trs)| !trs.is_empty());
+        let known = inner.state.revision() + 1;
+        if (read || composed.told) && state.revision() <= known {
+            return state.with_revision(known + 1);
+        }
+        state
+    }
+
+    /// Whether the app commits transactions itself, maybe later.
+    pub(crate) fn has_dispatch_transaction(&self) -> bool {
+        self.lock().dispatch.is_some()
+    }
+
     /// Tells the app that the document as [`Self::state`] gives it changed,
     /// where no transaction did it: what an input method composes made an
     /// empty document not empty, or left it empty again. Its revision.
@@ -555,7 +575,8 @@ impl EditorSession {
             let Some(composed) = inner.composed.take_if(|composed| composed.made.is_some()) else {
                 continue;
             };
-            let Some((state, applied)) = composed.made.filter(|(_, trs)| !trs.is_empty()) else {
+            let made = composed.made.filter(|(_, trs)| !trs.is_empty());
+            let Some((state, applied)) = made.map(|(state, trs)| (state.kept(), trs)) else {
                 inner.settled = None;
                 if composed.told {
                     inner.state = inner.state.with_revision(inner.state.revision() + 2);
@@ -617,7 +638,13 @@ impl EditorSession {
     pub(crate) fn try_dispatch(&self, tr: Transaction) -> Result<bool, StateError> {
         let (custom, composed) = {
             let inner = self.lock();
-            (inner.dispatch.clone(), inner.composed.is_some())
+            // A transaction started before the text composed was read applies
+            // beside it.
+            let takes_in = inner.composed.as_ref().is_some_and(|composed| {
+                let read = |(made, _): &(EditorState, _)| made.fits(&tr);
+                composed.made.as_ref().is_some_and(read) || !inner.state.fits(&tr)
+            });
+            (inner.dispatch.clone(), takes_in)
         };
         if composed {
             self.settle();
@@ -638,6 +665,7 @@ impl EditorSession {
             }
             let mut inner = self.lock();
             if inner.state.ptr_eq(&old) {
+                let state = Self::keep_composed(&mut inner, state);
                 inner.state = state.clone();
                 break (old, state, applied);
             }
@@ -684,23 +712,36 @@ impl EditorSession {
             log::warn!("RichEditor: a new state was refused: {e}");
             return;
         }
-        let old = {
+        // Read, so that the view learns where the text composed was, for what
+        // the platform still reports of it.
+        if self.has_composed() && !state.is_beside_composed(self.settled_state().doc()) {
+            self.state();
+        }
+        let (old, state) = {
             let mut inner = self.lock();
-            // `state` was made from one that has the composed text, or is
-            // another document.
-            if let Some(composed) = inner.composed.take() {
+            let beside = state.is_beside_composed(inner.state.doc());
+            let mut state = state.kept();
+            if beside {
+                state = Self::keep_composed(&mut inner, state);
+            } else if let Some(composed) = inner.composed.take() {
+                // `state` was made from one that has the composed text, or is
+                // another document.
                 inner.settled = composed
                     .made
                     .filter(|(_, trs)| !trs.is_empty())
                     .map(|(made, _)| (made.doc().clone(), made.selection().head()));
             }
-            std::mem::replace(&mut inner.state, state.clone())
+            (std::mem::replace(&mut inner.state, state.clone()), state)
         };
         self.after_change(&old, &state, applied);
     }
 
     fn after_change(&self, old: &EditorState, state: &EditorState, applied: &[Transaction]) {
-        self.notify(state);
+        match self.has_composed() {
+            // Applied beside it: they hear the document as it reads.
+            true => self.notify(&self.state()),
+            false => self.notify(state),
+        }
         self.emit_all(change_events(old, state, applied));
         let focus = applied
             .iter()

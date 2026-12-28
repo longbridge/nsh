@@ -63,7 +63,8 @@ while composition is active and release it when it ends.
 The text being composed is part of the document when you read it, underlined until it is committed: `getText()`,
 `getJSON()` and `isEmpty` give what the user sees. `onChange` does not fire for every key of a composition. It fires
 when the text is committed, and when the first composed text fills an empty editor or its removal empties it again,
-so a Send button can follow `isEmpty`. Undo takes back a composition and its commit in one step. Input rules read the
+so a Send button can follow `isEmpty`. Undo takes back a composition and its commit in one step. A composition over
+selected text replaces it when it is committed; canceled, it leaves the selection as it was. Input rules read the
 text once the composition ends. An app that must not act on unfinished text, such as saving a draft, can check
 `editor.composing`.
 

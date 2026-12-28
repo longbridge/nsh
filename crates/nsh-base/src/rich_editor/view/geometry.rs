@@ -75,6 +75,20 @@ impl ComposedOver {
     }
 }
 
+/// Where an input method's text is composed, while the document does not
+/// have it yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ComposedAt {
+    /// The textblock it is drawn in, and where in it.
+    pub(crate) block: u64,
+    pub(crate) over: ComposedOver,
+    /// The range of the document it goes in for. That of `over`, but for a
+    /// selection: it is drawn at the selection's head then, which stays as it
+    /// is until the commit.
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+}
+
 /// A textblock's content as its text renders it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct InlineMap {
@@ -224,7 +238,7 @@ pub(crate) struct Geometry {
     pub(crate) shifts: Shifts,
     /// The textblock an input method composes in, while the document does
     /// not have that text yet.
-    pub(crate) composed: Option<(u64, ComposedOver)>,
+    pub(crate) composed: Option<ComposedAt>,
 }
 
 /// The shifts edits made to the positions after them, recorded in order
@@ -698,38 +712,35 @@ impl Geometry {
     ///
     /// [`EditorSession::state`]: super::session::EditorSession::state
     pub(crate) fn settled_pos(&self, pos: usize) -> usize {
-        self.composed_at().map_or(pos, |(_, start, c)| {
-            pos.checked_sub(start).map_or(pos, |d| start + c.settled(d))
-        })
+        match self.composed {
+            Some(c) if pos > c.from => c.to + pos.saturating_sub(c.from + c.over.len),
+            _ => pos,
+        }
     }
 
     /// [`Self::settled_pos`]'s other way: the composed text's place is its
     /// end, where the caret is.
     pub(crate) fn read_pos(&self, pos: usize) -> usize {
-        self.composed_at().map_or(pos, |(_, start, c)| {
-            pos.checked_sub(start).map_or(pos, |d| start + c.drawn(d))
-        })
-    }
-
-    fn composed_at(&self) -> Option<(u64, usize, ComposedOver)> {
-        let (id, composed) = self.composed?;
-        Some((id, self.start(self.texts.get(&id)?), composed))
+        match self.composed {
+            Some(c) if pos >= c.to => pos - c.to + c.from + c.over.len,
+            Some(c) => pos.min(c.from),
+            None => pos,
+        }
     }
 
     /// [`Self::caret_rect`] at a position of the document with what an
     /// input method composes, which can be inside that.
     pub(crate) fn read_caret_rect(&self, pos: usize, affinity: Affinity) -> Option<Bounds<Points>> {
-        if let Some((id, start, c)) = self.composed_at()
-            && let Some(d) = pos.checked_sub(start)
-            && (c.from..=c.from + c.len).contains(&d)
-            && let Some((origin, geo)) = self.text_box(id)
+        if let Some(c) = self.composed
+            && (c.from..=c.from + c.over.len).contains(&pos)
+            && let Some((origin, geo)) = self.text_box(c.block)
             // Not drawn yet, its start is where the caret was.
             && geo.map.composed.is_some()
         {
             return Some(text_caret_rect(
                 origin,
                 geo,
-                geo.map.drawn_to_text(d),
+                geo.map.drawn_to_text(c.over.from + pos - c.from),
                 affinity,
             ));
         }

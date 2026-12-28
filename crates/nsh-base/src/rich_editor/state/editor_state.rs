@@ -87,6 +87,19 @@ struct Inner {
     revision: u64,
     scroll_to_selection: u64,
     table_map: TableMapCache,
+    composed: Composed,
+}
+
+/// What a state has of the text an input method composes, which the session
+/// keeps apart until the composition ends.
+#[derive(Clone, Default)]
+enum Composed {
+    #[default]
+    Nothing,
+    /// It was read with that text: this is the state without it.
+    Read(EditorState),
+    /// It was made from the state without that text, whose document this is.
+    Beside(Node),
 }
 
 /// An editor's state: its document, selection, stored marks and plugins'
@@ -151,6 +164,7 @@ impl EditorState {
             revision: 0,
             scroll_to_selection: 0,
             table_map: Arc::default(),
+            composed: Composed::Nothing,
         }));
         for (i, plugin) in config.plugins.iter().enumerate() {
             let value = plugin.init_state(&config, &state);
@@ -212,6 +226,35 @@ impl EditorState {
             revision,
             ..(*self.0).clone()
         }))
+    }
+
+    /// Marks the state as `settled` read with what an input method composes:
+    /// a transaction started from `settled` applies to it as well.
+    pub(crate) fn read_over(mut self, settled: &EditorState) -> Self {
+        Arc::make_mut(&mut self.0).composed = Composed::Read(settled.clone());
+        self
+    }
+
+    /// Whether the state was made from one with this document while an input
+    /// method composed text that document does not have.
+    pub(crate) fn is_beside_composed(&self, doc: &Node) -> bool {
+        matches!(&self.0.composed, Composed::Beside(made_from) if made_from.ptr_eq(doc))
+    }
+
+    /// The state for the session to keep: the text composed is no more
+    /// apart from it, or is the session's to keep apart.
+    pub(crate) fn kept(mut self) -> Self {
+        if !matches!(self.0.composed, Composed::Nothing) {
+            Arc::make_mut(&mut self.0).composed = Composed::Nothing;
+        }
+        self
+    }
+
+    /// Whether `tr` can apply to the state: it started from it, or from
+    /// another with the same document. The revision tells the common case
+    /// apart cheaply.
+    pub(crate) fn fits(&self, tr: &Transaction) -> bool {
+        tr.base_revision == self.0.revision || tr.before() == &self.0.doc
     }
 
     /// Grows each time an applied transaction asked to scroll the
@@ -283,6 +326,18 @@ impl EditorState {
         &self,
         root: Transaction,
     ) -> Result<(EditorState, Vec<Transaction>), StateError> {
+        if let Composed::Read(settled) = &self.0.composed
+            && !self.fits(&root)
+            && settled.fits(&root)
+        {
+            // Started before the text composed since was read (the app
+            // commits the last word later): it applies beside that text.
+            let (mut state, applied) = settled.apply_transaction(root)?;
+            let inner = Arc::make_mut(&mut state.0);
+            inner.revision = inner.revision.max(self.0.revision + 1);
+            inner.composed = Composed::Beside(settled.0.doc.clone());
+            return Ok((state, applied));
+        }
         if !self.filter_transaction(&root, None) {
             return Ok((self.clone(), Vec::new()));
         }
@@ -338,9 +393,7 @@ impl EditorState {
     }
 
     fn apply_inner(&self, tr: &Transaction) -> Result<EditorState, StateError> {
-        // The revision tells the common case apart cheaply; a transaction
-        // of another state with the same document is accepted too.
-        if tr.base_revision != self.0.revision && tr.before() != &self.0.doc {
+        if !self.fits(tr) {
             return Err(StateError::MismatchedTransaction);
         }
         if tr.doc_changed() {
@@ -370,6 +423,10 @@ impl EditorState {
                 self.0.table_map.clone()
             } else {
                 Arc::default()
+            },
+            composed: match &self.0.composed {
+                Composed::Beside(doc) => Composed::Beside(doc.clone()),
+                _ => Composed::Nothing,
             },
         }));
         for (i, plugin) in self.0.plugins.iter().enumerate() {

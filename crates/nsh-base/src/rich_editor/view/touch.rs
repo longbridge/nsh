@@ -396,6 +396,21 @@ impl Rv {
         }
     }
 
+    /// An input method composes over the selection, which stays until the
+    /// commit: its handles are not shown and its menu closes, as when typed
+    /// text replaces it.
+    pub(crate) fn touch_composes(&self) {
+        let menu = {
+            let mut inner = self.touch.inner.borrow_mut();
+            inner.drag = None;
+            inner.sweep = None;
+            inner.menu
+        };
+        if matches!(menu, Menu::Selection(..)) {
+            self.close_edit_menu();
+        }
+    }
+
     /// A tap at `at` in the content box (`page` in the root view), `clicks`
     /// as the platform counted them.
     pub(crate) fn tap(
@@ -530,6 +545,7 @@ impl Rv {
         let Some(Hit::Text(pos, side)) = self.hit(at) else {
             return;
         };
+        let pos = self.geo.borrow().read_pos(pos);
         let state = self.session.state();
         let s = state.selection();
         if s.empty() && s.head() == pos {
@@ -1045,7 +1061,8 @@ pub(crate) fn handles(rv: Rv) -> impl IntoElement {
         move || {
             rv.sel_rev.get();
             rv.touch.rev.get();
-            rv.focused.get() && rv.touch_range().is_some()
+            // Composed over, it is about to be replaced.
+            rv.focused.get() && !rv.composing_text.get() && rv.touch_range().is_some()
         }
     };
     when(shown, move || {

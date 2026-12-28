@@ -325,15 +325,19 @@ view draws it over the document (`Rv::compose_over`: `ComposedOver`, in its bloc
 `settled_state()`, without it. The state takes it for good, as one transaction, when the composition ends or something
 else dispatches (`settle`). The transaction has the composition's id (`composition` meta, which the history groups with
 the commit). No one hears of a key, except that an empty document is not empty any more, or is again
-(`tell_composed`), which a Send button needs. A place the view cannot draw over (a selected range, a gap cursor) is
-edited at once (`compose_now`). The composed text is underlined, the caret is drawn after it, as a native text view draws it after its marked
+(`tell_composed`), which a Send button needs. A composition over a selection is drawn at
+the selection's head, and the selection stays until the commit, so a cancel leaves it; a selected block or a gap cursor
+has no place to draw it (`ComposedPlace::at`). A transaction
+started before the text composed was read applies beside it (`EditorState::read_over`): an app that commits a word a
+turn later (`dispatchTransaction`) finds the next one being composed. The composed text is underlined, the caret is drawn after it, as a native text view draws it after its marked
 text (on its line, also where the text after it wraps to the next), while the sink (where the candidates open) stays
 at its start. Platforms report it in three ways: in the input's text (UIKit, Android, a browser), with its place there
 but not always the text (AppKit's `start`), or apart from the text, which changes only with a commit (GTK, RichEdit,
 GPUI); `Composition::text` makes the sink's text with it for the last two. The third kind says where in its text a
 composition starts (`at`, which does not reach JS): the platform may compose in a text the sink held before
-(`Sink::emptied`), when the app was busy as the caret moved. Input rules run once it ends
-(`composed_rules`). An app's change of the text around the caret, or of the caret, ends it (`composition_moved`). `RichEditorEvent::CompositionChange(bool)` (Rust
+(`Sink::emptied`), when the app was busy as the caret moved. The plugins' `handle_text_input` (input rules)
+hears of it once it ends, before it goes in, as of typed text; when a change of the app's had taken some of it in,
+after that (`composed_rules`), and text a plugin takes comes out again. An app's change of the text around the caret, or of the caret, ends it (`composition_moved`). `RichEditorEvent::CompositionChange(bool)` (Rust
 `.on_composition_change`, JS `onCompositionChange({ composing })`) reports each view's start/end transitions,
 including cancellation, after its session flag and the document are updated. Updates within an
 active composition keep the same state and emit no further transition. Observers can retain

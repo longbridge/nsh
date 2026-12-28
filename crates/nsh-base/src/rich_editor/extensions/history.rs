@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::rich_editor::{
     commands::Dispatch,
+    model::{Fragment, Node},
     state::{
         ADD_TO_HISTORY, EditorState, EditorStateConfig, Plugin, PluginKey, PluginSpec, PluginState,
         SelectionBookmark, Transaction, TransactionOrigin,
@@ -513,7 +514,9 @@ fn apply_transaction(history: &HistoryState, old: &EditorState, tr: &Transaction
         history.undone = Branch::default();
         history.prev_ranges = prev_ranges;
         history.prev_time = tr.time;
-        if composition.is_some() {
+        // An event of its own since, a composition's next edit does not go
+        // into it.
+        if composition.is_some() || new_group {
             history.prev_composition = composition;
         }
         return history;
@@ -648,7 +651,7 @@ fn hist_transaction(
     redo: bool,
 ) -> Option<Transaction> {
     let (mut tr, mut next) = pop_transaction(history, state, redo)?;
-    while tr.doc() == state.doc() {
+    while leaves_document(&tr, state.doc()) {
         let Some(more) = pop_transaction(&next, state, redo) else {
             break;
         };
@@ -658,6 +661,53 @@ fn hist_transaction(
     tr.set_origin(TransactionOrigin::History);
     tr.set_meta(ADD_TO_HISTORY, Value::Bool(false));
     Some(tr)
+}
+
+/// Whether the steps of `tr`, made from `doc`, leave it as it was. Every undo
+/// asks: only the part of the document they replaced is compared.
+fn leaves_document(tr: &Transaction, doc: &Node) -> bool {
+    if tr.doc().content().size() != doc.content().size() {
+        return false;
+    }
+    let mut replaced: Option<(usize, usize)> = None;
+    for map in &tr.mapping.maps {
+        // Where the steps so far replaced something, after this one.
+        let before = replaced.map(|(from, to)| (map.map(from, -1), map.map(to, 1)));
+        let mut after = None;
+        map.for_each(|_, _, start, end| {
+            let (from, to) = after.or(before).unwrap_or((start, end));
+            after = Some((from.min(start), to.max(end)));
+        });
+        // A mark or an attribute: no composition's.
+        if after.is_none() {
+            return false;
+        }
+        replaced = after;
+    }
+    // None of its steps are left.
+    let Some((from, to)) = replaced else {
+        return true;
+    };
+    same_within(doc.content(), tr.doc().content(), from, to)
+}
+
+/// Whether `old` and `new` are the same, which they are outside of
+/// `from..to`.
+fn same_within(old: &Fragment, new: &Fragment, from: usize, to: usize) -> bool {
+    if old.size() != new.size() || old.child_count() != new.child_count() {
+        return false;
+    }
+    let first = new.find_index(from.saturating_sub(1), -1).0;
+    let last = new.find_index(to + 1, 1).0;
+    let (old_nodes, new_nodes) = (old.children(), new.children());
+    if last == first + 1 && !new_nodes[first].is_text() {
+        let (a, b) = (&old_nodes[first], &new_nodes[first]);
+        let start = new.offset_at(first) + 1;
+        let inner = |pos: usize| pos.saturating_sub(start);
+        return a.ptr_eq(b)
+            || a.same_markup(b) && same_within(a.content(), b.content(), inner(from), inner(to));
+    }
+    old_nodes[first..last] == new_nodes[first..last]
 }
 
 /// The transaction of one event, and the history after it.
@@ -885,5 +935,88 @@ mod tests {
         tr.set_meta("rebased", Value::from(2));
         // Neither step was rebased, so neither can be undone.
         assert_eq!(undo_depth(&apply(state, tr)), 0);
+    }
+
+    /// An event whose steps cancel out is skipped, wherever it is; one that
+    /// changes the document is not, though its size stays.
+    #[test]
+    fn undo_skips_only_an_event_that_left_the_document_as_it_was() {
+        let schema = starter::schema();
+        let paragraph = |text: &str| serde_json::json!({"type": "paragraph", "content": [{"type": "text", "text": text}]});
+        let items: Vec<_> = ["ab", "cd", "ef"]
+            .map(|text| serde_json::json!({"type": "listItem", "content": [paragraph(text)]}))
+            .into();
+        let doc = serde_json::json!({"type": "doc", "content": [
+            paragraph("one"), {"type": "bulletList", "content": items}, paragraph("two"),
+        ]});
+        let doc = schema.node_from_json(&doc).unwrap();
+        let config = EditorStateConfig::new(schema.clone())
+            .doc(doc)
+            .plugins(vec![history(HistoryOptions::default())]);
+        let start = EditorState::create(config).unwrap();
+        let bold = schema.mark_type("bold").unwrap().create(None).unwrap();
+        let text_at = |text: &str| {
+            let mut at = None;
+            start.doc().descendants(&mut |node, pos, _, _| {
+                if node.text() == Some(text) {
+                    at = Some(pos);
+                }
+                true
+            });
+            at.unwrap()
+        };
+        for text in ["one", "ab", "cd", "ef", "two"] {
+            let at = text_at(text);
+            let edit = |state: &EditorState, steps: &dyn Fn(&mut Transaction)| {
+                let mut tr = state.tr();
+                close_history(&mut tr);
+                steps(&mut tr);
+                apply(state, tr)
+            };
+            let typed = edit(&start, &|tr| {
+                tr.insert_text("x", Some(at), None);
+            });
+            let cancelled = edit(&typed, &|tr| {
+                tr.insert_text("ni", Some(at + 1), None);
+                tr.delete(at + 1, at + 3).unwrap();
+            });
+            assert_eq!(undo_depth(&cancelled), 2, "{text}");
+            assert!(run(&cancelled, undo).doc() == start.doc(), "{text}");
+            // The same size, other text; and marks alone.
+            let swapped = edit(&typed, &|tr| {
+                tr.insert_text("n", Some(at + 1), None);
+                tr.delete(at, at + 1).unwrap();
+            });
+            assert!(run(&swapped, undo).doc() == typed.doc(), "{text}");
+            let marked = edit(&typed, &|tr| {
+                tr.add_mark(at, at + 1, bold.clone()).unwrap();
+                tr.add_mark(at + 1, at + 2, bold.clone()).unwrap();
+            });
+            assert!(run(&marked, undo).doc() == typed.doc(), "{text}");
+            // A later step moves what an earlier one replaced.
+            let moved = edit(&typed, &|tr| {
+                tr.insert_text("ni", Some(at + 1), None);
+                tr.insert_text("yz", Some(1), None);
+                tr.delete(at + 3, at + 5).unwrap();
+                tr.delete(1, 3).unwrap();
+            });
+            assert!(run(&moved, undo).doc() == start.doc(), "{text}");
+        }
+    }
+
+    /// Nothing of the event is left to undo: the one before it is undone.
+    #[test]
+    fn undo_skips_an_event_whose_text_a_remote_edit_removed() {
+        let states = type_events(&state_with_depth(10), 2);
+        let state = states.last().unwrap();
+        assert_eq!(undo_depth(state), 2);
+        let end = state.doc().content().size() - 1;
+        let mut tr = state.tr();
+        tr.delete(end - 1, end).unwrap();
+        tr.set_add_to_history(false);
+        let removed = apply(state, tr);
+        assert_eq!(undo_depth(&removed), 2);
+        let undone = run(&removed, undo);
+        assert!(undone.doc() == states[0].doc());
     }
 }
