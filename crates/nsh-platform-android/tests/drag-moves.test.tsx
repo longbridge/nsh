@@ -15,6 +15,12 @@ test("a row that goes to its new place as its drag starts is dragged to the end"
   expect(app.texts()).toContain("order: bcda");
 });
 
+test("a drag that ends as its view goes to another parent says where it got to", async () => {
+  const app = await open("./DragMoves.tsx");
+  await app.drag("id:rehomed", { x: 0, y: 300 });
+  await app.waitFor("text:ended: where it was");
+});
+
 test("a field keeps the focus as its row changes places", async () => {
   const app = await open("./DragMoves.tsx");
   await app.type("id:field-a", "one");

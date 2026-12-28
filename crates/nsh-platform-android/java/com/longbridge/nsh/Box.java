@@ -906,18 +906,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     /**
-     * Moves {@code child}, one of this box's, before {@code before}, or to the end. It stays in the window: taken out
-     * and added again, it would lose the touch it is under (a card raised above the others as its drag starts), the
-     * focus and what a screen reader is on.
+     * Moves {@code child}, one of this box's, before {@code before}, or to the end, and keeps it in the window: taken
+     * out and added again, it would lose the touch it is under (a card raised above the others as its drag starts).
+     * The views after its new place go to the front one by one, as {@code attachViewToParent}, which takes a place,
+     * wakes the scroll bars of every view in this box.
      */
     void moveChild(View child, View before) {
-        int from = indexOfChild(child), to = before != null ? indexOfChild(before) : -1;
-        if (to < 0) to = getChildCount();
+        int count = getChildCount(), from = indexOfChild(child), to = before != null ? indexOfChild(before) : -1;
+        if (to < 0) to = count;
         if (from < to) to--;
         if (from == to) return;
-        detachViewFromParent(from);
-        attachViewToParent(child, to, child.getLayoutParams());
-        invalidate();
+        bringChildToFront(child);
+        for (int i = to; i < count - 1; i++) bringChildToFront(getChildAt(to));
         // As adding a view says to a screen reader, which reads the views in this order.
         android.view.accessibility.AccessibilityManager manager = mounter.host.accessibility();
         if (manager != null && manager.isEnabled()) {
@@ -2073,6 +2073,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      */
     boolean took(long downTime) {
         return tookDown == downTime;
+    }
+
+    /** As {@link #took}, of the touch that began at {@code downTime} or of a finger that joined it later. */
+    boolean tookSince(long downTime) {
+        return tookDown >= downTime;
     }
 
     private boolean dispatchTouch(MotionEvent e) {

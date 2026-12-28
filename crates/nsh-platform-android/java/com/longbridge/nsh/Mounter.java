@@ -365,8 +365,18 @@ final class Mounter {
         heldGlass.clear();
     }
 
+    /** When the touch that goes on began (uptime ms); later than any without one. */
+    private long touchedSince = Long.MAX_VALUE;
+
+    /** Whether a finger that is down went to {@code v} or into it. */
+    private boolean touched(View v) {
+        return v instanceof Box ? ((Box) v).tookSince(touchedSince)
+                : v instanceof ScrollBox && ((ScrollBox) v).tookSince(touchedSince);
+    }
+
     /** A finger went down at the screen point: a tap away from the selection will end it ({@link #touchUp}). */
-    void touchDown(float rawX, float rawY) {
+    void touchDown(float rawX, float rawY, long time) {
+        touchedSince = time;
         letGlassGo();
         tapEndsSelection = selectedArea != null && !selectedArea.selectionContains(rawX, rawY);
         tapX = rawX;
@@ -383,6 +393,7 @@ final class Mounter {
 
     /** The gesture ended ({@code tap}: lifted, not cancelled): a tap ends the selection. */
     void touchUp(boolean tap) {
+        touchedSince = Long.MAX_VALUE;
         letGlassGo();
         if (!tapEndsSelection) return;
         tapEndsSelection = false;
@@ -1375,7 +1386,8 @@ final class Mounter {
             Dynamic d = statics.get(childId);
             applyDynamic(child, d != null ? d : new Dynamic());
         }
-        if (child.getParent() == group && group instanceof Box) {
+        // Under a finger it stays in the window: removing it cancels the touch, and a drag with it.
+        if (child.getParent() == group && group instanceof Box && touched(child)) {
             ((Box) group).moveChild(child, beforeId >= 0 ? views.get(beforeId) : null);
             if (parent instanceof ScrollBox) markStickyDirty((ScrollBox) parent);
             return;
