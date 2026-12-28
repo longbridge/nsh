@@ -152,10 +152,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * Boxes that draw a backdrop in {@link Box#PIECES} pieces multiply by eight: with one, fewer are free.
      */
     private static final int WALKS_FREE = 17, WALKS_FREE_IN_PIECES = 5;
-    /** Whether any box had continuous corners, without which none draws in pieces: {@link #counts} looks no further. */
-    static boolean continuous;
-    /** Whether a box around it draws its children in pieces, at its last pre-draw. */
-    private boolean inPieces;
+    /** Whether a box around any of them draws its children in pieces ({@link #counts}). */
+    private static boolean inPieces;
+    /** That may have changed: one came or went, or a box's corners or clip did. Looking every time took 0.1 ms a frame. */
+    static boolean piecesStale = true;
     /**
      * How many backdrops preparing this one's node visits, itself included. The RenderThread walks
      * what a node refers to again for every reference (`RenderNode::prepareTreeImpl`), and lists the
@@ -220,6 +220,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     /** Stops recording (the view no longer blurs its backdrop). */
     void release() {
         attached.remove(this);
+        piecesStale = true;
         view.removeOnAttachStateChangeListener(this);
         view.getViewTreeObserver().removeOnPreDrawListener(this);
         node.discardDisplayList();
@@ -232,6 +233,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         v.getViewTreeObserver().addOnPreDrawListener(this);
         window = v.getRootView();
         if (!attached.contains(this)) attached.add(this);
+        piecesStale = true;
         stale = true;
     }
 
@@ -239,6 +241,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     public void onViewDetachedFromWindow(View v) {
         v.getViewTreeObserver().removeOnPreDrawListener(this);
         attached.remove(this);
+        piecesStale = true;
         window = null;
         chain = null;
         early = -1;
@@ -365,7 +368,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         int reach = (int) Math.ceil(blurPx) + 1;
         recorded.set(visible);
         recorded.inset(-reach, -reach);
-        boolean counts = counts(chain);
+        boolean counts = counts();
         if (counts) recordBehind(chain, from);
         recordings++;
         walks = visits = 1;
@@ -552,19 +555,20 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     }
 
     /** Whether so many backdrops may draw one another that their visits are counted ({@link #WALKS_FREE}). */
-    private boolean counts(java.util.List<View> chain) {
+    private static boolean counts() {
         int size = attached.size();
         if (size > WALKS_FREE) return true;
-        if (!continuous || size <= WALKS_FREE_IN_PIECES) return false;
-        inPieces = false;
-        for (int i = 0; i < chain.size() && !inPieces; i++) {
-            View v = chain.get(i);
-            inPieces = v instanceof Box && ((Box) v).drawsInPieces();
+        if (size <= WALKS_FREE_IN_PIECES) return false;
+        if (piecesStale) {
+            piecesStale = false;
+            inPieces = false;
+            for (int i = 0; i < size && !inPieces; i++) {
+                for (android.view.ViewParent p = attached.get(i).view.getParent(); p != null && !inPieces; p = p.getParent()) {
+                    inPieces = p instanceof Box && ((Box) p).clip && ((Box) p).decor.continuous;
+                }
+            }
         }
-        for (int i = 0; i < size; i++) {
-            if (attached.get(i).inPieces) return true;
-        }
-        return false;
+        return inPieces;
     }
 
     /** How many pixels of a box in the window this one covered when it was recorded. */
