@@ -278,7 +278,8 @@ impl RawKey {
 /// case: `None` when it types nothing or a control character.
 fn typed_text(keystroke: &gpui::Keystroke) -> Option<SharedString> {
     let text = keystroke.key_char.as_deref()?;
-    (!text.is_empty() && !text.chars().any(char::is_control)).then(|| SharedString::from(text.to_string()))
+    (!text.is_empty() && !text.chars().any(char::is_control))
+        .then(|| SharedString::from(text.to_string()))
 }
 
 /// Whether Control and Alt held off Apple platforms typed `text` from the
@@ -511,8 +512,14 @@ mod tests {
                 .map(|(text, m)| (text.to_string(), m.alt_graph))
         };
         assert_eq!(typed("a", Some("A"), shift()), Some(("A".into(), false)));
-        assert_eq!(typed("e", Some("é"), Default::default()), Some(("é".into(), false)));
-        assert_eq!(typed("f", Some("а"), Default::default()), Some(("а".into(), false)));
+        assert_eq!(
+            typed("e", Some("é"), Default::default()),
+            Some(("é".into(), false))
+        );
+        assert_eq!(
+            typed("f", Some("а"), Default::default()),
+            Some(("а".into(), false))
+        );
         // Keys that type nothing, or a control character.
         assert_eq!(typed("enter", None, Default::default()), None);
         assert_eq!(typed("tab", Some("\t"), Default::default()), None);

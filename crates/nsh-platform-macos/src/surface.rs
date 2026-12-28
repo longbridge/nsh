@@ -140,7 +140,7 @@ thread_local! {
 static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The surface with `key`, if it still exists.
-fn find(key: u64) -> Option<Rc<Surface>> {
+pub(crate) fn find(key: u64) -> Option<Rc<Surface>> {
     SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
 }
 
@@ -365,6 +365,8 @@ pub(crate) struct Surface {
     /// ([`crate::AppView::sticky_cell_walks`]).
     #[cfg(feature = "dev")]
     pub(crate) cell_walks: Cell<usize>,
+    /// The views whose scroll views' built-in bars are to be placed again.
+    pub(crate) moved_bars: RefCell<nsh_core::scroll::MovedBars>,
     /// The native animation graph.
     pub(crate) anim: RefCell<UiAnimation>,
     /// Stacks, screens and modals.
@@ -620,6 +622,7 @@ impl Surface {
             lent_views: RefCell::new(None),
             #[cfg(feature = "dev")]
             cell_walks: Cell::new(0),
+            moved_bars: RefCell::default(),
             anim: RefCell::new(UiAnimation::default()),
             nav: RefCell::default(),
             windows: RefCell::default(),
@@ -1297,6 +1300,7 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        crate::scroll::pin_moved_bars(self);
         self.anim.borrow().invalidate_visibility();
         if was_suppressed && self.anim_wants_frames() {
             self.anim.borrow_mut().mark_bound_dirty();
@@ -1320,13 +1324,13 @@ impl Surface {
 
     /// Writes the animated values to the views and reports finished
     /// animations.
-    pub(crate) fn write_animations(&self) {
+    pub(crate) fn write_animations(self: &Rc<Self>) {
         #[cfg(test)]
         self.animation_writes.set(self.animation_writes.get() + 1);
         self.values_written.set(true);
         let (finished, mut moved, repick) = {
             let mut anim = self.anim.borrow_mut();
-            anim.write(&self.mounter.borrow());
+            anim.write(&self.mounter.borrow(), &mut self.moved_bars.borrow_mut());
             let mut moved = Vec::new();
             anim.write_components(
                 |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
@@ -1343,6 +1347,7 @@ impl Surface {
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
+        crate::scroll::settle_bars(self);
         if repick {
             crate::input::content_moved(self, None);
         }

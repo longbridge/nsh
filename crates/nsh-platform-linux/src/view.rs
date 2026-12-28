@@ -498,14 +498,61 @@ impl ViewState {
     /// Its transform (static entries, overridden by animated ones) around
     /// its transform origin, or `None` when it has none.
     pub(crate) fn transform(&self) -> Option<gsk::Transform> {
-        let t = &self.style.transform;
-        let animated = self.anim.transform.iter().any(Option::is_some);
         let extra = self.live.as_ref().and_then(|l| l.extra());
+        self.transform_of(&self.style, self.frame.size, extra)
+    }
+
+    /// The frame it has once a running layout animation ends.
+    pub(crate) fn resting_frame(&self) -> Bounds<Points> {
+        let target = self.live.as_ref().and_then(|l| l.frame_target());
+        target.unwrap_or(self.frame)
+    }
+
+    /// Where it goes in `parent`, and its zoom there and its transform, once
+    /// what moves both ends: a transition, a layout animation, appearing, a
+    /// page or a modal on its way (their shift). A bound value counts as it
+    /// is now.
+    fn resting_place(&self, parent: &ViewState) -> ((f32, f32), f32, Option<gsk::Transform>) {
+        let f = self.resting_frame();
+        let shift = match self.kind {
+            ViewKind::Screen | ViewKind::Modal => (0.0, 0.0),
+            _ => self.shift,
+        };
+        let style = self.live.as_ref().and_then(|l| l.style_target());
+        let own = self.transform_of(style.unwrap_or(&self.style), f.size, None);
+        let (mut x, y) = (f.origin.x.0 + shift.0, f.origin.y.0 + shift.1);
+        let Some(s) = &parent.scroll else {
+            return ((x, y), 1.0, own);
+        };
+        let size = parent.resting_frame().size;
+        let o = s.origin();
+        if s.zooms() || s.zoom != 1.0 {
+            let room = s.centered(size);
+            let at = (x * s.zoom - o.x.0 + room.x.0, y * s.zoom - o.y.0 + room.y.0);
+            return (at, s.zoom, own);
+        }
+        x -= o.x.0;
+        if s.mirrored {
+            x = size.width.0 - x - f.size.width.0;
+        }
+        ((x, y - o.y.0), 1.0, own)
+    }
+
+    /// The transform `style` gives a view of `size`, its bound entries as
+    /// they are now, with `extra` added.
+    fn transform_of(
+        &self,
+        style: &ViewStyle,
+        size: Size<Points>,
+        extra: Option<nsh_core::transition::Extra>,
+    ) -> Option<gsk::Transform> {
+        let t = &style.transform;
+        let animated = self.anim.transform.iter().any(Option::is_some);
         if extra.is_none() && (t.ops().is_empty() || (!animated && t.is_identity())) {
             return None;
         }
-        let (w, h) = (self.frame.size.width.0, self.frame.size.height.0);
-        let o = self.style.transform_origin;
+        let (w, h) = (size.width.0, size.height.0);
+        let o = style.transform_origin;
         let at = |l: DefiniteLength, side: f32| {
             l.to_points(AbsoluteLength::Points(Points(side)), REM_SIZE)
                 .0
@@ -1610,24 +1657,47 @@ impl NshView {
     /// ([`ScrollState::thumb_within`]), so its bar stays in view. Its own
     /// bounds when nothing clips it.
     ///
-    /// Computed from live `ViewState` transforms (matching `size_allocate`)
-    /// so it reflects the current scroll offset before GTK runs allocation.
+    /// Counted with every view around it where it comes to rest
+    /// ([`ViewState::resting_place`]), so a bar placed while a page slides in
+    /// is in its place when that ends; from the current scroll offsets,
+    /// before GTK runs allocation.
     pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
-        let frame_size = self.state().frame.size;
+        let frame_size = self.state().resting_frame().size;
         let full = Bounds::new(Point::default(), frame_size);
         let (mut left, mut top) = (0.0f32, 0.0f32);
         let (mut right, mut bottom) = (frame_size.width.0, frame_size.height.0);
-        // Maps `self`'s coordinates into `view`'s.
-        let mut to_ancestor = gsk::Transform::new();
+        // Maps `self`'s coordinates into `view`'s: `at` alone while the views
+        // are only placed, `turned` from the first with a transform or zoom.
+        let mut at = (0.0f32, 0.0f32);
+        let mut turned: Option<gsk::Transform> = None;
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
-            let local = child_to_parent(&parent, &view);
-            to_ancestor = local.transform(Some(&to_ancestor));
+            let ((x, y), zoom, own) = view.state().resting_place(&parent.state());
+            if turned.is_none() && own.is_none() && zoom == 1.0 {
+                at = (at.0 + x, at.1 + y);
+            } else {
+                let inner = turned.take().unwrap_or_else(|| {
+                    gsk::Transform::new().translate(&graphene::Point::new(at.0, at.1))
+                });
+                let mut local = gsk::Transform::new().translate(&graphene::Point::new(x, y));
+                if zoom != 1.0 {
+                    local = local.scale(zoom, zoom);
+                }
+                if let Some(own) = own {
+                    local = local.transform(Some(&own));
+                }
+                turned = Some(local.transform(Some(&inner)));
+            }
             let clip = {
                 let p = parent.state();
-                p.clips().then_some(p.frame.size)
+                p.clips().then(|| p.resting_frame().size)
             };
-            if let Some(clip) = clip {
+            if let (Some(clip), None) = (clip, &turned) {
+                left = left.max(-at.0);
+                top = top.max(-at.1);
+                right = right.min(clip.width.0 - at.0);
+                bottom = bottom.min(clip.height.0 - at.1);
+            } else if let (Some(clip), Some(to_ancestor)) = (clip, &turned) {
                 let is_2d = matches!(
                     to_ancestor.category(),
                     gsk::TransformCategory::Identity
@@ -1736,55 +1806,6 @@ impl NshView {
     /// Calls `f` with the size GTK gives the view on every allocation.
     pub(crate) fn on_resize(&self, f: impl Fn(f32, f32) + 'static) {
         *self.imp().resized.borrow_mut() = Some(Box::new(f));
-    }
-}
-
-/// Live child-to-parent transform matching `size_allocate`, without
-/// depending on GTK having run allocation for the current scroll frame.
-fn child_to_parent(parent: &NshView, child: &NshView) -> gsk::Transform {
-    let ps = parent.state();
-    let zoom_place = ps.scroll.as_ref().and_then(|s| {
-        (s.zooms() || s.zoom != 1.0).then(|| {
-            let o = s.origin();
-            let room = s.centered(ps.frame.size);
-            (s.zoom, (o.x.0, o.y.0), (room.x.0, room.y.0))
-        })
-    });
-    let (sx, sy) = match &ps.scroll {
-        Some(s) if zoom_place.is_none() => {
-            let inset = s.behavior.content_inset.map(|v| v.0);
-            (s.x.0 - inset.left, s.y.0 - inset.top)
-        }
-        _ => (0.0, 0.0),
-    };
-    let mirror = (zoom_place.is_none() && ps.scroll.as_ref().is_some_and(|s| s.mirrored))
-        .then_some(ps.frame.size.width.0);
-    drop(ps);
-    let cs = child.state();
-    let f = cs.frame;
-    let (x, y, zoom) = match zoom_place {
-        Some((zoom, (ox, oy), (rx, ry))) => (
-            (f.origin.x.0 + cs.shift.0) * zoom - ox + rx,
-            (f.origin.y.0 + cs.shift.1) * zoom - oy + ry,
-            zoom,
-        ),
-        None => {
-            let mut x = f.origin.x.0 - sx + cs.shift.0;
-            if let Some(w) = mirror {
-                x = w - x - f.size.width.0;
-            }
-            (x, f.origin.y.0 - sy + cs.shift.1, 1.0)
-        }
-    };
-    let own = cs.transform();
-    drop(cs);
-    let mut t = gsk::Transform::new().translate(&graphene::Point::new(x, y));
-    if zoom != 1.0 {
-        t = t.scale(zoom, zoom);
-    }
-    match own {
-        Some(own) => t.transform(Some(&own)),
-        None => t,
     }
 }
 

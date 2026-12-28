@@ -2,14 +2,16 @@
 //! view's viewport: it does not ride the rubber band of a top or bottom
 //! overscroll, it is not pushed down or sideways by a leading
 //! `contentInset` — set at mount or changed while mounted — and it still
-//! takes real presses. Read from a real `AppView` in a window.
+//! takes real presses. A bar mounted while its page slides in, or whose view
+//! is moved by a view around it, ends on the edge of what is in sight. Read
+//! from a real `AppView` in a window.
 //!
 //! `NSH_SCROLLBAR_PINNING_CHECK_ONLY=1` runs this check alone. The
 //! display's frames run the bounce: the screen must be unlocked.
 
 use std::{
     rc::Rc,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -101,6 +103,64 @@ fn Inset() -> impl IntoElement {
             .w(px(80.0))
             .h(px(30.0))
             .on_press(move || deep.update(|d| *d = !*d))
+            .into_element(),
+    ])
+}
+
+/// How far [`Motion`] has got.
+static STEP: AtomicUsize = AtomicUsize::new(0);
+
+/// Scroll views as wide as the window in views that move: one mounts while
+/// its page slides in, a view around the second changes its place alone, and
+/// a bound value moves the third.
+#[component]
+fn Motion() -> impl IntoElement {
+    set_scrollbar_theme(Some(theme()));
+    let step = signal(0);
+    let bound = animated_value(200.0);
+    let started = signal(false);
+    set_interval(Duration::from_millis(5), move || {
+        let now = STEP.load(Ordering::SeqCst);
+        if step.get_untracked() != now {
+            step.set(now);
+        }
+        if now == 2 && !started.get_untracked() {
+            started.set(true);
+            bound.timing(0.0, 300.0, Easing::Linear);
+        }
+    });
+    let list = |id: &'static str| {
+        scroll()
+            .test_id(id)
+            .w(px(420.0))
+            .h(px(70.0))
+            .child(view().w_full().h(px(2000.0)))
+    };
+    view().size_full().overflow_hidden().children([
+        view()
+            .h(px(70.0))
+            .translate_x(move || px(if step.get() > 0 { 0.0 } else { 272.0 }))
+            .transition_transform()
+            .duration(600.0)
+            .ease_linear()
+            .child(when(move || step.get() > 1, move || list("slide")))
+            .into_element(),
+        view()
+            .h(px(70.0))
+            .child(
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .w(px(420.0))
+                    .h(px(70.0))
+                    .left(move || px(if step.get() > 1 { 0.0 } else { 200.0 }))
+                    .child(list("list")),
+            )
+            .into_element(),
+        view()
+            .h(px(70.0))
+            .bind_translate_x(&bound)
+            .child(list("bound"))
             .into_element(),
     ])
 }
@@ -475,10 +535,39 @@ fn check_inset() {
     window.close();
 }
 
+/// Once everything around them is still, the bars are on the right edge.
+fn check_motion() {
+    let (app, window, surface) = open(platform::Root::of::<Motion>, "NSH scrollbar motion");
+    let root = surface.view();
+    let at = |id: &str| {
+        let list = find(&root, id).unwrap_or_else(|| panic!("{id} did not mount"));
+        bar_at(&list, &find_label(&list, "Bar").unwrap()).x
+    };
+    // At rest off the window's edge, by a place and by a bound transform.
+    let off = [at("list"), at("bound")];
+    println!("motion: the bars start at {off:?}");
+    assert!(off.iter().all(|x| (x - 210.0).abs() <= 0.5), "{off:?}");
+    STEP.store(1, Ordering::SeqCst);
+    pump(&app, 200);
+    STEP.store(2, Ordering::SeqCst);
+    pump(&app, 100);
+    let sliding = at("slide");
+    pump(&app, 1200);
+    let ends = [at("slide"), at("list"), at("bound")];
+    println!("motion: on the way {sliding}, the bars end at {ends:?}");
+    assert!(
+        ends.iter().all(|x| (x - 410.0).abs() <= 0.5),
+        "a bar stayed where a motion around it was: {ends:?}"
+    );
+    surface.stop();
+    window.close();
+}
+
 pub(super) fn run() {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.finishLaunching();
     check_bounce();
     check_inset();
+    check_motion();
 }

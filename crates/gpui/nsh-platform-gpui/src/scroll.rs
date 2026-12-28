@@ -30,7 +30,8 @@ use nsh_core::{
     geometry::{Percentage, Radians, point},
     input::scroll_target,
     scroll::{
-        self as shared, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState, wheel_glide::Notches,
+        self as shared, INDICATOR_THICK, KeyMove, MovedBars, ScrollHost, ScrollState,
+        wheel_glide::Notches,
     },
 };
 use rustc_hash::FxHashSet;
@@ -219,7 +220,7 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
             return;
         }
         if s.sticky.iter().any(|c| c.pinned) {
-            let frame_size = state.frame.size;
+            let frame_size = state.resting_frame().size;
             let horizontal = s.horizontal;
             drop(state);
             shared::visible_bar_shift(frame_size, view.visible_bounds(), horizontal)
@@ -280,6 +281,77 @@ fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
             }
         }
     });
+}
+
+/// Whether scroll view `view` pins a built-in bar (a cell kept on the part
+/// of the view in sight, [`StickyCell::pinned`]).
+fn has_bar(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.sticky.iter().any(|c| c.pinned))
+}
+
+/// The batch moved views that hold scroll views ([`MovedBars`]): the bars
+/// under them go to the edge of what is in sight of their views now.
+pub(crate) fn pin_moved_bars(surface: &Surface) {
+    let moved = surface.moved_bars.borrow_mut().take();
+    pin_bars_under(surface, &moved);
+}
+
+/// A bound value moves a view around a scroll view: the bars are placed once
+/// it has stopped, not in each frame.
+pub(crate) fn settle_bars(surface: &Rc<Surface>) {
+    if surface.moved_bars.borrow_mut().starts_waiting() {
+        wait_for_bars(surface);
+    }
+}
+
+fn wait_for_bars(surface: &Rc<Surface>) {
+    let weak = Rc::downgrade(surface);
+    crate::rt::after_ms(MovedBars::SETTLE_MS, move || {
+        let Some(surface) = weak.upgrade() else {
+            return;
+        };
+        let moved = surface.moved_bars.borrow_mut().settled();
+        match moved {
+            Some(moved) => pin_bars_under(&surface, &moved),
+            None => wait_for_bars(&surface),
+        }
+    });
+}
+
+/// Pins the bars of the scroll views at and under `moved` again, each once.
+fn pin_bars_under(surface: &Surface, moved: &FxHashSet<NodeId>) {
+    if moved.is_empty() {
+        return;
+    }
+    let views: Vec<NshView> = {
+        let Ok(mounter) = surface.mounter.try_borrow() else {
+            return;
+        };
+        let views = moved.iter().filter_map(|id| mounter.views.get(*id));
+        views.collect()
+    };
+    for view in views {
+        // One around it that moved too brings it along.
+        let mut around = view.parent_view();
+        while let Some(v) = around.take_if(|v| !moved.contains(&v.id())) {
+            around = v.parent_view();
+        }
+        if around.is_some() {
+            continue;
+        }
+        let place = &mut |view: &NshView| {
+            if has_bar(view) {
+                pin_sticky(surface, view);
+            }
+        };
+        if view.state().scroll.is_some() {
+            place(&view);
+        }
+        visit_nested_scrolls(&view, place);
+    }
 }
 
 /// Pins again the sticky cells of the scroll views whose cells stick an
@@ -1408,5 +1480,104 @@ mod tests {
                 "gpui rows={rows} sticky={stickies} mount_ms={mount_ms:.3} append_{append_rows}_ms={append_ms:.3}"
             );
         }
+    }
+
+    /// A bar goes to the edge of what will be in sight of its scroll view: a
+    /// page on its way in does not leave it where the page was then, and a
+    /// view around it that only moves takes it along.
+    #[test]
+    fn a_built_in_bar_goes_where_its_view_comes_to_rest() {
+        use nsh_core::{
+            MountItem, ROOT_ID, StickyCell, Transform, TransformKind, ViewStyle,
+            style::{Transition, TransitionProps},
+        };
+
+        let surface = Surface::new(Default::default());
+        let batch = |items: &[MountItem]| {
+            for item in items {
+                surface.mounter.borrow_mut().apply(&surface, item);
+            }
+            surface.mounter.borrow_mut().end_batch(&surface);
+            pin_moved_bars(&surface);
+        };
+        let mount = |id, kind, parent| {
+            [
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]
+        };
+        let frame = |id, x: f32, height: f32| MountItem::Frame {
+            id,
+            frame: nsh_core::geometry::bounds(
+                nsh_core::geometry::point(Points(x), Points(0.0)),
+                nsh_core::geometry::size(Points(390.0), Points(height)),
+            ),
+        };
+        let at = |x: f32, duration: f32| {
+            let mut transform = Transform::IDENTITY;
+            let _ = transform.push(TransformKind::TranslateX, x);
+            MountItem::ViewStyle {
+                id: 4,
+                style: Box::new(ViewStyle {
+                    transform,
+                    transition: Some(Transition {
+                        properties: TransitionProps(TransitionProps::TRANSFORM),
+                        duration,
+                        delay: 0.0,
+                        easing: [0.0, 0.0, 1.0, 1.0],
+                        spring: None,
+                    }),
+                    ..ViewStyle::default()
+                }),
+            }
+        };
+        // Page 4 in view 2, which clips it.
+        let mut items = Vec::new();
+        items.extend(mount(2, ViewKind::View, ROOT_ID));
+        items.extend(mount(4, ViewKind::View, 2));
+        items.push(MountItem::ViewStyle {
+            id: 2,
+            style: Box::new(ViewStyle {
+                overflow_hidden: true,
+                ..ViewStyle::default()
+            }),
+        });
+        items.extend([frame(2, 0.0, 300.0), frame(4, 0.0, 300.0), at(272.0, 0.0)]);
+        batch(&items);
+        // It slides in, and mounts its list 6 with the bar 10 meanwhile.
+        batch(&[at(0.0, 200.0)]);
+        let mut bar = StickyCell::default();
+        bar.cell = 10;
+        bar.pinned = true;
+        let mut items = Vec::new();
+        items.extend(mount(6, ViewKind::Scroll, 4));
+        items.extend(mount(8, ViewKind::View, 6));
+        items.extend(mount(10, ViewKind::View, 6));
+        items.extend([
+            frame(6, 0.0, 300.0),
+            frame(8, 0.0, 1000.0),
+            frame(10, 0.0, 300.0),
+            MountItem::StickyCells {
+                id: 6,
+                cells: vec![bar],
+            },
+        ]);
+        batch(&items);
+        let shift = || surface.view(10).unwrap().state().shift;
+        assert_eq!(shift(), (0.0, 0.0), "placed on the way");
+        batch(&[at(0.0, 0.0)]);
+        assert_eq!(shift(), (0.0, 0.0));
+        // The page moves, no size changing.
+        batch(&[frame(4, 200.0, 300.0)]);
+        assert_eq!(shift(), (-200.0, 0.0), "moved by its frame");
+        batch(&[frame(4, 0.0, 300.0)]);
+        assert_eq!(shift(), (0.0, 0.0), "moved back");
+        // At rest a transform counts.
+        batch(&[at(100.0, 0.0)]);
+        assert_eq!(shift(), (-100.0, 0.0), "moved by its transform");
     }
 }

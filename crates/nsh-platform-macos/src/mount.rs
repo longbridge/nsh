@@ -198,6 +198,14 @@ impl Pace {
     }
 }
 
+/// The batch moves `view`: bars of scroll views in it are placed again once
+/// it is applied ([`crate::scroll::pin_moved_bars`]).
+fn bars_moved(surface: &Surface, view: &NshView) {
+    if view.scroll_count() > 0 {
+        surface.moved_bars.borrow_mut().moved(view.id());
+    }
+}
+
 impl Mounter {
     pub(crate) fn new(root: NshView) -> Self {
         let mut views = FxHashMap::default();
@@ -772,6 +780,7 @@ impl Mounter {
                     child.unparent();
                 }
                 child.insert_before(parent, before);
+                bars_moved(surface, child);
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
                     crate::navigation::stack_changed(surface, parent, Some(child));
@@ -890,6 +899,7 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
+                bars_moved(surface, view);
                 // Plain views go through `place_shown`, which needs no
                 // answer from anything they contain. Not a view never
                 // placed: left at its parent's origin, what it holds would
@@ -964,6 +974,13 @@ impl Mounter {
                 }
                 crate::input::style_changed(surface, view, old);
                 crate::transition::style_changed(surface, view, old);
+                if view.scroll_count() > 0
+                    && (old.overflow_hidden != style.overflow_hidden
+                        || old.transform != style.transform
+                        || old.transform_origin != style.transform_origin)
+                {
+                    bars_moved(surface, view);
+                }
                 view.moved();
                 crate::decor::style_changed(view, old);
                 // `backgroundClip: "text"` paints in the text's own picture.

@@ -66,7 +66,7 @@ use nsh_core::{
     geometry::{Bounds, point},
     input::scroll_target,
     scroll::{
-        EdgeFade, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
+        EdgeFade, MovedBars, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
         indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
         thumb_scroll, visible_bar_shift, visible_edges,
         wheel_glide::{Glide, Notches},
@@ -78,6 +78,8 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint};
 use objc2_quartz_core::{CAGradientLayer, CALayer, CATransform3D};
+
+use rustc_hash::FxHashSet;
 
 use crate::{
     input::later,
@@ -2642,7 +2644,7 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
             Rc::clone(&s.sticky),
             origin,
             s.horizontal,
-            state.frame.size,
+            state.resting_frame().size,
             layered,
             lifted,
         )
@@ -2695,6 +2697,78 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
                 }
             }
         }
+    }
+}
+
+/// Whether scroll view `view` pins a built-in bar (a cell kept on the part
+/// of the view in sight, [`StickyCell::pinned`]).
+fn has_bar(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.sticky.iter().any(|c| c.pinned) || (s.indicator && s.live.alpha > 0.0))
+}
+
+/// The batch moved views that hold scroll views ([`MovedBars`]): the bars
+/// under them go to the edge of what is in sight of their views now.
+pub(crate) fn pin_moved_bars(surface: &Surface) {
+    let moved = surface.moved_bars.borrow_mut().take();
+    pin_bars_under(surface, &moved);
+}
+
+/// A bound value moves a view around a scroll view: the bars are placed once
+/// it has stopped, not in each frame.
+pub(crate) fn settle_bars(surface: &Rc<Surface>) {
+    if surface.moved_bars.borrow_mut().starts_waiting() {
+        wait_for_bars(surface);
+    }
+}
+
+fn wait_for_bars(surface: &Rc<Surface>) {
+    let key = surface.key;
+    crate::surface::after(MovedBars::SETTLE_MS, move || {
+        let Some(surface) = crate::surface::find(key) else {
+            return;
+        };
+        let moved = surface.moved_bars.borrow_mut().settled();
+        match moved {
+            Some(moved) => pin_bars_under(&surface, &moved),
+            None => wait_for_bars(&surface),
+        }
+    });
+}
+
+/// Pins the bars of the scroll views at and under `moved` again, each once.
+fn pin_bars_under(surface: &Surface, moved: &FxHashSet<NodeId>) {
+    if moved.is_empty() {
+        return;
+    }
+    let views: Vec<NshView> = {
+        let Ok(mounter) = surface.mounter.try_borrow() else {
+            return;
+        };
+        let views = moved.iter().filter_map(|id| mounter.views.get(id).cloned());
+        views.collect()
+    };
+    for view in views {
+        // One around it that moved too brings it along.
+        let mut around = view.parent_view();
+        while let Some(v) = around.take_if(|v| !moved.contains(&v.id())) {
+            around = v.parent_view();
+        }
+        if around.is_some() {
+            continue;
+        }
+        let place = &mut |view: &NshView| {
+            if has_bar(view) {
+                pin_sticky(surface, view);
+                update_overlays(view);
+            }
+        };
+        if view.state().scroll.is_some() {
+            place(&view);
+        }
+        visit_nested_scrolls(&view, place);
     }
 }
 

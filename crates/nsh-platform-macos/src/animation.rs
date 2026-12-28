@@ -9,6 +9,7 @@ use nsh_core::{
     animation::{AnimValues, Animator},
     canvas::Damage,
     geometry::Point,
+    scroll::MovedBars,
 };
 
 use crate::mount::Mounter;
@@ -74,8 +75,9 @@ impl UiAnimation {
         std::mem::replace(&mut self.moved, false)
     }
 
-    /// Writes every dirty bound property's current value into its view.
-    pub(crate) fn write(&mut self, mounter: &Mounter) {
+    /// Writes every dirty bound property's current value into its view;
+    /// `bars` gets the views it moves that hold scroll views.
+    pub(crate) fn write(&mut self, mounter: &Mounter, bars: &mut MovedBars) {
         let mut any_moved = false;
         self.animator.write_dirty(
             |id| mounter.views.get(&id),
@@ -92,6 +94,9 @@ impl UiAnimation {
                         if matches!(update, Update::Move { .. }) {
                             any_moved = true;
                             view.moved();
+                            if view.scroll_count() > 0 {
+                                bars.bound_moved(view.id());
+                            }
                         } else {
                             view.restyle();
                         }

@@ -26,7 +26,7 @@ use std::{
 pub(crate) use nsh_core::scroll::ScrollState;
 use nsh_core::{
     Bounds, EventMask, NodeId, Points, TransformKind, ViewKind, ViewProps, ViewStyle,
-    animation::AnimValues,
+    animation::AnimValues, geometry::Size,
 };
 use rustc_hash::FxHashSet;
 
@@ -233,14 +233,51 @@ impl ViewState {
     /// Its transform (static entries, overridden by animated ones) around
     /// its transform origin, or `None` when it has none.
     pub(crate) fn transform(&self) -> Option<Mat4> {
-        let t = &self.style.transform;
-        let animated = self.anim.transform.iter().any(Option::is_some);
         let extra = self.live.as_ref().and_then(|l| l.extra());
+        self.transform_of(&self.style, self.frame.size, extra)
+    }
+
+    /// The frame it has once a running layout animation ends.
+    pub(crate) fn resting_frame(&self) -> nsh_core::Bounds<Points> {
+        let target = self.live.as_ref().and_then(|l| l.frame_target());
+        target.unwrap_or(self.frame)
+    }
+
+    /// Its shift at rest: a sticky cell's. A page's or a modal's is its way
+    /// in or out.
+    fn resting_shift(&self) -> (f32, f32) {
+        match self.kind {
+            ViewKind::Screen | ViewKind::Modal => (0.0, 0.0),
+            _ => self.shift,
+        }
+    }
+
+    /// Its transform once a transition, or its appearing, ends. A bound value
+    /// counts as it is now.
+    fn resting_transform(&self) -> Option<Mat4> {
+        let style = self.live.as_ref().and_then(|l| l.style_target());
+        self.transform_of(
+            style.unwrap_or(&self.style),
+            self.resting_frame().size,
+            None,
+        )
+    }
+
+    /// The transform `style` gives a view of `size`, its bound entries as
+    /// they are now, with `extra` added.
+    fn transform_of(
+        &self,
+        style: &ViewStyle,
+        size: Size<Points>,
+        extra: Option<nsh_core::transition::Extra>,
+    ) -> Option<Mat4> {
+        let t = &style.transform;
+        let animated = self.anim.transform.iter().any(Option::is_some);
         if extra.is_none() && (t.ops().is_empty() || (!animated && t.is_identity())) {
             return None;
         }
-        let (w, h) = (self.frame.size.width.0, self.frame.size.height.0);
-        let o = self.style.transform_origin;
+        let (w, h) = (size.width.0, size.height.0);
+        let o = style.transform_origin;
         let at = |l: nsh_core::geometry::DefiniteLength, side: f32| {
             l.to_points(
                 nsh_core::geometry::AbsoluteLength::Points(Points(side)),
@@ -323,6 +360,27 @@ impl ViewState {
             None => local,
         };
         self.scale_content(m)
+    }
+
+    /// [`ViewState::child_matrix`] once what moves the child or this view
+    /// ends: `Err` with the move of a child that is only placed.
+    fn resting_child(&self, child: &ViewState) -> Result<Mat4, (f32, f32)> {
+        let f = child.resting_frame();
+        let (mut x, y) = self.child_origin(f, child.resting_shift());
+        // `child_origin` counts from this view's right as it is now.
+        if self.scroll.as_ref().is_some_and(|s| s.mirrored) {
+            x += (self.resting_frame().size.width - self.frame.size.width).0;
+        }
+        let z = self.child_scale();
+        let own = child.resting_transform();
+        if z == 1.0 && own.is_none() {
+            return Err((x, y));
+        }
+        let local = Mat4::new().translate(x, y).scale(z, z);
+        Ok(match own {
+            Some(t) => Mat4::mul(&t, &local),
+            None => local,
+        })
     }
 
     /// `m`, a child's transform into its coordinates, then the scale a
@@ -706,33 +764,46 @@ impl NshView {
     /// taller or wider than the scroll view it is in draws its indicator
     /// ([`ScrollState::thumb_within`]), so its bar stays in view. Its own
     /// bounds when nothing clips it.
+    ///
+    /// Counted with every view around it where it comes to rest, so a bar
+    /// placed while a page slides in is in its place when that ends.
     pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
-        let size = self.state().frame.size;
+        let size = self.state().resting_frame().size;
         let full = Bounds::new(Default::default(), size);
         let (mut left, mut top) = (0.0f32, 0.0f32);
         let (mut right, mut bottom) = (size.width.0, size.height.0);
-        // This view's coordinates to `view`'s.
-        let mut m = Mat4::new();
+        // This view's coordinates to `view`'s: `at` alone while the views are
+        // only placed, `turned` from the first with a transform or zoom.
+        let mut at = (0.0f32, 0.0f32);
+        let mut turned: Option<Mat4> = None;
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
-            {
-                let local = parent.state().child_matrix(&view.state());
-                m = Mat4::mul(&m, &local);
+            let local = parent.state().resting_child(&view.state());
+            match (local, &mut turned) {
+                (Err((x, y)), None) => at = (at.0 + x, at.1 + y),
+                (Err((x, y)), Some(m)) => *m = Mat4::mul(m, &Mat4::new().translate(x, y)),
+                (Ok(local), m) => {
+                    let inner = m.take().unwrap_or(Mat4::new().translate(at.0, at.1));
+                    *m = Some(Mat4::mul(&inner, &local));
+                }
             }
             let clip = {
                 let p = parent.state();
-                p.clips()
-                    .then_some((p.frame.size.width.0, p.frame.size.height.0))
+                p.clips().then(|| p.resting_frame().size)
             };
-            if let Some((w, h)) = clip {
-                let mut min = (f32::MAX, f32::MAX);
-                let mut max = (f32::MIN, f32::MIN);
-                for (cx, cy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
-                    let Some((x, y)) = m.unproject(cx, cy) else {
-                        return full;
-                    };
-                    min = (min.0.min(x), min.1.min(y));
-                    max = (max.0.max(x), max.1.max(y));
+            if let Some(clip) = clip {
+                let (w, h) = (clip.width.0, clip.height.0);
+                let (mut min, mut max) = ((-at.0, -at.1), (w - at.0, h - at.1));
+                if let Some(m) = &turned {
+                    min = (f32::MAX, f32::MAX);
+                    max = (f32::MIN, f32::MIN);
+                    for (cx, cy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+                        let Some((x, y)) = m.unproject(cx, cy) else {
+                            return full;
+                        };
+                        min = (min.0.min(x), min.1.min(y));
+                        max = (max.0.max(x), max.1.max(y));
+                    }
                 }
                 left = left.max(min.0);
                 top = top.max(min.1);

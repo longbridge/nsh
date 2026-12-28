@@ -42,6 +42,8 @@ pub mod wheel_glide;
 
 use std::f32::consts::PI;
 
+use rustc_hash::FxHashSet;
+
 use crate::{
     Bounds, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
     StickyCell,
@@ -600,6 +602,57 @@ pub fn visible_bar_shift(
         point(Points(0.0), bottom - size.height)
     } else {
         point(right - size.width, Points(0.0))
+    }
+}
+
+/// The views around (or at) scroll views that moved: their built-in bars are
+/// placed again, once the batch is applied or the motion of a bound value has
+/// stopped. A backend adds only views that hold a scroll view, so a change
+/// anywhere else costs nothing.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct MovedBars {
+    batch: FxHashSet<NodeId>,
+    bound: FxHashSet<NodeId>,
+    /// A bound value moved one since the timer was last asked.
+    going: bool,
+    waiting: bool,
+}
+
+impl MovedBars {
+    /// How often it is asked whether bound values have stopped, ms.
+    pub const SETTLE_MS: u64 = 100;
+
+    /// The batch being applied moves view `id`.
+    pub fn moved(&mut self, id: NodeId) {
+        self.batch.insert(id);
+    }
+
+    /// The views the batch moved.
+    pub fn take(&mut self) -> FxHashSet<NodeId> {
+        std::mem::take(&mut self.batch)
+    }
+
+    /// A bound value, which every frame of a motion writes, moves view `id`.
+    pub fn bound_moved(&mut self, id: NodeId) {
+        self.bound.insert(id);
+        self.going = true;
+    }
+
+    /// Whether to start a timer of [`Self::SETTLE_MS`] that calls
+    /// [`Self::settled`]: bound values move views and none runs.
+    pub fn starts_waiting(&mut self) -> bool {
+        self.going && !std::mem::replace(&mut self.waiting, true)
+    }
+
+    /// The timer fired: the views bound values moved, which have stopped, or
+    /// `None` when one moved since and the timer starts again.
+    pub fn settled(&mut self) -> Option<FxHashSet<NodeId>> {
+        if std::mem::take(&mut self.going) {
+            return None;
+        }
+        self.waiting = false;
+        Some(std::mem::take(&mut self.bound))
     }
 }
 
@@ -3514,6 +3567,24 @@ mod tests {
         // Out of sight: no bar.
         let hidden = Bounds::new(pt(0.0, 2100.0), sz(300.0, 400.0));
         assert!(s.thumb_within(size, hidden).is_none());
+    }
+
+    #[test]
+    fn moved_bars_wait_for_bound_values_to_stop() {
+        let mut bars = MovedBars::default();
+        assert!(!bars.starts_waiting());
+        bars.moved(1);
+        bars.bound_moved(2);
+        assert!(bars.starts_waiting());
+        bars.bound_moved(2);
+        assert!(!bars.starts_waiting(), "one timer");
+        // A batch meanwhile places only what it moved.
+        assert_eq!(bars.take().into_iter().collect::<Vec<_>>(), [1]);
+        assert!(bars.settled().is_none(), "it moved since");
+        assert_eq!(bars.settled().unwrap().into_iter().collect::<Vec<_>>(), [2]);
+        assert!(!bars.starts_waiting());
+        bars.bound_moved(3);
+        assert!(bars.starts_waiting(), "a new motion");
     }
 
     #[test]

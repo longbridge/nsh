@@ -434,7 +434,13 @@ mod tests {
                     meta: modifiers.cmd,
                 },
             };
-            key_stroke(&surface, &event, editing, None, text.map(|t| (t, modifiers)))
+            key_stroke(
+                &surface,
+                &event,
+                editing,
+                None,
+                text.map(|t| (t, modifiers)),
+            )
         };
         // Shift+A types `A`; `é` has no virtual key code and still types.
         // (With no engine running nothing is dispatched: what the key

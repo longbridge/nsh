@@ -46,7 +46,7 @@ use nsh_core::{
     ViewStyle,
     animation::AnimValues,
     desktop::MenuRole,
-    geometry::{Point, point},
+    geometry::{Point, Size, point},
 };
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -436,15 +436,51 @@ impl ViewState {
     /// its transform origin, as a row-vector matrix about its top left
     /// corner (the layer's anchor), or `None` when it has none.
     pub(crate) fn transform(&self) -> Option<Matrix> {
-        let style = self.style();
+        let extra = self.live.as_ref().and_then(|l| l.extra());
+        self.transform_of(self.style(), self.frame.size, extra)
+    }
+
+    /// The frame it has once a running layout animation ends.
+    pub(crate) fn resting_frame(&self) -> nsh_core::Bounds<Points> {
+        let target = self.live.as_ref().and_then(|l| l.frame_target());
+        target.unwrap_or(self.frame)
+    }
+
+    /// Its shift at rest: a sticky cell's. A page's or a modal's is its way
+    /// in or out.
+    fn resting_shift(&self) -> (f32, f32) {
+        match self.kind {
+            ViewKind::Screen | ViewKind::Modal => (0.0, 0.0),
+            _ => self.shift,
+        }
+    }
+
+    /// Its transform once a transition, or its appearing, ends. A bound value
+    /// counts as it is now.
+    fn resting_transform(&self) -> Option<Matrix> {
+        let style = self.live.as_ref().and_then(|l| l.style_target());
+        self.transform_of(
+            style.unwrap_or(self.style()),
+            self.resting_frame().size,
+            None,
+        )
+    }
+
+    /// The transform `style` gives a view of `size`, its bound entries as
+    /// they are now, with `extra` added.
+    fn transform_of(
+        &self,
+        style: &ViewStyle,
+        size: Size<Points>,
+        extra: Option<nsh_core::transition::Extra>,
+    ) -> Option<Matrix> {
         let t = &style.transform;
         let anim = self.anim.as_deref();
         let animated = anim.is_some_and(|a| a.transform.iter().any(Option::is_some));
-        let extra = self.live.as_ref().and_then(|l| l.extra());
         if extra.is_none() && (t.ops().is_empty() || (!animated && t.is_identity())) {
             return None;
         }
-        let (w, h) = (self.frame.size.width.0, self.frame.size.height.0);
+        let (w, h) = (size.width.0, size.height.0);
         let mut m = t.matrix(|i| anim.and_then(|a| a.transform.get(i).copied().flatten()));
         if let Some(extra) = extra {
             m = crate::transition::apply_extra(extra, m, h);
@@ -5173,34 +5209,48 @@ impl NshView {
     /// the views clipping around it leave in sight: where a scroll view
     /// taller or wider than the scroll view it is in draws its indicator,
     /// so its bar stays in view. Its own bounds when nothing clips it.
+    ///
+    /// Counted with every view around it where it comes to rest, so a bar
+    /// placed while a page slides in is in its place when that ends.
     pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
-        let frame_size = self.state().frame.size;
-        let full = Bounds::new(Point::default(), frame_size);
+        let size = self.state().resting_frame().size;
+        let full = Bounds::new(Default::default(), size);
         let (mut left, mut top) = (0.0f32, 0.0f32);
-        let (mut right, mut bottom) = (frame_size.width.0, frame_size.height.0);
-        // Maps `self`'s coordinates to `view`'s.
-        let mut m = Matrix::IDENTITY;
+        let (mut right, mut bottom) = (size.width.0, size.height.0);
+        // This view's coordinates to `view`'s: `at` alone while the views are
+        // only placed, `turned` from the first with a transform or zoom.
+        let mut at = (0.0f32, 0.0f32);
+        let mut turned: Option<Matrix> = None;
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
-            m = m.mul(&child_to_parent(&parent, &view));
+            let local = resting_child(&parent, &view);
+            match (local, &mut turned) {
+                (Err((x, y)), None) => at = (at.0 + x, at.1 + y),
+                (Err((x, y)), Some(m)) => *m = m.mul(&translation(x.into(), y.into(), 0.0)),
+                (Ok(local), m) => {
+                    let inner = m
+                        .take()
+                        .unwrap_or(translation(at.0.into(), at.1.into(), 0.0));
+                    *m = Some(inner.mul(&local));
+                }
+            }
             let clip = {
                 let p = parent.state();
-                p.clips().then_some(p.frame.size)
+                p.clips().then(|| p.resting_frame().size)
             };
             if let Some(clip) = clip {
-                let mut min = (f32::MAX, f32::MAX);
-                let mut max = (f32::MIN, f32::MIN);
-                for (cx, cy) in [
-                    (0.0, 0.0),
-                    (clip.width.0, 0.0),
-                    (0.0, clip.height.0),
-                    (clip.width.0, clip.height.0),
-                ] {
-                    let Some((x, y)) = crate::input::unproject(&m, (cx, cy)) else {
-                        return full;
-                    };
-                    min = (min.0.min(x), min.1.min(y));
-                    max = (max.0.max(x), max.1.max(y));
+                let (w, h) = (clip.width.0, clip.height.0);
+                let (mut min, mut max) = ((-at.0, -at.1), (w - at.0, h - at.1));
+                if let Some(m) = &turned {
+                    min = (f32::MAX, f32::MAX);
+                    max = (f32::MIN, f32::MIN);
+                    for (cx, cy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+                        let Some((x, y)) = crate::input::unproject(m, (cx, cy)) else {
+                            return full;
+                        };
+                        min = (min.0.min(x), min.1.min(y));
+                        max = (max.0.max(x), max.1.max(y));
+                    }
                 }
                 left = left.max(min.0);
                 top = top.max(min.1);
@@ -6582,10 +6632,11 @@ impl NshView {
     }
 }
 
-/// Row-vector matrix mapping `child`'s coordinates into `parent`'s under
-/// live scroll offsets, zoom, sticky layer shifts and `child`'s transform.
-fn child_to_parent(parent: &NshView, child: &NshView) -> Matrix {
-    let origin = child.layer_origin();
+/// `child`'s coordinates to `parent`'s once what moves either ends: `Err`
+/// with the move of a child that is only placed. Placed as
+/// [`NshView::placed_rect`] and the scroll state say, not as the layers are:
+/// a batch may not have placed them yet.
+fn resting_child(parent: &NshView, child: &NshView) -> Result<Matrix, (f32, f32)> {
     let in_container = parent.container_view().is_some_and(|c| {
         child.is_leaf_layer() || unsafe { child.ns().superview() }.as_deref() == Some(&*c)
     });
@@ -6594,29 +6645,27 @@ fn child_to_parent(parent: &NshView, child: &NshView) -> Matrix {
     } else {
         ((0.0, 0.0), 1.0)
     };
-    let z = f64::from(z);
-    let place = Matrix([
-        z,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        z,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-        0.0,
-        (origin.x - f64::from(ox)) * z,
-        (origin.y - f64::from(oy)) * z,
-        0.0,
-        1.0,
-    ]);
-    match child.state().transform() {
+    let c = child.state();
+    let f = c.resting_frame();
+    let shift = c.resting_shift();
+    let mut x = f.origin.x.0 + shift.0;
+    {
+        let p = parent.state();
+        if p.scroll.as_ref().is_some_and(|s| s.mirrored) {
+            x = p.resting_frame().size.width.0 - x - f.size.width.0;
+        }
+    }
+    let (x, y) = ((x - ox) * z, (f.origin.y.0 + shift.1 - oy) * z);
+    let own = c.resting_transform();
+    if z == 1.0 && own.is_none() {
+        return Err((x, y));
+    }
+    let mut place = translation(x.into(), y.into(), 0.0);
+    (place.0[0], place.0[5]) = (z.into(), z.into());
+    Ok(match own {
         Some(t) => t.mul(&place),
         None => place,
-    }
+    })
 }
 
 /// The views as [`crate::sight`] reads them ([`NshView::shown`],

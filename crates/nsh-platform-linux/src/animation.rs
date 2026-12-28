@@ -4,7 +4,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use nsh_core::{Points, animation::Animator, geometry::Point};
+use nsh_core::{Points, animation::Animator, geometry::Point, scroll::MovedBars};
 
 use crate::mount::Mounter;
 
@@ -56,8 +56,9 @@ impl UiAnimation {
         );
     }
 
-    /// Writes every dirty bound property's current value into its view.
-    pub(crate) fn write(&mut self, mounter: &Mounter) {
+    /// Writes every dirty bound property's current value into its view;
+    /// `bars` gets the views it moves that hold scroll views.
+    pub(crate) fn write(&mut self, mounter: &Mounter, bars: &mut MovedBars) {
         self.0.write_dirty(
             |id| mounter.views.get(&id),
             |view, values, canvas| {
@@ -69,7 +70,12 @@ impl UiAnimation {
                     changed.then_some(moved)
                 };
                 match moved {
-                    Some(true) => view.moved(),
+                    Some(true) => {
+                        view.moved();
+                        if view.scroll_count() > 0 {
+                            bars.bound_moved(view.id());
+                        }
+                    }
                     Some(false) => view.changed(),
                     None => {}
                 }

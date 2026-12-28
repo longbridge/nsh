@@ -42,6 +42,14 @@ pub(crate) struct Mounter {
     dirty_sticky: FxHashSet<NodeId>,
 }
 
+/// The batch moves `view`: bars of scroll views in it are placed again once
+/// it is applied ([`crate::scroll::pin_moved_bars`]).
+fn bars_moved(surface: &Surface, view: &NshView) {
+    if view.scroll_count() > 0 {
+        surface.moved_bars.borrow_mut().moved(view.id());
+    }
+}
+
 impl Mounter {
     pub(crate) fn new(root: NshView) -> Self {
         let mut views = FxHashMap::default();
@@ -181,6 +189,7 @@ impl Mounter {
                         parent.moved();
                     }
                 }
+                bars_moved(surface, child);
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if !already_in_place {
                     if parent.kind() == ViewKind::Stack {
@@ -272,6 +281,7 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
+                bars_moved(surface, view);
                 if old.size.width.0 != frame.size.width.0
                     || old.size.height.0 != frame.size.height.0
                 {
@@ -310,6 +320,13 @@ impl Mounter {
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
                 crate::input::style_changed(view);
                 crate::transition::style_changed(surface, view, &old);
+                if view.scroll_count() > 0
+                    && (old.overflow_hidden != style.overflow_hidden
+                        || old.transform != style.transform
+                        || old.transform_origin != style.transform_origin)
+                {
+                    bars_moved(surface, view);
+                }
                 crate::access::style_changed(surface, view, &old);
                 crate::key_focus::changed(view);
                 view.sync_overflow();
