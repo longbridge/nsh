@@ -232,6 +232,9 @@ struct Node<H: Host> {
     shares_reads: bool,
     /// Stopped until it is read ([`park`]).
     parked: bool,
+    /// A cleanup was added to it or to something inside it, which may read
+    /// the values it owns: they go last ([`Graph::mark_cleans`]).
+    cleans: bool,
 }
 
 impl<H: Host> Node<H> {
@@ -261,29 +264,68 @@ impl<H: Host> Node<H> {
             orphaned: false,
             shares_reads: false,
             parked: false,
+            cleans: false,
         }
     }
 
-    /// Resets a freed slot in place while keeping its link lists' buffers so
-    /// steady-state reuse allocates nothing.
-    fn reset(&mut self, kind: Kind, generation: u32) {
+    /// Makes a freed slot a new node in place, field by field: what the slot
+    /// held went with [`Graph::free_slot`], so only what is left is written.
+    /// The link lists keep their buffers, so steady-state reuse allocates
+    /// nothing. Without `..`: a new field has to be reset here too.
+    #[inline]
+    fn reset(&mut self, new_kind: Kind, new_generation: u32) {
         debug_assert!(self.is_free(), "reusing a live slot");
-        debug_assert!(self.cleanups.is_empty(), "a freed slot kept cleanups");
-        let mut sources = std::mem::take(&mut self.sources);
-        let mut observers = std::mem::take(&mut self.observers);
-        let mut owned = std::mem::take(&mut self.owned);
-        let mut cleanups = std::mem::take(&mut self.cleanups);
-        reuse_list(&mut sources);
-        reuse_list(&mut observers);
-        reuse_list(&mut owned);
-        reuse_list(&mut cleanups);
-        *self = Self {
+        let Self {
+            kind,
+            generation,
+            state,
+            value: _,
+            func,
+            equals,
+            updated_at,
             sources,
             observers,
+            owner,
+            owner_generation,
+            copied_by,
+            prerequisite,
             owned,
             cleanups,
-            ..Self::new(kind, generation)
-        };
+            context,
+            handle,
+            lifecycle,
+            failed,
+            last_run,
+            orphaned,
+            shares_reads,
+            parked,
+            cleans,
+        } = self;
+        debug_assert!(cleanups.is_empty(), "a freed slot kept cleanups");
+        debug_assert!(
+            func.is_none() && context.is_none() && matches!(equals, Equals::Default),
+            "a freed slot kept what it held"
+        );
+        *kind = new_kind;
+        *generation = new_generation;
+        *state = DirtyState::Clean;
+        *updated_at = None;
+        reuse_list(sources);
+        reuse_list(observers);
+        *owner = NONE;
+        *owner_generation = 0;
+        *copied_by = NONE;
+        *prerequisite = None;
+        reuse_list(owned);
+        reuse_list(cleanups);
+        *handle = false;
+        *lifecycle = Lifecycle::Live;
+        *failed = false;
+        *last_run = 0;
+        *orphaned = false;
+        *shares_reads = false;
+        *parked = false;
+        *cleans = false;
     }
 
     #[inline]
@@ -935,7 +977,29 @@ impl<H: Host> Graph<H> {
             return Err(f);
         };
         n.cleanups.push(f);
+        if !n.cleans {
+            self.mark_cleans(self.owner);
+        }
         Ok(())
+    }
+
+    /// Notes on node `id` and on the owners around it, which go with it,
+    /// that a cleanup in there may read their values. An owner is marked for
+    /// as long as it lives, so one that is marked has marked those around it.
+    #[inline(never)]
+    fn mark_cleans(&mut self, mut id: u32) {
+        while let Some(n) = self.slot_mut(id) {
+            if n.cleans {
+                return;
+            }
+            n.cleans = true;
+            // Nothing owns a root: what disposes it is a cleanup, marked
+            // itself, or its companion ([`Graph::add_companion`]).
+            if n.kind == Kind::Root {
+                return;
+            }
+            id = n.owner;
+        }
     }
 
     /// Removes from owner `id` the first cleanup `matches` accepts, which
@@ -1209,6 +1273,11 @@ impl<H: Host> Graph<H> {
             return;
         }
         let entry = SlotRef::new(root, self.nodes[root as usize].generation);
+        // The root may get a cleanup later. It goes before what `owner` made,
+        // but not before the values around `owner`.
+        if self.nodes[owner as usize].kind != Kind::Root {
+            self.mark_cleans(owner);
+        }
         let list = self.companions.entry(owner).or_default();
         // Those that went on their own are dropped as the list grows.
         if list.len() == list.capacity() {
@@ -1716,12 +1785,13 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
         // `failed` separately tells direct reads to retry.
         let is_memo = graph.nodes[id as usize].kind == Kind::Memo;
         if is_memo {
-            let owned = std::mem::take(&mut graph.nodes[id as usize].owned);
-            for c in owned {
-                if g(h).is_live_slot(c) {
-                    dispose(h, c.id);
-                }
+            let n = &mut graph.nodes[id as usize];
+            let (owned, cleans) = (std::mem::take(&mut n.owned), n.cleans);
+            let kept = graph.kept.len();
+            for c in owned.into_iter().rev() {
+                dispose_owned(h, c, cleans);
             }
+            free_kept(h, kept);
         }
         let graph = g(h);
         if !graph.has_slot(slot) {
@@ -1961,10 +2031,10 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
 }
 
 /// Solid's `cleanNode`: unlinks the node's sources, disposes what it owns
-/// and runs its cleanups. Those still read the values it owns: signals (a
-/// host's that are owned, [`Graph::owned_signal`]) go after them, and a
-/// memo, disposed before them, keeps its last value until then, as one a
-/// handle names does.
+/// and runs its cleanups. Those, and the cleanups of what it owns, still read
+/// the values it owns: signals (a host's that are owned,
+/// [`Graph::owned_signal`]) go after them, and a memo, disposed before them,
+/// keeps its last value until then, as one a handle names does.
 #[inline]
 fn clean_node<H: Host>(h: H, id: u32) {
     let graph = g(h);
@@ -1987,75 +2057,83 @@ fn clean_owner<H: Host>(h: H, id: u32) {
     let graph = g(h);
     let n = &graph.nodes[id as usize];
     let slot = SlotRef::new(id, n.generation);
-    let cleans = !n.cleanups.is_empty();
     let kept = graph.kept.len();
     if !graph.companions.is_empty() {
         dispose_companions(h, id);
     }
     // What runs here may let the node go (a cleanup disposing its owner),
     // and its slot may hold another node by the next step: that node's
-    // children and cleanups are not this one's.
-    while let Some(child) = {
-        let graph = g(h);
-        graph
-            .has_slot(slot)
-            .then(|| graph.nodes[id as usize].owned.pop())
-            .flatten()
-    } {
-        let graph = g(h);
-        let Some(n) = graph.slot_mut(child.id) else {
-            continue;
-        };
-        if !n.is_live() || n.generation != child.generation {
-            continue;
+    // children and cleanups are not this one's. A child that is still to go
+    // may run again meanwhile and get its first cleanup, so `cleans` is read
+    // for each.
+    while let Some(n) = g(h)
+        .slot_mut(id)
+        .filter(|n| !n.is_free() && n.generation == slot.generation)
+    {
+        if let Some(child) = n.owned.pop() {
+            let cleans = n.cleans;
+            dispose_owned(h, child, cleans);
+        } else if let Some(f) = n.cleanups.pop() {
+            h.run_cleanup(f);
+        } else {
+            n.state = DirtyState::Clean;
+            break;
         }
-        match n.kind {
-            // Nothing to clean: a signal has no sources, children or
-            // cleanups.
-            Kind::Signal if !n.handle => {
-                if cleans {
-                    // Unlinked now, as a disposed memo is: what reads it
-                    // outside would run after the round, when it is gone.
-                    graph.unlink_observers(child.id);
-                    graph.kept.push(child);
-                } else {
-                    free_value(h, child.id);
-                }
-                continue;
-            }
-            // One whose last run failed may hold no value to keep.
-            Kind::Memo if cleans && !n.handle && !n.failed => {
-                n.handle = true;
+    }
+    free_kept(h, kept);
+}
+
+/// Disposes `child` for its owner. With `cleans`, cleanups that may read the
+/// owner's values run after this: a value stays in [`Graph::kept`] until
+/// [`free_kept`]. In line in both callers: a call for each value would cost a
+/// row's unmount more than the rest of what is done here.
+#[inline(always)]
+fn dispose_owned<H: Host>(h: H, child: SlotRef, cleans: bool) {
+    let graph = g(h);
+    let Some(n) = graph.slot_mut(child.id) else {
+        return;
+    };
+    if !n.is_live() || n.generation != child.generation {
+        return;
+    }
+    match n.kind {
+        // Nothing to clean: a signal has no sources, children or cleanups.
+        Kind::Signal if !n.handle => {
+            if cleans {
+                // Unlinked now, as a disposed memo is: what reads it outside
+                // would run after the round, when it is gone.
+                graph.unlink_observers(child.id);
                 graph.kept.push(child);
+            } else {
+                free_value(h, child.id);
             }
-            _ => {}
+            return;
         }
-        dispose(h, child.id);
+        // One whose last run failed may hold no value to keep.
+        Kind::Memo if cleans && !n.handle && !n.failed => {
+            n.handle = true;
+            graph.kept.push(child);
+        }
+        _ => {}
     }
-    while let Some(f) = {
-        let graph = g(h);
-        graph
-            .has_slot(slot)
-            .then(|| graph.nodes[id as usize].cleanups.pop())
-            .flatten()
-    } {
-        h.run_cleanup(f);
-    }
+    dispose(h, child.id);
+}
+
+/// Frees the values [`dispose_owned`] kept since [`Graph::kept`] held `from`.
+#[inline]
+fn free_kept<H: Host>(h: H, from: usize) {
     let mut graph = g(h);
-    if graph.kept.len() > kept {
-        for at in kept..graph.kept.len() {
-            let graph = g(h);
-            let value = graph.kept[at];
-            if graph.has_slot(value) {
-                free_value(h, value.id);
-            }
+    if graph.kept.len() <= from {
+        return;
+    }
+    for at in from..graph.kept.len() {
+        let value = graph.kept[at];
+        if graph.has_slot(value) {
+            free_value(h, value.id);
         }
         graph = g(h);
-        graph.kept.truncate(kept);
     }
-    if graph.has_slot(slot) {
-        graph.nodes[id as usize].state = DirtyState::Clean;
-    }
+    graph.kept.truncate(from);
 }
 
 /// Disposes the roots that go with owner `id`, the last added first. They go
@@ -2115,33 +2193,27 @@ pub fn dispose<H: Host>(h: H, id: u32) {
         graph.running = DISPOSED;
     }
     clean_node(h, id);
-    let (func, context, held) = {
-        let graph = g(h);
-        if !graph.has_slot(slot) {
-            return;
-        }
-        graph.unlink_observers(id);
-        let n = &mut graph.nodes[id as usize];
-        n.state = DirtyState::Clean;
-        n.orphaned = false;
-        if n.handle {
-            // Transition out of `Disposing` and drop the graph borrow before
-            // releasing `func`/`context`, whose finalizers may call
-            // `drop_handle(id)`.
-            n.lifecycle = Lifecycle::Disposed;
-            (n.func.take(), n.context.take(), None)
-        } else {
-            (None, None, Some(graph.release(id)))
-        }
-    };
-    if let Some(held) = held {
-        held.free(h);
-    } else {
-        if let Some(f) = func {
-            h.free_func(f);
-        }
-        drop(context);
+    let graph = g(h);
+    if !graph.has_slot(slot) {
+        return;
     }
+    graph.unlink_observers(id);
+    let n = &mut graph.nodes[id as usize];
+    if !n.handle {
+        graph.release(id).free(h);
+        return;
+    }
+    // Transition out of `Disposing` and drop the graph borrow before
+    // releasing `func`/`context`, whose finalizers may call
+    // `drop_handle(id)`.
+    n.state = DirtyState::Clean;
+    n.orphaned = false;
+    n.lifecycle = Lifecycle::Disposed;
+    let (func, context) = (n.func.take(), n.context.take());
+    if let Some(f) = func {
+        h.free_func(f);
+    }
+    drop(context);
 }
 
 /// Stops memo `id` if nothing follows it, and returns whether it did: for a
