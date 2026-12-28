@@ -224,6 +224,9 @@ pub(crate) struct ViewState {
     pub(crate) overflow: Option<Box<Bounds<Points>>>,
     /// Running layout / style transitions and keyframes.
     pub(crate) live: Option<Box<crate::transition::Live>>,
+    /// The number of what it leaves the tree with
+    /// ([`crate::transition::Removals`]); 0 when it does not leave.
+    pub(crate) leaves_with: std::cell::Cell<u32>,
     /// The layers decoration added ([`crate::decor`]), allocated on first use.
     pub(crate) decor: Option<Box<crate::decor::Decor>>,
     /// What accessibility last gave AppKit, allocated on first use.
@@ -260,6 +263,7 @@ impl ViewState {
             natives: None,
             overflow: None,
             live: None,
+            leaves_with: Default::default(),
             decor: None,
             access: None,
         }

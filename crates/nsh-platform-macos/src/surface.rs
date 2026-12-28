@@ -2871,6 +2871,64 @@ mod tests {
         }
     }
 
+    /// A view taken out of one that animates out, put back, and taken out of
+    /// another that does, goes with the other, not when the first ends.
+    #[test]
+    fn a_view_taken_out_twice_goes_with_the_second() {
+        let _guard = detached_views_lock();
+        let (surface, [panel, card, _]) = panel_to_remove();
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let create = vec![
+            MountItem::Create {
+                id: 20,
+                kind: ViewKind::View,
+            },
+            insert(nsh_core::ROOT_ID, 20),
+        ];
+        let fade = |ids: Vec<NodeId>, ms| {
+            let delete = Some(nsh_core::LayoutTransition::new(
+                nsh_core::LayoutCurve::Linear,
+                ms,
+            ));
+            let fade = LayoutAnimation {
+                delete,
+                ..Default::default()
+            };
+            let removes = ids.into_iter().map(|id| MountItem::Remove { id });
+            [MountItem::LayoutAnimation(fade)]
+                .into_iter()
+                .chain(removes)
+                .collect::<Vec<_>>()
+        };
+        surface.apply(&MountBatch { items: create });
+        surface.apply(&MountBatch {
+            items: fade(vec![11, 10], 100.0),
+        });
+        surface.frame(start + 0.01, 0.01, true);
+        surface.apply(&MountBatch {
+            items: vec![insert(20, 11)],
+        });
+        surface.apply(&MountBatch {
+            items: fade(vec![11, 20], 1000.0),
+        });
+        surface.frame(start + 0.03, 0.02, true);
+        assert!(panel.has_parent() && card.has_parent());
+        for n in 3..=20 {
+            surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+        }
+        assert!(!panel.has_parent());
+        assert!(card.has_parent(), "it went with the first");
+        surface.apply(&MountBatch {
+            items: vec![insert(nsh_core::ROOT_ID, 20)],
+        });
+        assert!(!card.has_parent(), "it stayed in the second");
+    }
+
     /// So it is when the view between the two moves out of the one that
     /// animates, and nothing is remembered once the outer view is deleted.
     #[test]
@@ -2929,6 +2987,93 @@ mod tests {
             items: [11, 10].map(|id| MountItem::Delete { id }).to_vec(),
         });
         assert!(card.has_parent() && dot.has_parent() && panel.has_parent());
+    }
+
+    /// Nor when the batch that moves the view starts the animation of that
+    /// view, or of the one around it, which has not run a frame yet.
+    #[test]
+    fn what_was_deleted_in_a_view_does_not_move_on_as_it_is_removed_again() {
+        let _guard = detached_views_lock();
+        for removed in [11, 12] {
+            let (surface, [_, _, dot]) = panel_to_remove();
+            let insert = |parent, child| MountItem::Insert {
+                parent,
+                child,
+                before: None,
+            };
+            let fade = || {
+                let delete = Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    100.0,
+                ));
+                MountItem::LayoutAnimation(LayoutAnimation {
+                    delete,
+                    ..Default::default()
+                })
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 13,
+                        kind: ViewKind::View,
+                    },
+                    insert(12, 13),
+                ],
+            });
+            let speck = surface.mounter.borrow().views[&13].clone();
+            surface.apply(&MountBatch {
+                items: vec![fade(), MountItem::Remove { id: 10 }],
+            });
+            let start = objc2_quartz_core::CACurrentMediaTime();
+            surface.frame(start + 0.01, 0.01, true);
+            surface.apply(&MountBatch {
+                items: vec![MountItem::Delete { id: 13 }],
+            });
+            assert!(speck.has_parent());
+            surface.apply(&MountBatch {
+                items: vec![
+                    fade(),
+                    MountItem::Remove { id: removed },
+                    insert(nsh_core::ROOT_ID, 12),
+                ],
+            });
+            assert!(dot.has_parent() && !speck.has_parent(), "{removed}");
+        }
+    }
+
+    /// Nor does what is deleted in a view that is out of the tree already, and
+    /// back in it by the end of the batch.
+    #[test]
+    fn what_is_deleted_in_a_view_being_moved_does_not_stay_in_it() {
+        let _guard = detached_views_lock();
+        let (surface, [_, card, dot]) = panel_to_remove();
+        let delete = Some(nsh_core::LayoutTransition::new(
+            nsh_core::LayoutCurve::Linear,
+            100.0,
+        ));
+        let fade = LayoutAnimation {
+            delete,
+            ..Default::default()
+        };
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::LayoutAnimation(fade),
+                MountItem::Remove { id: 10 },
+            ],
+        });
+        surface.frame(objc2_quartz_core::CACurrentMediaTime() + 0.01, 0.01, true);
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Remove { id: 11 },
+                MountItem::Delete { id: 12 },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 11,
+                    before: None,
+                },
+            ],
+        });
+        assert!(card.has_parent() && !dot.has_parent());
     }
 
     #[test]
