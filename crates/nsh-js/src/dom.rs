@@ -1829,17 +1829,20 @@ fn take_out(
     if dom(cx).dialogs.get() > 0 {
         keep_dismissals(cx, child);
     }
-    let pushed = dom(cx).push(
+    let mut result = dom(cx).push(
         cx,
         Op::Remove {
             parent: parent_id,
             child: child_id,
         },
     );
-    let released = crate::touch::on_removed(cx, child_id, pushed.is_ok(), terminated);
+    if crate::touch::following(cx) {
+        let released = crate::touch::on_removed(cx, child_id, result.is_ok(), terminated);
+        result = result.and(released);
+    }
     // Last: this may finalize the child.
     unsafe { qjs::JS_FreeValue(cx, owned) };
-    pushed.and(released)
+    result
 }
 
 // A native animation can outlive both the JS route and a QuickJS collection.
@@ -4576,25 +4579,44 @@ fn reconcile_shown(
         Vec::new()
     };
     let mut terminated = None;
-    let result = reconcile(cx, parent, &old, &new, marker, &mut terminated);
-    // The old nodes once it is done, the new ones when it failed.
-    let (kept, freed) = if result.is_ok() {
-        (new, old)
-    } else {
-        (old, new)
+    let result = match (old.as_slice(), new.as_slice()) {
+        // Most runs show their first nodes, or a lone text updated in place:
+        // nothing to compare.
+        ([], _) => new
+            .iter()
+            .try_for_each(|&node| insert_before(cx, parent, node, marker)),
+        (&[a], &[b]) if same(a, b) => Ok(()),
+        _ => reconcile(cx, parent, &old, &new, marker, &mut terminated),
     };
-    let unkept = if !sp.is_null() {
-        // SAFETY: live shown data; updated before the handler and the frees.
-        unsafe { (*sp).nodes = kept };
-        Vec::new()
-    } else {
-        kept
-    };
-    // Before the frees: a removed responder stays alive until it heard.
-    let result = crate::touch::terminate(cx, terminated, result);
-    free_values(cx, freed);
-    free_values(cx, unkept);
-    result
+    // The old nodes are freed after the reconcile: a node it removes stays
+    // alive until then, and until its handler ran.
+    match result {
+        Ok(()) => {
+            if !sp.is_null() {
+                // SAFETY: live shown data; updated before freeing `old`.
+                unsafe { (*sp).nodes = new };
+            } else {
+                free_values(cx, new);
+            }
+            if terminated.is_some() {
+                let result = crate::touch::terminate(cx, terminated, Ok(()));
+                free_values(cx, old);
+                return result;
+            }
+            free_values(cx, old);
+            Ok(())
+        }
+        Err(e) => {
+            if !sp.is_null() {
+                unsafe { (*sp).nodes = old };
+            } else {
+                free_values(cx, old);
+            }
+            let result = crate::touch::terminate(cx, terminated, Err(e));
+            free_values(cx, new);
+            result
+        }
+    }
 }
 
 /// Like [`reconcile_shown`], taking borrowed `new` nodes and skipping dup/free

@@ -540,10 +540,19 @@ pub(crate) struct Terminated {
     modifiers: Modifiers,
 }
 
-/// View `subtree` was removed: the fingers' paths leave it, and a responder in
-/// it is released. Its handler is not called here, in the middle of a change
-/// to the tree: `terminated` is set for [`terminate`]. Not for a removal that
-/// failed (`notify`).
+/// Whether a finger or a responder is followed: else a removed view means
+/// nothing here ([`on_removed`]).
+#[inline]
+pub(crate) fn following(cx: *mut JsContext) -> bool {
+    let t = touches(cx);
+    t.responder.get().is_some() || !t.paths.borrow().is_empty()
+}
+
+/// View `subtree` was removed while [`following`]: the fingers' paths leave
+/// it, and a responder in it is released. Its handler is not called here, in
+/// the middle of a change to the tree: `terminated` is set for [`terminate`].
+/// Not for a removal that failed (`notify`).
+#[cold]
 pub(crate) fn on_removed(
     cx: *mut JsContext,
     subtree: NodeId,
@@ -551,9 +560,6 @@ pub(crate) fn on_removed(
     terminated: &mut Option<Box<Terminated>>,
 ) -> Result<(), JsValue> {
     let t = touches(cx);
-    if t.responder.get().is_none() && t.paths.borrow().is_empty() {
-        return Ok(());
-    }
     let removed = |id| dom::is_ancestor_of(cx, subtree, id);
     for path in t.paths.borrow_mut().values_mut() {
         path.retain(|&id| !removed(id));
