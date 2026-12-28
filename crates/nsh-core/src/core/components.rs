@@ -1687,6 +1687,9 @@ pub(super) struct Components {
     /// The text size the app asked for (`Some(None)`: the user's again),
     /// for the engine ([`Core::apply_environment_requests`]).
     pub(super) font_scale_request: Option<Option<f32>>,
+    /// The app's new translations show its text in a language of the other
+    /// direction, for the engine ([`Core::apply_environment_requests`]).
+    direction_request: bool,
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
@@ -1898,6 +1901,7 @@ impl Default for Components {
             url_requests: Vec::new(),
             locale_request: None,
             font_scale_request: None,
+            direction_request: false,
             text_locale: None,
             shaping_locale: Environment::default().locale,
             asks_quit: false,
@@ -2256,16 +2260,9 @@ impl<M: TextEngine> Core<M> {
     pub fn set_translations(&mut self, translations: crate::i18n::Translations) {
         let _entered = self.components.runtime.enter();
         let stored = crate::element::global::<crate::i18n::Translations>();
-        let env = self.components.environment;
-        let before =
-            crate::i18n::text_locale(&stored.get(), env.locale, env.locale_settings.languages);
+        let before = stored.get_untracked();
         stored.set(translations);
-        if crate::i18n::text_locale(&stored.get(), env.locale, env.locale_settings.languages)
-            != before
-        {
-            self.localize_platform();
-            self.update_shaping_locale();
-        }
+        self.translations_changed(&before);
     }
 
     /// Merges `map` into this surface's translations and updates menus if the
@@ -2286,18 +2283,49 @@ impl<M: TextEngine> Core<M> {
         self.set_translations(next);
     }
 
-    /// Re-localizes menus when translations updated in place changed the
-    /// selected language.
+    /// Re-localizes menus, and asks for the direction again, when
+    /// translations updated in place changed the selected language.
     fn translations_changed(&mut self, before: &crate::i18n::Translations) {
         let _entered = self.components.runtime.enter();
         let current = crate::element::global::<crate::i18n::Translations>().get_untracked();
         let env = self.components.environment;
-        if crate::i18n::text_locale(&current, env.locale, env.locale_settings.languages)
-            != crate::i18n::text_locale(before, env.locale, env.locale_settings.languages)
-        {
+        let shown = crate::i18n::text_locale(&current, env.locale, env.locale_settings.languages);
+        if shown != crate::i18n::text_locale(before, env.locale, env.locale_settings.languages) {
             self.localize_platform();
             self.update_shaping_locale();
         }
+        // Without translations the platform's direction counts again.
+        let turns = if current.locales().is_empty() {
+            !before.locales().is_empty()
+        } else {
+            shown.right_to_left() != env.rtl
+        };
+        if turns {
+            self.components.direction_request = true;
+        }
+    }
+
+    /// Whether the app is laid out right to left where the platform reports
+    /// `env`: as the language its text shows in is written. The platform's
+    /// `rtl` is that of the user's first language, which an app may have no
+    /// translations for: on an Arabic device, one in English and Chinese
+    /// shows its English, left to right. A page's own direction stands
+    /// whatever the language. So does an `rtl` that is not that of the
+    /// user's first language (the system's beside an embedding app's
+    /// language, a test's), and that of an app without translations, which
+    /// says nothing of its language.
+    #[doc(hidden)]
+    pub fn lays_out_rtl(&self, env: &crate::platform::Environment) -> bool {
+        let languages = env.locale_settings.languages;
+        if env.explicit_direction || languages.first().right_to_left() != env.rtl {
+            return env.rtl;
+        }
+        let _entered = self.components.runtime.enter();
+        let translations = crate::element::global::<crate::i18n::Translations>().get_untracked();
+        if translations.locales().is_empty() {
+            return env.rtl;
+        }
+        crate::i18n::text_locale(&translations, env.locale, languages).right_to_left()
     }
 
     /// Updates the resolved shaping locale and relayouts existing text and
@@ -2358,12 +2386,14 @@ impl<M: TextEngine> Core<M> {
 
     /// Drains both app overrides together. Even a reset to the previous
     /// value needs a report: JS may have shown another value this turn.
+    /// Also `true` when new translations change the layout direction
+    /// ([`Self::lays_out_rtl`]).
     #[doc(hidden)]
     pub fn apply_environment_requests(
         &mut self,
         app: &mut crate::platform::HostEnvironment,
     ) -> bool {
-        let mut requested = false;
+        let mut requested = std::mem::take(&mut self.components.direction_request);
         if let Some(locale) = self.take_locale_request() {
             app.locale = locale;
             requested = true;

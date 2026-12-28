@@ -242,9 +242,10 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   again, its policy kept, under the path it had when it was loaded, links resolved; only a bundle inside the app's own),
   Android from the APK's directory (`NshView.relaunch`). A host that launched nothing, such as a development host or one
   that loaded a bundle from outside its own app, has none, and `restartToPackage` rejects with
-  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. So it does while another engine of the process runs from the same updates
-  directory (a second view of the app; `updates::Running` counts them): the launch would delete the assets that one
-  reads, or its trial. The main-thread task looks, so no view loads in between. What is the process's stays: linked nshm
+  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. So it does while another app of the process runs from the same updates
+  directory (a second view; `updates::Running` counts them, from the launch that picks what runs until the engine has
+  stopped, as a view without a size starts its engine later): the launch would delete the assets that one reads, or its
+  trial. The main-thread task looks, so no view loads in between. What is the process's stays: linked nshm
   keep their statics, as when a view loads another app. Until the new app's first frame the view shows its background.
 - **Installing on quit** stages now and swaps at exit, rather than doing the whole install at exit: everything that can
   refuse the update (the archive, the id, the executable, `codesign`) refuses while the app can still say so, and

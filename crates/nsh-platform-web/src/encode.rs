@@ -117,6 +117,12 @@ impl Out {
         self.first
     }
 
+    /// Whether a plain Escape cancels an open overlay or a drag, as that
+    /// changes: `["oe", closes]`.
+    pub(crate) fn overlay_escape(&mut self, closes: bool) {
+        self.item("oe").bool(closes).end();
+    }
+
     /// An animation output: `["a", id, prop, value]`.
     pub(crate) fn animation(&mut self, id: u32, prop: &str, value: &str) {
         self.item("a").num(id).str(prop).str(value).end();
@@ -1219,6 +1225,10 @@ fn props_json(p: &ViewProps) -> String {
         Some(nsh_core::geometry::Axis::Vertical) => s.push_str(",\"screenOrder\":\"vertical\""),
         Some(nsh_core::geometry::Axis::Horizontal) => s.push_str(",\"screenOrder\":\"horizontal\""),
         None => {}
+    }
+    // A horizontal scroll view read from its right (`orderReading`).
+    if p.right_to_left {
+        s.push_str(",\"rightToLeft\":true");
     }
     s.push('}');
     s
@@ -3037,6 +3047,14 @@ mod tests {
         assert!(!props_json(&props).contains("tabAfter"));
         props.tab_after = Some(6);
         assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_scroll_view_read_from_the_right_tells_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("rightToLeft"));
+        props.right_to_left = true;
+        assert!(props_json(&props).contains(r#","rightToLeft":true"#));
     }
 
     #[test]

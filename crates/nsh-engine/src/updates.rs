@@ -137,10 +137,13 @@ fn record_installed(
 /// The [`LOCK`] files this process has locked, open until it exits.
 static HELD: Mutex<Vec<(PathBuf, std::fs::File)>> = Mutex::new(Vec::new());
 
-/// The updates directory of each engine that runs in this process.
+/// The updates directory of each app that runs, or is about to, in this
+/// process.
 static RUNNING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// An engine that runs from the updates in a directory, until dropped.
+/// An app that runs from the updates in a directory, until dropped: from
+/// the moment its launch picks what runs ([`Picked`]), as its engine may
+/// start much later (a view that has no size yet).
 #[derive(Debug)]
 pub(crate) struct Running(PathBuf);
 
@@ -161,7 +164,28 @@ impl Drop for Running {
     }
 }
 
-/// Whether more than one engine of this process runs from `updates`
+/// The [`Running`] of a bundle a launch picked, until its engine takes it.
+/// A copy of the bundle has none: it counts once its own engine starts.
+#[derive(Debug, Default)]
+pub(crate) struct Picked(Option<Running>);
+
+impl Picked {
+    /// The engine that starts from `updates` counts from here on.
+    pub(crate) fn start(&mut self, updates: PathBuf) -> Running {
+        match self.0.take() {
+            Some(running) if running.0 == updates => running,
+            _ => Running::from(updates),
+        }
+    }
+}
+
+impl Clone for Picked {
+    fn clone(&self) -> Picked {
+        Picked::default()
+    }
+}
+
+/// Whether more than one app of this process runs from `updates`
 /// (several views of an app): a launch in place of one would delete the
 /// files another one reads.
 pub(crate) fn shared(updates: &Path) -> bool {
@@ -619,10 +643,15 @@ fn run_package(
         shipped.app_id.as_deref(),
     )?;
     let dir = updates_dir(support_dir?, &update.app_id);
+    let picked = Picked(Some(Running::from(dir.clone())));
     let chosen = if access.may_change(&dir) {
-        choose(&dir, &update, host)?
+        choose(&dir, &update, host)
     } else {
-        choose_installed(&dir, &update, host)?
+        choose_installed(&dir, &update, host)
+    };
+    let Some(chosen) = chosen else {
+        shipped.picked = picked;
+        return None;
     };
     let app = chosen.loaded.app.clone();
     log::info!(
@@ -632,9 +661,11 @@ fn run_package(
         app.build,
         update.build
     );
+    let mut bundle = as_shipped(chosen.loaded.bundle, shipped, chosen.trial);
+    bundle.picked = picked;
     Some(PackageRun {
         assets: chosen.loaded.assets.clone(),
-        bundle: as_shipped(chosen.loaded.bundle, shipped, chosen.trial),
+        bundle,
         app,
     })
 }

@@ -991,7 +991,10 @@ pub enum MountItem {
     /// `EngineControl::set_states`; 0 stops reporting. The states no
     /// longer tracked are forgotten on both sides (the core and the
     /// platform keep `states & tracked`), so the two never disagree about
-    /// a state the platform stopped reporting.
+    /// a state the platform stopped reporting. The core takes no state a
+    /// view does not track, as a report sent before the platform applied
+    /// this may name one: a platform that keeps it reports it again if the
+    /// view tracks it again.
     TrackStates {
         /// View id.
         id: NodeId,

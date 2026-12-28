@@ -3686,6 +3686,11 @@ frame label:Zoom 2 100 10 10
 event label:Zoom onAccessibilityAction actionName=increment
 expect zoom 11
 prop label:Zoom accessibilityValue min=1 max=1000 now=11 text=11
+# The script rounds numeric props to three places. The text a screen
+# reader speaks keeps every decimal of the step.
+prop label:Fine accessibilityValue min=0 max=2 now=1 text=1
+event label:Fine onAccessibilityAction actionName=increment
+prop label:Fine accessibilityValue min=0 max=2 now=1 text=1.0000000001
 # `disabled`: dimmed for screen readers, `disabled:` on the thumb (6
 # wide), drags do nothing.
 prop label:Locked accessibilityState disabled=true
@@ -4977,7 +4982,8 @@ expect .name
 type label:Complete ,ma
 absent .name
 tap text:mapType
-expect Completed: use io; println.private(value,Map<K, V> | null)
+# The next choice has no closing delimiter and stays literal.
+expect Completed: use io; println.private(value,Map<K, V> | null ${2|a,b)
 expect Accepted: mapType
 # The fifth editor's diagnostics: the unnecessary code in its part's
 # style, the deprecated code (also a warning) struck through and underlined.
@@ -5619,6 +5625,7 @@ expect References: [Guide](/guide)
 expect Nested emphasis: Note[bold,italic]: save[bold]
 expect Unicode spaces: true Plan bold
 expect Soft break: true bold true
+expect Marked punctuation: 点击[]“保存”[bold]继续[]
 expect Link label: https://example.org /guide Guide
 expect URL labels: true /doc true /map.png
 expect Destinations: docs\#intro My Docs\#1.png

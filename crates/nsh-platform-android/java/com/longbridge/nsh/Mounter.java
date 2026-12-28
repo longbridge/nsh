@@ -1220,8 +1220,8 @@ final class Mounter {
 
     /**
      * The app stopped (the view was destroyed, or another app replaced it):
-     * its native components hear {@link NshComponent#destroy} now, since no
-     * {@code DELETE} follows for them. Those already deleted are not told
+     * its native components hear {@link NshComponent#destroy} now, and its
+     * web views and videos end, since no {@code DELETE} follows for them. Those already deleted are not told
      * again: one still shown in a page that leaves heard it as it was
      * deleted ({@link #delete}).
      */
@@ -1242,6 +1242,8 @@ final class Mounter {
             releaseImages(v);
             if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
             if (v instanceof WebBox) ((WebBox) v).destroy();
+            // Its player sounds on by itself, whatever becomes of the view.
+            if (v instanceof VideoBox) ((VideoBox) v).destroy();
             if (v instanceof ScrollBox) {
                 ((ScrollBox) v).unmounted = true;
                 unkeyScroll((ScrollBox) v);
@@ -2373,6 +2375,10 @@ final class Mounter {
 
     private void trackStates(int id, int states) {
         trackedStates.put(id, states);
+        // The core forgets the states it no longer tracks, and no hover listener tells the end of one: left set, the
+        // next enter would be no change and the next press would report it.
+        int current = currentStates.get(id);
+        if ((current & ~(states | STATE_FOCUSED)) != 0) currentStates.put(id, current & (states | STATE_FOCUSED));
         View v = views.get(id);
         if (v == null) return;
         updateHover(id, v);
@@ -2851,8 +2857,7 @@ final class Mounter {
         else slops.remove(id);
         if (v instanceof Box) {
             Box box = (Box) v;
-            box.pointerEvents = pointerEvents;
-            box.rowsLayer = pointerEvents == 1 && a.role == A11y.ROLE_ROW_GROUP;
+            box.setPointerEvents(pointerEvents, a.role);
             box.sheetScrollHandoff = sheetScrollHandoff;
             box.setKeepsEdgeSwipe(keepsEdgeSwipe);
         }
@@ -2916,8 +2921,16 @@ final class Mounter {
         stickyOffsets.remove(id);
     }
 
+    /** The dialogs whose panels a back gesture's preview shows over ({@link ModalHost#keepBackPreview}). */
+    final java.util.ArrayList<ModalHost> backPreviews = new java.util.ArrayList<>();
+
+    /** The core's writes for a batch, a frame or a gesture's step are done: the values its animations give with them. */
     void outputs(float[] out) {
-        if (out == null || out.length == 0) return;
+        if (out != null && out.length > 0) showOutputs(out);
+        for (int i = backPreviews.size() - 1; i >= 0; i--) backPreviews.get(i).keepBackPreview();
+    }
+
+    private void showOutputs(float[] out) {
         // A view's values come one after another (`animation.rs`): whether it
         // is in sight, two walks up its ancestors, is asked once per view.
         View sightOf = null;
@@ -5968,6 +5981,11 @@ final class Mounter {
      */
     float[] panActivation(int id) {
         return panActivations.get(id);
+    }
+
+    /** Whether any view has a `panActivation`. */
+    boolean hasPanActivations() {
+        return panActivations.size() > 0;
     }
 
     /** The pan gate of {@code v} activated: the scroll views around it stop taking the touches. */

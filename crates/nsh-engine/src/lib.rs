@@ -16,11 +16,20 @@ mod access;
 mod app_directory;
 mod cache;
 mod error;
+#[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "gpu_off.rs")]
 pub mod gpu;
 // Where shader frames go: read back, or on surfaces the backend shows.
 #[cfg(feature = "shader")]
 mod frames;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "gpu_off.rs"]
+mod gpu_off;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "gpu.rs"]
+mod gpu_real;
 mod host_channel;
 mod host_profile;
 mod local_storage;
@@ -30,9 +39,23 @@ pub mod logging;
 pub mod net;
 pub mod perf;
 mod script;
+#[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
 mod shader_frame;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[doc(hidden)]
+pub mod shader_gates;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+pub use shader_gates::{gpu, shader};
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "shader_off.rs"]
+mod shader_off;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "shader.rs"]
+mod shader_real;
 #[cfg(all(feature = "shader", any(target_vendor = "apple", windows)))]
 #[cfg_attr(windows, path = "shader_surfaces_windows.rs")]
 mod shader_surfaces;
@@ -419,6 +442,9 @@ pub struct Bundle {
     /// What launches the app again ([`Bundle::launcher`]).
     #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
     pub(crate) launcher: Option<Arc<updates::Launcher>>,
+    /// Counts the app a launch picked until its engine starts.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    pub(crate) picked: updates::Picked,
     /// What runs the app's launcher in this bundle's place
     /// ([`Bundle::with_relaunch`]).
     relaunch: Option<Relaunch>,
@@ -678,6 +704,8 @@ impl Bundle {
             requirements: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
             launcher: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            picked: updates::Picked::default(),
             relaunch: None,
         }
     }
@@ -711,6 +739,8 @@ impl Bundle {
             requirements: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
             launcher: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            picked: updates::Picked::default(),
             relaunch: None,
         }
     }
@@ -805,9 +835,9 @@ impl Bundle {
     /// for a platform whose apps cannot start themselves again (iOS,
     /// Android): called on the main thread for `restartToPackage`, it stops
     /// this app's engine first and then picks what runs, as the updates of a
-    /// running app are its engine's. Not called while another engine of this
-    /// process runs from the same updates. Without it a downloaded package
-    /// runs from the app's next start.
+    /// running app are its engine's. Not called while another app of this
+    /// process runs from the same updates, or is about to. Without it a
+    /// downloaded package runs from the app's next start.
     #[doc(hidden)]
     pub fn with_relaunch(mut self, relaunch: impl Fn() + Send + Sync + 'static) -> Self {
         self.relaunch = Some(Relaunch(Arc::new(move || {
@@ -2251,9 +2281,10 @@ fn data_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
     })
 }
 
-/// Counts the engine of `config` among those that run from its app's
-/// updates, and has the app launched again in its place only while it is the
-/// one ([`Bundle::with_relaunch`]).
+/// Counts the engine of `config` among the apps that run from the same
+/// updates (from its launch on, when one picked it), and has the app
+/// launched again in its place only while it is the one
+/// ([`Bundle::with_relaunch`]).
 #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
 fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
     let updates = data_dir(config)?.join(updates::DIR);
@@ -2266,7 +2297,7 @@ fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
             !updates::shared(&updates) && relaunch()
         })));
     }
-    Some(updates::Running::from(updates))
+    Some(bundle.picked.start(updates))
 }
 
 /// The context for Rust code, with the app's native directories resolved
@@ -2510,6 +2541,8 @@ enum Message {
     CallerEvent(String, nsh_core::JsonValue),
     /// The embedding app's answer to call `.0` (`host.call`).
     HostReply(u64, Result<nsh_core::JsonValue, String>),
+    /// What the test's function for call `.0` of a stand-in threw.
+    ModuleFakeThrew(u64, Box<nsh_core::element::Exception>),
     /// The embedding app's answer to call `.0` the core made
     /// ([`nsh_core::element::host_call`], and JS's calls without a
     /// channel of their own).
@@ -6932,12 +6965,13 @@ fn apply_environment<M: TextEngine>(
     // The app's language and text size (`set_locale`, `set_font_scale`)
     // over the platform's, an embedding app's included.
     state.app_environment.apply(&mut env);
-    // The language the app picked lays it out in its direction, as the
-    // user's own would. An embedding app's language does not: the direction
-    // stays the system's there.
-    if let Some(locale) = state.app_environment.locale {
-        env.rtl = locale.right_to_left();
-    }
+    // The language the app picked lays it out in its direction, else the
+    // one of the user's its text shows in. An embedding app's language does
+    // not: the direction stays the system's there.
+    env.rtl = match state.app_environment.locale {
+        Some(locale) => locale.right_to_left(),
+        None => state.core.lays_out_rtl(&env),
+    };
     // The app's points: the platform's divided by the UI scale.
     let env = env.at_ui_scale();
     let scaled = set_ui_scale(state, env.ui_scale);
@@ -7609,6 +7643,11 @@ fn handle_in_app_points<M: TextEngine>(
                 script.host_reply(id, result);
             }
         }
+        Message::ModuleFakeThrew(id, exception) => {
+            if let Some(script) = script {
+                script.throw_module_fake(id, &exception);
+            }
+        }
         Message::CoreHostReply(id, result) => state.core.answer_host(
             id,
             result.map_err(nsh_core::host_channel::HostError::Failed),
@@ -7695,11 +7734,12 @@ fn trace_phases(phases: &nsh_core::CommitPhases) -> String {
 fn trace_work(work: &nsh_core::WorkCounts) -> String {
     format!(
         "work: layouts {} computed / {} cached, texts {} measured / {} cached, \
-         class styles {} resolved / {} cached, {} list cells bound",
+         {} typeset, class styles {} resolved / {} cached, {} list cells bound",
         work.layouts,
         work.layout_cache_hits,
         work.text_measures,
         work.text_cache_hits,
+        work.text_prepares,
         work.style_cache_misses,
         work.style_cache_hits,
         work.list_binds,

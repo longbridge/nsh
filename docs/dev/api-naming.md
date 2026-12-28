@@ -474,7 +474,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | `PixelRatio.get()` | `pixelRatio(): number` (accessor, reactive) | Environment | Follows the window to another screen |
 | `PixelRatio.getFontScale()` | `fontScale()` | Environment | Already exists |
 | `PixelRatio.getPixelSizeForLayoutSize`, `roundToNearestPixel` | (dropped) | | `Math.round(x * pixelRatio()) / pixelRatio()` |
-| `I18nManager` (`isRTL`, `allowRTL`, `forceRTL`, `doLeftAndRightSwapInRTL`, `getConstants`) | (dropped) | Where names come from | Decided by the user: the layout direction follows the locale, a view's `direction` style overrides it (Rust: `.direction(LayoutDirection::..)`; Rust's `rtl()`, `force_rtl` and `allow_rtl` are dropped too); translations come from rust-i18n: `nsh/i18n`'s `t`, `setLocale`, `availableLocales`, `addTranslations` (Rust `t!`, `set_locale`, `available_locales`, `add_translations`) |
+| `I18nManager` (`isRTL`, `allowRTL`, `forceRTL`, `doLeftAndRightSwapInRTL`, `getConstants`) | (dropped) | Where names come from | Decided by the user: the layout direction follows the language the app shows (its `setLocale`, else the first of the user's it has translations for, as `RCTI18nUtil` and Flutter's `Localizations` decide), a view's `direction` style overrides it (Rust: `.direction(LayoutDirection::..)`; Rust's `rtl()`, `force_rtl` and `allow_rtl` are dropped too); translations come from rust-i18n: `nsh/i18n`'s `t`, `setLocale`, `availableLocales`, `addTranslations` (Rust `t!`, `set_locale`, `available_locales`, `add_translations`) |
 | `OS` (type) | unchanged | | `platform.os`'s type |
 | Apple's `NSUserActivity` (`becomeCurrent`, `NSUserActivityTypes`); no counterpart in Electron, Tauri, Flutter or React Native | nsh.json `"handoff": true`; Swift `NshAppView.handoff`, C `nsh_app_set_handoff`, Rust `SurfaceOptions::handoff` (iOS) and `AppOptions::handoff` (macOS) | Where names come from | 2026-11-16 (#1203): the address `UrlScheme.setUrl` sets goes to the system. Apple's user-facing word, one plain word: not `userActivity` (the mechanism) or `continuity` (the umbrella of several features); a top-level key of a platform's integration, as `singleInstance` |
 | Expo's `WebBrowser.openAuthSessionAsync(url, redirectUrl)`, Apple's `ASWebAuthenticationSession`, Flutter's `flutter_web_auth` | Rust `open_auth_session(AuthSessionRequest::new(url, callback_scheme).ephemeral(bool))` → `AuthSessionOutcome::Completed(url) \| Cancelled`; `close_auth_session()` | Where names come from | 2026-11-17: Expo's verb and Apple's noun; a request object so options can join. 2026-11-18: `close_auth_session()` takes no handle, since one session runs at a time; the session ends as `Cancelled`. iOS's sheet, Android's Custom Tab, elsewhere the browser and a link of a claimed scheme (none on the web or the GPUI and terminal backends: fails at once); cancelling is an outcome, not an error. Rust only for now. 2026-11-27 (#3466): moved out of core into the `nsh-oauth2` nshm (`nsh_oauth2::open_auth_session` / `close_auth_session`, the same request and outcome types), as CONTRIBUTING keeps sign-in flows out of NSH |
@@ -1248,3 +1248,13 @@ when unconsumed by `onContextMenu`, `onAuxClick`). A non-primary button is a mou
 that `button`, followed by `onAuxClick` unless back navigation consumed `"back"`) and no `onPress`, as the hosts report
 it; there is no separate `mouseDown`/`mouseUp` step because NSH has no `onMouseDown`. Headless and `--target windows`
 for now (`TestStep::PressButton` carries it to a real host; `Native::press_button` rejects on other `--target` hosts).
+
+## Picked videos
+
+`Photos.pickVideo()` (`nsh-extra`'s `photos`, #7843) is Flutter's `image_picker` `pickVideo()`, beside `Picker`'s
+`pickImages` and `pickFiles`: one video or `null`, as `Camera.takePhoto` gives one photo. It takes no options. Its
+`PickedVideo` is `PickedImage`'s `{ file, size }` and `duration` in seconds, as `<Video>`'s `onLoad` gives it. `file` is
+a `File` whose bytes stay on disk, where Flutter's `XFile` and Expo's `ImagePicker` give a path or a URI: an app reads,
+plays and uploads a `File` without a grant for a path, and nobody has to delete it. Rust's `photos::pick_video()` gives
+`PickedVideo { file, duration }`, whose `file.size` is the size in pixels, as for a picked image. GPUI Kit has no
+counterpart.

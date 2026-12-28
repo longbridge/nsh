@@ -706,7 +706,7 @@ view()
 
 ## Right to left
 
-When the device language is written right to left (Arabic, Hebrew, Persian, ...), NSH lays the app out right to left: rows run from the right, the logical style properties take their right-to-left sides, text aligns to the right, and native widgets mirror. The layout direction follows the user's language by itself, and the app's own when it picks one with [`setLocale`](./i18n.md). A view's `direction` style (`"ltr"`, `"rtl"` or `"inherit"`; `.direction(LayoutDirection::..)` in Rust) sets the direction of its subtree; on the root view it sets the app's.
+When the app shows in a language written right to left (Arabic, Hebrew, Persian, ...), NSH lays it out right to left: rows run from the right, the logical style properties take their right-to-left sides, text aligns to the right, and native widgets mirror. The layout direction follows [the language the app shows](./i18n.md#the-language-the-app-shows) by itself: the one it picks with `setLocale`, else the first of the user's languages it has translations for. On an Arabic device, an app in English and Chinese shows its English and stays left to right. An app without translations follows the device's language. A view's `direction` style (`"ltr"`, `"rtl"` or `"inherit"`; `.direction(LayoutDirection::..)` in Rust) sets the direction of its subtree; on the root view it sets the app's.
 
 Changes apply at once, without restarting the app; the demo on this page toggles the `direction` style.
 
