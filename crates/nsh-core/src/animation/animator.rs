@@ -336,6 +336,7 @@ impl Animator {
     }
 
     /// True while a driver of the graph runs.
+    #[inline]
     pub fn animating(&self) -> bool {
         self.graph.is_animating()
     }
@@ -348,6 +349,7 @@ impl Animator {
 
     /// The cached frame-demand answer while it still matches the graph's
     /// active-driver epoch.
+    #[inline]
     pub fn cached_wants_frames(&self) -> Option<bool> {
         let epoch = self.graph.drivers_epoch();
         self.wants_frames_cache
@@ -420,15 +422,19 @@ impl Animator {
     /// one ends by itself or wants the screen's highest, or none runs. Kept
     /// until what runs changes, so asking for each batch costs the same
     /// however many run.
+    #[inline]
     pub fn loop_frame_rate(&self) -> Option<f32> {
-        let epoch = self.graph.loops_epoch();
-        if let Some((cached, rate)) = self.loop_rate_cache.get()
-            && cached == epoch
-        {
-            return rate;
+        match self.loop_rate_cache.get() {
+            Some((epoch, rate)) if epoch == self.graph.loops_epoch() => rate,
+            _ => self.find_loop_frame_rate(),
         }
+    }
+
+    /// [`Animator::loop_frame_rate`] once what runs changed.
+    fn find_loop_frame_rate(&self) -> Option<f32> {
         let rate = self.graph.loop_frame_rate();
-        self.loop_rate_cache.set(Some((epoch, rate)));
+        self.loop_rate_cache
+            .set(Some((self.graph.loops_epoch(), rate)));
         rate
     }
 

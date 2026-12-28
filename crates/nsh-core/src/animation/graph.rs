@@ -1986,6 +1986,7 @@ impl Graph {
     }
 
     /// True while any animation runs (the platform keeps its frame clock on).
+    #[inline]
     pub fn is_animating(&self) -> bool {
         !self.animating.is_empty() || !self.programs.is_empty() || !self.snaps.is_empty()
     }
@@ -1993,12 +1994,14 @@ impl Graph {
     /// Monotonic stamp of the active driver set: running leaf values,
     /// composite programs and settling snaps. Steady ticking leaves it
     /// unchanged; a driver starting or ending increments it.
+    #[inline]
     pub fn drivers_epoch(&self) -> u64 {
         self.drivers_epoch
     }
 
     /// Monotonic stamp of what [`Graph::loop_frame_rate`] answers from:
     /// steady ticking leaves it unchanged.
+    #[inline]
     pub(crate) fn loops_epoch(&self) -> u64 {
         self.drivers_epoch + self.steps_epoch
     }
