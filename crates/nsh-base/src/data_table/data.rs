@@ -428,10 +428,12 @@ impl RowCells {
     }
 }
 
-/// The most places the columns of JS rows get before their cells ask for
-/// them: 48 MB.
+/// The places the columns of JS rows get before their cells ask for them:
+/// at least 48 MB of them, and this many columns of any table, up to 384 MB.
 const PLACES: usize = 2 << 20;
-/// Past [`PLACES`], a column gets a place per row once one in this many of
+const COLUMNS: usize = 64;
+const PLACES_MAX: usize = 16 << 20;
+/// Past those, a column gets a place per row once one in this many of
 /// the rows has a cell in it.
 const ROWS_PER_CELL: usize = 32;
 
@@ -444,14 +446,15 @@ fn add_places(column: &mut Vec<Cell>, places: usize) {
 ///
 /// A column has a place for every row, so that a cell is read by its index.
 /// Rows that each bring fields of their own would then take the square of
-/// what they hold, so past [`PLACES`] a new column starts without places
+/// what they hold, so past `allowance` places a new column starts without places
 /// and its cells wait in `loose`. It is due its places once they are worth
 /// it, and gets them with the others due when most of `loose` is theirs;
 /// the columns never due stay loose.
 struct Filling {
     data: DataTableRows,
-    /// Places given to columns on their first cell.
+    /// Places given to columns on their first cell, and the most there are.
     places: usize,
+    allowance: usize,
     loose: Vec<LooseCell>,
     /// How many cells each column put in `loose`.
     counts: FxHashMap<ColumnId, u32>,
@@ -465,6 +468,7 @@ impl Filling {
         Filling {
             data: DataTableRows::new(len),
             places: 0,
+            allowance: len.saturating_mul(COLUMNS).clamp(PLACES, PLACES_MAX),
             loose: Vec::new(),
             counts: FxHashMap::default(),
             due: Vec::new(),
@@ -525,7 +529,7 @@ impl Filling {
 
     fn new_column(&mut self) -> Vec<Cell> {
         let len = self.data.len;
-        if self.places + len > PLACES {
+        if len > self.allowance - self.places {
             return Vec::new();
         }
         self.places += len;
@@ -871,6 +875,14 @@ mod tests {
         (columns.map(Vec::capacity).sum(), loose)
     }
 
+    /// `rows` rows where only the first column gets places on its first cell.
+    fn one_column(rows: usize) -> Filling {
+        Filling {
+            allowance: rows,
+            ..Filling::new(rows)
+        }
+    }
+
     /// Fills `rows` × `columns` where `filled`, by field or by position,
     /// and checks the cells of one row in 11.
     fn check(
@@ -947,7 +959,7 @@ mod tests {
 
     #[test]
     fn a_large_table_gives_filled_columns_their_places() {
-        let (rows, columns) = (50_000, 60);
+        let (rows, columns) = (50_000, 80);
         for array in [false, true] {
             let full = |_, _| true;
             let late = |r, _| r == 0 || r >= 40_000;
@@ -960,16 +972,15 @@ mod tests {
                 assert_eq!(kept(&data), (rows * columns, 0));
             }
             // Full columns after rare ones that took all the places.
-            let data = check(rows, columns, array, |r, c| c >= 50 || r % 100 == 0);
-            let given = PLACES / rows;
-            assert_eq!(kept(&data), (rows * (given + 10), 500 * (50 - given)));
+            let data = check(rows, columns, array, |r, c| c >= 70 || r % 100 == 0);
+            assert_eq!(kept(&data), (rows * (COLUMNS + 10), 500 * (70 - COLUMNS)));
         }
     }
 
     #[test]
     fn loose_cells_count_in_a_rows_hash() {
         let table = |change: Option<(usize, &str, f64)>| {
-            let mut data = Filling::new(PLACES);
+            let mut data = one_column(100);
             for r in 0..3 {
                 let cells = ["a", "b", "c"].map(|key| match change {
                     Some((at, k, n)) if at == r && k == key => (key.into(), Cell::Number(n)),
@@ -980,7 +991,7 @@ mod tests {
             data.finish()
         };
         let before = table(None);
-        assert_eq!(kept(&before), (PLACES, 6));
+        assert_eq!(kept(&before), (100, 6));
         for key in ["a", "b", "c"] {
             let after = table(Some((1, key, 2.0)));
             assert_ne!(before, after);
@@ -992,7 +1003,7 @@ mod tests {
 
     #[test]
     fn mixed_rows_keep_their_loose_cells_apart() {
-        let mut mixed = Filling::new(PLACES);
+        let mut mixed = one_column(100);
         let named = |n| ("x".to_owned(), Cell::Number(n));
         mixed.put(
             0,
@@ -1004,7 +1015,7 @@ mod tests {
         );
         mixed.put(2, &RowCells::Object(vec![named(3.0)]));
         let mixed = mixed.finish();
-        assert_eq!(kept(&mixed), (PLACES, 3));
+        assert_eq!(kept(&mixed), (100, 3));
         assert_eq!(mixed.cell(1, "x", 0), &Cell::Number(1.0));
         assert_eq!(mixed.cell(1, "x", 1), &Cell::Number(2.0));
         assert_eq!(mixed.cell(1, "full", 7), &Cell::Empty);
@@ -1015,7 +1026,7 @@ mod tests {
 
     #[test]
     fn the_last_cell_of_a_field_read_twice_in_a_row_wins() {
-        let mut data = Filling::new(PLACES);
+        let mut data = one_column(100);
         let cells = [
             ("full", 1.0),
             ("a", 2.0),
@@ -1026,7 +1037,7 @@ mod tests {
         let cells = cells.map(|(key, n)| (key.to_owned(), Cell::Number(n)));
         data.put(0, &RowCells::Object(cells.into()));
         let data = data.finish();
-        assert_eq!(kept(&data), (PLACES, 2));
+        assert_eq!(kept(&data), (100, 2));
         assert_eq!(data.cell(0, "full", 0), &Cell::Number(4.0));
         assert_eq!(data.cell(0, "a", 0), &Cell::Number(5.0));
         assert_eq!(data.cell(0, "b", 0), &Cell::Number(3.0));
