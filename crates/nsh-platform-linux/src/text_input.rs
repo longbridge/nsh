@@ -1715,10 +1715,11 @@ impl LineBoxes {
     /// Gives the paragraphs `first` to `last` their boxes. `preedit` is the
     /// input method's composition, shown in the caret's paragraph.
     fn apply(&mut self, view: &gtk::TextView, first: i32, last: i32, preedit: &str) {
-        let Some((_, font, _)) = self.measured.clone() else {
+        // Taken, not copied, as this runs at every key; put back at the end.
+        let Some(measured) = self.measured.take() else {
             return;
         };
-        let height = self.height;
+        let (font, height) = (&measured.1, self.height);
         let buffer = view.buffer();
         let caret = buffer.iter_at_mark(&buffer.get_insert()).line();
         let plain = self.plain_box();
@@ -1740,13 +1741,13 @@ impl LineBoxes {
                 let metrics = if text.is_ascii() {
                     self.main
                 } else {
-                    font_line(view, &font, &text)
+                    font_line(view, font, &text)
                 };
                 vec![(0, paragraph_box(height, self.main, metrics))]
             } else if text.is_ascii() {
                 vec![(0, natural_main_box(self.natural, self.main))]
             } else {
-                self.natural_boxes(view, &font, &text, composing)
+                self.natural_boxes(view, font, &text, composing)
             };
             let mut next = start;
             next.forward_line();
@@ -1778,6 +1779,7 @@ impl LineBoxes {
                 }
             }
         }
+        self.measured = Some(measured);
     }
 
     /// The boxes of a paragraph of `text` whose lines are `natural` high, each
