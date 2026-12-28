@@ -693,6 +693,8 @@ final class ModalHost {
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             touches = new TouchTracker(mounter, this);
             mounter.touchTrackers.add(touches);
+            // A drag tells the window it is over: the app's view hears none of what is over the dialog.
+            setOnDragListener(new FileDrops(mounter, this));
             // The core places the root (`Box.place`) inside it.
             content = new ViewGroup(context) {
                 @Override

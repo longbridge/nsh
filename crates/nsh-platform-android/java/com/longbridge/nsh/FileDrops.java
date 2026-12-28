@@ -34,11 +34,12 @@ import java.util.List;
  * iOS. It has no enter or leave.
  *
  * <p>Android sends a drag's events to the views under it that took interest
- * when it started; the surface's view takes drags that offer content rather
+ * when it started; the root of each window (the surface's view, and a modal's
+ * content in its dialog) takes drags that offer content rather
  * than text, and its inputs leave them to it ({@link #offersFiles}). The
  * destination is the closest view under the drag, by the touch hit testing
- * ({@link TouchTracker#deepest}), that listens to `onFileDrop` and is enabled;
- * modals are windows of their own, outside this view. Moving between
+ * ({@link TouchTracker#deepest}), that listens to `onFileDrop` and is enabled.
+ * Moving between
  * destinations leaves one and enters the other; leaving the view, ending the
  * drag and dropping clear it.
  *
@@ -92,6 +93,8 @@ final class FileDrops implements View.OnDragListener {
     public boolean onDrag(View v, DragEvent e) {
         switch (e.getAction()) {
             case DragEvent.ACTION_DRAG_STARTED:
+                // A dialog closed under the last drag heard no end of it.
+                target = 0;
                 files = offersFiles(e.getClipDescription());
                 text = !files && offersText(e.getClipDescription());
                 return files || text;
