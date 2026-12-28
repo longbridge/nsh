@@ -562,7 +562,7 @@ impl Decor {
             if key == ns_string!("bounds")
                 && let Some(g) = l.downcast_ref::<CAGradientLayer>()
             {
-                move_picture(g, &a, &from, &to);
+                move_picture(g, &a);
             }
         }
     }
@@ -1135,14 +1135,15 @@ pub(crate) fn quiet_frame(layer: &CALayer, frame: CGRect) {
 
 /// Moves the picture in `g`, if it has one ([`gradient_layer`]), along with
 /// `resize`, which takes the bounds of `g` from one value to another. It may be
-/// new with this size, so it starts where it would be in the first one.
-fn move_picture(g: &CAGradientLayer, resize: &CABasicAnimation, from: &AnyObject, to: &AnyObject) {
-    let picture = |bounds: &AnyObject| {
+/// newer than those, so it starts where it would be in the first one.
+pub(crate) fn move_picture(g: &CAGradientLayer, resize: &CABasicAnimation) {
+    let picture = |bounds: Option<Retained<AnyObject>>| {
         // SAFETY: a rectangle, as `bounds` is.
-        let bounds = unsafe { bounds.downcast_ref::<NSValue>()?.CGRectValue() };
+        let bounds = unsafe { bounds?.downcast_ref::<NSValue>()?.CGRectValue() };
         gradient_layer::picture(g, bounds.size)
     };
-    let (Some((layer, from, start)), Some((_, to, end))) = (picture(from), picture(to)) else {
+    let (from, to) = (picture(resize.fromValue()), picture(resize.toValue()));
+    let (Some((layer, from, start)), Some((_, to, end))) = (from, to) else {
         return;
     };
     let animate = |key: &NSString, [from, to]: [Retained<NSValue>; 2]| {
@@ -2076,6 +2077,7 @@ mod tests {
     fn gradient_resized_along(
         gradient: &str,
         sizes: &[(CGFloat, CGFloat)],
+        restyled: Option<&str>,
         tree: &TestTree,
         mtm: MainThreadMarker,
     ) -> Retained<CALayer> {
@@ -2098,6 +2100,12 @@ mod tests {
             view.layer().addAnimation_forKey(&animation, Some(key));
             decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
         }
+        if let Some(gradient) = restyled {
+            style
+                .set("backgroundImage", StyleValue::Str(gradient))
+                .unwrap();
+            decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+        }
         // SAFETY: a plain getter.
         let layers = unsafe { view.layer().sublayers() };
         layers.and_then(|l| l.firstObject()).expect("its layer")
@@ -2110,13 +2118,16 @@ mod tests {
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let tree = TestTree::new();
         // Upward, where no sine rounds the sizes.
-        for gradient in [
-            "repeating-linear-gradient(0deg, red 0 20%, blue 20% 40%)",
+        let stripes = "repeating-linear-gradient(0deg, red 0 20%, blue 20% 40%)";
+        for (gradient, restyled) in [
+            (stripes, None),
             // Over 100 points this has colors enough, and no picture yet.
-            "linear-gradient(0deg, red 0px, blue 1px, white 100%)",
+            ("linear-gradient(0deg, red 0px, blue 1px, white 100%)", None),
+            // The picture comes in the middle of the resize.
+            ("linear-gradient(90deg, red, blue)", Some(stripes)),
         ] {
             let sizes = [(600.0, 100.0), (40.0, 400.0)];
-            let gradient = gradient_resized_along(gradient, &sizes, &tree, mtm);
+            let gradient = gradient_resized_along(gradient, &sizes, restyled, &tree, mtm);
             // SAFETY: a plain getter.
             let picture = unsafe { gradient.sublayers() }.and_then(|l| l.firstObject());
             let picture = picture.expect("its picture");
@@ -2165,7 +2176,7 @@ mod tests {
             (point, &back, false),
         ] {
             let gradient = format!("linear-gradient(45deg, {stops})");
-            let layer = gradient_resized_along(&gradient, sizes, &tree, mtm);
+            let layer = gradient_resized_along(&gradient, sizes, None, &tree, mtm);
             for key in [ns_string!("startPoint"), ns_string!("endPoint")] {
                 // SAFETY: a plain getter.
                 let animation = unsafe { layer.animationForKey(key) };

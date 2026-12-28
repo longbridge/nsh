@@ -29,9 +29,9 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGMutablePath;
 use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSString, ns_string};
 use objc2_quartz_core::{
-    CAGradientLayer, CALayer, CAShapeLayer, CAShapeLayerFillRule, kCAFillRuleEvenOdd,
-    kCAFillRuleNonZero, kCAGradientLayerAxial, kCAGradientLayerConic, kCAGradientLayerRadial,
-    kCALineCapButt, kCALineCapRound,
+    CABasicAnimation, CAGradientLayer, CALayer, CAShapeLayer, CAShapeLayerFillRule,
+    kCAFillRuleEvenOdd, kCAFillRuleNonZero, kCAGradientLayerAxial, kCAGradientLayerConic,
+    kCAGradientLayerRadial, kCALineCapButt, kCALineCapRound,
 };
 use objc2_ui_kit::{
     UIBlurEffect, UIBlurEffectStyle, UIColor, UIView, UIViewAnimating, UIViewAnimationCurve,
@@ -1234,6 +1234,12 @@ fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
     // to the farthest corner (Core Animation repeats nothing).
     let reach = shape_gradient_geometry(g, gradient, w, h);
     set_colors(g, gradient, size, reach, PICTURE_SCALE);
+    // In the middle of an animated resize the picture may be new.
+    // SAFETY: a plain getter.
+    let resize = unsafe { g.animationForKey(ns_string!("bounds")) };
+    if let Some(Ok(resize)) = resize.map(|a| a.downcast::<CABasicAnimation>()) {
+        crate::decor::move_picture(g, &resize);
+    }
 }
 
 /// Sets `g`'s type and its start and end points for `gradient` over a
