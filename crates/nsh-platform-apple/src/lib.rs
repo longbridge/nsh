@@ -42,6 +42,11 @@ pub mod handoff;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod headless;
+// The cookies, credentials and HTTP cache of the sessions behind `fetch`, for
+// the macOS and iOS network stacks, no API of apps': hidden from the docs, so
+// it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod http_store;
 // Which images of a decoded file the macOS and iOS backends show, no API of
 // apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
@@ -74,6 +79,10 @@ pub mod notifications;
 // NSH keeps compatible.
 #[doc(hidden)]
 pub mod picked_image;
+// The videos `nsh-extra`'s `Photos.pickVideo` hands over, no API of apps':
+// hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod picked_video;
 // Pixel buffers as Core Graphics images for the macOS and iOS image loaders,
 // no API of apps': hidden from the docs, so it stays out of what NSH keeps
 // compatible.
@@ -92,11 +101,13 @@ pub mod text_access;
 // hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod unified_log;
+mod unnamed_files;
 // The `WKDownload` transport iOS and macOS share, no API of apps': hidden
 // from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod web_download;
 pub mod web_evaluation;
+pub mod web_frame;
 pub mod web_scheme;
 // The segmenter behind `nsh_core::words`, installed by the backends, no API
 // of apps'.

@@ -1757,7 +1757,7 @@ impl From<nsh_dev::protocol::ViewLayout> for ViewLayout {
     }
 }
 
-/// A view's frame in the window's points (`app.layoutTree`).
+/// A view's frame in the root's points (`app.layoutTree`).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct LayoutFrame {
@@ -2304,27 +2304,29 @@ impl RouteServer {
 
     /// Answers the app's call (or post) with its handler's function: what
     /// it returns resolves the call, what it throws rejects it (the app's
-    /// to handle, not the test's failure).
+    /// to handle, not the test's failure). An embedding app's error is a
+    /// message; a module's has properties, so a stand-in's crosses whole.
     fn answer_host(
         &self,
         index: usize,
         mut call: HostCall,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>>>> {
         let data = call.take_data();
-        let answer = match &self.host_handlers[index].1 {
-            HostFunction::Host(function) => function.call_async(data),
+        let (answer, stand_in) = match &self.host_handlers[index].1 {
+            HostFunction::Host(function) => (function.call_async_traced(data), false),
             HostFunction::Module(function) => {
                 let args = match data {
                     JsonValue::Array(args) => args,
                     other => vec![other],
                 };
-                function.call_async(FakeArgs(args))
+                (function.call_async_traced(FakeArgs(args)), true)
             }
         };
         Box::pin(async move {
             match answer.await {
                 Ok(value) => call.resolve(value),
-                Err(error) => call.reject(error.to_string()),
+                Err(error) if stand_in => call.throw(error),
+                Err(error) => call.reject(error.message),
             }
             Ok(())
         })
@@ -2785,8 +2787,9 @@ impl Keyboard {
 
     /// Holds modifier keys down (`"mod"`, `"shift"`, `"alt"`, `"ctrl"`,
     /// `"meta"`, joined by `+`) until `up`: the presses, drags and hovers
-    /// meanwhile carry them (a Mod-click, a Shift-drag). Headless and on Linux;
-    /// elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// meanwhile carry them (a Mod-click, a Shift-drag). In a headless
+    /// run a focused view also hears each modifier's press and release.
+    /// Headless, Linux and Windows; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn down(this: Instance<Self>, keys: String) -> Result<(), JsError> {
         let steps = this.with(|k| k.steps.clone());
         steps.run(move |app| app.hold_keys(&keys, true)).await
@@ -3219,7 +3222,7 @@ impl App {
     }
 
     /// The views on screen as a tree, for layout checks: each node has its
-    /// `type`, `testID` (absent without one), `frame` in the window's
+    /// `type`, `testID` (absent without one), `frame` in the root's
     /// points, `hidden`, `clipped` and the nodes inside it (`children`).
     /// Styles are not here: read them with `viewStyle` and `spanStyle`.
     pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {

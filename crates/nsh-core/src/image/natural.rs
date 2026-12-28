@@ -30,8 +30,9 @@ impl Natural {
         }
     }
 
-    /// The natural size of the encoded `bytes`, from their header (an SVG:
-    /// parsed), when it can be read without decoding them.
+    /// The natural size of the encoded `bytes` as shown, from their header (an
+    /// SVG: parsed), when it can be read without decoding them. A photo stored
+    /// sideways (EXIF orientations 5 to 8) has its sides swapped.
     pub fn of(bytes: &[u8]) -> Option<Natural> {
         #[cfg(feature = "svg")]
         if crate::svg::sniff(bytes) {
@@ -39,13 +40,66 @@ impl Natural {
         }
         let (width, height) = crate::image::header::blob_size(bytes)?;
         let side = |n: u32| (n > 0).then_some(n);
-        Some(Natural::Pixels(side(width)?, side(height)?))
+        let (width, height) = (side(width)?, side(height)?);
+        Some(if crate::image::header::sideways(bytes) {
+            Natural::Pixels(height, width)
+        } else {
+            Natural::Pixels(width, height)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_photo_stored_sideways_has_the_size_it_is_shown_at() {
+        let exif = |turn: u8| {
+            let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+            exif.extend([turn, 0, 0, 0, 0, 0, 0, 0]);
+            exif
+        };
+        // Headers of 4 × 2 pixels, with the EXIF before or after the PNG's data.
+        let jpeg = |turn| {
+            let mut bytes = b"\xff\xd8\xff\xe1\0\x22Exif\0\0".to_vec();
+            bytes.extend(exif(turn));
+            bytes.extend(b"\xff\xc0\0\x0b\x08\0\x02\0\x04\x01\x01\x11\0");
+            bytes
+        };
+        let png = |turn, late: bool| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x04\0\0\0\x02".to_vec();
+            bytes.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            if late {
+                bytes.extend(b"\0\0\0\0IDAT\0\0\0\0");
+            }
+            bytes.extend(b"\0\0\0\x1aeXIf");
+            bytes.extend(exif(turn));
+            bytes.extend([0; 4]);
+            bytes
+        };
+        let webp = |turn| {
+            let mut bytes = b"RIFF\x34\0\0\0WEBPVP8X\x0a\0\0\0\x08\0\0\0".to_vec();
+            bytes.extend(b"\x03\0\0\x01\0\0EXIF\x1a\0\0\0");
+            bytes.extend(exif(turn));
+            bytes
+        };
+        let (stored, turned) = (Natural::Pixels(4, 2), Natural::Pixels(2, 4));
+        for turn in 0..=9 {
+            let shown = if (5..=8).contains(&turn) {
+                turned
+            } else {
+                stored
+            };
+            for bytes in [jpeg(turn), png(turn, false), webp(turn)] {
+                assert_eq!(Natural::of(&bytes), Some(shown), "{turn} {bytes:x?}");
+                for end in 0..bytes.len() {
+                    let _ = Natural::of(&bytes[..end]); // Cut short: no panic.
+                }
+            }
+            assert_eq!(Natural::of(&png(turn, true)), Some(stored));
+        }
+    }
 
     #[test]
     fn an_invalid_density_argument_means_one_x() {

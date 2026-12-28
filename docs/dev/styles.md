@@ -196,8 +196,10 @@
   context isolates it); `block` boxes never collapse margins with their children (an unset `align-content` resolves to
   `flex-start`, which makes taffy's block a formatting context); strings keep their whitespace (`whitespace-*` sets
   wrapping only; the JSX compiler collapses literal JSX text); `transition` / `transition-all` animate their groups
-  (`TransitionProps`: colors, opacity, transform, shadows, shape; `transition-all` adds the clip path and the mask), and filters, backdrop filters, gradients and layout
-  take their new values at once; `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
+  (`TransitionProps`: colors, opacity, transform, shadows and filters; `transition-all` adds shape, clip path and mask).
+  Windows and Linux interpolate matching filter functions in order, using each function's identity for `none`;
+  the web delegates to CSS. Backdrop filters, gradients and layout take their new values at once;
+  `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
   browsers' `:focus-visible`: the platforms report only how the user last gave input (`InputModality`: a key, or a
   pointer, pen or finger going down; `EngineControl::set_input_modality`), and the core decides (`classes.rs`
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so
@@ -248,10 +250,13 @@
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
-  target, `none` at the top of what it blocks, and nothing below that (`classes.rs` `update_pointer_events`, run over
-  a region when a style or a class, an insert or a removal changes it; the node
-  keeps what it mounts, `class_pointer`, so only changes are sent; `pointer_none_classes` counts the views with
-  `none`, so apps without one skip it).
+  target, `none` at the top of what it blocks, and nothing below that. A popup or dialog inherits none of it from the
+  view that opens it, which its native view is not in. The native view of a popup in a dialog is in the dialog's, so a
+  dialog that is `none` itself mounts `box-none` while a popup is in it; one that is `box-only` blocks it.
+  `classes.rs` `update_pointer_events` runs over a region when a style or a class, an insert or a removal changes it;
+  the node keeps what it mounts, `class_pointer`, so only changes are sent, and what its own classes say in
+  `pointer_bits`, which the walks and hit tests read of every view they pass. `pointer_none_classes` counts the views
+  with `none`, so apps without one skip it.
 - **`currentColor`**: a border, an outline or a ring whose classes set a width and no color (`border`, `outline-2`,
   `ring`; preflight's `border: 0 solid`) is drawn in the node's text color: its inline style's, its classes', else the one
   it inherits, else black (`CurrentColor`, `Decl::CurrentColor`; such classes depend on `deps::CURRENT_COLOR`). Each node
@@ -309,7 +314,10 @@
   `backgroundClip: "text"` (`Effects::background_clip_text`; the web emits CSS `background-clip: text`, GPUI skips the
   background box and colors the glyphs with the first visible gradient stop, Windows uses only the top layer, a terminal colors each glyph with the background sampled at its Cells; Apple, Android and Linux clip every layer to the glyphs),
   `backgroundImage` (linear / radial / conic gradients and their `repeating-` forms,
-  drawn over `backgroundColor` as in CSS; a repeating gradient's stops repeat with period last − first both ways
+  drawn over `backgroundColor` as in CSS; `GradientSize::radii` resolves a radial gradient's size keyword or explicit
+  radii against the box, for both painting and the line length. A circle takes one length for both axes; an ellipse
+  takes two `DefiniteLength`s, fractions of the width and height or lengths. Android receives both axes after the
+  center for size 4 only, the web emits CSS. A repeating gradient's stops repeat with period last − first both ways
   over the whole box, a radial one's rings out to its farthest corner: Core Animation's gradient layers and Android's
   shaders repeat nothing, so macOS and iOS take `Gradient::unrolled_stops` (the stops repeated over the line, cut at
   its ends with the colors there, at most 16384; a period of at most 1e-4 of the line is drawn once) and Android's

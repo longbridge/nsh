@@ -137,6 +137,62 @@ fn record_installed(
 /// The [`LOCK`] files this process has locked, open until it exits.
 static HELD: Mutex<Vec<(PathBuf, std::fs::File)>> = Mutex::new(Vec::new());
 
+/// The updates directory of each app that runs, or is about to, in this
+/// process.
+static RUNNING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// An app that runs from the updates in a directory, until dropped: from
+/// the moment its launch picks what runs ([`Picked`]), as its engine may
+/// start much later (a view that has no size yet).
+#[derive(Debug)]
+pub(crate) struct Running(PathBuf);
+
+impl Running {
+    pub(crate) fn from(updates: PathBuf) -> Running {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        running.push(updates.clone());
+        Running(updates)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = running.iter().position(|updates| *updates == self.0) {
+            running.swap_remove(at);
+        }
+    }
+}
+
+/// The [`Running`] of a bundle a launch picked, until its engine takes it.
+/// A copy of the bundle has none: it counts once its own engine starts.
+#[derive(Debug, Default)]
+pub(crate) struct Picked(Option<Running>);
+
+impl Picked {
+    /// The engine that starts from `updates` counts from here on.
+    pub(crate) fn start(&mut self, updates: PathBuf) -> Running {
+        match self.0.take() {
+            Some(running) if running.0 == updates => running,
+            _ => Running::from(updates),
+        }
+    }
+}
+
+impl Clone for Picked {
+    fn clone(&self) -> Picked {
+        Picked::default()
+    }
+}
+
+/// Whether more than one app of this process runs from `updates`
+/// (several views of an app): a launch in place of one would delete the
+/// files another one reads.
+pub(crate) fn shared(updates: &Path) -> bool {
+    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    running.iter().filter(|of| *of == updates).count() > 1
+}
+
 /// The update state of app `app_id` under `support_dir` (the directory
 /// each app has a directory of its own in, as
 /// [`crate::EngineConfig::support_dir`]): `<support_dir>/<app id>/updates`,
@@ -193,7 +249,10 @@ impl Launch {
 /// not run. Never fails: any problem with a package is
 /// logged and the shipped bundle runs. On desktops, launched while the app
 /// runs already, it leaves a trial of that process alone; an app that runs
-/// once starts none either, as this process will hand over and exit.
+/// once starts none either, as this process will hand over and exit. A host
+/// that narrows what the app may do sets [`Bundle::policy`] on `shipped`:
+/// one set on the result is gone once the app restarts in place
+/// (`restartToPackage` on iOS).
 pub fn launch(
     shipped: Bundle,
     resources: &Path,
@@ -208,6 +267,10 @@ pub fn launch(
         shipped.system_paths.installed_assets = Some(assets.clone());
     }
     let access = access(config.as_deref(), support_dir, resources);
+    let launcher = config
+        .is_some()
+        .then(|| Launcher::of(&mut shipped, resources, support_dir, host))
+        .flatten();
     let mut launch = match run_package(&mut shipped, config, support_dir, host, access) {
         Some(run) => Launch {
             bundle: run.bundle,
@@ -250,7 +313,79 @@ pub fn launch(
             trial
         });
     }
+    launch.bundle.launcher = launcher;
     launch
+}
+
+/// [`launch`] again in the process that launched the app, for a platform
+/// whose apps cannot start themselves again ([`Bundle::with_relaunch`]).
+/// The engine that runs is stopped before: its trial ends with it, and the
+/// files a launch replaces are its package's.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Launcher {
+    /// The shipped bundle as [`launch`] got it, without its code, which a
+    /// running app needs no second copy of.
+    shipped: Bundle,
+    path: PathBuf,
+    resources: PathBuf,
+    support_dir: Option<PathBuf>,
+    host: HostProfile,
+}
+
+impl Launcher {
+    /// `None` for a bundle that was not read from a file.
+    fn of(
+        shipped: &mut Bundle,
+        resources: &Path,
+        support_dir: Option<&Path>,
+        host: &HostProfile,
+    ) -> Option<Arc<Launcher>> {
+        let path = shipped.path.clone()?;
+        let code = std::mem::replace(&mut shipped.code, BundleCode::Source(String::new()));
+        let without_code = shipped.clone();
+        shipped.code = code;
+        Some(Arc::new(Launcher {
+            shipped: without_code,
+            path,
+            resources: resources.to_owned(),
+            support_dir: support_dir.map(Path::to_owned),
+            host: host.clone(),
+        }))
+    }
+
+    /// With links in its paths resolved: a link that names another directory
+    /// later does not have another app launched.
+    pub(crate) fn resolved(&self) -> Option<Launcher> {
+        Some(Launcher {
+            shipped: self.shipped.clone(),
+            path: nsh_core::access::canonicalize(&self.path).ok()?,
+            resources: nsh_core::access::canonicalize(&self.resources).ok()?,
+            support_dir: self.support_dir.clone(),
+            host: self.host.clone(),
+        })
+    }
+
+    /// Whether what it reads again, the bundle's file and the resources,
+    /// lies where `inside` says.
+    pub fn is_inside(&self, inside: impl Fn(&Path) -> bool) -> bool {
+        inside(&self.path) && inside(&self.resources)
+    }
+
+    /// Picks what runs now, as [`launch`] does at a start.
+    pub fn launch(&self) -> std::io::Result<Launch> {
+        // SAFETY: whoever read this file into the bundle this launcher is of
+        // answered for it ([`Bundle::read_trusted`]).
+        let read = unsafe { Bundle::read_trusted(&self.path) }?;
+        let mut shipped = self.shipped.clone();
+        shipped.code = read.code;
+        Ok(launch(
+            shipped,
+            &self.resources,
+            self.support_dir.as_deref(),
+            &self.host,
+        ))
+    }
 }
 
 /// What a launch may change in the app's updates.
@@ -508,10 +643,15 @@ fn run_package(
         shipped.app_id.as_deref(),
     )?;
     let dir = updates_dir(support_dir?, &update.app_id);
+    let picked = Picked(Some(Running::from(dir.clone())));
     let chosen = if access.may_change(&dir) {
-        choose(&dir, &update, host)?
+        choose(&dir, &update, host)
     } else {
-        choose_installed(&dir, &update, host)?
+        choose_installed(&dir, &update, host)
+    };
+    let Some(chosen) = chosen else {
+        shipped.picked = picked;
+        return None;
     };
     let app = chosen.loaded.app.clone();
     log::info!(
@@ -521,9 +661,11 @@ fn run_package(
         app.build,
         update.build
     );
+    let mut bundle = as_shipped(chosen.loaded.bundle, shipped, chosen.trial);
+    bundle.picked = picked;
     Some(PackageRun {
         assets: chosen.loaded.assets.clone(),
-        bundle: as_shipped(chosen.loaded.bundle, shipped, chosen.trial),
+        bundle,
         app,
     })
 }
@@ -1035,12 +1177,25 @@ impl PackageTrial {
         (!self.done.swap(true, Ordering::SeqCst)).then_some(guard)
     }
 
+    /// `trying.nshpkg` holds another package than the one on this trial:
+    /// another view of the app was launched meanwhile. One that cannot be
+    /// read is not known to.
+    fn replaced(&self) -> bool {
+        std::fs::read(self.dir.join(TRYING))
+            .ok()
+            .and_then(|bytes| nsh_package::identity(&bytes).ok())
+            .is_some_and(|sha256| sha256 != self.receipt.sha256)
+    }
+
     /// Installs it, unless it was revoked meanwhile: the package installed
     /// before stays. Accepting its build first would have the launch after a
     /// crash in between refuse that one as too old, having deleted this one
     /// as never proven.
     fn accept(&self) -> Result<(), String> {
         let trying = self.dir.join(TRYING);
+        if self.replaced() {
+            return Err(format!("{TRYING} is another package by now"));
+        }
         // It is not lost to files that cannot be read now: each launch
         // verifies it again.
         if let Ok(trust) = self.shipped.trust(&self.dir)
@@ -1076,7 +1231,9 @@ impl Trial for PackageTrial {
             self.receipt.app.build,
             error.message
         );
-        remove(&self.dir.join(TRYING));
+        if !self.replaced() {
+            remove(&self.dir.join(TRYING));
+        }
     }
 }
 
@@ -2981,6 +3138,34 @@ mod tests {
         assert!(!dir.join(CURRENT).exists());
     }
 
+    /// An app build with another root takes updates again, whatever build a
+    /// key of the root before reached.
+    #[test]
+    fn an_app_with_a_new_root_starts_from_its_own_build() {
+        let (old, new, dir) = (Keys::new(), Keys::new(), temp("new-root"));
+        put(&dir, NEXT, &old.package(ID, u64::MAX));
+        let chosen = choose(&dir, &old.shipped(1), &any_host()).unwrap();
+        chosen.trial.unwrap().healthy();
+        assert_eq!(accepted(&dir, &old, ID), Some(u64::MAX));
+        // The app build that trusts the new root runs its own code.
+        assert!(choose(&dir, &new.shipped(5), &any_host()).is_none());
+        assert!(!dir.join(CURRENT).exists());
+        // Its next package is taken, runs and is accepted.
+        put(&dir, NEXT, &new.package(ID, 7));
+        let roots = [new.root.public().to_base64()];
+        verify_download(&dir.join(NEXT), &dir, ID, &roots, 5, &any_host()).unwrap();
+        let chosen = choose(&dir, &new.shipped(5), &any_host()).unwrap();
+        assert_eq!(chosen.loaded.app.build, 7);
+        chosen.trial.unwrap().healthy();
+        assert_eq!(accepted(&dir, &new, ID), Some(7));
+        let again = choose(&dir, &new.shipped(5), &any_host()).unwrap();
+        assert_eq!((again.loaded.app.build, again.trial.is_none()), (7, true));
+        // Older builds are refused, as before.
+        put(&dir, NEXT, &new.package(ID, 6));
+        let err = verify_download(&dir.join(NEXT), &dir, ID, &roots, 5, &any_host()).unwrap_err();
+        assert!(err.contains("build 6 is older than build 7"), "{err}");
+    }
+
     #[test]
     fn an_older_download_than_the_installed_package_is_refused() {
         let (keys, dir) = (Keys::new(), temp("older"));
@@ -3634,9 +3819,10 @@ mod tests {
         );
     }
 
-    /// The build `trust` in `updates` accepted for `id`.
-    fn accepted(updates: &Path, id: &str) -> Option<u64> {
-        TrustStore::open(updates.join(TRUST))
+    /// The build `trust` in `updates` accepted for `id`, for an app that
+    /// trusts the root of `keys`.
+    fn accepted(updates: &Path, keys: &Keys, id: &str) -> Option<u64> {
+        open_trust(updates, &[keys.root.public()])
             .unwrap()
             .accepted_build(id)
     }
@@ -3662,11 +3848,11 @@ mod tests {
         // too.
         chosen.trial.unwrap().healthy();
         assert!(dir.join(CURRENT).exists() && !dir.join(TRYING).exists());
-        assert_eq!(accepted(&dir, ID), Some(2));
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
         // It runs, off trial, for as long as the record cannot be written.
         let again = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
         assert_eq!((again.loaded.app.build, again.trial.is_none()), (3, true));
-        assert_eq!(accepted(&dir, ID), Some(2));
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
         // Nor does an older download replace it meanwhile.
         put(&dir, NEXT, &keys.package(ID, 2));
         let again = choose(&dir, &keys.shipped(1), &any_host());
@@ -3675,7 +3861,7 @@ mod tests {
         // Then the launch records it: older builds are refused again.
         std::fs::remove_dir(blocked).unwrap();
         choose(&dir, &keys.shipped(1), &any_host()).unwrap();
-        assert_eq!(accepted(&dir, ID), Some(3));
+        assert_eq!(accepted(&dir, &keys, ID), Some(3));
     }
 
     #[test]
@@ -3690,7 +3876,7 @@ mod tests {
         std::fs::rename(dir.join(CURRENT), dir.join("aside")).unwrap();
         std::fs::create_dir_all(dir.join(CURRENT).join("x")).unwrap();
         chosen.trial.unwrap().healthy();
-        assert_eq!(accepted(&dir, ID), Some(2));
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
         std::fs::remove_dir_all(dir.join(CURRENT)).unwrap();
         std::fs::rename(dir.join("aside"), dir.join(CURRENT)).unwrap();
         let back = choose(&dir, &keys.shipped(1), &any_host());
@@ -3783,7 +3969,7 @@ mod tests {
         chosen.trial.unwrap().healthy();
         let back = choose(&dir, &keys.shipped(1), &any_host());
         assert_eq!(chosen_build(&back), Some(2));
-        assert_eq!(accepted(&dir, ID), Some(2));
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
     }
 
     #[test]
@@ -3797,11 +3983,11 @@ mod tests {
         let blocked = block_trust(&updates);
         launched.trial.unwrap().healthy();
         assert!(dir.join(CURRENT).exists() && !dir.join(TRYING).exists());
-        assert_eq!(accepted(&updates, EXT), None);
+        assert_eq!(accepted(&updates, &keys, EXT), None);
         std::fs::remove_dir(blocked).unwrap();
         let again = choose_ext(&keys, &updates).unwrap().unwrap();
         assert_eq!((again.build, again.trial.is_none()), (2, true));
-        assert_eq!(accepted(&updates, EXT), Some(2));
+        assert_eq!(accepted(&updates, &keys, EXT), Some(2));
     }
 
     #[test]

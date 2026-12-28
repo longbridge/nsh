@@ -69,6 +69,7 @@ impl<M: TextEngine> Core<M> {
         }
         if self.layout.set_style(layout, style) {
             self.needs_layout = true;
+            self.selected_texts_changed(key);
         }
     }
 
@@ -381,6 +382,7 @@ impl<M: TextEngine> Core<M> {
             && color_transition(&node.view_style) != color_transition(new_view);
         let transform_plain_changed = !view_same
             && node.view_style.transform.ops().is_empty() != new_view.transform.ops().is_empty();
+        let hidden_changed = !view_same && node.view_style.hidden != new_view.hidden;
         view.install(&mut node.view_style);
         text.install(&mut node.text_style);
         if paint_changed {
@@ -389,6 +391,9 @@ impl<M: TextEngine> Core<M> {
         node.set_rare(animated, |r| &mut r.animated);
         node.z_index = z_index;
         node.set_rare(vertical_align, |r| &mut r.vertical_align);
+        if hidden_changed {
+            self.selected_texts_changed(key);
+        }
         if transform_plain_changed {
             self.invalidate_parent_column(key);
         }
@@ -442,6 +447,8 @@ impl<M: TextEngine> Core<M> {
             .layout
             .is_some_and(|l| self.layout.displays_none(l));
         if hid_before != hid_after {
+            // The frame of an empty view may stay as it is.
+            self.selected_texts_changed(key);
             if self.nodes[key as usize].subtree_overlays > 0 {
                 self.queue_overlays_in(key, true);
             }
@@ -607,16 +614,20 @@ impl<M: TextEngine> Core<M> {
         self.fitted_pending = pending;
     }
 
-    fn enclosing_text_font_multiplier(&self, key: Key) -> f32 {
+    /// The factor applied to text of `size` in the text around `key`.
+    fn enclosing_text_font_multiplier(&self, key: Key, size: Points) -> f32 {
         let mut k = self.nodes[key as usize].parent;
         while k != NO_KEY {
             let node = &self.nodes[k as usize];
             if node.kind == Kind::Text && !node.inline {
-                return node.rare().paragraph.font_multiplier(self.font_scale);
+                return node
+                    .rare()
+                    .paragraph
+                    .font_multiplier(&self.font_scaling, size);
             }
             k = node.parent;
         }
-        self.font_scale
+        self.font_scaling.multiplier(size)
     }
 
     fn canvas_natural_size(
@@ -628,8 +639,9 @@ impl<M: TextEngine> Core<M> {
         let Some(base) = self.nodes[key as usize].rare().canvas_font_size else {
             return Some(fit.size);
         };
-        let multiplier = self.enclosing_text_font_multiplier(key);
-        let raw = self.font_size_at(key) * multiplier / base.0;
+        let size = self.font_size_at(key);
+        let multiplier = self.enclosing_text_font_multiplier(key, Points(size));
+        let raw = size * multiplier / base.0;
         let scale = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
         Some(Size::new(
             Points(fit.size.width.0 * scale),
@@ -837,6 +849,8 @@ impl<M: TextEngine> Core<M> {
                     self.layout.mark_dirty(layout);
                 }
                 self.needs_layout = true;
+                // It is read from its other end.
+                self.mark(key, dirty::VIEW_PROPS);
             }
             self.mark(key, dirty::SCROLL);
         }

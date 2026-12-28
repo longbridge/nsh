@@ -125,14 +125,19 @@
   the content of those that changed size). The platforms know nothing of the scope: before handing out the batch,
   the core leads each run of frames with the layout animation it takes, an empty one for the rest
   (`core/layout_scope.rs`), as the platforms animate a frame with the last `MountItem::LayoutAnimation` before it.
+  With reduced motion the core plays neither kind, except on `LayoutCurve::Keyboard`: the system still slides its
+  keyboard in, and what makes room for it moves along (`Core::layout_animates`). A commit's animation then goes out
+  without its phases, as the browser runtime ends `configureNext` (`onEnd`) with the batch it comes in.
   Insertions and removals are not scoped (their animations are decided per batch on iOS, Android and the web).
   A list's rows under a turn's layout animation (`core/list_motion.rs`): the core's `ScrollBy` that keeps what shows
   in place (an inverted list's distance from the end, the visible rows) applies at once on the platforms, and a
   recycled cell's frame was another row's. So each list's commit leads a run of frames without animation (the rows
   that stay where they showed when the turn began, moved by what the core scrolled the list since; the cells placed
   for another row, with their content, at their new place) and, after the scroll, the turn's animation with the
-  rows' new frames, which they slide to. The engine keeps frames of one view apart in different runs
-  (`keep_last_sets`).
+  rows' new frames, which they slide to. The engine keeps a view's last frame under each animation
+  (`keep_last_sets`). What a recycled cell showed before was never at its new place, so what is taken out of it goes
+  at once as well (`Core::drop_left_rows`), where the animation's `delete` would fade it out there. That is settled
+  before the shared elements pair: an old `sharedBounds` view on its way out of the cell crossfades as any other.
 - **A physical layout spring** (`LayoutCurve::Spring(Spring)`, `LayoutTransition::spring`): gpui-base's spring,
   `Spring::new(response_ms)` (critically damped, the undamped period `response_ms`) or `Spring::from_stiffness(k)`
   (a mass of 1, as Material 3 Expressive gives its springs), shaped by `.damping_ratio(ζ)`. It is the same `Spring`
@@ -166,6 +171,13 @@
   draws the whole text in over its runs (`Live::text_color`, `transition::recolor`: when the text is one color before
   and after), the way it draws an animated `color`, so no frame typesets the text again; `nsh_core::animation::Animator` holds the graph with its bindings to views, gestures and scroll views
   and hands each bound view its `AnimValues`.
+- **Transform lists of different steps** (desktops, `mix_transform` in `transition.rs`): a list that lacks some of the
+  other's steps stands at their identity, so a class with a `translate-*` or a `scale-*` moves a view that also has
+  steps bound to animated values (`Toast`'s swipe, `bind_translate_x`). A step the new style lacks is lent to the list
+  until the transition ends (`Transform::push_lent`). `AnimationProp::Transform(i)` counts the style's own steps only:
+  a backend that goes through the list reads it with `Transform::animated_ops` or `Transform::matrix`, never the
+  animated value at a step's position in `ops()`. Lists that swap steps only `transform` has (a skew, a 3D rotation)
+  change at once.
 - **Style transitions on a spring** (`Transition::spring`: `transitionTimingFunction: "spring(k, c, m)"`, the class
   `ease-spring-[k,c,m]`, `Styled::ease_spring`): the same `Spring` a layout spring takes, released at rest (but see
   the next item), lasting
@@ -189,7 +201,9 @@
   are of different kinds (a shadow and `none`). `web/spring-browser.test.mjs` checks both. On iOS, UIKit's layout
   springs add up, so an interrupted one keeps its speed by itself; the springs NSH gives a layer (style transitions,
   and what is drawn at a view's size in `Decor::apply_along`) replace each other, and take the speed over in
-  `spring.rs` as `initialVelocity`: one number per property, as in a CSS transition.
+  `spring.rs` as `initialVelocity`: one number per property, as in a CSS transition. A press can end before the first
+  frame. When the layer already shows the requested value, `interaction.rs` cancels a transition on that property
+  headed to a different value so the pressed style cannot appear after release.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
   iOS waits for a view it has styled before, Android for one with a style to transition from). `Mounter.style` sets the

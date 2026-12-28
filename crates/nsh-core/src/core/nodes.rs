@@ -397,8 +397,13 @@ impl<M: TextEngine> Core<M> {
         {
             self.scrollbars_pending.push(key);
         }
-        if kind.is_root() && kind != Kind::Overlay {
-            self.add_root(key);
+        if kind.is_root() {
+            if matches!(kind, Kind::Overlay | Kind::Modal) {
+                self.nodes[key as usize].pointer_bits |= pointer_bit::APART;
+            }
+            if kind != Kind::Overlay {
+                self.add_root(key);
+            }
         }
         if kind == Kind::Input {
             self.measure_input(key);
@@ -515,6 +520,8 @@ impl<M: TextEngine> Core<M> {
         }
         node.kind = kind;
         node.scroll = fresh.scroll;
+        node.prop_bits &= !prop_bit::OWN_SMOOTH_WHEEL;
+        node.pointer_bits &= !pointer_bit::APART;
         node.list = fresh.list;
         node.input = fresh.input;
         node.root = fresh.root;
@@ -828,10 +835,12 @@ impl<M: TextEngine> Core<M> {
             locale: Some(self.components.shaping_locale),
             ..AttributedText::default()
         };
-        let mut style = scaled(
-            self.inherited_text_style(key).inherit(&node.text_style),
-            node.rare().paragraph.font_multiplier(self.font_scale),
-        );
+        let style = self.inherited_text_style(key).inherit(&node.text_style);
+        let multiplier = node
+            .rare()
+            .paragraph
+            .font_multiplier(&self.font_scaling, style.font_size);
+        let mut style = scaled(style, multiplier);
         if !placeholder && !self.text_engine.supports_input_font_features() {
             style.font_feature_settings = Default::default();
             style.font_variation_settings = Default::default();

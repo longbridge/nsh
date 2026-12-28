@@ -56,7 +56,8 @@ impl MapResult {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StepMap {
-    /// Triples of start, old size and new size, in increasing order.
+    /// Triples of start, old size and new size, in increasing order. One
+    /// or two numbers left over at the end are ignored.
     pub ranges: Vec<usize>,
     /// Maps from the new document to the old one.
     pub inverted: bool,
@@ -84,8 +85,17 @@ impl StepMap {
         }
     }
 
-    fn indices(&self) -> (usize, usize) {
-        if self.inverted { (2, 1) } else { (1, 2) }
+    // The start, old size and new size of every range, as this map's
+    // direction reads them.
+    fn triples(&self) -> impl Iterator<Item = (usize, usize, usize)> {
+        let (triples, _) = self.ranges.as_chunks::<3>();
+        triples.iter().map(|&[start, old_size, new_size]| {
+            if self.inverted {
+                (start, new_size, old_size)
+            } else {
+                (start, old_size, new_size)
+            }
+        })
     }
 
     pub(crate) fn recover(&self, (index, offset): (usize, usize)) -> usize {
@@ -100,16 +110,12 @@ impl StepMap {
 
     fn map_inner(&self, pos: usize, assoc: i8) -> MapResult {
         let mut diff: isize = 0;
-        let (old_index, new_index) = self.indices();
-        let mut i = 0;
-        while i < self.ranges.len() {
-            let start = self.ranges[i] as isize - if self.inverted { diff } else { 0 };
+        for (i, (start, old_size, new_size)) in self.triples().enumerate() {
+            let start = start as isize - if self.inverted { diff } else { 0 };
             let start = start as usize;
             if start > pos {
                 break;
             }
-            let old_size = self.ranges[i + old_index];
-            let new_size = self.ranges[i + new_index];
             let end = start + old_size;
             if pos <= end {
                 let side = if old_size == 0 {
@@ -126,7 +132,7 @@ impl StepMap {
                 let recover = if pos == edge {
                     None
                 } else {
-                    Some((i / 3, pos - start))
+                    Some((i, pos - start))
                 };
                 let mut del = 0;
                 if old_size != 0 {
@@ -144,7 +150,6 @@ impl StepMap {
                 return MapResult::new(result, del, recover);
             }
             diff += new_size as isize - old_size as isize;
-            i += 3;
         }
         MapResult::new((pos as isize + diff) as usize, 0, None)
     }
@@ -152,15 +157,11 @@ impl StepMap {
     /// Calls `f(old_start, old_end, new_start, new_end)` for every
     /// changed range.
     pub fn for_each(&self, mut f: impl FnMut(usize, usize, usize, usize)) {
-        let (old_index, new_index) = self.indices();
         let mut diff: isize = 0;
-        let mut i = 0;
-        while i < self.ranges.len() {
-            let start = self.ranges[i] as isize;
+        for (start, old_size, new_size) in self.triples() {
+            let start = start as isize;
             let old_start = (start - if self.inverted { diff } else { 0 }) as usize;
             let new_start = (start + if self.inverted { 0 } else { diff }) as usize;
-            let old_size = self.ranges[i + old_index];
-            let new_size = self.ranges[i + new_index];
             f(
                 old_start,
                 old_start + old_size,
@@ -168,7 +169,6 @@ impl StepMap {
                 new_start + new_size,
             );
             diff += new_size as isize - old_size as isize;
-            i += 3;
         }
     }
 
@@ -231,8 +231,10 @@ impl Mapping {
         }
     }
 
-    /// A mapping through the maps `from..to` of this one only.
+    /// A mapping through the maps `from..to` of this one only. Bounds past
+    /// the last map stop at it, and `from` after `to` holds no maps.
     pub fn slice(&self, from: usize, to: usize) -> Mapping {
+        let MappingRef { from, to, .. } = self.slice_ref(from, to);
         Mapping {
             maps: self.maps.clone(),
             mirror: self.mirror.clone(),
@@ -249,6 +251,8 @@ impl Mapping {
     /// [`Mapping::slice`] without copying the maps, for mapping positions
     /// through part of this mapping right away.
     pub(crate) fn slice_ref(&self, from: usize, to: usize) -> MappingRef<'_> {
+        let from = from.min(self.maps.len());
+        let to = to.max(from).min(self.maps.len());
         MappingRef {
             maps: &self.maps,
             mirror: &self.mirror,
@@ -542,6 +546,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_incomplete_range_is_ignored() {
+        // Alone, one or two numbers change nothing.
+        for ranges in [&[0][..], &[0, 1]] {
+            for map in [mk(ranges), mk(ranges).invert()] {
+                assert_eq!(map.map(0, 1), 0);
+                assert_eq!(map.map_result(5, -1).pos, 5);
+                map.for_each(|_, _, _, _| panic!("no complete range"));
+            }
+        }
+        // After a complete range, that one still counts.
+        let map = mk(&[2, 0, 4, 9, 1]);
+        for pos in 0..12 {
+            assert_eq!(map.map(pos, 1), mk(&[2, 0, 4]).map(pos, 1));
+        }
+        let mut seen = vec![];
+        map.for_each(|a, b, c, d| seen.push((a, b, c, d)));
+        assert_eq!(seen, vec![(2, 2, 2, 6)]);
+    }
+
+    #[test]
+    fn a_slice_out_of_bounds_holds_the_maps_there_are() {
+        for (from, to) in [(1, 0), (0, 5), (4, 5), (5, 4)] {
+            assert_eq!(Mapping::new().slice(from, to).map(3, 1), 3);
+            assert_eq!(Mapping::new().slice(from, to).map_result(3, 1).pos, 3);
+        }
+        assert_eq!(Mapping::new().slice_from(1).map(3, 1), 3);
+        // With the mirror, and without (`map`'s fold).
+        for mapping in [mixed(), Mapping::from_maps(mixed().maps)] {
+            let len = mapping.maps.len();
+            for pos in 0..20 {
+                let past_the_end = mapping.slice(1, len + 3);
+                assert_eq!(past_the_end.map(pos, 1), mapping.slice(1, len).map(pos, 1));
+                assert_eq!(
+                    past_the_end.map_result(pos, 1),
+                    mapping.slice(1, len).map_result(pos, 1)
+                );
+                assert_eq!(mapping.slice(3, 1).map(pos, 1), pos);
+                assert_eq!(mapping.slice(3, 1).map_result(pos, 1).pos, pos);
+                assert_eq!(mapping.slice_from(len + 1).map(pos, 1), pos);
+                assert_eq!(mapping.slice_from_ref(len + 1).map(pos, 1), pos);
+                assert_eq!(mapping.slice_ref(3, 1).map(pos, 1), pos);
+            }
+        }
+    }
+
+    #[test]
+    fn a_map_appended_to_a_slice_out_of_bounds_is_used() {
+        let mut slice = Mapping::new().slice(4, 5);
+        slice.append_map(mk(&[0, 0, 2]), None);
+        assert_eq!(slice.map(3, 1), 5);
+        // The maps before `from` stay out.
+        let mut slice = Mapping::from_maps(vec![mk(&[0, 0, 7]); 3]).slice(3, 1);
+        slice.append_map(mk(&[0, 0, 2]), None);
+        assert_eq!(slice.map(3, 1), 5);
     }
 
     /// Run with `--ignored --nocapture` in release for the numbers: a

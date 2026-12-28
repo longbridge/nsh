@@ -409,8 +409,8 @@ ignores per-app `android.extractNativeLibs`.
 
 The manifest declares the permissions NSH's own features need: `INTERNET`, `ACCESS_NETWORK_STATE` for
 [`network()`](./device-and-environment.md#the-network), `POST_NOTIFICATIONS` for
-[notifications](./sandbox-and-capabilities.md#notifications), `RECORD_AUDIO` and `CAMERA` for a web view's `media`,
-and the signature permission `<package>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (androidx's name) that keeps the
+[notifications](./sandbox-and-capabilities.md#notifications), `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS` and `CAMERA` for a
+web view's `media`, and the signature permission `<package>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (androidx's name) that keeps the
 receivers registered at run time to the app before Android 13. `android.permissions` adds
 others, for code of the app or an extension that calls Android itself: a bare name is one of Android's
 (`android.permission.<NAME>`), a dotted one is written as it is.
@@ -433,7 +433,8 @@ An entry may be a string or an object with `name` and optional `<uses-permission
 `"neverForLocation"`; NSH checks the flag token syntax, and `aapt2` validates the flag names against the target Android
 SDK when building). An entry in `nsh.json` takes precedence over crates and AAR libraries for that permission name
 (settling any `usesPermissionFlags` clash between them), while NSH's own built-in permissions (`INTERNET`,
-`ACCESS_NETWORK_STATE`, and when enabled `POST_NOTIFICATIONS`, `RECORD_AUDIO` and `CAMERA`) always stay unconditional.
+`ACCESS_NETWORK_STATE`, and when enabled `POST_NOTIFICATIONS`, `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS` and
+`CAMERA`) always stay unconditional.
 A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is installed. A runtime permission
 (`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
 declares the same extra permissions as the packaged app.
@@ -1565,7 +1566,8 @@ launcher's visual effects. Keep the artwork within the central circle of 66dp: a
 
 - `foreground`: an SVG, or a square PNG ideally 432×432 or larger, with a transparent background.
 - `background`: a color (`"#rrggbb"`, `"#rrggbbaa"`), or a square SVG or PNG.
-- `monochrome` (optional): an SVG or a square PNG, the artwork in one color on transparent, which Android 13 and later tint for themed icons.
+- `monochrome` (optional): an SVG or a square PNG, the artwork in one color on transparent, which Android 13 and later tint for themed icons. Its
+  outline is also the small icon of the app's notifications, in the status bar; without it, the outline of the foreground is.
 
 Only `icon.android` takes this form.
 
@@ -1665,7 +1667,7 @@ A packaged app declares the hardware NSH's own features use, from its `nsh.json`
 
 | Feature | iOS and macOS | Android |
 |---|---|---|
-| Web pages that capture media ([`capabilities.webview.media`](./sandbox-and-capabilities.md#webview)) | `NSMicrophoneUsageDescription`, `NSCameraUsageDescription`; on macOS the entitlements `com.apple.security.device.audio-input` and `com.apple.security.device.camera` | `RECORD_AUDIO`, `CAMERA` |
+| Web pages that capture media ([`capabilities.webview.media`](./sandbox-and-capabilities.md#webview)) | `NSMicrophoneUsageDescription`, `NSCameraUsageDescription`; on macOS the entitlements `com.apple.security.device.audio-input` and `com.apple.security.device.camera` | `RECORD_AUDIO` and `MODIFY_AUDIO_SETTINGS`, `CAMERA` |
 | [`Notifications`](../modules/nsh.md#notifications), when the app grants `notifications` or declares no capabilities | | `POST_NOTIFICATIONS` |
 
 The [nshm](./nshm.md) an app installs add what their features need: `nsh-extra`'s `speech`, for example, the
@@ -1713,7 +1715,7 @@ map that turns them into yours next to the package, as `<Name>-<target>.map`; ke
 
 ## Finding the runtime
 
-A Rust app builds its own runners, and so does a TSX app's package when Cargo is on the machine: they build in the generated workspace's `runner` profile, `release` with fat LTO over one codegen unit and without the symbol table, so linking one again after a change takes minutes rather than seconds, for a smaller executable. Without symbols, a crash report or a `RUST_BACKTRACE` backtrace of a packaged app shows addresses instead of Rust function names (a panic's message and source location are still logged); set `CARGO_PROFILE_RUNNER_STRIP=false` when packaging to keep them. Android's `libnsh.so` is the exception: the APK's copy is stripped, and the whole library, symbol table included, stays in `symbols/<abi>/` for `ndk-stack` and Play Console ([Android](./android.md#packaging)). A Rust app's development session is the other exception: `nsh run --target android` rebuilds its library on every Rust change, so it links plain `release` — no LTO, many codegen units — into its own `android-rust-run/`; the `runner` profile stays what this section is about, the artifacts `nsh package` ships. For TSX apps, `nsh package` looks for the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution). In a checkout of
+A Rust app builds its own runners in the generated workspace's `runner` profile — `release` with fat LTO, one codegen unit and without the symbol table: it takes minutes rather than seconds to relink after a change, for the smallest executable and full release runtime performance. Without symbols, a crash report or a `RUST_BACKTRACE` backtrace of a packaged app shows addresses instead of Rust function names (a panic's message and source location are still logged); set `CARGO_PROFILE_RUNNER_STRIP=false` when packaging to keep them. Android's `libnsh.so` is the exception: the APK's copy is stripped, and the whole library, symbol table included, stays in `symbols/<abi>/` for `ndk-stack` and Play Console ([Android](./android.md#packaging)). A Rust app's development session is the other exception: `nsh run --target android` rebuilds its library on every Rust change, so it links plain `release` — no LTO, many codegen units — into its own `android-rust-run/`; the `runner` profile stays what this section is about, the artifacts `nsh package` ships. For TSX apps, `nsh package` uses the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution, relinking its link kit to drop unused `nsh/base` parts when available). In a checkout of
 NSH it uses `target/<triple>/<profile>` and `target/android/<profile>`, with the CLI's own profile (a debug CLI uses
 debug runtimes): build them with `cargo build -p nsh-ios-app --target aarch64-apple-ios-sim` (or `aarch64-apple-ios`
 for devices) and `cargo xtask android` (add `--release` for a release CLI); `nsh-macos-app` (on macOS), `nsh-linux-app` (on Linux) and `nsh-windows-app` (on Windows) are built for this

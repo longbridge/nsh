@@ -475,6 +475,8 @@ fn hide_header(surface: &Surface, window: &gtk::Window) {
 pub(crate) fn set_titlebar(window: &gtk::Window, titlebar: Option<&gtk::Widget>) {
     let widget = window.upcast_ref::<gtk::Widget>();
     let mapped = widget.is_mapped();
+    // The active window is not minimized: it must not map minimized again.
+    let active = window.is_active();
     let tiled = window
         .surface()
         .and_downcast::<gdk::Toplevel>()
@@ -487,6 +489,9 @@ pub(crate) fn set_titlebar(window: &gtk::Window, titlebar: Option<&gtk::Widget>)
     }
     window.set_titlebar(titlebar);
     if mapped {
+        if active {
+            crate::window::forget_minimized(window);
+        }
         widget.map();
     }
 }
@@ -523,9 +528,7 @@ fn update_area(surface: &Surface) {
     let area = match &*surface.chrome.controls.borrow() {
         Some((start, end)) => {
             for slot in [start, end] {
-                let visible = !fullscreen && !slot.controls().is_empty();
-                slot.controls().set_visible(visible);
-                slot.set_visible(visible);
+                slot.show(fullscreen);
             }
             if fullscreen {
                 Edges::default()

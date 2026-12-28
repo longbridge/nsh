@@ -1938,7 +1938,7 @@ async fn run(
                 .or_else(|| crate::failure::code_of(&thrown.message).map(str::to_owned));
             let assertion = take_assertion().filter(|a| a.message == thrown.message);
             let mut failure = Failure::new(thrown.message);
-            failure.stack = thrown.stack;
+            failure.stack = thrown.stack.filter(|s| !s.is_empty());
             failure.code = code;
             if let Some(detail) = assertion {
                 failure.matcher = Some(detail.matcher);

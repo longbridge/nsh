@@ -1016,6 +1016,12 @@ fn a_gpu_view_of_an_unknown_renderer_draws_nothing() {
                 id: 2,
                 prop: Prop::Component("test/missing".into()),
             },
+            // gpuView sets the renderer name before spreading the view props.
+            Op::Listen {
+                id: 2,
+                event: EventKind::Error,
+                enabled: true,
+            },
             Op::Insert {
                 parent: ROOT_ID,
                 child: 2,
@@ -1031,6 +1037,42 @@ fn a_gpu_view_of_an_unknown_renderer_draws_nothing() {
             ..
         }
     )));
+    assert!(matches!(
+        &js_events(&mut c)[..],
+        [(2, EventKind::Error, EventPayload::Error { message })] if message.contains("test/missing")
+    ));
+
+    let named = |name: &str| Op::SetProp {
+        id: 2,
+        prop: Prop::Component(name.into()),
+    };
+    c.apply(named("test/missing")).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::ComponentProp("exposure".into(), Some(serde_json::json!(2))),
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
+
+    // Replaced before commit: a working renderer supersedes the failure.
+    c.apply(named("test/other")).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::GpuRenderer(Some(crate::gpu::GpuSource::new(1_u8))),
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
+
+    c.apply(named("test/missing")).unwrap();
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 2,
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
 }
 
 /// An inline child view inside a wrapping text is mounted as a real subview
@@ -3378,6 +3420,77 @@ fn overflowing_children_mount_their_area() {
     let batch = c.commit().unwrap();
     assert_eq!(overflow(&batch, 5), Some(None));
     assert_eq!(overflow(&batch, 2), Some(None));
+}
+
+/// A panel (4) that opens above a box of a fixed size (2), hung from a view
+/// of no height (3) as a composer's suggestions are, in a card (5). Only the
+/// box is laid out again, and Taffy counts no overflow for a view of no
+/// height, so the card's layout stands: its area still follows.
+#[test]
+fn a_view_opened_out_of_a_relayout_boundary_grows_the_areas_around() {
+    let mut c = core();
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let above = |id, height, bottom| {
+        style_op(
+            id,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("left", StyleValue::Number(0.0)),
+                ("right", StyleValue::Number(0.0)),
+                ("bottom", StyleValue::Number(bottom)),
+                ("height", StyleValue::Number(height)),
+            ],
+        )
+    };
+    apply(
+        &mut c,
+        vec![
+            create(5),
+            create(2),
+            create(3),
+            style_op(
+                5,
+                &[
+                    ("height", StyleValue::Number(40.0)),
+                    ("marginTop", StyleValue::Number(100.0)),
+                ],
+            ),
+            style_op(
+                2,
+                &[
+                    ("flexGrow", StyleValue::Number(1.0)),
+                    ("flexShrink", StyleValue::Number(1.0)),
+                    ("flexBasis", StyleValue::Number(0.0)),
+                ],
+            ),
+            above(3, 0.0, 40.0),
+            insert(2, 3),
+            insert(5, 2),
+            insert(ROOT_ID, 5),
+        ],
+    );
+    c.commit().unwrap();
+    apply(&mut c, vec![create(4), above(4, 60.0, 0.0), insert(3, 4)]);
+    let batch = c.commit().unwrap();
+    let width = frame_of(&batch, 4).unwrap().size.width.0;
+    assert!(frame_of(&batch, 5).is_none());
+    let area = Some(Some(rect(0.0, -60.0, width, 100.0)));
+    assert_eq!(overflow(&batch, 2), area);
+    assert_eq!(overflow(&batch, 5), area);
+    // Closed, it leaves none behind.
+    c.apply(Op::Remove {
+        parent: 3,
+        child: 4,
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 2), Some(None));
+    assert_eq!(overflow(&batch, 5), Some(None));
 }
 
 /// A row (2) as tall as its 24pt button (4), whose hit slop of 10 reaches

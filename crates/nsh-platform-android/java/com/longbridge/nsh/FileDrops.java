@@ -7,6 +7,7 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.database.Cursor;
+import android.graphics.Matrix;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 import android.util.Log;
@@ -34,11 +35,12 @@ import java.util.List;
  * iOS. It has no enter or leave.
  *
  * <p>Android sends a drag's events to the views under it that took interest
- * when it started; the surface's view takes drags that offer content rather
+ * when it started; the root of each window (the surface's view, and a modal's
+ * content in its dialog) takes drags that offer content rather
  * than text, and its inputs leave them to it ({@link #offersFiles}). The
  * destination is the closest view under the drag, by the touch hit testing
- * ({@link TouchTracker#deepest}), that listens to `onFileDrop` and is enabled;
- * modals are windows of their own, outside this view. Moving between
+ * ({@link TouchTracker#deepest}), that listens to `onFileDrop` and is enabled.
+ * Moving between
  * destinations leaves one and enters the other; leaving the view, ending the
  * drag and dropping clear it.
  *
@@ -63,6 +65,8 @@ final class FileDrops implements View.OnDragListener {
     private final View root;
     /** The destination under the drag, 0 when none. */
     private int target;
+    /** Where {@code target} last heard the drag is, in the root's pixels; NaN before it heard any. */
+    private float overX = Float.NaN, overY = Float.NaN;
     /** The drag in progress offers files. */
     private boolean files;
     /** The drag in progress offers text only. */
@@ -92,6 +96,8 @@ final class FileDrops implements View.OnDragListener {
     public boolean onDrag(View v, DragEvent e) {
         switch (e.getAction()) {
             case DragEvent.ACTION_DRAG_STARTED:
+                // A dialog closed under the last drag heard no end of it.
+                target = 0;
                 files = offersFiles(e.getClipDescription());
                 text = !files && offersText(e.getClipDescription());
                 return files || text;
@@ -99,6 +105,7 @@ final class FileDrops implements View.OnDragListener {
                 return true;
             case DragEvent.ACTION_DRAG_LOCATION:
                 setTarget(files ? targetAt(e.getX(), e.getY()) : 0, true);
+                over(e.getX(), e.getY());
                 return true;
             case DragEvent.ACTION_DRAG_EXITED:
                 setTarget(0, true);
@@ -182,12 +189,47 @@ final class FileDrops implements View.OnDragListener {
         if (id == target) return;
         int previous = target;
         target = id;
+        overX = overY = Float.NaN;
         if (leave && previous != 0 && mounter.wants(previous, Native.FILE_DRAG_LEAVE)) {
             mounter.event(previous, Native.FILE_DRAG_LEAVE);
         }
         if (id != 0 && mounter.wants(id, Native.FILE_DRAG_ENTER)) {
             mounter.fileDrop(id, Native.FILE_DRAG_ENTER, new String[0], 0, 0);
         }
+    }
+
+    /** The drag is at ({@code x}, {@code y}) of the root: its destination hears a move once, not a rest. */
+    private void over(float x, float y) {
+        if (target == 0 || (x == overX && y == overY)) return;
+        overX = x;
+        overY = y;
+        over(mounter, root, target, x, y);
+    }
+
+    /**
+     * {@code onFileDragOver} of {@code id}, if it listens: a drag of files is at ({@code x}, {@code y}) of
+     * {@code root}. A {@link DragEvent} says neither the keys held nor what drags: no keys and a finger.
+     */
+    static void over(Mounter mounter, View root, int id, float x, float y) {
+        View v = mounter.views.get(id);
+        long handle = mounter.handle();
+        if (v == null || handle == 0 || !mounter.wants(id, Native.FILE_DRAG_OVER)) return;
+        float[] at = {x, y};
+        toLocal(root, v, at);
+        float d = mounter.density;
+        Native.mouse(handle, id, Native.FILE_DRAG_OVER, at[0] / d, at[1] / d, x / d, y / d, 0, 0);
+    }
+
+    /** Takes {@code point} of {@code root} into {@code v} in it, as {@link TouchTracker#deepest} goes down. */
+    private static void toLocal(View root, View v, float[] point) {
+        ViewParent p = v.getParent();
+        if (v == root || !(p instanceof View)) return;
+        View parent = (View) p;
+        toLocal(root, parent, point);
+        point[0] += parent.getScrollX() - v.getLeft();
+        point[1] += parent.getScrollY() - v.getTop();
+        Matrix m = Skew.matrix(v), inverse = new Matrix();
+        if (!m.isIdentity() && m.invert(inverse)) inverse.mapPoints(point);
     }
 
     /**

@@ -54,10 +54,17 @@ final class Notifications {
     private static final String EXTRA = "com.longbridge.nsh.NOTIFICATION";
     /** With {@link #EXTRA}, the id of the button pressed. */
     private static final String ACTION_EXTRA = "com.longbridge.nsh.NOTIFICATION_ACTION";
+    /** With {@link #EXTRA}, this installation's {@link #mark}, which only the intents of NSH's notifications carry. */
+    private static final String MARK_EXTRA = "com.longbridge.nsh.NOTIFICATION_MARK";
     private static final String PREFERENCES = "com.longbridge.nsh.notifications";
     private static final String ASKED = "asked";
+    private static final String MARK = "mark";
     /** The id of every notification, the app's id being its tag. */
     private static final int NOTIFICATION_ID = 1;
+    /** The drawable `nsh package` draws from an adaptive launcher icon's artwork ({@code NOTIFICATION_ICON} there). */
+    private static final String SMALL_ICON = "nsh_notification_icon";
+    /** Its resource once looked up: 0 for an app without it, -1 before. */
+    private static int smallIcon = -1;
     /** The group of silent notifications, which has no summary to alert. */
     private static final String SILENT_GROUP = "com.longbridge.nsh.silent";
 
@@ -166,7 +173,8 @@ final class Notifications {
     /**
      * Reports the press an activity's {@code intent} carries, if any: one of NSH's notifications to the app, one that
      * other code showed (an intent {@link ForeignIntents#isPress} takes for one) to the handler Rust code set
-     * ({@code notifications.rs}). UI thread.
+     * ({@code notifications.rs}). An intent that names a notification without this installation's {@link #mark} is no
+     * press: it opens the app and nothing more. UI thread.
      */
     static void handleIntent(Context context, Intent intent) {
         if (intent == null) return;
@@ -181,6 +189,12 @@ final class Notifications {
         intent.removeExtra(EXTRA);
         String action = stringExtra(intent, ACTION_EXTRA);
         intent.removeExtra(ACTION_EXTRA);
+        String mark = stringExtra(intent, MARK_EXTRA);
+        intent.removeExtra(MARK_EXTRA);
+        if (mark == null || !mark.equals(preferences(context).getString(MARK, null))) {
+            Log.w(TAG, "the activity's intent names a notification, but NSH did not make it");
+            return;
+        }
         // The system removes a notification that was pressed itself (`setAutoCancel`), not one whose button was.
         if (action != null) manager(context).cancel(id, NOTIFICATION_ID);
         pressed(id, action);
@@ -328,6 +342,35 @@ final class Notifications {
         return context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
     }
 
+    /**
+     * The random value the intents of this installation's notifications carry, made with the first one. It is kept, so
+     * a notification that outlives the process still opens the app with its press.
+     */
+    private static String mark(Context context) {
+        SharedPreferences preferences = preferences(context);
+        String mark = preferences.getString(MARK, null);
+        if (mark == null) {
+            mark = UUID.randomUUID().toString();
+            preferences.edit().putString(MARK, mark).apply();
+        }
+        return mark;
+    }
+
+    /**
+     * The small icon of the app's notifications. The system draws it in one color where it is opaque, and an adaptive
+     * launcher icon is opaque all over, a filled circle: `nsh package` makes one of its artwork alone. An app without
+     * it (its icon is one picture, or another build made it) shows its launcher icon, and one without an icon
+     * {@code fallback}. UI thread.
+     */
+    static int smallIcon(Context context, int fallback) {
+        if (smallIcon < 0) {
+            smallIcon = context.getResources().getIdentifier(SMALL_ICON, "drawable", context.getPackageName());
+        }
+        if (smallIcon != 0) return smallIcon;
+        int launcher = context.getApplicationInfo().icon;
+        return launcher != 0 ? launcher : fallback;
+    }
+
     @SuppressWarnings("deprecation")
     private static boolean show(Context context, String id, String title, String body, boolean silent, String sound,
             String[][] actions, Bitmap largeIcon) {
@@ -375,8 +418,7 @@ final class Notifications {
             // only for its summary makes neither, as NotificationCompat's setSilent does it.
             builder.setGroup(SILENT_GROUP).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
         }
-        int icon = context.getApplicationInfo().icon;
-        builder.setSmallIcon(icon != 0 ? icon : android.R.drawable.ic_dialog_info)
+        builder.setSmallIcon(smallIcon(context, android.R.drawable.ic_dialog_info))
                 .setContentTitle(title)
                 .setAutoCancel(true)
                 .setShowWhen(true);
@@ -414,6 +456,7 @@ final class Notifications {
         if (launch == null) return null;
         launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         launch.putExtra(EXTRA, id);
+        launch.putExtra(MARK_EXTRA, mark(context));
         if (action != null) launch.putExtra(ACTION_EXTRA, action);
         return PendingIntent.getActivity(context, code, launch,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);

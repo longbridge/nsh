@@ -51,6 +51,10 @@ Things that were found the hard way. Read the section of the area you change bef
   size, and `FlexItemStyle` hides the ratio from Taffy where it would take the size from the style. An item stretched in a
   column is as wide as its content, as in Chrome. An `aspectRatio` with a maximum across an item that is flexed, or with a
   maximum along one whose size across is set, still follows Taffy.
+  - Taffy takes the size along from a size across in the same way: of the one the style asks for, not of what its minimum and
+    maximum leave. The column around `width: 640, maxWidth: "100%"` was as tall as if the item were 640 wide.
+    `FlexItemStyle` gives Taffy the size they leave (`ratio_held`), but not next to a `flexBasis` in points or an `auto`
+    minimum along.
   - Taffy then takes that height for one the content gave, which percentages do not resolve against: a `100%` high photo in a
     thumbnail kept its own height. `View::ratio_definite` marks it definite for the final layout.
   - A minimum across written `auto` lets content enlarge the item, but not an image, a box with `overflow: "hidden"`, or an item
@@ -445,6 +449,11 @@ Things that were found the hard way. Read the section of the area you change bef
   presented or dismissed over the stack sets the coordinator too and never reaches `didShow`) and are applied on the next
   main-queue turn (the coordinator outlives those callbacks); only pages the controller actually had count as popped by
   the user.
+- **UINavigationController puts an animated change off while its last one waits for a layout pass**: in a stack just
+  mounted, `setViewControllers(_:animated: true)` returns with the old pages still in place, `didShow` comes for the
+  page on top, and only then the new page is pushed. Reading that `didShow`, a page an app pushed while it started was
+  taken for one the user had popped. A change over a page that was never on screen (`StackDelegate::showed`) is made
+  without UIKit's animation, which is applied at once; `tests/navigation/EarlyPush.test.tsx` checks it.
 - **A navigation bar shown again by a pop rests too high in a stack below the top of the window**: in a stack whose
   view starts under the status bar (the app pads its root by the safe area), UIKit keeps the bar a few points down
   (10 pt on an iPad). Popping a screen that hid the header slides the bar back in at the stack's very top, with the
@@ -593,6 +602,11 @@ Things that were found the hard way. Read the section of the area you change bef
   it last left it, since UIKit may still move it too.
   `UIPanGestureRecognizer.translationInView:` of a scroll view counts its own scrolling (its bounds' origin), so the
   finger's movement is read in the window and turned by each view's scale, or moving the pager fed back into the drag.
+- **`PHPickerViewController` is presented late, and silently not at all**: another process draws it, so
+  `presentingViewController` stays nil for over a second after `presentViewController` (iOS 26.3 simulator), and a check
+  on the next turn takes that for a refusal. When the sheet it was asked over closes meanwhile, UIKit drops it with only
+  a log line ("whose view is not in the window hierarchy"). `nsh-extra`'s `ios_present.rs` looks until it is up and
+  presents it again over what is there then. Dismissed by other code, it tells its delegate nothing either.
 
 ## Android
 
@@ -616,6 +630,13 @@ Things that were found the hard way. Read the section of the area you change bef
   content rect within the view that started it: started from an editor's sink (a sliver at the caret) it sat on the
   caret whatever the rect said, over the selection's start handle, and took that handle's touches; it starts from the
   root view (`InputBox.openEditMenu`).
+- **Android, the font size setting is a curve**: from Android 14 on a `TextView` grows large text less than small text
+  (at 2, 14sp is 26dp and 24sp is 36dp), so one factor for every text made titles a third larger than the system's.
+  `NshView.withFontCurve` samples `TypedValue.applyDimension` at the points of the system's tables
+  (`Environment::font_curve`), and the core multiplies each span by its own size's factor (`FontScaling::multiplier`),
+  its line height by at most its text's. Code that measures text in the size drawn (the editor, the diff view, the
+  terminal) uses `element::font_scaling()`, not `font_scale()`. `tests/font-scale/run.py` compares each size with a
+  `TextView`'s on a device or emulator.
 - **Android, activities made again for a configuration change**: a change the manifest cannot declare (an overlay
   changing resource paths: the navigation mode, the wallpaper's colors) destroys and recreates the activity in the
   same process. `AppActivity` and `DevActivity` keep the running `NshView` across it
@@ -690,6 +711,20 @@ Things that were found the hard way. Read the section of the area you change bef
   on, and a layout from such a builder breaks lines by the glyphs' ink, wider than the advances text is measured by
   ("Wor" / "k"): `TextLayouts` sets both to false on every builder (`examples/gallery/tests/text-bounds.test.tsx`, on a
   device with `--target android`).
+- **Android, plain lines**: a text in one style limited to one line with an end ellipsis (`numberOfLines: 1`), of up to
+  `CUT_LENGTH` characters, is a `TextLayouts.PlainLine`: a `Layout` over the `String` with the style in its paint,
+  without spans, `PrecomputedText` or line breaking. What a layout's text says must therefore not depend on its spans
+  being there: check `instanceof Spanned`. A style that a run gets by a span needs its place in both; `PlainLineTest`
+  compares the two. `TextLayouts.plain` says which texts are one, and `prepareRuns` lays out the others. Do not try a
+  text as a plain line that may turn out not to be one: its runs would be prepared once its box is known, on the engine
+  thread alone, and not on the text workers with the others, which is slower than preparing them at once. That is why a
+  short text without a limit of one line is none, though it may fit on one. A plain line's paint has the size drawn, in
+  whole pixels; `onTextLayout`'s cap and x heights are of the size asked for (`fontSize`).
+- **Android, plain lines that are cut**: where a plain line does not fit, `Plain.cut` finds the cut from the characters'
+  advances as `StaticLayout` does, with the ellipsis measured in the size asked for and drawn in the whole one. A change
+  to how `Prepared.build` cuts needs the same there. The layout's text is then the cut one, filled up with U+FEFF to the
+  length of the whole, as `StaticLayout`'s. Its size is taken before the UI thread has it, as `getLineWidth` writes to the
+  paint that `draw` uses (`lines`, for `onTextLayout`, still asks any final layout for it).
 - **Android, text hit testing**: `Layout.getOffsetForHorizontal` stops before the last cluster of a wrapped (non-last)
   line, so a hit past its end is snapped to the line's end (`TextLayouts.hitTest`, upstream); `getSelectionPath` adds
   margin rectangles when a range ends at a wrapped line's end, so range boxes come from the run's carets
@@ -716,6 +751,12 @@ Things that were found the hard way. Read the section of the area you change bef
   they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
   Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
   must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
+- **Android, elements that step and TalkBack**: `increment` and `decrement` are a scroll view's actions there, so
+  TalkBack takes the element for a list and stops on each child of it that has a text in it, though the element is a
+  stop itself: a plot's axes were silent stops over the whole plot, as their labels lie outside its bounds (#8483).
+  What is in one that has a name, and a value or the role of an image, is not important for accessibility
+  (`Mounter.saidAround`), but for what can be acted on, has a name or a value, or is a live region. In any other its
+  texts are all there is to say, and stay stops. `tests/text-reach/run.py` checks it on a device or emulator.
 - **Android, an input and its field**: services go to the `EditText`, which has the focus and the text, not to the
   `InputBox` around it, so an input's `A11y` is on the field (`A11y.element`) and the box is not important for
   accessibility. TalkBack reads a field as its text and then its hint text, and passes over its content description:
@@ -941,9 +982,12 @@ Things that were found the hard way. Read the section of the area you change bef
   view that takes the presses (`docs/dev/data-table.md` "Layers"). TalkBack scrolls a scroll view to its end before it
   goes on to what is beside it, so it reached the last rows only, and its touch exploration, which is hovers, stopped at
   the box over them, a button without a name. The body is therefore a `rowgroup` there, and `Box.rowsLayer` (a row
-  group with `pointerEvents` none) makes its rows the content of the vertical scroll view beside it for services
-  (`getParentForAccessibility` and `addChildrenForAccessibility`, which must agree) and lets a finger's hovers through
+  group with `pointerEvents` none or box-none) makes its rows the content of the vertical scroll view beside it for
+  services (`getParentForAccessibility` and `addChildrenForAccessibility`, which must agree) and lets a finger's hovers through
   to them; a mouse's go to the layer that takes the presses, as before. Any other inert box stays closed to both.
+  A view in a cell that sets `pointerEvents` (or a styled bar of a `Scroll`) has the core mount the body `box-none` and
+  the views beside that one `none`: a finger's hovers pass those too (`Box.exploresRows`), and the views the rows are
+  placed from, which are flattened otherwise, are then views of their own that need an area (`rows_read_in_scroll`).
   `tests/table-rows/run.py` checks it on a device or emulator. `adb shell input` does not reach touch exploration on
   Android 17: a virtual touch screen (`adb shell uinput -`) does.
 - **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
@@ -1042,6 +1086,11 @@ Things that were found the hard way. Read the section of the area you change bef
   substitute, as it holds the bar's height where the bar is at the side (landscape) too. Two more differences from
   Android 11: every window that resizes gets the keyboard's inset, the activity's under a dialog too, and a window in
   `adjustPan` or `adjustNothing` gets none, so the keyboard's height stays 0 in it.
+- **Android, measure from the window's insets**: `NshView` subtracts its distance from the window's edges (`WindowGaps`), so
+  `publishEnvironment` takes `getRootWindowInsets()`, never what `onApplyWindowInsets` is handed. In a window that is not
+  edge-to-edge, `DecorView` lays the content out above the navigation bar and takes the bar's height out of every inset it
+  hands on, the keyboard's included: subtracting the distance again puts a field above the keyboard behind it by the bar's
+  height. `tests/keyboard-above-bar` checks it with the device's keyboard.
 - **Android, the keyboard a gesture drives has no duration**: the back swipe that dismisses the keyboard (predictive back,
   seen on Android 16) moves it by hand, and its `WindowInsetsAnimation` reports `getDurationMillis()` as -1. `KeyboardAnimation` takes the
   keyboard's curve and duration from timed moves only: -1 kept as the duration makes `ValueAnimator.setDuration` throw
@@ -1093,6 +1142,8 @@ Things that were found the hard way. Read the section of the area you change bef
   `startScroll` and duration), and any command stops the glide in flight.
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
+  A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is
+  measured at the nearest place inside it (`WindowGaps`), where a page comes to rest, not where it is.
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK allows cleartext
   only to `127.0.0.1` via `android:networkSecurityConfig` (`res/xml/nsh_dev_network_security.xml`) unless `nsh.json` sets
   `android.usesCleartextTraffic` to `true`, which emits `android:usesCleartextTraffic="true"` instead; `nsh-dev.aar` sets
@@ -1141,7 +1192,19 @@ Things that were found the hard way. Read the section of the area you change bef
   it seeks; a `MediaPlayer` in its error state answers `getDuration` and `start` with another error event, and can repeat the first one
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
-  hidden; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+  hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
+  `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+- **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
+  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
+  its canvas itself.
+- **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
+  `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
+  (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script use a secret no page can read (`bridge`: the
+  handler's name on Linux, a token on Android). Such a script must run once in a window: `document.open()` runs it
+  again, in WebKit and in Android's WebView, with whatever the page replaced by then.
+  WebKit's `requestMediaCapturePermissionForOrigin:` names the page's origin, not that of the frame asking.
+  So does WebView2's `PermissionRequested`: listen to every frame's own (`web_frame.rs` in `nsh-platform-windows`), and
+  answer with `SavesInProfile` off, or the first grant is kept and no later request raises the event.
 - **Android, letter spacing at line edges**: Minikin puts half the letter spacing on each side of a glyph, so a line starts half a
   spacing in and is as wide as its advances with all their spacing. From API 35 on, a `StaticLayout` over plain spans and `TextView`
   start at the first glyph and leave out the spacing at the line's edges; one over a `PrecomputedText` still does not. NSH draws text
@@ -1189,11 +1252,13 @@ Things that were found the hard way. Read the section of the area you change bef
 
 ## Linux, GTK
 
-- **OpenGL on NVIDIA's driver gives wgpu an adapter but no device**: wgpu 29 makes a compute pipeline for its
-  validation of indirect calls when it opens a device, and the GL context it gets lacks compute shaders, so the device
-  fails (`Features(BUFFER_STORAGE | COMPUTE_SHADER | DYNAMIC_ARRAY_SIZE)`); with that validation off it opens, but
-  reads its uniforms and pictures as zero. `nsh_engine::shader::Renderer::new` goes on to Vulkan, which draws them
-  (`nsh-engine`'s shader tests, an RTX 3060 Ti on 615.78).
+- **wgpu's OpenGL loses a shader's bindings on NVIDIA's driver**: wgpu 30 asks for an OpenGL 3.3 context. That driver
+  (620.85) gives GLSL 3.30 with `GL_ARB_compute_shader`; Mesa (26.3) gives 4.60. naga writes `layout(binding = …)` from
+  GLSL 4.20 on, and wgpu-hal sets the slots itself only where it finds no compute shaders, the extension included. So
+  every uniform block and texture of a program reads slot 0: a shader's own uniforms come from the built-ins' buffer,
+  and each of its pictures is the content's, which a transition has none of, so it draws nothing. No error says so. The
+  renderers pass over such a context for Vulkan (`nsh_engine::shader::loses_bindings`). wgpu's validation of indirect
+  calls hides it: its compute pipeline fails there, and the device with it.
 - **inotify reports reads** (`Access` events), FSEvents does not: file watchers (`nsh dev`, `cargo run`'s xtask) ignore
   `Access` events, or the build's own reads of the sources start the next build, forever. inotify also reports paths
   under the watched one as given: watch a canonical path (a `..` in it makes every path look like a dot entry).
@@ -1739,6 +1804,6 @@ Things that were found the hard way. Read the section of the area you change bef
   emulators) intercepts taps on inputs — turn it off with `adb shell settings put secure stylus_handwriting_enabled 0`.
 
 - **Windows RichEdit**: never set `TXTBIT_ADVANCEDINPUT` on a windowless RichEdit host; msftedit aborts (0x40000015) on focus. Enable TSF with `EM_SETEDITSTYLE SES_USECTF` instead.
-- **Windows RichEdit checks no spelling without key downs**: `IMF_SPELLCHECKING` alone does nothing for text that comes as `WM_CHAR` only: no underline, no correction, until any `WM_KEYDOWN` (a Backspace) reaches it, after which the next words are checked. Test spelling in a fresh field, with real keys and no edit key pressed. A correction ignores the length limit (`TxGetMaxLength`), so `char_input` undoes one that goes past `maxLength`.
+- **Windows RichEdit checks no spelling without key downs**: `IMF_SPELLCHECKING` alone does nothing for text that comes as `WM_CHAR` only: no underline, no correction, until any `WM_KEYDOWN` (a Backspace) reaches it, after which the next words are checked. Test spelling in a fresh field, with real keys and no edit key pressed. A correction ignores the length limit (`TxGetMaxLength`), so a typed edit undoes one that goes past `maxLength`. `IMF_SPELLCHECKING` also enables RichEdit's automatic correction, and `EM_SETAUTOCORRECTPROC` does not stop it: the spelling service replaces the word whatever the callback returns. While `spellCheck` is on and `autoCorrect` is off, a typed edit records the selection start and the text up to it (a TOM range, or the whole text when `maxLength` is set; a failed TOM read falls back to `TxGetText` and is truncated to the prefix) before RichEdit handles the character, then undoes once with `EM_UNDO` when the text before the selection changed, or when the word got letters at its end (`recommen` to `recommend`) and so moved the typed character on: ordinary typing does neither. What replaces the selection instead of coming as a character message (Return's line break, `—`, `€`) can be an edit after the correction: one undo then loses it and keeps the correction, so both are undone, the selection is put back and the edit is made again. RichEdit also corrects from a timer of its own (id 438, about 200 ms after the last key), when its spelling service had no answer yet at the key: often after an IME committed the word, and on a busy machine for any word. No check around an edit sees that one, so in such a field (`Editor::set_keeps_typed`; others skip it, every timer tick would pay for it) `timer_proc` notes a text change made inside one of RichEdit's timers with the selection from before it, and `process` undoes it when the text then is what the field last reported. RichEdit's redo stack still holds that correction: while automatic corrections are disabled (`checks_spelling(Os::Windows) && auto_correct` false, including a password), redo skips replaying it; once those conditions are true again (for example, `autoCorrect` on while spelling still checks), redo replays the pending correction. Empty undo and undo/redo keep that guard and a new edit clears it, while redo of ordinary edits and `maxLength` still run; a correction applied while `autoCorrect` was on remains a historical edit that undo/redo can replay. With spelling off, `IMF_SPELLCHECKING` is cleared, so automatic correction is off too. RichEdit never replaces a word in unit tests, so the typed-edit and redo decisions are tested as pure functions; verify the replacement behavior in a real window.
 - **Windows RichEdit draws by GDI's DPI**: `TxDrawD2D` turns its client pixels into the target's units with the window DC's DPI (`richedit::dpi`, the system's DPI in a per-monitor aware process), not with the target's own DPI. On a monitor of another scale than the system's the two differ, and the text was drawn scaled from the target's origin, out of the field (typed text invisible, caret and placeholder in place). `InputState::record` scales the recording by `richedit::target_scale`.
 - **Windows RichEdit invalidates while it draws**: `TxDrawD2D` and the client-rectangle updates around it call `TxInvalidateRect` inside the window's `WM_PAINT`; a paint asked for there never comes back as another `WM_PAINT`, which left the surface waiting forever (typed text not shown until something else repainted). The field ignores what RichEdit invalidates while it is drawn (`Editor::drawing`), and `Surface::paint` asks again, once the frame is done, for what was requested during it.

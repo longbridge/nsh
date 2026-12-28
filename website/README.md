@@ -162,12 +162,18 @@ stripped, `<details>` unwrapped so single-page fetches stay self-contained);
 
 ## Deployment
 
-`.github/workflows/website.yml` builds the site on every push to `main` that
-touches the website or the crates, and publishes `dist/` to GitHub Pages at
-<https://nsh.dev> (`public/CNAME`; `SITE_URL` in `src/lib/site.ts`).
-CI sets `NSH_REQUIRE_PLAY=1`, so a failed player build fails the deployment
-instead of publishing pages without their live demos. Pull requests build and
-test without deploying.
+[native-shell/publisher](https://github.com/native-shell/publisher)'s `nsh-website.yml`
+builds the site from `main` once a day and after each stable release, and publishes
+`dist/` to GitHub Pages at <https://nsh.dev> (`public/CNAME`; `SITE_URL` in
+`src/lib/site.ts`). It checks that `install.sh` and `install.ps1` in the site are this
+repository's before it deploys. `.github/workflows/website.yml` here builds and tests
+the site for pull requests and `main`, and deploys nothing.
+Both set `NSH_REQUIRE_PLAY=1`, so a failed player build fails the run
+instead of leaving pages without their live demos.
+
+Both install the dependencies `bun.lock` names. After changing `package.json`, or to
+take newer versions, run `bun install` (`bun update`) with the Bun version of
+`website.yml` and commit `bun.lock`.
 
 The published site holds every version of the documentation, as GPUI Kit's
 does: the latest release at `/`, `main` at `/versions/main` and each earlier
@@ -237,7 +243,7 @@ and the catalog's workflow dispatches
 `/effects` (`src/components/EffectsWall.astro`, `EffectDetail.astro`) shows motion
 and visual effects from the catalog in
 [`longbridge/nsh-effects`](https://github.com/longbridge/nsh-effects): one folder per
-effect with its source (`App.tsx`), what its page says (`effect.json`) and its media,
+effect with its source (`App.tsx`), what its page says (`effect.json`), the brief its "Copy prompt" copies (`prompt.md`) and its media,
 the wall's order (`order.json`) and the photographs the effects share. What an effect
 has to have is described and checked there; its README tells how to add one.
 `src/lib/effects.ts` reads the catalog. For a local preview, clone it next to this

@@ -39,7 +39,8 @@ import java.util.concurrent.TimeUnit;
  * window's views, so they take the path real ones take (scroll views, text
  * fields, gesture detectors). The agent calls from a thread of its own;
  * each call does its work on the main thread and returns when it is done.
- * Coordinates are pixels from the window's top left.
+ * Coordinates are pixels from the window's top left, but for
+ * {@link #layoutBounds}.
  */
 final class TestAgent {
     private TestAgent() {}
@@ -69,6 +70,22 @@ final class TestAgent {
             int[] at = new int[2];
             v.getLocationInWindow(at);
             return new float[] {at[0], at[1], v.getWidth(), v.getHeight()};
+        });
+    }
+
+    /**
+     * {@link #bounds} from the top left of {@code host}, which an embedding app puts anywhere in its window. A view
+     * in another window (a modal's) keeps its bounds there.
+     */
+    static float[] layoutBounds(NshView host, int id) {
+        return onMain(() -> {
+            View v = host.mounter().views.get(id);
+            if (v == null || !v.isShown()) return null;
+            int[] at = new int[2];
+            v.getLocationInWindow(at);
+            int[] root = new int[2];
+            if (v.getRootView() == host.getRootView()) host.getLocationInWindow(root);
+            return new float[] {at[0] - root[0], at[1] - root[1], v.getWidth(), v.getHeight()};
         });
     }
 
@@ -419,21 +436,24 @@ final class TestAgent {
     /**
      * Drops local files ({@code file:} URLs) at ({@code x}, {@code y}) of the
      * window, as another app's drag does: the destination there (one that
-     * listens to `onFileDrop`) hears the drag enter, the drop and the leave.
+     * listens to `onFileDrop`) hears the drag enter, where it is, the drop and
+     * the leave.
      * False when no view there takes a drop.
      */
     static boolean dropFiles(NshView host, float x, float y, String[] uris) {
         Boolean done = onMain(() -> {
             Mounter mounter = host.mounter();
             // The window's pixels, as the agent's; the drop's in the view's.
+            View modal = mounter.topModalWindow(), root = modal != null ? modal : host;
             int[] origin = new int[2];
-            host.getLocationInWindow(origin);
+            root.getLocationInWindow(origin);
             float vx = x - origin[0], vy = y - origin[1];
-            int id = FileDrops.targetAt(mounter, host, vx, vy);
+            int id = FileDrops.targetAt(mounter, root, vx, vy);
             if (id == 0) return false;
             if (mounter.wants(id, Native.FILE_DRAG_ENTER)) {
                 mounter.fileDrop(id, Native.FILE_DRAG_ENTER, new String[0], 0, 0);
             }
+            FileDrops.over(mounter, host, id, vx, vy);
             mounter.fileDrop(id, Native.FILE_DROP, uris, vx, vy);
             if (mounter.wants(id, Native.FILE_DRAG_LEAVE)) mounter.event(id, Native.FILE_DRAG_LEAVE);
             return true;

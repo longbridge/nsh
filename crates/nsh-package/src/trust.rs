@@ -182,9 +182,19 @@ pub fn revoke(
 struct State {
     /// The newest revocation list accepted (as signed).
     revocations: Option<Revocations>,
-    /// The highest build accepted per app id.
+    /// The highest build accepted per app id, whichever root certified it.
     builds: BTreeMap<String, u64>,
+    /// The same by root: app id, the id of the root that certified the
+    /// build's release key, build. Runtimes that do not know this field
+    /// write `builds` only: what this one lacks of it is of
+    /// [`UNKNOWN_ROOT`].
+    #[serde(default)]
+    builds_by_root: BTreeMap<String, BTreeMap<String, u64>>,
 }
+
+/// In [`State::builds_by_root`], a build of which only the number is known.
+/// It always counts. No key has this id.
+const UNKNOWN_ROOT: &str = "";
 
 const STATE_FILE: &str = "nsh-trust.json";
 /// A second copy of the state, read when [`STATE_FILE`] is damaged or
@@ -278,8 +288,9 @@ impl TrustStore {
     /// Verifies a package: its release key's certificate (signed by a
     /// trusted root, covering the app id and the signing time, not revoked),
     /// its signature, every file's hash, its build against the builds
-    /// accepted before, and the runtime it needs. Bytecode is kept only when
-    /// it was compiled for `bytecode_version` (the runtime's).
+    /// accepted before ([`TrustStore::accepted_build`]), and the runtime it
+    /// needs. Bytecode is kept only when it was compiled for
+    /// `bytecode_version` (the runtime's).
     ///
     /// A compressed package's signature is over what it decompresses to, so
     /// a file not verified yet is decompressed and hashed first, in bounded
@@ -295,12 +306,15 @@ impl TrustStore {
         if revoked.packages.contains(&package.sha256) {
             return Err(Error::Revoked(format!("package {}", package.sha256)));
         }
-        if let Some(&accepted) = self.state.builds.get(&package.app.id)
-            && package.app.build < accepted
+        let build = package.app.build;
+        // Which roots count matters only below the highest build.
+        if self.state.builds.get(&package.app.id) > Some(&build)
+            && let Some(accepted) = self.accepted_build(&package.app.id)
+            && build < accepted
         {
             return Err(Error::Rollback {
                 app: package.app.id.clone(),
-                build: package.app.build,
+                build,
                 accepted,
             });
         }
@@ -330,18 +344,45 @@ impl TrustStore {
         if revoked.packages.contains(&receipt.sha256) {
             return Err(Error::Revoked(format!("package {}", receipt.sha256)));
         }
-        let build = self.state.builds.entry(receipt.app.id.clone()).or_insert(0);
-        if receipt.app.build > *build {
-            *build = receipt.app.build;
-            self.save()?;
+        let build = receipt.app.build;
+        let highest = self.state.builds.entry(receipt.app.id.clone()).or_insert(0);
+        let by_root = self
+            .state
+            .builds_by_root
+            .entry(receipt.app.id.clone())
+            .or_default();
+        if by_root.get(&receipt.root_id).is_some_and(|&b| b >= build) {
+            return Ok(());
         }
-        Ok(())
+        // Recorded by a runtime that knows no roots. Even when it is this
+        // build's number, another root may have certified one near it.
+        let known = by_root.values().max().copied().unwrap_or(0);
+        if *highest > known {
+            by_root.insert(UNKNOWN_ROOT.to_owned(), *highest);
+        }
+        by_root.insert(receipt.root_id.clone(), build);
+        *highest = build.max(*highest);
+        self.save()
     }
 
-    /// The highest build of app `id` accepted so far: older ones are
-    /// refused.
+    /// The highest build of app `id` accepted so far, of those a root the
+    /// store trusts certified: older ones are refused. A build of a root the
+    /// store no longer trusts does not count, as nothing of that root runs
+    /// any more.
     pub fn accepted_build(&self, id: &str) -> Option<u64> {
-        self.state.builds.get(id).copied()
+        let highest = self.state.builds.get(id)?;
+        let by_root = self.state.builds_by_root.get(id);
+        let known = by_root.and_then(|builds| builds.values().max());
+        if known < Some(highest) {
+            return Some(*highest);
+        }
+        by_root?
+            .iter()
+            .filter(|(root, _)| {
+                *root == UNKNOWN_ROOT || self.roots.iter().any(|trusted| trusted.id() == **root)
+            })
+            .map(|(_, build)| *build)
+            .max()
     }
 
     fn save(&self) -> Result<(), Error> {

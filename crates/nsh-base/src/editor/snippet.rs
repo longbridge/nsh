@@ -5,9 +5,11 @@
 //! The subset is the one language servers send in practice: `$n`, `${n}`,
 //! `${n:default}`, choices (`${n|one,two|}`), variables (`$VAR`, `${VAR}`
 //! and `${VAR:default}`), `$0` and the escapes `\$`, `\}` and `\\`. A choice
-//! inserts its first text, a variable its default or nothing, and a nested
-//! placeholder its default: the editor asks neither the app nor the
-//! environment for values. A malformed construct stays as it is.
+//! also recognizes `\,` and `\|` and inserts its first text. A variable
+//! inserts its default or nothing. A nested placeholder inserts its
+//! default. The editor asks neither the app nor the environment for values.
+//! An unfinished choice stays literal. An unfinished default keeps its
+//! opening as text and still expands the complete placeholders inside.
 
 use std::{borrow::Cow, ops::Range};
 
@@ -108,7 +110,7 @@ impl Parser<'_> {
         while let Some(c) = self.source[self.at..].chars().next() {
             match c {
                 '}' if stop_at_brace => return,
-                '\\' => self.escape(),
+                '\\' => self.escape(false),
                 '$' => self.dollar(),
                 c => {
                     self.text.push(c);
@@ -118,10 +120,10 @@ impl Parser<'_> {
         }
     }
 
-    fn escape(&mut self) {
+    fn escape(&mut self, in_choice: bool) {
         self.at += 1;
         match self.source[self.at..].chars().next() {
-            Some(c @ ('$' | '}' | '\\')) => {
+            Some(c) if matches!(c, '$' | '}' | '\\') || in_choice && matches!(c, ',' | '|') => {
                 self.text.push(c);
                 self.at += c.len_utf8();
             }
@@ -157,55 +159,47 @@ impl Parser<'_> {
     fn braced(&mut self) {
         let open = self.at;
         self.at += 2;
-        match self.source.as_bytes().get(self.at).copied() {
-            Some(b) if b.is_ascii_digit() => {
-                let number = self.number();
-                match self.source.as_bytes().get(self.at).copied() {
-                    Some(b'}') => {
-                        self.at += 1;
-                        self.placeholder(number, self.text.len());
-                    }
-                    Some(b':') => {
-                        self.at += 1;
-                        let start = self.text.len();
-                        self.any(true);
-                        self.close_brace();
-                        self.placeholder(number, start);
-                    }
-                    Some(b'|') => {
-                        self.at += 1;
-                        let start = self.text.len();
-                        self.choice();
-                        self.placeholder(number, start);
-                    }
-                    _ => self.literal(open),
-                }
-            }
+        let number = match self.source.as_bytes().get(self.at).copied() {
+            Some(b) if b.is_ascii_digit() => Some(self.number()),
             Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
-                while self
-                    .source
-                    .as_bytes()
-                    .get(self.at)
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                {
-                    self.at += 1;
-                }
-                match self.source.as_bytes().get(self.at).copied() {
-                    // A variable has no value here: nothing goes in.
-                    Some(b'}') => self.at += 1,
-                    Some(b':') => {
-                        self.at += 1;
-                        self.any(true);
-                        self.close_brace();
+                self.variable();
+                None
+            }
+            _ => return self.literal(open),
+        };
+        let start = self.text.len();
+        match self.source.as_bytes().get(self.at) {
+            Some(b'}') => {}
+            Some(b':') => {
+                self.at += 1;
+                let prefix = &self.source[open..self.at];
+                let stops = self.placeholders.len();
+                self.any(true);
+                if self.at == self.source.len() {
+                    // Like Monaco, keep the opening as text but retain the
+                    // completed placeholders inside the unfinished default.
+                    self.text.insert_str(start, prefix);
+                    for stop in &mut self.placeholders[stops..] {
+                        stop.range.start += prefix.len();
+                        stop.range.end += prefix.len();
                     }
-                    Some(b'|') => {
-                        self.at += 1;
-                        self.choice();
-                    }
-                    _ => self.literal(open),
+                    return;
                 }
             }
-            _ => self.literal(open),
+            Some(b'|') => {
+                self.at += 1;
+                self.choice();
+                if self.source.as_bytes().get(self.at) != Some(&b'}') {
+                    self.text.truncate(start);
+                    self.text.push_str(&self.source[open..self.at]);
+                    return;
+                }
+            }
+            _ => return self.literal(open),
+        }
+        self.at += 1;
+        if let Some(number) = number {
+            self.placeholder(number, start);
         }
     }
 
@@ -226,7 +220,6 @@ impl Parser<'_> {
             match c {
                 '|' => {
                     self.at += 1;
-                    self.close_brace();
                     return;
                 }
                 ',' => {
@@ -234,7 +227,7 @@ impl Parser<'_> {
                     self.skip_choices();
                     return;
                 }
-                '\\' => self.escape(),
+                '\\' => self.escape(true),
                 c => {
                     self.text.push(c);
                     self.at += c.len_utf8();
@@ -255,17 +248,10 @@ impl Parser<'_> {
                 }
                 '|' => {
                     self.at += 1;
-                    self.close_brace();
                     return;
                 }
                 c => self.at += c.len_utf8(),
             }
-        }
-    }
-
-    fn close_brace(&mut self) {
-        if self.source.as_bytes().get(self.at) == Some(&b'}') {
-            self.at += 1;
         }
     }
 
@@ -352,6 +338,61 @@ mod tests {
             text(r"${1|one,two|} ${VAR:seen} $VAR ${2:outer ${3:inner}}"),
             "one seen  outer inner"
         );
+    }
+
+    #[test]
+    fn commas_and_pipes_are_escapable_only_in_choices() {
+        assert_eq!(text(r"${1|甲\|乙\,丙,丁|}"), "甲|乙,丙");
+        assert_eq!(text(r"${1|a\\,b\|c|} end"), "a\\ end");
+        assert_eq!(text(r"\,\| ${1:\,\|}"), r"\,\| \,\|");
+    }
+
+    #[test]
+    fn unfinished_defaults_and_choices_stay_literal() {
+        for source in [
+            "${1:unfinished",
+            "${VAR:unfinished",
+            "${1|one,two",
+            "${1|one|",
+            "${1|one,two| tail",
+        ] {
+            let parsed = Parsed::parse(source);
+            assert_eq!(parsed.text, source);
+            assert!(parsed.placeholders.is_empty());
+        }
+    }
+
+    #[test]
+    fn unfinished_defaults_keep_completed_inner_stops() {
+        let parsed = Parsed::parse("${1:bar${2:foobar}");
+        assert_eq!(parsed.text, "${1:barfoobar");
+        assert_eq!(
+            parsed.placeholders,
+            [Placeholder {
+                number: 2,
+                range: 7..13
+            }]
+        );
+
+        let parsed = Parsed::parse("${1:ok} ${2:甲 ${3:乙}");
+        assert_eq!(parsed.text, "ok ${2:甲 乙");
+        assert_eq!(
+            parsed.placeholders,
+            [
+                Placeholder {
+                    number: 1,
+                    range: 0..2
+                },
+                Placeholder {
+                    number: 3,
+                    range: 11..14
+                },
+            ]
+        );
+
+        let parsed = Parsed::parse("${VAR:a ${1:b}$0");
+        assert_eq!(parsed.text, "${VAR:a b");
+        assert_eq!(parsed.stops(), vec![vec![8..9], vec![9..9]]);
     }
 
     #[test]

@@ -2436,6 +2436,19 @@ pub(crate) fn release_name_and_id(
     Ok(name_and_id(entry, config))
 }
 
+/// Whether a pure-TSX package builds its own runner from source instead of
+/// using the prebuilt runtime (and its link kit when available).
+///
+/// Pure-TSX apps package from the prebuilt fat-LTO runtime (and its link kit,
+/// which dead-strips unused `nsh/base` parts in under a second), except for
+/// cross-architecture macOS packages (`--arch x86_64` / `--arch universal` on
+/// Apple silicon, or vice versa) where an installed distribution carries only
+/// this processor's slice.
+fn needs_source_trimmed_runner(options: &PackageOptions<'_>) -> bool {
+    options.target == PackageTarget::Macos
+        && options.arch.is_some_and(|arch| arch != Arch::native())
+}
+
 /// Whether the TSX app at `entry` builds its own release runner for
 /// `target` (`rust_app::runner_only`): this machine's desktop, with cargo
 /// here and no prebuilt runtime asked for (`NSH_RUNTIME`). It is then the
@@ -2646,7 +2659,9 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         }
     }
     // The bundle's appInfo(), updater metadata and platform package all
-    // use the identity selected for this build.
+    // use the identity selected for this build; the app's update manifests
+    // keep the one of `nsh.json`.
+    let manifest_id = options.config.id.clone();
     options.config.id = configured_id(
         options.config.id.as_deref(),
         options.target.asset_target(),
@@ -2727,7 +2742,14 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     };
     // The terminal host does not update itself.
     if !matches!(options.target, PackageTarget::Web | PackageTarget::Tui) {
-        crate::updater::add_config(config, &id, &config_dir(&entry), options.out, &mut built)?;
+        crate::updater::add_config(
+            config,
+            &id,
+            manifest_id.as_deref(),
+            &config_dir(&entry),
+            options.out,
+            &mut built,
+        )?;
     }
     crate::app_assets::add(
         config,
@@ -2735,6 +2757,11 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         options.target.asset_target(),
         &mut built,
     )?;
+    // If this TSX app's sole Rust crate is NSH's own `nsh-extra` and the
+    // installed prebuilt runner ships a Link Kit with the required
+    // `nsh_part_extra_*` gates, package via the sub-second Link Kit instead of
+    // compiling from source.
+    let _extra_link_kit = prebuilt_extra_link_kit(&options);
     // An app builds its own release runner: with only the native features
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
     // where cargo is, else it ships the prebuilt runner, which has all.
@@ -2767,7 +2794,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
-        && (has_crates || trimmed_runner(&entry, options.target))
+        && (has_crates
+            || (needs_source_trimmed_runner(&options) && trimmed_runner(&entry, options.target)))
     {
         own_runner = !has_crates;
         let choices = crate::native_features::choose(
@@ -2840,15 +2868,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             return crate::windows::package(&options, config, &name, &id, &built);
         }
         PackageTarget::Web => {
-            return crate::web::package(&options, config, &name, &id, &built);
+            return crate::web::package(&options, config, &name, &id, built);
         }
         PackageTarget::Tui => unreachable!("packaged above"),
         PackageTarget::Gpui => unreachable!("refused above"),
     };
-    let runner = runtime::file(platform, true)?;
+    let mut runner = runtime::file(platform, true)?;
     if options.target == PackageTarget::Ios && !lipo_archs(&runner)?.iter().any(|a| a == "arm64") {
         bail!("iOS device runner must contain arm64: {}", runner.display());
     }
+    let linked = link_ios_runner(&options, config, &built, &mut runner);
 
     fs::create_dir_all(options.out)?;
     let app = options.out.join(format!("{name}.app"));
@@ -2857,8 +2886,12 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     }
     let resources = app.join("nsh");
     fs::create_dir_all(&resources)?;
-    fs::copy(&runner, app.join(&executable))
-        .with_context(|| format!("copy {}", runner.display()))?;
+    let copy_result = fs::copy(&runner, app.join(&executable))
+        .with_context(|| format!("copy {}", runner.display()));
+    if let Some(linked) = linked {
+        let _ = fs::remove_file(linked);
+    }
+    copy_result?;
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
@@ -3270,12 +3303,8 @@ fn linux_web_view(
     config: &AppConfig,
     runner: &Path,
 ) -> anyhow::Result<bool> {
-    let granted = built
-        .capabilities
-        .as_ref()
-        .is_some_and(|c| c.webview.is_some());
     let Some(app) = crate::rust_app::current() else {
-        return Ok(granted || may_make_web_view(built, config, Default::default()));
+        return Ok(web_view_may_come(built, config));
     };
     let code = crate::rust_app::rust_code_use(&app);
     let may = if built.rust_root {
@@ -3283,11 +3312,26 @@ fn linux_web_view(
     } else {
         may_make_web_view(built, config, code)
     };
-    if granted || may {
+    if grants_web_views(built) || may {
         return Ok(true);
     }
     let runner = fs::read(runner).with_context(|| format!("read {}", runner.display()))?;
     Ok(opens_webkit(&runner))
+}
+
+/// Whether the app's `nsh.json` grants web views.
+fn grants_web_views(built: &crate::build::Built) -> bool {
+    built
+        .capabilities
+        .as_ref()
+        .is_some_and(|c| c.webview.is_some())
+}
+
+/// Whether a TSX app without Rust code may show a web view: its bundle or
+/// `nsh.json`'s `features` say so, or `nsh.json` grants web views, which an
+/// update over the air may bring.
+pub(crate) fn web_view_may_come(built: &crate::build::Built, config: &AppConfig) -> bool {
+    grants_web_views(built) || may_make_web_view(built, config, Default::default())
 }
 
 /// Whether a TSX app's package keeps the runner's `webview`.
@@ -3332,12 +3376,13 @@ fn package_linux(
         && let Some(uses) = built.native_use.as_ref()
         && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
-        let gates = crate::native_features::part_gates(
+        let mut gates = crate::native_features::part_gates(
             Some(uses),
             &config.features,
             Default::default(),
             PackageTarget::Linux,
         );
+        gates.extend(crate::rust_app::extra_link_gates());
         if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Linux, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
@@ -4153,6 +4198,37 @@ fn macos_runners(arch: Option<Arch>) -> anyhow::Result<Vec<MacRunner>> {
     Ok(runners)
 }
 
+/// If this TSX app's only Rust crate is NSH's own `nsh-extra` and the target's
+/// installed prebuilt runner ships a Link Kit exposing all requested
+/// `nsh_part_extra_*` gates, suspends `rust_app::current` so `nsh package`
+/// relinks via the sub-second Link Kit instead of compiling with Cargo.
+fn prebuilt_extra_link_kit(
+    options: &PackageOptions<'_>,
+) -> Option<crate::rust_app::CurrentSuspend> {
+    if needs_source_trimmed_runner(options) {
+        return None;
+    }
+    let platform = match options.target {
+        PackageTarget::Macos => Platform::MacOs,
+        PackageTarget::Ios => Platform::IphoneOs,
+        PackageTarget::IosSimulator => Platform::IphoneSimulator,
+        PackageTarget::Linux => Platform::Linux,
+        PackageTarget::Windows => Platform::Windows,
+        PackageTarget::Android | PackageTarget::Web | PackageTarget::Tui | PackageTarget::Gpui => {
+            return None;
+        }
+    };
+    let app = crate::rust_app::current()?;
+    let features = app.only_own_nsh_extra()?;
+    let extra_gates = crate::native_features::extra_gates(&features)?;
+    let runner = runtime::prebuilt_file(platform, true)?;
+    let kit = crate::runner_link::kit_for(&runner)?;
+    if !crate::runner_link::kit_has_gates(&kit, &extra_gates) {
+        return None;
+    }
+    Some(crate::rust_app::suspend_for_extra_link_kit(extra_gates))
+}
+
 /// Links the app's own runner when `runners` is one prebuilt runner with a
 /// link kit (macOS arm64, [`crate::runner_link`]): only the parts the app
 /// imports, in place of the prebuilt runner, which has them all. Returns
@@ -4171,12 +4247,13 @@ fn link_macos_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
-    let gates = crate::native_features::part_gates(
+    let mut gates = crate::native_features::part_gates(
         Some(uses),
         &config.features,
         Default::default(),
         PackageTarget::Macos,
     );
+    gates.extend(crate::rust_app::extra_link_gates());
     if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }
@@ -4194,6 +4271,60 @@ fn link_macos_runner(
             ));
             ui::debug(format!("left out: {}", left_out.join(", ")));
             runner.path = linked.clone();
+            Some(linked)
+        }
+        Err(e) => {
+            step.done("kept the prebuilt runner");
+            ui::warn(format!(
+                "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
+            ));
+            let _ = fs::remove_file(&linked);
+            None
+        }
+    }
+}
+
+/// Links the app's own iOS runner when a prebuilt runner ships with a link
+/// kit (`nsh-ios-app.link/`, [`crate::runner_link`]): only the parts the
+/// app imports, in place of the prebuilt runner. Returns the linked binary
+/// to remove once copied into the `.app`; a failure keeps the prebuilt
+/// runner with a warning.
+fn link_ios_runner(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    built: &crate::build::Built,
+    runner: &mut PathBuf,
+) -> Option<PathBuf> {
+    use crate::runner_link::Os;
+    if crate::rust_app::current().is_some() {
+        return None;
+    }
+    let uses = built.native_use.as_ref()?;
+    let kit = crate::runner_link::kit_for(runner)?;
+    let mut gates = crate::native_features::part_gates(
+        Some(uses),
+        &config.features,
+        Default::default(),
+        options.target,
+    );
+    gates.extend(crate::rust_app::extra_link_gates());
+    if let Err(e) = crate::runner_link::ensure_linker(Os::Ios, &kit) {
+        ui::warn(format!("could not add the runner's linker: {e:#}"));
+    }
+    if let Err(e) = fs::create_dir_all(options.out) {
+        ui::warn(format!("kept the prebuilt runner: {e}"));
+        return None;
+    }
+    let linked = options.out.join("nsh-ios-app.linked");
+    let step = ui::Step::start("linking the runner with the parts the app imports");
+    match crate::runner_link::link(Os::Ios, &kit, &gates, &linked) {
+        Ok(left_out) => {
+            step.done(format!(
+                "linked the runner without {} parts",
+                left_out.len()
+            ));
+            ui::debug(format!("left out: {}", left_out.join(", ")));
+            *runner = linked.clone();
             Some(linked)
         }
         Err(e) => {
@@ -8614,5 +8745,60 @@ pub(crate) mod tests {
             error.contains("macos.infoPlist.LSMinimumSystemVersion: \"13.0\" is below"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn pure_tsx_packages_skip_source_runner_unless_cross_arch() {
+        let base = |target, arch| PackageOptions {
+            entry: Path::new("App.tsx"),
+            target,
+            out: Path::new(".nsh/out"),
+            config: AppConfig::default(),
+            id: None,
+            sign: None,
+            profiles: &[],
+            installer_sign: None,
+            keystore: None,
+            abis: &[],
+            format: crate::android::Format::Apk,
+            arch,
+            run: false,
+            device: None,
+            asset_url: None,
+            shared_runtime: false,
+            development: false,
+        };
+        // Default packaging uses the prebuilt runtime / link kit for every target.
+        for target in [
+            PackageTarget::Macos,
+            PackageTarget::Linux,
+            PackageTarget::Windows,
+            PackageTarget::Ios,
+            PackageTarget::IosSimulator,
+            PackageTarget::Android,
+        ] {
+            assert!(
+                !needs_source_trimmed_runner(&base(target, None)),
+                "{target:?} should use prebuilt runner / link kit by default"
+            );
+        }
+        // Native macOS arch stays on the prebuilt runner / link kit; cross-arch
+        // (`universal` or the other processor) builds from source.
+        assert!(!needs_source_trimmed_runner(&base(
+            PackageTarget::Macos,
+            Some(Arch::native()),
+        )));
+        assert!(needs_source_trimmed_runner(&base(
+            PackageTarget::Macos,
+            Some(Arch::Universal),
+        )));
+        let other = match Arch::native() {
+            Arch::Arm64 => Arch::X86_64,
+            Arch::X86_64 | Arch::Universal => Arch::Arm64,
+        };
+        assert!(needs_source_trimmed_runner(&base(
+            PackageTarget::Macos,
+            Some(other),
+        )));
     }
 }

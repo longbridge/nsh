@@ -358,7 +358,8 @@ pub(crate) struct Apk<'a> {
     /// The app may show notifications: `POST_NOTIFICATIONS` is declared.
     pub(crate) notifications: bool,
     /// Web pages may use the microphone and the camera
-    /// (`webview.media`): `RECORD_AUDIO` and `CAMERA` are declared.
+    /// (`webview.media`): `RECORD_AUDIO` with
+    /// `MODIFY_AUDIO_SETTINGS`, and `CAMERA` are declared.
     pub(crate) microphone: bool,
     pub(crate) camera: bool,
     /// Packaged APK with app self-updates configured (`nsh.json` `"updater"`):
@@ -583,12 +584,22 @@ const DENSITIES: [(&str, f32); 5] = [
 /// An adaptive icon's canvas, in dp.
 const ADAPTIVE_CANVAS_DP: f32 = 108.0;
 
+/// The middle of the canvas that launchers show, in dp.
+const ADAPTIVE_VISIBLE_DP: f32 = 72.0;
+
+/// A notification's small icon, in dp.
+const NOTIFICATION_ICON_DP: f32 = 24.0;
+
+/// The small icon of the app's notifications, a drawable. The Java side looks
+/// it up by this name (`Notifications.smallIcon`).
+const NOTIFICATION_ICON: &str = "nsh_notification_icon";
+
 /// Writes the launcher icon's resources under `res` and returns their
 /// files, to be compiled by `aapt2`. One PNG goes to
 /// `mipmap-xxxhdpi/ic_launcher.png`; an adaptive icon is
 /// `mipmap-anydpi-v26/ic_launcher.xml` (and `ic_launcher_round.xml`, the
 /// same) naming its layers, each a PNG per density (a color background: a
-/// color resource).
+/// color resource), and `drawable-<density>/nsh_notification_icon.png`.
 fn write_icon(icon: Icon<'_>, res: &Path) -> anyhow::Result<Vec<PathBuf>> {
     // aapt2 parses the file's path itself: the components joined in one
     // go (`join("res/mipmap-xxxhdpi")`) leave a mix of `/` and `\` on
@@ -640,6 +651,21 @@ fn write_icon(icon: Icon<'_>, res: &Path) -> anyhow::Result<Vec<PathBuf>> {
             save_png(source, &path, size)?;
             files.push(path);
         }
+    }
+    // The system draws a notification's small icon in one color where it is
+    // opaque, which an adaptive icon is all over: a filled circle. The artwork
+    // alone takes its place.
+    let artwork = &layers
+        .iter()
+        .find(|(name, _)| *name == "ic_launcher_monochrome")
+        .unwrap_or(&layers[0])
+        .1;
+    for (density, scale) in DENSITIES {
+        let dir = res.join(format!("drawable-{density}"));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{NOTIFICATION_ICON}.png"));
+        silhouette(artwork, scale).save(&path)?;
+        files.push(path);
     }
     let monochrome = if adaptive.monochrome.is_some() {
         "\n    <monochrome android:drawable=\"@mipmap/ic_launcher_monochrome\" />"
@@ -1226,6 +1252,8 @@ fn nsh_builtin_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermissi
     for (declared, name) in [
         (apk.notifications, "POST_NOTIFICATIONS"),
         (apk.microphone, "RECORD_AUDIO"),
+        // A WebView finds no microphone without it, however the user answers.
+        (apk.microphone, "MODIFY_AUDIO_SETTINGS"),
         (apk.camera, "CAMERA"),
         (apk.request_install_packages, "REQUEST_INSTALL_PACKAGES"),
     ] {
@@ -1930,6 +1958,21 @@ fn read_icon(path: &Path) -> anyhow::Result<image::DynamicImage> {
         return Ok(crate::package::render_svg_icon(path)?.into());
     }
     image::open(path).with_context(|| format!("read {}", path.display()))
+}
+
+/// A notification's small icon at `scale` pixels per dp: the part of an
+/// adaptive icon's `layer` that launchers show, in white.
+fn silhouette(layer: &image::DynamicImage, scale: f32) -> image::RgbaImage {
+    let size = (NOTIFICATION_ICON_DP * scale).round() as u32;
+    let canvas = (NOTIFICATION_ICON_DP * scale * ADAPTIVE_CANVAS_DP / ADAPTIVE_VISIBLE_DP).round();
+    let canvas = canvas as u32;
+    let edge = (canvas - size) / 2;
+    let layer = crate::icon_resize::resize_exact(layer, canvas, canvas);
+    let mut icon = image::imageops::crop_imm(&layer, edge, edge, size, size).to_image();
+    for pixel in icon.pixels_mut() {
+        pixel.0 = [255, 255, 255, pixel.0[3]];
+    }
+    icon
 }
 
 /// Writes `image` as a PNG `size` pixels a side.
@@ -2948,6 +2991,7 @@ mod tests {
         assert_eq!(files, std::slice::from_ref(&launcher));
         assert_eq!(png_size(&launcher), (192, 192));
         assert!(!res.join("mipmap-anydpi-v26").exists());
+        assert!(!res.join("drawable-mdpi").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3033,6 +3077,63 @@ mod tests {
             "{xml}"
         );
         assert!(!xml.contains("monochrome"), "{xml}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_adaptive_icons_artwork_is_the_notifications_small_icon() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-android-icon-small-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A colored square `side` of the 108 dp canvas wide, in its middle.
+        let square = |name: &str, side: u32| {
+            let path = dir.join(name);
+            let at = (108 - side) / 2;
+            let shape = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108"><rect x="{at}" y="{at}" width="{side}" height="{side}" fill="#c03020"/></svg>"##
+            );
+            std::fs::write(&path, shape).unwrap();
+            path
+        };
+        let mut adaptive = super::AdaptiveIcon {
+            foreground: square("fg.svg", 36),
+            background: super::IconBackground::Color(crate::apple::Color([0, 0xff, 0, 0xff])),
+            monochrome: Some(square("mono.svg", 18)),
+            unknown: Vec::new(),
+        };
+        // The launcher shows 72 dp of the canvas: the monochrome layer's
+        // square is a quarter of that, the foreground's a half.
+        for (res, quarters) in [("res", 1), ("res-foreground", 2)] {
+            let res = dir.join(res);
+            let files = super::write_icon(super::Icon::Adaptive(&adaptive), &res).unwrap();
+            for (density, size) in [
+                ("mdpi", 24),
+                ("hdpi", 36),
+                ("xhdpi", 48),
+                ("xxhdpi", 72),
+                ("xxxhdpi", 96),
+            ] {
+                let path = res
+                    .join(format!("drawable-{density}"))
+                    .join("nsh_notification_icon.png");
+                assert!(files.contains(&path), "{}", path.display());
+                let icon = image::open(&path).unwrap().into_rgba8();
+                assert_eq!(icon.dimensions(), (size, size));
+                assert!(icon.pixels().all(|p| p.0[..3] == [255; 3]), "{density}");
+                assert_eq!(icon.get_pixel(0, 0).0[3], 0, "{density}");
+                assert!(icon.get_pixel(size / 2, size / 2).0[3] > 250, "{density}");
+                let covered: u32 = (0..size)
+                    .map(|x| u32::from(icon.get_pixel(x, size / 2).0[3]))
+                    .sum();
+                let expected = size * quarters / 4 * 255;
+                assert!(
+                    covered.abs_diff(expected) <= 255,
+                    "{density}: {covered} of {expected}"
+                );
+            }
+            adaptive.monochrome = None;
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3229,8 +3330,16 @@ mod tests {
             ..apk(false, false)
         });
         assert!(manifest.contains("android.permission.RECORD_AUDIO"));
+        assert!(manifest.contains("android.permission.MODIFY_AUDIO_SETTINGS"));
         assert!(!manifest.contains("android.permission.CAMERA"));
-        assert!(!manifest_of(&apk(false, false)).contains("RECORD_AUDIO"));
+        let camera = manifest_of(&super::Apk {
+            camera: true,
+            ..apk(false, false)
+        });
+        assert!(camera.contains("android.permission.CAMERA"));
+        for manifest in [camera, manifest_of(&apk(false, false))] {
+            assert!(!manifest.contains("_AUDIO"), "{manifest}");
+        }
     }
 
     #[test]
