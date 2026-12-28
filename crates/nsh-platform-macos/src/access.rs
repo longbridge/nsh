@@ -755,13 +755,18 @@ impl Spec {
     }
 }
 
-/// The alerts to read once the batch being applied is in, what was
-/// announced while it was applied, and what the alerts it deleted read.
+/// Of the batch being applied: the alerts to read once it is in, what was
+/// announced, and what the alerts it deleted read.
 #[derive(Default)]
 struct Pending {
     alerts: Vec<NshView>,
     said: Vec<String>,
     gone: Vec<String>,
+    /// The views first described in it, without a name yet: a view that
+    /// mounts gets its listeners and style before its label.
+    mounting: Vec<nsh_core::NodeId>,
+    /// The views whose new label was announced.
+    labelled: Vec<nsh_core::NodeId>,
 }
 
 thread_local! {
@@ -845,7 +850,9 @@ pub(crate) fn prepare(_batch: &MountBatch) {
 /// the same text: the app moved it, rebuilding it under another parent in
 /// one update (a toast stack drawn in the topmost modal as one opens).
 pub(crate) fn batch_applied() {
-    let Pending { alerts, said, gone } = PENDING.with_borrow_mut(std::mem::take);
+    let Pending {
+        alerts, said, gone, ..
+    } = PENDING.with_borrow_mut(std::mem::take);
     let mut read: Vec<&NshView> = Vec::new();
     for alert in &alerts {
         if read.iter().any(|r| r.ns() == alert.ns()) || !is_shown(alert) {
@@ -1320,7 +1327,7 @@ pub(crate) fn announce(element: &NSView, text: &str, priority: NSAccessibilityPr
 /// Brings what AppKit knows of the view up to date, and announces a new
 /// label in a live region.
 fn update(view: &NshView) {
-    let (asked, live, around, appeared, renamed) = {
+    let (id, asked, live, as_text, appeared, renamed) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let a = &s.props().accessibility;
@@ -1352,6 +1359,7 @@ fn update(view: &NshView) {
         if spec.role == Ax::Alert {
             ANY_ALERT.set(true);
         }
+        let id = s.id;
         let is_text = s.kind == ViewKind::Text;
         // A text is read as one that is in a region, even its own.
         let live = Some(a.live_region).filter(|&live| live != LiveRegion::None && !is_text);
@@ -1366,11 +1374,12 @@ fn update(view: &NshView) {
         let renamed = !own_text
             && (REGIONS.get() != 0 || ANY_ALERT.get())
             && old.is_some_and(|old| old.name() != spec.name());
-        // One element is read in place of what is in it, as a text is, in a
-        // region around it too. Not one without a name so far: it mounts,
-        // with its listeners before its props.
-        let around =
-            (is_text || spec.grouped) && renamed && old.is_some_and(|old| old.name().is_some());
+        if old.is_none() && spec.name().is_none() {
+            PENDING.with_borrow_mut(|p| p.mounting.push(id));
+        }
+        // One element is read in place of what is in it, as a text is: in a
+        // region around it too.
+        let as_text = is_text || spec.grouped;
         let asked = ASKED.get().then(|| (spec.clone(), access.ax.clone()));
         access.pending = asked.is_none();
         // Before AppKit's setters: a client they tell of the change reads
@@ -1379,7 +1388,7 @@ fn update(view: &NshView) {
             Some(old) => **old = spec,
             none => *none = Some(Box::new(spec)),
         }
-        (asked, live, around, appeared, renamed)
+        (id, asked, live, as_text, appeared, renamed)
     };
     // Release `view`'s state borrow before mutating AppKit accessibility
     // properties: active accessibility clients can query `ViewObj` methods
@@ -1402,9 +1411,12 @@ fn update(view: &NshView) {
         read_when_applied(alert);
         return;
     }
+    if PENDING.with_borrow(|p| p.mounting.contains(&id)) {
+        return;
+    }
     let live = match live {
         Some(live) => (!is_hidden(view)).then_some(live),
-        None if around => live_around(view),
+        None if as_text => live_around(view),
         None => None,
     };
     let Some(live) = live else { return };
@@ -1414,6 +1426,7 @@ fn update(view: &NshView) {
         spec.and_then(Spec::name).map(str::to_owned)
     };
     if let Some(name) = name {
+        PENDING.with_borrow_mut(|p| p.labelled.push(id));
         announce(view.ns(), &name, priority(live));
     }
 }
@@ -2042,12 +2055,12 @@ fn live_around(view: &NshView) -> Option<LiveRegion> {
             let s = v.state();
             let a = &s.props().accessibility;
             if around
-                && let Some(label) = a.label.as_deref()
+                && a.label.is_some()
                 && (s
                     .access()
                     .and_then(|a| a.spec.as_deref())
                     .is_some_and(|spec| spec.grouped)
-                    || PENDING.with_borrow(|p| p.said.iter().any(|said| said == label)))
+                    || PENDING.with_borrow(|p| p.labelled.contains(&s.id)))
             {
                 return None;
             }
@@ -2451,18 +2464,21 @@ mod tests {
         props_changed(view);
     }
 
+    /// What the batch announced; another one starts.
     fn take_said() -> Vec<String> {
-        PENDING.with_borrow_mut(|p| std::mem::take(&mut p.said))
+        PENDING.with_borrow_mut(std::mem::take).said
     }
 
     /// A text of its own in a polite region, both detached.
     fn text_in_live_region() -> (NshView, NshView) {
         // SAFETY: detached views, on this thread alone.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
-        let region = NshView::mounted(mtm, 1, ViewKind::View);
-        let text = NshView::mounted(mtm, 2, ViewKind::Text);
+        let id = REGIONS.get() * 100;
+        let region = NshView::mounted(mtm, id + 1, ViewKind::View);
+        let text = NshView::mounted(mtm, id + 2, ViewKind::Text);
         text.insert_before(&region, None);
         set_accessibility(&region, |a| a.live_region = LiveRegion::Polite);
+        take_said();
         (region, text)
     }
 
@@ -2609,18 +2625,54 @@ mod tests {
     }
 
     #[test]
-    fn a_control_is_not_announced_as_it_mounts_in_a_live_region() {
+    fn a_control_is_not_announced_as_it_mounts() {
+        // SAFETY: a detached view, on this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        for own in [LiveRegion::None, LiveRegion::Polite] {
+            let (region, _text) = text_in_live_region();
+            let button = NshView::mounted(mtm, 3, ViewKind::View);
+            button.insert_before(&region, None);
+            button.state_mut().events.set(EventKind::Press, true);
+            events_changed(&button);
+            set_accessibility(&button, |a| {
+                a.live_region = own;
+                a.label = Some("Retry".into());
+            });
+            assert!(take_said().is_empty(), "{own:?}");
+            label(&button, &Some("Retrying".into()));
+            assert_eq!(take_said(), ["Retrying"], "{own:?}");
+        }
+    }
+
+    /// An error that has nothing to say until something fails.
+    #[test]
+    fn a_label_that_comes_after_its_element_is_announced() {
         // SAFETY: a detached view, on this thread alone.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let (region, _text) = text_in_live_region();
-        let button = NshView::mounted(mtm, 3, ViewKind::View);
-        button.insert_before(&region, None);
-        button.state_mut().events.set(EventKind::Press, true);
-        events_changed(&button);
-        set_accessibility(&button, |a| a.label = Some("Retry".into()));
+        let error = NshView::mounted(mtm, 3, ViewKind::View);
+        error.insert_before(&region, None);
+        set_accessibility(&error, |a| a.accessible = Some(true));
         assert!(take_said().is_empty());
-        label(&button, &Some("Retrying".into()));
-        assert_eq!(take_said(), ["Retrying"]);
+        for _ in 0..2 {
+            label(&error, &Some("Upload failed".into()));
+            assert_eq!(take_said(), ["Upload failed"]);
+            label(&error, &None);
+            assert!(take_said().is_empty());
+        }
+    }
+
+    /// Another region's label with the same words is no reason to skip.
+    #[test]
+    fn regions_with_the_same_words_are_both_announced() {
+        let (saved, text) = text_in_live_region();
+        let (other, _text) = text_in_live_region();
+        label(&saved, &Some("Saved".into()));
+        show_text(&text, "1 file");
+        take_said();
+        label(&other, &Some("Saved".into()));
+        show_text(&text, "2 files");
+        assert_eq!(take_said(), ["Saved", "2 files"]);
     }
 
     /// A text remembers that no live region is around it, until one could be.
@@ -2691,8 +2743,8 @@ mod tests {
         show_text(&text, "Could not save");
         PENDING.with_borrow_mut(|p| p.alerts.clear());
         show_text(&text, "Could not save: the disk is full");
-        assert!(take_said().is_empty());
-        let alerts = PENDING.with_borrow_mut(|p| std::mem::take(&mut p.alerts));
+        let Pending { alerts, said, .. } = PENDING.with_borrow_mut(std::mem::take);
+        assert!(said.is_empty());
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].ns(), region.ns());
     }
