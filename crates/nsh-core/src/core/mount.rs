@@ -74,6 +74,8 @@ impl<M: TextEngine> Core<M> {
         let has_attachments = self.attachment_blocks.contains(&key);
         let node = &mut self.nodes[key as usize];
         if node.created || node.layout.is_none() {
+            // Put back, or moved: maybe to another window.
+            self.smooth_stale |= self.smooth_windows;
             return;
         }
         let was_opaque_overlay = node.is_overlay();
@@ -450,6 +452,9 @@ impl<M: TextEngine> Core<M> {
             component.slots_changed.set(!component.slots.is_empty());
             flags |= dirty::COMPONENT;
         }
+        if flags & dirty::SCROLL != 0 && self.smooth_windows && self.follow_smooth_wheel(key) {
+            flags |= dirty::SCROLL_BEHAVIOR;
+        }
         flags
     }
 
@@ -457,17 +462,30 @@ impl<M: TextEngine> Core<M> {
     /// Sets GPU view `key`'s renderer: sent with its `Create`, or now when
     /// it is made already, with every prop again (a new renderer starts
     /// from none).
-    pub(super) fn set_gpu_source(&mut self, key: Key, source: Option<crate::gpu::GpuSource>) {
+    pub(super) fn set_gpu_source(
+        &mut self,
+        key: Key,
+        source: Option<crate::gpu::GpuSource>,
+        missing: Option<Arc<str>>,
+    ) {
         let node = &mut self.nodes[key as usize];
         let (id, created) = (node.id, node.created);
         let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut()) else {
             return;
         };
-        if component.source == source {
+        let changed = component.source != source;
+        if !changed && component.missing_renderer == missing {
             return;
         }
+        component.missing_renderer = missing;
+        component.missing_reported.set(false);
         component.source = source.clone();
         if !created {
+            return;
+        }
+        if !changed {
+            // Only the missing name changed. There is no renderer to mount.
+            self.mark(key, dirty::COMPONENT);
             return;
         }
         self.mount.push(MountItem::GpuView { id, source });
@@ -575,6 +593,25 @@ impl<M: TextEngine> Core<M> {
                     id,
                     events: node.mounted_events(),
                 });
+            }
+            // gpuView sets the name before the listener. Wait until both
+            // are in place, dropping a failure replaced before this commit.
+            if flags & (dirty::COMPONENT | dirty::EVENTS) != 0
+                && node.kind == Kind::GpuView
+                && let Some(component) = &node.rare().component
+                && let Some(name) = &component.missing_renderer
+                && !component.missing_reported.get()
+                && node.mounted_events().contains(EventKind::Error)
+                && self.in_tree(key)
+            {
+                component.missing_reported.set(true);
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    EventKind::Error,
+                    EventPayload::Error {
+                        message: format!("No GPU renderer is registered as `{name}`"),
+                    },
+                ));
             }
             if flags & dirty::IMAGE != 0
                 && let Some(image) = &node.rare().image
@@ -717,7 +754,7 @@ impl<M: TextEngine> Core<M> {
             }
             if flags & dirty::PAN != 0 {
                 let mut values = node.rare().gestures;
-                if !node.pan_enabled {
+                if node.prop_bits & prop_bit::PAN_DISABLED != 0 {
                     values.pan_x = None;
                     values.pan_y = None;
                 }
@@ -842,10 +879,12 @@ impl<M: TextEngine> Core<M> {
                         .caret_color
                         .or(node.text_style.caret_color)
                         .or(class.and_then(|c| c.caret_color));
-                    config.style = scaled(
-                        self.inherited_text_style(key).inherit(&node.text_style),
-                        node.rare().paragraph.font_multiplier(self.font_scale),
-                    );
+                    let style = self.inherited_text_style(key).inherit(&node.text_style);
+                    let multiplier = node
+                        .rare()
+                        .paragraph
+                        .font_multiplier(&self.font_scaling, style.font_size);
+                    config.style = scaled(style, multiplier);
                     config.align = directed_align(
                         node.text_style.text_align.unwrap_or_default(),
                         node.rtl && !node.text_style.text_align_physical,

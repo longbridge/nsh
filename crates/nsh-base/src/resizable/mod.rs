@@ -94,6 +94,8 @@
 //!   (`onDragStart`, `onDragMove(offset)`, `onDragEnd(offset)`) and its
 //!   [`ResizeHandleState`] (`onStateChange`), and the caller resizes what it
 //!   edges. It is for Rust (the dock's edges); TSX's panels are the group's.
+//!   A drag the system takes goes back to 0, then ends there, here and in a
+//!   group.
 //!
 //! **Screen readers** adjust a group's handles: each is `adjustable`
 //! with the `increment` and `decrement` actions (VoiceOver's swipe up and

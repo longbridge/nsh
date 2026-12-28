@@ -926,6 +926,53 @@ fn an_apps_inline_image_is_at_most_as_wide_as_the_text() {
     assert_eq!(small.size.height, px(40.0), "{small:?}");
 }
 
+/// An app's own images in lines of text: half as wide as it, also in a link,
+/// as wide as it in a shape of their own, and two icons.
+#[component]
+fn SharedInlineCustomImages() -> impl IntoElement {
+    view().w(px(300.0)).child(
+        text_view()
+            .markdown(concat!(
+                "Text ![Half](https://example.com/a.png)\n\n",
+                "Text [![Linked](https://example.com/b.png)](https://example.com)\n\n",
+                "Text ![Full](https://example.com/c.png)\n\n",
+                "Text ![Low](https://example.com/d.png) ![Middle](https://example.com/e.png)",
+            ))
+            .render_image(
+                |InContext(image, _): &InContext<
+                    nsh_base::text_view::Image,
+                    nsh_base::TextViewImageContext,
+                >| {
+                    let card = view().test_id(&format!("card:{}", image.alt));
+                    match image.alt.as_str() {
+                        "Full" => card.w_full().aspect_ratio(2.0),
+                        "Low" => card.size(px(10.0)),
+                        "Middle" => card.size(px(10.0)).align_middle(),
+                        _ => card.w(relative(0.5)).h(px(20.0)),
+                    }
+                },
+            ),
+    )
+}
+
+#[test]
+fn an_apps_inline_image_takes_its_share_and_its_place_in_the_line() {
+    // On a desktop the image in a link has the link's hint beside it.
+    let app = desktop::<SharedInlineCustomImages>();
+    let bounds = |alt: &str| bounds_of(&app, &format!("card:{alt}"));
+    for (alt, width, height) in [
+        ("Half", 150.0, 20.0),
+        ("Linked", 150.0, 20.0),
+        ("Full", 300.0, 150.0),
+    ] {
+        let size = bounds(alt).size;
+        assert_eq!(size, Size::new(px(width), px(height)), "{alt}");
+    }
+    // One stands on the line, the other on the middle of its letters.
+    let (low, middle) = (bounds("Low"), bounds("Middle"));
+    assert!(middle.origin.y > low.origin.y, "{middle:?} by {low:?}");
+}
+
 /// A named control as mounted for the platform, including its press handler.
 fn image_control(
     batch: &nsh_core::MountBatch,
@@ -4945,4 +4992,48 @@ fn aligned_table_cell_selection_covers_empty_auto_margin_space() {
     )
     .unwrap();
     assert_eq!(selected_text(&app), "right link");
+}
+
+#[test]
+fn static_markdown_cache_preserves_rendering_across_remounts() {
+    #[component]
+    fn SwitchDocs() -> impl IntoElement {
+        let active = signal(0u8);
+        let doc_a = SharedString::from(
+            "# Session Alpha\n\nFirst paragraph with **bold** and `inline`.\n\n- Item A1\n- Item A2",
+        );
+        let doc_b = SharedString::from(
+            "# Session Beta\n\nSecond paragraph with [link](https://example.com).\n\n1. First\n2. Second",
+        );
+        view().flex_col().w(px(400.0)).h(px(400.0)).children([
+            view()
+                .test_id("switch")
+                .on_press(move || active.set((active.get() + 1) % 2))
+                .child(text("switch"))
+                .into_element(),
+            dynamic(move || {
+                let md = if active.get() == 0 {
+                    doc_a.clone()
+                } else {
+                    doc_b.clone()
+                };
+                vec![text_view().markdown(Some(md)).into_element()]
+            })
+            .into_element(),
+        ])
+    }
+
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<SwitchDocs>())).unwrap();
+    app.wait_for("text:Session Alpha").unwrap();
+    app.wait_for("text:Item A2").unwrap();
+
+    app.press("id:switch").unwrap();
+    app.wait_for("text:Session Beta").unwrap();
+    app.wait_for("text:Second").unwrap();
+
+    // Remounting Session Alpha hits the thread-local parse cache.
+    app.press("id:switch").unwrap();
+    app.wait_for("text:Session Alpha").unwrap();
+    app.wait_for("text:Item A2").unwrap();
 }

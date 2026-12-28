@@ -1429,7 +1429,7 @@ fn android_host_version(
     version
 }
 
-/// The PNGs of the launcher icon `icon`.
+/// The images of the launcher icon `icon`.
 fn android_icon_files(icon: crate::android::Icon<'_>) -> Vec<&Path> {
     use crate::android::{Icon, IconBackground};
     match icon {
@@ -1463,7 +1463,7 @@ fn android_icon_found(icon: crate::android::Icon<'_>) -> bool {
     missing.is_empty()
 }
 
-/// Identifies the launcher icon `icon` by its PNGs' contents and its
+/// Identifies the launcher icon `icon` by its images' contents and its
 /// background color, so the host is built again when it changes.
 fn android_icon_version(icon: crate::android::Icon<'_>) -> String {
     let mut version: Vec<String> = android_icon_files(icon)

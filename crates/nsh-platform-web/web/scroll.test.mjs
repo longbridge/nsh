@@ -255,6 +255,9 @@ class Node {
   get firstElementChild() {
     return this.children[0] ?? null;
   }
+  get lastElementChild() {
+    return this.children.at(-1) ?? null;
+  }
   contains(node) {
     for (let n = node; n; n = n.parentNode) if (n === this) return true;
     return false;
@@ -1035,6 +1038,49 @@ test('one scroll stays on the view that took it, and a scroll going on is only o
   p.wheel(over);
   assert.equal(sent.at(-1)[0], 2);
   assert.equal(over.prevented, false, 'the scroll view kept scrolling');
+});
+
+test('one scroll stays on the listener that observes its start', (t) => {
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { p, el } = scroller();
+  el.isConnected = true;
+  const heard = [];
+  p.event = (id) => heard.push(id);
+  p.point = (e) => [e.clientX, e.clientY];
+  // Rows of the list, scroll views themselves: they only observe.
+  const [first, second] = [4, 5].map((id) => ({
+    _id: id, _kind: 'scroll', _behavior: { enabled: false }, _events: new Set(['onWheel']),
+    parentNode: el, isConnected: true, getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    style: {}, contains(other) { return other === this; },
+  }));
+  p.views.set(4, first);
+  p.views.set(5, second);
+  p.wheelTracked = new Set([4, 5]);
+  const wheelOver = (target) => {
+    const e = { ...tracked(target, 20), clientX: 0, clientY: 0 };
+    p.wheel(e);
+    assert.equal(e.prevented, false, 'the list scrolls');
+    clock += 50;
+  };
+  // The list scrolls the second row under the pointer.
+  wheelOver(first);
+  wheelOver(second);
+  assert.deepEqual(heard, [4, 4]);
+  // Nothing scrolled by the last event: the next one is for the listener
+  // under the pointer.
+  p.wheelLock = null;
+  wheelOver(second);
+  assert.deepEqual(heard, [4, 4, 5]);
+  // That one is removed and only fades out: the row under the pointer
+  // hears the rest.
+  p.layoutAnimation = { delete: {} };
+  p.disappearing = [];
+  p.detach(second, el);
+  assert.ok(second._dying && second.isConnected);
+  wheelOver(first);
+  wheelOver(el);
+  assert.deepEqual(heard, [4, 4, 5, 4, 4]);
 });
 
 test('a wheel the browser would scroll the same way is its own', (t) => {

@@ -111,6 +111,8 @@ struct Own {
     /// Its hidden title bar's area's signal (owned): zeros until the
     /// platform reports.
     title_bar: JsValue,
+    /// What the platform reported last for the title bar.
+    last_title_bar: Edges<Points>,
     how: How,
 }
 
@@ -121,6 +123,11 @@ pub(crate) struct Windows {
     /// A signal of a number counting changes to the list (owned; made on
     /// first use): `windows()` reads it.
     version: Cell<JsValue>,
+    /// A signal counting changes to the focused window id (owned; made on
+    /// first use): `focusedWindow()` reads it instead of every window's state.
+    focused: Cell<JsValue>,
+    /// The focused window id last reflected in `focused`.
+    focused_id: Cell<Option<NodeId>>,
     /// The host surface's `WindowRef` (owned; made on first use).
     surface: Cell<JsValue>,
     /// The implicit first window `mount` declared but has not opened yet
@@ -144,6 +151,8 @@ impl Default for Windows {
         Windows {
             key: Cell::new(UNDEFINED),
             version: Cell::new(UNDEFINED),
+            focused: Cell::new(UNDEFINED),
+            focused_id: Cell::new(None),
             surface: Cell::new(UNDEFINED),
             pending: RefCell::default(),
             unopened: RefCell::default(),
@@ -159,7 +168,7 @@ impl Windows {
     pub(crate) fn free_all(&mut self, raw: *mut JsContext) {
         // SAFETY: owned values; no JS runs from here on.
         unsafe {
-            for c in [&self.key, &self.version, &self.surface] {
+            for c in [&self.key, &self.version, &self.focused, &self.surface] {
                 qjs::JS_FreeValue(raw, c.replace(UNDEFINED));
             }
             for v in self.unopened.get_mut().drain(..) {
@@ -360,6 +369,29 @@ fn bump(cx: *mut JsContext) {
     reactive::set_signal(cx, v, number(n + 1.0));
 }
 
+fn focused_signal(cx: *mut JsContext) -> JsValue {
+    let w = windows(cx);
+    if nullish(w.focused.get()) {
+        w.focused.set(reactive::new_signal(cx, number(0.0)));
+        w.focused_id.set(focused_node(cx));
+    }
+    w.focused.get()
+}
+
+/// Tells `focusedWindow()` readers when the focused window changes.
+fn sync_focused(cx: *mut JsContext) {
+    let current = focused_node(cx);
+    let w = windows(cx);
+    if w.focused_id.replace(current) == current {
+        return;
+    }
+    let signal = w.focused.get();
+    if !nullish(signal) {
+        let n = reactive::peek_number(cx, signal).unwrap_or(0.0);
+        reactive::set_signal(cx, signal, number(n + 1.0));
+    }
+}
+
 /// The app root's `WindowRef` (owned): the main window a released app
 /// renders in when it declares no window of its own. On the desktops it is
 /// the runtime's implicit first window when one is open (`mount` opens it
@@ -544,8 +576,9 @@ unsafe extern "C" fn ref_call(
             Err(e) => type_error(cx, &format!("WindowRef.setMode: {e}")),
         },
         "setBounds" => match bounds_arg(cx, a0) {
-            Ok(frame) => request(WindowRequest::SetBounds(frame)),
-            Err(e) => type_error(cx, &format!("WindowRef.setBounds: {e}")),
+            Some(Ok(frame)) => request(WindowRequest::SetBounds(frame)),
+            Some(Err(e)) => type_error(cx, &format!("WindowRef.setBounds: {e}")),
+            None => qjs::JS_EXCEPTION,
         },
         "setPlacement" => match decode::<WindowPlacement>(cx, a0) {
             Ok(p) => request(WindowRequest::SetPlacement(p)),
@@ -553,56 +586,83 @@ unsafe extern "C" fn ref_call(
         },
         "center" => {
             let display = get(cx, a0, c"display");
-            let display = if nullish(display) {
+            if unsafe { qjs::JS_IsException(display) } {
+                return qjs::JS_EXCEPTION;
+            }
+            let decoded = if nullish(display) {
                 Ok(None)
             } else {
                 decode(cx, display).map(Some)
             };
-            match display {
+            free(cx, display);
+            match decoded {
                 Ok(display) => request(WindowRequest::Center { display }),
                 Err(e) => type_error(cx, &format!("WindowRef.center: {e}")),
             }
         }
         "requestAttention" => {
             let critical = get(cx, a0, c"critical");
-            let critical = truthy(cx, critical);
-            request(WindowRequest::RequestAttention { critical })
+            if unsafe { qjs::JS_IsException(critical) } {
+                return qjs::JS_EXCEPTION;
+            }
+            let critical_flag = truthy(cx, critical);
+            free(cx, critical);
+            request(WindowRequest::RequestAttention {
+                critical: critical_flag,
+            })
         }
         "on" => on(cx, id, a0, arg(argc, argv, 1)),
         _ => UNDEFINED,
     }
 }
 
-/// `setBounds`' `{ origin?, size?, animated? }`.
-fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Result<WindowFrame, String> {
+/// `setBounds`' `{ origin?, size?, animated? }` (`None`: a JS exception is pending).
+fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Option<Result<WindowFrame, String>> {
     // SAFETY: an inline tag check.
     if !unsafe { qjs::JS_IsObject(v) } {
-        return Err("takes { origin?, size?, animated? }".into());
+        return Some(Err("takes { origin?, size?, animated? }".into()));
     }
-    let field = |object: JsValue, key: &CStr| -> Option<f64> {
+    let field = |object: JsValue, key: &CStr| -> Result<Option<f64>, ()> {
         let x = get(cx, object, key);
+        if unsafe { qjs::JS_IsException(x) } {
+            return Err(());
+        }
         let n = as_number(cx, x);
         free(cx, x);
-        n.filter(|n| n.is_finite())
+        Ok(n.filter(|n| n.is_finite()))
     };
     let origin = get(cx, v, c"origin");
+    if unsafe { qjs::JS_IsException(origin) } {
+        return None;
+    }
     let size = get(cx, v, c"size");
+    if unsafe { qjs::JS_IsException(size) } {
+        free(cx, origin);
+        return None;
+    }
     let animated = get(cx, v, c"animated");
-    let frame = WindowFrame {
-        x: field(origin, c"x").map(|x| Points(x as f32)),
-        y: field(origin, c"y").map(|y| Points(y as f32)),
-        width: field(size, c"width")
-            .filter(|w| *w > 0.0)
-            .map(|w| Points(w as f32)),
-        height: field(size, c"height")
-            .filter(|h| *h > 0.0)
-            .map(|h| Points(h as f32)),
-        animated: (!nullish(animated)).then(|| truthy(cx, animated)),
-    };
+    if unsafe { qjs::JS_IsException(animated) } {
+        free(cx, origin);
+        free(cx, size);
+        return None;
+    }
+    let result = (|| -> Result<WindowFrame, ()> {
+        Ok(WindowFrame {
+            x: field(origin, c"x")?.map(|x| Points(x as f32)),
+            y: field(origin, c"y")?.map(|y| Points(y as f32)),
+            width: field(size, c"width")?
+                .filter(|w| *w > 0.0)
+                .map(|w| Points(w as f32)),
+            height: field(size, c"height")?
+                .filter(|h| *h > 0.0)
+                .map(|h| Points(h as f32)),
+            animated: (!nullish(animated)).then(|| truthy(cx, animated)),
+        })
+    })();
     free(cx, origin);
     free(cx, size);
     free(cx, animated);
-    Ok(frame)
+    result.ok().map(Ok)
 }
 
 /// `WindowRef.state()` (owned; tracked).
@@ -800,21 +860,36 @@ pub(crate) fn platform_event(cx: *mut JsContext, id: NodeId, event: &WindowEvent
                 let Some(w) = list.iter_mut().find(|w| w.id == id) else {
                     return;
                 };
+                if w.last == Some(state) {
+                    return;
+                }
                 (dup(cx, w.state), w.last.replace(state))
             };
-            reactive::set_signal(cx, signal, state_value(cx, Some(&state)));
+            let value = state_value(cx, Some(&state));
+            if previous.map(|p| p.focused) != Some(state.focused)
+                && !nullish(windows(cx).focused.get())
+            {
+                reactive::batch_with(cx, || {
+                    reactive::set_signal(cx, signal, value);
+                    sync_focused(cx);
+                });
+            } else {
+                reactive::set_signal(cx, signal, value);
+            }
             free(cx, signal);
             state_changed(cx, id, previous.as_ref(), Some(&state));
         }
         WindowEvent::TitleBar(area) => {
-            let signal = windows(cx)
-                .list
-                .borrow()
-                .iter()
-                .find(|w| w.id == id)
-                .map(|w| dup(cx, w.title_bar));
-            let Some(signal) = signal else {
-                return;
+            let signal = {
+                let mut list = windows(cx).list.borrow_mut();
+                let Some(w) = list.iter_mut().find(|w| w.id == id) else {
+                    return;
+                };
+                if w.last_title_bar == *area {
+                    return;
+                }
+                w.last_title_bar = *area;
+                dup(cx, w.title_bar)
             };
             reactive::set_signal(cx, signal, title_bar_value(cx, area));
             free(cx, signal);
@@ -893,9 +968,16 @@ fn unregister(cx: *mut JsContext, id: NodeId) {
     let Some(w) = removed else {
         return;
     };
-    reactive::set_signal(cx, w.state, qjs::JS_NULL);
-    reactive::set_signal(cx, w.title_bar, title_bar_value(cx, &Edges::default()));
-    bump(cx);
+    reactive::batch_with(cx, || {
+        reactive::set_signal(cx, w.state, qjs::JS_NULL);
+        if w.last_title_bar != Edges::default() {
+            reactive::set_signal(cx, w.title_bar, title_bar_value(cx, &Edges::default()));
+        }
+        if w.last.is_some_and(|s| s.focused) {
+            sync_focused(cx);
+        }
+        bump(cx);
+    });
     fire(cx, id, Event::Close, UNDEFINED);
     let gone: Vec<Listener> = {
         let mut listeners = windows(cx).listeners.borrow_mut();
@@ -1001,6 +1083,7 @@ fn open_node(
             free(cx, zeros);
             signal
         },
+        last_title_bar: Edges::default(),
         how: how(node),
     });
     bump(cx);
@@ -1107,6 +1190,7 @@ pub(crate) fn finish_implicit(cx: *mut JsContext, implicit: Implicit, mount_owne
             free(cx, zeros);
             signal
         },
+        last_title_bar: Edges::default(),
         how: How::Opened {
             node: dup(cx, implicit.node),
             owner,
@@ -1121,6 +1205,7 @@ pub(crate) fn finish_implicit(cx: *mut JsContext, implicit: Implicit, mount_owne
         );
     });
     bump(cx);
+    crate::keymap::first_window_opened(cx, implicit.id);
     free(cx, implicit.node);
 }
 
@@ -1156,8 +1241,14 @@ unsafe extern "C" fn open_window(
         return type_error(cx, "Window.open: options with an id");
     }
     let id = get(cx, o, c"id");
+    if is_exception(id) {
+        return id;
+    }
     let key = dom::string_arg(cx, id);
     free(cx, id);
+    if key.is_none() {
+        return qjs::JS_EXCEPTION;
+    }
     if let Some(open) = key.as_deref().and_then(|k| node_of_key(cx, k))
         && let Some(handle) = handle_of(cx, open)
     {
@@ -1290,8 +1381,10 @@ unsafe extern "C" fn mobile_window_run(
 ) -> JsValue {
     // SAFETY: two data values (props, the `open` memo).
     let (props, open) = unsafe { (*data, *data.add(1)) };
-    if !read_open(cx, open) {
-        return qjs::JS_NULL;
+    match read_open(cx, open) {
+        Ok(true) => {}
+        Ok(false) => return qjs::JS_NULL,
+        Err(e) => return e,
     }
     let view = native(cx, mobile_window_view, 0, 0, &mut [props]);
     if is_exception(view) {
@@ -1329,26 +1422,32 @@ unsafe extern "C" fn window_open_run(
 ) -> JsValue {
     // SAFETY: one data value (props).
     let props = unsafe { *data };
-    if window_is_open(cx, props) {
-        qjs::JS_TRUE
-    } else {
-        qjs::JS_FALSE
-    }
+    window_is_open(cx, props).map_or_else(|e| e, boolean)
 }
 
-/// Reads the `open` memo (tracked).
-fn read_open(cx: *mut JsContext, open: JsValue) -> bool {
+/// Reads the `open` memo (tracked), or what it threw.
+fn read_open(cx: *mut JsContext, open: JsValue) -> Result<bool, JsValue> {
     let v = read(cx, open);
+    if is_exception(v) {
+        return Err(v);
+    }
     let on = truthy(cx, v);
     free(cx, v);
-    on
+    Ok(on)
 }
 
-/// Whether a `<Window>`'s `open` (or `defaultOpen`) lets it open.
-fn window_is_open(cx: *mut JsContext, props: JsValue) -> bool {
+/// Whether a `<Window>`'s `open` (or `defaultOpen`) lets it open, or what
+/// reading it threw.
+fn window_is_open(cx: *mut JsContext, props: JsValue) -> Result<bool, JsValue> {
     let open = get(cx, props, c"open");
-    if nullish(open) {
+    if is_exception(open) {
+        return Err(open);
+    }
+    Ok(if nullish(open) {
         let default = get(cx, props, c"defaultOpen");
+        if is_exception(default) {
+            return Err(default);
+        }
         // SAFETY: an inline check of a live value.
         let closed = unsafe { qjs::JS_IsBool(default) } && !truthy(cx, default);
         free(cx, default);
@@ -1357,7 +1456,7 @@ fn window_is_open(cx: *mut JsContext, props: JsValue) -> bool {
         let on = truthy(cx, open);
         free(cx, open);
         on
-    }
+    })
 }
 
 fn flag(cx: *mut JsContext, state: JsValue, key: &CStr) -> bool {
@@ -1380,7 +1479,11 @@ unsafe extern "C" fn window_run(
     // SAFETY: four data values (props, state, tick, the `open` memo).
     let (props, state, tick, open) = unsafe { (*data, *data.add(1), *data.add(2), *data.add(3)) };
     free(cx, read(cx, tick));
-    if !read_open(cx, open) {
+    let is_open = match read_open(cx, open) {
+        Ok(open) => open,
+        Err(e) => return e,
+    };
+    if !is_open {
         // The app followed (or closed it itself): the next `open` opens it.
         set(cx, state, c"closed", qjs::JS_FALSE);
         return qjs::JS_NULL;
@@ -1505,6 +1608,9 @@ unsafe extern "C" fn call_prop(
         return UNDEFINED;
     };
     let f = get(cx, props, &name);
+    if is_exception(f) {
+        return f;
+    }
     // SAFETY: an inline check.
     let r = if unsafe { qjs::JS_IsFunction(cx, f) } {
         let mut args = [arg(argc, argv, 0)];
@@ -1561,6 +1667,9 @@ unsafe extern "C" fn element_close(
     let n = reactive::peek_number(cx, tick).unwrap_or(0.0);
     reactive::set_signal(cx, tick, number(n + 1.0));
     let f = get(cx, props, c"onOpenChange");
+    if is_exception(f) {
+        return f;
+    }
     // SAFETY: an inline check.
     let r = if unsafe { qjs::JS_IsFunction(cx, f) } {
         let event = new_object(cx);
@@ -1681,20 +1790,8 @@ pub(crate) unsafe extern "C" fn focused_window(
     _argc: c_int,
     _argv: *mut JsValue,
 ) -> JsValue {
-    free(cx, read(cx, version(cx)));
-    let ids: Vec<NodeId> = windows(cx).list.borrow().iter().map(|w| w.id).collect();
-    let mut focused = None;
-    // Every state is read, so a change of any of them runs the reader again.
-    for id in ids {
-        let state = state_of(cx, id);
-        let f = get(cx, state, c"focused");
-        if focused.is_none() && truthy(cx, f) {
-            focused = Some(id);
-        }
-        free(cx, f);
-        free(cx, state);
-    }
-    focused
+    free(cx, read(cx, focused_signal(cx)));
+    focused_node(cx)
         .and_then(|id| handle_of(cx, id))
         .unwrap_or(qjs::JS_NULL)
 }
@@ -1807,6 +1904,21 @@ pub(crate) fn focus_window(cx: *mut JsContext, view: Option<NodeId>) -> Option<N
     })
 }
 
+/// The implicit first window while the calling code renders in it, before it
+/// opens. It never does where the app declares windows of its own.
+pub(crate) fn rendering_first_window(cx: *mut JsContext) -> Option<NodeId> {
+    let id = windows(cx).pending.borrow().as_ref().map(|(id, ..)| *id)?;
+    if !reactive::has_owner(cx) {
+        return None;
+    }
+    let handle = reactive::lookup(cx, context_key(cx))?;
+    let implicit = get(cx, handle, c"implicit");
+    let rendering = truthy(cx, implicit);
+    free(cx, implicit);
+    free(cx, handle);
+    rendering.then_some(id)
+}
+
 /// The node of the window `windowState()` and `titleBar()` read: the window
 /// the code renders in when inside a reactive owner, or the open `"main"`
 /// window outside a render (for compatibility with event handlers, timers
@@ -1845,6 +1957,74 @@ mod tests {
     };
 
     use crate::Host;
+
+    /// What reading a window's options or props throws reaches the app.
+    #[test]
+    fn throwing_window_options_reach_the_app() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { Window } from "nsh/desktop";
+
+            const boom = (key) => ({ get [key]() { throw new Error("boom"); } });
+            const throws = (name, run) => {
+                let caught = "nothing";
+                try { run(); } catch (e) { caught = e; }
+                if (caught?.message !== "boom") throw new Error(`${name}: ${String(caught)}`);
+            };
+            throws("open id", () => Window.open(() => null, boom("id")));
+            for (const key of ["open", "defaultOpen"]) {
+                const props = Object.defineProperty(boom(key), "id", { value: key });
+                throws(`<Window ${key}>`, () => mount(() => Window(props)));
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
+    /// What reading a `<Window>`'s handler throws is reported, as what the
+    /// handler throws is.
+    #[test]
+    fn a_throwing_window_handler_getter_is_reported() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut host = desktop_host();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        host.set_error_handler(Box::new(move |e| seen.borrow_mut().push(e.message.clone())));
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { Window } from "nsh/desktop";
+            mount(() => Window({
+                id: "popup",
+                get onBoundsChange() { throw new Error("bounds"); },
+                get onOpenChange() { throw new Error("open change"); },
+            }));
+            "#,
+        )
+        .unwrap();
+        let id = opened_window_id(&host, "popup");
+        for event in [
+            WindowEvent::State(Box::new(sample_state(800.0))),
+            WindowEvent::State(Box::new(sample_state(900.0))),
+            WindowEvent::Closed {
+                cause: WindowCloseCause::Escape,
+            },
+        ] {
+            host.dispatch_event(
+                id,
+                EventKind::Window,
+                &EventPayload::Window(Box::new(event)),
+            );
+            assert!(!host.has_exception());
+        }
+        let errors = errors.borrow();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("bounds"), "{errors:?}");
+        assert!(errors[1].contains("open change"), "{errors:?}");
+    }
 
     fn desktop_host() -> Host {
         let host = Host::new().unwrap();
@@ -2615,16 +2795,19 @@ mod tests {
                 return tile;
             };
         "#;
-        let run = |host: &Host, mount: &str| {
-            host.eval_source(&format!("{TILE}{EFFECT}{mount}")).unwrap();
-            let ops = host.take_ops().ops;
-            let window = ops.iter().find_map(|op| match op {
+        let opened = |ops: &[Op]| {
+            ops.iter().find_map(|op| match op {
                 Op::Command {
                     id,
                     command: Command::Desktop(command),
                 } if matches!(**command, DesktopCommand::OpenWindow(_)) => Some(*id),
                 _ => None,
-            });
+            })
+        };
+        let run = |host: &Host, mount: &str| {
+            host.eval_source(&format!("{TILE}{EFFECT}{mount}")).unwrap();
+            let ops = host.take_ops().ops;
+            let window = opened(&ops);
             let tile = ops
                 .iter()
                 .rev()
@@ -2654,6 +2837,37 @@ mod tests {
             assert_eq!(bound, [window], "{mount}");
         }
 
+        // Bound while the implicit window renders, before it opens: by an
+        // effect's first run, or as the component is made.
+        const KEYS: &str = r#"
+            const Keys = () => {
+                keymap.bind("backspace", () => {}, { forFocus: true });
+                keymap.bind("f7", () => {});
+                keymap.bind("f8", () => {}, { forFocus: true, scope: "app" });
+            };
+        "#;
+        for mount in [
+            "mount(() => { effect(Keys); return Tile(); });",
+            "mount(() => { Keys(); return Tile(); });",
+        ] {
+            let host = desktop_host();
+            host.eval_source(&format!("{TILE}{KEYS}{mount}")).unwrap();
+            let ops = host.take_ops().ops;
+            let window = opened(&ops);
+            assert!(window.is_some(), "{mount}");
+            assert_eq!(bound_windows(&ops), [window, None, None], "{mount}");
+        }
+        // Beside windows the app declares, there is no such window.
+        let host = desktop_host();
+        host.eval_source(&format!(
+            r#"{TILE}{KEYS}
+            mount(() => {{ Keys(); return Window({{ id: "main", get children() {{ return Tile(); }} }}); }});"#
+        ))
+        .unwrap();
+        let ops = host.take_ops().ops;
+        assert!(opened(&ops).is_some());
+        assert_eq!(bound_windows(&ops), [None, None, None]);
+
         // One surface: an Android dialog matches its keys by its own id.
         let phone = Host::new().unwrap();
         phone.set_environment(&Environment {
@@ -2662,5 +2876,347 @@ mod tests {
             ..Environment::default()
         });
         assert_eq!(run(&phone, "mount(() => Tile());").1, [None, None, None]);
+    }
+
+    #[test]
+    fn unchanged_window_state_and_title_bar_do_not_rerun_subscribers() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { effect, mount } from "nsh";
+            import { focusedWindow, titleBar, Window, windowState } from "nsh/desktop";
+            import { element } from "nsh:rt";
+
+            globalThis.__stateRuns = 0;
+            globalThis.__barRuns = 0;
+            globalThis.__focusRuns = 0;
+            globalThis.__focusEvents = 0;
+            globalThis.__boundsEvents = 0;
+
+            mount(() => Window({
+                id: "main",
+                onFocusChange: () => { globalThis.__focusEvents++; },
+                onBoundsChange: () => { globalThis.__boundsEvents++; },
+                get children() {
+                    effect(() => { windowState(); globalThis.__stateRuns++; });
+                    effect(() => { titleBar(); globalThis.__barRuns++; });
+                    effect(() => { focusedWindow(); globalThis.__focusRuns++; });
+                    return element("view");
+                },
+            }));
+            "#,
+        )
+        .unwrap();
+        let id = opened_window_id(&host, "main");
+        let send = |event: WindowEvent| {
+            host.dispatch_event(
+                id,
+                EventKind::Window,
+                &EventPayload::Window(Box::new(event)),
+            );
+        };
+        let state = sample_state(960.0);
+        let bar = Edges {
+            top: Points(38.0),
+            right: Points(0.0),
+            bottom: Points(0.0),
+            left: Points(78.0),
+        };
+
+        // Initial zero title bar matches default signal value.
+        send(WindowEvent::TitleBar(Edges::default()));
+        send(WindowEvent::State(Box::new(state)));
+        send(WindowEvent::TitleBar(bar));
+        host.eval_source(
+            "globalThis.__stateRuns = 0; globalThis.__barRuns = 0; globalThis.__focusRuns = 0; globalThis.__focusEvents = 0; globalThis.__boundsEvents = 0;",
+        )
+        .unwrap();
+
+        // Identical state and title bar reports do nothing.
+        send(WindowEvent::State(Box::new(state)));
+        send(WindowEvent::State(Box::new(state)));
+        send(WindowEvent::TitleBar(bar));
+        send(WindowEvent::TitleBar(bar));
+        host.eval_source(
+            r#"
+            if (__stateRuns !== 0 || __barRuns !== 0 || __focusRuns !== 0 || __focusEvents !== 0 || __boundsEvents !== 0) {
+                throw new Error(`unexpected reruns: ${__stateRuns},${__barRuns},${__focusRuns},${__focusEvents},${__boundsEvents}`);
+            }
+            "#,
+        )
+        .unwrap();
+
+        // Real changes still notify once each.
+        let mut changed = sample_state(1024.0);
+        changed.focused = false;
+        send(WindowEvent::State(Box::new(changed)));
+        send(WindowEvent::TitleBar(Edges {
+            top: Points(44.0),
+            ..bar
+        }));
+        host.eval_source(
+            r#"
+            if (__stateRuns !== 1 || __barRuns !== 1 || __focusRuns !== 1 || __focusEvents !== 1 || __boundsEvents !== 1) {
+                throw new Error(`unexpected change counts: ${__stateRuns},${__barRuns},${__focusRuns},${__focusEvents},${__boundsEvents}`);
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn focused_window_ignores_bounds_and_unfocused_changes_and_updates_atomically() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { effect, mount, signal } from "nsh";
+            import { focusedWindow, Window, windowState } from "nsh/desktop";
+            import { element } from "nsh:rt";
+
+            globalThis.__showSide = signal(true);
+            globalThis.__focusSeen = [];
+            globalThis.__both = [];
+
+            mount(() => [
+                Window({
+                    id: "main",
+                    get children() {
+                        effect(() => {
+                            const f = focusedWindow();
+                            globalThis.__focusSeen.push(f ? f.id : null);
+                        });
+                        effect(() => {
+                            const s = windowState();
+                            const f = focusedWindow();
+                            globalThis.__both.push(`${s ? s.focused : "null"}:${f ? f.id : "null"}`);
+                        });
+                        return element("view");
+                    },
+                }),
+                () => __showSide() ? Window({
+                    id: "side",
+                    get children() { return element("view"); },
+                }) : null,
+            ]);
+            "#,
+        )
+        .unwrap();
+        let ops = host.take_ops().ops;
+        let find_id = |wanted: &str| {
+            ops.iter()
+                .find_map(|op| match op {
+                    Op::Command {
+                        id,
+                        command: Command::Desktop(cmd),
+                    } => match &**cmd {
+                        DesktopCommand::OpenWindow(open) if open.options.id == wanted => Some(*id),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("opened window id")
+        };
+        let main_id = find_id("main");
+        let side_id = find_id("side");
+        let send = |id: super::NodeId, state: WindowState| {
+            host.dispatch_event(
+                id,
+                EventKind::Window,
+                &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+            );
+        };
+        let main_focused = sample_state(960.0);
+        let side_focused = sample_state(640.0);
+        let mut side_unfocused = side_focused;
+        side_unfocused.focused = false;
+        send(main_id, main_focused);
+        send(side_id, side_unfocused);
+        host.eval_source("globalThis.__focusSeen = []; globalThis.__both = [];")
+            .unwrap();
+
+        // Bounds change on focused window updates windowState, not focusedWindow.
+        send(main_id, sample_state(980.0));
+        // Second window claiming focus behind main keeps main first in list order.
+        send(side_id, side_focused);
+        send(side_id, sample_state(660.0));
+        host.eval_source(
+            r#"
+            if (__focusSeen.length !== 0) {
+                throw new Error(`focusedWindow reran unexpectedly: ${JSON.stringify(__focusSeen)}`);
+            }
+            if (__both.length !== 1 || __both[0] !== "true:main") {
+                throw new Error(`unexpected combined runs: ${JSON.stringify(__both)}`);
+            }
+            "#,
+        )
+        .unwrap();
+
+        // Blurring main atomically transfers focusedWindow to side (which still has focused: true).
+        let mut main_blurred = sample_state(980.0);
+        main_blurred.focused = false;
+        send(main_id, main_blurred);
+        host.eval_source(
+            r#"
+            if (JSON.stringify(__focusSeen) !== '["side"]') {
+                throw new Error(`expected transfer to side, got ${JSON.stringify(__focusSeen)}`);
+            }
+            if (JSON.stringify(__both) !== '["true:main","false:side"]') {
+                throw new Error(`expected atomic state+focus update, got ${JSON.stringify(__both)}`);
+            }
+            "#,
+        )
+        .unwrap();
+
+        // Closing the focused window clears focusedWindow to null.
+        host.eval_source("__showSide.set(false);").unwrap();
+        host.eval_source(
+            r#"
+            if (JSON.stringify(__focusSeen) !== '["side",null]') {
+                throw new Error(`expected close to clear focus, got ${JSON.stringify(__focusSeen)}`);
+            }
+            "#,
+        )
+        .unwrap();
+
+        // Opening and closing an unfocused window does not rerun focusedWindow.
+        host.eval_source("globalThis.__focusSeen = []; __showSide.set(true);")
+            .unwrap();
+        host.eval_source("__showSide.set(false);").unwrap();
+        host.eval_source(
+            r#"
+            if (__focusSeen.length !== 0) {
+                throw new Error(`unfocused open/close reran focusedWindow: ${JSON.stringify(__focusSeen)}`);
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_unchanged_window_events() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { effect, mount } from "nsh";
+            import { focusedWindow, titleBar, Window, windowState } from "nsh/desktop";
+            import { element } from "nsh:rt";
+
+            globalThis.__stateRuns = 0;
+            globalThis.__barRuns = 0;
+            globalThis.__focusRuns = 0;
+
+            mount(() => [
+                Window({
+                    id: "main",
+                    get children() {
+                        for (let i = 0; i < 8; i++) {
+                            effect(() => { windowState(); globalThis.__stateRuns++; });
+                            effect(() => { titleBar(); globalThis.__barRuns++; });
+                            effect(() => { focusedWindow(); globalThis.__focusRuns++; });
+                        }
+                        return element("view");
+                    },
+                }),
+                Window({
+                    id: "side",
+                    get children() { return element("view"); },
+                }),
+            ]);
+            "#,
+        )
+        .unwrap();
+        let ops = host.take_ops().ops;
+        let find_id = |wanted: &str| {
+            ops.iter()
+                .find_map(|op| match op {
+                    Op::Command {
+                        id,
+                        command: Command::Desktop(cmd),
+                    } => match &**cmd {
+                        DesktopCommand::OpenWindow(open) if open.options.id == wanted => Some(*id),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("opened window id")
+        };
+        let main_id = find_id("main");
+        let side_id = find_id("side");
+        let state = sample_state(960.0);
+        let resized = sample_state(961.0);
+        let mut unfocused = sample_state(640.0);
+        unfocused.focused = false;
+        let bar = Edges {
+            top: Points(38.0),
+            right: Points(0.0),
+            bottom: Points(0.0),
+            left: Points(78.0),
+        };
+        // Seed initial state and title bar.
+        host.dispatch_event(
+            main_id,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+        );
+        host.dispatch_event(
+            side_id,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::State(Box::new(unfocused)))),
+        );
+        host.dispatch_event(
+            main_id,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::TitleBar(bar))),
+        );
+        host.eval_source(
+            "globalThis.__stateRuns = 0; globalThis.__barRuns = 0; globalThis.__focusRuns = 0;",
+        )
+        .unwrap();
+
+        let iters = 20_000usize;
+        let t_dup_state = std::time::Instant::now();
+        for _ in 0..iters {
+            host.dispatch_event(
+                main_id,
+                EventKind::Window,
+                &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+            );
+        }
+        let dup_state_ms = t_dup_state.elapsed().as_secs_f64() * 1e3;
+
+        let t_dup_bar = std::time::Instant::now();
+        for _ in 0..iters {
+            host.dispatch_event(
+                main_id,
+                EventKind::Window,
+                &EventPayload::Window(Box::new(WindowEvent::TitleBar(bar))),
+            );
+        }
+        let dup_bar_ms = t_dup_bar.elapsed().as_secs_f64() * 1e3;
+
+        let t_focus = std::time::Instant::now();
+        for i in 0..iters {
+            let next = if i % 2 == 0 { resized } else { state };
+            host.dispatch_event(
+                main_id,
+                EventKind::Window,
+                &EventPayload::Window(Box::new(WindowEvent::State(Box::new(next)))),
+            );
+        }
+        let focus_bounds_ms = t_focus.elapsed().as_secs_f64() * 1e3;
+
+        let runs = host
+            .eval_source("throw new Error(`${__stateRuns},${__barRuns},${__focusRuns}`);")
+            .unwrap_err()
+            .message;
+        let runs = runs
+            .lines()
+            .next()
+            .unwrap_or(runs.as_str())
+            .trim_start_matches("Error: ");
+        println!(
+            "window_bench dup_state_ms={dup_state_ms:.3} dup_bar_ms={dup_bar_ms:.3} focus_bounds_ms={focus_bounds_ms:.3} runs={runs}"
+        );
     }
 }

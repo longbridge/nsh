@@ -64,6 +64,8 @@ use crate::{
     view::{NshView, ViewState},
 };
 
+pub(crate) mod stated;
+
 /// Reads `asset:/…` files for the engine (fonts), on the engine thread.
 pub(crate) struct AssetReader(pub(crate) Option<AssetBase>);
 
@@ -271,6 +273,8 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             Err(e) => log::debug!("image: not decoded as an animation: {e}"),
         }
     }
+    // Of these bytes: `target` may remember what the URL gave before.
+    stated::check(bytes)?;
     let shrinks = matches!(target.natural, Some(Natural::Pixels(w, h)) if longest < w.max(h));
     if shrinks && let Ok(image) = image::load_from_memory(bytes) {
         let (w, h) = (image.width(), image.height());
@@ -2085,6 +2089,39 @@ mod tests {
         let small = decoded(SVG_LOGO, 64).unwrap();
         assert_eq!((small.texture.width(), small.texture.height()), (64, 32));
         assert!(decoded(b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect", 64).is_err());
+    }
+
+    #[test]
+    fn an_image_too_large_is_refused_before_it_is_decoded() {
+        // A PNG's header: 16 GiB of pixels, and a photo of 200 megapixels,
+        // which the decoders only miss the pixels of.
+        let claims = |w: u32, h: u32| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend(w.to_be_bytes());
+            png.extend(h.to_be_bytes());
+            png.extend([8, 2, 0, 0, 0]);
+            png
+        };
+        // Its size known, not known yet, and remembered of what its URL gave
+        // before: a small image, an SVG.
+        for natural in [
+            Some(Natural::Pixels(65_535, 65_535)),
+            None,
+            Some(Natural::Pixels(10, 10)),
+            Some(Natural::Vector(size(Points(10.0), Points(10.0)))),
+        ] {
+            for longest in [200, 65_535] {
+                let target = Target {
+                    natural,
+                    longest,
+                    frames: Frames::All,
+                };
+                let error = decode(&claims(65_535, 65_535), &target).err().unwrap();
+                assert!(error.contains("is too large"), "{error}");
+            }
+        }
+        let photo = decoded(&claims(16_320, 12_240), 200).err().unwrap();
+        assert!(!photo.contains("is too large"), "{photo}");
     }
 
     #[test]

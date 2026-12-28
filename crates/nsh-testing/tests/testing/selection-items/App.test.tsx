@@ -74,6 +74,20 @@ test("an anchor scrolled out of view keeps its item when the selection extends",
   await app.waitFor("Ends: r1@10 r48@4");
 });
 
+test("Select All takes the rows a list renders later", async () => {
+  const app = await open("./Long.tsx", { platform: "macos" });
+  await app.drag("id:text-r1", { x: -45, y: 0 });
+  await app.keyboard.press("cmd+a");
+  await app.waitUntil(() => app.texts().some((t) => t.startsWith("Ends: r0@0 ")));
+  await app.scroll("id:list", 1500);
+  await app.waitFor("id:text-r48");
+  // The end is at the last row rendered, not at the last one there was.
+  await app.waitUntil(() => {
+    const ends = app.texts().find((t) => t.startsWith("Ends: r0@0 ")) ?? "";
+    return Number(/ r(\d+)@\d+$/.exec(ends)?.[1]) >= 48;
+  });
+});
+
 test("a list without a keyExtractor names its items by key, id or index", async () => {
   const app = await open("./Kinds.tsx", { platform: "macos" });
   await app.drag("text:Row with an id.", { x: -45, y: 0 });

@@ -39,6 +39,9 @@ mod sink_text;
 #[cfg(target_os = "macos")]
 #[path = "accessibility/table.rs"]
 mod table;
+#[cfg(target_os = "macos")]
+#[path = "support/window.rs"]
+mod test_window;
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -53,12 +56,7 @@ fn main() {
     rich_editor::run();
     editor::run();
     other_thread::run();
-    // Reads through hit tests alone.
-    if display::asleep() {
-        println!("accessibility initial disabled: skipped, the display is asleep");
-    } else {
-        initial_disabled::run();
-    }
+    initial_disabled::run();
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -827,7 +825,7 @@ mod macos {
             },
         );
         window.setContentView(Some(&app.view()));
-        window.orderFrontRegardless();
+        crate::test_window::show_background(&window);
         app.load(Root::of::<Screen>().into());
         let root = app.view();
 

@@ -9,32 +9,32 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        DeviceScale, TruncationGrowthCache, background_key, clamped_last_line,
-        cuts_before_paragraph, decoration_key, ellipsis_key, ellipsis_reaching_past,
-        ellipsis_token, fixed_line_tops, is_near_natural_line_height, line_ends_paragraph,
-        line_metrics, measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent,
-        reaches_past, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
-        strut_baseline, styled_face, trimmed_line_width, truncated_line_growth, truncated_line_x,
-        underline_key,
+        DeviceScale, TruncationGrowthCache, background_key, clamped_last_line, decoration_key,
+        ellipsis_key, ellipsis_reaching_past, ellipsis_token, fallback_system_font,
+        fallback_ui_font, fixed_line_tops, is_near_natural_line_height, line_ends_at_break,
+        line_ends_paragraph, line_metrics, measure_last_line_deficit, paragraph_is_rtl,
+        placed_line_ascent, reaches_past, segment_content_end, slant_fallbacks, starts_rtl,
+        strikethrough_key, strut_baseline, styled_face, trimmed_line_width, truncated_line_growth,
+        truncated_line_x, underline_key,
     },
     generations::Generations,
 };
-use objc2::rc::Retained;
+use objc2::{ClassType, msg_send, rc::Retained};
 use objc2_core_foundation::{
     CFArray, CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFNumber,
     CFRange, CFRetained, CFString, CFType, CFURL, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGPath};
 use objc2_core_text::{
-    CTFont, CTFontDescriptor, CTFontManagerRegisterFontsForURL, CTFontManagerScope, CTFrame,
-    CTFramesetter, CTLine, CTLineTruncationType, CTParagraphStyle, CTParagraphStyleSetting,
-    CTParagraphStyleSpecifier, CTRun, CTRunDelegate, CTRunDelegateCallbacks, CTRunStatus,
-    CTTextAlignment, CTTypesetter, CTWritingDirection, kCTBaselineOffsetAttributeName,
-    kCTFontAttributeName, kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute,
-    kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue,
-    kCTFontTraitsAttribute, kCTFontWeightTrait, kCTForegroundColorAttributeName,
-    kCTKernAttributeName, kCTLanguageAttributeName, kCTParagraphStyleAttributeName,
-    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion,
+    CTFont, CTFontDescriptor, CTFontManagerRegisterFontsForURL, CTFontManagerScope,
+    CTFontUIFontType, CTFrame, CTFramesetter, CTLine, CTLineTruncationType, CTParagraphStyle,
+    CTParagraphStyleSetting, CTParagraphStyleSpecifier, CTRun, CTRunDelegate,
+    CTRunDelegateCallbacks, CTRunStatus, CTTextAlignment, CTTypesetter, CTWritingDirection,
+    kCTBaselineOffsetAttributeName, kCTFontAttributeName, kCTFontCascadeListAttribute,
+    kCTFontFamilyNameAttribute, kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag,
+    kCTFontOpenTypeFeatureValue, kCTFontTraitsAttribute, kCTFontWeightTrait,
+    kCTForegroundColorAttributeName, kCTKernAttributeName, kCTLanguageAttributeName,
+    kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion,
 };
 use objc2_ui_kit::{
     UIFont, UIFontWeight, UIFontWeightBlack, UIFontWeightBold, UIFontWeightHeavy,
@@ -126,7 +126,7 @@ fn listed_fonts(
     nsh_core::for_each_font_family(list, |family| {
         let font = match family {
             FamilyName::Named(name) => family_font(name, size, weight),
-            generic => Some(generic_font(generic, size, weight)),
+            generic => generic_font(generic, size, weight),
         };
         if let Some(font) = font {
             let font = styled_face(font, family, style, first.is_some());
@@ -208,32 +208,42 @@ pub(crate) fn ui_font(style: &ResolvedTextStyle) -> Retained<UIFont> {
 }
 
 /// A CSS generic family (`font-mono`, `font-serif`): the system font or
-/// one of its designs.
-fn generic_font(family: FamilyName<'_>, size: CGFloat, weight: u16) -> CFRetained<CTFont> {
+/// one of its designs. `None` when the system has no monospaced font to
+/// give: the list goes on with its next family.
+fn generic_font(family: FamilyName<'_>, size: CGFloat, weight: u16) -> Option<CFRetained<CTFont>> {
     use objc2_ui_kit::{
         UIFontDescriptorSystemDesign, UIFontDescriptorSystemDesignRounded,
         UIFontDescriptorSystemDesignSerif,
     };
     let design: &UIFontDescriptorSystemDesign = match family {
         FamilyName::Monospace => {
-            return bridge(UIFont::monospacedSystemFontOfSize_weight(
-                size,
-                font_weight(weight),
-            ));
+            let weight = font_weight(weight);
+            // SAFETY: UIKit's constructor, asked for what it may answer
+            // ([`ui_system_font`]).
+            let font: Option<Retained<UIFont>> = unsafe {
+                msg_send![UIFont::class(), monospacedSystemFontOfSize: size, weight: weight]
+            };
+            return match font {
+                Some(font) => Some(bridge(font)),
+                None => fallback_ui_font(CTFontUIFontType::UserFixedPitch, size, weight),
+            };
         }
         // SAFETY: immutable UIKit constants.
         FamilyName::Serif => unsafe { UIFontDescriptorSystemDesignSerif },
         FamilyName::Rounded => unsafe { UIFontDescriptorSystemDesignRounded },
-        _ => return system_font(size, weight),
+        _ => return Some(system_font(size, weight)),
     };
-    let base = UIFont::systemFontOfSize_weight(size, font_weight(weight));
+    let Some(base) = ui_system_font(size, weight) else {
+        return Some(fallback_system_font(size, font_weight(weight)));
+    };
     // SAFETY: a plain getter of a valid font.
     let descriptor = unsafe { base.fontDescriptor() };
     let font = descriptor
         .fontDescriptorWithDesign(design)
-        .map(|d| UIFont::fontWithDescriptor_size(&d, size))
+        // SAFETY: UIKit's constructor, asked for what it may answer.
+        .and_then(|d| unsafe { msg_send![UIFont::class(), fontWithDescriptor: &*d, size: size] })
         .unwrap_or(base);
-    bridge(font)
+    Some(bridge(font))
 }
 
 /// A `UIFont` as the `CTFont` it is (toll-free bridged).
@@ -272,10 +282,19 @@ fn family_font(family: &str, size: CGFloat, weight: u16) -> Option<CFRetained<CT
 /// `CTFont`, and the UIKit constructor is the supported way to get the
 /// system font at an arbitrary weight.
 fn system_font(size: CGFloat, weight: u16) -> CFRetained<CTFont> {
-    let font: Retained<UIFont> = UIFont::systemFontOfSize_weight(size, font_weight(weight));
-    let ptr = Retained::into_raw(font).cast::<CTFont>();
-    // SAFETY: toll-free bridging; ownership of the +1 reference moves over.
-    unsafe { CFRetained::from_raw(NonNull::new(ptr).expect("non-null font")) }
+    match ui_system_font(size, weight) {
+        Some(font) => bridge(font),
+        None => fallback_system_font(size, font_weight(weight)),
+    }
+}
+
+/// `systemFontOfSize:weight:`, `None` when UIKit answers none. The binding
+/// takes the answer for a font always and panics without one, which ended
+/// an app as it started (#8422).
+pub(crate) fn ui_system_font(size: CGFloat, weight: u16) -> Option<Retained<UIFont>> {
+    let weight = font_weight(weight);
+    // SAFETY: UIKit's documented constructor.
+    unsafe { msg_send![UIFont::class(), systemFontOfSize: size, weight: weight] }
 }
 
 fn font_weight(weight: u16) -> UIFontWeight {
@@ -1478,13 +1497,27 @@ impl Prepared {
         }
     }
 
+    /// The text from `start` on as one line: a last line with its ellipsis at
+    /// the start or in the middle is cut from it.
+    fn rest_from(&self, start: CFIndex) -> CFRetained<CTLine> {
+        // SAFETY: a range within the string.
+        unsafe {
+            self.typesetter().line(CFRange {
+                location: start,
+                length: self.length - start,
+            })
+        }
+    }
+
     /// How much taller (above and below its baseline) the last line gets
     /// when the text left over after `line` is truncated `width` wide
     /// ([`truncated_line_growth`]). A clipped line holds the rest of the
     /// text past the box's edge, not shown, and keeps its line's height.
+    /// `rest` is [`Self::rest_from`] the line's start, if typeset already.
     fn truncation_growth(
         &self,
         line: Range<CFIndex>,
+        rest: Option<CFRetained<CTLine>>,
         width: f64,
         cache: Option<&mut Option<Box<TruncationGrowthCache>>>,
     ) -> (CGFloat, CGFloat) {
@@ -1501,10 +1534,7 @@ impl Prepared {
                 location: line.start,
                 length: line.end - line.start,
             });
-            let rest = typesetter.line(CFRange {
-                location: line.start,
-                length: self.length - line.start,
-            });
+            let rest = rest.unwrap_or_else(|| self.rest_from(line.start));
             // The ellipsis can be taller than the font CoreText fell back
             // to for the source characters. Skip truncating only if both
             // the rest of the text and the token fit the set line.
@@ -1778,32 +1808,43 @@ impl TextEngine for CoreTextEngine {
                 size
             }
         };
-        // A last line cut before another paragraph draws that line plus `…`:
-        // the box must fit that ellipsized line's width AND the wider lines
-        // above it, not just the un-ellipsized prefix's width. Only this
-        // hard-break branch typesets one more CTLine; ordinary text keeps
-        // the single pass above.
-        if let (Some(last), Some(_)) = (&last, &cut)
-            && cuts_before_paragraph(&prepared.string, last.start, prepared.ellipsize)
-            && let Some(line) = prepared.truncate(
-                CFRange {
-                    location: last.start,
-                    length: last.end - last.start,
-                },
-                width,
-            )
-        {
-            size.width = size
-                .width
-                .max(trimmed_line_width(&line) + 1e-4)
-                .min(width.max(0.0));
+        // The box must hold the cut last line as drawn, or drawing cuts it
+        // once more (`Notes on the h…` to `Notes…`), and the lines above it.
+        let mut rest = None;
+        let drawn = cut.and_then(|last| {
+            let range = CFRange {
+                location: last.start,
+                length: last.end - last.start,
+            };
+            match prepared.ellipsize {
+                EllipsizeMode::Clip => None,
+                // It holds the rest of the text, cut at the box.
+                EllipsizeMode::Head | EllipsizeMode::Middle => Some(trimmed_line_width(
+                    rest.insert(prepared.rest_from(last.start)),
+                )),
+                // One that wraps holds the rest of its paragraph, cut at the
+                // box: it takes all the width there is, as on the web.
+                EllipsizeMode::Tail
+                    if max_width.is_some() && !line_ends_at_break(&prepared.string, range) =>
+                {
+                    Some(width)
+                }
+                // One that ends at a break ends with `…`: it is typeset with
+                // it, the only text to need that.
+                EllipsizeMode::Tail => prepared
+                    .truncate(range, width)
+                    .map(|line| trimmed_line_width(&line)),
+            }
+        });
+        if let Some(drawn) = drawn {
+            size.width = size.width.max(drawn + 1e-4).min(width.max(0.0));
         }
         let size = Size::new(Points(size.width as f32), Points(size.height as f32));
         // The last line as the box this returns lays it out: truncated as
         // wide as the box.
         let (up, down) = last.map_or((0.0, 0.0), |last| {
             let cache = prepared.uniform_style.then_some(&mut typesetting.growth);
-            prepared.truncation_growth(last, size.width.0 as CGFloat, cache)
+            prepared.truncation_growth(last, rest, size.width.0 as CGFloat, cache)
         });
         Size::new(size.width, Points(size.height.0 + (up + down) as f32))
     }
@@ -3105,7 +3146,7 @@ mod truncated_tail {
                 FamilyName::Serif,
                 FamilyName::Rounded,
             ] {
-                let native = generic_font(family, 14.0, weight);
+                let native = generic_font(family, 14.0, weight).unwrap();
                 for slanted in [false, true] {
                     let expected = if slanted {
                         nsh_platform_apple::core_text::italic(&native)
@@ -3238,6 +3279,156 @@ mod truncated_tail {
                     "{mode:?} {end:?}: {:?}",
                     laid.lines
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod no_font_from_the_system {
+    //! UIKit answers no system font, as it did to an app at its start
+    //! (#8422): text takes another font and the app goes on.
+    use std::{cell::Cell, sync::OnceLock};
+
+    use objc2::{
+        runtime::{AnyClass, AnyObject, Imp, Sel},
+        sel,
+    };
+    use objc2_core_text::CTFontSymbolicTraits;
+
+    use super::*;
+
+    type Make = unsafe extern "C-unwind" fn(&AnyClass, Sel, CGFloat, CGFloat) -> *mut AnyObject;
+
+    thread_local! {
+        /// The constructors answer none on this thread.
+        static NONE: Cell<bool> = const { Cell::new(false) };
+    }
+    static SYSTEM: OnceLock<Make> = OnceLock::new();
+    static MONOSPACED: OnceLock<Make> = OnceLock::new();
+
+    fn answer(
+        real: &OnceLock<Make>,
+        class: &AnyClass,
+        sel: Sel,
+        size: CGFloat,
+        weight: CGFloat,
+    ) -> *mut AnyObject {
+        if NONE.get() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the method this one replaces, called as it was.
+        unsafe { real.get().expect("set before the method")(class, sel, size, weight) }
+    }
+
+    unsafe extern "C-unwind" fn system(
+        class: &AnyClass,
+        sel: Sel,
+        size: CGFloat,
+        weight: CGFloat,
+    ) -> *mut AnyObject {
+        answer(&SYSTEM, class, sel, size, weight)
+    }
+
+    unsafe extern "C-unwind" fn monospaced(
+        class: &AnyClass,
+        sel: Sel,
+        size: CGFloat,
+        weight: CGFloat,
+    ) -> *mut AnyObject {
+        answer(&MONOSPACED, class, sel, size, weight)
+    }
+
+    /// Runs `f` with UIKit answering no system font on this thread.
+    fn without_system_fonts<R>(f: impl FnOnce() -> R) -> R {
+        for (sel, real, none) in [
+            (sel!(systemFontOfSize:weight:), &SYSTEM, system as Make),
+            (
+                sel!(monospacedSystemFontOfSize:weight:),
+                &MONOSPACED,
+                monospaced as Make,
+            ),
+        ] {
+            real.get_or_init(|| {
+                let method = UIFont::class().class_method(sel).unwrap();
+                // SAFETY: both take and answer what the method does. Other
+                // threads get the real one's answer.
+                unsafe { std::mem::transmute::<Imp, Make>(method.implementation()) }
+            });
+            let method = UIFont::class().class_method(sel).unwrap();
+            // SAFETY: as above.
+            unsafe { method.set_implementation(std::mem::transmute::<Make, Imp>(none)) };
+        }
+        NONE.set(true);
+        let result = f();
+        NONE.set(false);
+        result
+    }
+
+    fn style(family: Option<&str>, weight: u16) -> ResolvedTextStyle {
+        ResolvedTextStyle {
+            font_size: Points(20.0),
+            font_weight: weight,
+            font_family: family.map(FontFamily::new),
+            ..Default::default()
+        }
+    }
+
+    fn made(family: Option<&str>, weight: u16) -> CFRetained<CTFont> {
+        let font = without_system_fonts(|| make_font(&style(family, weight)));
+        // SAFETY: a valid font.
+        assert_eq!(unsafe { font.size() }, 20.0);
+        font
+    }
+
+    fn name(font: &CTFont) -> String {
+        // SAFETY: a valid font.
+        unsafe { font.family_name() }.to_string()
+    }
+
+    /// A list keeps the app's own font, whatever its fallbacks are.
+    #[test]
+    fn a_family_of_the_app_does_without_its_fallbacks() {
+        assert_eq!(
+            name(&made(Some("Helvetica, ui-monospace, monospace"), 400)),
+            "Helvetica"
+        );
+        assert_eq!(
+            name(&made(Some("No Such Font, Helvetica, monospace"), 400)),
+            "Helvetica"
+        );
+    }
+
+    /// `monospace` alone is still a font of one width.
+    #[test]
+    fn monospace_is_still_monospaced() {
+        for family in ["monospace", "ui-monospace"] {
+            let font = made(Some(family), 400);
+            // SAFETY: a valid font.
+            let traits = unsafe { font.symbolic_traits() };
+            assert!(
+                traits.contains(CTFontSymbolicTraits::TraitMonoSpace),
+                "{family}: {}",
+                name(&font)
+            );
+        }
+    }
+
+    /// The default font and the other designs are the system font, at its
+    /// weight.
+    #[test]
+    fn the_system_font_comes_from_core_text() {
+        for family in [None, Some("system-ui"), Some("serif"), Some("ui-rounded")] {
+            for weight in [400, 700] {
+                let system = make_font(&style(None, weight));
+                let font = made(family, weight);
+                assert_eq!(name(&font), name(&system), "{family:?} {weight}");
+                // SAFETY: valid fonts.
+                let bold = |font: &CTFont| unsafe {
+                    font.symbolic_traits()
+                        .contains(CTFontSymbolicTraits::TraitBold)
+                };
+                assert_eq!(bold(&font), bold(&system), "{family:?} {weight}");
             }
         }
     }
@@ -3410,6 +3601,83 @@ mod frame_measure {
         }
     }
 
+    /// A line cut inside its paragraph is cut at the box, so the box takes
+    /// all the width there is; as wide as the words before the break, it
+    /// would cut the line a second time. Clipped text shows those words.
+    #[test]
+    fn a_line_cut_inside_its_paragraph_takes_the_width_there_is() {
+        let engine = CoreTextEngine::default();
+        let measured = |ellipsize, max_lines| {
+            let mut text = AttributedText {
+                max_lines,
+                ellipsize,
+                ..Default::default()
+            };
+            text.push(
+                "Notes on the history of the printing press",
+                ResolvedTextStyle {
+                    font_size: Points(14.0),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), Some(Points(110.0)))
+        };
+        for max_lines in [1, 2] {
+            for ellipsize in [
+                EllipsizeMode::Tail,
+                EllipsizeMode::Head,
+                EllipsizeMode::Middle,
+            ] {
+                assert_eq!(measured(ellipsize, max_lines).width, Points(110.0));
+            }
+            assert!(measured(EllipsizeMode::Clip, max_lines).width < Points(108.0));
+        }
+    }
+
+    /// In the box it measures, rounded up to a pixel as the layout does, a
+    /// line cut at a break shows what it shows over all the width there is.
+    /// One with its ellipsis in the middle loses another character each time
+    /// it is cut.
+    #[test]
+    fn a_line_cut_at_a_break_is_cut_once() {
+        let engine = CoreTextEngine::default();
+        for sample in [
+            "Notes on the hill\nSecond paragraph here",
+            "收到，谢谢。\n你的帮助：我们明天见！",
+        ] {
+            for ellipsize in [
+                EllipsizeMode::Tail,
+                EllipsizeMode::Head,
+                EllipsizeMode::Middle,
+            ] {
+                let mut text = AttributedText {
+                    max_lines: 1,
+                    ellipsize,
+                    ..Default::default()
+                };
+                text.push(
+                    sample,
+                    ResolvedTextStyle {
+                        font_size: Points(14.0),
+                        ..Default::default()
+                    },
+                );
+                let p = engine.prepare(&text);
+                for room in (40..=320).map(|w| w as f32) {
+                    let measured = engine.measure(&p, Some(Points(room)));
+                    let drawn = |width| {
+                        shown(&engine.layout(&p, Size::new(Points(width), measured.height)))
+                    };
+                    assert_eq!(
+                        drawn((measured.width.0 * 2.0).ceil() / 2.0),
+                        drawn(room),
+                        "{ellipsize:?} {sample:?}: {measured:?} in {room}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The measure before it read the size from a frame: CoreText's own
     /// suggestion.
     fn suggested(p: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -3428,21 +3696,24 @@ mod frame_measure {
                 std::ptr::null_mut(),
             )
         };
-        if let Some(last) = last
-            .as_ref()
-            .filter(|last| cuts_before_paragraph(&p.string, last.start, p.ellipsize))
-            && let Some(line) = p.truncate(
+        if let Some(last) = last.as_ref().filter(|last| last.end < p.length) {
+            if p.ellipsize != EllipsizeMode::Tail {
+                let rest = trimmed_line_width(&p.rest_from(last.start));
+                size.width = size.width.max(rest + 1e-4).min(width);
+            } else if segment_content_end(&p.string, last.start) >= last.end {
+                size.width = width;
+            } else if let Some(line) = p.truncate(
                 CFRange {
                     location: last.start,
                     length: last.end - last.start,
                 },
                 width,
-            )
-        {
-            size.width = size.width.max(trimmed_line_width(&line));
+            ) {
+                size.width = size.width.max(trimmed_line_width(&line) + 1e-4).min(width);
+            }
         }
         let (up, down) = last.map_or((0.0, 0.0), |last| {
-            p.truncation_growth(last, size.width as f32 as CGFloat, None)
+            p.truncation_growth(last, None, size.width as f32 as CGFloat, None)
         });
         Size::new(
             Points(size.width as f32),
@@ -4107,7 +4378,8 @@ mod hard_break_clamp_tests {
 
     #[test]
     fn empty_second_line_draws_bare_ellipsis_like_browser() {
-        let (engine, laid, h) = lay_case("First\n\nThird", EllipsizeMode::Tail, 2, 200.0, None);
+        let text = "First\n\nThird, a paragraph wider than its box";
+        let (engine, laid, h) = lay_case(text, EllipsizeMode::Tail, 2, 200.0, None);
         assert!((h - 40.0).abs() < 0.1, "2-line measured height {h}");
         assert_eq!(engine.lines(&laid).len(), 2);
         assert_runs_within(&laid, 0, 0, 6, false);

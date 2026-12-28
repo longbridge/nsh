@@ -118,7 +118,7 @@ nsh update nsh-omarchy     # only this one
 nsh remove nsh-omarchy     # out of nsh.json, nsh.lock and the app's crate
 ```
 
-Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves `~/.nsh`), and every app that uses it shares that copy: `nsh-omarchy/0.3.2/` from crates.io, `github.com/acme/ui/1.4.0/` from a tag, `github.com/acme/ui/<commit>/` from a commit. A directory added with `--path` is read where it is.
+Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves `~/.nsh`), and every app that uses it shares that copy: `nsh-omarchy/0.3.2/` from crates.io, `github.com/acme/ui/<commit>/` from Git. A Git nshm is installed by its commit, so every build takes the commit `nsh.lock` pins, also after a tag moved. A directory added with `--path` is read where it is.
 
 A target whose Rust comes entirely from installed nshm builds them once, optimized, in `~/.nsh/builds`. Apps with the same nshm share that build. After the first `nsh run`, the next start skips compiling until an nshm or nsh changes. Switching to this target keeps the local Cargo workspace for targets that link the app's own crates. Shared builds unused for 30 days are removed.
 
@@ -1099,6 +1099,8 @@ include = ["nsh.json", "src/**"]
 Leave `name` and `version` out of this `nsh.json`: they come from the crate. Publish it with `cargo publish`, and apps install it with `nsh add acme-badge`. The crate only carries the TSX, so these apps still need no Rust. They need NSH 0.9 or later.
 
 A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` beside its `Cargo.toml`: TSX helpers written on top of its native module. Its name and version are then its crate's.
+
+A TSX nshm that ships translated UI text loads its strings with `addTranslations` and declares its keys on `Translations` in `nsh/i18n` so `nsh check` accepts them in apps with their own `locales/` ([Translations in packages](./i18n.md#translations-in-packages)).
 
 ### Dependencies
 

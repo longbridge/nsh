@@ -15,7 +15,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.net.URLDecoder;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
@@ -296,7 +295,8 @@ final class WebDownloads implements DownloadListener {
         String header = url.substring(5, comma), body = url.substring(comma + 1);
         if (header.toLowerCase(java.util.Locale.ROOT).endsWith(";base64")) {
             try {
-                return new ByteArrayInputStream(Base64.decode(URLDecoder.decode(body, "UTF-8"), Base64.DEFAULT));
+                // Not `URLDecoder`, which reads a form: base64's `+` would be a space, and dropped.
+                return new ByteArrayInputStream(Base64.decode(DataUrls.percentDecoded(body), Base64.DEFAULT));
             } catch (IllegalArgumentException e) {
                 throw new IOException("a data: URL whose base64 does not read");
             }

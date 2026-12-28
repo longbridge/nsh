@@ -174,6 +174,16 @@ impl EditorState {
         &self.0.selection
     }
 
+    /// Let a command see a different selection without applying a transaction
+    /// or running the plugins that would react to a selection change.
+    pub(crate) fn with_selection(&self, selection: Selection) -> Self {
+        Self(Arc::new(Inner {
+            selection,
+            stored_marks: None,
+            ..(*self.0).clone()
+        }))
+    }
+
     /// The marks the next typed text gets, when set (only at a cursor).
     pub fn stored_marks(&self) -> Option<&[Mark]> {
         self.0.stored_marks.as_deref()

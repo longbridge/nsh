@@ -8,6 +8,7 @@
 
 use std::{
     ffi::{CStr, CString, c_int, c_void},
+    mem::MaybeUninit,
     ptr::{self, NonNull},
 };
 
@@ -349,7 +350,18 @@ pub(crate) fn opt_string(cx: Ctx, v: Raw) -> R<Option<String>> {
 }
 
 /// `ToNumber(v)`.
+#[inline]
 pub(crate) fn to_number(cx: Ctx, v: Raw) -> R<f64> {
+    // SAFETY: inline tag checks; a number is read without a call.
+    unsafe {
+        let tag = qjs::JS_VALUE_GET_TAG(v);
+        if tag == qjs::JS_TAG_INT {
+            return Ok(qjs::JS_VALUE_GET_INT(v) as f64);
+        }
+        if qjs::JS_TAG_IS_FLOAT64(tag) {
+            return Ok(qjs::JS_VALUE_GET_FLOAT64(v));
+        }
+    }
     let mut n = 0f64;
     // SAFETY: converting a live value.
     if unsafe { qjs::JS_ToFloat64(cx, &mut n, v) } < 0 {
@@ -388,6 +400,160 @@ pub(crate) fn new_array(cx: Ctx, items: Vec<V>) -> R<V> {
     V::checked(cx, unsafe {
         qjs::JS_NewArrayFrom(cx, raws.len() as c_int, raws.as_mut_ptr())
     })
+}
+
+/// As many items go through [`Items`] (8 KiB). More would hold a long array
+/// twice.
+const ITEMS: usize = 512;
+
+/// A buffer for [`Items::new`]: 1 KiB, as a value without lists has it on the
+/// stack too. Longer arrays get one from the heap.
+pub(crate) const ITEM_BUFFER: [MaybeUninit<Raw>; 64] = [const { MaybeUninit::uninit() }; 64];
+
+/// The items of the arrays being made, owned until their array takes them. One
+/// buffer for nested arrays too, which would hold one per level.
+pub(crate) struct Items<'a> {
+    cx: Ctx,
+    /// The first `len` are owned values.
+    values: &'a mut [MaybeUninit<Raw>],
+    len: usize,
+    /// Whether a long array's items can be assigned, once known.
+    assign: Option<bool>,
+}
+
+impl Drop for Items<'_> {
+    fn drop(&mut self) {
+        for value in &self.values[..self.len] {
+            // SAFETY: owned values of a live context.
+            unsafe { qjs::JS_FreeValue(self.cx, value.assume_init()) };
+        }
+    }
+}
+
+impl<'a> Items<'a> {
+    pub(crate) fn new(cx: Ctx, buffer: &'a mut [MaybeUninit<Raw>]) -> Items<'a> {
+        Items {
+            cx,
+            values: buffer,
+            len: 0,
+            assign: None,
+        }
+    }
+
+    /// An array of `make` for each of `items`, every one a property of its own
+    /// whatever the prototypes have. `make` runs no app code.
+    #[inline]
+    pub(crate) fn array_of<T>(
+        &mut self,
+        items: &[T],
+        make: impl Fn(&mut Items, &T) -> R<V>,
+    ) -> R<V> {
+        if items.len() > ITEMS {
+            self.array_one_by_one(items, make)
+        } else if items.len() > self.values.len() - self.len {
+            self.array_with_more_room(items, make)
+        } else {
+            self.array_at_once(items, make)
+        }
+    }
+
+    /// [`Items::array_of`] through the buffer, which has the room.
+    #[inline(never)]
+    fn array_at_once<T>(&mut self, items: &[T], make: impl Fn(&mut Items, &T) -> R<V>) -> R<V> {
+        let start = self.len;
+        for item in items {
+            let value = make(self, item)?.take();
+            self.values[self.len].write(value);
+            self.len += 1;
+        }
+        // The array's, no more the buffer's.
+        self.len = start;
+        let values = self.values[start..].as_ptr().cast::<Raw>();
+        // SAFETY: the array takes the values from `start` on, also when it
+        // cannot be made.
+        V::checked(self.cx, unsafe {
+            qjs::JS_NewArrayFrom(self.cx, items.len() as c_int, values)
+        })
+    }
+
+    /// [`Items::array_of`] through another buffer: the outer arrays' items
+    /// fill this one.
+    #[inline(never)]
+    fn array_with_more_room<T>(
+        &mut self,
+        items: &[T],
+        make: impl Fn(&mut Items, &T) -> R<V>,
+    ) -> R<V> {
+        // Little more than these need, for the lists in them: many levels may
+        // each hold one.
+        let mut buffer = Vec::with_capacity(items.len().max(64));
+        let mut more = Items::new(self.cx, buffer.spare_capacity_mut());
+        more.array_at_once(items, make)
+    }
+
+    /// [`Items::array_of`] without the buffer.
+    #[inline(never)]
+    fn array_one_by_one<T>(&mut self, items: &[T], make: impl Fn(&mut Items, &T) -> R<V>) -> R<V> {
+        let cx = self.cx;
+        let array = new_array(cx, Vec::new())?;
+        // Assigned where no prototype has the index, an item becomes the
+        // array's own too, and faster. The prototypes stay as they are:
+        // `make` runs no app code.
+        let assign = match self.assign {
+            Some(assign) => assign,
+            None => !inherits_an_index(cx, array.raw())?,
+        };
+        self.assign = Some(assign);
+        for (i, item) in items.iter().enumerate() {
+            let value = make(self, item)?.take();
+            // SAFETY: a live array, which takes the value.
+            let r = unsafe {
+                if assign {
+                    qjs::JS_SetPropertyUint32(cx, array.raw(), i as u32, value)
+                } else {
+                    let flags = qjs::JS_PROP_C_W_E as c_int;
+                    qjs::JS_DefinePropertyValueUint32(cx, array.raw(), i as u32, value, flags)
+                }
+            };
+            if r < 0 {
+                return Err(Throw);
+            }
+        }
+        Ok(array)
+    }
+}
+
+/// Whether an item assigned to `array` may meet a prototype's: one has an
+/// index of its own, or is no plain object or array (a proxy, a string).
+fn inherits_an_index(cx: Ctx, array: Raw) -> R<bool> {
+    let plain = new_object(cx)?;
+    let mut object = V::dup(cx, array);
+    // SAFETY: live objects; the names are owned until freed.
+    unsafe {
+        loop {
+            object = V::checked(cx, qjs::JS_GetPrototype(cx, object.raw()))?;
+            if !is_object(object.raw()) {
+                return Ok(false);
+            }
+            if !qjs::JS_IsArray(object.raw())
+                && qjs::JS_GetClassID(object.raw()) != qjs::JS_GetClassID(plain.raw())
+            {
+                return Ok(true);
+            }
+            let (mut names, mut len) = (ptr::null_mut(), 0);
+            let flags = qjs::JS_GPN_STRING_MASK as c_int;
+            if qjs::JS_GetOwnPropertyNames(cx, &mut names, &mut len, object.raw(), flags) < 0 {
+                return Err(Throw);
+            }
+            // QuickJS makes the atom of an index from the number, with this
+            // bit, and lists those first.
+            let index = len > 0 && (*names).atom & (1 << 31) != 0;
+            qjs::JS_FreePropertyEnum(cx, names, len);
+            if index {
+                return Ok(true);
+            }
+        }
+    }
 }
 
 pub(crate) fn global(cx: Ctx) -> V {
@@ -431,6 +597,12 @@ pub(crate) fn get_atom(cx: Ctx, obj: Raw, atom: qjs::JSAtom) -> R<V> {
 
 /// Defines data property `key` (writable, configurable; `enumerable`).
 pub(crate) fn define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -> R<()> {
+    try_define(cx, obj, key, value, enumerable).map(|_| ())
+}
+
+/// [`define`], and whether `obj` took the property: a frozen or a sealed one
+/// refuses, with no exception.
+fn try_define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -> R<bool> {
     let mut flags = qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE;
     if enumerable {
         flags |= qjs::JS_PROP_ENUMERABLE;
@@ -443,7 +615,20 @@ pub(crate) fn define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -
         qjs::JS_FreeAtom(cx, atom);
         r
     };
-    if r < 0 { Err(Throw) } else { Ok(()) }
+    if r < 0 { Err(Throw) } else { Ok(r > 0) }
+}
+
+/// An app's assignment to lazy global `name`: a property in place of the
+/// accessor. Throws when the accessor cannot go, rather than lose the value
+/// (on a sealed `globalThis` too, where a plain property could be assigned).
+pub(crate) fn assign_global(cx: Ctx, name: &str, value: V, enumerable: bool) -> R<()> {
+    if try_define(cx, global(cx).raw(), name, value, enumerable)? {
+        return Ok(());
+    }
+    Err(type_error(
+        cx,
+        &format!("cannot assign to {name}: globalThis is frozen or sealed"),
+    ))
 }
 
 /// `{ value, done }`.

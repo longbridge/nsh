@@ -22,6 +22,7 @@
 use std::sync::Arc;
 
 use resvg::usvg::{self, tiny_skia_path};
+use rustc_hash::FxHashMap;
 
 use super::Error;
 use crate::{
@@ -33,10 +34,18 @@ use crate::{
     style::Color,
 };
 
-/// The most operations a drawing of an SVG may hold: shared clip paths
-/// are recorded each time they are used, so a small document could
-/// otherwise make an enormous drawing.
+/// The most operations a drawing of an SVG may hold.
 const MAX_OPS: usize = 1 << 20;
+
+/// The most `PathOp`s a drawing of an SVG may store, one that several
+/// operations share counted once (64 bytes each). A document of more bytes
+/// than this may store as many as it has bytes: paths written out take more
+/// than a byte a segment, so only copies (`<use>`) are refused.
+const MAX_STORED: usize = 1 << 20;
+
+/// The most `PathOp`s a drawing of an SVG may replay, a shared path counted
+/// for each operation that draws it or clips to it: what drawing it takes.
+const MAX_REPLAYED: usize = 1 << 23;
 
 /// Colors the root's `color` may get to find the paints that inherit it
 /// (`currentColor`): the first one the document does not write.
@@ -53,11 +62,7 @@ const SENTINELS: [(u8, u8, u8); 4] = [
 /// its size does): the canvas lays out at the SVG's size where its style
 /// sets none. Its `currentColor` is the canvas's text color.
 pub fn drawing(source: &str) -> Result<Drawing, Error> {
-    super::guarded(|| {
-        if source.len() > super::MAX_BYTES {
-            return Err(Error::TooLarge);
-        }
-        let doc = super::xml(source)?;
+    super::guarded(source.as_bytes(), |doc, source| {
         let root = doc.root_element();
         let lower = source.to_ascii_lowercase();
         let sentinel = SENTINELS
@@ -98,6 +103,11 @@ pub fn drawing(source: &str) -> Result<Drawing, Error> {
         let mut out = Recorder {
             drawing: Drawing::default(),
             current: usvg::Color::new_rgb(r, g, b),
+            clips: FxHashMap::default(),
+            left: PathOpsLeft {
+                stored: MAX_STORED.max(source.len()),
+                replayed: MAX_REPLAYED,
+            },
         };
         out.view_paint(
             ViewPaint::Fit(fit),
@@ -157,6 +167,36 @@ struct Recorder {
     drawing: Drawing,
     /// The root's `color` (`currentColor`).
     current: usvg::Color,
+    /// Flattened clip paths cached by `usvg::ClipPath` pointer identity so a
+    /// shared `userSpaceOnUse` `<clipPath>` is materialized once and shared via
+    /// `Arc<[PathOp]>` across groups.
+    clips: FxHashMap<usize, (Path, FillRule)>,
+    left: PathOpsLeft,
+}
+
+/// How many more `PathOp`s a drawing may hold.
+struct PathOpsLeft {
+    /// Of [`MAX_STORED`].
+    stored: usize,
+    /// Of [`MAX_REPLAYED`].
+    replayed: usize,
+}
+
+impl PathOpsLeft {
+    /// Takes `count` new ones.
+    fn store(&mut self, count: usize) -> Result<(), Error> {
+        self.stored = self.stored.checked_sub(count).ok_or(Error::TooManyNodes)?;
+        self.replay(count)
+    }
+
+    /// Takes `count` stored ones that are replayed once more.
+    fn replay(&mut self, count: usize) -> Result<(), Error> {
+        self.replayed = self
+            .replayed
+            .checked_sub(count)
+            .ok_or(Error::TooManyNodes)?;
+        Ok(())
+    }
 }
 
 impl Recorder {
@@ -198,12 +238,12 @@ impl Recorder {
             self.op(CanvasOp::Composite(composite));
         }
         if let Some(clip) = group.clip_path() {
-            self.clip(clip);
+            self.clip(clip)?;
         }
         for node in group.children() {
             match node {
                 usvg::Node::Group(g) => self.group(g, alpha)?,
-                usvg::Node::Path(p) => self.path(p, alpha),
+                usvg::Node::Path(p) => self.path(p, alpha)?,
                 // The vector replay has no fonts or images.
                 usvg::Node::Image(_) | usvg::Node::Text(_) => {}
             }
@@ -214,49 +254,74 @@ impl Recorder {
 
     /// Clips to `clip` (and the clip path it is clipped by), its shapes as
     /// one path.
-    fn clip(&mut self, clip: &usvg::ClipPath) {
-        if let Some(inner) = clip.clip_path() {
-            self.clip(inner);
+    fn clip(&mut self, clip: &usvg::ClipPath) -> Result<(), Error> {
+        if self.drawing.ops.len() > MAX_OPS {
+            return Err(Error::TooManyNodes);
         }
-        let mut ops = Vec::new();
-        let mut rules = Vec::new();
-        collect_clip(clip.root(), clip.transform(), &mut ops, &mut rules);
-        let rule = match rules[..] {
-            [rule] => rule,
-            _ => FillRule::NonZero,
+        if let Some(inner) = clip.clip_path() {
+            self.clip(inner)?;
+        }
+        let key = clip as *const usvg::ClipPath as usize;
+        let (path, rule) = if let Some((path, rule)) = self.clips.get(&key) {
+            self.left.replay(path.len())?;
+            (path.clone(), *rule)
+        } else {
+            let mut ops = Vec::new();
+            let mut rules = Vec::new();
+            collect_clip(
+                clip.root(),
+                clip.transform(),
+                &mut ops,
+                &mut rules,
+                &mut self.left,
+            )?;
+            let rule = match rules[..] {
+                [rule] => rule,
+                _ => FillRule::NonZero,
+            };
+            let path: Path = ops.into();
+            self.clips.insert(key, (path.clone(), rule));
+            (path, rule)
         };
-        self.op(CanvasOp::Clip(Some(ops.into()), rule));
+        self.op(CanvasOp::Clip(Some(path), rule));
+        Ok(())
     }
 
-    fn path(&mut self, path: &usvg::Path, alpha: f32) {
-        if !path.is_visible() {
-            return;
+    fn path(&mut self, path: &usvg::Path, alpha: f32) -> Result<(), Error> {
+        if !path.is_visible() || (path.fill().is_none() && path.stroke().is_none()) {
+            return Ok(());
         }
-        let data = path_ops(path.data());
-        let fill = |this: &mut Self| {
+        if self.drawing.ops.len() > MAX_OPS {
+            return Err(Error::TooManyNodes);
+        }
+        let mut shared = None;
+        let fill = |this: &mut Self, shared: &mut Option<Path>| -> Result<(), Error> {
             if let Some(fill) = path.fill() {
                 let rule = fill_rule(fill.rule());
                 let alpha = alpha * fill.opacity().get();
-                this.paint(fill.paint(), alpha, Target::Fill(rule), path.data(), &data);
+                this.paint(fill.paint(), alpha, Target::Fill(rule), path.data(), shared)?;
             }
+            Ok(())
         };
-        let stroke = |this: &mut Self| {
+        let stroke = |this: &mut Self, shared: &mut Option<Path>| -> Result<(), Error> {
             if let Some(stroke) = path.stroke() {
                 this.line_style(stroke);
                 let alpha = alpha * stroke.opacity().get();
-                this.paint(stroke.paint(), alpha, Target::Stroke, path.data(), &data);
+                this.paint(stroke.paint(), alpha, Target::Stroke, path.data(), shared)?;
             }
+            Ok(())
         };
         match path.paint_order() {
             usvg::PaintOrder::FillAndStroke => {
-                fill(self);
-                stroke(self);
+                fill(self, &mut shared)?;
+                stroke(self, &mut shared)?;
             }
             usvg::PaintOrder::StrokeAndFill => {
-                stroke(self);
-                fill(self);
+                stroke(self, &mut shared)?;
+                fill(self, &mut shared)?;
             }
         }
+        Ok(())
     }
 
     fn line_style(&mut self, stroke: &usvg::Stroke) {
@@ -282,29 +347,47 @@ impl Recorder {
         self.op(CanvasOp::LineDashOffset(Num::Const(stroke.dashoffset())));
     }
 
-    /// Fills or strokes `data` (`ops` as canvas path operations) with
-    /// `paint` at `alpha`.
+    /// Materializes `data` once into `shared`, charging
+    /// [`MAX_REPLAYED`] for every operation that draws it.
+    fn emit_path(
+        &mut self,
+        data: &tiny_skia_path::Path,
+        shared: &mut Option<Path>,
+    ) -> Result<Path, Error> {
+        if let Some(path) = shared.as_ref() {
+            self.left.replay(path.len())?;
+            Ok(path.clone())
+        } else {
+            let path = path_ops(data, &mut self.left)?;
+            *shared = Some(path.clone());
+            Ok(path)
+        }
+    }
+
+    /// Fills or strokes `data` with `paint` at `alpha`, lazily sharing its
+    /// converted path operations in `shared`.
     fn paint(
         &mut self,
         paint: &usvg::Paint,
         alpha: f32,
         target: Target,
         data: &tiny_skia_path::Path,
-        ops: &Path,
-    ) {
+        shared: &mut Option<Path>,
+    ) -> Result<(), Error> {
         if alpha <= 0.0 {
-            return;
+            return Ok(());
         }
         self.op(CanvasOp::GlobalAlpha(Num::Const(alpha)));
         let style = match paint {
             usvg::Paint::Color(c) if *c == self.current => {
+                let ops = self.emit_path(data, shared)?;
                 let view = match target {
                     Target::Fill(_) => ViewPaint::FillCurrentColor,
                     Target::Stroke => ViewPaint::StrokeCurrentColor,
                 };
                 self.view_paint(view, target.style(Paint::Color(Color::TRANSPARENT)));
-                self.op(target.draw(ops.clone()));
-                return;
+                self.op(target.draw(ops));
+                return Ok(());
             }
             usvg::Paint::Color(c) => Paint::Color(Color::rgba(c.red, c.green, c.blue, 255)),
             usvg::Paint::LinearGradient(g) => {
@@ -335,7 +418,11 @@ impl Recorder {
                     // Stretched into an ellipse: the circles are drawn in
                     // the gradient's own space, the shape mapped into it.
                     let shape = radial((None, focal, center, r));
-                    let local = data.clone().transform(back).map(|p| path_ops(&p));
+                    let local = data
+                        .clone()
+                        .transform(back)
+                        .map(|p| path_ops(&p, &mut self.left))
+                        .transpose()?;
                     self.op(CanvasOp::Save);
                     self.transform(ts);
                     self.op(CanvasOp::FillStyle(gradient(
@@ -347,7 +434,7 @@ impl Recorder {
                         self.op(CanvasOp::Fill(Some(local), rule));
                     }
                     self.op(CanvasOp::Restore);
-                    return;
+                    return Ok(());
                 }
                 gradient(
                     radial((Some(ts), focal, center, r)),
@@ -357,11 +444,13 @@ impl Recorder {
             }
             usvg::Paint::Pattern(_) => {
                 log::warn!("svg: a pattern is not drawn");
-                return;
+                return Ok(());
             }
         };
+        let ops = self.emit_path(data, shared)?;
         self.op(target.style(style));
-        self.op(target.draw(ops.clone()));
+        self.op(target.draw(ops));
+        Ok(())
     }
 }
 
@@ -507,30 +596,39 @@ fn collect_clip(
     ts: tiny_skia_path::Transform,
     ops: &mut Vec<PathOp>,
     rules: &mut Vec<FillRule>,
-) {
+    left: &mut PathOpsLeft,
+) -> Result<(), Error> {
     let ts = ts.pre_concat(group.transform());
     for node in group.children() {
         match node {
-            usvg::Node::Group(g) => collect_clip(g, ts, ops, rules),
+            usvg::Node::Group(g) => collect_clip(g, ts, ops, rules, left)?,
             usvg::Node::Path(p) if p.is_visible() => {
                 if let Some(data) = p.data().clone().transform(ts) {
-                    append_path(&data, ops);
+                    append_path(&data, ops, left)?;
                     rules.push(p.fill().map_or(FillRule::NonZero, |f| fill_rule(f.rule())));
                 }
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
-fn path_ops(data: &tiny_skia_path::Path) -> Path {
-    let mut ops = Vec::with_capacity(data.len());
-    append_path(data, &mut ops);
-    ops.into()
+fn path_ops(data: &tiny_skia_path::Path, left: &mut PathOpsLeft) -> Result<Path, Error> {
+    let mut ops = Vec::new();
+    append_path(data, &mut ops, left)?;
+    Ok(ops.into())
 }
 
-fn append_path(data: &tiny_skia_path::Path, ops: &mut Vec<PathOp>) {
+fn append_path(
+    data: &tiny_skia_path::Path,
+    ops: &mut Vec<PathOp>,
+    left: &mut PathOpsLeft,
+) -> Result<(), Error> {
     use tiny_skia_path::PathSegment as S;
+    let count = data.verbs().len();
+    left.store(count)?;
+    ops.reserve(count);
     let n = |v: f32| Num::Const(v);
     for segment in data.segments() {
         ops.push(match segment {
@@ -541,4 +639,5 @@ fn append_path(data: &tiny_skia_path::Path, ops: &mut Vec<PathOp>) {
             S::Close => PathOp::Close,
         });
     }
+    Ok(())
 }

@@ -45,6 +45,7 @@ mod rust_app;
 mod self_update;
 mod sign;
 mod store;
+mod temp;
 mod test;
 mod test_android;
 mod test_attach;
@@ -672,6 +673,10 @@ enum Command {
         /// newer release cannot move them.
         #[arg(long)]
         base_url: Option<String>,
+        /// The channel this release is for, one of `nsh.json`'s
+        /// `updater.channels`: apps take the manifest only from that channel.
+        #[arg(long)]
+        channel: Option<String>,
         /// The directory the manifest is written to.
         #[arg(short, long, default_value = ".")]
         out: PathBuf,
@@ -1941,6 +1946,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             previous,
             previous_package,
             base_url,
+            channel,
             out,
         } => updater::manifest(updater::ManifestOptions {
             archives: &archives,
@@ -1952,6 +1958,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             previous: &previous,
             previous_packages: &previous_package,
             base_url: base_url.as_deref(),
+            channel: channel.as_deref(),
             out: &out,
         }),
         Command::Certify {

@@ -632,6 +632,9 @@ fn encode_image_crate(
         .with_guessed_format()
         .ok()?;
     let mut decoder = reader.into_decoder().ok()?;
+    if decoder.total_bytes() > crate::image::MAX_STILL_BYTES {
+        return None;
+    }
     let orientation = decoder.orientation().ok();
     let icc = decoder.icc_profile().ok().flatten();
     let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;

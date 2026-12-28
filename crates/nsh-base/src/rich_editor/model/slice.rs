@@ -68,15 +68,28 @@ impl Slice {
     }
 
     /// The slice with `fragment` inserted at `pos` (in its own coordinates);
-    /// none when the parent there does not accept it.
+    /// none when the parent there is a whole node that does not accept it.
+    /// A node the slice cuts through takes any content: only part of its
+    /// content is here, so it is checked once the slice is in a document.
     pub fn insert_at(&self, pos: usize, fragment: &Fragment) -> Option<Slice> {
-        let content = insert_into(&self.content, pos + self.open_start, fragment, None)?;
+        let content = insert_into(
+            &self.content,
+            pos + self.open_start,
+            fragment,
+            self.open_start,
+            self.open_end,
+            None,
+        )?;
         Some(Slice::new(content, self.open_start, self.open_end))
     }
 
     /// The slice without `from..to` (in its own coordinates), which must be
-    /// flat (not crossing node boundaries).
+    /// flat (not crossing node boundaries); an error when `from` is after
+    /// `to`.
     pub fn remove_between(&self, from: usize, to: usize) -> Result<Slice, ReplaceError> {
+        if from > to {
+            return Err(ReplaceError("Removing an inverted range".into()));
+        }
         Ok(Slice::new(
             remove_range(&self.content, from + self.open_start, to + self.open_start)?,
             self.open_start,
@@ -181,10 +194,14 @@ fn remove_range(content: &Fragment, from: usize, to: usize) -> Result<Fragment, 
     ))
 }
 
+// `open_start` and `open_end` are how many levels of `content` are open at
+// its start and end; `parent` is the node `content` is in when it is whole.
 fn insert_into(
     content: &Fragment,
     dist: usize,
     insert: &Fragment,
+    open_start: usize,
+    open_end: usize,
     parent: Option<&Node>,
 ) -> Option<Fragment> {
     let (index, offset) = content.find_index(dist, -1);
@@ -201,7 +218,20 @@ fn insert_into(
         );
     }
     let child = child?;
-    let inner = insert_into(child.content(), dist - offset - 1, insert, Some(child))?;
+    let child_start = if index == 0 { open_start } else { 0 };
+    let child_end = if index + 1 == content.child_count() {
+        open_end
+    } else {
+        0
+    };
+    let inner = insert_into(
+        child.content(),
+        dist - offset - 1,
+        insert,
+        child_start.saturating_sub(1),
+        child_end.saturating_sub(1),
+        (child_start == 0 && child_end == 0).then_some(child),
+    )?;
     Some(content.replace_child(index, child.copy(inner)))
 }
 
@@ -241,8 +271,16 @@ mod tests {
             "<paragraph(\"c\"), paragraph(\"de\")>(1,1)"
         );
         assert!(sl.remove_between(2, 6).is_err(), "crosses paragraphs");
-        // A paragraph does not fit inside a paragraph.
-        assert!(sl.insert_at(1, &Fragment::from(p(&s, vec![]))).is_none());
+        // A paragraph does not fit inside a whole paragraph; one the slice
+        // cuts through is checked when the slice is in a document.
+        let para = Fragment::from(p(&s, vec![]));
+        assert!(sl.insert_at(1, &para).is_some());
+        let whole = Slice::new(sl.content.clone(), 0, 0);
+        assert!(whole.insert_at(1, &para).is_none());
+        // Open at the end alone, only the last paragraph is cut through.
+        let open_end = Slice::new(sl.content.clone(), 0, 1);
+        assert!(open_end.insert_at(2, &para).is_none());
+        assert!(open_end.insert_at(7, &para).is_some());
     }
 
     #[test]
@@ -280,5 +318,18 @@ mod tests {
         assert_eq!(read(para, 1, 1).unwrap().size(), 0);
         // With no content nothing is open.
         assert_eq!(read(serde_json::json!([]), 1, 1).unwrap(), Slice::empty());
+    }
+
+    #[test]
+    fn remove_between_refuses_an_inverted_range() {
+        let s = schema();
+        let para = Fragment::from(p(&s, vec![t(&s, "hello")]));
+        for open in [0, 1] {
+            let sl = Slice::new(para.clone(), open, open);
+            assert!(sl.remove_between(3, 1).is_err());
+            assert!(sl.remove_between(1, 0).is_err());
+            assert!(sl.remove_between(1, 3).is_ok());
+            assert!(sl.remove_between(2, 2).is_ok());
+        }
     }
 }

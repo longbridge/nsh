@@ -3214,6 +3214,142 @@ fn has_move_indicator(app: &Headless) -> bool {
         .any(|n| (n.bounds.size.width.0 - 2.0).abs() < 0.01 && n.bounds.size.height.0 >= 20.0)
 }
 
+/// Four of the twelve scrolling columns fit between the two fixed ones.
+#[component]
+fn WideColumnDrag() -> impl IntoElement {
+    use nsh_base::data_table::ColumnFixed;
+
+    let rename = signal(false);
+    on_key("f8", move |_| rename.set(true));
+    let offset = signal(Points::ZERO);
+    let moves = signal(0);
+    let last = signal(String::new());
+    view()
+        .child(
+            data_table()
+                .h(px(140.0))
+                .row_header(false)
+                .row_count(Some(2))
+                .columns(move || {
+                    let mut columns: Vec<_> = (0..14)
+                        .map(|i| {
+                            let mut c = column(&format!("c{i}"));
+                            c.width = Some(px(100.0));
+                            c
+                        })
+                        .collect();
+                    columns[0].fixed = ColumnFixed::Left;
+                    columns[13].fixed = ColumnFixed::Right;
+                    if rename.get() {
+                        columns[0].title = Some("Left".into());
+                    }
+                    columns
+                })
+                .on_scroll(move |event: &nsh_base::DataTableEvent| {
+                    if let nsh_base::DataTableEvent::Scroll(at, ..) = event {
+                        offset.set(at.x);
+                    }
+                })
+                .on_column_move(move |e: &DataTableColumnMove| {
+                    moves.update(|n| *n += 1);
+                    last.set(format!("{} {}->{}", e.key, e.from, e.to));
+                }),
+        )
+        .child(text(move || format!("Offset {}", offset.get().0)))
+        .child(text(move || format!("Moves {}", moves.get())))
+        .child(text(move || last.get()))
+}
+
+fn start_wide_column_drag() -> Headless {
+    let mut app = desktop(EngineConfig {
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<WideColumnDrag>())
+    });
+    app.pause_clock().unwrap();
+    app
+}
+
+fn hold_title(app: &mut Headless, title: &str, x: f32) {
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("text:{title}"),
+                position: Some(point(px(20.0), px(10.0))),
+            },
+            TouchAction::Move {
+                position: point(px(x), px(10.0)),
+            },
+        ],
+    )])
+    .unwrap();
+}
+
+#[test]
+fn a_held_title_scrolls_to_both_ends_and_drops_once() {
+    use std::time::Duration;
+
+    let mut app = start_wide_column_drag();
+    hold_title(&mut app, "c0", 496.0);
+    app.run_for(Duration::from_millis(160)).unwrap();
+    assert!(app.shows("Offset 0"), "a fixed column never scrolls");
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+
+    // Four points inside the scrolling area's right edge. No further
+    // moves: the original title scrolls well outside the column window.
+    hold_title(&mut app, "c1", 396.0);
+    app.run_for(Duration::from_secs(2)).unwrap();
+    assert!(app.shows("Offset 800"));
+    assert!(app.shows("Moves 0"));
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+    assert!(app.shows("Moves 1"));
+    assert!(app.shows("c1 1->12"));
+    assert!(!has_move_indicator(&app));
+
+    // The same title is now against the right fixed column.
+    hold_title(&mut app, "c1", -296.0);
+    app.run_for(Duration::from_secs(2)).unwrap();
+    assert!(app.shows("Offset 0"));
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+    assert!(app.shows("Moves 2"));
+    assert!(app.shows("c1 12->1"));
+}
+
+#[test]
+fn cancelling_a_title_drag_or_changing_columns_stops_edge_scrolling() {
+    use std::time::Duration;
+
+    for rename in [false, true] {
+        let mut app = start_wide_column_drag();
+        hold_title(&mut app, "c1", 396.0);
+        app.run_for(Duration::from_millis(160)).unwrap();
+        if rename {
+            app.press_key("f8").unwrap();
+            app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+                .unwrap();
+        } else {
+            app.touch(&[TouchPointer::new(1, vec![TouchAction::Cancel])])
+                .unwrap();
+        }
+        let offset = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|s| s.starts_with("Offset "))
+            .unwrap()
+            .to_owned();
+        assert_ne!(offset, "Offset 0");
+        assert_ne!(offset, "Offset 800");
+        app.run_for(Duration::from_secs(1)).unwrap();
+        assert!(app.shows(&offset));
+        assert!(app.shows("Moves 0"));
+        assert!(!has_move_indicator(&app));
+    }
+}
+
 #[test]
 fn hiding_columns_during_column_drag_cancels_drag_without_panicking() {
     let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
@@ -3477,6 +3613,39 @@ fn shrinking_columns_during_column_resize_cancels_resize_and_tap() {
     .unwrap();
     app.press_key("f9").unwrap();
     app.wait_for("Mode 3 moves 0 resizes 2 snap [\"symbol\", \"change\"] [100.0, 130.0]")
+        .unwrap();
+}
+
+#[test]
+fn a_column_resize_the_system_cancels_restores_the_width_and_is_no_tap() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        DynamicColumnOps,
+    >()));
+    app.wait_for("id:resize:symbol").unwrap();
+    let down = || TouchAction::Down {
+        target: "id:resize:symbol".into(),
+        position: Some(point(px(0.0), px(10.0))),
+    };
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            down(),
+            TouchAction::Move {
+                position: point(px(30.0), px(10.0)),
+            },
+            TouchAction::Cancel,
+        ],
+    )])
+    .unwrap();
+    // Out and back.
+    app.wait_for("Mode 0 moves 0 resizes 2 snap init").unwrap();
+
+    // A tap right after it is the first of a double press, not its second.
+    app.touch(&[TouchPointer::new(2, vec![down(), TouchAction::Up])])
+        .unwrap();
+    app.press_key("f10").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 2 moves 0 resizes 2 snap [\"symbol\", \"last\"] [100.0, 110.0]")
         .unwrap();
 }
 
@@ -3892,4 +4061,128 @@ fn a_load_that_fails_is_not_repeated() {
         "{:?}",
         app.screen().texts()
     );
+}
+
+/// A table whose `selection` the app gives before its rows have loaded.
+#[component]
+fn SelectionBeforeRows() -> impl IntoElement {
+    let len = signal(0_usize);
+    let table = component_ref::<nsh_base::DataTable>();
+    let shown = signal(String::new());
+    let mut selection = DataTableSelection::default();
+    selection.row = Some(1);
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .row_selectable(true)
+                .columns(vec![column("symbol")])
+                .data(move || {
+                    let symbols = ["AAPL", "MSFT"].into_iter().take(len.get());
+                    DataTableRows::new(len.get()).texts("symbol", symbols)
+                })
+                .selection(Some(selection))
+                .component_ref(&table),
+        )
+        .child(view().on_press(move || len.set(2)).child(text("Load")))
+        .child(view().on_press(move || len.set(0)).child(text("Clear")))
+        .child(
+            view()
+                .on_press(move || {
+                    if let Some(api) = table.api::<DataTableApi>() {
+                        shown.set(format!("{:?}", api.selection().and_then(|s| s.row)));
+                    }
+                })
+                .child(text("Ask")),
+        )
+        .child(text(move || format!("Selected {}", shown.get())))
+}
+
+#[test]
+fn a_selection_given_before_the_rows_applies_once_they_load() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        SelectionBeforeRows,
+    >()));
+    app.press("Load").unwrap();
+    app.wait_for("MSFT").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+    // It comes back with the rows, selected again by a press or not.
+    app.press("text:MSFT").unwrap();
+    app.press("Clear").unwrap();
+    app.press("Load").unwrap();
+    app.wait_for("MSFT").unwrap();
+    app.press("Clear").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+    app.press("Load").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+    // The user's own selection is not replaced by it on the next load.
+    app.press("text:AAPL").unwrap();
+    app.press("Clear").unwrap();
+    app.press("Load").unwrap();
+    app.wait_for("MSFT").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+}
+
+/// A table whose `selection` names a column its first columns lack.
+#[component]
+fn SelectionBeforeColumns() -> impl IntoElement {
+    let columns = signal(vec![column("loading")]);
+    let table = component_ref::<nsh_base::DataTable>();
+    let shown = signal(String::new());
+    let mut selection = DataTableSelection::default();
+    selection.column = Some(1);
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .column_selectable(true)
+                .columns(columns)
+                .data(DataTableRows::new(1).texts("symbol", ["AAPL"]))
+                .selection(Some(selection))
+                .component_ref(&table),
+        )
+        .child(
+            view()
+                .on_press(move || columns.set(vec![column("symbol"), column("last")]))
+                .child(text("Load")),
+        )
+        .child(
+            view()
+                .on_press(move || columns.set(Vec::new()))
+                .child(text("Clear")),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    if let Some(api) = table.api::<DataTableApi>() {
+                        shown.set(format!("{:?}", api.selection().and_then(|s| s.column)));
+                    }
+                })
+                .child(text("Ask")),
+        )
+        .child(text(move || format!("Selected {}", shown.get())))
+}
+
+#[test]
+fn a_selection_given_before_its_column_applies_once_it_is_there() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        SelectionBeforeColumns,
+    >()));
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+    app.press("Load").unwrap();
+    app.wait_for("AAPL").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+    // And again after the columns were taken away.
+    app.press("Clear").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+    app.press("Load").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
 }

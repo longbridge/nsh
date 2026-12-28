@@ -79,7 +79,7 @@ pub(crate) fn split(
     bindgen: bool,
 ) -> anyhow::Result<Split> {
     let module = Module::parse(wasm)?;
-    let extra = Extra::parse(wasm)?;
+    let mut extra = Extra::parse(wasm, bindgen)?;
     let export = |name: &str| -> anyhow::Result<u32> {
         module
             .exports
@@ -101,7 +101,7 @@ pub(crate) fn split(
     }
     let body_relocs = module.body_relocs()?;
     if bindgen {
-        roots.extend(module.bindgen_callers(&body_relocs)?);
+        roots.extend(module.bindgen_callers(&body_relocs, &mut extra)?);
     }
     let candidates: Vec<u32> = lazy_gates
         .iter()
@@ -583,19 +583,41 @@ impl SharedExports {
 #[derive(Default)]
 struct Extra {
     import_types: Vec<u32>,
+    /// Number of parameters for each function type.
+    arity: Vec<usize>,
+    /// Direct calls to these JS imports and generic shims can use a
+    /// forwarding function. Descriptors and externref intrinsics may not.
+    js: Vec<bool>,
     /// Each global's value type (its byte) and whether it is mutable.
     globals: Vec<(u8, bool)>,
 }
 
 impl Extra {
-    fn parse(wasm: &[u8]) -> anyhow::Result<Self> {
+    fn parse(wasm: &[u8], bindgen: bool) -> anyhow::Result<Self> {
         let mut extra = Extra::default();
         for payload in Parser::new(0).parse_all(wasm) {
             match payload? {
+                Payload::TypeSection(reader) if bindgen => {
+                    for ty in reader.into_iter_err_on_gc_types() {
+                        extra.arity.push(ty?.params().len());
+                    }
+                }
                 Payload::ImportSection(reader) => {
                     for import in reader.into_imports() {
-                        if let TypeRef::Func(ty) | TypeRef::FuncExact(ty) = import?.ty {
+                        let import = import?;
+                        if let TypeRef::Func(ty) | TypeRef::FuncExact(ty) = import.ty {
                             extra.import_types.push(ty);
+                            if bindgen {
+                                extra.js.push(
+                                    import.module == "__wbindgen_placeholder__"
+                                        && (import.name.starts_with("__wbg_")
+                                            || matches!(
+                                                import.name,
+                                                "__wbindgen_object_clone_ref"
+                                                    | "__wbindgen_object_drop_ref"
+                                            )),
+                                );
+                            }
                         }
                     }
                 }
@@ -654,44 +676,53 @@ impl Module<'_> {
         slots
     }
 
-    /// The functions whose code calls, or takes the table slot of, a
-    /// function wasm-bindgen replaces in the module it reads: one of its
-    /// imports ([`super::BINDGEN_IMPORTS`]), or the shim of a generic import
-    /// (a function that calls [`super::DESCRIBE_GENERIC_IMPORT`]), whose calls it
-    /// points at an import of its own. wasm-bindgen rewrites these functions
-    /// and runs the descriptors they reach, so they and what they reach are
-    /// roots of the main module, the one it runs on: a side module calls
-    /// none of what it replaces.
-    fn bindgen_callers(&self, body_relocs: &[Range<usize>]) -> anyhow::Result<Vec<u32>> {
-        let refers = |defined: usize, to: &dyn Fn(u32) -> bool| -> anyhow::Result<bool> {
-            for entry in &self.code_relocs[body_relocs[defined].clone()] {
-                if matches!(
-                    entry.ty,
-                    RelocationType::FunctionIndexLeb
-                        | RelocationType::FunctionIndexI32
-                        | RelocationType::TableIndexSleb
-                        | RelocationType::TableIndexI32
-                ) && to(self.func_of(entry)?)
-                {
-                    return Ok(true);
+    /// Keep descriptors, generic import shims and references to table slots
+    /// wasm-bindgen replaces in the module it processes. A direct call to
+    /// a JS import or shim can stay with its gate: [`write_main`] gives
+    /// wasm-bindgen a forwarding function to rewrite instead.
+    fn bindgen_callers(
+        &self,
+        body_relocs: &[Range<usize>],
+        extra: &mut Extra,
+    ) -> anyhow::Result<Vec<u32>> {
+        let refers =
+            |defined: usize, to: &dyn Fn(u32, RelocationType) -> bool| -> anyhow::Result<bool> {
+                for entry in &self.code_relocs[body_relocs[defined].clone()] {
+                    if matches!(
+                        entry.ty,
+                        RelocationType::FunctionIndexLeb
+                            | RelocationType::FunctionIndexI32
+                            | RelocationType::TableIndexSleb
+                            | RelocationType::TableIndexI32
+                    ) && to(self.func_of(entry)?, entry.ty)
+                    {
+                        return Ok(true);
+                    }
                 }
-            }
-            Ok(false)
-        };
+                Ok(false)
+            };
         let mut replaced = vec![false; self.func_count()];
         for &func in &self.bindgen_imports {
             replaced[func as usize] = true;
         }
+        extra.js.resize(self.func_count(), false);
         if let Some(describe) = self.describe_generic {
             for defined in 0..self.bodies.len() {
-                if refers(defined, &|func| func == describe)? {
-                    replaced[self.imported_funcs as usize + defined] = true;
+                if refers(defined, &|func, _| func == describe)? {
+                    // The shim calls the descriptor and remains a root;
+                    // only its callers can move.
+                    let shim = self.imported_funcs as usize + defined;
+                    replaced[shim] = true;
+                    extra.js[shim] = true;
                 }
             }
         }
         let mut callers = Vec::new();
         for defined in 0..self.bodies.len() {
-            if refers(defined, &|func| replaced[func as usize])? {
+            if refers(defined, &|func, ty| {
+                replaced[func as usize]
+                    && !(ty == RelocationType::FunctionIndexLeb && extra.js[func as usize])
+            })? {
                 callers.push(self.imported_funcs + defined as u32);
             }
         }
@@ -906,6 +937,18 @@ fn write_main(
         patch_funcs(module, b, e, &index)
     })?;
 
+    // Never re-export a JS import or shim: wasm-bindgen may change its
+    // signature (e.g. i32 to externref). Append one function of the
+    // original type per such import the sides use, after the kept bodies.
+    let mut forwards = BTreeMap::new();
+    if bindgen {
+        let first = module.imported_funcs + funcs.iter().filter(|&&f| f == MAIN).count() as u32;
+        for (func, &js) in extra.js.iter().enumerate() {
+            if js && exported[func] {
+                forwards.insert(func, first + forwards.len() as u32);
+            }
+        }
+    }
     let mut out = Vec::with_capacity(module.wasm.len() / 2);
     out.extend_from_slice(&module.wasm[..8]);
     for (id, range, name) in &module.sections {
@@ -927,8 +970,11 @@ fn write_main(
                     .filter(|&d| funcs[module.imported_funcs as usize + d] == MAIN)
                     .map(|d| module.func_types[d])
                     .collect();
-                put_uleb(&mut section, types.len() as u64);
-                for ty in types {
+                put_uleb(&mut section, (types.len() + forwards.len()) as u64);
+                for ty in types
+                    .into_iter()
+                    .chain(forwards.keys().map(|&f| module.type_of(extra, f as u32)))
+                {
                     put_uleb(&mut section, ty.into());
                 }
             }
@@ -954,7 +1000,8 @@ fn write_main(
                 }
                 for (func, exported) in exported.iter().enumerate() {
                     if *exported && (func < module.imported_funcs as usize || funcs[func] == MAIN) {
-                        entries.push((format!("__nsh_f{func}"), 0, remap[func]));
+                        let index = forwards.get(&func).copied().unwrap_or(remap[func]);
+                        entries.push((format!("__nsh_f{func}"), 0, index));
                     }
                 }
                 put_uleb(&mut section, entries.len() as u64);
@@ -975,11 +1022,23 @@ fn write_main(
                 let kept: Vec<usize> = (0..module.bodies.len())
                     .filter(|&d| funcs[module.imported_funcs as usize + d] == MAIN)
                     .collect();
-                put_uleb(&mut section, kept.len() as u64);
+                put_uleb(&mut section, (kept.len() + forwards.len()) as u64);
                 for d in kept {
                     let bytes = body(module, body_relocs, d, &index)?;
                     put_uleb(&mut section, bytes.len() as u64);
                     section.extend_from_slice(&bytes);
+                }
+                for &func in forwards.keys() {
+                    let mut bytes = vec![0]; // no locals
+                    for arg in 0..extra.arity[module.type_of(extra, func as u32) as usize] {
+                        bytes.push(0x20); // local.get
+                        put_uleb(&mut bytes, arg as u64);
+                    }
+                    bytes.push(0x10); // call
+                    put_uleb(&mut bytes, index(func as u32)?.into());
+                    bytes.push(0x0b); // end
+                    put_uleb(&mut section, bytes.len() as u64);
+                    section.extend(bytes);
                 }
             }
             12 => put_uleb(&mut section, segments.len() as u64),

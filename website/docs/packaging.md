@@ -409,8 +409,8 @@ ignores per-app `android.extractNativeLibs`.
 
 The manifest declares the permissions NSH's own features need: `INTERNET`, `ACCESS_NETWORK_STATE` for
 [`network()`](./device-and-environment.md#the-network), `POST_NOTIFICATIONS` for
-[notifications](./sandbox-and-capabilities.md#notifications), `RECORD_AUDIO` and `CAMERA` for a web view's `media`,
-and the signature permission `<package>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (androidx's name) that keeps the
+[notifications](./sandbox-and-capabilities.md#notifications), `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS` and `CAMERA` for a
+web view's `media`, and the signature permission `<package>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (androidx's name) that keeps the
 receivers registered at run time to the app before Android 13. `android.permissions` adds
 others, for code of the app or an extension that calls Android itself: a bare name is one of Android's
 (`android.permission.<NAME>`), a dotted one is written as it is.
@@ -433,7 +433,8 @@ An entry may be a string or an object with `name` and optional `<uses-permission
 `"neverForLocation"`; NSH checks the flag token syntax, and `aapt2` validates the flag names against the target Android
 SDK when building). An entry in `nsh.json` takes precedence over crates and AAR libraries for that permission name
 (settling any `usesPermissionFlags` clash between them), while NSH's own built-in permissions (`INTERNET`,
-`ACCESS_NETWORK_STATE`, and when enabled `POST_NOTIFICATIONS`, `RECORD_AUDIO` and `CAMERA`) always stay unconditional.
+`ACCESS_NETWORK_STATE`, and when enabled `POST_NOTIFICATIONS`, `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS` and
+`CAMERA`) always stay unconditional.
 A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is installed. A runtime permission
 (`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
 declares the same extra permissions as the packaged app.
@@ -1563,9 +1564,9 @@ launcher's visual effects. Keep the artwork within the central circle of 66dp: a
 }
 ```
 
-- `foreground`: a square PNG with a transparent background, ideally 432×432 or larger.
-- `background`: a color (`"#rrggbb"`, `"#rrggbbaa"`) or a square PNG.
-- `monochrome` (optional): the artwork in one color on transparent, which Android 13 and later tint for themed icons.
+- `foreground`: an SVG, or a square PNG ideally 432×432 or larger, with a transparent background.
+- `background`: a color (`"#rrggbb"`, `"#rrggbbaa"`), or a square SVG or PNG.
+- `monochrome` (optional): an SVG or a square PNG, the artwork in one color on transparent, which Android 13 and later tint for themed icons.
 
 Only `icon.android` takes this form.
 
@@ -1665,7 +1666,7 @@ A packaged app declares the hardware NSH's own features use, from its `nsh.json`
 
 | Feature | iOS and macOS | Android |
 |---|---|---|
-| Web pages that capture media ([`capabilities.webview.media`](./sandbox-and-capabilities.md#webview)) | `NSMicrophoneUsageDescription`, `NSCameraUsageDescription`; on macOS the entitlements `com.apple.security.device.audio-input` and `com.apple.security.device.camera` | `RECORD_AUDIO`, `CAMERA` |
+| Web pages that capture media ([`capabilities.webview.media`](./sandbox-and-capabilities.md#webview)) | `NSMicrophoneUsageDescription`, `NSCameraUsageDescription`; on macOS the entitlements `com.apple.security.device.audio-input` and `com.apple.security.device.camera` | `RECORD_AUDIO` and `MODIFY_AUDIO_SETTINGS`, `CAMERA` |
 | [`Notifications`](../modules/nsh.md#notifications), when the app grants `notifications` or declares no capabilities | | `POST_NOTIFICATIONS` |
 
 The [nshm](./nshm.md) an app installs add what their features need: `nsh-extra`'s `speech`, for example, the

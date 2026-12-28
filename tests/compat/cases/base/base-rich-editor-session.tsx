@@ -80,6 +80,21 @@ function App() {
       const runs = schema.parseMarkdown(md).content?.[0].content;
       return `${md === "\u00a0**Plan**\u3000\n"} ${runs?.[1]?.text} ${runs?.[1]?.marks?.[0]?.type}`;
     });
+    step("Soft break", () => {
+      const lines = createRichEditor({ schema, content: "**Plan\nNext**", format: "markdown" });
+      lines.run(setTextSelection(6, 10));
+      lines.run(toggleMark("bold"));
+      const md = lines.getMarkdown();
+      const runs = schema.parseMarkdown(md).content?.[0].content;
+      return `${md === "**Plan**\nNext\n"} ${runs?.[0]?.marks?.[0]?.type} ${runs?.[1]?.text === "\nNext"}`;
+    });
+    step("Marked punctuation", () => {
+      const editor = createRichEditor({ schema, content: "点击“保存”继续" });
+      editor.run(setTextSelection(3, 7));
+      editor.run(setMark("bold"));
+      const runs = schema.parseMarkdown(editor.getMarkdown()).content?.[0].content;
+      return runs?.map((run) => `${run.text}[${run.marks?.[0]?.type ?? ""}]`).join("") ?? "";
+    });
     step("Link label", () => {
       const label = schema.parseMarkdown('[https://example.org](/guide "Guide")').content?.[0].content?.[0];
       const attrs = label?.marks?.[0].attrs;

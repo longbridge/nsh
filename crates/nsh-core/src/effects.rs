@@ -491,6 +491,56 @@ pub enum GradientSize {
     FarthestSide,
     /// To the farthest corner (CSS default).
     FarthestCorner,
+    /// Explicit, non-negative radii. For a circle both are the same length.
+    Radii {
+        /// Horizontal radius, a length or a fraction of the box's width.
+        x: DefiniteLength,
+        /// Vertical radius, a length or a fraction of the box's height.
+        y: DefiniteLength,
+    },
+}
+
+impl GradientSize {
+    /// The radii of the ending shape for a gradient centered at `center`
+    /// (fractions of the box). `circle` selects how to fit a keyword size;
+    /// explicit radii already describe both axes.
+    pub fn radii(
+        self,
+        circle: bool,
+        center: Point<Percentage>,
+        bounds: Size<Points>,
+    ) -> Size<Points> {
+        let (w, h) = (bounds.width.0, bounds.height.0);
+        let (cx, cy) = (center.x.0 * w, center.y.0 * h);
+        let (dx, dy) = match self {
+            Self::Radii { x, y } => {
+                return size(
+                    x.to_points(bounds.width.into(), REM_SIZE),
+                    y.to_points(bounds.height.into(), REM_SIZE),
+                );
+            }
+            Self::ClosestSide | Self::ClosestCorner => (cx.min(w - cx).abs(), cy.min(h - cy).abs()),
+            Self::FarthestSide | Self::FarthestCorner => {
+                (cx.max(w - cx).abs(), cy.max(h - cy).abs())
+            }
+        };
+        if circle {
+            let r = match self {
+                Self::ClosestSide => dx.min(dy),
+                Self::FarthestSide => dx.max(dy),
+                _ => dx.hypot(dy),
+            };
+            return size(Points(r), Points(r));
+        }
+        // An ellipse to a corner keeps the side ellipse's aspect ratio.
+        let (rx, ry) = if matches!(self, Self::ClosestCorner | Self::FarthestCorner) {
+            let s = std::f32::consts::SQRT_2;
+            (dx * s, dy * s)
+        } else {
+            (dx, dy)
+        };
+        size(Points(rx), Points(ry))
+    }
 }
 
 /// The geometry of a gradient.
@@ -746,7 +796,7 @@ impl Gradient {
                 size: shape,
                 x,
                 y,
-            } => radial_radii(circle, shape, x.0 * w, y.0 * h, w, h).0,
+            } => shape.radii(circle, point(x, y), size).width.0,
             GradientKind::Conic { .. } => 0.0,
             kind => {
                 let angle = kind.linear_angle(size).unwrap_or(deg(180.0));
@@ -910,8 +960,8 @@ pub(crate) fn cut_stops(
 }
 
 /// `a` mixed with `b` by `t` (0: `a`) with premultiplied alpha, as CSS
-/// interpolates gradients: a fade to transparent keeps its hue.
-fn mix(a: Color, b: Color, t: f32) -> Color {
+/// interpolates colors: a fade to transparent keeps its hue.
+pub(crate) fn mix(a: Color, b: Color, t: f32) -> Color {
     let channel = |c: Color, shift: u32| ((c.0 >> shift) & 0xff) as f32;
     let (alpha_a, alpha_b) = (channel(a, 0), channel(b, 0));
     let alpha = alpha_a + (alpha_b - alpha_a) * t;
@@ -924,30 +974,6 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
     };
     let alpha_byte = alpha.round().clamp(0.0, 255.0) as u32;
     Color((color(24) << 24) | (color(16) << 16) | (color(8) << 8) | alpha_byte)
-}
-
-/// The radii of a radial gradient's ending shape centered at `cx`, `cy`
-/// in a `w` × `h` box.
-fn radial_radii(circle: bool, size: GradientSize, cx: f32, cy: f32, w: f32, h: f32) -> (f32, f32) {
-    let near = (cx.min(w - cx).abs(), cy.min(h - cy).abs());
-    let far = (cx.max(w - cx).abs(), cy.max(h - cy).abs());
-    if circle {
-        let r = match size {
-            GradientSize::ClosestSide => near.0.min(near.1),
-            GradientSize::FarthestSide => far.0.max(far.1),
-            GradientSize::ClosestCorner => near.0.hypot(near.1),
-            GradientSize::FarthestCorner => far.0.hypot(far.1),
-        };
-        return (r, r);
-    }
-    // An ellipse to a corner keeps the side ellipse's aspect ratio.
-    let s = std::f32::consts::SQRT_2;
-    match size {
-        GradientSize::ClosestSide => near,
-        GradientSize::FarthestSide => far,
-        GradientSize::ClosestCorner => (near.0 * s, near.1 * s),
-        GradientSize::FarthestCorner => (far.0 * s, far.1 * s),
-    }
 }
 
 /// One function of `filter` / `backdropFilter`.
@@ -1674,7 +1700,7 @@ impl TransitionProps {
     /// `maskImage` (CSS's `mask-image`): gradients of the same shape and
     /// stop count, stop by stop.
     pub const MASK: u8 = 64;
-    /// `filter`: a lone `blur()` radius (including to or from `none`).
+    /// `filter`: matching functions in order, including to or from `none`.
     pub const FILTER: u8 = 128;
     /// Everything that can transition.
     pub const ALL: u8 = 0xff;
@@ -2099,6 +2125,25 @@ mod tests {
             stop(1.0),
         ];
         assert_eq!(positions(&g), [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn radial_sizes() {
+        let center = point(percentage(0.5), percentage(0.5));
+        let r = GradientSize::FarthestCorner.radii(true, center, size(px(100.0), px(100.0)));
+        assert!((r.width.0 - 50.0 * std::f32::consts::SQRT_2).abs() < 0.001);
+        assert_eq!(r.width, r.height);
+
+        let center = point(percentage(0.125), percentage(0.5));
+        let bounds = size(px(200.0), px(100.0));
+        assert_eq!(
+            GradientSize::FarthestSide.radii(false, center, bounds),
+            size(px(175.0), px(50.0))
+        );
+        assert_eq!(
+            GradientSize::ClosestSide.radii(true, center, bounds),
+            size(px(25.0), px(25.0))
+        );
     }
 
     #[test]

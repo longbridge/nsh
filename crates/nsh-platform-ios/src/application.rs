@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use block2::{DynBlock, RcBlock};
+use block2::{BlockFn, DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_core::JsonValue;
 use nsh_platform_apple::notifications::user_info_json;
@@ -67,6 +67,18 @@ pub enum ApplicationEvent<'a> {
         /// Tells the system when the work this notification started has
         /// finished.
         completion: &'a FetchCompletion,
+    },
+    /// The transfers of a background `NSURLSession` ended while the app was
+    /// suspended or not running
+    /// (`application:handleEventsForBackgroundURLSession:completionHandler:`).
+    /// Its delegate hears how, once the app has a session with this
+    /// identifier: make it again unless there is one.
+    #[non_exhaustive]
+    BackgroundUrlSession {
+        /// The identifier of the session's configuration.
+        identifier: &'a str,
+        /// Tells the system when the app has handled the session's events.
+        completion: &'a SessionCompletion,
     },
 }
 
@@ -212,14 +224,61 @@ impl Drop for Fetch {
             .map(|result| *result)
             .unwrap_or_else(|e| *e.into_inner())
             .system();
-        // UIKit's blocks are called on the main thread, where it called the
-        // delegate.
-        let finish = move |mtm| handler.into_inner(mtm).call((result,));
-        match MainThreadMarker::new() {
-            Some(mtm) => finish(mtm),
-            None => DispatchQueue::main()
-                .exec_async(move || finish(MainThreadMarker::new().expect("main queue"))),
+        call_on_main(handler, (result,));
+    }
+}
+
+/// The completion of a background session's events
+/// ([`ApplicationEvent::BackgroundUrlSession`]).
+///
+/// Keep a clone until the session's delegate hears
+/// `URLSessionDidFinishEventsForBackgroundURLSession:`; it can move to any
+/// thread. The system hears once, when the last clone is dropped, so
+/// observers that do not know the session need not touch it. It then takes
+/// the app's picture for the app switcher and may suspend the app.
+#[derive(Clone, Debug)]
+pub struct SessionCompletion {
+    _session: Arc<Session>,
+}
+
+/// UIKit's completion handler of a background session's events.
+type SessionHandler = RcBlock<dyn Fn()>;
+
+#[derive(Debug)]
+struct Session {
+    handler: Option<MainThreadBound<SessionHandler>>,
+}
+
+impl SessionCompletion {
+    fn new(handler: &DynBlock<dyn Fn()>, mtm: MainThreadMarker) -> Self {
+        Self {
+            _session: Arc::new(Session {
+                handler: Some(MainThreadBound::new(handler.copy(), mtm)),
+            }),
         }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(handler) = self.handler.take() {
+            call_on_main(handler, ());
+        }
+    }
+}
+
+/// Calls a block UIKit gave the delegate on the main thread, where it
+/// called the delegate.
+fn call_on_main<F>(block: MainThreadBound<RcBlock<F>>, args: F::Args)
+where
+    F: BlockFn<Output = ()> + ?Sized + 'static,
+    F::Args: Send + 'static,
+{
+    let call = move |mtm| block.into_inner(mtm).call(args);
+    match MainThreadMarker::new() {
+        Some(mtm) => call(mtm),
+        None => DispatchQueue::main()
+            .exec_async(move || call(MainThreadMarker::new().expect("main queue"))),
     }
 }
 
@@ -326,6 +385,21 @@ define_class!(
                 completion: &completion,
             });
         }
+
+        #[unsafe(method(application:handleEventsForBackgroundURLSession:completionHandler:))]
+        fn handle_events_for_background_url_session(
+            &self,
+            _application: &UIApplication,
+            identifier: &NSString,
+            handler: &DynBlock<dyn Fn()>,
+        ) {
+            // Dropped after delivery, as a notification's.
+            let completion = SessionCompletion::new(handler, self.mtm());
+            deliver(&ApplicationEvent::BackgroundUrlSession {
+                identifier: &identifier.to_string(),
+                completion: &completion,
+            });
+        }
     }
 );
 
@@ -362,6 +436,7 @@ mod tests {
             objc2::sel!(application:didRegisterForRemoteNotificationsWithDeviceToken:),
             objc2::sel!(application:didFailToRegisterForRemoteNotificationsWithError:),
             objc2::sel!(application:didReceiveRemoteNotification:fetchCompletionHandler:),
+            objc2::sel!(application:handleEventsForBackgroundURLSession:completionHandler:),
         ] {
             assert!(
                 AppDelegate::class().instance_method(sel).is_none(),

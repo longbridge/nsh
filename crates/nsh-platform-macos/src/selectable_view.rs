@@ -486,22 +486,34 @@ impl AreaSelection {
 
     /// The selected text, as a copy gives it (`None` without a selection,
     /// or one of hidden characters only).
-    pub(crate) fn text(&self) -> Option<String> {
+    pub(crate) fn text(&self, surface: &Surface) -> Option<String> {
+        self.copy(surface).map(|(text, _)| text)
+    }
+
+    /// The selected text of the views there are: what a menu's title
+    /// shows, without waiting for the engine ([`Self::copy`]).
+    pub(crate) fn mounted_text(&self) -> Option<String> {
         let active = self.active.borrow();
         let active = active.as_ref().filter(|a| !a.model.is_empty())?;
-        let texts = collect(&active.area()?);
-        Some(active.model.text(&texts)).filter(|t| !t.is_empty())
+        let text = active.model.text(&collect(&active.area()?));
+        Some(text).filter(|t| !t.is_empty())
     }
 
     /// The selected text and its HTML ([`SelectionModel::html`]: with
     /// bold, italic or links), as a copy puts them on the pasteboard
-    /// (`None` as [`Self::text`]).
-    pub(crate) fn copy(&self) -> Option<(String, Option<String>)> {
+    /// (`None` as [`Self::text`]). The engine makes it when some of the
+    /// area's texts have no view (`EngineControl::selection_copy`).
+    pub(crate) fn copy(&self, surface: &Surface) -> Option<(String, Option<String>)> {
         let active = self.active.borrow();
         let active = active.as_ref().filter(|a| !a.model.is_empty())?;
-        let texts = collect(&active.area()?);
-        let text = active.model.text(&texts);
-        (!text.is_empty()).then(|| (text, active.model.html(&texts)))
+        let area = active.area()?;
+        let mounted = || {
+            let texts = collect(&area);
+            (active.model.text(&texts), active.model.html(&texts))
+        };
+        let mut copy = None;
+        surface.control(|c| copy = Some(c.selection_copy(area.id(), &active.model, mounted)));
+        Some(copy.unwrap_or_else(mounted)).filter(|(text, _)| !text.is_empty())
     }
 
     /// Selects every text of the area last pressed (Cmd+A). False without
