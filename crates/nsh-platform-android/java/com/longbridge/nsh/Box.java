@@ -1370,7 +1370,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     void setStyleClip(boolean clips) {
         styleClip = clips;
         clip = clips || followMove != null;
-        Backdrop.piecesStale = true;
+        piecesStale = true;
         updateClip();
     }
 
@@ -1387,7 +1387,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         followWidth = width;
         followHeight = height;
         clip = styleClip || move != null;
-        Backdrop.piecesStale = true;
+        piecesStale = true;
         updateClip();
         if (content != null) content.invalidate();
     }
@@ -1442,7 +1442,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             System.arraycopy(decor.radii, 0, content.decor.radii, 0, 4);
             content.decor.continuous = decor.continuous;
             content.clip = true;
-            Backdrop.piecesStale = true;
+            piecesStale = true;
             content.decor.clip(content, true);
             decor.clip(this, false);
         } else {
@@ -1502,6 +1502,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     /** The most pieces {@link #drawInCorners} draws the children in: three bands and four corners. */
     static final int PIECES = 7;
+
+    /**
+     * Whether a box's corners or clip changed, or a backdrop came or went, since {@link Backdrop} looked for one that
+     * draws in pieces. Looking at every recording took 0.1 ms a frame. Here, as {@link Backdrop} needs API 31.
+     */
+    static boolean piecesStale = true;
 
     /** Whether it may draw its children in pieces ({@link #drawInCorners}). */
     boolean drawsInPieces() {

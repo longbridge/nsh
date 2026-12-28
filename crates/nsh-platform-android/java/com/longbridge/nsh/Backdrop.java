@@ -154,8 +154,6 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private static final int WALKS_FREE = 17, WALKS_FREE_IN_PIECES = 5;
     /** Whether a box around any of them draws its children in pieces ({@link #counts}). */
     private static boolean inPieces;
-    /** That may have changed: one came or went, or a box's corners or clip did. Looking every time took 0.1 ms a frame. */
-    static boolean piecesStale = true;
     /**
      * How many backdrops preparing this one's node visits, itself included. The RenderThread walks
      * what a node refers to again for every reference (`RenderNode::prepareTreeImpl`), and lists the
@@ -220,7 +218,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     /** Stops recording (the view no longer blurs its backdrop). */
     void release() {
         attached.remove(this);
-        piecesStale = true;
+        Box.piecesStale = true;
         view.removeOnAttachStateChangeListener(this);
         view.getViewTreeObserver().removeOnPreDrawListener(this);
         node.discardDisplayList();
@@ -233,7 +231,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         v.getViewTreeObserver().addOnPreDrawListener(this);
         window = v.getRootView();
         if (!attached.contains(this)) attached.add(this);
-        piecesStale = true;
+        Box.piecesStale = true;
         stale = true;
     }
 
@@ -241,7 +239,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     public void onViewDetachedFromWindow(View v) {
         v.getViewTreeObserver().removeOnPreDrawListener(this);
         attached.remove(this);
-        piecesStale = true;
+        Box.piecesStale = true;
         window = null;
         chain = null;
         early = -1;
@@ -559,8 +557,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         int size = attached.size();
         if (size > WALKS_FREE) return true;
         if (size <= WALKS_FREE_IN_PIECES) return false;
-        if (piecesStale) {
-            piecesStale = false;
+        if (Box.piecesStale) {
+            Box.piecesStale = false;
             inPieces = false;
             for (int i = 0; i < size && !inPieces; i++) {
                 for (android.view.ViewParent p = attached.get(i).view.getParent(); p != null && !inPieces; p = p.getParent()) {
