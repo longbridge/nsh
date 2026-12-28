@@ -53,6 +53,8 @@ NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test nat
 NSH_USER_PRESSES_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
 NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# Popup focus, nested state reports, shared host windows and loss before gain (needs an active desktop):
+NSH_POPUP_FOCUS_BLUR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Settled LayoutAnimation, transform transition and AnimatedValue hover repick checks:
 NSH_TRANSITION_HOVER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A deleted view is forgotten by hover and gesture tracking (tests/native/deleted_tracking.rs, needs dev):
@@ -1044,6 +1046,14 @@ which the crate's `build.rs` compiles with `cc` for Apple targets. The developme
 the dev server while connected, to stderr otherwise).
 
 ## Keyboard focus for views
+
+A window and its overlay panels share keyboard focus. AppKit can resign one
+before making the next key, and a host observer can trigger another state
+report inside either notification. `window_state::focused` keeps the owner
+focused across this gap. A different window taking the keyboard reports
+the old owner's loss first. If no observed window takes it, the next turn
+of the main queue settles the loss. Every `AppView` in a shared host window
+sees the same result (`tests/native/popup_focus_blur.rs`).
 
 A mounted non-input view that is a focus stop participates in AppKit's key
 view loop alongside native text inputs (`input::is_key_stop`, from
