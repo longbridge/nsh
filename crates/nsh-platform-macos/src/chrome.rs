@@ -1563,6 +1563,10 @@ pub(crate) fn drag_window(
 /// is called, whatever the event says: what the pointer covered while the main thread
 /// was busy would stay between them for the whole drag (#8527).
 fn catch_up_with_pointer(window: &NSWindow, pressed: crate::input::ScreenPress) {
+    // It may have entered full screen while the button was held.
+    if full_screen(window) {
+        return;
+    }
     let missed = pressed.pointer_since();
     let at = NSEvent::mouseLocation();
     // As in the native drag, a window above the menu bar's level may cover it.
