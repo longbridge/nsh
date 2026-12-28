@@ -1545,7 +1545,7 @@ impl<M: TextEngine> Core<M> {
                     x1 = x1.max(sx1);
                     y1 = y1.max(sy1);
                 }
-                if let Some(e) = c.rare().overflow {
+                if let Some(e) = c.rare.as_ref().and_then(|r| r.overflow) {
                     x0 = x0.min(f.origin.x.0 + e.origin.x.0);
                     y0 = y0.min(f.origin.y.0 + e.origin.y.0);
                     x1 = x1.max(f.origin.x.0 + e.origin.x.0 + e.size.width.0);

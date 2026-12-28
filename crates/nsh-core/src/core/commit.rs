@@ -369,11 +369,13 @@ impl<M: TextEngine> Core<M> {
             self.layout_roots();
             self.layout_cells();
             for key in relaid {
-                let area = self.nodes[key as usize].rare().overflow;
                 self.emit_frames(key);
                 // The walk stops at the boundary, whose parent may not have
-                // been laid out again.
-                if self.nodes[key as usize].rare().overflow != area {
+                // been laid out again. The boundary's own area, if it
+                // changed, is the last item the walk mounts.
+                if let Some(MountItem::Overflow { id, .. }) = self.mount.last()
+                    && *id == self.nodes[key as usize].id
+                {
                     self.queue_parent_overflow(key);
                 }
             }
