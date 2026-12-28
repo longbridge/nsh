@@ -1941,8 +1941,8 @@ fn pointer_type(kind: jint) -> nsh_core::PointerType {
 }
 
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
-/// `onMouseMove` or `onMouseLeave`, or the `onContextMenu` of its secondary
-/// button or of the keyboard.
+/// `onMouseMove` or `onMouseLeave`, the `onFileDragOver` of files dragged over
+/// it, or the `onContextMenu` of its secondary button or of the keyboard.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_mouse(
@@ -1967,6 +1967,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
                 | EventKind::MouseMove
                 | EventKind::MouseLeave
                 | EventKind::ContextMenu
+                | EventKind::FileDragOver
         )
     }) else {
         return;

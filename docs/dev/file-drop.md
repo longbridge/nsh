@@ -57,8 +57,10 @@ the read files in `files` or classified web links in `links` at the drop, and
   backend sends one only when `nsh_core::input::file_drag_moved` says it is
   new, and nothing is read or converted for a destination that does not
   listen. The engine merges them as mouse moves: the latest per frame, and
-  always before the event after it (`State::mouse_moves`). iOS, Android and
-  the GPUI backend do not raise it.
+  always before the event after it (`State::mouse_moves`). Android tells a
+  drag's place only as it moves (`ACTION_DRAG_LOCATION`) and never the keys,
+  so `modifiers` is empty there (`FileDrops.over`). iOS and the GPUI backend
+  do not raise it.
 - `Interactive::on_file_drop(listener)` receives
   `FileDropEvent { uris, mime_types, page_position, files, links, modifiers }`.
   `modifiers` are the keys held at the release: OLE's `grfKeyState` of

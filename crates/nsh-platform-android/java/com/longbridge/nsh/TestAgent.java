@@ -419,7 +419,8 @@ final class TestAgent {
     /**
      * Drops local files ({@code file:} URLs) at ({@code x}, {@code y}) of the
      * window, as another app's drag does: the destination there (one that
-     * listens to `onFileDrop`) hears the drag enter, the drop and the leave.
+     * listens to `onFileDrop`) hears the drag enter, where it is, the drop and
+     * the leave.
      * False when no view there takes a drop.
      */
     static boolean dropFiles(NshView host, float x, float y, String[] uris) {
@@ -434,6 +435,7 @@ final class TestAgent {
             if (mounter.wants(id, Native.FILE_DRAG_ENTER)) {
                 mounter.fileDrop(id, Native.FILE_DRAG_ENTER, new String[0], 0, 0);
             }
+            FileDrops.over(mounter, host, id, vx, vy);
             mounter.fileDrop(id, Native.FILE_DROP, uris, vx, vy);
             if (mounter.wants(id, Native.FILE_DRAG_LEAVE)) mounter.event(id, Native.FILE_DRAG_LEAVE);
             return true;
