@@ -1006,7 +1006,8 @@ pub fn hover_changes<'a, V: PartialEq>(
 /// content brought under it. Such a view hears the mouse's first move on it
 /// whether or not it listens to moves, for the tooltip that waits for one:
 /// asking for it would mount events for every trigger a scroll takes through
-/// under the mouse.
+/// under the mouse. For the backends.
+#[doc(hidden)]
 #[derive(Default)]
 pub struct MouseRest {
     at_rest: Cell<bool>,
