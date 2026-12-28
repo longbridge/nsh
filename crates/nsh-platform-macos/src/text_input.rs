@@ -1322,42 +1322,18 @@ struct Sorting {
 }
 
 thread_local! {
-    /// Set while AppKit sorts ([`recalculate`]), if some view may be laid out
-    /// the other way than AppKit takes it to be.
+    /// Set while AppKit sorts ([`recalculate`]).
     static SORTING: RefCell<Option<Sorting>> = const { RefCell::new(None) };
-    /// Whether a view said it is laid out left to right, and right to left
-    /// ([`told`]).
-    static TOLD: Cell<(bool, bool)> = const { Cell::new((false, false)) };
-}
-
-/// A view says which way it is laid out (`MountItem::Direction`), and
-/// whether its children go from the left all the same.
-pub(crate) fn told(rtl: Option<bool>, from_left: bool) {
-    if let Some(rtl) = rtl {
-        let (left, right) = TOLD.get();
-        TOLD.set((left || !rtl || from_left, right || rtl));
-    }
 }
 
 /// Has AppKit sort `window`'s key view loop: by position, and along a row in
 /// the `userInterfaceLayoutDirection` of the view the stops are in, for which
-/// ours then give [`sorting_direction`]. While all of them are laid out in
-/// AppKit's own direction, it is left to that.
+/// ours then give [`sorting_direction`]. Also where all of them are laid out
+/// in AppKit's own direction: AppKit's getter goes up to the window for each
+/// answer, which is dearer.
 fn recalculate(surface: &Surface, window: &objc2_app_kit::NSWindow) {
-    let app = direction(surface.mounter.try_borrow().is_ok_and(|m| m.rtl));
-    let appkit = NSApplication::sharedApplication(surface.mtm).userInterfaceLayoutDirection();
-    let (left, right) = TOLD.get();
-    let told = if appkit == NSUserInterfaceLayoutDirection::RightToLeft {
-        left
-    } else {
-        right
-    };
-    if app == appkit && !told {
-        window.recalculateKeyViewLoop();
-        return;
-    }
     SORTING.set(Some(Sorting {
-        app,
+        app: direction(surface.mounter.try_borrow().is_ok_and(|m| m.rtl)),
         placed: FxHashMap::default(),
         laid_out: FxHashMap::default(),
     }));
