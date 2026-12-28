@@ -524,10 +524,7 @@ impl Decor {
             if same {
                 continue;
             }
-            let Some((from, to)) = crate::interaction::between(from, to) else {
-                l.removeAnimationForKey(key);
-                continue;
-            };
+            let (from, to) = crate::interaction::between(from, to);
             // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
             let a: Retained<CABasicAnimation> = unsafe { msg_send![&*timing, copy] };
             a.setKeyPath(Some(key));
@@ -2100,41 +2097,56 @@ mod tests {
             let mut decor = Decor::default();
             decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
 
-            view.setBounds(size(f64::from(line)));
-            let key = ns_string!("bounds.size");
-            let resize = CABasicAnimation::animationWithKeyPath(Some(key));
-            resize.setDuration(100.0);
-            view.layer().addAnimation_forKey(&resize, Some(key));
-            decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+            // Shut, then open again from where it is halfway.
+            for (key, height, old) in [
+                (ns_string!("bounds.size"), f64::from(line), 160.0),
+                (
+                    ns_string!("bounds.size-2"),
+                    160.0,
+                    80.0 + f64::from(line) / 2.0,
+                ),
+            ] {
+                view.setBounds(size(height));
+                let resize =
+                    CABasicAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+                resize.setDuration(100.0);
+                resize.setBeginTime(CACurrentMediaTime() - 50.0);
+                view.layer().addAnimation_forKey(&resize, Some(key));
+                decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
 
-            let ends = |layer: &CALayer, key: &'static NSString| {
                 // SAFETY: a plain getter.
-                let a = unsafe { layer.animationForKey(key) }
-                    .and_then(|a| a.downcast::<CABasicAnimation>().ok())
-                    .unwrap_or_else(|| panic!("{key} moves with the view"));
-                (a.fromValue().expect("from"), a.toValue().expect("to"))
-            };
-            // SAFETY: a plain getter.
-            let layers = unsafe { view.layer().sublayers() }
-                .expect("layers")
-                .to_vec();
-            let shadow = layers.iter().find(|l| l.shadowOpacity() > 0.0).unwrap();
-            let mask = shadow.mask().expect("the shadow's mask");
-            let mut outlines = vec![
-                (&**shadow, ns_string!("shadowPath")),
-                (&*mask, ns_string!("path")),
-            ];
-            outlines.extend(decor.ring.iter().map(|r| (&***r, ns_string!("path"))));
-            assert_eq!(outlines.len(), if line > 0.0 { 3 } else { 2 });
-            for (layer, key) in outlines {
-                let (from, to) = ends(layer, key);
-                // Outlines with the same segments come back as they are.
-                let same =
-                    crate::interaction::between(from.clone(), to.clone()).expect("the same shape");
-                assert!(
-                    std::ptr::eq(&*from, &*same.0) && std::ptr::eq(&*to, &*same.1),
-                    "{key} goes between outlines with other segments"
-                );
+                let layers = unsafe { view.layer().sublayers() }
+                    .expect("layers")
+                    .to_vec();
+                let shadow = layers.iter().find(|l| l.shadowOpacity() > 0.0).unwrap();
+                let mask = shadow.mask().expect("the shadow's mask");
+                let mut outlines = vec![
+                    (&*mask, ns_string!("path")),
+                    (&**shadow, ns_string!("shadowPath")),
+                ];
+                outlines.extend(decor.ring.iter().map(|r| (&***r, ns_string!("path"))));
+                assert_eq!(outlines.len(), if line > 0.0 { 3 } else { 2 });
+                for (i, (layer, key)) in outlines.into_iter().enumerate() {
+                    // SAFETY: a plain getter.
+                    let a = unsafe { layer.animationForKey(key) }
+                        .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+                        .unwrap_or_else(|| panic!("{key} moves with the view"));
+                    let (from, to) = (a.fromValue().expect("from"), a.toValue().expect("to"));
+                    // The mask's path is the area around the box.
+                    if i > 0 {
+                        let start = size_of(&from, key).height;
+                        assert!((start - old).abs() < 5.0, "{key} starts at {start}");
+                        assert_eq!(size_of(&to, key).height, height, "{key}");
+                    }
+                    // Outlines with every segment are the same once more.
+                    let again = crate::interaction::between(from.clone(), to.clone());
+                    let path = crate::spring::foundation;
+                    assert!(
+                        path(&again.0) == path(&from) && path(&again.1) == path(&to),
+                        "{key} goes between outlines with other segments"
+                    );
+                }
+                CATransaction::flush();
             }
         }
     }

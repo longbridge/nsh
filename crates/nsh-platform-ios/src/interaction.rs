@@ -13,6 +13,7 @@ use nsh_core::{
     AttributedText, BlendMode, Cursor, KeyframeAnimation, Keyframes, Transition, TransitionProps,
     ViewStyle, element::Spring, transition,
 };
+use nsh_platform_apple::animated_path;
 use objc2::{
     MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject, sel,
 };
@@ -99,23 +100,23 @@ pub(crate) fn value(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObjec
     unsafe { msg_send![layer, valueForKey: key] }
 }
 
-/// `from` and `to`, two values of a property, for an animation between them:
-/// Core Animation needs two paths to have the same segments. `None` for
-/// paths of different shapes, which can only change at once.
+/// `from` and `to`, two values of a property, for an animation between them.
+/// Two outlines of boxes get the same segments, which Core Animation needs to
+/// move one to the other.
 pub(crate) fn between(
     from: Retained<AnyObject>,
     to: Retained<AnyObject>,
-) -> Option<(Retained<AnyObject>, Retained<AnyObject>)> {
+) -> (Retained<AnyObject>, Retained<AnyObject>) {
     let path = |value| crate::spring::foundation(value).downcast_ref::<CGPath>();
-    let (Some(a), Some(b)) = (path(&from), path(&to)) else {
-        return Some((from, to));
+    let paths = path(&from).zip(path(&to));
+    let Some((a, b)) = paths.and_then(|(a, b)| animated_path::matched(a, b)) else {
+        return (from, to);
     };
-    let (a, b) = nsh_platform_apple::animated_path::matched(a, b)?;
     let object = |path: CFRetained<CGPath>| {
         // SAFETY: a path is an Objective-C object, and its reference moves.
         unsafe { Retained::from_raw(CFRetained::into_raw(path).as_ptr().cast()) }.expect("a path")
     };
-    Some((object(a), object(b)))
+    (object(a), object(b))
 }
 
 /// A press and its release can arrive before the first frame. Even if
@@ -202,10 +203,7 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
     if !needs_change(layer, key, &from, &to) {
         return;
     }
-    let Some((from, to)) = between(from, to) else {
-        layer.removeAnimationForKey(key);
-        return;
-    };
+    let (from, to) = between(from, to);
     let animation = match SPRING.get() {
         Some(spring) => {
             let velocity = crate::spring::carried(layer, key, &from, &to);
