@@ -531,7 +531,25 @@ fn release(cx: *mut JsContext) -> Result<(), JsValue> {
     Ok(())
 }
 
-pub(crate) fn on_removed(cx: *mut JsContext, subtree: NodeId, notify: bool) -> Result<(), JsValue> {
+/// A responder whose view was removed, and the last point its
+/// `onResponderTerminate` gets.
+pub(crate) struct Terminated {
+    id: NodeId,
+    point: TouchPoint,
+    timestamp: f64,
+    modifiers: Modifiers,
+}
+
+/// View `subtree` was removed: the fingers' paths leave it, and a responder in
+/// it is released. Its handler is not called here, in the middle of a change
+/// to the tree: `terminated` is set for [`terminate`]. Not for a removal that
+/// failed (`notify`).
+pub(crate) fn on_removed(
+    cx: *mut JsContext,
+    subtree: NodeId,
+    notify: bool,
+    terminated: &mut Option<Box<Terminated>>,
+) -> Result<(), JsValue> {
     let t = touches(cx);
     if t.responder.get().is_none() && t.paths.borrow().is_empty() {
         return Ok(());
@@ -549,13 +567,63 @@ pub(crate) fn on_removed(cx: *mut JsContext, subtree: NodeId, notify: bool) -> R
     }
     let last = t.last_point.borrow().clone();
     release(cx)?;
-    let Some((point, timestamp, modifiers)) = last else {
-        return Ok(());
+    *terminated = last.map(|(point, timestamp, modifiers)| {
+        Box::new(Terminated {
+            id,
+            point,
+            timestamp,
+            modifiers,
+        })
+    });
+    Ok(())
+}
+
+/// Calls the `onResponderTerminate` of a responder [`on_removed`] released
+/// (its view still alive) by a change that gave `result`, whose own error
+/// stays the one thrown. What the handler reads is not tracked: the effect
+/// that made the change does not follow it.
+#[inline]
+pub(crate) fn terminate(
+    cx: *mut JsContext,
+    terminated: Option<Box<Terminated>>,
+    result: Result<(), JsValue>,
+) -> Result<(), JsValue> {
+    match terminated {
+        Some(t) => terminate_responder(cx, &t, result),
+        None => result,
+    }
+}
+
+#[cold]
+fn terminate_responder(
+    cx: *mut JsContext,
+    t: &Terminated,
+    result: Result<(), JsValue>,
+) -> Result<(), JsValue> {
+    let call = || {
+        let e = event(cx, &t.point, &[], &[&t.point], t.timestamp, &t.modifiers)?;
+        let result =
+            reactive::untracked_with(cx, || run(cx, t.id, index("onResponderTerminate"), e));
+        free(cx, e);
+        result
     };
-    let e = event(cx, &point, &[], &[&point], timestamp, &modifiers)?;
-    let result = run(cx, id, index("onResponderTerminate"), e);
-    free(cx, e);
-    result
+    let Err(thrown) = result else {
+        return call();
+    };
+    // SAFETY: takes the pending exception (owned), thrown again below.
+    let mut pending = unsafe { qjs::JS_GetException(cx) };
+    if call().is_err() {
+        // SAFETY: takes the handler's own exception (owned).
+        let mut dropped = unsafe { qjs::JS_GetException(cx) };
+        // The runtime stopping the script comes before an app's error.
+        if reactive::is_interrupt(dropped) {
+            std::mem::swap(&mut pending, &mut dropped);
+        }
+        free(cx, dropped);
+    }
+    // SAFETY: the context takes `pending` back as the pending exception.
+    unsafe { qjs::JS_Throw(cx, pending) };
+    Err(thrown)
 }
 
 /// [`release`] after a handler threw: what it threw stays the pending
