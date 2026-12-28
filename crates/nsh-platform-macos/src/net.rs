@@ -747,7 +747,8 @@ mod tests {
     #[test]
     fn credentials_settle_how_much_of_a_response_is_stored() {
         // An app of its own: other tests change the cookies of the process's.
-        let app = EmbeddedApp::new(Some("com.example.settle"), &CacheOptions::at(CacheLocation::Off));
+        let options = CacheOptions::at(CacheLocation::Off);
+        let app = EmbeddedApp::new(Some("com.example.settle"), &options);
         let stores = MemoryOnly::of(Some(&app), &http_store::configuration(Some(&app)));
         let header = |name: &str| [(name.to_owned(), "x".to_owned())];
         let url = NSURL::URLWithString(&NSString::from_str("https://settle.example/")).unwrap();
@@ -921,6 +922,53 @@ mod tests {
     #[test]
     fn redirects_a_signed_in_user_of_the_own_app_gets_stay_in_memory() {
         redirects_of_a_signed_in_user_stay_in_memory(&*own_app(), &own_cache());
+    }
+
+    /// A redirect with credentials takes the place of an older one (which had
+    /// expired, say), kept or not: a new run does not find that on the disk.
+    #[test]
+    fn a_redirect_of_a_signed_in_user_replaces_the_one_on_the_disk() {
+        let dir = std::env::temp_dir().join(format!("nsh-http-replaced-{}", std::process::id()));
+        let options = CacheOptions::at(CacheLocation::Dir(dir.clone()));
+        let app = EmbeddedApp::new(Some("com.example.old"), &options);
+        let run = || http_store::configuration(Some(&app)).URLCache().unwrap();
+        let cache = run();
+        for length in [100, 30_000] {
+            let url = NSString::from_str(&format!("https://replaced.example/{length}"));
+            let url = NSURL::URLWithString(&url).unwrap();
+            let public = NSMutableURLRequest::requestWithURL(&url);
+            let private = NSMutableURLRequest::requestWithURL(&url);
+            private.setValue_forHTTPHeaderField(
+                Some(&NSString::from_str("Bearer x")),
+                &NSString::from_str("Authorization"),
+            );
+            let response = NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+                NSHTTPURLResponse::alloc(),
+                &url,
+                301,
+                None,
+                None,
+            )
+            .unwrap();
+            let answer = NSCachedURLResponse::initWithResponse_data(
+                NSCachedURLResponse::alloc(),
+                &response,
+                &NSData::with_bytes(&vec![b'-'; length]),
+            );
+            let on_the_disk = |expected: bool| {
+                let found = || run().cachedResponseForRequest(&public).is_some();
+                let start = std::time::Instant::now();
+                while found() != expected {
+                    assert!(start.elapsed().as_secs() < 20, "{length}: not {expected}");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            };
+            cache.storeCachedResponse_forRequest(&answer, &public);
+            on_the_disk(true);
+            cache.storeCachedResponse_forRequest(&answer, &private);
+            on_the_disk(false);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Images of the process's own app download in the system's shared
