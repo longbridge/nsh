@@ -346,7 +346,9 @@ impl ScrollBehavior {
         use crate::input::ScrollShare;
         if self.zooms() {
             ScrollShare::Both
-        } else if self.snaps() || self.paging || self.directional_lock {
+        } else if self.directional_lock {
+            ScrollShare::Locked
+        } else if self.snaps() || self.paging {
             ScrollShare::Alone
         } else {
             ScrollShare::Axis

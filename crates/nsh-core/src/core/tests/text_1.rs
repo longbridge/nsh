@@ -1463,7 +1463,7 @@ fn directional_lock_keeps_a_scroll_to_one_view() {
         ],
     );
     c.commit();
-    for (prop, share) in [(lock, ScrollShare::Alone), (dropped, ScrollShare::Axis)] {
+    for (prop, share) in [(lock, ScrollShare::Locked), (dropped, ScrollShare::Axis)] {
         apply(&mut c, vec![Op::SetProp { id: 2, prop }]);
         let batch = c.commit().unwrap();
         let behavior = batch.items.iter().find_map(|i| match i {
