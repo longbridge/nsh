@@ -31,7 +31,8 @@ fn start(name: &str, app: &str) -> (Engine, Receiver<MountBatch>, Arc<PerfMonito
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let (tx, rx) = crossbeam_channel::unbounded();
-    let config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
+    let mut config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
+    config.ui_sets = vec![nsh_base::registry()];
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     let monitor = Arc::new(PerfMonitor::new());
     engine.control().set_perf_monitor(Some(monitor.clone()));
@@ -93,9 +94,11 @@ setInterval(() => {
 mount(() => <View><Text>{`tick ${tick()}`}</Text></View>);
 "#,
     );
-    // The first mount made nodes: one collection, then a memory reading.
+    // The first mount made nodes: one collection, then a memory reading, which
+    // is a step of its own.
     wait_for(&rx, Duration::from_secs(10), || {
-        monitor.snapshot().gc.count > 0
+        let snapshot = monitor.snapshot();
+        snapshot.gc.count > 0 && snapshot.memory.is_some()
     });
     let first = monitor
         .snapshot()
@@ -241,4 +244,138 @@ mount(() => (
     wait_for(&rx, Duration::from_secs(4), || {
         monitor.snapshot().gc.count > 1
     });
+}
+
+/// The nodes the app has, by the last reading.
+fn nodes(monitor: &PerfMonitor) -> Option<u64> {
+    monitor.snapshot().memory.map(|m| m.nodes)
+}
+
+#[test]
+fn a_table_whose_cells_reach_it_goes_when_closed() {
+    let (engine, rx, monitor) = start(
+        "table",
+        r#"import { mount, signal, Text, View } from "nsh";
+import { DataTable, type DataTableRef } from "nsh/base";
+const shown = signal(false);
+function Table() {
+  let table: DataTableRef | undefined;
+  return (
+    <DataTable
+      ref={(ref) => (table = ref)}
+      style={{ height: 300 }}
+      columns={[{ key: "name", renderCell: ({ row }) => <View onLongPress={() => table?.focus()}><Text>{`cell ${row}`}</Text></View> }]}
+      data={Array.from({ length: 5 }, (_, row) => ({ name: `row ${row}` }))}
+      rowCount={5}
+    />
+  );
+}
+mount(() => (
+  <View>
+    <View onPress={() => shown.set(!shown())}><Text>toggle</Text></View>
+    <If when={shown()}><Table /></If>
+  </View>
+));
+"#,
+    );
+    let button = pressable(&rx);
+    wait_for(&rx, Duration::from_secs(10), || nodes(&monitor).is_some());
+    let closed = nodes(&monitor);
+    let press = || {
+        engine
+            .control()
+            .dispatch_event(button, EventKind::Press, EventPayload::None);
+    };
+    for _ in 0..10 {
+        press();
+        until_text(&rx, "cell 4");
+        press();
+    }
+    // Once more, until a reading counts it: the reading compared below is
+    // one of after the tables, not the first one still standing.
+    press();
+    until_text(&rx, "cell 4");
+    wait_for(&rx, Duration::from_secs(10), || nodes(&monitor) > closed);
+    press();
+    // A reading counts what the collection before it freed.
+    let end = Instant::now() + Duration::from_secs(20);
+    while nodes(&monitor) != closed && Instant::now() < end {
+        drain(&rx, Duration::from_millis(100));
+    }
+    assert_eq!(nodes(&monitor), closed, "eleven tables, all closed");
+}
+
+#[test]
+fn a_table_put_back_after_a_collection_renders_its_cells() {
+    let (engine, rx, monitor) = start(
+        "put-back",
+        r#"import { mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+const shown = signal(true);
+const names = signal(["first"]);
+mount(() => {
+  const table = (
+    <DataTable
+      style={{ height: 300 }}
+      columns={[{ key: "name", renderCell: ({ row }) => <Text>{`cell ${names()[row]}`}</Text> }]}
+      data={names().map((name) => ({ name }))}
+      rowCount={names().length}
+    />
+  );
+  return (
+    <View>
+      <View onPress={() => {
+        if (!shown()) names.set(["first", "second"]);
+        shown.set(!shown());
+      }}><Text>toggle</Text></View>
+      {shown() ? table : null}
+    </View>
+  );
+});
+"#,
+    );
+    let button = pressable(&rx);
+    let press = || {
+        engine
+            .control()
+            .dispatch_event(button, EventKind::Press, EventPayload::None);
+    };
+    press();
+    let collections = monitor.snapshot().gc.count;
+    wait_for(&rx, Duration::from_secs(10), || {
+        monitor.snapshot().gc.count > collections
+    });
+    press();
+    until_text(&rx, "cell second");
+}
+
+/// The first view with a press listener, of the first batches.
+fn pressable(rx: &Receiver<MountBatch>) -> nsh_core::NodeId {
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        let found = drain(rx, Duration::from_millis(50))
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            });
+        if let Some(id) = found {
+            return id;
+        }
+    }
+    panic!("no view takes a press");
+}
+
+/// Waits until a batch shows `text`.
+fn until_text(rx: &Receiver<MountBatch>, text: &str) {
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    while Instant::now() < end {
+        seen.extend(texts(&drain(rx, Duration::from_millis(20))));
+        if seen.iter().any(|t| t == text) {
+            return;
+        }
+    }
+    panic!("no {text:?} in {seen:?}");
 }

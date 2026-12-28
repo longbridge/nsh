@@ -428,7 +428,7 @@ borrowing its column widths through `Memo::with`), their cells wrapping with the
 
 ## Accessibility
 
-Headings have role `header`, links (and footnote references) role `link` with their title as the hint, task markers
+Headings have role `header` and their level, links (and footnote references) role `link` with their title as the hint, task markers
 role `checkbox` with their checked state, a disclosure's summary role `button` with its `expanded` state, images role
 `image` with their alt text as the label. The texts are real texts, so screen readers read the document in order.
 
@@ -462,7 +462,9 @@ module, which has everything.
 - Typeset formulas (`math.rs`) cache RaTeX's em-space display lists (and rejected TeX fragments) in a bounded 512-entry LRU cache keyed by `(tex, display)`, so streaming chunks in an open paragraph or quote, recycled list rows, and theme or size changes skip re-parsing and re-laying out unchanged formulas.
 - Images default to their natural size (one `image_size` read each), at most the width of the text. An app's
   `renderImage` element on its own (a paragraph or a cell of images) sits in a view as wide as the text, so its own
-  `w-full` fills the text's width and its `max-w-full` holds it there; in a line of text it keeps the size it asks for.
+  `w-full` fills the text's width and its `max-w-full` holds it there. In a line of text the view that takes its press
+  only wraps it (`Element::__pass_position`), so it is the app's element that counts there: it keeps the size it asks
+  for, its percentages are of the text's width and its `verticalAlign` places it (`text.md` "Inline attachments").
 
 ## From gpui-kit
 

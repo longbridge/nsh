@@ -39,6 +39,7 @@ pub(crate) fn dir(name: &str) -> io::Result<PathBuf> {
 /// Makes `dir`, for this user only. Fails when something has its name, a
 /// link to a directory elsewhere too.
 fn create(dir: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), expect(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

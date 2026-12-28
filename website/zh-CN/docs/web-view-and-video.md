@@ -16,7 +16,9 @@ Web 视图和视频播放器把平台自己的网页引擎和媒体播放器作�
 
 它们背后的框架（WebKit、AVFoundation）在应用第一次用到时才加载，所以从不显示网页或视频的应用不会在启动时为它们付出代价。
 
-页面播放的视频在每个平台上都在 Web 视图里播放，iPhone 也一样——否则 WebKit 会把第一帧交给系统的全屏播放器（页面上的 `playsinline` 拦不住）。页面自己的控件要求全屏时，仍能占满整个屏幕：在 Apple 的 Web 视图和 Android 上，`element.requestFullscreen()` 会像在浏览器里一样接管屏幕。在 Android 上，页面占着屏幕时系统栏会隐藏，按返回键会退出全屏，和页面自己的退出按钮一样。
+页面播放的视频在每个平台上都在 Web 视图里播放，iPhone 也一样——否则 WebKit 会把第一帧交给系统的全屏播放器（页面上的 `playsinline` 拦不住）。页面自己的控件要求全屏时，仍能占满整个屏幕：在 Apple 的 Web 视图和 Android 上，`element.requestFullscreen()` 会像在浏览器里一样接管屏幕。在 Android 上，页面占着屏幕时系统栏会隐藏，按返回键会退出全屏，和页面自己的退出按钮一样。在 Web 上，只要浏览器允许页面全屏，页面就能占满屏幕（iPhone 上的 Safari 不允许）；应用打开对话框或提示框时，页面会退出全屏。
+
+在 Web 上，页面自己的“复制”按钮可以使用：用户在页面里点击后，`navigator.clipboard.writeText()` 会写入剪贴板，前提是页面处于安全上下文（HTTPS）。NSH 没有给页面读取剪贴板的权限。如果应用自己运行在 `iframe` 里，它只能把外层页面给它的权限交给网页：需要在那个 `iframe` 上写 `allow="fullscreen; clipboard-write"`。
 
 在 [macOS](./macos.md) 上，Web 视图没有自己的滚动视图：`scrollable={false}` 时，鼠标滚轮和触控板滚动的是它外面的应用滚动视图，
 而不是页面；页面仍可用键盘和它自己的脚本滚动。
@@ -81,7 +83,7 @@ pub fn App() -> impl IntoElement {
 | `html` | `string` | | 内联 HTML，代替 `src` 显示。 |
 | `baseUrl` | `string` | | `html` 中相对 URL 的解析基准。它需要与该地址的页面相同的授权（`webview.hosts`，或网页视图[提供的 scheme](#应用自带的页面)）；未授权时 HTML 不带基准 URL 加载，`onError` 报告 `ERR_ACCESS_DENIED`。 |
 | `allowOrigin` | `string` | | 除 `webview.hosts` 之外，这个网页视图还可以显示和导航到的一个源，用于应用运行时才知道的源（例如用户填写的服务器）：`scheme://host[:port]`，`http` 或 `https`，精确匹配（相同的 scheme、主机和端口，不包括子域名）。需要在 [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview) 中声明 `"runtimeOrigin": true`；其他值会被拒绝并给出提示。与 `src` 在同一次渲染中设置时，对这个 `src` 生效；之后再改，从下一次导航开始生效。其他网页视图和页面打开的窗口都没有它。 |
-| `allowNavigation` | `string[]` | | 收窄这个网页视图可以显示和导航到的主机，写法与 `webview.hosts` 相同（`*`、`*.example.com` 或主机名）。不在其中的页面在发出请求前就被拒绝，并通过 `onError` 报告，`code` 为 `ERR_ACCESS_DENIED`，带上 `url`。Android 上，已授权的网站用 307、308 转发表单的 `POST` 时，请求发出后才拒绝，网页视图变为空白。它不会放宽应用的授权；空列表拒绝所有网页；无法解析的模式会被拒绝并给出提示。其他 scheme（`about:blank`、应用自己的文件和 URL scheme）仍按应用自己的规则。 |
+| `allowNavigation` | `string[]` | | 收窄这个网页视图可以显示和导航到的主机，写法与 `webview.hosts` 相同（`*`、`*.example.com` 或主机名）。不在其中的页面在发出请求前就被拒绝（[在 Windows 上](./sandbox-and-capabilities.md#webview)它的 `GET` 仍可能发出），并通过 `onError` 报告，`code` 为 `ERR_ACCESS_DENIED`，带上 `url`。Android 上，已授权的网站用 307、308 转发表单的 `POST` 时，请求发出后才拒绝，网页视图变为空白。它不会放宽应用的授权；空列表拒绝所有网页；无法解析的模式会被拒绝并给出提示。其他 scheme（`about:blank`、应用自己的文件和 URL scheme）仍按应用自己的规则。在 Web 上不起作用。 |
 | `injectedJavaScript` | `string` | | 每个页面加载完成后运行。 |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | 在每个页面自己的脚本之前运行。请通过 `window` 与页面共享名称（`window.bridge = {…}`）：在 Android 和 Windows 上，顶层的 `const`、`let`、`class` 只在这段脚本内有效。在 Android 9 之前的系统或旧版 Android System WebView 上，从 URL 加载的页面可能在自己最早的脚本之后才运行它。 |
 | `javaScriptEnabled` | `boolean` | `true` | 页面可以运行脚本。 |
@@ -197,7 +199,7 @@ pub fn browser() -> impl IntoElement {
 
 ### 页面与应用之间的消息
 
-页面通过 `window.nsh.postMessage(string)` 向应用发消息，应用收到 `on_message`（`onMessage`）。应用通过 ref 的 `post_message`（`postMessage(string)`）向页面发消息，页面在 `window` 上收到 `message` 事件。消息是字符串；结构化数据请发送 JSON。收到的消息要当作不可信的数据，检查后再处理：页面运行的任何脚本都能发消息，而在 Android 上，页面的每个 frame（包括 `iframe`）都有 `window.nsh`。
+页面通过 `window.nsh.postMessage(string)` 向应用发消息，应用收到 `on_message`（`onMessage`）。应用通过 ref 的 `post_message`（`postMessage(string)`）向页面发消息，页面在 `window` 上收到 `message` 事件。消息是字符串；结构化数据请发送 JSON。收到的消息要当作不可信的数据，检查后再处理：页面运行的任何脚本都能发消息。页面里的 frame（`iframe`）不能：需要告诉应用什么时，用 `parent.postMessage` 发给页面，由页面决定是否转发。在 Android 上，这需要系统 WebView 支持在文档开始时运行脚本（Android 9 及以上，且 WebView 保持更新）；在更旧的 WebView 上，frame 也能发消息。
 
 ```tsx tabs
 import { mount, signal, Text, View, WebView, type WebViewRef } from "nsh";
@@ -331,9 +333,10 @@ web_view_html(html, None).url_scheme("app-image", serve).flex_1()
 
 处理函数在平台的主线程上运行，因此应立即返回；请求只应答一次，可以当场或稍后、在任何线程上应答：`respond`
 （字节和 MIME 类型）或 `fail`（图片的 `error` 事件、被拒绝的 `fetch`）。未应答就被丢弃的请求视为失败。页面不再需要
-它时（页面已跳转、网页视图已移除），`is_cancelled()` 变为 true，之后的应答会被丢弃。应答带有
-`Access-Control-Allow-Origin: *`，所以无论页面的来源是什么，页面的脚本都能 `fetch` 它们；Content-Security-Policy
-像其他来源一样写出 scheme 即可（`img-src app-image:`）。
+它时（页面已跳转、网页视图已移除），`is_cancelled()` 变为 true，之后的应答会被丢弃。应答以页面
+自己的来源作为 `Access-Control-Allow-Origin`，所以页面的脚本能 `fetch` 它们，其他来源的 iframe 中的脚本不能。没有来源的
+页面（未设置 `baseUrl` 的 HTML、本地文件）与同样没有来源的其他文档（如沙箱 iframe）无法区分，因此显示其他网站的 HTML 应设置
+`baseUrl`。Content-Security-Policy 像其他来源一样写出 scheme 即可（`img-src app-image:`）。
 
 scheme 以字母开头，后接字母、数字、`+`、`-` 或 `.`，且不能是 Web 或系统的 scheme（`http`、`https`、`file`、
 `data`、`blob`、`about` 等）。多个 scheme 就调用多次。与 `incognito` 一样，scheme 在创建网页视图时读取。iOS、
@@ -465,6 +468,19 @@ let input = signal(false);
 spawn(async move { input.set(web_input_available().await) });
 ```
 
+### 把键盘交给页面
+
+在 Web 上，对网页视图的 ref 调用 `focus()` 会把键盘交给其中的页面，和点进页面一样，`blur()` 再把键盘收回。适合在页面上方的应用浮层关闭之后，或应用刚打开一篇文档时调用。页面会收到自己窗口的 `focus` 事件，在这里放好光标：浏览器只允许已经拿到键盘的页面聚焦自己的输入框，键盘离开后也不会记住原来的输入框。
+
+```html
+<textarea></textarea>
+<script>
+  addEventListener("focus", () => document.querySelector("textarea").focus());
+</script>
+```
+
+设了 `focusable={false}`，或位于禁用视图中的网页视图不会拿到键盘。设了 `focusable` 的网页视图在 Web 上自己就是 Tab 的停靠点：`focus()` 聚焦的是视图，不是其中的页面。
+
 ### 网站数据
 
 网页视图把页面的网站数据（cookie、local storage、IndexedDB、缓存）和应用的放在一起，所以在一个网页视图里登录，下一个网页视图里、
@@ -502,7 +518,7 @@ web_view("https://example.com/preview").incognito(true).flex_1()
 }
 ```
 
-检查覆盖网页视图的 `src` 以及页面发起的每一次顶层导航（链接、重定向、修改 `location`）；它在平台询问能否继续导航时由原生决定。页面自己的子资源（脚本、图片、iframe）属于网页内容自身的事情，不做检查。`*.example.com` 只匹配子域名；要包括裸域名，还需列出 `example.com`。没有 `"capabilities"` 键的应用可以显示任何页面。[应用提供的 scheme](#应用自带的页面) 的页面不需要列出主机。见[沙箱与能力声明](./sandbox-and-capabilities.md)。
+检查覆盖网页视图的 `src` 以及页面发起的每一次顶层导航（链接、重定向、修改 `location`）；它在平台询问能否继续导航时由原生决定。在 Windows 上，此时被拒绝页面的 `GET` 可能已经发出。页面自己的子资源（脚本、图片、iframe）属于网页内容自身的事情，不做检查。`*.example.com` 只匹配子域名；要包括裸域名，还需列出 `example.com`。没有 `"capabilities"` 键的应用可以显示任何页面。[应用提供的 scheme](#应用自带的页面) 的页面不需要列出主机。在 Web 上，发布的应用由浏览器执行这项检查，与原生平台[有些不同](./sandbox-and-capabilities.md#webview)，例如应用自己的 `html` 里的 iframe 也会检查。见[沙箱与能力声明](./sandbox-and-capabilities.md)。
 
 ### 没有网页引擎时
 

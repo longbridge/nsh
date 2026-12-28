@@ -146,51 +146,61 @@ impl NativeUse {
     pub fn add(&mut self, code: &str, is_native: impl Fn(&str) -> bool) {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
-        self.add_program(&parsed.program, &is_native);
+        let scoping = SemanticBuilder::new()
+            .build(&parsed.program)
+            .semantic
+            .into_scoping();
+        self.add_program(&parsed.program, &scoping, &is_native);
     }
 
-    /// Like [`Self::add`], while also validating JS and regular-expression
-    /// syntax of emitted entry and lazy chunks so builds that skip QuickJS
-    /// bytecode compilation (such as web packages) still reject unparseable
-    /// output.
+    /// Parses `code` once, builds its scoping once, records [`NativeUse`],
+    /// optionally validates JS and regular-expression syntax (when `validate`
+    /// is true, for builds that skip QuickJS bytecode compilation), and lets
+    /// callers inspect the same AST and scoping without reparsing.
     #[cfg(feature = "bundle")]
-    pub(crate) fn add_checked(
+    pub(crate) fn add_and_inspect(
         &mut self,
         name: &str,
         code: &str,
+        validate: bool,
         is_native: impl Fn(&str) -> bool,
+        inspect: impl FnOnce(&Program<'_>, &Scoping),
     ) -> Result<(), String> {
         let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, code, SourceType::mjs())
-            .with_options(oxc::parser::ParseOptions {
+        let parser = Parser::new(&allocator, code, SourceType::mjs());
+        let parser = if validate {
+            parser.with_options(oxc::parser::ParseOptions {
                 parse_regular_expression: true,
                 ..oxc::parser::ParseOptions::default()
             })
-            .parse();
-        if let Some(err) = parsed.diagnostics.into_iter().next() {
+        } else {
+            parser
+        };
+        let parsed = parser.parse();
+        if validate && let Some(err) = parsed.diagnostics.into_iter().next() {
             return Err(format!("{name}: {err}"));
         }
-        self.add_program(&parsed.program, &is_native);
+        let scoping = SemanticBuilder::new()
+            .build(&parsed.program)
+            .semantic
+            .into_scoping();
+        self.add_program(&parsed.program, &scoping, &is_native);
+        inspect(&parsed.program, &scoping);
         Ok(())
     }
 
     fn add_program(
         &mut self,
         program: &oxc::ast::ast::Program<'_>,
+        scoping: &Scoping,
         is_native: &impl Fn(&str) -> bool,
     ) {
-        // Fills in the ids of the bindings and references namespaces are
-        // told apart by.
-        let scoping = SemanticBuilder::new()
-            .build(program)
-            .semantic
-            .into_scoping();
         let (bindings, helpers) = bindings(program, is_native);
         let mut finder = Finder {
             namespaces: Namespace::of(program, is_native),
             uses: self,
             is_native,
-            scoping: &scoping,
+            scoping,
             eval: false,
             bindings,
             helpers,

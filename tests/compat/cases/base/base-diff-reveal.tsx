@@ -18,15 +18,17 @@ const NEW = `${["line 1 changed", ...LINES.slice(1)].join("\n")}\n`;
 
 const context = (prefix: string, from: number, count: number) =>
   Array.from({ length: count }, (_, i) => ` ${prefix}${from + i}\n`).join("");
+// Git follows a path containing spaces with a tab. The last space belongs to the name.
+const SECOND_PATH = "b.txt ";
 const PATCH = `diff --git a/a.txt b/a.txt
 --- a/a.txt
 +++ b/a.txt
 @@ -1,10 +1,10 @@
 ${context("a", 1, 9)}-a10
 +a10 changed
-diff --git a/b.txt b/b.txt
---- a/b.txt
-+++ b/b.txt
+diff --git a/${SECOND_PATH} b/${SECOND_PATH}
+--- a/${SECOND_PATH}\t
++++ b/${SECOND_PATH}\t
 @@ -21,3 +21,3 @@
 ${context("b", 21, 2)}-b23
 +b23 changed
@@ -66,7 +68,7 @@ export default function BaseDiffReveal() {
       <View
         testID="reveal-patch"
         style={{ height: 20 }}
-        onPress={() => patch.revealLine("new", 21, { path: "b.txt", animated: false })}
+        onPress={() => patch.revealLine("new", 21, { path: SECOND_PATH, animated: false })}
       />
       <View style={{ width: 390, height: 100 }}>
         <DiffView

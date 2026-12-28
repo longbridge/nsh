@@ -80,6 +80,8 @@ struct Device {
     /// Shared with renderers during preparation and used for Android surfaces.
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
+    /// Whether the main thread polls it ([`main_thread_polls`]).
+    main_polls: bool,
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 }
 
@@ -111,7 +113,9 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
                 }
             };
         let info = adapter.get_info();
-        if !crate::shader::takes(&info, i + 1 == order.len(), vulkan_guard.as_deref())
+        let last_entry = i + 1 == order.len();
+        if !crate::shader::takes(&info, last_entry, vulkan_guard.as_deref())
+            || !reaches_windows(info.backend, last_entry)
             || crate::shader::loses_bindings(&adapter)
         {
             continue;
@@ -151,6 +155,7 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
                     lost,
                     instance,
                     adapter,
+                    main_polls: main_thread_polls(info.backend),
                     vulkan_guard: trying_vulkan.then_some(vulkan_guard).flatten(),
                 });
             }
@@ -165,6 +170,18 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
     }
     log::warn!("GPU views: {}; they draw nothing", last.unwrap_or_default());
     None
+}
+
+/// Whether frames of an adapter on `backend`, found by an entry of
+/// [`crate::shader::backend_order`], reach a window.
+///
+/// OpenGL ES on Android only from the last entry, which offers it alone:
+/// wgpu makes a window's surface for every backend of its instance, and
+/// Vulkan's loader connects to the window even without a device, which then
+/// refuses EGL (`EGL_BAD_ALLOC`). Shaders take it from any entry: without a
+/// window they read their frames back.
+fn reaches_windows(backend: wgpu::Backend, last_entry: bool) -> bool {
+    last_entry || !(cfg!(target_os = "android") && backend == wgpu::Backend::Gl)
 }
 
 /// The limits a GPU views' device opens with: the adapter's, except for the
@@ -313,13 +330,30 @@ enum Opened {
     Closed,
     /// No GPU: views draw nothing.
     Failed,
-    Open(wgpu::Device),
+    Open {
+        device: wgpu::Device,
+        /// Whether the main thread polls it ([`main_thread_polls`]).
+        polls: bool,
+    },
+}
+
+/// Whether the main thread may poll a device on `backend`.
+///
+/// Not OpenGL ES on Android: a poll takes the context's lock, which the
+/// render thread holds while it presents. `eglSwapBuffers` waits there for
+/// the GPU and for a free buffer of the window, which HWUI frees only once
+/// the main thread draws: the main thread would stop for the length of a slow
+/// frame, or until wgpu gives the lock up with a panic after 6 s. The render
+/// thread polls instead, until the GPU finished each frame.
+fn main_thread_polls(backend: wgpu::Backend) -> bool {
+    !(cfg!(target_os = "android") && backend == wgpu::Backend::Gl)
 }
 
 impl Worker {
-    /// Lets the device report the work it finished; `false` when none is
-    /// open. The lock is held meanwhile, so the main thread never has the
-    /// last handle of a device being closed, whose drop waits for the GPU.
+    /// Lets the device report the work it finished, where the main thread
+    /// polls it ([`main_thread_polls`]); `false` when none is open. The lock
+    /// is held meanwhile, so the main thread never has the last handle of a
+    /// device being closed, whose drop waits for the GPU.
     fn poll(&self) -> bool {
         let device = match self.device.try_lock() {
             Ok(device) => device,
@@ -327,10 +361,12 @@ impl Worker {
             // Being opened or closed: a later tick polls.
             Err(TryLockError::WouldBlock) => return false,
         };
-        let Opened::Open(device) = &*device else {
+        let Opened::Open { device, polls } = &*device else {
             return false;
         };
-        let _ = device.poll(wgpu::PollType::Poll);
+        if *polls {
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
         true
     }
 
@@ -1102,7 +1138,10 @@ fn run(
                 publish(
                     shown,
                     match &device {
-                        Some(device) => Opened::Open(device.device.clone()),
+                        Some(device) => Opened::Open {
+                            device: device.device.clone(),
+                            polls: device.main_polls,
+                        },
                         None => Opened::Failed,
                     },
                 );
@@ -1457,7 +1496,9 @@ fn render(
     if let Some(guard) = &device.vulkan_guard {
         guard.note_frame_succeeded();
     }
-    if !on_gpu_done.is_empty() {
+    // A device the main thread does not poll: this thread polls it until the
+    // frame is done, which frees what the frame used.
+    if !on_gpu_done.is_empty() || !device.main_polls {
         pending_gpu_done.fetch_add(1, Ordering::AcqRel);
         let pending = Arc::clone(pending_gpu_done);
         device.queue.on_submitted_work_done(move || {
@@ -1927,6 +1968,29 @@ mod tests {
         assert!(views.wants_frame(), "a frame may be on its way");
         drop(held);
         assert!(!views.wants_frame(), "nothing due once let go");
+    }
+
+    #[test]
+    fn opengl_es_reaches_android_windows_only_from_an_entry_of_its_own() {
+        assert_eq!(
+            reaches_windows(wgpu::Backend::Gl, false),
+            !cfg!(target_os = "android")
+        );
+        assert!(reaches_windows(wgpu::Backend::Gl, true));
+        assert!(reaches_windows(wgpu::Backend::Vulkan, false));
+    }
+
+    /// Android's OpenGL ES presents under the lock a poll takes, and may wait
+    /// for the main thread there.
+    #[test]
+    fn the_main_thread_does_not_poll_opengl_es_on_android() {
+        assert_eq!(
+            main_thread_polls(wgpu::Backend::Gl),
+            !cfg!(target_os = "android")
+        );
+        assert!(main_thread_polls(wgpu::Backend::Vulkan));
+        assert!(main_thread_polls(wgpu::Backend::Metal));
+        assert!(main_thread_polls(wgpu::Backend::Dx12));
     }
 
     /// Where a [`Faulty`] renderer panics.

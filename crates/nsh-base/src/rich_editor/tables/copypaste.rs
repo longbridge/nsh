@@ -333,7 +333,8 @@ fn isolate_horizontal(
                 let at = mapped(tr, map_from, map.position_at(top, rect.left, table) + start);
                 let _ = tr.insert(at, Fragment::from(vec![rest]));
             }
-            col += colspan(&cell);
+            // The cell may start left of `col`.
+            col = (rect.left + colspan(&cell)).max(col + 1);
         } else {
             col += 1;
         }
@@ -366,7 +367,8 @@ fn isolate_vertical(
             && let Some(cell) = table.node_at(pos)
         {
             found = true;
-            let cell_left = map.col_count(pos);
+            let rect = map.find_cell(pos);
+            let cell_left = rect.left;
             let at = mapped(tr, map_from, pos + start);
             let span = colspan(&cell);
             let right_part =
@@ -379,7 +381,8 @@ fn isolate_vertical(
             {
                 let _ = tr.insert(at + cell.node_size(), Fragment::from(vec![rest]));
             }
-            row += rowspan(&cell);
+            // The cell may start above `row`.
+            row = (rect.top + rowspan(&cell)).max(row + 1);
         } else {
             row += 1;
         }
@@ -589,6 +592,48 @@ mod tests {
         let state = state_with(d.clone(), selection, vec![]);
         let slice = copied(&d, "a", "a", &state);
         assert_eq!(pasted(&state, &slice), "a|b|c/a|a|a");
+    }
+
+    #[test]
+    fn a_paste_that_ends_inside_wide_cells_splits_each_of_them() {
+        // Two rows from `b` end on the line across `A` and `B`; the first
+        // column pasted into is the second of `A`.
+        let d = doc(vec![table(vec![
+            tr(vec![td("a"), td("b"), td("c")]),
+            tr(vec![tds("A", 2, 2), tds("B", 1, 2)]),
+            tr(vec![]),
+        ])]);
+        assert!(TableMap::get(&first_table(&d)).problems.is_empty());
+        let square = doc(vec![grid(&[&["1", "2"], &["3", "4"]])]);
+        let state = at(d.clone(), in_cell(&d, "b"));
+        let slice = copied(&square, "1", "4", &state);
+        let after = state
+            .apply(paste_in_table(&state, &slice).expect("pasted as cells"))
+            .unwrap();
+        let after = first_table(after.doc());
+        assert_eq!(shape(&after), "a|1|2/A|3|4/(2,1)|");
+        assert!(TableMap::get(&after).problems.is_empty());
+
+        // The same across columns: the first row pasted into is the second
+        // of `A`.
+        let d = doc(vec![table(vec![
+            tr(vec![td("a"), tds("A", 2, 2)]),
+            tr(vec![td("b")]),
+            tr(vec![td("c"), tds("B", 2, 1)]),
+        ])]);
+        assert!(TableMap::get(&first_table(&d)).problems.is_empty());
+        let state = at(d.clone(), in_cell(&d, "b"));
+        let slice = copied(&square, "1", "4", &state);
+        let after = state
+            .apply(paste_in_table(&state, &slice).expect("pasted as cells"))
+            .unwrap();
+        let after = first_table(after.doc());
+        assert!(
+            TableMap::get(&after).problems.is_empty(),
+            "{}",
+            shape(&after)
+        );
+        assert_eq!(after.child_count(), 3);
     }
 
     #[test]

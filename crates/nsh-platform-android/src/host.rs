@@ -131,8 +131,9 @@ pub(crate) struct Host {
     fps: Mutex<Option<crate::fps::Fps>>,
     #[cfg(feature = "dev")]
     pub(crate) dev: Mutex<Option<crate::dev::DevSession>>,
-    /// A test session's model of the app (`nsh test --target android`):
-    /// every batch and error goes to it.
+    /// The model of the app that test steps see: a test session's
+    /// (`nsh test --target android`) or a development session's
+    /// (`nsh test --attach`). Every batch and error goes to it.
     #[cfg(feature = "dev")]
     pub(crate) test_model: Mutex<Option<Arc<nsh_testing::agent::Model>>>,
 }
@@ -141,6 +142,12 @@ impl Host {
     /// The display's density: pixels per point.
     pub(crate) fn density(&self) -> f32 {
         self.density.get()
+    }
+
+    /// The display density as it changes during the test session.
+    #[cfg(feature = "dev")]
+    pub(crate) fn shared_density(&self) -> Density {
+        self.density.clone()
     }
 
     /// The channel with the apps this surface runs.
@@ -220,6 +227,24 @@ impl Host {
         Ok(())
     }
 
+    /// Stops the running app, if one runs, and returns the generation of
+    /// the next one's web views.
+    pub(crate) fn stop(&self) -> u64 {
+        *self.answers.lock().expect("answers") = None;
+        let (old, web_generation) = {
+            let mut engine = self.engine.lock().expect("engine");
+            let generation = self.web_generation.fetch_add(1, Ordering::Relaxed) + 1;
+            (engine.take(), generation)
+        };
+        if let Some(old) = old {
+            drop(old);
+            // No `Delete` follows for its views: its native components
+            // are told here (`NshComponent.destroy`).
+            self.app_stopped();
+        }
+        web_generation
+    }
+
     /// Runs `app`, replacing the running app.
     pub(crate) fn load(self: &Arc<Self>, app: impl Into<App>) {
         let mut app = app.into();
@@ -235,18 +260,7 @@ impl Host {
             return;
         }
         // Stop the old engine first: its batches must not reach the new app.
-        *self.answers.lock().expect("answers") = None;
-        let (old, web_generation) = {
-            let mut engine = self.engine.lock().expect("engine");
-            let generation = self.web_generation.fetch_add(1, Ordering::Relaxed) + 1;
-            (engine.take(), generation)
-        };
-        if let Some(old) = old {
-            drop(old);
-            // No `Delete` follows for its views: its native components
-            // are told here (`NshComponent.destroy`).
-            self.app_stopped();
-        }
+        let web_generation = self.stop();
         *self.animation_queue.lock().expect("queue") = VecDeque::new();
         self.keymap
             .lock()
@@ -305,7 +319,8 @@ impl Host {
         // A new core numbers its nodes afresh.
         *self.flattener.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let sink = Sink(self.clone(), web_generation);
-        // A test session's app: the test's storage, network and trace.
+        // A test session's app: the test's storage, network and trace (a
+        // development session's app keeps its own).
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.set_up_engine(&mut config);
@@ -382,6 +397,22 @@ impl Host {
             }
             None => false,
         }
+    }
+
+    /// Has the view launch the app in `dir` of the APK's assets again
+    /// (`NshView.relaunch`, UI thread).
+    #[cfg(feature = "js")]
+    fn relaunch(&self, dir: &str) {
+        with_env(|env| {
+            let dir = env.new_string(dir)?;
+            env.call_method(
+                self.view.as_obj(),
+                "relaunch",
+                "(Ljava/lang/String;)V",
+                &[(&dir).into()],
+            )
+            .map(drop)
+        });
     }
 
     /// Tells Java the running app stopped for another one.
@@ -735,8 +766,8 @@ pub(crate) unsafe fn host<'a>(handle: jlong) -> &'a Arc<Host> {
 
 /// Gives the WebSocket client's TLS verifier (rustls-platform-verifier,
 /// `CertificateVerifier.java`) the app's Context, once per process, so
-/// `wss://` trusts the system's roots (and those a user or administrator
-/// installed) rather than a compiled-in set (#914).
+/// `wss://` trusts the roots the app's network security config names (the
+/// system's by default) rather than a compiled-in set (#914).
 #[cfg(feature = "websocket")]
 fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
     static DONE: std::sync::Once = std::sync::Once::new();
@@ -1510,6 +1541,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     app: JString<'_>,
     updater: JString<'_>,
     extensions: JString<'_>,
+    dir: JString<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1552,13 +1584,26 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     // it downloaded instead, and its extensions beside either.
     #[cfg(feature = "js")]
     if bytecode != 0 && !updater.is_null() {
+        // The updates are the running app's until its engine stops: its
+        // trial ends with it, and its package's files may go.
+        host.stop();
         if let Some(run) = crate::package::downloaded(&mut env, host, &mut bundle, &updater) {
             bundle = run;
         }
         crate::package::extensions(&mut env, host, &mut bundle, &extensions);
+        // `restartToPackage`: the view reads the APK's bundle again and
+        // comes back here. The engine has this, and the host the engine.
+        if let Ok(dir) = env.get_string(&dir).map(String::from) {
+            let view = Arc::downgrade(host);
+            bundle = bundle.with_relaunch(move || {
+                if let Some(host) = view.upgrade() {
+                    host.relaunch(&dir);
+                }
+            });
+        }
     }
     #[cfg(not(feature = "js"))]
-    let _ = (updater, extensions);
+    let _ = (updater, extensions, dir);
     host.load(bundle);
 }
 
@@ -1642,7 +1687,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// density, screen reader (1), API level, idiom (0 phone, 1 pad, 3 TV),
 /// app state (0 resumed, 1 paused, 2 stopped), 24-hour time (1), the
 /// default network's kind (`NetworkState.java`: 0 unknown, 1 none, 2 Wi-Fi,
-/// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1).
+/// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1), UI
+/// scale, the size text of each of `NshView.CURVE_SIZES` is drawn at (0: the
+/// font scale times its size).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
 /// locale's, with Android 14's regional preferences as its extension;
 /// `short_date`: `DateFormat.getDateFormat`'s pattern, or empty; `accent`: the dynamic colors' primary in light and in dark (ARGB), null
@@ -1663,7 +1710,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 19];
+    let mut v = [0f32; 19 + 9];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1677,6 +1724,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     environment.keyboard_height = Points(v[4]);
     environment.keyboard_duration = v[5];
     environment.font_scale = v[6];
+    environment.font_curve = (v[19] > 0.0).then(|| std::array::from_fn(|i| Points(v[19 + i])));
     environment.rtl = v[7] != 0.0;
     environment.reduce_motion = v[8] != 0.0;
     environment.pixel_ratio = v[9];
@@ -1901,8 +1949,8 @@ fn pointer_type(kind: jint) -> nsh_core::PointerType {
 }
 
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
-/// `onMouseMove` or `onMouseLeave`, or the `onContextMenu` of its secondary
-/// button or of the keyboard.
+/// `onMouseMove` or `onMouseLeave`, the `onFileDragOver` of files dragged over
+/// it, or the `onContextMenu` of its secondary button or of the keyboard.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_mouse(
@@ -1927,6 +1975,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
                 | EventKind::MouseMove
                 | EventKind::MouseLeave
                 | EventKind::ContextMenu
+                | EventKind::FileDragOver
         )
     }) else {
         return;
@@ -2103,7 +2152,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_press(
             cmd: modifiers & 8 != 0,
             alt_graph: false,
         },
-        clicks: clicks.max(1) as u32,
+        clicks: clicks.max(0) as u32,
     };
     if let Some(control) = host.control() {
         control.dispatch_event(id as NodeId, kind, EventPayload::Press(event));
@@ -2370,6 +2419,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_fileDrop(
         EventPayload::FileDropAt {
             uris: list,
             page_position: point(px(x), px(y)),
+            modifiers: Default::default(),
         }
     } else {
         EventPayload::FileDrop(list)
@@ -3083,6 +3133,22 @@ extern "system" fn Java_com_longbridge_nsh_Native_perfWork(
             std::time::Duration::from_nanos(nanos.max(0) as u64),
             changed != 0,
         );
+    }
+}
+
+/// The UI thread started applying a batch `nanos` after the engine thread
+/// handed it over (`NshView.submit`), while the performance monitor runs.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfHop(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    nanos: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    if let Some(fps) = &mut *host.fps.lock().unwrap_or_else(|e| e.into_inner()) {
+        fps.hopped(std::time::Duration::from_nanos(nanos.max(0) as u64));
     }
 }
 

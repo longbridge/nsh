@@ -36,6 +36,7 @@ run(TOOLS / "aapt2", "link", "-I", android_jar, "--manifest", Path(__file__).wit
 with zipfile.ZipFile(OUT / "unsigned.apk", "a", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as apk:
     apk.write(OUT / "dex" / "classes.dex", "classes.dex")
     apk.write(OUT / "app" / "bundle.js", "assets/bundle.js")
+    apk.write(Path(__file__).resolve().parent.parent / "noisy-audio" / "tone.mp4", "assets/tone.mp4")
     for library in (RUNTIME / "lib").glob("*/libnsh.so"):
         apk.write(library, "lib/" + library.relative_to(RUNTIME / "lib").as_posix())
 key = OUT / "debug.jks"

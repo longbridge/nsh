@@ -478,7 +478,11 @@ impl<M: TextEngine> Core<M> {
         if node.frame != frame {
             let resized = node.frame.size != frame.size;
             let has_fractions = node.view_style.transform.has_fractions();
+            let moved = (node.frame.top(), node.frame.bottom()) != (frame.top(), frame.bottom());
             node.frame = frame;
+            if moved {
+                self.selected_texts_changed(key);
+            }
             if has_fractions && resized {
                 self.sync_reclaim_self(key);
             }

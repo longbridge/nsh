@@ -201,6 +201,13 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
         }
     }
 
+    fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
+        match self.scaled() {
+            Some(s) => self.inner.measure_advance(prepared) / s,
+            None => self.inner.measure_advance(prepared),
+        }
+    }
+
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
         match self.scaled() {
             Some(s) => self

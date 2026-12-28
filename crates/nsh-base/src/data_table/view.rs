@@ -38,7 +38,9 @@ use super::{
     DataTableAlign, DataTableCell, DataTableCellPosition, DataTableCellRange, DataTableHeaderCell,
     DataTablePart, DataTableProps, DataTableSortDirection,
     columns::Columns,
-    controller::{CustomCell, Dt, Geo, MOVE_SLOP, PressRegion, SORT_WIDTH, secondary_modifier},
+    controller::{
+        CustomCell, Dt, Geo, MOVE_SLOP, MoveDrag, PressRegion, SORT_WIDTH, secondary_modifier,
+    },
     selection::Selection,
 };
 use crate::{
@@ -957,7 +959,9 @@ fn region_width<E: Element>(el: E, dt: Dt, which: Region) -> E {
 /// rows would be read. The host reads a row group that takes no pointer as
 /// the content of the scroll view over it, and lets touch exploration
 /// through to its rows; the hit layer's box is then no element, a button
-/// without a name over all of them.
+/// without a name over all of them. The views the rows are placed from get a
+/// size for it: while a view in a cell sets `pointerEvents`, they are views
+/// of the platform's own, and services find nothing in one without an area.
 fn rows_read_in_scroll() -> bool {
     os() == Os::Android
 }
@@ -1123,12 +1127,14 @@ fn region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoElement {
                 // cell's frame would be sent again at each scroll frame.
                 view()
                     .absolute()
-                    // The rows in view start in their chunk: at its size, the
-                    // origin meets the region wherever the table is scrolled,
-                    // and is not sized again as rows come and go.
-                    .when(voice_over(), move |v| {
-                        origin_width(v, size_dt.clone(), which, w)
-                            .h(move || Length::from(px(ROW_CHUNK as f32 * height_dt.row_height())))
+                    // The rows in view start in their chunk and may end in the
+                    // next: at the size of both, the origin holds them wherever
+                    // the table is scrolled, and is not sized again as rows
+                    // come and go.
+                    .when(voice_over() || rows_read_in_scroll(), move |v| {
+                        origin_width(v, size_dt.clone(), which, w).h(move || {
+                            Length::from(px(2.0 * ROW_CHUNK as f32 * height_dt.row_height()))
+                        })
                     })
                     .top(move || {
                         let g = content_dt.geo();
@@ -2026,8 +2032,29 @@ fn header_row(
         ))
         .child(when(titles, move || {
             let titles_dt = titles_dt.clone();
+            let (dragged, st) = (titles_dt.column_drag, titles_dt.st.clone());
+            if which == Region::Scroll {
+                // Changing the group levels can remove the titles mid-drag.
+                cleanup(move || dragged.set(None));
+            }
             each(
-                list,
+                move || {
+                    let mut defs = list.get();
+                    // Keep the responder, not its whole column of cells,
+                    // when the scrolling window leaves the title behind.
+                    if which == Region::Scroll
+                        && let Some(drag) = dragged.get()
+                    {
+                        let st = st.borrow();
+                        if !st.columns.is_fixed(drag.from) {
+                            let def = st.columns.def(drag.from);
+                            if !defs.contains(&def) {
+                                defs.push(def);
+                            }
+                        }
+                    }
+                    defs
+                },
                 |def: &usize| *def,
                 move |def, _| {
                     let def = def.get_untracked();
@@ -2136,11 +2163,12 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
     };
     let dragging = {
         let dt = dt.clone();
-        computed(move || {
+        // Set as a drag starts and ends only, so it needs no memo.
+        move || {
             dt.column_drag
                 .get()
-                .is_some_and(|d| d.moving && dt.st.borrow().columns.display_of(def) == Some(d.from))
-        })
+                .is_some_and(|d| dt.st.borrow().columns.display_of(def) == Some(d.from))
+        }
     };
     let list = move || {
         let mut list = vec![DataTablePart::HeaderCell];
@@ -2150,7 +2178,7 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
         if selected.get() || range_selected.get() {
             list.push(DataTablePart::HeaderCellSelected);
         }
-        if dragging.get() {
+        if dragging() {
             list.push(DataTablePart::HeaderCellDragging);
         }
         list
@@ -2227,23 +2255,22 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
                 }
             }))
             .keep_touches(true)
-            .on_responder_grant(move |_: &ResponderEvent| {
+            .on_responder_grant(move |e: &ResponderEvent| {
                 down_moved.set(true);
-                let display = grant_dt.st.borrow().columns.display_of(def);
-                if let Some(display) = display {
-                    grant_dt.move_start(display);
-                }
+                let g = grant_dt.geo();
+                let st = grant_dt.st.borrow();
+                let Some(from) = st.columns.display_of(def) else {
+                    return;
+                };
+                let origin = px(column_x(&st.columns, &g, from)) + e.location.x;
+                grant_dt.move_x.set(origin);
+                grant_dt.column_drag.set(Some(MoveDrag { from, origin }));
             })
             .on_responder_move(move |e: &ResponderEvent| {
-                let g = move_dt.geo();
-                let at = {
-                    let st = move_dt.st.borrow();
-                    let display = st.columns.display_of(def).unwrap_or(0);
-                    column_x(&st.columns, &g, display)
-                };
-                // The pointer in the table: where the title starts and the
-                // pointer in it.
-                move_dt.move_to(at + e.location.x.0, e.gesture.delta.x.0);
+                // The title itself moves as the table scrolls.
+                if let Some(drag) = move_dt.column_drag.get_untracked() {
+                    move_dt.move_x.set(drag.origin + e.gesture.delta.x);
+                }
             })
             .on_responder_release(move |_: &ResponderEvent| up_dt.move_end(true))
             .on_responder_terminate(move |_: &ResponderEvent| end_dt.move_end(false)),
@@ -2494,10 +2521,11 @@ fn move_line(dt: Dt) -> impl IntoElement {
     let props = dt.props;
     let shown = {
         let dt = dt.clone();
-        move || dt.column_drag.get().is_some_and(|d| d.moving)
+        move || dt.column_drag.get().is_some()
     };
     when(shown, move || {
         let dt = dt.clone();
+        dt.watch_move();
         part(
             view()
                 .absolute()
@@ -2508,15 +2536,11 @@ fn move_line(dt: Dt) -> impl IntoElement {
                     let Some(drag) = dt.column_drag.get() else {
                         return Length::from(px(0.0));
                     };
-                    dt.layout_rev.get();
                     let g = dt.geo();
+                    let to = dt.move_target(&g, drag.from);
                     let st = dt.st.borrow();
                     // At the trailing edge of the target when moving right.
-                    let display = if drag.to > drag.from {
-                        drag.to + 1
-                    } else {
-                        drag.to
-                    };
+                    let display = if to > drag.from { to + 1 } else { to };
                     let display = display.min(st.columns.len());
                     let x = if display <= st.columns.fixed_len() || display > st.columns.end_start()
                     {

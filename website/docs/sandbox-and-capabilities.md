@@ -229,16 +229,35 @@ own path. An app without `capabilities` loads local files as before.
 
 Top-level navigations inside the web view are checked too, by the platform's navigation delegate, before they load.
 The page's own subresources (its scripts, images, XHRs) are the web content's business and are not checked.
+On Windows a refused page is never shown and `onError` reports it, but the other server may still get its request:
+WebView2 sends a navigation's `GET` while it asks the app. A form's `POST` is not sent.
+So `hosts` limits what a web view shows; it does not stop a page from sending data out.
 `about:blank` and inline HTML (`html`) need only web views to be granted at all: `"webview": { "hosts": [] }`
 allows them without allowing any remote page. A `baseUrl` gives inline HTML that URL's origin in the native
 web views, so the base URL needs the grant a page there would: its host in `hosts`.
 Pages of a URL scheme the app serves itself need no host either: a web view may show those of the scheme your app
 [opened in it](./web-view-and-video.md#pages-the-app-ships).
 
+[On the web](./web.md) a web view is an `<iframe>` and the browser makes this check: the page `nsh package` writes
+lists `hosts` in its Content-Security-Policy (`frame-src`). A link, a redirect or a script then opens no page of
+another host in the web view. The browser differs from the native web views in these ways:
+
+- The browser shows its own notice in place of the page it refused, and `onError` is not called.
+- Frames inside inline HTML (`html`) are checked too: list the host of a video or a map you embed there. Frames inside
+  a page of a listed host are not checked.
+- With `"runtimeOrigin": true` only the URL your app gives is checked, not where its page goes next: the published page
+  cannot name an origin that only the running app knows. The same holds under `nsh run` and `nsh test`, and for an app
+  that another page runs with [`createPlayer`](./web.md#embed-it-in-a-page).
+- Links to mail, phone and message apps (`mailto:`, `tel:`, `sms:`) open them. A link to another app's scheme is
+  refused as a page is.
+- A page the browser opens in a new tab (`target="_blank"`, `window.open`) is not checked.
+- `allowNavigation` has no effect.
+- The page of an IPv6 address (`[::1]`) is not shown, as a browser's policy cannot name one.
+
 A page may show and download a `blob:` URL it made (`URL.createObjectURL`, a `<a download>` link): a blob URL
 embeds the origin of the document that made it, so it is allowed when that origin is a host in `hosts`, and a
-blob of a host the page may not show — or an opaque one (`blob:null/…`) — is not. Every platform checks this
-the same way.
+blob of a host the page may not show — or an opaque one (`blob:null/…`) — is not. The native platforms check
+this the same way; on the web a page may show any `blob:` URL it made.
 
 A download from a host follows the same rule: a download whose response comes from a host not in `hosts` is not
 saved, and `onDownload` reports it `failed` with `code` `"ERR_ACCESS_DENIED"`. On iOS, macOS and Linux this holds
@@ -257,6 +276,10 @@ own way with `ios.infoPlist` / `macos.infoPlist`), the macOS `com.apple.security
 for when a page first needs them. On Android the microphone also needs `MODIFY_AUDIO_SETTINGS`, which the system grants
 without asking; `nsh package` writes it too, and an app that embeds NSH declares it in its own manifest beside
 `RECORD_AUDIO`. The development hosts (`nsh run`) carry the usage descriptions for any app. Pages need a secure context (`https:` or `localhost`) for `getUserMedia`.
+
+A frame inside the page (an `iframe` with `allow="camera; microphone"`) captures only when it is of the page's own origin or
+of one the web view may show: list a meeting service's host under `hosts` to embed its call. `allowOrigin` and
+`allowNavigation` count here as they do for pages.
 
 ```json
 { "capabilities": { "webview": { "hosts": ["phone.example.com"], "media": ["microphone"] } } }
@@ -277,7 +300,7 @@ without asking; `nsh package` writes it too, and an app that embeds NSH declares
 picks what reaches the app.
 
 It also grants the photo library to an app that turns on `nsh-extra`'s [`Photos`](./nshm.md#photos): reading the
-recent photos, their thumbnails and the photos themselves. What the user allows holds for the whole app, so this
+recent photos, their thumbnails and the photos themselves, and picking a video. What the user allows holds for the whole app, so this
 capability is what decides which code reaches them.
 
 ### `share`
@@ -343,7 +366,8 @@ Lets the app open URLs outside it ([`openUrl`](../modules/nsh.md#openurl), a `Te
 `links="open"`): `"openUrl": true` for every scheme, `"openUrl": { "schemes": ["https", "mailto"] }` for the schemes
 listed. A URL whose scheme is not granted rejects with `ERR_ACCESS_DENIED` (`permission` `"openUrl"`, `resource` the
 URL). URLs that would run code or reach the app's own data
-(`javascript:`, `data:`, `file:`, ...) are never opened, whatever the capability.
+(`javascript:`, `data:`, `file:`, ...) are never opened, whatever the capability. On Windows neither are the system's
+own schemes for folders, searches and help (`shell:`, `search-ms:`, ...).
 
 ### `windows`
 
