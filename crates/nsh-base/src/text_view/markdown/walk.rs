@@ -25,8 +25,9 @@ pub(super) struct Found {
     tables: bool,
     /// Bare URLs and e-mail addresses.
     urls: bool,
-    /// What lines start with, also behind the markers of quotes and list items:
-    /// a bit for each ASCII character, and that of `^` for a `[^` anywhere.
+    /// What lines start with, also behind the markers of quotes, list items and
+    /// footnotes: a bit for each ASCII character, and that of `^` for a `[^`
+    /// anywhere.
     starts: u128,
 }
 
@@ -85,6 +86,7 @@ pub(super) fn walk(text: &str, urls: bool, constructs: &Constructs) -> (Places, 
         },
         runs: Runs::default(),
         labels: Vec::new(),
+        linked: 0,
         resource: 0,
         tag: None,
         sure: skips,
@@ -103,12 +105,10 @@ pub(super) fn walk(text: &str, urls: bool, constructs: &Constructs) -> (Places, 
 }
 
 /// What an open label is of, if a destination comes behind its `]`.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum Label {
     Image,
     Link,
-    /// Neither: a link is in it, and no link is in another one.
-    Text,
 }
 
 struct Walk<'a> {
@@ -121,6 +121,9 @@ struct Walk<'a> {
     found: Found,
     runs: Runs,
     labels: Vec<Label>,
+    /// How many of them have a link in them. They are of none, as no link is in
+    /// another one.
+    linked: usize,
     /// Where the destination and the title end of what looks like a link where
     /// that is not `sure`.
     resource: usize,
@@ -193,17 +196,15 @@ impl Walk<'_> {
             self.found.starts |= 1 << b;
             // HTML: see `start_line`.
             self.found.tables |= b == b'<';
-            if line.starts_with(b"[^") {
-                // The text of a footnote may start with anything.
-                self.found = Found::ANYTHING;
-            }
-            let marker = if b == b'>' {
-                Some(1)
-            } else {
-                item_marker(line)
+            let marker = match b {
+                b'>' => Some(1),
+                b'[' => footnote_marker(line),
+                _ => item_marker(line),
             };
             let Some(marker) = marker else { break };
             line = &line[marker..];
+            // Code in a footnote: see `start_line` too.
+            self.found.tables |= b == b'[' && may_be_code(line);
             line = &line[blanks(line)..];
         }
     }
@@ -211,7 +212,7 @@ impl Walk<'_> {
     /// No paragraph and no table goes on here.
     fn start_block(&mut self) {
         self.runs = Runs::default();
-        self.labels.clear();
+        self.clear_labels();
         self.tag = None;
         self.sure = self.skips;
         self.ticks = false;
@@ -247,16 +248,15 @@ impl Walk<'_> {
                 self.labels.push(label);
                 self.runs.lose(self.text, &mut self.places);
             }
-            b']' => match self.labels.last() {
-                Some(&label) if label != Label::Text && bytes.get(next) == Some(&b'(') => {
-                    self.labels.pop();
+            b']' if bytes.get(next) == Some(&b'(') => {
+                if let Some(label) = self.pop_label() {
                     return self.resource(next + 1, label);
                 }
-                _ => self.end_label(),
-            },
+            }
+            b']' => self.end_label(),
             b'|' => {
                 if !self.labels.is_empty() && !escaped(bytes, at) && self.in_row(at) {
-                    self.labels.clear();
+                    self.clear_labels();
                 }
                 self.runs.lose(self.text, &mut self.places);
             }
@@ -271,9 +271,23 @@ impl Walk<'_> {
         next
     }
 
+    /// Takes the last open label away. Returns what it is of, if anything.
+    fn pop_label(&mut self) -> Option<Label> {
+        let label = self.labels.pop()?;
+        let around = self.labels.len();
+        let has_link = self.linked > around;
+        self.linked = self.linked.min(around);
+        (label == Label::Image || !has_link).then_some(label)
+    }
+
+    fn clear_labels(&mut self) {
+        self.labels.clear();
+        self.linked = 0;
+    }
+
     /// Takes a `]` without a destination behind it.
     fn end_label(&mut self) {
-        if self.labels.pop() == Some(Label::Link) {
+        if self.pop_label() == Some(Label::Link) {
             // It may be a link by its definition.
             self.sure &= self.labels.is_empty();
         }
@@ -326,11 +340,7 @@ impl Walk<'_> {
             return at;
         };
         if label == Label::Link {
-            for around in &mut self.labels {
-                if *around == Label::Link {
-                    *around = Label::Text;
-                }
-            }
+            self.linked = self.labels.len();
         }
         if self.sure {
             return at + len;
@@ -477,6 +487,24 @@ fn item_marker(line: &[u8]) -> Option<usize> {
     line.get(len).is_none_or(ends).then_some(len)
 }
 
+/// How long the marker of a footnote's text is that `line` starts with, if it
+/// does: `[^label]:`.
+fn footnote_marker(line: &[u8]) -> Option<usize> {
+    if !line.starts_with(b"[^") {
+        return None;
+    }
+    let mut at = 2;
+    loop {
+        match *line.get(at)? {
+            b']' => return (line.get(at + 1) == Some(&b':')).then_some(at + 2),
+            b'\\' if line.get(at + 1).is_some_and(u8::is_ascii_punctuation) => at += 1,
+            b if is_blank(b) || is_line_end(b) => return None,
+            _ => {}
+        }
+        at += 1;
+    }
+}
+
 /// Whether `line` may be indented code where no paragraph goes on, also in the
 /// quotes and the list items it starts.
 fn may_be_code(line: &[u8]) -> bool {
@@ -599,6 +627,9 @@ mod tests {
         check("见 WWW.a.dev", false, true, "");
         check("写给 a@b.dev", false, true, "");
         check("中 ![^1](/b)", false, false, "^");
+        check("中\n\n[^1]: 文\n\n    > 文", false, false, "[^>");
+        check("[^a\\]:b]: - # 中", false, false, "[^-#");
+        check("中\n[^1]: >     文", true, false, "[^>");
         // Not where the parser takes what they are in as a whole.
         check("见 `https://a.dev` 中", false, false, "");
         check("见 [文](https://a.dev)", false, false, "");
@@ -608,10 +639,7 @@ mod tests {
             false,
             "`",
         );
-        for text in ["no CJK text", "中\n\n[^1]: 文"] {
-            let found = walk(text, true, &constructs).1;
-            assert_eq!(found, Found::ANYTHING, "{text:?}");
-        }
+        assert_eq!(walk("no CJK", true, &constructs).1, Found::ANYTHING);
     }
 
     #[test]
