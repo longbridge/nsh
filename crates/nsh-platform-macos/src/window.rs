@@ -2364,6 +2364,19 @@ pub(crate) fn main_shown(surface: &Surface) {
 
 // --- Reports ------------------------------------------------------------------------------
 
+/// Each AppView in the same host window observes its state independently.
+/// Look up the current views: one can move or close during a key transfer.
+pub(crate) fn report_owner(owner: &NSWindow, settled: bool) {
+    for surface in crate::system::surfaces() {
+        if let Some(id) = id_of(&surface, owner) {
+            if settled {
+                with_target_watch(&surface, id, Watch::settle_resign);
+            }
+            report(&surface, id);
+        }
+    }
+}
+
 /// Reads window `id`'s state again and tells the app (the main window's
 /// goes into the environment).
 fn report(surface: &Surface, id: NodeId) {
@@ -2672,7 +2685,6 @@ pub(crate) fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>
 pub(crate) fn is_key(window: &NSWindow) -> bool {
     window.isKeyWindow()
         || crate::popup::panel_is_key(window)
-        || crate::popup::transferring_key(window)
         || (background_key().is_some_and(|k| &*k == window)
             && in_background(MainThreadMarker::from(window)))
 }

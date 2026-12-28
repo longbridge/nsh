@@ -62,6 +62,73 @@ use crate::surface::Surface;
 /// resize is reported.
 const SETTLE_MS: u64 = 150;
 
+// AppKit has one key window. Several AppViews can watch that same window,
+// so a pending handoff belongs to the native owner, not to any one surface.
+struct PendingResign {
+    id: u64,
+    owner: Weak<NSWindow>,
+}
+
+thread_local! {
+    static PENDING_RESIGN: RefCell<Option<PendingResign>> = const { RefCell::new(None) };
+    static NEXT_RESIGN_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+impl PendingResign {
+    /// Always called outside the borrow: a report may trigger another read.
+    fn settle(self, next: Option<&NSWindow>) {
+        if let Some(owner) = self.owner.load()
+            && Some(&*owner) != next
+        {
+            crate::window::report_owner(&owner, true);
+        }
+    }
+}
+
+/// A host observer or the panel's superclass can cause a nested state read
+/// before we hear the key notification. Detect the handoff on the first read
+/// that sees it, regardless of which notification prompted that read.
+fn focused(watch: &Watch, window: &NSWindow, visible: bool) -> bool {
+    let key = crate::window::is_key(window);
+    let was_key = watch.was_key.replace(key);
+    if key {
+        // Flush the old owner's loss before any report of the new gain.
+        if let Some(pending) = PENDING_RESIGN.take() {
+            pending.settle(Some(window));
+        }
+        return true;
+    }
+    if !visible {
+        return false;
+    }
+    if PENDING_RESIGN.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|p| p.owner.load().as_deref() == Some(window))
+    }) {
+        return true;
+    }
+    if !was_key || !crate::popup::has_open(window) {
+        return false;
+    }
+    let id = NEXT_RESIGN_ID.get() + 1;
+    NEXT_RESIGN_ID.set(id);
+    let pending = PendingResign {
+        id,
+        owner: Weak::from(window),
+    };
+    if let Some(previous) = PENDING_RESIGN.replace(Some(pending)) {
+        previous.settle(None);
+    }
+    // No other NSH window may take the keyboard (e.g. Command-Tab).
+    DispatchQueue::main().exec_async(move || {
+        let pending = PENDING_RESIGN.with_borrow_mut(|slot| slot.take_if(|p| p.id == id));
+        if let Some(pending) = pending {
+            pending.settle(None);
+        }
+    });
+    true
+}
+
 /// Which window of a surface a [`Watch`] observes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -77,6 +144,8 @@ pub(crate) enum Target {
 pub(crate) struct Watch {
     /// The window observed.
     window: RefCell<Option<Weak<NSWindow>>>,
+    /// The last physical key state, before holding a popup handoff open.
+    was_key: Cell<bool>,
     /// Its notifications' observers (tokens of the default center).
     observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     /// Its frame when last seen windowed (Cocoa coordinates).
@@ -105,6 +174,13 @@ impl Watch {
             unsafe { center.removeObserver(observer.as_ref()) };
         }
         self.window.replace(None);
+        self.was_key.set(false);
+    }
+
+    /// Another watch may have seen the loss first. Do not start a new
+    /// handoff for this watch when reporting the settled state.
+    pub(crate) fn settle_resign(&self) {
+        self.was_key.set(false);
     }
 
     /// The window observed, while there is one.
@@ -392,23 +468,10 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             if miniaturized {
                 crate::input::window_hidden(&surface, id);
             }
-            let window = with_watch(&surface, target, Watch::window).flatten();
-            if let Some(window) = &window {
-                crate::text_input::window_key_changed(window);
+            if let Some(window) = with_watch(&surface, target, Watch::window).flatten() {
+                crate::text_input::window_key_changed(&window);
             }
-            if resigned_key && window.as_deref().is_some_and(crate::popup::has_open) {
-                // AppKit posts `NSWindowDidResignKeyNotification` on the owner
-                // before marking one of its overlay panels key; wait one turn
-                // so `window::is_key` reads the settled key window.
-                let key = surface.key();
-                DispatchQueue::main().exec_async(move || {
-                    if let Some(surface) = Surface::with_key(key) {
-                        report(&surface, target);
-                    }
-                });
-            } else {
-                report(&surface, target);
-            }
+            report(&surface, target);
             // Shown, hidden, minimized, covered, on another screen or the
             // key one: the display link follows a window that shows.
             surface.follow_windows();
@@ -609,7 +672,7 @@ fn apply_held(key: u64, target: Target) {
 }
 
 /// `target`'s window changed: its state is read and reported.
-pub(crate) fn report(surface: &Surface, target: Target) {
+fn report(surface: &Surface, target: Target) {
     match target {
         Target::Main => changed(surface),
         Target::Own(id) => crate::window::state_changed(surface, id),
@@ -675,7 +738,7 @@ pub(crate) fn read_window(watch: &Watch, window: &NSWindow) -> WindowState {
     let mut state = WindowState::new(bounds, placement);
     state.minimized = minimized;
     state.visible = !hidden && !minimized;
-    state.focused = crate::window::is_key(window);
+    state.focused = focused(watch, window, state.visible);
     state.content_bounds = to_bounds(window.contentRectForFrameRect(frame), primary);
     state.display = window
         .screen()
