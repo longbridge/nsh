@@ -47,6 +47,7 @@ impl<M: TextEngine> Core<M> {
     /// Once `stop` is set, the core typesets no more texts, so that a commit
     /// under way ends sooner. What it lays out from then on is not to be
     /// shown.
+    #[doc(hidden)]
     pub fn set_stop_flag(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.text_engine.set_stop_flag(stop);
     }

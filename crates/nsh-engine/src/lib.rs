@@ -3515,10 +3515,6 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
                     }
                 }
             }
-            // The shutdown message is behind what is queued.
-            if driver.state.stopping() {
-                return true;
-            }
             driver.turn();
             driver.state.record_perf(started);
             driver.read_perf_stats();
@@ -5577,7 +5573,8 @@ fn register_asset_font<M: TextEngine>(
 struct State<M: TextEngine> {
     core: Core<M>,
     /// Set by the dropping [`Engine`], whose thread waits for this one: the
-    /// turn under way ends as soon as it can and shows nothing.
+    /// texts left are not typeset and nothing more is shown. The app's
+    /// handlers and calls into Rust still run.
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// Fonts registered for the app that waited for the WOFF decoder and
     /// then failed, to report ([`State::report_late_fonts`]).
@@ -6525,7 +6522,7 @@ impl<M: TextEngine> State<M> {
         // and what waits from earlier turns comes once a display frame: the
         // turns between two frames (timers, the main thread's messages)
         // commit only what they change.
-        let frame = std::mem::take(&mut self.frame_turn) || startup;
+        let mut frame = (std::mem::take(&mut self.frame_turn) || startup) && !self.stopping();
         if startup {
             self.core.begin_startup_mount_turn();
         } else {
@@ -6592,11 +6589,6 @@ impl<M: TextEngine> State<M> {
             let mut runs = self.op_runs.drain(..).peekable();
             let mut run_end = 0;
             while let Some(op) = ops.next() {
-                if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    self.core
-                        .discard_ops(std::iter::once(op).chain(ops.by_ref()));
-                    break;
-                }
                 self.nodes_changed_since_gc |= changes_nodes(&op);
                 // How many ops after this one belong to its run of props.
                 let at = total - ops.len() - 1;
@@ -6683,31 +6675,40 @@ impl<M: TextEngine> State<M> {
             if reapplied {
                 apply_environment(script, self, self.environment);
             }
-            // Only a display frame binds overscan (the loop above), so a
-            // turn between frames does not go round for it.
-            let more_paced =
-                frame && script.is_some() && paced.left() && self.core.has_paced_list_binds();
             // What waited for the app's answer to the events just taken runs
             // in the next round, once JS has handled them, and shows in this
             // batch.
             let answers = self.core.has_due_answers();
             if self.stopping() {
-                // The sizes in them are not the texts' own.
+                // The rounds go on for the app, which may be saving: a
+                // call's reply leads to its next one. It makes no more rows,
+                // and does not hear what follows from texts without their
+                // sizes.
+                self.binds.clear();
+                frame = false;
                 self.events.retain(|event| {
                     !matches!(
                         event,
-                        JsEvent::LayoutListener { .. }
+                        JsEvent::Rows(_)
+                            | JsEvent::LayoutListener { .. }
                             | JsEvent::Event(
                                 _,
                                 EventKind::Layout
                                     | EventKind::TextLayout
-                                    | EventKind::ContentSizeChange,
+                                    | EventKind::ContentSizeChange
+                                    | EventKind::LoadMore
+                                    | EventKind::LoadMoreAtStart
+                                    | EventKind::ViewableItemsChange
+                                    | EventKind::Prefetch,
                                 _,
                             )
                     )
                 });
-                break;
             }
+            // Only a display frame binds overscan (the loop above), so a
+            // turn between frames does not go round for it.
+            let more_paced =
+                frame && script.is_some() && paced.left() && self.core.has_paced_list_binds();
             if self.binds.is_empty()
                 && self.events.is_empty()
                 && !posted
