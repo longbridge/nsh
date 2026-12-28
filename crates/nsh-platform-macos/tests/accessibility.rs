@@ -7,6 +7,9 @@
 #[path = "accessibility/actions.rs"]
 mod actions;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/behind_dialog.rs"]
+mod behind_dialog;
+#[cfg(target_os = "macos")]
 #[path = "support/display.rs"]
 mod display;
 #[cfg(target_os = "macos")]
@@ -49,6 +52,7 @@ fn main() {
     table::run();
     input_confirm::run();
     actions::run();
+    behind_dialog::run();
     leaf_frames::run();
     overlap::run();
     ruled_rows::run();
