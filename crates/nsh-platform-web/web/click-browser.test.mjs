@@ -31,9 +31,10 @@ const result = (html) => withPage(html, (url, profile) => {
   return dom.match(/data-result="([^"]*)"/)?.[1];
 });
 
-/** Loads `html` in Chrome and clicks the mouse where its `data-click` ("x,y") says, until it has a `data-result`. */
+/** Loads `html` in Chrome, clicks the mouse where its `data-click` ("x,y") says and presses Enter when it has a
+ * `data-enter`, until it has a `data-result`. */
 const clicked = (html) => withPage(html, async (url, profile) => {
-  const proc = spawn(chromium, [...flags, '--window-size=800,600', '--remote-debugging-pipe', '--user-data-dir=' + profile, url],
+  const proc = spawn(chromium, [...flags, '--window-size=800,600', '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'],
     { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   const pending = new Map();
   let nextId = 1, buf = Buffer.alloc(0);
@@ -54,23 +55,25 @@ const clicked = (html) => withPage(html, async (url, profile) => {
     proc.stdio[3].write(JSON.stringify({ id: nextId++, method, params, sessionId }) + '\0');
   });
   try {
-    let page, last;
-    // A browser not in the disk cache takes over 10 s to start on CI.
-    for (const end = Date.now() + 60000; !page && Date.now() < end; await new Promise((r) => setTimeout(r, 20))) {
-      page = (await send('Target.getTargets')).targetInfos.find((t) => t.type === 'page' && t.url.startsWith('file:'));
-    }
-    if (!page) throw Error('chrome opened no page');
-    const { sessionId } = await send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
+    let last;
+    // Of its own rather than the first window's: on macOS that one never has the focus.
+    const { targetId } = await send('Target.createTarget', { url });
+    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
     // A busy machine takes seconds to give a click to the frame of another origin.
     for (const end = Date.now() + 60000; Date.now() < end; await new Promise((r) => setTimeout(r, 20))) {
-      const expression = `(() => { const { result = '', click = '', state = '' } = document.body?.dataset ?? {};
-        delete document.body?.dataset.click; return [result, click, state]; })()`;
-      const [result, click, state] = (await send('Runtime.evaluate', { expression, returnByValue: true }, sessionId)).result.value;
+      const expression = `(() => { const { result = '', click = '', state = '', enter } = document.body?.dataset ?? {};
+        delete document.body?.dataset.click; delete document.body?.dataset.enter;
+        return [result, click, state, enter !== undefined]; })()`;
+      const [result, click, state, enter] = (await send('Runtime.evaluate', { expression, returnByValue: true }, sessionId)).result.value;
       if (result) return result;
       last = state;
       const [x, y] = click.split(',').map(Number);
       for (const type of click ? ['mousePressed', 'mouseReleased'] : []) {
         await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 }, sessionId);
+      }
+      for (const type of enter ? ['keyDown', 'keyUp'] : []) {
+        await send('Input.dispatchKeyEvent',
+          { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: type === 'keyDown' ? '\r' : undefined }, sessionId);
       }
     }
     return 'no result: ' + last;
@@ -179,7 +182,8 @@ for (const dialogs of ['container', 'viewport']) {
     delete dataset.click;
   };
   await click('the page has the whole screen', () => '150,100', () => document.fullscreenElement?.tagName === 'IFRAME');
-  p.dialog(7, 'Title', 'Message', ['Cancel', 'OK'], ['cancel', 'default'], true, false);
+  // Not cancelable: a click of the ones above may still come, and lands beside it.
+  p.dialog(7, 'Title', 'Message', ['Cancel', 'OK'], ['cancel', 'default'], false, false);
   const ok = [...p.root.querySelectorAll('[role="alertdialog"] button')].at(-1);
   const middle = () => { const box = ok.getBoundingClientRect(); return [box.x + box.width / 2, box.y + box.height / 2]; };
   await until('the alert is over the page', () => document.elementFromPoint(...middle()) === ok);
@@ -189,3 +193,55 @@ for (const dialogs of ['container', 'viewport']) {
 </script>`), '1');
   });
 }
+
+test('Enter answers an alert over the host of a sandboxed iframe, and the field under it has the focus again', { skip: !chromium }, async () => {
+  assert.equal(await clicked((module) => {
+    const app = `<!doctype html><style>body { margin:0; } #app { width:300px; height:200px; }</style>
+<div id="app"></div>
+<script type="module">
+  import { Player } from '${module}';
+  const pause = () => new Promise((r) => setTimeout(r, 200));
+  const until = async (state, ready) => {
+    parent.postMessage({ state }, '*');
+    while (!ready()) await new Promise((r) => setTimeout(r, 20));
+  };
+  const p = new Player(document.querySelector('#app'), { history: false, dialogs: 'viewport' });
+  p.size = [300, 200];
+  p.wasm = new Proxy({}, { get: () => () => -1 });
+  p.call = (f) => f(p.wasm);
+  const heard = [];
+  p.event = (id, kind, value) => { if (kind === 'onDialog') heard.push(value.index); };
+  p.installInput();
+  Object.assign(p.root, { _id: 1, _kind: 'root', _events: new Set(), _animation: {} });
+  p.views.set(1, p.root);
+  p.apply([['c', 2, 'input'], ['in', 2, { multiline: false, editable: true }, null], ['i', 1, 2, null], ['f', 2, 0, 0, 200, 30]]);
+  const field = p.view(2)._field;
+  let tries = 0;
+  await until('the field has the focus', () => {
+    if (document.activeElement === field) return true;
+    if (tries++ % 25 === 0) parent.postMessage({ click: '100,15' }, '*');
+  });
+  // Not cancelable: a click of the ones above may still come.
+  p.dialog(7, 'Title', 'Message', ['Cancel', 'OK'], ['cancel', 'default'], false, false);
+  await until('the host lifts the frame', () => p.frameScale);
+  // What the host does to the focus arrives after its answer.
+  await pause();
+  let pressed = false;
+  addEventListener('keydown', () => { pressed = true; }, true);
+  parent.postMessage({ enter: true }, '*');
+  await until('Enter reaches the app', () => pressed);
+  await pause();
+  parent.postMessage({ result: heard.join() + (document.activeElement === field ? ', field' : ', ' + document.activeElement.tagName) }, '*');
+</script>`;
+    return `<!doctype html><body style="margin:0"><iframe sandbox="allow-scripts" style="width:300px;height:200px;border:0"></iframe>
+<script type="module">
+  import { hostPlayerFrame } from '${module}';
+  const frame = document.querySelector('iframe');
+  hostPlayerFrame(frame);
+  addEventListener('message', (e) => {
+    if (e.source === frame.contentWindow && !e.data.type) Object.assign(document.body.dataset, e.data);
+  });
+  frame.srcdoc = ${JSON.stringify(app).replaceAll('</script', '<\\/script')};
+</script>`;
+  }), '1, field');
+});

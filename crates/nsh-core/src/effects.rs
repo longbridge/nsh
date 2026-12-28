@@ -935,27 +935,34 @@ fn repeat_stops(stops: &[(Color, Percentage)], reach: f32) -> Option<Vec<(Color,
 }
 
 /// `stops` (ascending positions) cut to `0..=reach`: those inside as they
-/// are, and at each end the color there, between the stops around it (at
-/// a hard edge, two stops at one position, the later one's).
+/// are, and at each end the color there, between the stops around it. At a
+/// hard edge (two stops at one position) that is the color on the inside: the
+/// later one's at the start, the earlier one's at the end.
 pub(crate) fn cut_stops(
     stops: &[(Color, Percentage)],
     reach: Percentage,
 ) -> Vec<(Color, Percentage)> {
-    let color_at = |t: f32| {
-        let Some(i) = stops.iter().rposition(|s| s.1.0 <= t) else {
-            return stops.first().map_or(Color::TRANSPARENT, |s| s.0);
-        };
-        match stops.get(i + 1) {
-            Some(&(c, p)) if p.0 > stops[i].1.0 => {
-                mix(stops[i].0, c, (t - stops[i].1.0) / (p.0 - stops[i].1.0))
+    // Repeated stops round to a hair beside where they are: the next period
+    // that starts at the end is not to show there.
+    let hair = reach.0 * 1e-6;
+    let start = stops.partition_point(|s| s.1.0 <= hair);
+    let end = stops.partition_point(|s| s.1.0 < reach.0 - hair);
+    // The color at `t`, between the last stop before `next` and that one.
+    let color_at = |t: f32, next: usize| {
+        let before = next.checked_sub(1).map(|i| stops[i]);
+        match (before, stops.get(next)) {
+            (Some((a, from)), Some(&(b, to))) => {
+                let part = (t - from.0) / (to.0 - from.0);
+                mix(a, b, part.clamp(0.0, 1.0))
             }
-            _ => stops[i].0,
+            (Some((color, _)), None) | (None, Some(&(color, _))) => color,
+            (None, None) => Color::TRANSPARENT,
         }
     };
-    let mut out = Vec::with_capacity(stops.len() + 2);
-    out.push((color_at(0.0), Percentage(0.0)));
-    out.extend(stops.iter().copied().filter(|s| s.1.0 > 0.0 && s.1 < reach));
-    out.push((color_at(reach.0), reach));
+    let mut out = Vec::with_capacity(end - start + 2);
+    out.push((color_at(0.0, start), Percentage(0.0)));
+    out.extend_from_slice(&stops[start..end]);
+    out.push((color_at(reach.0, end), reach));
     out
 }
 
@@ -2260,6 +2267,33 @@ mod tests {
                 .any(|s| s.0 == blue && (s.1.0 - p).abs() < 1e-4)
         };
         assert!(blue_at(0.05) && blue_at(0.95), "{stops:?}");
+    }
+
+    /// A line that ends with a period ends with that one's last color: the
+    /// next period, whose first color is at the same place or rounds to a hair
+    /// before it, does not show.
+    #[test]
+    fn repeating_stops_end_with_the_period_the_line_ends_with() {
+        let (red, clear) = (Color(0xff00_00ff), Color::TRANSPARENT);
+        let stop = |color, at: f32| ColorStop {
+            color,
+            position: Some(DefiniteLength::from(px(at))),
+        };
+        let lines = Gradient {
+            stops: vec![
+                stop(red, 0.0),
+                stop(red, 1.0),
+                stop(clear, 1.0),
+                stop(clear, 24.0),
+            ],
+            ..bands(&[], true)
+        };
+        for periods in 1..100 {
+            let box_size = size(px(periods as f32 * 24.0), px(10.0));
+            let stops = lines.unrolled_stops(box_size, percentage(1.0));
+            let colors: Vec<_> = stops.iter().map(|s| s.0).collect();
+            assert_eq!(colors, [red, red, clear, clear].repeat(periods));
+        }
     }
 
     /// A hatch's copies stay in order over any box: a copy's first stop,

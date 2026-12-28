@@ -4053,6 +4053,10 @@ impl Mounter {
             return;
         }
         s.tracked = states;
+        // The core forgets the states it no longer tracks, and no hover
+        // recognizer tells the end of one: left set, the next enter would be
+        // no change and the next press would report it.
+        s.states &= nsh_core::input::reported_states(states);
         let events = s.events;
         self.set_events(id, events);
     }
