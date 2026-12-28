@@ -955,6 +955,6 @@ pub fn settings_list(settings: Rc<Vec<Setting>>, on_select: impl Fn(&Setting) + 
 ## 相关内容
 
 - [`List` 元素](../elements/list.md)：参考。
-- [滚动](./scrolling.md)：列表与滚动视图共用的滚动属性。
+- [滚动](./scrolling.md)：列表与滚动视图共用的滚动属性，以及[侧滑露出按钮的行](./scrolling.md#侧滑露出按钮的行)。
 - [响应式](./reactivity.md)：为什么行要在绑定中读取位置。
 - [性能](./performance.md)：测量列表。

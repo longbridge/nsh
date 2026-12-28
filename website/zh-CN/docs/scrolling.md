@@ -253,6 +253,107 @@ scroll()
 
 列表接受同样的吸附属性，长轮播用它更合适。
 
+### 侧滑露出按钮的行
+
+侧滑露出按钮的行，就是一个有两个停靠点的横向滚动视图：一个是合上，一个是滑开到按钮全部露出。带吸附的滚动视图不和外面的视图分享触控板的斜向滑动，所以滚动列表时行不会动，滑开一行时列表也不会动。
+
+```tsx tabs
+import { computed, effect, List, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+
+type Message = { id: number; title: string };
+
+const messages = signal<Message[]>(Array.from({ length: 100 }, (_, i) => ({ id: i, title: `Message ${i + 1}` })));
+const remove = (id: number) => messages.update((all) => all.filter((message) => message.id !== id));
+const width = signal(0);
+
+function Row(props: { message: Message }) {
+  let row!: ScrollRef;
+  const id = computed(() => props.message.id);
+  // 列表会把这一行给另一条消息用，那条消息从合上开始。
+  effect(() => {
+    id();
+    row.scrollTo({ x: 0, animated: false });
+  });
+  return (
+    <Scroll ref={row} horizontal snapToOffsets={[0, 80]} disableIntervalMomentum scrollbar={false}>
+      <View style={{ flexDirection: "row", height: 56 }}>
+        <View style={{ width: width(), justifyContent: "center", paddingHorizontal: 16 }}>
+          <Text>{props.message.title}</Text>
+        </View>
+        <View
+          onPress={() => remove(id())}
+          style={{ width: 80, alignItems: "center", justifyContent: "center", backgroundColor: "#cf222e" }}
+        >
+          <Text style={{ color: "#ffffff" }}>Delete</Text>
+        </View>
+      </View>
+    </Scroll>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <List
+      each={messages()}
+      estimatedItemSize={56}
+      style={{ flex: 1, backgroundColor: "#ffffff" }}
+      onLayout={({ bounds }) => width.set(bounds.size.width)}
+    >
+      {(message) => <Row message={message()} />}
+    </List>
+  </Window>
+));
+```
+
+```rust tabs
+#[derive(Clone, PartialEq)]
+struct Message {
+    id: u32,
+    title: String,
+}
+
+fn inbox(messages: Signal<Vec<Message>>) -> impl IntoElement {
+    let width = signal(Points::ZERO);
+    list(move || messages.with(Vec::len), move |at| {
+        let message = computed(move || messages.with(|all| all[at.index()].clone()));
+        let id = computed(move || message.with(|m| m.id));
+        let title = view()
+            .w(move || width.get())
+            .justify_center()
+            .px_4()
+            .child(text(move || message.with(|m| m.title.clone())));
+        let delete = view()
+            .on_press(move || messages.update(|all| all.retain(|m| m.id != id.get_untracked())))
+            .w(px(80.0))
+            .items_center()
+            .justify_center()
+            .bg(rgb(0xcf222e))
+            .child(text("Delete").text_color(white()));
+        let row = element_ref();
+        let swipe = scroll()
+            .element_ref(&row)
+            .horizontal()
+            .snap_offsets(vec![px(0.0), px(80.0)])
+            .disable_interval_momentum(true)
+            .scrollbar(false)
+            .child(view().flex_row().h(px(56.0)).child(title).child(delete));
+        // 列表会把这一行给另一条消息用，那条消息从合上开始。
+        effect(move || {
+            id.get();
+            row.scroll_to(point(px(0.0), px(0.0)), false);
+        });
+        swipe
+    })
+    .estimated_item_size(px(56.0))
+    .flex_1()
+    .bg(white())
+    .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
+}
+```
+
+列表会[复用行](./lists.md#复用是如何工作的)，复用后的行还停在原来的偏移处，所以示例在换成另一条消息时把行合上。偏移从左边算起：在从右到左的布局里，80 是合上，0 是滑开。
+
 ## 滚动事件
 
 | 属性 | Rust | 参数 | 触发时机 |
