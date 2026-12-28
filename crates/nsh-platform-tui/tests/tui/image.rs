@@ -186,6 +186,101 @@ fn kitty_placeholders_place_the_transmitted_picture_and_delete_it_when_gone() {
     assert!(drawn.contains("\x1b_Ga=d,d=I,i=1,q=2\x1b\\"), "{drawn:?}");
 }
 
+/// One pixel, green.
+const GREEN: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'%3E%3Crect width='1' height='1' fill='%230f0'/%3E%3C/svg%3E";
+
+/// A picture alone on the screen, showing `sources` one after another.
+fn shows_each(sources: &'static [&'static str]) -> impl IntoElement {
+    let source = signal(sources[0]);
+    for (n, next) in sources.iter().copied().enumerate().skip(1) {
+        set_timeout(
+            std::time::Duration::from_millis(150 * n as u64),
+            move || source.set(next),
+        );
+    }
+    image(move || source.get())
+        .object_fit(ResizeMode::Stretch)
+        .w(px(80.0))
+        .h(px(16.0))
+}
+
+#[component]
+fn Changing() -> impl IntoElement {
+    shows_each(&[PNG, GREEN, PNG])
+}
+
+#[component]
+fn Failing() -> impl IntoElement {
+    shows_each(&[PNG, "data:image/png;base64,AAAA"])
+}
+
+/// Draws `root` until `done` holds for the kitty commands written so far:
+/// what a Cell of its picture showed in each frame since the first of them,
+/// and the commands.
+fn play(root: Root, done: impl Fn(&str) -> bool) -> (Vec<String>, String) {
+    let (mut view, rx) = kitty();
+    let backend = view.measure_backend(TestBackend::new(12, 4));
+    let mut terminal = Terminal::new(backend).unwrap();
+    view.load(App::Rust(root)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (mut frames, mut commands) = (Vec::new(), String::new());
+    loop {
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        // The commands go ahead of a Cell's own symbol: take them off, as
+        // the terminal does.
+        let buffer = terminal.backend().inner().buffer().clone();
+        let mut plain = Vec::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                if let Some((sent, symbol)) = cell.symbol().rsplit_once("\x1b\\") {
+                    commands.push_str(sent);
+                    commands.push_str("\x1b\\");
+                    let mut cell = cell.clone();
+                    cell.set_symbol(symbol);
+                    plain.push((x, y, cell));
+                }
+            }
+        }
+        let backend = terminal.backend_mut().inner_mut();
+        ratatui_core::backend::Backend::draw(backend, plain.iter().map(|(x, y, c)| (*x, *y, c)))
+            .unwrap();
+        let symbol = backend.buffer()[(1, 0)].symbol().to_owned();
+        if !commands.is_empty() {
+            frames.push(symbol);
+        }
+        if done(&commands) {
+            return (frames, commands);
+        }
+        assert!(rx.recv_deadline(deadline).is_ok(), "{commands:?}");
+    }
+}
+
+#[test]
+fn a_kitty_picture_that_changes_is_replaced_in_place() {
+    let sent = |commands: &str| commands.matches("a=T,U=1").count();
+    let (frames, commands) = play(Root::new::<Changing>(|| ()), |c| sent(c) == 3);
+    // Three pictures under one id, none deleted, though no other Cell of the
+    // screen changed with them.
+    assert_eq!(commands.matches(",i=1,").count(), 3, "{commands:?}");
+    assert!(!commands.contains("a=d"), "{commands:?}");
+    // The Cells are the placeholders in every frame: never blank, and never
+    // half blocks between two pictures.
+    assert!(
+        frames.iter().all(|s| s == "\u{10EEEE}\u{305}\u{30D}"),
+        "{frames:?}"
+    );
+}
+
+#[test]
+fn a_kitty_picture_goes_when_the_next_source_fails() {
+    let deleted = |commands: &str| commands.contains("a=d,d=I,i=1,");
+    let (frames, _) = play(Root::new::<Failing>(|| ()), deleted);
+    assert_eq!(frames.last().unwrap(), " ");
+}
+
 #[component]
 fn Missing() -> impl IntoElement {
     let error = signal(String::new());

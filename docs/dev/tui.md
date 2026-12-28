@@ -534,9 +534,13 @@ depends on `TerminalCapabilities::graphics`:
   row and column as kitty's combining marks (`DIACRITICS`) and the 24-bit image id as its foreground, so clipping,
   scrolling, overlays and ratatui's diff work on plain Cells; a final pass (`Loader::finish`) restores the id color
   and clears attributes a later pass (a band, reverse video) set on a placeholder still showing. The commands go to
-  `perf::Output::graphics`, which `MeasuredBackend` writes ahead of the next frame's first Cell, as it wraps links. A
-  placement whose key (picture, Cells, mode, position, tint, Cell pixels) changes, or whose view goes, queues
-  `a=d,d=I` for its id.
+  `perf::Output::graphics`, which `MeasuredBackend` writes ahead of the next frame's first Cell, as it wraps links; a
+  frame that changes no Cell draws one placeholder again to carry them. A placement whose picture, mode, position or
+  tint changes, a new source's included, stays on screen until the new picture is encoded, which goes out under the
+  same id: the terminal replaces it in place and the box's Cells do not change, so a picture that changes many times a
+  second never shows half blocks. One picture is encoded at a time for a view, the newest next. A placement whose
+  Cells or Cell pixels change gets a new id once the new one is encoded; then, or when its view goes, its source is
+  removed or a new source fails, `a=d,d=I` is queued for its id.
 
 A control whose content is a picture shows its label until the picture has loaded, or where the terminal cannot
 draw it (`blank_picture`): the picture's box, which the layout kept, is blank meanwhile.

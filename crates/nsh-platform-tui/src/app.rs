@@ -2084,7 +2084,7 @@ impl AppView {
         // Everything is drawn: no wide character is left cut by what was
         // drawn over its second half (a menu's line, an overlay's frame).
         crate::render::keep_wide_glyphs_whole(buffer, drawn);
-        self.tree.images.finish(buffer);
+        *self.output.carrier.borrow_mut() = self.tree.images.finish(buffer);
         self.report_images();
         let painted = if self.options.capabilities.hyperlinks {
             &self.tree.links

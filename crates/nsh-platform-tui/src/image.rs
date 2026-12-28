@@ -16,8 +16,11 @@
 //!   terminal draws the image part in each such Cell, so clipping,
 //!   scrolling, overlays and ratatui's diff all work on ordinary Cells.
 //!   Transmissions go out ahead of the frame's first Cell
-//!   ([`crate::MeasuredBackend`]); a placement no longer drawn by its view
-//!   is deleted with the image's data.
+//!   ([`crate::MeasuredBackend`]). A view whose picture changes keeps the
+//!   one on screen until the next is encoded, then sends it under the same
+//!   id: the terminal replaces it in place and the Cells stay as they are.
+//!   A placement no longer drawn by its view is deleted with the image's
+//!   data.
 //!
 //! An image decodes once at the size its box needs (the first frame of an
 //! animation: the terminal runs with reduced motion), and loads again when
@@ -27,7 +30,10 @@
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use base64::Engine as _;
@@ -41,7 +47,11 @@ use nsh_core::{
         loader::{Context, Priority, Ticket},
     },
 };
-use ratatui_core::{buffer::Buffer, layout::Rect, style::Color};
+use ratatui_core::{
+    buffer::{Buffer, Cell},
+    layout::Rect,
+    style::Color,
+};
 
 use crate::{
     ColorDepth, Graphics,
@@ -52,6 +62,10 @@ use crate::{
 
 /// A decoded picture: straight (not premultiplied) RGBA pixels.
 pub(crate) struct Pixels {
+    /// Its number, which no other picture of the process has: a placement
+    /// outlives the picture it was made from, whose address the next one
+    /// may take.
+    id: u64,
     width: u32,
     height: u32,
     rgba: Vec<u8>,
@@ -63,7 +77,9 @@ pub(crate) struct Picture(Arc<Pixels>);
 
 impl Picture {
     fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(Arc::new(Pixels {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             width,
             height,
             rgba,
@@ -71,8 +87,8 @@ impl Picture {
     }
 
     /// Its identity, for the caches of what was drawn from it.
-    fn key(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
+    fn key(&self) -> u64 {
+        self.0.id
     }
 }
 
@@ -294,16 +310,17 @@ impl Loader {
         self.events.clear();
     }
 
-    /// Whether `image` shows a picture: it loaded, and the terminal draws
-    /// pictures. Until then a control holding it shows its label.
     /// Whether `image` has a picture this terminal has no way to draw
     /// (16 colors or fewer, no kitty graphics).
     pub(crate) fn hides(&self, image: &ImageView) -> bool {
         image.shown.is_some() && !self.shows(image)
     }
 
+    /// Whether `image` shows a picture: it loaded, or the previous source's
+    /// is still placed, and the terminal draws pictures. Until then a control
+    /// holding it shows its label.
     pub(crate) fn shows(&self, image: &ImageView) -> bool {
-        image.shown.is_some()
+        (image.shown.is_some() || image.placed.is_some())
             && (self.graphics == Graphics::KittyPlaceholders
                 || matches!(self.colors, ColorDepth::TrueColor | ColorDepth::Ansi256))
     }
@@ -397,8 +414,12 @@ impl Loader {
 
     /// Sets back what changed in the placeholder Cells after they were
     /// drawn: the image's color as their foreground and no attributes.
-    /// A Cell something else was drawn over keeps it.
-    pub(crate) fn finish(&mut self, buffer: &mut Buffer) {
+    /// A Cell something else was drawn over keeps it. Returns a placeholder
+    /// still showing while commands wait for the terminal: the Cell that
+    /// carries them in a frame that changes none (a picture replaced in
+    /// place).
+    pub(crate) fn finish(&mut self, buffer: &mut Buffer) -> Option<(u16, u16, Cell)> {
+        let mut carrier = None;
         for (index, color) in self.placeholders.drain(..) {
             if let Some(cell) = buffer.content.get_mut(index)
                 && cell.symbol().starts_with(PLACEHOLDER)
@@ -406,8 +427,12 @@ impl Loader {
                 cell.fg = color;
                 cell.modifier = ratatui_core::style::Modifier::empty();
                 cell.underline_color = Color::Reset;
+                carrier = Some(index);
             }
         }
+        let index = carrier.filter(|_| !self.queue.borrow().is_empty())?;
+        let (x, y) = buffer.pos_of(index);
+        Some((x, y, buffer.content[index].clone()))
     }
 }
 
@@ -444,7 +469,7 @@ struct Shown {
 /// What a fitted picture was made for.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct FitKey {
-    picture: usize,
+    picture: u64,
     cols: i32,
     rows: i32,
     mode: ResizeMode,
@@ -461,6 +486,14 @@ struct Placement {
     queue: Rc<RefCell<Vec<u8>>>,
 }
 
+impl Placement {
+    /// Whether it was made for a box of `cols` × `rows` Cells of `pixels`,
+    /// whatever its picture and how that was fitted.
+    fn fills(&self, cols: i32, rows: i32, pixels: (u32, u32)) -> bool {
+        (self.key.cols, self.key.rows, self.key.pixels) == (cols, rows, pixels)
+    }
+}
+
 impl Drop for Placement {
     fn drop(&mut self) {
         let delete = format!("\x1b_Ga=d,d=I,i={},q=2\x1b\\", self.id);
@@ -470,7 +503,8 @@ impl Drop for Placement {
 
 impl ImageView {
     /// Sets the view's source (`MountItem::Image`); a new source drops what
-    /// the previous one showed and loads when the view is next drawn.
+    /// the previous one showed and loads when the view is next drawn. Its
+    /// kitty placement stays on screen until the new picture replaces it.
     pub(crate) fn set(
         &mut self,
         source: Option<ImageSource>,
@@ -488,9 +522,16 @@ impl ImageView {
             self.shown = None;
             self.failed = false;
             self.blocks = None;
-            self.placed = None;
-            self.encoding = None;
+            if self.source.is_none() {
+                self.unplace();
+            }
         }
+    }
+
+    /// Takes the kitty placement off the screen, and drops the one under way.
+    fn unplace(&mut self) {
+        self.placed = None;
+        self.encoding = None;
     }
 
     /// Takes a finished load of source `generation`, if it is the current
@@ -532,8 +573,6 @@ impl ImageView {
             _lease: lease,
         });
         self.blocks = None;
-        self.placed = None;
-        self.encoding = None;
     }
 
     fn show(
@@ -578,6 +617,10 @@ impl ImageView {
     ) {
         log::warn!("image failed: {message}");
         self.failed = true;
+        if self.shown.is_none() {
+            // The previous source's picture, kept while this one loaded.
+            self.unplace();
+        }
         events.push((id, EventKind::Error, EventPayload::Error { message }));
         events.push((id, EventKind::LoadEnd, EventPayload::None));
     }
@@ -719,11 +762,17 @@ pub(crate) fn deliver(views: &mut crate::mount::Views, loaded: Loaded, loader: &
             match result {
                 Ok(bytes) => {
                     loader.queue.borrow_mut().extend_from_slice(&bytes);
-                    image.placed = Some(Placement {
-                        key,
-                        id,
-                        queue: loader.queue.clone(),
-                    });
+                    match &mut image.placed {
+                        // The terminal replaces the picture it has under this id.
+                        Some(placed) if placed.id == id => placed.key = key,
+                        placed => {
+                            *placed = Some(Placement {
+                                key,
+                                id,
+                                queue: loader.queue.clone(),
+                            });
+                        }
+                    }
                 }
                 Err(e) => log::warn!("image: not encoded for the terminal: {e}"),
             }
@@ -800,7 +849,14 @@ pub(crate) fn draw(
         return;
     }
     image.request(id, cols, rows, cells, loader);
+    let kitty = loader.graphics == Graphics::KittyPlaceholders
+        && cols as usize <= DIACRITICS.len()
+        && rows as usize <= DIACRITICS.len();
     let Some(shown) = &image.shown else {
+        if kitty {
+            // The previous source's picture, until this one's is there.
+            hold(image, loader, buffer, content, visible, ground);
+        }
         return;
     };
     let tint = tint.filter(|t| t.0 & 255 != 0);
@@ -823,19 +879,23 @@ pub(crate) fn draw(
         position: image.position,
         tint: tint.map(|t| t.0.to_be_bytes()),
     };
-    if loader.graphics == Graphics::KittyPlaceholders
-        && cols as usize <= DIACRITICS.len()
-        && rows as usize <= DIACRITICS.len()
-    {
-        if image.placed.as_ref().is_none_or(|p| p.key != key) && image.encoding != Some(key) {
+    if kitty {
+        // One at a time: a picture that changes faster than it is encoded
+        // goes on with the newest, and no encode is for nothing.
+        if image.placed.as_ref().is_none_or(|p| p.key != key) && image.encoding.is_none() {
             // Fitted and encoded off the drawing thread: a screen of new
             // pictures (a list scrolled) does not hold up the frame.
             let (cw, ch) = loader.cell_pixels;
             let (width, height) = capped(cols as u32 * cw, rows as u32 * ch);
+            // The same box keeps its id, and so its Cells.
+            let placed = image
+                .placed
+                .as_ref()
+                .filter(|p| p.fills(cols, rows, key.pixels));
             let job = Job {
                 view: id,
                 key,
-                id: loader.next_id(),
+                id: placed.map_or_else(|| loader.next_id(), |p| p.id),
                 picture: shown.picture.clone(),
                 fit,
                 pixels: (width, height),
@@ -845,28 +905,7 @@ pub(crate) fn draw(
                 image.encoding = Some(key);
             }
         }
-        if let Some(placed) = image.placed.as_ref().filter(|p| p.key == key) {
-            let color = Color::Rgb(
-                (placed.id >> 16) as u8,
-                (placed.id >> 8) as u8,
-                placed.id as u8,
-            );
-            for y in visible.top()..visible.bottom() {
-                for x in visible.left()..visible.right() {
-                    let row = (i32::from(y) - content.top) as usize;
-                    let col = (i32::from(x) - content.left) as usize;
-                    let cell = &mut buffer[(x, y)];
-                    let mut symbol = String::with_capacity(12);
-                    symbol.push(PLACEHOLDER);
-                    symbol.push(DIACRITICS[row]);
-                    symbol.push(DIACRITICS[col]);
-                    cell.set_symbol(&symbol);
-                    cell.fg = color;
-                    cell.bg = ground.surface;
-                    cell.modifier = ratatui_core::style::Modifier::empty();
-                    loader.placeholders.push((buffer.index_of(x, y), color));
-                }
-            }
+        if hold(image, loader, buffer, content, visible, ground) {
             return;
         }
     }
@@ -898,6 +937,50 @@ pub(crate) fn draw(
             half_blocks(&mut buffer[(x, y)], top, bottom, ground, under);
         }
     }
+}
+
+/// Draws the placeholder Cells of the kitty placement made for the box
+/// `content`, whichever picture it has: the current one, or the previous
+/// one while the current loads and is encoded. `false` when there is none.
+fn hold(
+    image: &ImageView,
+    loader: &mut Loader,
+    buffer: &mut Buffer,
+    content: CellBounds,
+    visible: Rect,
+    ground: Ground,
+) -> bool {
+    let cols = content.right - content.left;
+    let rows = content.bottom - content.top;
+    let Some(placed) = image
+        .placed
+        .as_ref()
+        .filter(|p| p.fills(cols, rows, loader.cell_pixels))
+    else {
+        return false;
+    };
+    let color = Color::Rgb(
+        (placed.id >> 16) as u8,
+        (placed.id >> 8) as u8,
+        placed.id as u8,
+    );
+    for y in visible.top()..visible.bottom() {
+        for x in visible.left()..visible.right() {
+            let row = (i32::from(y) - content.top) as usize;
+            let col = (i32::from(x) - content.left) as usize;
+            let cell = &mut buffer[(x, y)];
+            let mut symbol = String::with_capacity(12);
+            symbol.push(PLACEHOLDER);
+            symbol.push(DIACRITICS[row]);
+            symbol.push(DIACRITICS[col]);
+            cell.set_symbol(&symbol);
+            cell.fg = color;
+            cell.bg = ground.surface;
+            cell.modifier = ratatui_core::style::Modifier::empty();
+            loader.placeholders.push((buffer.index_of(x, y), color));
+        }
+    }
+    true
 }
 
 /// Draws one Cell of two pixels: `▀` in the top one's color over the
@@ -1143,6 +1226,7 @@ mod tests {
 
     fn picture(width: u32, height: u32, color: [u8; 4]) -> Pixels {
         Pixels {
+            id: 0,
             width,
             height,
             rgba: color.repeat((width * height) as usize),
@@ -1214,6 +1298,7 @@ mod tests {
     #[test]
     fn tint_paints_through_alpha() {
         let half = Pixels {
+            id: 0,
             width: 2,
             height: 1,
             rgba: vec![9, 9, 9, 255, 9, 9, 9, 0],
