@@ -110,6 +110,11 @@ const COMPONENTS_ENTRY: &str = "__nsh_native_components_";
 /// The app of this command, if it has Rust crates ([`set_current`]).
 static CURRENT: std::sync::Mutex<Option<RustApp>> = std::sync::Mutex::new(None);
 
+/// Additional Link Kit gate symbols (e.g. `nsh_part_extra_speech`) kept when
+/// a TSX app's only native crate is NSH's own `nsh-extra` and `nsh package`
+/// relinks the prebuilt Link Kit instead of compiling from source.
+static EXTRA_LINK_GATES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Set once a development session started again after a change to the
 /// app's Rust code: a failed build then waits for the next change instead
 /// of ending the session ([`RustApp::build_with`]).
@@ -197,6 +202,48 @@ impl RustApp {
     pub(crate) fn has_crate_assets(&self) -> bool {
         self.crates.iter().any(|c| c.dir.join("assets").is_dir())
     }
+
+    /// If this app has no `"root"` and its sole Rust crate is NSH's own
+    /// `nsh-extra` (`Link::Nsh`), returns the `nsh-extra` features it turns on.
+    pub(crate) fn only_own_nsh_extra(&self) -> Option<Vec<String>> {
+        if self.root.is_some() {
+            return None;
+        }
+        let [krate] = self.crates.as_slice() else {
+            return None;
+        };
+        (krate.package() == "nsh-extra" && krate.is_nsh()).then(|| krate.features.clone())
+    }
+}
+
+/// Temporarily suspends [`current`] and sets extra Link Kit gates while
+/// packaging a TSX + `nsh-extra`-only app via a prebuilt Link Kit, restoring
+/// both on drop.
+pub(crate) struct CurrentSuspend {
+    previous: Option<RustApp>,
+}
+
+impl Drop for CurrentSuspend {
+    fn drop(&mut self) {
+        *EXTRA_LINK_GATES.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = self.previous.take();
+    }
+}
+
+/// Suspends [`current`] and records `extra_gates` for Link Kit relinking until
+/// the returned guard drops.
+pub(crate) fn suspend_for_extra_link_kit(extra_gates: Vec<String>) -> CurrentSuspend {
+    let previous = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    *EXTRA_LINK_GATES.lock().unwrap_or_else(|e| e.into_inner()) = extra_gates;
+    CurrentSuspend { previous }
+}
+
+/// Extra Link Kit gates active for the current packaging run.
+pub(crate) fn extra_link_gates() -> Vec<String> {
+    EXTRA_LINK_GATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// The app of this command, if it has Rust crates of its own.

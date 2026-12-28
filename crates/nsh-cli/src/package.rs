@@ -2757,6 +2757,11 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         options.target.asset_target(),
         &mut built,
     )?;
+    // If this TSX app's sole Rust crate is NSH's own `nsh-extra` and the
+    // installed prebuilt runner ships a Link Kit with the required
+    // `nsh_part_extra_*` gates, package via the sub-second Link Kit instead of
+    // compiling from source.
+    let _extra_link_kit = prebuilt_extra_link_kit(&options);
     // An app builds its own release runner: with only the native features
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
     // where cargo is, else it ships the prebuilt runner, which has all.
@@ -3371,12 +3376,13 @@ fn package_linux(
         && let Some(uses) = built.native_use.as_ref()
         && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
-        let gates = crate::native_features::part_gates(
+        let mut gates = crate::native_features::part_gates(
             Some(uses),
             &config.features,
             Default::default(),
             PackageTarget::Linux,
         );
+        gates.extend(crate::rust_app::extra_link_gates());
         if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Linux, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
@@ -4192,6 +4198,37 @@ fn macos_runners(arch: Option<Arch>) -> anyhow::Result<Vec<MacRunner>> {
     Ok(runners)
 }
 
+/// If this TSX app's only Rust crate is NSH's own `nsh-extra` and the target's
+/// installed prebuilt runner ships a Link Kit exposing all requested
+/// `nsh_part_extra_*` gates, suspends `rust_app::current` so `nsh package`
+/// relinks via the sub-second Link Kit instead of compiling with Cargo.
+fn prebuilt_extra_link_kit(
+    options: &PackageOptions<'_>,
+) -> Option<crate::rust_app::CurrentSuspend> {
+    if needs_source_trimmed_runner(options) {
+        return None;
+    }
+    let platform = match options.target {
+        PackageTarget::Macos => Platform::MacOs,
+        PackageTarget::Ios => Platform::IphoneOs,
+        PackageTarget::IosSimulator => Platform::IphoneSimulator,
+        PackageTarget::Linux => Platform::Linux,
+        PackageTarget::Windows => Platform::Windows,
+        PackageTarget::Android | PackageTarget::Web | PackageTarget::Tui | PackageTarget::Gpui => {
+            return None;
+        }
+    };
+    let app = crate::rust_app::current()?;
+    let features = app.only_own_nsh_extra()?;
+    let extra_gates = crate::native_features::extra_gates(&features)?;
+    let runner = runtime::prebuilt_file(platform, true)?;
+    let kit = crate::runner_link::kit_for(&runner)?;
+    if !crate::runner_link::kit_has_gates(&kit, &extra_gates) {
+        return None;
+    }
+    Some(crate::rust_app::suspend_for_extra_link_kit(extra_gates))
+}
+
 /// Links the app's own runner when `runners` is one prebuilt runner with a
 /// link kit (macOS arm64, [`crate::runner_link`]): only the parts the app
 /// imports, in place of the prebuilt runner, which has them all. Returns
@@ -4210,12 +4247,13 @@ fn link_macos_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
-    let gates = crate::native_features::part_gates(
+    let mut gates = crate::native_features::part_gates(
         Some(uses),
         &config.features,
         Default::default(),
         PackageTarget::Macos,
     );
+    gates.extend(crate::rust_app::extra_link_gates());
     if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }
@@ -4263,12 +4301,13 @@ fn link_ios_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(runner)?;
-    let gates = crate::native_features::part_gates(
+    let mut gates = crate::native_features::part_gates(
         Some(uses),
         &config.features,
         Default::default(),
         options.target,
     );
+    gates.extend(crate::rust_app::extra_link_gates());
     if let Err(e) = crate::runner_link::ensure_linker(Os::Ios, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }

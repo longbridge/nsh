@@ -94,6 +94,52 @@ pub(crate) fn kit_for(runner: &Path) -> Option<PathBuf> {
     kit.join(ARGS).is_file().then_some(kit)
 }
 
+/// Whether `kit`'s `link.rsp` defines every gate in `required` (for example,
+/// `nsh_part_extra_speech` for a Link Kit built with `nsh-extra` gates).
+pub(crate) fn kit_has_gates(kit: &Path, required: &[String]) -> bool {
+    if required.is_empty() {
+        return true;
+    }
+    let Ok(template) = fs::read_to_string(kit.join(ARGS)) else {
+        return false;
+    };
+    template_has_gates(&template, required)
+}
+
+fn template_has_gates(template: &str, required: &[String]) -> bool {
+    let lines: Vec<String> = template
+        .lines()
+        .map(|line| unquote(line.trim()))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut present = std::collections::HashSet::new();
+    for i in 0..lines.len() {
+        if let Some((gate, _, _, _)) = gate_of_arg(&lines[i]) {
+            present.insert(gate.to_owned());
+            continue;
+        }
+        if lines[i] == "-alias"
+            && let Some(target) = lines.get(i + 2)
+            && let Some(source) = lines.get(i + 1)
+        {
+            if let Some(part) = target.strip_prefix("_nsh_part_")
+                && source == &format!("_nsh_have_{part}")
+            {
+                present.insert(format!("nsh_part_{part}"));
+            } else if let Some(std_mod) = target.strip_prefix("_nsh_std_")
+                && source == &format!("_nsh_have_std_{std_mod}")
+            {
+                present.insert(format!("nsh_std_{std_mod}"));
+            } else if let Some(feature) = target.strip_prefix("_nsh_feature_")
+                && source == &format!("_nsh_have_feature_{feature}")
+            {
+                present.insert(format!("nsh_feature_{feature}"));
+            }
+        }
+    }
+    required.iter().all(|g| present.contains(g))
+}
+
 /// Links `kit`'s runner to `out` with the parts whose gates are in `gates`
 /// ([`crate::web::linked_gates`]) and none of the others.
 pub(crate) fn link(
@@ -104,7 +150,12 @@ pub(crate) fn link(
 ) -> anyhow::Result<Vec<String>> {
     let template = fs::read_to_string(kit.join(ARGS))
         .with_context(|| format!("read {}", kit.join(ARGS).display()))?;
-    let (args, left_out) = args(&template, &slashes(kit), gates, &slashes(out));
+    let (mut args, left_out) = args(&template, &slashes(kit), gates, &slashes(out));
+    if matches!(os, Os::Macos | Os::Ios) && !args.iter().any(|a| a == "-dead_strip_dylibs") {
+        // Drop unused system frameworks (e.g. CoreLocation, Speech, PhotosUI,
+        // Metal) once dead-stripping removes all symbol references to them.
+        args.push("-dead_strip_dylibs".to_owned());
+    }
     let rsp = out.with_extension("rsp");
     fs::write(
         &rsp,
@@ -530,5 +581,42 @@ mod tests {
             ]
         );
         assert_eq!(left, ["shader"]);
+    }
+
+    #[test]
+    fn extra_and_websocket_gates_are_detected_and_rewritten() {
+        let darwin = "\"-alias\"\n\"_nsh_have_extra_speech\"\n\"_nsh_part_extra_speech\"\n\
+            \"-alias\"\n\"_nsh_have_extra_location\"\n\"_nsh_part_extra_location\"\n\
+            \"-alias\"\n\"_nsh_have_feature_websocket\"\n\"_nsh_feature_websocket\"\n";
+        assert!(template_has_gates(
+            darwin,
+            &[
+                "nsh_part_extra_speech".into(),
+                "nsh_feature_websocket".into()
+            ]
+        ));
+        assert!(!template_has_gates(
+            darwin,
+            &["nsh_part_extra_camera".into()]
+        ));
+        let keep = ["nsh_part_extra_speech".to_owned()];
+        let (a, left) = args(darwin, "/kit", &keep, "/out/App");
+        assert_eq!(
+            a,
+            [
+                "-alias",
+                "_nsh_have_extra_speech",
+                "_nsh_part_extra_speech",
+                "-alias",
+                "_nsh_part_none",
+                "_nsh_part_extra_location",
+                "-alias",
+                "_nsh_feature_none",
+                "_nsh_feature_websocket",
+                "-o",
+                "/out/App",
+            ]
+        );
+        assert_eq!(left, ["extra_location", "websocket"]);
     }
 }

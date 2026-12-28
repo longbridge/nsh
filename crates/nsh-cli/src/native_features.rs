@@ -318,7 +318,27 @@ const PART_FEATURES: &[&str] = &[
 
 /// Degrading optional features that also have Link Kit gates of their own
 /// (`nsh_feature_*`) without being load-failing `HOST_PARTS`.
-const FEATURE_GATES: &[&str] = &["shader"];
+const FEATURE_GATES: &[&str] = &["shader", "websocket"];
+
+/// Official `nsh-extra` modules that have Link Kit gates (`nsh_part_extra_*`).
+const EXTRA_LINK_MODULES: &[&str] = &["camera", "location", "photos", "push", "share", "speech"];
+
+/// Maps `nsh-extra` Cargo feature names to their Link Kit gate symbols
+/// (`nsh_part_extra_<module>`). Returns `None` if an unknown feature is asked
+/// for so `nsh package` falls back to Cargo.
+pub(crate) fn extra_gates(features: &[String]) -> Option<Vec<String>> {
+    let mut gates = Vec::with_capacity(features.len());
+    for feature in features {
+        if !EXTRA_LINK_MODULES.contains(&feature.as_str()) {
+            return None;
+        }
+        let gate = format!("nsh_part_extra_{feature}");
+        if !gates.contains(&gate) {
+            gates.push(gate);
+        }
+    }
+    Some(gates)
+}
 
 /// The part of `nsh/base` whose setup installs the window of `promptForUpdate`
 /// (`nsh/updater`), which shows the notes in a `TextView`
@@ -358,6 +378,12 @@ pub(crate) fn part_gates(
             || (!PART_FEATURES.contains(&choice.feature)
                 && !FEATURE_GATES.contains(&choice.feature))
         {
+            continue;
+        }
+        if choice.feature == "websocket" {
+            if !gates.iter().any(|g| g == "nsh_feature_websocket") {
+                gates.push("nsh_feature_websocket".to_owned());
+            }
             continue;
         }
         let need = BY_GATE
@@ -733,5 +759,52 @@ mod tests {
         );
         assert!(kept.iter().any(|g| g == "nsh_std_zlib"), "{kept:?}");
         assert!(kept.iter().any(|g| g == "nsh_std_crypto"), "{kept:?}");
+    }
+
+    #[test]
+    fn part_gates_and_extra_gates_handle_websocket_and_nsh_extra() {
+        let plain = bundle("import { View } from 'nsh'; use(View);");
+        let gates = part_gates(
+            Some(&plain),
+            &[],
+            RustCodeUse::default(),
+            PackageTarget::Macos,
+        );
+        assert!(
+            !gates.iter().any(|g| g == "nsh_feature_websocket"),
+            "{gates:?}"
+        );
+
+        let with_ws = bundle("import { connect } from 'websocket'; use(connect);");
+        let gates = part_gates(
+            Some(&with_ws),
+            &[],
+            RustCodeUse::default(),
+            PackageTarget::Macos,
+        );
+        assert!(
+            gates.iter().any(|g| g == "nsh_feature_websocket"),
+            "{gates:?}"
+        );
+
+        let explicit_ws = part_gates(
+            Some(&plain),
+            &["websocket".into()],
+            RustCodeUse::default(),
+            PackageTarget::Macos,
+        );
+        assert!(
+            explicit_ws.iter().any(|g| g == "nsh_feature_websocket"),
+            "{explicit_ws:?}"
+        );
+
+        assert_eq!(
+            extra_gates(&["speech".into(), "location".into(), "speech".into()]),
+            Some(vec![
+                "nsh_part_extra_speech".into(),
+                "nsh_part_extra_location".into(),
+            ])
+        );
+        assert_eq!(extra_gates(&["unknown".into()]), None);
     }
 }

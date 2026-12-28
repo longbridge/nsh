@@ -53,6 +53,16 @@ fn main() {
                 "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_feature_shader,_nsh_feature_shader"
             );
         }
+        if std::env::var_os("CARGO_FEATURE_WEBSOCKET").is_some() {
+            println!(
+                "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_feature_websocket,_nsh_feature_websocket"
+            );
+        }
+        for extra in ["camera", "location", "photos", "push", "share", "speech"] {
+            println!(
+                "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_extra_{extra},_nsh_part_extra_{extra}"
+            );
+        }
     }
     // Not exported, as an executable's symbols are by default: a part whose
     // gate points elsewhere then has nothing that keeps it, and
