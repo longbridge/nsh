@@ -420,8 +420,8 @@ pub struct AttributedText {
     /// (`nsh-base`'s `TextView` gives its links their URL), by the link's
     /// index there. It changes nothing drawn or laid out; a platform that
     /// makes links hyperlinks takes it (the web draws a link's characters
-    /// as an `<a href>`). Hidden: only the web reads it so far, so it is
-    /// not yet a stable part of the core's API.
+    /// as an `<a href>`), and iOS the links' touch menu with it. Hidden: it
+    /// is not yet a stable part of the core's API.
     #[doc(hidden)]
     pub link_hrefs: LinkHrefs,
     /// Nested `<Text>` spans with a `testID` (they may nest). Platforms
