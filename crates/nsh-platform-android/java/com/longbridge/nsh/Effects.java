@@ -90,7 +90,7 @@ final class Effects {
             switch (g.kind) {
                 case 0: g.angle = b.getFloat(); b.getInt(); b.getInt(); break;
                 case 1: b.getFloat(); g.right = b.getInt() != 0; g.bottom = b.getInt() != 0; break;
-                case 2: g.circle = b.getInt() != 0; g.size = b.getInt(); g.x = b.getFloat(); g.y = b.getFloat(); break;
+                case 2: g.readRadial(b, density); break;
                 default: g.angle = b.getFloat(); g.x = b.getFloat(); g.y = b.getFloat(); break;
             }
             g.repeating = b.getInt() != 0;

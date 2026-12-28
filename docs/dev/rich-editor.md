@@ -131,7 +131,15 @@ created. Its hooks:
 - Events: `handle_key_down`, `handle_text_input`, `handle_paste` are asked in plugin order and the first that returns
   `true` consumes the event; the view's default handling runs only when none does. Keymaps and input rules are plugins
   of this kind, so their order in the plugin list is their priority.
-- `decorations`: inline, view and node decorations the view draws without changing the document.
+- `decorations`: inline, replacement, view and node decorations change how the view draws the document.
+  An inline decoration with `display: none` in `attrs.style` hides text like Rust's `Decoration::conceal(from, to)`.
+  The editor checks the style directly, not `attrs.class`. Inline leaves such as images and mentions stay visible.
+  Both the native transaction and its JSON form carry the range and its `spec`. The view maps each run of
+  hidden text to a single drawn offset. The keyboard uses the inline map's zero-width text runs:
+  arrow keys step from the far edge in the direction of travel. When only hidden text separates a caret
+  from the block edge, the Backspace and Delete keymaps see the caret at that edge so they can join
+  blocks or lift list items without a separate selection transaction. Word deletion includes any hidden
+  text inside the deleted span. Linux visual movement keeps one caret stop per hidden range.
 - `view_created` / `view_updated` / `view_destroyed`: the plugin's part of a view's life.
 
 Asynchronous work (a link preview, a spell check, a server's answer) never edits a stored state: when the result comes

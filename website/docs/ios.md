@@ -103,7 +103,7 @@ as the subsystem: Console shows a connected iPhone's, and
 ## Application events
 
 A standalone app's `UIApplicationDelegate` belongs to NSH. The Rust code of the app's crate or of an
-[nshm](./nshm.md) receives its launch and remote-notification callbacks with
+[nshm](./nshm.md) receives its launch, remote-notification and background-transfer callbacks with
 `nsh_platform_ios::on_application_event`. Call it once, from the `#[native_module]` entry, which runs on the main
 thread before the app starts; each call adds another handler, so code that runs the entry again (its `registry()`)
 adds it again. The crate depends on `nsh-platform-ios` for iOS only, at the version and from the source of its other
@@ -131,13 +131,17 @@ nsh_platform_ios::on_application_event(|event| match event {
 ```
 
 The events are `Launched` (with the launch options), `RegisteredForRemoteNotifications`,
-`FailedToRegisterForRemoteNotifications` and `RemoteNotification`. NSH only passes them on: the app's code asks for
-remote notifications itself (`registerForRemoteNotifications`). The `aps-environment` entitlement comes from the
-provisioning profile the app is signed with, and the app declares the `remote-notification` background mode in
-`nsh.json` ([Info.plist keys and entitlements](./packaging.md#infoplist-keys-and-entitlements)); `nsh-extra`'s
-[`push`](./nshm.md#push) feature adds that mode itself. An app with no handler has a
-delegate without these methods. An app that embeds NSH in its own UIKit app keeps its own delegate and receives them
-there.
+`FailedToRegisterForRemoteNotifications`, `RemoteNotification` and `BackgroundUrlSession`. NSH only passes them on:
+the app's code asks for remote notifications itself (`registerForRemoteNotifications`). The `aps-environment`
+entitlement comes from the provisioning profile the app is signed with, and the app declares the `remote-notification`
+background mode in `nsh.json` ([Info.plist keys and entitlements](./packaging.md#infoplist-keys-and-entitlements));
+`nsh-extra`'s [`push`](./nshm.md#push) feature adds that mode itself. An app with no handler has a delegate without
+these methods. An app that embeds NSH in its own UIKit app keeps its own delegate and receives them there.
+
+`BackgroundUrlSession` comes when the transfers of a background `NSURLSession` ended while the app was suspended or not
+running. Make a session with the event's `identifier` unless the app still has it, and keep a clone of `completion`
+until the session's delegate hears `URLSessionDidFinishEventsForBackgroundURLSession:`. Dropping the last clone tells
+the system that the app is done.
 
 ## Embedding in an iOS app
 

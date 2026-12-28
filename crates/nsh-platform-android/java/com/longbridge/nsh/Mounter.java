@@ -5980,15 +5980,19 @@ final class Mounter {
                 gatedScrolls.add((ScrollBox) p);
             }
         }
-        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
         // And the scroll views inside it that the touch went through: the pan has the drag now, as on the other
         // platforms. In the move that activates it, the finger can pass their touch slop too (a mostly sideways
         // diagonal on a sideways pan around a vertical list): unblocked, the list scrolled along with the pan.
-        blockInside(v);
+        blockInside(v, v instanceof Box && ((Box) v).pannable());
+        // After them: letting go of the touch, they ask every view around for it, those around `v` included.
+        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
     }
 
-    /** {@link #gateBlock}'s scroll views under the touch inside {@code v}. */
-    private void blockInside(View v) {
+    /**
+     * {@link #gateBlock}'s scroll views under the touch inside {@code v}; with {@code pans}, the gated view has a pan
+     * of its own, which can start only once they let go of the touch.
+     */
+    private void blockInside(View v, boolean pans) {
         if (!(v instanceof ViewGroup)) return;
         ViewGroup group = (ViewGroup) v;
         for (int i = 0; i < group.getChildCount(); i++) {
@@ -5996,8 +6000,9 @@ final class Mounter {
             if (child instanceof ScrollBox && ((ScrollBox) child).touching) {
                 ((ScrollBox) child).gateBlocked = true;
                 gatedScrolls.add((ScrollBox) child);
+                if (pans) ((ScrollBox) child).letGo();
             }
-            blockInside(child);
+            blockInside(child, pans);
         }
     }
 

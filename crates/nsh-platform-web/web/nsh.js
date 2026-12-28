@@ -1364,6 +1364,226 @@ function zoomIn(cs) {
 }
 
 /**
+ * Scales pixel lengths in CSS `filter` (`blur`, `drop-shadow`) by `sx`, `sy`:
+ * Canvas 2D `cx.filter` interprets `px` lengths in backing-store pixels,
+ * ignoring `devicePixelRatio` and `cx`'s transform.
+ */
+function scaleFilter(filter, sx, sy = sx) {
+  if (!filter || !Number.isFinite(sx) || !Number.isFinite(sy)) return filter;
+  if (Math.abs(sx - 1) < 1e-6 && Math.abs(sy - 1) < 1e-6) return filter;
+  if (!/(?:blur|drop-shadow)\(/i.test(filter)) return filter;
+  const sb = Math.abs(sx - sy) < 1e-6 ? sx : Math.sqrt(Math.abs(sx * sy));
+  const px = (raw, k) => `${Math.round(parseFloat(raw) * k * 1e4) / 1e4 || 0}px`;
+  let out = "";
+  let i = 0;
+  while (i < filter.length) {
+    const rest = filter.slice(i);
+    const m = /(?:^|[\s)])(blur|drop-shadow)\(/i.exec(rest);
+    if (!m) {
+      out += rest;
+      break;
+    }
+    const fn = m[1].toLowerCase();
+    const start = i + m.index + m[0].length;
+    let depth = 1;
+    let end = start;
+    while (end < filter.length && depth > 0) {
+      const ch = filter[end++];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+    }
+    if (depth !== 0) {
+      out += filter.slice(i);
+      break;
+    }
+    const args = filter.slice(start, end - 1);
+    out += filter.slice(i, start);
+    if (fn === "blur") {
+      out += args.replace(/([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px(?=$|[\s)])/i, (_, n) => px(n, sb));
+    } else {
+      // Scale only top-level lengths in `drop-shadow(...)`: offset-x, offset-y, optional blur.
+      const scales = [sx, sy, sb];
+      let li = 0;
+      let d = 0;
+      let j = 0;
+      let scaled = "";
+      while (j < args.length) {
+        const ch = args[j];
+        if (ch === "(") {
+          d += 1;
+          scaled += ch;
+          j += 1;
+          continue;
+        }
+        if (ch === ")") {
+          d -= 1;
+          scaled += ch;
+          j += 1;
+          continue;
+        }
+        if (d === 0 && li < 3 && (j === 0 || /[\s)]/.test(args[j - 1]))) {
+          const lm = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?(?=$|[\s)])/i.exec(args.slice(j));
+          if (lm && (lm[2] || parseFloat(lm[1]) === 0)) {
+            scaled += lm[2] ? px(lm[1], scales[li++]) : (li++, lm[0]);
+            j += lm[0].length;
+            continue;
+          }
+        }
+        scaled += ch;
+        j += 1;
+      }
+      out += scaled;
+    }
+    out += ")";
+    i = end;
+  }
+  return out;
+}
+
+/**
+ * Pixel outset `[left, top, right, bottom]` added by an already-scaled CSS
+ * `filter` string (`blur`, `drop-shadow`) in backing-store pixels. Returns
+ * `null` for `url(...)` SVG filters whose reach cannot be determined here.
+ */
+function filterOutset(filter) {
+  if (!filter || !/(?:blur|drop-shadow|url)\(/i.test(filter)) return [0, 0, 0, 0];
+  if (/(?:^|[\s)])url\(/i.test(filter)) return null;
+  let left = 0, top = 0, right = 0, bottom = 0;
+  let i = 0;
+  while (i < filter.length) {
+    const rest = filter.slice(i);
+    const m = /(blur|drop-shadow)\(/i.exec(rest);
+    if (!m) break;
+    const matchStart = i + m.index;
+    if (matchStart > 0 && !/[\s)]/.test(filter[matchStart - 1])) {
+      i = matchStart + m[0].length;
+      continue;
+    }
+    const fn = m[1].toLowerCase();
+    const start = matchStart + m[0].length;
+    let depth = 1;
+    let end = start;
+    while (end < filter.length && depth > 0) {
+      const ch = filter[end++];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+    }
+    if (depth !== 0) return null;
+    const args = filter.slice(start, end - 1);
+    if (fn === "blur") {
+      const sigma = Math.max(0, parseFloat(args) || 0);
+      if (sigma > 0) {
+        const r = Math.ceil(sigma * 3.5) + 2;
+        left += r;
+        top += r;
+        right += r;
+        bottom += r;
+      }
+    } else {
+      const lens = [0, 0, 0];
+      let li = 0;
+      let d = 0;
+      let j = 0;
+      while (j < args.length && li < 3) {
+        const ch = args[j];
+        if (ch === "(") {
+          d += 1;
+          j += 1;
+          continue;
+        }
+        if (ch === ")") {
+          d -= 1;
+          j += 1;
+          continue;
+        }
+        if (d === 0 && (j === 0 || /[\s)]/.test(args[j - 1]))) {
+          const lm = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?(?=$|[\s)])/i.exec(args.slice(j));
+          if (lm && (lm[2] || parseFloat(lm[1]) === 0)) {
+            lens[li++] = parseFloat(lm[1]) || 0;
+            j += lm[0].length;
+            continue;
+          }
+        }
+        j += 1;
+      }
+      const [ox, oy, blur] = lens;
+      const r = blur > 0 ? Math.ceil(blur * 3.5) + 2 : 0;
+      left += Math.max(0, r - ox);
+      right += Math.max(0, r + ox);
+      top += Math.max(0, r - oy);
+      bottom += Math.max(0, r + oy);
+    }
+    i = end;
+  }
+  return [left, top, right, bottom];
+}
+
+/** Post-multiplies affine matrix `m` by a view's `zoom` and `transform`, matching `paintTree`. */
+function stepMatrix(m, at, zoom, x, y, t) {
+  let { a, b, c, d, e, f } = m;
+  if (zoom !== 1) {
+    e += a * at[0] + c * at[1];
+    f += b * at[0] + d * at[1];
+    a *= zoom;
+    b *= zoom;
+    c *= zoom;
+    d *= zoom;
+  }
+  if (at && t) {
+    const ox = x + t.x;
+    const oy = y + t.y;
+    const [ta, tb, tc, td, te, tf] = t.matrix;
+    const te2 = ox + te - ta * ox - tc * oy;
+    const tf2 = oy + tf - tb * ox - td * oy;
+    return {
+      a: a * ta + c * tb,
+      b: b * ta + d * tb,
+      c: a * tc + c * td,
+      d: b * tc + d * td,
+      e: a * te2 + c * tf2 + e,
+      f: b * te2 + d * tf2 + f,
+    };
+  }
+  return { a, b, c, d, e, f };
+}
+
+/** Maps local box `[x0, y0, x1, y1]` through affine matrix `m` into backing-store pixel AABB `[px0, py0, px1, py1]`. */
+function boxInPixels(m, x0, y0, x1, y1) {
+  const ax0 = m.a * x0, ax1 = m.a * x1;
+  const cy0 = m.c * y0, cy1 = m.c * y1;
+  const bx0 = m.b * x0, bx1 = m.b * x1;
+  const dy0 = m.d * y0, dy1 = m.d * y1;
+  return [
+    Math.min(ax0, ax1) + Math.min(cy0, cy1) + m.e,
+    Math.min(bx0, bx1) + Math.min(dy0, dy1) + m.f,
+    Math.max(ax0, ax1) + Math.max(cy0, cy1) + m.e,
+    Math.max(bx0, bx1) + Math.max(dy0, dy1) + m.f,
+  ];
+}
+
+/** Union of two nullable `[x0, y0, x1, y1]` bounds. */
+function unionBounds(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return [
+    Math.min(a[0], b[0]),
+    Math.min(a[1], b[1]),
+    Math.max(a[2], b[2]),
+    Math.max(a[3], b[3]),
+  ];
+}
+
+/** Intersection of two `[x0, y0, x1, y1]` bounds, or `null` when empty. */
+function clipBounds(a, c) {
+  if (!a || !c) return null;
+  const x0 = Math.max(a[0], c[0]);
+  const y0 = Math.max(a[1], c[1]);
+  const x1 = Math.min(a[2], c[2]);
+  const y1 = Math.min(a[3], c[3]);
+  return x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null;
+}
+
+/**
  * `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where
  * its parent's content starts (`contentOrigin`). All in `el`'s own points: a
  * CSS `zoom` of its own scales the place in its parent as it scales the box.
@@ -3833,6 +4053,7 @@ class Player {
     this.viewportPageRelease?.(); this.viewportPageRelease = null;
     for (const layer of this.frameLayers ?? []) layer.remove();
     this.frameLayers?.clear();
+    if (this.leavingFull) this.leavingFull.focus = null;
     // The next app starts with no alert of the replaced one's, inside the
     // container or over the window: the engine that asked is gone, so none
     // gets `onDialog`.
@@ -4409,13 +4630,18 @@ class Player {
     if (this.inlining?.size) this.placeInline();
     if (this.relating?.size) this.linkRelations();
     if (this.viewportOverlays) this.syncFloats();
+    if (!this.leavingFull) this.focusPending();
+    if (this.woken) this.endOldTransitions(batch);
+  }
+
+  /** The focus asked for by views that were not in the page yet. */
+  focusPending() {
     if (this.focusing?.size) {
       const focusing = this.focusing;
       this.focusing = null;
       for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
     }
     if (this.autoFocusing?.size) this.focusAppeared();
-    if (this.woken) this.endOldTransitions(batch);
   }
 
   /** The `autoFocus` inputs the batch put in the page take the focus now,
@@ -7428,6 +7654,22 @@ class Player {
     return false;
   }
 
+  /** Whether an ancestor of `el` inside the root carries a CSS `filter`: its backdrop stops inside that group (`shareBackdrops`). */
+  filteredAbove(el) {
+    const path = [];
+    let n = el.parentElement;
+    for (; n && n !== this.root; n = n.parentElement) path.push(n);
+    if (!path.length || n !== this.root) return false;
+    let touched = 0;
+    for (let a = this.root; a; a = a.parentElement) touched = this.stampOf(a, touched);
+    for (let i = path.length - 1; i >= 0; i--) {
+      const node = path[i];
+      touched = this.stampOf(node, touched);
+      if (this.paintStyle(node, touched).filter) return true;
+    }
+    return false;
+  }
+
   /** The matrix from `el`'s own points (from its top-left) to `host`'s, which holds it: layout and transforms between them. */
   placeIn(el, host) {
     const path = [];
@@ -7561,6 +7803,7 @@ class Player {
       objectPosition: cs.objectPosition,
       transform: paintTransform(cs, el),
       zoom: zoomIn(cs),
+      filter: cs.filter && cs.filter !== "none" ? cs.filter : null,
     };
     if (!passing) el._paintStyle = style;
     return style;
@@ -7811,13 +8054,14 @@ class Player {
       d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
-    // One under a transform paints its own, in its own coordinates.
-    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el));
+    const c = (this._sharedBackdrop ??= document.createElement("canvas"));
+    const cx = c.getContext("2d");
+    const canFilter = Boolean(cx && "filter" in cx);
+    // One under a transform or a filter (where the context applies it) paints its own, in its own coordinates or filter group.
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el) && !(canFilter && this.filteredAbove(d.el)));
     if (apart.length < 2) return;
     for (const set of this.backdropSets(apart)) {
       const { x, y, w, h, at, ratio } = set;
-      const c = (this._sharedBackdrop ??= document.createElement("canvas"));
-      const cx = c.getContext("2d");
       c._letters = false;
       c._part = { width: w, height: h };
       const limit = 4 * w * h;
@@ -7923,10 +8167,209 @@ class Player {
   }
 
   /**
+   * Painted backing-store pixel bounds of `el` and its descendants (matching
+   * `paintTree`'s transforms, clipping, and stop checks without mutating a
+   * `stop` `Map`). `applyOwnFilter` expands the bounds by `el`'s own filter
+   * outset for nested filtered children.
+   */
+  elementBounds(el, cs, base, m, at, x, y, w, h, stop, owner, stamp, applyOwnFilter) {
+    const cm = stepMatrix(m, at, cs.zoom, x, y, cs.transform);
+    const tinted = el._kind === "image" && Boolean(el._tint && el._src);
+    const isRun = Boolean(el.classList?.contains("nsh-run") && el.textContent);
+    const drawsBox = (w > 0 && h > 0 && (
+      (cs.background && !tinted) ||
+      tinted ||
+      (el.tagName === "IMG" && el.complete && el.naturalWidth) ||
+      (el.tagName === "CANVAS" && el.width && el.height && !el._tainted)
+    )) || Boolean(cs.border || cs.borders);
+    let bounds = null;
+    if (cs.outline) {
+      const [ow, , offset] = cs.outline;
+      const pad = Math.max(0, offset + ow);
+      bounds = boxInPixels(cm, x - pad, y - pad, x + w + pad, y + h + pad);
+    } else if (isRun) {
+      const fontPx = parseFloat(/(\d+(?:\.\d+)?)px/.exec(cs.font)?.[1]) || 16;
+      const pad = Math.max(4, fontPx * 0.5);
+      bounds = boxInPixels(cm, x - pad, y - pad, x + w + pad, y + h + pad);
+    } else if (drawsBox) {
+      bounds = boxInPixels(cm, x, y, x + w, y + h);
+    }
+    let done = false;
+    // A clipping box with its own opaque/painted bounds already encloses every descendant.
+    if (cs.clips && cs.background && !tinted && w > 0 && h > 0) {
+      done = !(stop instanceof Map) && Boolean(stop && el.contains?.(stop));
+    } else if (el.children?.length) {
+      const sub = this.treeBounds(el, base, cm, stop, owner, stamp, at && contentOrigin(el, x, y));
+      const childBounds = sub.bounds && cs.clips
+        ? clipBounds(sub.bounds, w > 0 && h > 0 ? boxInPixels(cm, x, y, x + w, y + h) : null)
+        : sub.bounds;
+      bounds = unionBounds(bounds, childBounds);
+      done = sub.done;
+    }
+    if (applyOwnFilter && cs.filter && bounds) {
+      const sx = Math.hypot(cm.a, cm.b);
+      const sy = Math.hypot(cm.c, cm.d);
+      const out = filterOutset(scaleFilter(cs.filter, sx, sy));
+      if (!out) bounds = [-Infinity, -Infinity, Infinity, Infinity];
+      else {
+        bounds[0] -= out[0];
+        bounds[1] -= out[1];
+        bounds[2] += out[2];
+        bounds[3] += out[3];
+      }
+    }
+    return { bounds, done };
+  }
+
+  /** Painted backing-store pixel bounds of `node`'s children (`elementBounds`). */
+  treeBounds(node, base, m, stop, owner, touched, within) {
+    const stops = stop instanceof Map ? stop : null;
+    const veiled = node.classList?.contains("nsh-fx");
+    let bounds = null;
+    for (const child of node.children) {
+      if (!stops && child === stop) return { bounds, done: true };
+      if (node._kind === "image" && node._tint && node._src && (child === node._img || (child === node._ph && node._loaded))) continue;
+      if (child._shaderOutput && (child.parentElement === owner || (child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx")))) continue;
+      if (child.classList.contains("nsh-nav-shader")) continue;
+      if (veiled && !child.classList.contains("nsh-fx-out")) continue;
+      const stamp = this.stampOf(child, touched);
+      const cs = this.paintStyle(child, stamp);
+      if (!cs.shown) continue;
+      const t = cs.transform;
+      if (cs.opacity <= 0 || cs.hidden || t?.away) {
+        if (!stops && stop && child.contains?.(stop)) return { bounds, done: true };
+        continue;
+      }
+      let at = within;
+      const zoom = cs.zoom;
+      if ((t?.turns || zoom !== 1) && !at) {
+        const r = node.getBoundingClientRect();
+        at = contentOrigin(node, r.left - base.left, r.top - base.top);
+      }
+      let x, y, w, h;
+      if (at) {
+        [x, y, w, h] = layoutBox(child);
+        if (zoom === 1) {
+          x += at[0];
+          y += at[1];
+        }
+      } else {
+        const r = child.getBoundingClientRect();
+        x = r.left - base.left;
+        y = r.top - base.top;
+        w = r.width;
+        h = r.height;
+      }
+      const sub = this.elementBounds(child, cs, base, m, at, x, y, w, h, stop, owner, stamp, true);
+      bounds = unionBounds(bounds, sub.bounds);
+      if (sub.done) return { bounds, done: true };
+    }
+    return { bounds, done: false };
+  }
+
+  /**
+   * Backing-store pixel region `{ x, y, w, h, m, filter }` needed to paint
+   * and composite filtered `child` onto `cx`, bounded by its painted area
+   * and the scaled filter outset, intersected with `cx`'s active viewport
+   * while keeping any input halo needed across the viewport edge.
+   */
+  filterRegion(cx, child, cs, base, at, x, y, w, h, stop, owner, stamp) {
+    const cw = cx.canvas?._part?.width ?? cx.canvas?.width ?? 0;
+    const ch = cx.canvas?._part?.height ?? cx.canvas?.height ?? 0;
+    if (!(cw > 0 && ch > 0)) return null;
+    const rawM = cx.getTransform?.() ?? null;
+    if (!rawM || !Number.isFinite(rawM.a) || !Number.isFinite(rawM.d)) {
+      const dpr = globalThis.devicePixelRatio || 1;
+      return { x: 0, y: 0, w: cw, h: ch, m: null, filter: scaleFilter(cs.filter, dpr, dpr) };
+    }
+    const m = { a: rawM.a, b: rawM.b || 0, c: rawM.c || 0, d: rawM.d, e: rawM.e || 0, f: rawM.f || 0 };
+    const cm = stepMatrix(m, at, cs.zoom, x, y, cs.transform);
+    const sx = Math.hypot(cm.a, cm.b);
+    const sy = Math.hypot(cm.c, cm.d);
+    const scaled = scaleFilter(cs.filter, sx, sy);
+    const out = filterOutset(scaled);
+    if (!out) return { x: 0, y: 0, w: cw, h: ch, m, filter: scaled };
+    const { bounds } = this.elementBounds(child, cs, base, m, at, x, y, w, h, stop, owner, stamp, false);
+    if (!bounds) return { empty: true };
+    const bx0 = bounds[0] - 1, by0 = bounds[1] - 1, bx1 = bounds[2] + 1, by1 = bounds[3] + 1;
+    const [extL, extT, extR, extB] = out;
+    const dx0 = Math.max(0, Math.floor(bx0 - extL));
+    const dy0 = Math.max(0, Math.floor(by0 - extT));
+    const dx1 = Math.min(cw, Math.ceil(bx1 + extR));
+    const dy1 = Math.min(ch, Math.ceil(by1 + extB));
+    if (dx1 <= dx0 || dy1 <= dy0) return { empty: true };
+    // Keep input pixels just outside the viewport when a blur or drop-shadow reaches back in.
+    const sx0 = Math.max(bx0, dx0 - extR);
+    const sy0 = Math.max(by0, dy0 - extB);
+    const sx1 = Math.min(bx1, dx1 + extL);
+    const sy1 = Math.min(by1, dy1 + extT);
+    const rx0 = Math.floor(Math.min(dx0, sx0));
+    const ry0 = Math.floor(Math.min(dy0, sy0));
+    const rx1 = Math.ceil(Math.max(dx1, sx1));
+    const ry1 = Math.ceil(Math.max(dy1, sy1));
+    return { x: rx0, y: ry0, w: rx1 - rx0, h: ry1 - ry0, m, filter: scaled };
+  }
+
+  /**
+   * A scratch canvas sized to `region` for painting a CSS `filter` group at
+   * the current nesting depth (`_filterDepth`): pooled per depth so nested
+   * filtered views never clobber an outer group, and kept in main memory
+   * (`letterCanvas`) for steady pictures (`settleLetters`). Shrinks after a
+   * second of smaller demand (`fitSharedCanvas` pattern).
+   */
+  filterCanvas(cx, region) {
+    const { w: rw, h: rh } = region;
+    if (!(rw > 0 && rh > 0)) return null;
+    const steady = Boolean(cx.canvas?._steady);
+    const depth = this._filterDepth || 0;
+    const pool = (this[steady ? "_steadyFilterCanvases" : "_filterCanvases"] ??= []);
+    let c = pool[depth];
+    let fcx = c?.getContext?.("2d");
+    if (!fcx) {
+      const next = steady ? letterCanvas() : globalThis.document?.createElement?.("canvas");
+      fcx = next?.getContext?.("2d");
+      if (!fcx) return null;
+      pool[depth] = c = next;
+    }
+    const clearW = Math.min(c.width, rw + 2);
+    const clearH = Math.min(c.height, rh + 2);
+    if (c.width < rw || c.height < rh) {
+      c.width = Math.max(c.width || 0, rw);
+      c.height = Math.max(c.height || 0, rh);
+      c._smaller = null;
+    } else if (c.width * c.height <= 4 * rw * rh) {
+      c._smaller = null;
+      fcx.setTransform(1, 0, 0, 1, 0, 0);
+      fcx.clearRect(0, 0, clearW, clearH);
+    } else {
+      const now = performance.now();
+      const smaller = (c._smaller ??= { since: now, w: 0, h: 0 });
+      smaller.w = Math.max(smaller.w, rw);
+      smaller.h = Math.max(smaller.h, rh);
+      if (now - smaller.since >= 1000) {
+        c.width = smaller.w;
+        c.height = smaller.h;
+        c._smaller = null;
+      } else {
+        fcx.setTransform(1, 0, 0, 1, 0, 0);
+        fcx.clearRect(0, 0, clearW, clearH);
+      }
+    }
+    if (steady) {
+      fcx.direction = "ltr";
+      fcx.lang = "";
+    }
+    c._steady = steady;
+    c._letters = cx.canvas._letters;
+    c._part = { width: rw, height: rh };
+    return { canvas: c, cx: fcx, x: region.x, y: region.y, w: rw, h: rh, m: region.m, filter: region.filter };
+  }
+
+  /**
    * Paints `node`'s children into `cx`, in points from `base`'s top-left:
    * backgrounds, rounded corners, borders, outlines, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
-   * their opacities and transforms (perspective as it is at the
+   * their opacities, filters and transforms (perspective as it is at the
    * transform's origin). Stops at `stop` (returns true); skips `owner`'s own
    * shader canvas. Gradients and shadows are left out. Boxes are the
    * window's rectangles where nothing is transformed; from a rotated,
@@ -7994,100 +8437,149 @@ class Player {
         h = r.height;
       }
       const radii = cs.radii.map((v) => Math.min(v, w / 2, h / 2));
+      const filter = cs.filter && "filter" in cx ? cs.filter : null;
+      const region = filter ? this.filterRegion(cx, child, cs, base, at, x, y, w, h, stop, owner, stamp) : null;
+      if (region?.empty) {
+        if (stops) {
+          for (const [el, snap] of stops) {
+            if (child.contains(el)) {
+              snap();
+              stops.delete(el);
+            }
+          }
+          if (stops.size === 0) return true;
+        } else if (stop && child.contains(stop)) return true;
+        continue;
+      }
+      const scratch = region ? this.filterCanvas(cx, region) : null;
+      const dst = scratch ? scratch.cx : cx;
       const shape = () => {
-        cx.beginPath();
-        cx.roundRect(x, y, w, h, radii);
+        dst.beginPath();
+        dst.roundRect(x, y, w, h, radii);
       };
-      cx.save();
-      if (zoom !== 1) {
-        cx.translate(at[0], at[1]);
-        cx.scale(zoom, zoom);
-      }
-      if (at && t) {
-        cx.translate(x + t.x, y + t.y);
-        cx.transform(...t.matrix);
-        cx.translate(-x - t.x, -y - t.y);
-      }
-      cx.globalAlpha = alpha;
-      // `applyTint` puts `background-color` on the view to feed its CSS mask.
-      const tinted = child._kind === "image" && Boolean(child._tint && child._src);
-      if (cs.background && !tinted) {
-        cx.fillStyle = cs.background;
-        shape();
-        cx.fill();
-      }
-      if (cs.border) {
-        const [bw, color] = cs.border;
-        cx.strokeStyle = color;
-        cx.lineWidth = bw;
-        cx.beginPath();
-        cx.roundRect(x + bw / 2, y + bw / 2, Math.max(0, w - bw), Math.max(0, h - bw), radii.map((v) => Math.max(0, v - bw / 2)));
-        cx.stroke();
-      } else if (cs.borders) {
-        const [top, right, bottom, left] = cs.borders;
-        const strokeSide = (entry, x1, y1, x2, y2) => {
-          cx.strokeStyle = entry[1];
-          cx.lineWidth = entry[0];
-          cx.beginPath();
-          cx.moveTo(x1, y1);
-          cx.lineTo(x2, y2);
-          cx.stroke();
-        };
-        if (top) strokeSide(top, x, y + top[0] / 2, x + w, y + top[0] / 2);
-        if (right) strokeSide(right, x + w - right[0] / 2, y, x + w - right[0] / 2, y + h);
-        if (bottom) strokeSide(bottom, x, y + h - bottom[0] / 2, x + w, y + h - bottom[0] / 2);
-        if (left) strokeSide(left, x + left[0] / 2, y, x + left[0] / 2, y + h);
-      }
-      if (cs.outline) {
-        const [ow, color, offset] = cs.outline;
-        const delta = offset + ow / 2;
-        cx.strokeStyle = color;
-        cx.lineWidth = ow;
-        cx.beginPath();
-        cx.roundRect(
-          x - delta,
-          y - delta,
-          Math.max(0, w + 2 * delta),
-          Math.max(0, h + 2 * delta),
-          radii.map((v) => (v > 0 ? Math.max(0, v + delta) : 0)),
-        );
-        cx.stroke();
-      }
-      if (child.tagName === "IMG") {
-        if (child.complete && child.naturalWidth && this.paintable(child)) this.paintImage(cx, child, cs, x, y, w, h, radii);
-      } else if (tinted) {
-        this.paintTintedImage(cx, child, x, y, w, h, radii);
-      } else if (child.tagName === "CANVAS") {
-        const letters = node._canvas === child && node._letters && cx.canvas._letters !== undefined && reaches(cx, x, y, w, h);
-        if (letters) cx.canvas._letters = true;
-        // Its drawing once more, for this picture alone: the page's own
-        // canvas stays on the GPU, where it is redrawn fast.
-        const drawn = letters && cx.canvas._steady ? this.steadyDrawing(node) : child;
-        // One a cross-origin image tainted (`draw`) would taint the
-        // picture, which WebGL then refuses to upload.
-        if (drawn.width && drawn.height && !drawn._tainted) {
-          // A fill's canvas inherits its view's rounded corners.
-          cx.save();
+      dst.save();
+      if (scratch) this._filterDepth = (this._filterDepth || 0) + 1;
+      let done = false;
+      try {
+        if (scratch) {
+          if (scratch.canvas.width > scratch.w || scratch.canvas.height > scratch.h) {
+            dst.setTransform(1, 0, 0, 1, 0, 0);
+            dst.beginPath();
+            dst.rect(0, 0, scratch.w, scratch.h);
+            dst.clip();
+          }
+          if (scratch.m) {
+            dst.setTransform(scratch.m.a, scratch.m.b, scratch.m.c, scratch.m.d, scratch.m.e - scratch.x, scratch.m.f - scratch.y);
+          } else {
+            dst.setTransform(1, 0, 0, 1, -scratch.x, -scratch.y);
+          }
+        }
+        if (zoom !== 1) {
+          dst.translate(at[0], at[1]);
+          dst.scale(zoom, zoom);
+        }
+        if (at && t) {
+          dst.translate(x + t.x, y + t.y);
+          dst.transform(...t.matrix);
+          dst.translate(-x - t.x, -y - t.y);
+        }
+        const groupAlpha = scratch ? 1 : alpha;
+        dst.globalAlpha = groupAlpha;
+        // `applyTint` puts `background-color` on the view to feed its CSS mask.
+        const tinted = child._kind === "image" && Boolean(child._tint && child._src);
+        if (cs.background && !tinted) {
+          dst.fillStyle = cs.background;
           shape();
-          cx.clip();
-          cx.drawImage(drawn, x, y, w, h);
-          cx.restore();
+          dst.fill();
         }
-        if (drawn !== child) freeCanvas(drawn);
-      } else if (child.classList.contains("nsh-run")) {
-        // A run that only carries an attachment's copy text has no letters to paint.
-        if (child.textContent) {
-          if (cx.canvas._letters === false) cx.canvas._letters = reaches(cx, x, y, w, h);
-          this.paintRun(cx, child, cs, x, y, w);
+        if (cs.border) {
+          const [bw, color] = cs.border;
+          dst.strokeStyle = color;
+          dst.lineWidth = bw;
+          dst.beginPath();
+          dst.roundRect(x + bw / 2, y + bw / 2, Math.max(0, w - bw), Math.max(0, h - bw), radii.map((v) => Math.max(0, v - bw / 2)));
+          dst.stroke();
+        } else if (cs.borders) {
+          const [top, right, bottom, left] = cs.borders;
+          const strokeSide = (entry, x1, y1, x2, y2) => {
+            dst.strokeStyle = entry[1];
+            dst.lineWidth = entry[0];
+            dst.beginPath();
+            dst.moveTo(x1, y1);
+            dst.lineTo(x2, y2);
+            dst.stroke();
+          };
+          if (top) strokeSide(top, x, y + top[0] / 2, x + w, y + top[0] / 2);
+          if (right) strokeSide(right, x + w - right[0] / 2, y, x + w - right[0] / 2, y + h);
+          if (bottom) strokeSide(bottom, x, y + h - bottom[0] / 2, x + w, y + h - bottom[0] / 2);
+          if (left) strokeSide(left, x + left[0] / 2, y, x + left[0] / 2, y + h);
         }
+        if (cs.outline) {
+          const [ow, color, offset] = cs.outline;
+          const delta = offset + ow / 2;
+          dst.strokeStyle = color;
+          dst.lineWidth = ow;
+          dst.beginPath();
+          dst.roundRect(
+            x - delta,
+            y - delta,
+            Math.max(0, w + 2 * delta),
+            Math.max(0, h + 2 * delta),
+            radii.map((v) => (v > 0 ? Math.max(0, v + delta) : 0)),
+          );
+          dst.stroke();
+        }
+        if (child.tagName === "IMG") {
+          if (child.complete && child.naturalWidth && this.paintable(child)) this.paintImage(dst, child, cs, x, y, w, h, radii);
+        } else if (tinted) {
+          this.paintTintedImage(dst, child, x, y, w, h, radii);
+        } else if (child.tagName === "CANVAS") {
+          const letters = node._canvas === child && node._letters && dst.canvas?._letters !== undefined && reaches(dst, x, y, w, h);
+          if (letters) dst.canvas._letters = true;
+          // Its drawing once more, for this picture alone: the page's own
+          // canvas stays on the GPU, where it is redrawn fast.
+          const drawn = letters && dst.canvas._steady ? this.steadyDrawing(node) : child;
+          // One a cross-origin image tainted (`draw`) would taint the
+          // picture, which WebGL then refuses to upload.
+          if (drawn.width && drawn.height && !drawn._tainted) {
+            // A fill's canvas inherits its view's rounded corners.
+            dst.save();
+            shape();
+            dst.clip();
+            dst.drawImage(drawn, x, y, w, h);
+            dst.restore();
+          }
+          if (drawn !== child) freeCanvas(drawn);
+        } else if (child.classList.contains("nsh-run")) {
+          // A run that only carries an attachment's copy text has no letters to paint.
+          if (child.textContent) {
+            if (dst.canvas?._letters === false) dst.canvas._letters = reaches(dst, x, y, w, h);
+            this.paintRun(dst, child, cs, x, y, w);
+          }
+        }
+        // A view that clips its content (a scroll view among them) clips it here too.
+        if (cs.clips) {
+          shape();
+          dst.clip();
+        }
+        done = this.paintTree(dst, child, base, groupAlpha, stop, owner, stamp, at && contentOrigin(child, x, y));
+      } finally {
+        if (scratch) this._filterDepth -= 1;
+        dst.restore();
       }
-      // A view that clips its content (a scroll view among them) clips it here too.
-      if (cs.clips) {
-        shape();
+      if (scratch) {
+        if (scratch.canvas._letters && cx.canvas) cx.canvas._letters = true;
+        cx.save();
+        cx.setTransform(1, 0, 0, 1, 0, 0);
+        // Clip to the bounded region so Blink/Skia sizes its internal filter layer to the view instead of the full canvas.
+        cx.beginPath();
+        cx.rect(scratch.x, scratch.y, scratch.w, scratch.h);
         cx.clip();
+        cx.globalAlpha = alpha;
+        cx.filter = scratch.filter;
+        cx.drawImage(scratch.canvas, 0, 0, scratch.w, scratch.h, scratch.x, scratch.y, scratch.w, scratch.h);
+        cx.restore();
       }
-      const done = this.paintTree(cx, child, base, alpha, stop, owner, stamp, at && contentOrigin(child, x, y));
-      cx.restore();
       if (done) return true;
     }
     return false;
@@ -10601,7 +11093,15 @@ class Player {
   }
 
   wireInput(el, field) {
-    field.addEventListener("beforeinput", (e) => this.beforeInput(field, e));
+    field.addEventListener("beforeinput", (e) => {
+      // Where the edit is made: a click moves the caret after its
+      // `pointerup`, a key before its `keyup`. Where the last edit left it,
+      // the text reported since says so. `caretMoved` measures the text, so
+      // it waits for the events after the edit.
+      const left = !el._selection && field.selectionStart === field._edited && field.selectionEnd === field._edited;
+      if (!field._composing && !left) this.reportSelection(el, field);
+      this.beforeInput(field, e);
+    });
     field.addEventListener("input", () => this.textChanged(el, field));
     field.addEventListener("scroll", () => this.inputScrolled(el, field), { passive: true });
     if (typeof ResizeObserver === "function") {
@@ -10612,6 +11112,7 @@ class Player {
     // and commits its text as typed (pinyin letters instead of the
     // characters chosen).
     field.addEventListener("compositionstart", (e) => {
+      this.reportSelection(el, field);
       field._composing = true;
       this.fieldLimit(field);
       this.compositionChanged(el, field, e.data ?? "");
@@ -10792,6 +11293,9 @@ class Player {
     if (field.value === field._known) return;
     field._known = field.value;
     field._count++;
+    // The last selection reported was in the text before.
+    el._selection = null;
+    field._edited = field.selectionStart;
     this.event(el._id, "onChangeText", { text: field.value, count: field._count });
   }
 
@@ -10805,6 +11309,10 @@ class Player {
 
   selectionChanged(el, field) {
     this.caretMoved(el, field);
+    this.reportSelection(el, field);
+  }
+
+  reportSelection(el, field) {
     if (!el._events.has("onSelectionChange")) return;
     const sel = [field.selectionStart ?? 0, field.selectionEnd ?? 0];
     if (el._selection && el._selection[0] === sel[0] && el._selection[1] === sel[1]) return;
@@ -10965,6 +11473,7 @@ class Player {
       // The app's value is never cut to `maxLength`, as on every platform
       // (the browser's `maxlength` limits only the user's edits).
       field.value = text;
+      field._edited = undefined;
       // Keep the caret as core and the native platforms do, at the end if it was there.
       if (document.activeElement === field && field.selectionStart != null) {
         let caret = atEnd ? text.length : Math.min(end, text.length);
@@ -10973,6 +11482,9 @@ class Player {
             text.charCodeAt(caret) >= 0xdc00 && text.charCodeAt(caret) <= 0xdfff) caret--;
         field.setSelectionRange(caret, caret);
         this.selectionChanged(el, field);
+      } else {
+        // The last selection reported was in the text before.
+        el._selection = null;
       }
       this.fieldLimit(field);
     }
@@ -12312,6 +12824,7 @@ class Player {
     el._restoreFocus?.blur();
     el.setAttribute("aria-modal", "true");
     this.root.append(el);
+    this.leaveFullScreen(el);
     if (this.viewportDialogs) {
       this.raise(el);
       // Alerts stay above the dialogs, as over the container.
@@ -12427,7 +12940,13 @@ class Player {
     const layers = this.frameLayers ??= new Set();
     if (layers.has(el)) return;
     layers.add(el);
-    if (layers.size > 1) return;
+    // A frame that has the whole screen cannot be lifted: once it is left (`leaveFullScreen`).
+    if (layers.size === 1 && !this.leavingFull) this.coverHost();
+  }
+
+  /** The page around the app is out of reach, and the app's iframe over it, for the layers held (`holdFrame`). */
+  coverHost() {
+    const layers = this.frameLayers;
     this.viewportPageRelease = lockViewportPage(this.root);
     if (window.parent === window) return;
     const root = this.root, box = root.getBoundingClientRect();
@@ -12686,6 +13205,26 @@ class Player {
       if (child === this.live || child === this.values || child.classList.contains("nsh-error")) continue;
       child.inert = (child._kind === "modal" && !!child._leaving) || (!!top && child !== top);
     }
+  }
+
+  /** A web view's page or a video that has the whole screen gives it up for
+   * `top`, the newest modal or alert, unless it is inside it: the browser
+   * draws the full-screen element over the root, and gives nothing around
+   * it the focus or a press, a layer over the window included. What the
+   * modal or alert could not have meanwhile it gets once the screen is
+   * left: the focus, and the page around the app (`coverHost`). */
+  leaveFullScreen(top) {
+    const full = document.fullscreenElement;
+    if (this.leavingFull || !top || !full || full === this.root || !this.root.contains(full) || top.contains(full)) return;
+    const leaving = this.leavingFull = { focus: null };
+    const left = () => {
+      this.leavingFull = null;
+      if (this.frameLayers?.size && !this.viewportPageRelease) this.coverHost();
+      if (leaving.focus !== null) this.op_cmd(["cmd", leaving.focus, "focus"]);
+      this.focusPending();
+      this.dialogs?.[this.dialogs.length - 1]?._focus?.focus({ preventScroll: true });
+    };
+    document.exitFullscreen().then(left, left);
   }
 
   // Web views and videos
@@ -12980,6 +13519,10 @@ class Player {
     const el = this.view(id);
     switch (name) {
       case "focus":
+        if (this.leavingFull) {
+          this.leavingFull.focus = id;
+          break;
+        }
         if (el?._field) {
           if (this.keysOff(el)) break;
           el._field.focus();
@@ -12992,6 +13535,7 @@ class Player {
         // A view that is not a field lets go of the focus it holds only: a
         // field focused elsewhere keeps it. The root (`dismiss_keyboard`)
         // blurs whatever has the focus.
+        if (this.leavingFull && (id === ROOT_ID || id === this.leavingFull.focus)) this.leavingFull.focus = null;
         const active = document.activeElement;
         if (el?._field) el._field.blur();
         else if (id === ROOT_ID || (el && el.contains(active)) || active?._link?.node === id) active?.blur?.();
@@ -14520,7 +15064,9 @@ class Player {
     const desktop = this.desktopUI;
     const backdrop = document.createElement("div");
     backdrop.className = sheet ? "nsh-dialog-backdrop nsh-sheet-backdrop" : "nsh-dialog-backdrop";
-    const focused = document.activeElement;
+    // Until the screen is left (`leaveFullScreen`) the alert under this one has yet to get its focus.
+    const under = this.leavingFull && this.dialogs?.[this.dialogs.length - 1];
+    const focused = under?._focus ?? document.activeElement;
     const restore = focused !== document.body && this.root.contains(focused) ? focused : null;
     let answered = false;
     // A tap's compatibility click lands after the press that opened the
@@ -14658,7 +15204,9 @@ class Player {
     }
     backdrop.addEventListener("click", (e) => e.target === backdrop && down === backdrop && cancelable && close(-1));
     backdrop.append(box);
+    backdrop._focus = focus;
     this.root.append(backdrop);
+    this.leaveFullScreen(backdrop);
     if (this.viewportDialogs) this.raise(backdrop);
     (this.dialogs ??= []).push(backdrop);
     this.scopeFocus();
@@ -15135,6 +15683,9 @@ class Player {
     window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
     window.addEventListener("pointercancel", (e) => this.textDragPointer(e), true);
     window.addEventListener("mousemove", (e) => this.textDragMove(e), true);
+    // A page that asked for the whole screen before a modal or alert opened gets it after.
+    document.addEventListener("fullscreenchange", () =>
+      this.leaveFullScreen(this.dialogs?.[this.dialogs.length - 1] ?? this.topModal()));
     // A selectable view's `onSelectionChange`: what a copy would give.
     document.addEventListener("selectionchange", () => {
       this.mendTextSelection();
