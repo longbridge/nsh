@@ -1060,10 +1060,13 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
                 }
                 input.replacing.set(true);
                 if let Some(secret) = &secret {
-                    let at = byte_at(&secret.borrow(), *pos);
+                    let (start, at) = (*pos, byte_at(&secret.borrow(), *pos));
                     secret.borrow_mut().insert_str(at, fit);
                     let bullets: String = fit.chars().map(|_| BULLET).collect();
                     t.insert_text(&bullets, pos);
+                    // GTK takes no more than it has room for.
+                    let taken = at + byte_at(fit, *pos - start);
+                    secret.borrow_mut().replace_range(taken..at + fit.len(), "");
                 } else {
                     t.insert_text(fit, pos);
                 }
@@ -3828,8 +3831,14 @@ mod tests {
             assert_eq!(holds(), ("sé€r".into(), (3, 3)));
             line.insert_text("x", &mut 9);
             assert_eq!(holds(), ("sé€rx".into(), (3, 3)));
-            state.replace_text("sé€t");
-            assert_eq!(holds(), ("sé€t".into(), (3, 3)));
+            // GTK has room for 64 KB, bullets or not.
+            line.insert_text(&"é".repeat(40_000), &mut 5);
+            let length = holds().0.chars().count();
+            assert_eq!(length, usize::from(line.text_length()));
+            for text in ["••••", "sé€t"] {
+                state.replace_text(text);
+                assert_eq!(holds(), (text.into(), (3, 3)));
+            }
             if masks(&config(true)) {
                 assert_eq!(line.text(), "••••");
                 let entry = text_box(&field).and_downcast::<gtk::PasswordEntry>();
