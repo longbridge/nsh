@@ -2,15 +2,19 @@ package com.longbridge.nsh;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.Paint;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.text.Layout;
+import android.text.Spannable;
+import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextWatcher;
 import android.text.method.ArrowKeyMovementMethod;
+import android.text.style.LineHeightSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -74,6 +78,14 @@ final class InputBox extends FrameLayout implements Node {
     private int inputType;
     /** {@link #configure} gives the focus back to the EditText, which has kept it for the app. */
     private boolean refocusing;
+    /** Active multiline line height (px, 0 when unset) and the font metrics it centers around. */
+    private float lineHeightPx;
+    private int lineAscent, lineDescent;
+    /** Placeholder last applied to the field (for avoiding redundant {@code setHint} calls). */
+    private String lastPlaceholder;
+    /** Tracked across {@code TextWatcher} callbacks so single-paragraph edits stay O(1). */
+    private boolean editTouchedNewline;
+    private int editStart, editAfter;
 
     /** It has had its first props (an `autoFocus` then focuses it). */
     boolean isConfigured() {
@@ -364,14 +376,23 @@ final class InputBox extends FrameLayout implements Node {
         defaultHintColors = edit.getHintTextColors();
         edit.addTextChangedListener(new TextWatcher() {
             @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+                if (applying || lineHeightPx <= 0f) return;
+                editTouchedNewline = containsNewline(s, start, start + count);
+            }
 
             @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (applying || lineHeightPx <= 0f) return;
+                editStart = start;
+                editAfter = count;
+                if (!editTouchedNewline) editTouchedNewline = containsNewline(s, start, start + count);
+            }
 
             @Override
             public void afterTextChanged(Editable s) {
                 if (applying) return;
+                if (lineHeightPx > 0f) repairLineHeightSpans(s, editStart, editAfter, editTouchedNewline);
                 // Reconfiguring (filters, input type) sets the same text
                 // again: only real edits count.
                 String text = s.toString();
@@ -564,7 +585,7 @@ final class InputBox extends FrameLayout implements Node {
                    boolean secure, int keyboard, int returnKey, int capitalize, boolean autoCorrect, boolean spellCheck,
                    boolean multiline, int maxLength, boolean editable, boolean autoFocus, boolean selectOnFocus,
                    boolean hasSelectionColor, int selectionColor, boolean hasCaretColor, int caretColor,
-                   int submit, boolean rtl, String fontFeatures, String fontAxes) {
+                   int submit, boolean rtl, String fontFeatures, String fontAxes, float lineHeightDp) {
         boolean wasEditable = this.editable, wasMultiline = this.multiline;
         boolean restart = ((this.submit != submit && multiline) || (!wasEditable && editable)) && configured;
         this.multiline = multiline;
@@ -575,7 +596,6 @@ final class InputBox extends FrameLayout implements Node {
         edit.setLetterSpacing(TextLayouts.letterSpacing(letterSpacingDp, fontSizeDp));
         int horizontal = TextLayouts.horizontalGravity(align, rtl);
         edit.setGravity(horizontal | (multiline ? Gravity.TOP : Gravity.CENTER_VERTICAL));
-        edit.setHint(placeholder);
         if (hasPlaceholderColor) edit.setHintTextColor(placeholderColor);
         else if (defaultHintColors != null) edit.setHintTextColor(defaultHintColors);
         int type;
@@ -690,6 +710,7 @@ final class InputBox extends FrameLayout implements Node {
         }
         // A focused field that turns read-only keeps its focus and selection, but its keyboard goes away.
         if (!editable && edit.hasFocus()) hideKeyboard();
+        applyLineHeight(multiline ? lineHeightDp : 0f, placeholder);
         edit.setShowSoftInputOnFocus(editable);
         if (hasCaretColor && Build.VERSION.SDK_INT >= 29) {
             edit.setTextCursorDrawable(new ColorDrawable(caretColor) {
@@ -1202,9 +1223,13 @@ final class InputBox extends FrameLayout implements Node {
         // before its caret) keeps the caret after it, where an input method
         // reads the text it moves through.
         boolean atEnd = start == selection && selection == edit.length();
-        if (!atEnd || !refill(text)) {
-            edit.setText(text);
+        boolean refilled = atEnd && refill(text);
+        if (!refilled) {
+            edit.setText(lineHeightPx > 0f ? styledWithLineHeight(text) : text);
             undoStale = false;
+        } else if (lineHeightPx > 0f) {
+            Editable content = edit.getText();
+            if (content != null) repairLineHeightSpans(content, 0, content.length(), true);
         }
         edit.setSelection(atEnd ? text.length() : Math.min(Math.max(selection, 0), text.length()));
         applying = false;
@@ -1217,6 +1242,255 @@ final class InputBox extends FrameLayout implements Node {
                     new Object[] {(double) newStart, (double) newEnd});
         }
         return false;
+    }
+
+    /**
+     * Matches {@link TextLayouts}'s fixed line height ({@link TextLayouts#linePixels} and half-leading around the
+     * field's own font metrics) on one paragraph of a multiline {@code EditText}.
+     *
+     * <p>One span per paragraph keeps {@code DynamicLayout} from reflowing the entire document on every keystroke
+     * ({@code LineHeightSpan} extends {@code WrapTogetherSpan}). Reading the fixed font metrics from {@link InputBox}
+     * keeps wrapped lines symmetric even though {@code StaticLayout} reuses its {@code FontMetricsInt} across lines of
+     * a paragraph, and allows changing {@code lineHeight} without removing and re-adding every span or disrupting an
+     * active input method composition.
+     */
+    private final class LineHeight implements LineHeightSpan {
+        @Override
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int v,
+                                 Paint.FontMetricsInt fm) {
+            float heightPx = lineHeightPx;
+            int current = lineDescent - lineAscent;
+            if (heightPx <= 0f || current <= 0) return;
+            int lineTop = v;
+            // During a single-paragraph DynamicLayout reflow of a later paragraph, StaticLayout starts `v` at 0
+            // while the existing layout still holds the unchanged line top of `spanStart`.
+            if (spanstartv == 0 && text instanceof Spanned) {
+                int spanStart = ((Spanned) text).getSpanStart(this);
+                if (spanStart > 0) {
+                    Layout layout = edit.getLayout();
+                    if (layout != null && layout.getLineCount() > 0 && spanStart <= text.length()) {
+                        lineTop = layout.getLineTop(layout.getLineForOffset(spanStart)) + v;
+                    }
+                }
+            }
+            applyLineHeightMetrics(heightPx, lineAscent, lineDescent, lineTop, fm);
+        }
+    }
+
+    /** Same fixed line height on the placeholder ({@code hint}) so its first line sits on the typed text's baseline. */
+    private static final class HintLineHeight implements LineHeightSpan {
+        private final float heightPx;
+        private final int fontAscent, fontDescent;
+
+        HintLineHeight(float heightPx, int fontAscent, int fontDescent) {
+            this.heightPx = heightPx;
+            this.fontAscent = fontAscent;
+            this.fontDescent = fontDescent;
+        }
+
+        @Override
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int v,
+                                 Paint.FontMetricsInt fm) {
+            applyLineHeightMetrics(heightPx, fontAscent, fontDescent, v, fm);
+        }
+    }
+
+    private static void applyLineHeightMetrics(float heightPx, int fontAscent, int fontDescent, int lineTop,
+                                               Paint.FontMetricsInt fm) {
+        int current = fontDescent - fontAscent;
+        if (heightPx <= 0f || current <= 0) return;
+        int height = TextLayouts.linePixels(heightPx, lineTop);
+        int extra = height - current;
+        int top = extra / 2;
+        fm.ascent = fontAscent - top;
+        fm.top = fm.ascent;
+        fm.descent = fontDescent + extra - top;
+        fm.bottom = fm.descent;
+    }
+
+    /**
+     * Applies (or clears) a multiline field's explicit {@code lineHeight} and its styled placeholder after the paint
+     * has its final size, typeface and axes. Single-line fields always pass {@code 0}.
+     */
+    private void applyLineHeight(float lineHeightDp, String placeholder) {
+        float nextPx = lineHeightDp > 0f ? lineHeightDp * mounter.density : 0f;
+        int nextAscent = 0, nextDescent = 0;
+        if (nextPx > 0f) {
+            Paint.FontMetricsInt fm = edit.getPaint().getFontMetricsInt();
+            nextAscent = fm.ascent;
+            nextDescent = fm.descent;
+        }
+        boolean wasActive = lineHeightPx > 0f;
+        boolean nowActive = nextPx > 0f;
+        boolean changed = nextPx != lineHeightPx || nextAscent != lineAscent || nextDescent != lineDescent;
+        lineHeightPx = nextPx;
+        lineAscent = nextAscent;
+        lineDescent = nextDescent;
+
+        Editable content = edit.getText();
+        if (content != null) {
+            if (!nowActive) {
+                if (wasActive) {
+                    if (edit.getLayout() != null) edit.setBreakStrategy(edit.getBreakStrategy());
+                    removeAllLineHeightSpans(content);
+                }
+            } else if (!wasActive) {
+                if (edit.getLayout() != null) edit.setBreakStrategy(edit.getBreakStrategy());
+                resetLineHeightSpans(content);
+            } else if (changed) {
+                if (content.getSpans(0, Math.min(1, content.length()), LineHeight.class).length == 0) {
+                    resetLineHeightSpans(content);
+                }
+                if (edit.getLayout() != null) edit.setBreakStrategy(edit.getBreakStrategy());
+            } else if (content.getSpans(0, Math.min(1, content.length()), LineHeight.class).length == 0) {
+                resetLineHeightSpans(content);
+            }
+        }
+
+        if (!configured || changed || !java.util.Objects.equals(placeholder, lastPlaceholder)) {
+            lastPlaceholder = placeholder;
+            if (nowActive && placeholder != null && !placeholder.isEmpty()) {
+                SpannableString styled = new SpannableString(placeholder);
+                styled.setSpan(new HintLineHeight(nextPx, nextAscent, nextDescent), 0, placeholder.length(),
+                        Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+                edit.setHint(styled);
+            } else {
+                edit.setHint(placeholder);
+            }
+        }
+    }
+
+    private void removeAllLineHeightSpans(Editable s) {
+        for (LineHeight sp : s.getSpans(0, s.length(), LineHeight.class)) s.removeSpan(sp);
+    }
+
+    private void resetLineHeightSpans(Editable s) {
+        removeAllLineHeightSpans(s);
+        attachParagraphSpans(s, 0, s.length());
+    }
+
+    /**
+     * Keeps one {@link LineHeight} span per paragraph after an edit. Ordinary typing within a paragraph hits the O(1)
+     * fast path without mutating spans; newline insertions/deletions repair only the touched paragraph range.
+     */
+    private void repairLineHeightSpans(Editable s, int changeStart, int changeCount, boolean touchedNewline) {
+        int len = s.length();
+        int from = Math.max(0, Math.min(changeStart, len));
+        int to = Math.max(from, Math.min(changeStart + Math.max(0, changeCount), len));
+        int rangeStart = paragraphStart(s, from);
+        int rangeEnd = paragraphEnd(s, to);
+        LineHeight[] spans = s.getSpans(rangeStart, rangeEnd, LineHeight.class);
+        if (!touchedNewline && hasExactParagraphSpan(s, spans, rangeStart, rangeEnd, len)) return;
+        int repairStart = rangeStart;
+        int repairEnd = rangeEnd;
+        for (LineHeight sp : spans) {
+            int spStart = s.getSpanStart(sp);
+            int spEnd = s.getSpanEnd(sp);
+            if (!spanOverlapsRepair(spStart, spEnd, rangeStart, rangeEnd, len)) continue;
+            if (spStart < repairStart) repairStart = paragraphStart(s, spStart);
+            if (spEnd > repairEnd) repairEnd = paragraphEnd(s, spEnd - 1);
+        }
+        if (repairStart != rangeStart || repairEnd != rangeEnd) {
+            spans = s.getSpans(repairStart, repairEnd, LineHeight.class);
+        }
+        boolean hadSpan = false;
+        for (LineHeight sp : spans) {
+            int spStart = s.getSpanStart(sp);
+            int spEnd = s.getSpanEnd(sp);
+            if (spanOverlapsRepair(spStart, spEnd, repairStart, repairEnd, len)) {
+                hadSpan = true;
+                s.removeSpan(sp);
+            }
+        }
+        attachParagraphSpans(s, repairStart, repairEnd);
+        // LineHeight intentionally omits UpdateLayout so typing does not trigger TextView's full relayout.
+        // When an external edit (such as undo) restores text without our spans, discard the cached layout once.
+        if (!hadSpan && len > 0 && edit.getLayout() != null) {
+            edit.setBreakStrategy(edit.getBreakStrategy());
+        }
+    }
+
+    private static boolean hasExactParagraphSpan(Editable s, LineHeight[] spans, int rangeStart, int rangeEnd, int len) {
+        boolean endsWithNewline = rangeEnd > rangeStart && s.charAt(rangeEnd - 1) == '\n';
+        int expectedFlags = endsWithNewline ? Spanned.SPAN_INCLUSIVE_EXCLUSIVE : Spanned.SPAN_INCLUSIVE_INCLUSIVE;
+        boolean found = false;
+        for (LineHeight sp : spans) {
+            int spStart = s.getSpanStart(sp);
+            int spEnd = s.getSpanEnd(sp);
+            if (spStart < spEnd) {
+                if (spEnd <= rangeStart || spStart >= rangeEnd) continue;
+            } else {
+                // Zero-length trailing span at `len` after a trailing '\n' belongs to the next (empty) line.
+                if (rangeStart < rangeEnd) {
+                    if (spStart < rangeStart || spStart > rangeEnd) continue;
+                    if (spStart == rangeEnd && (rangeEnd < len || endsWithNewline)) continue;
+                } else if (spStart != rangeStart) {
+                    continue;
+                }
+            }
+            if (found || spStart != rangeStart || spEnd != rangeEnd
+                    || (s.getSpanFlags(sp) & Spanned.SPAN_POINT_MARK_MASK) != expectedFlags) {
+                return false;
+            }
+            found = true;
+        }
+        return found;
+    }
+
+    private static boolean spanOverlapsRepair(int spStart, int spEnd, int repairStart, int repairEnd, int len) {
+        if (spStart < spEnd) return spEnd > repairStart && spStart < repairEnd;
+        if (repairStart == repairEnd) return spStart == repairStart;
+        return spStart >= repairStart && (spStart < repairEnd || (spStart == repairEnd && repairEnd == len));
+    }
+
+    private SpannableString styledWithLineHeight(String text) {
+        SpannableString styled = new SpannableString(text);
+        attachParagraphSpans(styled, 0, text.length());
+        return styled;
+    }
+
+    private void attachParagraphSpans(Spannable s, int from, int to) {
+        int len = s.length();
+        int pos = from;
+        while (pos < to) {
+            int nl = indexOfNewline(s, pos, to);
+            int end = nl < 0 ? to : nl + 1;
+            int flags = nl < 0 ? Spanned.SPAN_INCLUSIVE_INCLUSIVE : Spanned.SPAN_INCLUSIVE_EXCLUSIVE;
+            s.setSpan(new LineHeight(), pos, end, flags);
+            pos = end;
+        }
+        // Keep a trailing inclusive-inclusive anchor on empty text or right after a trailing '\n'
+        // so the very first character typed on that line immediately inherits the paragraph span.
+        if (to == len && (len == 0 || s.charAt(len - 1) == '\n')) {
+            s.setSpan(new LineHeight(), len, len, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        }
+    }
+
+    private static boolean containsNewline(CharSequence s, int start, int end) {
+        for (int i = Math.max(0, start), n = Math.min(s.length(), end); i < n; i++) {
+            if (s.charAt(i) == '\n') return true;
+        }
+        return false;
+    }
+
+    private static int indexOfNewline(CharSequence s, int from, int to) {
+        for (int i = from; i < to; i++) {
+            if (s.charAt(i) == '\n') return i;
+        }
+        return -1;
+    }
+
+    private static int paragraphStart(CharSequence s, int offset) {
+        int i = offset;
+        while (i > 0 && s.charAt(i - 1) != '\n') i--;
+        return i;
+    }
+
+    private static int paragraphEnd(CharSequence s, int offset) {
+        int i = offset, len = s.length();
+        while (i < len && s.charAt(i) != '\n') i++;
+        if (i < len) i++;
+        return i;
     }
 
     /**

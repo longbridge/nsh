@@ -54,10 +54,10 @@ public final class InputCompositionRegression extends Instrumentation {
 
     private static void composes(HostActivity host, boolean multiline) {
         InputBox input = input(host);
-        configure(input, 0xff000000, false, multiline, true);
+        configure(input, 0xff000000, false, multiline, true, multiline ? 24 : 0);
         InputConnection method = input.edit.onCreateInputConnection(new EditorInfo());
         method.setComposingText("ni", 1);
-        configure(input, 0xffff0000, false, multiline, true);
+        configure(input, 0xffff0000, false, multiline, true, multiline ? 28 : 0);
         String was = multiline ? "a multiline input" : "an input";
         check(BaseInputConnection.getComposingSpanStart(input.edit.getText()) == 0, was + " lost its composition");
         method.setComposingText("nih", 1);
@@ -136,8 +136,13 @@ public final class InputCompositionRegression extends Instrumentation {
     }
 
     private static void configure(InputBox input, int color, boolean secure, boolean multiline, boolean editable) {
+        configure(input, color, secure, multiline, editable, 0);
+    }
+
+    private static void configure(InputBox input, int color, boolean secure, boolean multiline, boolean editable,
+                                  float lineHeightDp) {
         input.configure(16, 400, false, color, null, 0, 0, "", false, 0, secure, 0, 0, 0, true, true, multiline, -1,
-                editable, false, false, false, 0, false, 0, multiline ? 2 : 1, false, null, null);
+                editable, false, false, false, 0, false, 0, multiline ? 2 : 1, false, null, null, lineHeightDp);
     }
 
     private static void check(boolean holds, String message) {

@@ -1057,6 +1057,18 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+- **Android, multiline input `lineHeight`**: `EditText` does not take `lineHeight` on its own, and
+  `setLineSpacing` / `setLineHeight` put all extra space below each line (no top half-leading, no space on the last
+  line, whole-pixel rounding per line that drifts from `TextLayouts.linePixels`, and no shrinking below the font's
+  height). A single `LineHeightSpan` across the whole `Editable` matches `TextLayouts`, but because `LineHeightSpan`
+  extends `WrapTogetherSpan`, `DynamicLayout` then reflows every paragraph in the document on every keystroke.
+  `InputBox` therefore attaches one `LineHeightSpan` per paragraph (`SPAN_INCLUSIVE_EXCLUSIVE` on lines ending in `\n`,
+  `SPAN_INCLUSIVE_INCLUSIVE` on the last line and an empty trailing anchor) and a matching span on the placeholder
+  `hint`, reading fixed paint `FontMetricsInt` so wrapped lines stay symmetric across `StaticLayout`'s reused metrics
+  and offsetting single-paragraph `DynamicLayout` reflows by the paragraph's existing `lineTop`. Single-line fields
+  keep natural metrics (`#480`, `#1929`). Android's `StaticLayout` / `DynamicLayout` never invokes `LineHeightSpan` on
+  a 0-character final line (an empty field without a placeholder, or the empty line after a trailing `\n`), which
+  keeps the font's natural height until a character is typed (`tests/input-line-height/run.py`).
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on
