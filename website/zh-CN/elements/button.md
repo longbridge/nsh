@@ -194,6 +194,8 @@ fn save(saving: Signal<bool>) -> impl IntoElement {
 }
 ```
 
+禁用的按钮还会失去键盘焦点。只是暂时不可用、又必须保留焦点的按钮不要禁用：在 `onPress` 里忽略按压，用自己的样式调暗它，并用一行文字说明原因，再用按钮的 [`accessibilityDescribedBy`](../docs/accessibility.md#说明另一个元素的元素) 指出这行文字，屏幕阅读器就会随按钮读出原因。它自己的操作正在进行时，用 `busy` 表示。
+
 <a id="the-current-item-with-selected"></a>
 
 ## 用 selected 标出当前项

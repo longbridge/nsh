@@ -199,6 +199,11 @@ fn save(saving: Signal<bool>) -> impl IntoElement {
 }
 ```
 
+A disabled button also gives the keyboard focus up. One that is off for a moment and must keep it stays enabled:
+ignore the press in `onPress`, dim it with your own style, and show why in a line of text that the button's
+[`accessibilityDescribedBy`](../docs/accessibility.md#an-element-that-describes-another) names, so that screen readers
+read the reason with the button. While its own action runs, `busy` says so.
+
 ## The current item with selected
 
 `selected` shows a button as the current one of its kind or as the trigger of what is open: the folder a sidebar
