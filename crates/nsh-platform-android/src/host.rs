@@ -3135,6 +3135,22 @@ extern "system" fn Java_com_longbridge_nsh_Native_perfWork(
     }
 }
 
+/// The UI thread started applying a batch `nanos` after the engine thread
+/// handed it over (`NshView.submit`), while the performance monitor runs.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfHop(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    nanos: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    if let Some(fps) = &mut *host.fps.lock().unwrap_or_else(|e| e.into_inner()) {
+        fps.hopped(std::time::Duration::from_nanos(nanos.max(0) as u64));
+    }
+}
+
 /// The display refreshed while the performance monitor runs (its own
 /// `Choreographer` frame callback); `period_nanos`: the display's refresh
 /// period.

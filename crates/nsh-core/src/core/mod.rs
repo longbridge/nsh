@@ -1504,6 +1504,14 @@ impl Node {
             .is_some_and(|overlay| overlay.native_anchor.is_some() || overlay.tab_after.is_some())
     }
 
+    /// Whether it is a horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`).
+    fn content_from_right(&self) -> bool {
+        self.rtl
+            && self.kind == Kind::Scroll
+            && self.scroll.as_ref().is_some_and(|scroll| scroll.horizontal)
+    }
+
     /// The touch, accessibility and test properties as platforms take
     /// them: the `pointer-events-*` classes around it apply unless a prop
     /// says otherwise, a `disabled` view is so for screen readers too (as a
@@ -1545,6 +1553,7 @@ impl Node {
                 crate::geometry::Axis::Vertical
             });
         }
+        props.right_to_left = self.content_from_right();
         props
     }
 

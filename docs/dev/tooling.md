@@ -710,7 +710,9 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   `host_module`), a faked export or member (`Export.member`, and a flat default module's object member) becomes the
   stand-in (`host_channel.rs` `stand_in`): a value, a function returning it, or a function whose calls cross as
   `HostBridge::call_module_fake` of `<specifier>#<path>`, its arguments a JSON array, without the `host` capability's
-  check or a time limit, answered by the test's function like a handler's. Their handlers
+  check or a time limit, answered by the test's function like a handler's. Only what it throws differs: a handler's
+  error is its message, as an embedding app's is, a stand-in's keeps its properties, as a module's does
+  (`HostCall::throw` with `Exception::thrown`, made an error again by `host_channel.rs` `rethrown`). Their handlers
   (`HostChannel::handle_module_fake`) are kept apart from the embedding app's: `host.call` never reaches them, and
   they leave the channel unconfigured, so `host.available()` and a page host (`web.host`) stay as they were;
 - images are not loaded: an image's size (`ImageInfo`) is answered with an error, as a failed load (a `TextView` asks

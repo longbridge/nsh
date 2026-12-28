@@ -654,7 +654,19 @@ impl Pipeline {
         }
     }
 
+    /// Stops `voice` and takes it out of the pipeline.
+    ///
+    /// The pipeline may be changing state at the same time, on a thread of
+    /// GStreamer's: starting ends there, once the output has its first
+    /// samples, by setting every element to playing. A source stopped here
+    /// and not yet out of the pipeline was started again by it, then freed
+    /// here with its thread running: a crash, or a GStreamer assertion that
+    /// aborts the app. Locked first, then stopped, it stays stopped: the stop
+    /// waits for a change that already reached it, and a later one skips it.
+    /// (Taking it out of the pipeline first is not enough: the other thread
+    /// may hold it already.)
     fn remove(&self, voice: Voice) {
+        voice.src.lock_state();
         let _ = voice.src.set_state(gst::STATE_NULL);
         if let Some(src_pad) = voice.src.static_pad("src") {
             src_pad.unlink_pad(&voice.pad);
@@ -1044,6 +1056,35 @@ mod tests {
             mixer.play(1, &pcm, 1.0, 1.0).unwrap();
         }
         assert_eq!(mixer.voices(), MAX_VOICES);
+    }
+
+    /// A voice stopped while the pipeline still starts stays stopped. The
+    /// end of the start, on a thread of GStreamer's, used to set it playing
+    /// again before it was out of the pipeline, and it was freed with its
+    /// thread running, which aborted the process.
+    #[test]
+    fn a_voice_stopped_during_the_start_stays_stopped() {
+        let pcm = decode(tone(1000), Duration::from_secs(5)).unwrap().pcm;
+        let mut running = 0;
+        for _ in 0..100 {
+            let mut mixer = Pipeline::started("fakesink");
+            // Kept, so that one left running is not freed.
+            let mut sources = Vec::new();
+            for sound in 0..40 {
+                mixer.play(sound, &pcm, 1.0, 1.0).unwrap();
+                sources.push(mixer.voices[0].src.clone());
+                mixer.stop(sound);
+            }
+            assert_eq!(mixer.pipeline.state(), gst::STATE_PLAYING);
+            drop(mixer);
+            for source in sources {
+                if source.state() != gst::STATE_NULL {
+                    running += 1;
+                    let _ = source.set_state(gst::STATE_NULL);
+                }
+            }
+        }
+        assert_eq!(running, 0, "stopped voices run again");
     }
 
     /// Plays and stops overlapping voices as fast as an app may, through

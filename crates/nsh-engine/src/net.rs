@@ -30,7 +30,7 @@ use std::{
 };
 
 use ureq::{
-    Agent, ResponseExt, SendBody, http,
+    Agent, AsSendBody, Body, ResponseExt, SendBody, http,
     unversioned::{
         resolver::DefaultResolver,
         transport::{
@@ -414,6 +414,23 @@ impl Read for BodyReader {
     }
 }
 
+/// Runs `request`, on Windows through the proxy set there when the
+/// environment names none.
+fn send(
+    agent: &Agent,
+    #[cfg_attr(not(windows), allow(unused_variables))] url: &str,
+    request: http::Request<impl AsSendBody>,
+) -> Result<http::Response<Body>, ureq::Error> {
+    #[cfg(windows)]
+    if agent.config().proxy().is_none()
+        && let Some(proxy) = nsh_core::system_proxy::for_url(url)
+        && let Ok(proxy) = ureq::Proxy::new(&proxy)
+    {
+        return agent.run(agent.configure_request(request).proxy(Some(proxy)).build());
+    }
+    agent.run(request)
+}
+
 /// Makes the request and reports its response, on the request's thread.
 fn run(
     agent: &Agent,
@@ -433,7 +450,7 @@ fn run(
         builder = builder.header(name, value);
     }
     let mut response = match (request.body, body) {
-        (HttpBody::Bytes(bytes), _) => agent.run(builder.body(bytes)?)?,
+        (HttpBody::Bytes(bytes), _) => send(agent, &request.url, builder.body(bytes)?)?,
         (HttpBody::Stream, Some(chunks)) => {
             let reader = BodyReader {
                 chunks,
@@ -442,9 +459,13 @@ fn run(
                 events: events.clone(),
                 done: false,
             };
-            agent.run(builder.body(SendBody::from_owned_reader(reader))?)?
+            send(
+                agent,
+                &request.url,
+                builder.body(SendBody::from_owned_reader(reader))?,
+            )?
         }
-        _ => agent.run(builder.body(())?)?,
+        _ => send(agent, &request.url, builder.body(())?)?,
     };
     let url = response.get_uri();
     let redirected = *url != requested;

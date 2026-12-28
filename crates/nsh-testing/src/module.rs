@@ -2304,27 +2304,29 @@ impl RouteServer {
 
     /// Answers the app's call (or post) with its handler's function: what
     /// it returns resolves the call, what it throws rejects it (the app's
-    /// to handle, not the test's failure).
+    /// to handle, not the test's failure). An embedding app's error is a
+    /// message; a module's has properties, so a stand-in's crosses whole.
     fn answer_host(
         &self,
         index: usize,
         mut call: HostCall,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>>>> {
         let data = call.take_data();
-        let answer = match &self.host_handlers[index].1 {
-            HostFunction::Host(function) => function.call_async(data),
+        let (answer, stand_in) = match &self.host_handlers[index].1 {
+            HostFunction::Host(function) => (function.call_async_traced(data), false),
             HostFunction::Module(function) => {
                 let args = match data {
                     JsonValue::Array(args) => args,
                     other => vec![other],
                 };
-                function.call_async(FakeArgs(args))
+                (function.call_async_traced(FakeArgs(args)), true)
             }
         };
         Box::pin(async move {
             match answer.await {
                 Ok(value) => call.resolve(value),
-                Err(error) => call.reject(error.to_string()),
+                Err(error) if stand_in => call.throw(error),
+                Err(error) => call.reject(error.message),
             }
             Ok(())
         })
