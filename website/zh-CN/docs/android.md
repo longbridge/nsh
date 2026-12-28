@@ -53,8 +53,8 @@ APK 用 SDK 的 build tools 构建，不需要 Gradle；除非传入发布用的
 
 NSH 以 16 KB ELF 对齐构建 `libnsh.so`。发布版 APK 中的原生库经过压缩，由 Android 在安装应用时解出；开发版 APK 和 App Bundle
 中的原生库不压缩，按 16 KB ZIP 边界存放。
-release APK 中的 `libnsh.so` 不带符号表和调试信息。完整的库位于运行时旁的 `symbols/<abi>/libnsh.so`（Rust 应用的在
-`.nsh/rust/android-rust-release/symbols/<abi>/`）：把它交给 `ndk-stack`，或作为原生调试符号上传到 Play Console，即可还原原生崩溃堆栈。
+release APK 中的 `libnsh.so` 不带符号表和调试信息。由 `nsh package` 构建时，完整的库是
+`.nsh/rust/android-release/symbols/<abi>/libnsh.so`（Rust 应用的在 `.nsh/rust/android-rust-release/symbols/<abi>/`），否则在预构建运行时旁的 `symbols/<abi>/`：把它交给 `ndk-stack`，或作为原生调试符号上传到 Play Console，即可还原原生崩溃堆栈。
 
 ## 上传到 Google Play
 

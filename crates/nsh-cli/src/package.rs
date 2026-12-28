@@ -2437,16 +2437,39 @@ pub(crate) fn release_name_and_id(
 }
 
 /// Whether a pure-TSX package builds its own runner from source instead of
-/// using the prebuilt runtime (and its link kit when available).
+/// using the prebuilt runtime.
 ///
-/// Pure-TSX apps package from the prebuilt fat-LTO runtime (and its link kit,
-/// which dead-strips unused `nsh/base` parts in under a second), except for
-/// cross-architecture macOS packages (`--arch x86_64` / `--arch universal` on
-/// Apple silicon, or vice versa) where an installed distribution carries only
-/// this processor's slice.
+/// A pure-TSX app packages the prebuilt fat-LTO runner relinked from its link
+/// kit, which drops the parts the app does not use in under a second. Without
+/// one the package would carry every part, so its runner is built instead:
+///
+/// - Android's library, which has no link kit;
+/// - a prebuilt runner that ships without one, as those of Linux and Windows
+///   on arm64 and of Intel Macs do;
+/// - cross-architecture macOS packages (`--arch x86_64` / `--arch universal`
+///   on Apple silicon, or vice versa), as an installed distribution carries
+///   only this processor's slice.
 fn needs_source_trimmed_runner(options: &PackageOptions<'_>) -> bool {
-    options.target == PackageTarget::Macos
-        && options.arch.is_some_and(|arch| arch != Arch::native())
+    let platform = match options.target {
+        PackageTarget::Android => return true,
+        PackageTarget::Macos if options.arch.is_some_and(|arch| arch != Arch::native()) => {
+            return true;
+        }
+        PackageTarget::Macos => Platform::MacOs,
+        PackageTarget::Ios => Platform::IphoneOs,
+        PackageTarget::IosSimulator => Platform::IphoneSimulator,
+        PackageTarget::Linux => Platform::Linux,
+        PackageTarget::Windows => Platform::Windows,
+        PackageTarget::Web | PackageTarget::Tui | PackageTarget::Gpui => return false,
+    };
+    ships_every_part(runtime::prebuilt_file(platform, true).as_deref())
+}
+
+/// Whether a package of the installed prebuilt `runner` would carry every
+/// part: it has no link kit to leave any out with. `None` is a checkout,
+/// which builds the runner it packages.
+fn ships_every_part(runner: Option<&Path>) -> bool {
+    runner.is_some_and(|runner| crate::runner_link::kit_for(runner).is_none())
 }
 
 /// Whether the TSX app at `entry` builds its own release runner for
@@ -8748,7 +8771,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pure_tsx_packages_skip_source_runner_unless_cross_arch() {
+    fn a_prebuilt_runner_without_a_link_kit_ships_every_part() {
+        let dir = std::env::temp_dir().join(format!("nsh-package-kit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let runner = dir.join("nsh-linux-app");
+        fs::create_dir_all(dir.join("nsh-linux-app.link")).unwrap();
+        fs::write(&runner, b"runner").unwrap();
+        assert!(ships_every_part(Some(&runner)));
+        fs::write(dir.join("nsh-linux-app.link/link.rsp"), b"").unwrap();
+        assert!(!ships_every_part(Some(&runner)));
+        assert!(!ships_every_part(None));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pure_tsx_packages_build_a_runner_only_without_a_link_kit() {
         let base = |target, arch| PackageOptions {
             entry: Path::new("App.tsx"),
             target,
@@ -8768,20 +8805,24 @@ pub(crate) mod tests {
             shared_runtime: false,
             development: false,
         };
-        // Default packaging uses the prebuilt runtime / link kit for every target.
+        // Default packaging uses the prebuilt runtime / link kit where there is one.
         for target in [
             PackageTarget::Macos,
             PackageTarget::Linux,
             PackageTarget::Windows,
             PackageTarget::Ios,
             PackageTarget::IosSimulator,
-            PackageTarget::Android,
         ] {
             assert!(
                 !needs_source_trimmed_runner(&base(target, None)),
                 "{target:?} should use prebuilt runner / link kit by default"
             );
         }
+        // Android's library has no link kit: a prebuilt one has every part.
+        assert!(needs_source_trimmed_runner(&base(
+            PackageTarget::Android,
+            None,
+        )));
         // Native macOS arch stays on the prebuilt runner / link kit; cross-arch
         // (`universal` or the other processor) builds from source.
         assert!(!needs_source_trimmed_runner(&base(

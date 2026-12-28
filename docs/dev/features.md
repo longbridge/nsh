@@ -40,10 +40,11 @@ The prebuilt runners have everything, and on macOS (arm64), iOS (arm64 device & 
 (Linux, macOS, Windows, Android, iOS) builds a release runner with only the Cargo
 features the app can reach (`crates/nsh-cli/src/native_features.rs`, on the gates of `linked_gates`) for apps with Rust
 crates and for cross-architecture macOS builds (`--arch`, `package.rs` `trimmed_runner`), linking with fat LTO over one
-codegen unit (`RUNNER_PROFILE`) for minimum binary size. Pure-TSX apps package directly from the prebuilt fat-LTO runner
-(and its link kit when present) without invoking Cargo, keeping packaging sub-second; a cross-arch source build builds
-in `.nsh/rust` from nsh's crates (the CLI's checkout, else crates.io at the CLI's version) and warns and falls back to
-the prebuilt runner on failure.
+codegen unit (`RUNNER_PROFILE`) for minimum binary size. Pure-TSX apps package the prebuilt fat-LTO runner relinked from its link kit,
+without invoking Cargo, in under a second. Where no link kit exists (Android's `libnsh.so`, the arm64 runners of Linux
+and Windows, Intel Macs, cross-arch macOS builds) the prebuilt runner would carry every part, so the app's own is built
+with Cargo (`needs_source_trimmed_runner`): in `.nsh/rust` from nsh's crates (the CLI's checkout, else crates.io at the
+CLI's version). Without Cargo, or when that build fails, the package gets the prebuilt runner.
 
 What is kept:
 
