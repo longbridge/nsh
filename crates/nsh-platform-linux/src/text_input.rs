@@ -1361,9 +1361,16 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let mut css = css(config);
     if let Editor::Area { .. } = &editor {
         // The label's lines as high as the typed ones.
+        let lines = input.lines.borrow();
         css.push_str(&placeholder_line_height(
-            input.lines.borrow().placeholder_height(&config.style),
+            lines.placeholder_height(&config.style),
         ));
+        if lines.factor != 1.0 {
+            // A number, not a length: GTK would take the tags' factors for
+            // pixels beside one.
+            use std::fmt::Write;
+            let _ = writeln!(css, "textview {{ line-height: {}; }}", lines.factor);
+        }
     } else if config.style.line_height.0 > 0.0 {
         css.push_str(&placeholder_line_height(config.style.line_height.0));
     }
@@ -1479,23 +1486,10 @@ fn place(view: &NshView, input: &InputState) {
             scroller,
             view: text,
         } => {
-            // GTK's text view leaves its adjustment as it is while it
-            // animates a scroll to the caret, and a new line starts one
-            // just before the core grows the box for it: the scroll would
-            // end a line down, at the old height, with a scroll bar.
-            // Ending it lets the allocation coming for the new height set
-            // the adjustment up again (and back to the top if everything
-            // fits).
-            if scroller.height() as f32 != content.size.height.0
-                && let Some(adjustment) = text.vadjustment()
-            {
-                adjustment.set_value(adjustment.value());
-            }
             let width = content.size.width.0.max(0.0) as i32;
             let height = label.measure(gtk::Orientation::Vertical, width).0 as f32;
             let config = input.config.borrow();
-            let line_height = input.lines.borrow().placeholder_height(&config.style);
-            let lift = placeholder_lift(text, label, &config, line_height, width);
+            let lift = placeholder_lift(text, label, &config, &input.lines.borrow(), width);
             drop(config);
             view.set_native(
                 label,
@@ -1536,11 +1530,31 @@ fn place(view: &NshView, input: &InputState) {
     }
 }
 
+/// Ends an animated scroll of `widget`, an input's scrolled text, before it is
+/// allocated another height.
+///
+/// GTK's text view leaves its adjustment as it is while it animates a scroll
+/// to the caret, and a new line starts one just before the core grows the box
+/// for it: the scroll would end a line down, at the old height, with a scroll
+/// bar. Ending it lets the allocation set the adjustment up again (and back to
+/// the top if everything fits). Any earlier, as when the core gives the new
+/// box, another key could start the scroll again before the allocation.
+pub(crate) fn end_scroll(widget: &gtk::Widget) {
+    if let Some(scroller) = widget.downcast_ref::<gtk::ScrolledWindow>()
+        && scroller
+            .child()
+            .is_some_and(|child| child.is::<gtk::TextView>())
+    {
+        let adjustment = scroller.vadjustment();
+        adjustment.set_value(adjustment.value());
+    }
+}
+
 /// Gives a text view's lines the configured height, on one baseline.
 ///
-/// A text view ignores CSS's `line-height`, so the extra space goes around
-/// the text rather than in the line (the caret is as tall as the text
-/// between these pixels): above and below a paragraph, all of it between
+/// The extra space of a `lineHeight` goes around the text rather than in the
+/// line, where CSS's `line-height` would put it (the caret is as tall as the
+/// text between these pixels): above and below a paragraph, all of it between
 /// its wrapped parts. A fallback font (CJK in a Latin font) makes a line
 /// taller and puts its baseline lower than the main font's, so with the same
 /// pixels the first such character typed would move the text down, and past
@@ -1561,18 +1575,29 @@ fn place(view: &NshView, input: &InputState) {
 /// a new width changes nothing; a wrapped line without that font is then lower
 /// than the others.
 ///
+/// A `lineHeight` lower than the main font leaves no pixels to add. Its lines
+/// are made as those without one, at the height it asks for, and the style
+/// sheet has the main font's factor ([`LineBoxes::factor`]): it also reaches
+/// the empty line at the end of a text, and spares plain text a tag. The caret
+/// keeps the font's height.
+///
 /// GTK gives an input method's composition no line height: one in a taller
 /// fallback font makes its own line taller until it is committed, with
 /// either kind of line.
-#[derive(Default)]
 struct LineBoxes {
     /// The text view and what the boxes were measured for.
-    measured: Option<(gtk::TextView, gtk::pango::FontDescription, i32)>,
-    /// The height of a line without a `lineHeight`.
+    measured: Option<(gtk::TextView, gtk::pango::FontDescription, f32)>,
+    /// The height of a line that pixels do not make: one without a
+    /// `lineHeight`, or with one lower than the main font.
     natural: f32,
+    /// The whole pixels of a line that pixels make (0: none do).
+    height: i32,
+    /// The line height factor the style sheet gives the text view, which text
+    /// without a tag takes (1: none).
+    factor: f32,
     /// The main font's ascent and height.
     main: (f32, f32),
-    /// The fonts seen in text without a `lineHeight`.
+    /// The fonts seen in text whose lines are `natural` high.
     fonts: Vec<(gtk::pango::Font, FontMetrics)>,
     /// The tags of the text that does not have the main font's box.
     tags: Vec<(ParagraphBox, gtk::TextTag)>,
@@ -1580,11 +1605,26 @@ struct LineBoxes {
     edited: Option<(i32, i32)>,
 }
 
+impl Default for LineBoxes {
+    fn default() -> Self {
+        Self {
+            measured: None,
+            natural: 0.0,
+            height: 0,
+            factor: 1.0,
+            main: (0.0, 0.0),
+            fonts: Vec::new(),
+            tags: Vec::new(),
+            edited: None,
+        }
+    }
+}
+
 impl LineBoxes {
     /// Measures the boxes for `style`, unless they are measured already.
     fn configure(&mut self, view: &gtk::TextView, style: &ResolvedTextStyle) {
         let font = crate::text::main_font_description(style);
-        let height = style.line_height.0.round() as i32;
+        let height = style.line_height.0;
         let measured = (view.clone(), font, height);
         if self.measured.as_ref() == Some(&measured) {
             return;
@@ -1595,12 +1635,19 @@ impl LineBoxes {
         }
         self.fonts.clear();
         self.main = font_line(view, &measured.1, "Ag");
-        let map = view.pango_context().font_map();
-        let (line, gap) = map.map_or((self.main.1, 0.0), |map| {
-            crate::text::line_height_and_gap(&map, &measured.1)
-        });
-        self.natural = natural_line(line, gap);
-        let main = self.plain_box(height);
+        (self.height, self.factor) = (height.round() as i32, 1.0);
+        if height > 0.0 && height < self.main.1 {
+            self.height = 0;
+            self.natural = natural_line(0.0, height);
+            self.factor = natural_main_box(self.natural, self.main).shrink;
+        } else {
+            let map = view.pango_context().font_map();
+            let (line, gap) = map.map_or((self.main.1, 0.0), |map| {
+                crate::text::line_height_and_gap(&map, &measured.1)
+            });
+            self.natural = natural_line(line, gap);
+        }
+        let main = self.plain_box();
         view.set_pixels_above_lines(main.above);
         view.set_pixels_below_lines(main.below);
         view.set_pixels_inside_wrap(main.inside);
@@ -1608,12 +1655,14 @@ impl LineBoxes {
         self.apply(view, 0, view.buffer().line_count() - 1, "");
     }
 
-    /// The box of the lines without a tag, `height` high (0: naturally). The
-    /// empty line at the end of a text is always one: it has no character to
-    /// tag.
-    fn plain_box(&self, height: i32) -> ParagraphBox {
-        let height = if height > 0 {
-            height
+    /// The box of the lines without a tag. The empty line at the end of a text
+    /// is always one: it has no character to tag.
+    fn plain_box(&self) -> ParagraphBox {
+        if self.factor != 1.0 {
+            return natural_main_box(self.natural, self.main);
+        }
+        let height = if self.height > 0 {
+            self.height
         } else {
             self.natural.round() as i32
         };
@@ -1629,6 +1678,11 @@ impl LineBoxes {
         }
     }
 
+    /// How far the factor of the style sheet moves the baseline of plain text.
+    fn baseline_shift(&self) -> f32 {
+        self.main.1 * (self.factor - 1.0) / 2.0
+    }
+
     /// Notes an edit of the characters from `start` to `end`.
     fn edit(&mut self, start: i32, end: i32) {
         let (start, end) = match self.edited {
@@ -1641,12 +1695,13 @@ impl LineBoxes {
     /// Gives the paragraphs `first` to `last` their boxes. `preedit` is the
     /// input method's composition, shown in the caret's paragraph.
     fn apply(&mut self, view: &gtk::TextView, first: i32, last: i32, preedit: &str) {
-        let Some((_, font, height)) = self.measured.clone() else {
+        let Some((_, font, _)) = self.measured.clone() else {
             return;
         };
+        let height = self.height;
         let buffer = view.buffer();
         let caret = buffer.iter_at_mark(&buffer.get_insert()).line();
-        let plain = self.plain_box(height);
+        let plain = self.plain_box();
         for line in first..=last {
             let Some(start) = buffer.iter_at_line(line) else {
                 break;
@@ -1705,8 +1760,8 @@ impl LineBoxes {
         }
     }
 
-    /// The boxes of a paragraph of `text` without a `lineHeight`, each with
-    /// the character it starts at. An input method is `composing` in it.
+    /// The boxes of a paragraph of `text` whose lines are `natural` high, each
+    /// with the character it starts at. An input method is `composing` in it.
     fn natural_boxes(
         &mut self,
         view: &gtk::TextView,
@@ -1778,7 +1833,7 @@ impl LineBoxes {
             .pixels_below_lines(paragraph.below)
             .pixels_inside_wrap(paragraph.inside)
             .build();
-        if paragraph.shrink != 1.0 {
+        if paragraph.shrink != self.factor {
             tag.set_property("line-height", paragraph.shrink);
         }
         buffer.tag_table().add(&tag);
@@ -1962,7 +2017,7 @@ fn placeholder_lift(
     text: &gtk::TextView,
     label: &gtk::Label,
     config: &InputConfig,
-    line_height: f32,
+    lines: &LineBoxes,
     width: i32,
 ) -> i32 {
     let font = crate::text::main_font_description(&config.style);
@@ -1976,10 +2031,11 @@ fn placeholder_lift(
     layout.set_wrap(gtk::pango::WrapMode::WordChar);
     let attrs = gtk::pango::AttrList::new();
     attrs.insert(gtk::pango::AttrInt::new_line_height_absolute(
-        (line_height * gtk::pango::SCALE as f32) as i32,
+        (lines.placeholder_height(&config.style) * gtk::pango::SCALE as f32) as i32,
     ));
     layout.set_attributes(Some(&attrs));
-    (typed + text.pixels_above_lines() as f32 - baseline(layout)).round() as i32
+    let typed = typed + text.pixels_above_lines() as f32 + lines.baseline_shift();
+    (typed - baseline(layout)).round() as i32
 }
 
 /// The horizontal alignment of the text (0: left, 1: right).
@@ -3411,6 +3467,19 @@ mod tests {
             super::config(&self.surface, &view, config);
         }
 
+        /// Gives the input a box `height` high.
+        fn place(&self, height: f32) {
+            use nsh_core::MountItem;
+            let (id, frame) = (Area::ID, crate::gtk_test::frame(0.0, 0.0, 120.0, height));
+            crate::gtk_test::apply(
+                &self.surface,
+                &[
+                    MountItem::Frame { id, frame },
+                    MountItem::InputContent { id, content: frame },
+                ],
+            );
+        }
+
         /// Checks that the text has the boxes a new editor gives it.
         fn check(&self, name: &str) {
             let view = gtk::TextView::new();
@@ -3437,6 +3506,129 @@ mod tests {
         }
         out.dedup_by_key(|(_, b)| *b);
         out
+    }
+
+    /// An [`Area`] of `text` shown `height` high.
+    fn shown(
+        style: impl Fn(&mut ResolvedTextStyle),
+        text: &str,
+        height: f32,
+    ) -> (Area, gtk::Window) {
+        let mut area = Area::new();
+        area.view().buffer().set_text(text);
+        style(&mut area.config.style);
+        area.configure(&area.config);
+        area.place(height);
+        let window = crate::gtk_test::show(&area.surface);
+        let view = area.view();
+        assert!(crate::gtk_test::wait_until(
+            || view.is_mapped() && view.height() > 0
+        ));
+        (area, window)
+    }
+
+    /// A `lineHeight` below the font's own line makes the lines as low as it
+    /// says, wrapped or not, with a fallback font and at an empty end: all of
+    /// them fit the box the core measures for them.
+    #[test]
+    fn a_low_line_height_makes_the_lines_lower_than_the_font() {
+        crate::gtk_test::run(|| {
+            let cases = [
+                ("one\ntwo\nthree", 3),
+                ("one\n", 2),
+                ("wwwwwwww wwwwwwww wwwwwwww", 3),
+                ("one \u{4e2d}\u{6587}\n\u{4e2d}\u{6587} two\n\u{4e2d}", 3),
+                ("one\n\u{4e2d}\n", 3),
+            ];
+            for (text, count) in cases {
+                for low in [15.0, 15.5] {
+                    let height = low * count as f32;
+                    let set = |style: &mut ResolvedTextStyle| style.line_height = Points(low);
+                    let (area, window) = shown(set, text, height);
+                    let view = area.view();
+                    let name = format!("{text:?} in {low}");
+                    let tall = || {
+                        let (y, height) = view.line_yrange(&view.buffer().end_iter());
+                        y + height
+                    };
+                    let most = height.ceil() as i32;
+                    assert!(
+                        crate::gtk_test::wait_until(|| tall() <= most),
+                        "{name}: {} high, past {most}",
+                        tall()
+                    );
+                    // A wrapped line without the fallback font may be lower,
+                    // and a paragraph is whole pixels high.
+                    assert!(tall() > most - 1 - count, "{name}: {}", tall());
+                    let adjustment = view.vadjustment().expect("an adjustment");
+                    assert!(adjustment.upper() <= adjustment.page_size(), "{name}");
+                    // The caret keeps the font's height, around the line.
+                    let caret = view.cursor_locations(Some(&view.buffer().start_iter())).0;
+                    let main = area.input.lines.borrow().main.1;
+                    assert!((caret.height() as f32 - main).abs() < 1.5, "{name}");
+                    area.check(&name);
+                    window.destroy();
+                }
+            }
+            // Plain text needs no tag, and a line as high as the font no rule.
+            let (area, window) = shown(|style| style.line_height = Points(15.0), "a\nb", 30.0);
+            assert!(area.input.lines.borrow().tags.is_empty());
+            assert!(
+                area.input
+                    .css
+                    .borrow()
+                    .contains("textview { line-height: 0.")
+            );
+            let mut config = area.config.clone();
+            config.style.line_height = Points(24.0);
+            area.configure(&config);
+            assert!(!area.input.css.borrow().contains("textview { line-height"));
+            window.destroy();
+        });
+    }
+
+    /// A new line starts GTK's scroll to the caret before the box has room for
+    /// it, and so does another key before that room is allocated: the text
+    /// still ends at its top. A scroll in a box that stays as it is goes on.
+    #[test]
+    fn a_growing_box_ends_the_scroll_to_the_caret() {
+        crate::gtk_test::run(|| {
+            let (area, window) = shown(|style| style.line_height = Points(20.0), "one", 20.0);
+            let view = area.view();
+            let settings = view.settings();
+            let animated = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            let adjustment = view.vadjustment().expect("an adjustment");
+            assert!(crate::gtk_test::wait_until(
+                || adjustment.page_size() == 20.0
+            ));
+            let buffer = view.buffer();
+            // Typing scrolls to the caret like this.
+            let scroll = || view.scroll_mark_onscreen(&buffer.get_insert());
+
+            buffer.set_text("one\ntwo");
+            buffer.place_cursor(&buffer.end_iter());
+            assert!(crate::gtk_test::wait_until(|| adjustment.upper() == 40.0));
+            scroll();
+            area.place(40.0);
+            scroll();
+            assert!(crate::gtk_test::wait_until(|| view.height() == 40));
+            assert!(crate::gtk_test::wait_until(
+                || adjustment.page_size() == 40.0
+            ));
+            assert_eq!(adjustment.value(), 0.0);
+
+            // The box is as high as it gets.
+            buffer.set_text("one\ntwo\nthree");
+            buffer.place_cursor(&buffer.end_iter());
+            assert!(crate::gtk_test::wait_until(|| adjustment.upper() == 60.0));
+            scroll();
+            area.place(40.0);
+            assert_eq!(adjustment.value(), 0.0, "it starts at the top");
+            assert!(crate::gtk_test::wait_until(|| adjustment.value() > 15.0));
+            settings.set_gtk_enable_animations(animated);
+            window.destroy();
+        });
     }
 
     /// Edits, pastes, new styles and a new editor leave the boxes that the

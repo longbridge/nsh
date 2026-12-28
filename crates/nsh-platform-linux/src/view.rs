@@ -1113,9 +1113,13 @@ mod imp {
                     // its last vertical measure, and an input's was taken
                     // before GTK applied its style sheet's font.
                     widget.measure(gtk::Orientation::Vertical, -1);
+                    let height = rect.size.height.0.ceil().max(0.0) as i32;
+                    if widget.height() != height {
+                        crate::text_input::end_scroll(&widget);
+                    }
                     widget.allocate(
                         rect.size.width.0.ceil().max(0.0) as i32,
-                        rect.size.height.0.ceil().max(0.0) as i32,
+                        height,
                         -1,
                         Some(t),
                     );
