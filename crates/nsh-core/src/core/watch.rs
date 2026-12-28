@@ -72,14 +72,19 @@ impl<M: TextEngine> Core<M> {
     /// Tells the watches of how elements show, their direction and their
     /// scale, when one may have changed.
     fn sync_shown_watches(&mut self) -> bool {
+        let watches = &self.components.executor.watches;
+        let dirty = std::mem::take(&mut watches.borrow_mut().shown_dirty);
+        dirty && self.sync_changed_shown_watches()
+    }
+
+    /// Out of line: most commits change neither.
+    #[inline(never)]
+    fn sync_changed_shown_watches(&mut self) -> bool {
         {
-            let mut watches = self.components.executor.watches.borrow_mut();
-            if !std::mem::take(&mut watches.shown_dirty) {
-                return false;
-            }
             // A move into another scroll view changes a scale and marks
             // nothing, so once anything was zoomed each round looks. Until
             // then each scale is the 1 its watch starts at.
+            let mut watches = self.components.executor.watches.borrow_mut();
             watches.shown_dirty = watches.zoomed;
         }
         let directed = self.sync_direction_watches();
