@@ -260,7 +260,7 @@ RichEditor 会将链接文字、图片替代文字、地址和标题中的回车
 | `wrapInList(name, attrs?)` | 用列表包裹选中的块 |
 | `splitListItem(name)` / `sinkListItem(name)` / `liftListItem(name)` | 拆分、缩进或减少缩进列表项 |
 | `undo()` / `redo()` | 撤销或重做修改（需要 `history()`） |
-| `selectAll()`、`setTextSelection(anchor, head?)`、`setNodeSelection(pos)` | 选择 |
+| `selectAll()`、`setTextSelection(anchor, head?)`、`setNodeSelection(pos)` | 选择。`setTextSelection` 的两端超出文档时，取文字的开头或末尾 |
 | `insertText(text)`、`insertContent(content, format?)` | 在选区处插入文字或内容 |
 | `setNodeAttribute(pos, attr, value)` | 设置某位置节点的属性，作为一次可撤销的修改 |
 | `command(name)` | 按名称取无参数的命令：`"splitBlock"`、`"joinBackward"`、`"exitCode"`、`"newlineInCode"`、`"selectParentNode"`…… |
