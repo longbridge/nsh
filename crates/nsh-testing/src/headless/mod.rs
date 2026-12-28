@@ -718,6 +718,7 @@ impl Headless {
             stopped,
         } = launch(config, displays, text_engine, link)?;
         let mut screen = Screen::default();
+        screen.keep_images();
         screen.set_viewport(viewport);
         if let Some(bar) = system_bar {
             screen.set_system_bar(bar);
