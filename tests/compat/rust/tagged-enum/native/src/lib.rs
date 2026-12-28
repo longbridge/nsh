@@ -57,7 +57,7 @@ pub struct Page<T: JsValue> {
 /// A call's outcome.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[prop(tag = "type")]
-pub enum Outcome<T, E> {
+pub enum Outcome<T: JsValue, E: JsValue> {
     /// Its value.
     Ok {
         /// The value.

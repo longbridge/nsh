@@ -1882,7 +1882,7 @@ mod tests {
     /// A call's outcome.
     #[derive(Debug, PartialEq, JsObject)]
     #[prop(tag = "type")]
-    enum Outcome<T, E> {
+    enum Outcome<T: JsValue, E: JsValue> {
         Ok { value: T },
         Err { error: E },
     }

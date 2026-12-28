@@ -134,7 +134,7 @@ mod fixture {
     /// A call's outcome.
     #[derive(Debug, Clone, PartialEq, JsObject)]
     #[prop(tag = "type")]
-    pub enum SampleOutcome<T, E> {
+    pub enum SampleOutcome<T: JsValue, E: JsValue> {
         Ok { value: T },
         Err { error: E },
     }

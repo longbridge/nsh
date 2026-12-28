@@ -46,8 +46,8 @@ use quote::{ToTokens, format_ident, quote};
 use syn::{
     Attribute, Data, DeriveInput, Expr, Fields, FnArg, GenericArgument, Ident, ImplItem,
     ImplItemFn, ItemFn, ItemImpl, LitStr, Pat, PathArguments, ReturnType, Token, Type,
-    TypeParamBound, bracketed, parse::Parse, parse_macro_input, parse_quote,
-    punctuated::Punctuated, spanned::Spanned,
+    TypeParamBound, bracketed, parse::Parse, parse_macro_input, punctuated::Punctuated,
+    spanned::Spanned,
 };
 
 /// `text` as declaration text in generated code: left out of builds
@@ -2122,10 +2122,13 @@ fn methods_impl(mut item: ItemImpl) -> syn::Result<TokenStream2> {
 /// enumerable keys per matched variant. Variant field doc comments are omitted
 /// in the compact single-line union arms.
 ///
-/// A type with type parameters is declared with them (`Page<T>`), and named
-/// with its arguments where it is used (`Page<User>`). A struct's need a
-/// `JsValue` bound of their own; an enum's get one from the derive. They can
-/// have no other bounds than what std derives, `Send`, `Sync` and `'static`.
+/// A type whose type parameters are bound by `JsValue` (`Page<T: JsValue>`)
+/// is declared with them (`Page<T>`), and named with its arguments where it is
+/// used (`Page<User>`). Their other bounds can only be what std derives,
+/// `Send`, `Sync` and `'static`. An enum with any other type parameter does
+/// not compile. A struct with one does, but is declared without parameters,
+/// with the fields of its first use: used with two types, the second reads as
+/// the first in TypeScript.
 #[proc_macro_derive(JsObject, attributes(prop))]
 pub fn derive_js_object(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -2600,11 +2603,7 @@ fn escape_jsdoc(doc: &str) -> String {
 fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenStream2> {
     let name = &input.ident;
     let ui = quote!(::nsh_core::element);
-    let mut generics = input.generics.clone();
-    for param in generics.type_params_mut() {
-        param.bounds.push(parse_quote!(#ui::JsValue));
-    }
-    let params = js_object_type_params(&generics)?;
+    let params = js_object_type_params(&input.generics)?;
     let mut tag: Option<String> = None;
     let mut content: Option<String> = None;
     let mut exact = false;
@@ -3200,7 +3199,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
     } else {
         format!("/** {doc} */\nexport type {type_head} =")
     };
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let ts_type = js_object_ts_type(
         &quote!(#name #ty_generics),
         &type_name,
@@ -4241,6 +4240,11 @@ mod tests {
             js_object_err(r#"#[prop(tag = "kind")] enum E<const N: usize> { A { x: u32 } }"#)
                 .contains("supports type parameters only"),
             "const param should be rejected"
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E<T> { A { x: T } }"#)
+                .contains("`T` needs a `JsValue` bound"),
+            "a param without its bound should be rejected"
         );
         assert!(
             js_object_err(r#"#[prop(tag = "kind")] enum E<T: Entity> { A { x: T } }"#)
