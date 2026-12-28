@@ -35,15 +35,22 @@ use rustc_hash::FxHashMap;
 
 use crate::{animation::UiAnimation, mount::Mounter, text::PangoTextEngine, view::NshView};
 
-/// The main loop's priority for taking what the engine thread sent: after
-/// input (`G_PRIORITY_DEFAULT`), before the frame clock lays out and paints
-/// (`GDK_PRIORITY_REDRAW`, 120). At GLib's idle priority (200, what
-/// `MainContext::invoke` uses) a wake-up waits for the loop to have nothing
-/// else to do, and while a frame costs more than a refresh and something
-/// animates, the next paint is always due first: no batch was applied and no
-/// frame reached JS until a frame came in under a refresh, so an app that
-/// drew slowly did not slow down, it stopped.
-const DRAIN_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
+/// The main loop's priority for taking what another thread sent (the
+/// engine's batches, loaded images): after input (`G_PRIORITY_DEFAULT`),
+/// before the frame clock lays out and paints (`GDK_PRIORITY_REDRAW`, 120).
+/// At GLib's idle priority (200, what `MainContext::invoke` uses) a wake-up
+/// waits for the loop to have nothing else to do, and while a frame costs
+/// more than a refresh and something animates, the next paint is always due
+/// first: no batch was applied, no frame reached JS and no image showed
+/// until a frame came in under a refresh, so an app that drew slowly did not
+/// slow down, it stopped.
+pub(crate) const DRAIN_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
+
+/// Runs `f` on the main thread: here and now when called there, else at
+/// [`DRAIN_PRIORITY`], after what was sent before it.
+pub(crate) fn run_on_main(f: impl FnOnce() + Send + 'static) {
+    glib::MainContext::default().invoke_with_priority(DRAIN_PRIORITY, f);
+}
 
 /// What the engine thread sends the main thread.
 enum Message {
@@ -197,7 +204,7 @@ impl Sink {
         let _ = self.tx.send(message);
         if !self.pending.swap(true, Ordering::AcqRel) {
             let key = self.key;
-            glib::MainContext::default().invoke_with_priority(DRAIN_PRIORITY, move || {
+            run_on_main(move || {
                 let surface = SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade));
                 if let Some(surface) = surface {
                     surface.drain();
@@ -1898,19 +1905,11 @@ mod tests {
                 tx,
                 pending,
             };
-            // A source at the frame clock's paint priority that is ready at
-            // every turn of the loop, as the clock's own is while each frame
-            // takes longer than the refresh interval.
-            let painting = glib::idle_add_local_full(
-                glib::Priority::from(gtk::gdk::PRIORITY_REDRAW as i32),
-                || glib::ControlFlow::Continue,
-            );
             // From another thread, as the engine's is: JS asks for a frame.
             std::thread::spawn(move || sink.request_frame())
                 .join()
                 .expect("the request is sent");
-            let asked = gtk_test::wait_until(|| surface.js_frame.get());
-            painting.remove();
+            let asked = gtk_test::wait_while_painting(|| surface.js_frame.get());
             assert!(asked, "the request waited for the paints to end");
         });
     }

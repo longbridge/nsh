@@ -860,6 +860,18 @@ impl ScrollState {
         }
     }
 
+    /// The viewport's length along the main axis between the content
+    /// insets, in a view of `size`: what bars floating there leave.
+    fn clear(&self, size: Size<Points>) -> f32 {
+        let inset = self.behavior.content_inset;
+        let trail = if self.horizontal {
+            inset.right.0
+        } else {
+            inset.bottom.0
+        };
+        self.viewport(size) - self.lead() - trail
+    }
+
     /// The rest limits along the main axis (the top is lower while the
     /// refresh spinner shows).
     fn limits(&self, size: Size<Points>) -> (f32, f32) {
@@ -2748,12 +2760,15 @@ pub fn reveal_delta(start: Points, end: Points, viewport: Points) -> Points {
 /// the viewport that shows already stays where it is. It could only show
 /// in part anyway, and moving it would move what the pointer is on (a web
 /// view the height of its page, focused by a click near its end or by its
-/// context menu).
+/// context menu). A backend gives both as they are between the view's content
+/// insets, where bars may float.
 pub fn reveal_focus_delta(start: Points, end: Points, viewport: Points) -> Points {
     Points(reveal_focus_by(start.0, end.0, viewport.0))
 }
 
 fn reveal_by(start: f32, end: f32, viewport: f32) -> f32 {
+    // Content insets can leave none.
+    let viewport = viewport.max(0.0);
     let mut margin = REVEAL_MARGIN.min(viewport / 4.0);
     let room = viewport - (end - start);
     if room >= -ROUNDING {
@@ -2780,9 +2795,10 @@ fn reveal_focus_by(start: f32, end: f32, viewport: f32) -> f32 {
 
 /// Scrolls the view (animated) so that the span of `len` points at
 /// `start` along its main axis (viewport coordinates, as measured now)
-/// shows, as iOS and Android do for the focused field; how far it moves
-/// (0 when it shows already). Backends call it on each scroll view around
-/// the field, innermost first, less what the inner ones moved.
+/// shows between the content insets, as iOS and Android do for the focused
+/// field; how far it moves (0 when it shows already). Backends call it on
+/// each scroll view around the field, innermost first, less what the inner
+/// ones moved.
 ///
 /// A view the user is holding (a content drag or a grabbed indicator)
 /// stays where they put it: a reveal then would end their gesture, and
@@ -2792,14 +2808,14 @@ pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
         return Points(0.0);
     }
     let (start, len) = (start.0, len.0);
-    let Some((base, pos, dim, min, max)) = host.scroll(|s, size| {
+    let Some((base, pos, lead, dim, min, max)) = host.scroll(|s, size| {
         let (min, max) = s.limits(size);
-        (s.goal(), s.offset(), s.viewport(size), min, max)
+        (s.goal(), s.offset(), s.lead(), s.clear(size), min, max)
     }) else {
         return Points(0.0);
     };
     // Pending animations count from where they are headed.
-    let start = start - (base - pos);
+    let start = start - (base - pos) - lead;
     let delta = reveal_focus_by(start, start + len, dim);
     let to = (base + delta).clamp(min, max.max(min));
     if (to - base).abs() < 0.5 {
@@ -3600,6 +3616,8 @@ mod tests {
         assert_eq!(reveal_focus_by(200.0, 900.0, 400.0), 0.0);
         assert_eq!(reveal_focus_by(-2000.0, 300.0, 400.0), 0.0);
         assert_eq!(reveal_focus_by(-2000.0, 900.0, 400.0), 0.0);
+        // No room at all: its start shows.
+        assert_eq!(reveal_focus_by(100.0, 140.0, -200.0), 100.0);
         // One that fits the viewport, but not with both margins, still
         // shows whole, in its middle.
         assert_eq!(reveal_focus_by(-100.0, 290.0, 400.0), -105.0);
@@ -4119,6 +4137,42 @@ mod tests {
         assert_eq!(host.state.borrow().live.alpha, 0.0);
         hold_ended(&host);
         assert_eq!(host.ticks_started.get(), starts);
+    }
+
+    /// Bars float where a view has content insets: a focused view shows
+    /// between them, with the margin.
+    #[test]
+    fn a_reveal_keeps_clear_of_the_content_insets() {
+        let by = |horizontal: bool, start: f32| {
+            let size = if horizontal {
+                (10_000.0, 300.0)
+            } else {
+                (300.0, 10_000.0)
+            };
+            let mut s = scroll_state(size, horizontal);
+            (s.x, s.y) = if horizontal {
+                (Points(1000.0), Points(0.0))
+            } else {
+                (Points(0.0), Points(1000.0))
+            };
+            s.behavior.content_inset = EdgeInsets {
+                top: Points(60.0),
+                left: Points(60.0),
+                bottom: Points(80.0),
+                right: Points(80.0),
+            };
+            let host = TestHost::new(s);
+            let viewport = host.scroll(|s, size| s.viewport(size)).unwrap();
+            // Counted from the viewport's end when negative.
+            let start = if start < 0.0 { viewport + start } else { start };
+            reveal(&host, Points(start), Points(30.0)).0
+        };
+        for horizontal in [false, true] {
+            assert_eq!(by(horizontal, 76.0), 0.0);
+            assert_eq!(by(horizontal, 40.0), -36.0);
+            assert_eq!(by(horizontal, -126.0), 0.0);
+            assert_eq!(by(horizontal, -100.0), 26.0);
+        }
     }
 
     #[test]

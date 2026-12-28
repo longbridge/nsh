@@ -46,4 +46,40 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=-Wl,-Xlink=-alternatename:{alias}");
         }
     }
+    if std::env::var_os("CARGO_FEATURE_LINK_GATES").is_some() {
+        for (std_mod, feature) in [("zlib", "ZLIB"), ("crypto", "CRYPTO")] {
+            if std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some() {
+                let alias = format!("nsh_std_{std_mod}=nsh_have_std_{std_mod}");
+                if msvc {
+                    println!("cargo:rustc-link-arg-bins=/ALTERNATENAME:{alias}");
+                } else {
+                    println!("cargo:rustc-link-arg-bins=-Wl,-Xlink=-alternatename:{alias}");
+                }
+            }
+        }
+        if std::env::var_os("CARGO_FEATURE_SHADER").is_some() {
+            let alias = "nsh_feature_shader=nsh_have_feature_shader";
+            if msvc {
+                println!("cargo:rustc-link-arg-bins=/ALTERNATENAME:{alias}");
+            } else {
+                println!("cargo:rustc-link-arg-bins=-Wl,-Xlink=-alternatename:{alias}");
+            }
+        }
+        if std::env::var_os("CARGO_FEATURE_WEBSOCKET").is_some() {
+            let alias = "nsh_feature_websocket=nsh_have_feature_websocket";
+            if msvc {
+                println!("cargo:rustc-link-arg-bins=/ALTERNATENAME:{alias}");
+            } else {
+                println!("cargo:rustc-link-arg-bins=-Wl,-Xlink=-alternatename:{alias}");
+            }
+        }
+        for extra in ["camera", "location", "photos", "push", "share", "speech"] {
+            let alias = format!("nsh_part_extra_{extra}=nsh_have_extra_{extra}");
+            if msvc {
+                println!("cargo:rustc-link-arg-bins=/ALTERNATENAME:{alias}");
+            } else {
+                println!("cargo:rustc-link-arg-bins=-Wl,-Xlink=-alternatename:{alias}");
+            }
+        }
+    }
 }

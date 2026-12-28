@@ -23,6 +23,7 @@ on:
       - "crates/nsh-platform-macos/**"
       - "crates/nsh-macos-app/**"
       - "crates/nsh-macos-host/**"
+      - "crates/nsh-extra/**"
       - "crates/nsh-testing/**"
       - "examples/gallery/tests/smoke.test.tsx"
       - "examples/gallery/tests/fixtures/smoke-*.tsx"

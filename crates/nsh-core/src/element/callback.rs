@@ -174,7 +174,8 @@ impl fmt::Debug for JsCall {
 /// function is released when the last clone goes. Kept in an instance's
 /// field, it is reported to QuickJS's collector, so a cycle through the
 /// instance's JS object is collected; kept elsewhere, it keeps the
-/// function alive until dropped.
+/// function alive until dropped. One in a component's prop lives as long
+/// as the component's view: once that is collected, calls do nothing.
 pub struct Callback<A = (), R = ()> {
     handle: Rc<dyn CallbackHandle>,
     _types: PhantomData<fn(A) -> R>,

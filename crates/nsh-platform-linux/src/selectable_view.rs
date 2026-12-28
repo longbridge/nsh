@@ -803,7 +803,7 @@ fn set_primary(surface: &Surface, area: &NshView) {
     surface.control(|c| {
         c.selection_texts(id, model, move |texts| {
             let Some(texts) = texts else { return };
-            glib::MainContext::default().invoke(move || {
+            crate::surface::run_on_main(move || {
                 let Some(surface) = Surface::by_key(key) else {
                     return;
                 };
