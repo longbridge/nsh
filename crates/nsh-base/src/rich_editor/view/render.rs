@@ -4824,27 +4824,31 @@ mod marker_tests {
 struct DocText {
     doc: Option<Node>,
     text: Option<Arc<str>>,
-    /// Each top-level block, its text and whether it takes a line (a
-    /// textblock, or a leaf with text, is in it): a [`BLOCK_BREAK`] goes
-    /// before each one that does but the first.
-    blocks: Vec<(Node, BlockText, bool)>,
+    /// Each top-level block and its text.
+    blocks: Vec<(Node, BlockText)>,
 }
 
-/// A block's text in [`DocText`], and its UTF-16 length, counted when
-/// [`DocText::offset`] first passes the block: opening a long document
-/// asks for no offset past its start.
+/// A block's text in [`DocText`]. A long document has one for each of its
+/// blocks, so the length and `line` share a word.
 struct BlockText {
     text: String,
-    units: Cell<Option<usize>>,
+    /// The text's UTF-16 length, counted when [`DocText::offset`] first
+    /// passes the block ([`BlockText::NOT_COUNTED`] before): opening a long
+    /// document asks for no offset past its start.
+    units: Cell<u32>,
+    /// It takes a line (a textblock, or a leaf with text, is in it): a
+    /// [`BLOCK_BREAK`] goes before each one that does but the first.
+    line: bool,
 }
 
 impl BlockText {
+    const NOT_COUNTED: u32 = u32::MAX;
+
     fn units(&self) -> usize {
-        self.units.get().unwrap_or_else(|| {
-            let units = utf16_len(&self.text);
-            self.units.set(Some(units));
-            units
-        })
+        if self.units.get() == Self::NOT_COUNTED {
+            self.units.set(utf16_len(&self.text) as u32);
+        }
+        self.units.get() as usize
     }
 }
 
@@ -4911,26 +4915,28 @@ impl DocText {
         // Read in the document, not in the block, so that the block's own
         // start (a textblock takes a line) counts as its descendants' do.
         let mut start = content.offset_at(head);
-        let changed: Vec<_> = content.children()[head..new_len - tail]
+        let changed = content.children()[head..new_len - tail]
             .iter()
             .map(|child| {
                 let end = start + child.node_size();
                 let (text, line) = doc_reading(doc, start, end);
                 start = end;
-                let units = Cell::new(None);
-                (child.clone(), BlockText { text, units }, line)
-            })
-            .collect();
+                let units = Cell::new(BlockText::NOT_COUNTED);
+                (child.clone(), BlockText { text, units, line })
+            });
+        // Not collected first: a long document's list would be held twice. An
+        // app's `render_text` that panics leaves no document with half of it.
+        self.doc = None;
         blocks.splice(head..old_len - tail, changed);
         let mut text = String::with_capacity(
             blocks
                 .iter()
-                .map(|(_, t, _)| t.text.len() + BLOCK_BREAK.len())
+                .map(|(_, t)| t.text.len() + BLOCK_BREAK.len())
                 .sum(),
         );
         let mut lines = false;
-        for (_, t, line) in &*blocks {
-            if *line {
+        for (_, t) in &*blocks {
+            if t.line {
                 if lines {
                     text.push_str(BLOCK_BREAK);
                 }
@@ -4957,7 +4963,7 @@ impl DocText {
         let mut offset = 0;
         let mut start = 0;
         let mut lines = false;
-        for (block, text, line) in &self.blocks {
+        for (block, text) in &self.blocks {
             let end = start + block.node_size();
             if pos < end {
                 let (before, started) = doc_reading(doc, start, pos);
@@ -4968,7 +4974,7 @@ impl DocText {
                 };
                 return (offset + gap + utf16_len(&before)) as u32;
             }
-            if *line {
+            if text.line {
                 if lines {
                     offset += utf16_len(BLOCK_BREAK);
                 }
