@@ -336,6 +336,37 @@ class Checks:
         self.say("Next can be pressed while the effect opens", covered and {"covered at (ms)": covered})
         self.close()
 
+    def prompt(self):
+        """The button copies the effect's prompt, also on a page that was opened from the wall, and says how it went."""
+        page = self.open("/effects")
+        page.evaluate("""() => {
+          self.copied = [];
+          Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => {
+            if (self.refused) throw new Error('refused');
+            self.copied.push(text);
+          } } });
+        }""")
+        self.press(".effect-tile")
+        self.stands("an effect with a prompt opens", f"/effects/{self.ids[0]}")
+        button = page.locator("#main > .effect [data-prompt]")
+        if button.count() == 0:
+            self.close()
+            return print("skip Copy prompt: the first effect has none")
+        seen = {}
+        for refused, words in ((False, "Copied"), (True, "Copy failed")):
+            page.evaluate("(refused) => void (self.refused = refused)", refused)
+            button.click()
+            try:
+                button.get_by_text(words, exact=True).wait_for(timeout=1000)
+                button.get_by_text("Copy prompt", exact=True).wait_for(timeout=5000)
+            except TimeoutError:
+                seen[words] = button.inner_text()
+        copied = page.evaluate("() => self.copied")
+        if len(copied) != 1 or not copied[0].startswith("Build ") or f"/effects/{self.ids[0]}.md" not in copied[0]:
+            seen["copied"] = copied
+        self.say("Copy prompt copies it once and says so, or that it failed", seen)
+        self.close()
+
     def loads(self):
         """While the player is on its way the loop plays on in the stage, and a line says so after a second."""
         needs = "#main > .effect .effect__needs:not([hidden])"
@@ -473,6 +504,7 @@ def main():
         checks.languages()
         checks.missing()
         checks.bar()
+        checks.prompt()
         if options.browser != "firefox":
             checks.loads()
             checks.touch()

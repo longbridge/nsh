@@ -215,14 +215,27 @@ fn animation(
     format: image::ImageFormat,
     longest: u32,
 ) -> Result<Option<Picture>, String> {
-    let Some(decoded) = animation::decode(bytes, format, longest, true, texture)? else {
+    use image::metadata::Orientation::*;
+    let orientation = stated::webp_orientation(bytes);
+    // The streaming decoder keeps a function pointer for future frames.
+    let convert: fn(image::RgbaImage) -> gdk::Texture = match orientation {
+        NoTransforms => texture,
+        Rotate90 => |b| oriented_texture(b, Rotate90),
+        Rotate180 => |b| oriented_texture(b, Rotate180),
+        Rotate270 => |b| oriented_texture(b, Rotate270),
+        FlipHorizontal => |b| oriented_texture(b, FlipHorizontal),
+        FlipVertical => |b| oriented_texture(b, FlipVertical),
+        Rotate90FlipH => |b| oriented_texture(b, Rotate90FlipH),
+        Rotate270FlipH => |b| oriented_texture(b, Rotate270FlipH),
+    };
+    let Some(decoded) = animation::decode(bytes, format, longest, true, convert)? else {
         return Ok(None);
     };
     let (w, h) = decoded.natural;
     Ok(Some(Picture {
         texture: decoded.first,
         animation: decoded.animation.map(Arc::new),
-        natural: Natural::Pixels(w, h),
+        natural: upright(w, h, orientation),
     }))
 }
 
@@ -255,10 +268,77 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
     }
 }
 
+fn upright(w: u32, h: u32, orientation: image::metadata::Orientation) -> Natural {
+    if matches!(orientation.to_exif(), 5..=8) {
+        Natural::Pixels(h, w)
+    } else {
+        Natural::Pixels(w, h)
+    }
+}
+
+fn oriented_texture(
+    buffer: image::RgbaImage,
+    orientation: image::metadata::Orientation,
+) -> gdk::Texture {
+    let mut image = image::DynamicImage::ImageRgba8(buffer);
+    image.apply_orientation(orientation);
+    texture(image.into_rgba8())
+}
+
+fn still(
+    mut image: image::DynamicImage,
+    longest: u32,
+    orientation: image::metadata::Orientation,
+) -> Picture {
+    let (w, h) = (image.width(), image.height());
+    // Shrink before turning the pixels to avoid rotating a full-size photo for a thumbnail.
+    if longest > 0 && longest < w.max(h) {
+        let scale = longest as f64 / w.max(h) as f64;
+        let side = |n: u32| ((n as f64 * scale).round() as u32).max(1);
+        image = image.thumbnail(side(w), side(h));
+    }
+    image.apply_orientation(orientation);
+    Picture {
+        natural: upright(w, h, orientation),
+        ..Picture::still(texture(image.into_rgba8()))
+    }
+}
+
+/// Keep GDK's texture unless it needs turning.
+fn from_gdk(
+    source: gdk::Texture,
+    longest: u32,
+    orientation: image::metadata::Orientation,
+) -> Picture {
+    if orientation == image::metadata::Orientation::NoTransforms {
+        return Picture::still(source);
+    }
+    let (w, h) = (source.width() as u32, source.height() as u32);
+    let mut downloader = gdk::TextureDownloader::new(&source);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (data, stride) = downloader.download_bytes();
+    let mut pixels = image::RgbaImage::new(w, h);
+    for (dst, src) in pixels
+        .chunks_exact_mut(w as usize * 4)
+        .zip(data.chunks(stride))
+    {
+        dst.copy_from_slice(&src[..dst.len()]);
+    }
+    drop(downloader);
+    drop(source);
+    drop(data);
+    still(
+        image::DynamicImage::ImageRgba8(pixels),
+        longest,
+        orientation,
+    )
+}
+
 /// Decodes an encoded image at `target` (any thread): SVG with the shared
 /// rasterizer, GIF and WebP with the `image` crate (every frame of
-/// animations; WebP with the feature `webp`), an image that shrinks with
-/// the `image` crate, others with GDK's loaders first.
+/// animations; WebP with the feature `webp`), images that shrink or carry a
+/// non-identity EXIF orientation with the `image` crate, others with GDK's
+/// loaders first.
 fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     if nsh_core::svg::sniff(bytes) {
         return decode_svg(bytes, target.longest);
@@ -274,21 +354,16 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         }
     }
     // Of these bytes: `target` may remember what the URL gave before.
-    stated::check(bytes)?;
-    let shrinks = matches!(target.natural, Some(Natural::Pixels(w, h)) if longest < w.max(h));
-    if shrinks && let Ok(image) = image::load_from_memory(bytes) {
-        let (w, h) = (image.width(), image.height());
-        // Shrunk as decoded (a JPEG's RGB), before it takes 4 bytes a pixel.
-        let scale = longest as f64 / w.max(h) as f64;
-        let side = |n: u32| ((n as f64 * scale).round() as u32).max(1);
-        let picture = Picture::still(texture(image.thumbnail(side(w), side(h)).into_rgba8()));
-        return Ok(Picture {
-            natural: Natural::Pixels(w, h),
-            ..picture
-        });
+    let orientation = stated::check(bytes)?;
+    let shrinks =
+        matches!(target.natural, Some(Natural::Pixels(w, h)) if longest > 0 && longest < w.max(h));
+    if (shrinks || orientation != image::metadata::Orientation::NoTransforms)
+        && let Ok(image) = image::load_from_memory(bytes)
+    {
+        return Ok(still(image, longest, orientation));
     }
     let gdk_error = match gdk::Texture::from_bytes(&glib::Bytes::from(bytes)) {
-        Ok(texture) => return Ok(Picture::still(texture)),
+        Ok(source) => return Ok(from_gdk(source, longest, orientation)),
         Err(e) => e,
     };
     // Without `webp` a WebP is GDK's alone, and this system has no loader
@@ -301,7 +376,7 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         ));
     }
     let image = image::load_from_memory(bytes).map_err(|e| format!("{gdk_error}; {e}"))?;
-    Ok(Picture::still(texture(image.into_rgba8())))
+    Ok(still(image, longest, orientation))
 }
 
 /// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba)):
@@ -383,7 +458,7 @@ fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> (u64, impl FnOnce(
     let f: Box<dyn FnOnce(T)> = Box::new(f);
     WAITING.with_borrow_mut(|w| w.insert(id, Box::new(f) as Box<dyn Any>));
     let run = move |value: T| {
-        glib::MainContext::default().invoke(move || {
+        crate::surface::run_on_main(move || {
             let f = WAITING.with_borrow_mut(|w| w.remove(&id));
             if let Some(f) = f.and_then(|f| f.downcast::<Box<dyn FnOnce(T)>>().ok()) {
                 f(value);
@@ -453,7 +528,7 @@ impl Drop for RefreshGuard {
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             let id = self.id;
-            glib::MainContext::default().invoke(move || {
+            crate::surface::run_on_main(move || {
                 WAITING.with_borrow_mut(|w| w.remove(&id));
             });
         }
@@ -502,7 +577,7 @@ fn fetch_inner(
     let progress = progress.map(|p| {
         PROGRESS.with_borrow_mut(|m| m.insert(listener, Rc::from(p)));
         Arc::new(move |loaded: u64, total: u64| {
-            glib::MainContext::default().invoke(move || {
+            crate::surface::run_on_main(move || {
                 if let Some(p) = PROGRESS.with_borrow(|m| m.get(&listener).cloned()) {
                     p(loaded, total);
                 }
@@ -1699,6 +1774,35 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_image_shows_while_a_paint_is_always_due() {
+        use nsh_core::{MountItem, ViewKind};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let create = MountItem::Create {
+                id: 2,
+                kind: ViewKind::Image,
+            };
+            crate::gtk_test::apply(&surface, &[create]);
+            let view = crate::gtk_test::view(&surface, 2);
+            let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"##;
+            let source = ImageSource {
+                uri: "data:image/svg+xml;nsh-key=loaded-while-painting".into(),
+                data: Some(nsh_core::ImageData::new(svg.to_vec())),
+                ..Default::default()
+            };
+            let (mode, options) = (ResizeMode::Contain, ImageOptions::default());
+            set(&surface, &view, Some(&source), mode, &options);
+            assert!(
+                crate::gtk_test::wait_while_painting(|| {
+                    view.state().image.as_ref().unwrap().image.is_some()
+                }),
+                "the image waited for the paints to end"
+            );
+        });
+    }
+
+    #[test]
     fn deferred_source_change_and_placeholder_epoch_races() {
         let _ = crate::gtk_test::run(deferred_source_change_and_placeholder_epoch_races_inner);
     }
@@ -2137,6 +2241,273 @@ mod tests {
         // It keeps its own size: what it lays out at and reports.
         assert_eq!(thumb.natural, Natural::Pixels(400, 300));
         assert_eq!(thumb.cost(), 2 * 181 * 136 * 4);
+    }
+
+    /// Encodes a 32×48 portrait quadrant image stored with EXIF `orientation`
+    /// (1..=8), so applying that orientation restores red/green/blue/yellow in
+    /// top-left, top-right, bottom-left, bottom-right order.
+    fn oriented_quadrant_jpeg(orientation: u16, big_endian: bool) -> Vec<u8> {
+        use image::metadata::Orientation;
+        let mut upright = image::RgbImage::new(32, 48);
+        for (x, y, px) in upright.enumerate_pixels_mut() {
+            *px = match (x < 16, y < 24) {
+                (true, true) => image::Rgb([240, 20, 20]), // top-left: red
+                (false, true) => image::Rgb([20, 240, 20]), // top-right: green
+                (true, false) => image::Rgb([20, 20, 240]), // bottom-left: blue
+                (false, false) => image::Rgb([240, 240, 20]), // bottom-right: yellow
+            };
+        }
+        let inverse = match Orientation::from_exif(orientation as u8).unwrap() {
+            Orientation::Rotate90 => Orientation::Rotate270,
+            Orientation::Rotate270 => Orientation::Rotate90,
+            other => other,
+        };
+        let mut stored = image::DynamicImage::ImageRgb8(upright);
+        stored.apply_orientation(inverse);
+        let mut jpeg = Vec::new();
+        stored
+            .into_rgb8()
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        // Insert a 36-byte APP1 EXIF segment carrying tag 0x0112 (Orientation)
+        // right after SOI (FF D8).
+        let mut app1 = Vec::with_capacity(36);
+        app1.extend_from_slice(&[0xff, 0xe1, 0x00, 0x22]);
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&exif_tag(orientation, big_endian));
+        [&jpeg[..2], &app1, &jpeg[2..]].concat()
+    }
+
+    fn exif_tag(orientation: u16, big_endian: bool) -> Vec<u8> {
+        let mut app1 = Vec::new();
+        if big_endian {
+            app1.extend_from_slice(b"MM");
+            app1.extend_from_slice(&42u16.to_be_bytes());
+            app1.extend_from_slice(&8u32.to_be_bytes());
+            app1.extend_from_slice(&1u16.to_be_bytes());
+            app1.extend_from_slice(&0x0112u16.to_be_bytes());
+            app1.extend_from_slice(&3u16.to_be_bytes());
+            app1.extend_from_slice(&1u32.to_be_bytes());
+            app1.extend_from_slice(&orientation.to_be_bytes());
+            app1.extend_from_slice(&[0, 0]);
+            app1.extend_from_slice(&0u32.to_be_bytes());
+        } else {
+            app1.extend_from_slice(b"II");
+            app1.extend_from_slice(&42u16.to_le_bytes());
+            app1.extend_from_slice(&8u32.to_le_bytes());
+            app1.extend_from_slice(&1u16.to_le_bytes());
+            app1.extend_from_slice(&0x0112u16.to_le_bytes());
+            app1.extend_from_slice(&3u16.to_le_bytes());
+            app1.extend_from_slice(&1u32.to_le_bytes());
+            app1.extend_from_slice(&orientation.to_le_bytes());
+            app1.extend_from_slice(&[0, 0]);
+            app1.extend_from_slice(&0u32.to_le_bytes());
+        }
+        app1
+    }
+
+    fn assert_quadrants_upright(texture: &gdk::Texture, label: &str) {
+        let (w, h) = (texture.width() as usize, texture.height() as usize);
+        let data = pixels(texture); // premultiplied BGRA
+        let at = |x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            (data[i + 2], data[i + 1], data[i]) // (r, g, b)
+        };
+        let (r, g, b) = at(w / 4, h / 4);
+        assert!(
+            r > 180 && g < 80 && b < 80,
+            "{label} top-left ({r},{g},{b})"
+        );
+        let (r, g, b) = at(3 * w / 4, h / 4);
+        assert!(
+            r < 80 && g > 180 && b < 80,
+            "{label} top-right ({r},{g},{b})"
+        );
+        let (r, g, b) = at(w / 4, 3 * h / 4);
+        assert!(
+            r < 80 && g < 80 && b > 180,
+            "{label} bottom-left ({r},{g},{b})"
+        );
+        let (r, g, b) = at(3 * w / 4, 3 * h / 4);
+        assert!(
+            r > 180 && g > 180 && b < 80,
+            "{label} bottom-right ({r},{g},{b})"
+        );
+    }
+
+    #[test]
+    fn exif_orientation_turns_decoded_jpegs_and_shrinks_upright() {
+        for big_endian in [false, true] {
+            for orientation in 1..=8u16 {
+                let jpeg = oriented_quadrant_jpeg(orientation, big_endian);
+                let tag = format!("orientation={orientation} be={big_endian}");
+
+                assert_eq!(
+                    Natural::of(&jpeg),
+                    Some(Natural::Pixels(32, 48)),
+                    "{tag} header"
+                );
+
+                let full = decoded(&jpeg, 0).unwrap();
+                assert_eq!(full.natural, Natural::Pixels(32, 48), "{tag} full natural");
+                assert_eq!(
+                    (full.texture.width(), full.texture.height()),
+                    (32, 48),
+                    "{tag} full texture"
+                );
+                assert_quadrants_upright(&full.texture, &format!("{tag} full"));
+
+                let thumb = decoded(&jpeg, 24).unwrap();
+                assert_eq!(
+                    thumb.natural,
+                    Natural::Pixels(32, 48),
+                    "{tag} thumb natural"
+                );
+                assert_eq!(
+                    (thumb.texture.width(), thumb.texture.height()),
+                    (16, 24),
+                    "{tag} thumb texture"
+                );
+                assert_quadrants_upright(&thumb.texture, &format!("{tag} thumb"));
+            }
+        }
+        // Images without EXIF transforms and SVGs keep their reported size.
+        let mut png = Vec::new();
+        image::RgbaImage::new(40, 20)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(Natural::of(&png), Some(Natural::Pixels(40, 20)));
+        assert_eq!(
+            Natural::of(SVG_LOGO),
+            Some(Natural::Vector(size(Points(48.0), Points(24.0))))
+        );
+    }
+
+    #[test]
+    fn a_png_uses_its_exif_chunk_for_size_and_pixels() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        let mut png = Vec::new();
+        let mut encoder = PngEncoder::new(&mut png);
+        encoder.set_exif_metadata(exif_tag(6, true)).unwrap();
+        encoder
+            .write_image(&[0; 6], 3, 2, ExtendedColorType::L8)
+            .unwrap();
+        assert_eq!(Natural::of(&png), Some(Natural::Pixels(2, 3)));
+        let picture = decoded(&png, 0).unwrap();
+        assert_eq!(picture.natural, Natural::Pixels(2, 3));
+        assert_eq!((picture.texture.width(), picture.texture.height()), (2, 3));
+
+        // The header read stops at the image data, as the decoder does for
+        // eXIf, so the size and the pixels agree when the chunk comes last.
+        let at = |name: &[u8]| png.windows(4).position(|w| w == name).unwrap() - 4;
+        let (exif, data, end) = (at(b"eXIf"), at(b"IDAT"), at(b"IEND"));
+        assert!(exif < data);
+        let late = [&png[..exif], &png[data..end], &png[exif..data], &png[end..]].concat();
+        assert_eq!(Natural::of(&late), Some(Natural::Pixels(3, 2)));
+        assert_eq!(decoded(&late, 0).unwrap().natural, Natural::Pixels(3, 2));
+    }
+
+    #[test]
+    fn an_untagged_gdk_texture_is_used_as_is_even_when_shown_smaller() {
+        let source = texture(image::RgbaImage::new(48, 32));
+        let picture = from_gdk(
+            source.clone(),
+            24,
+            image::metadata::Orientation::NoTransforms,
+        );
+        assert_eq!(picture.texture, source);
+        assert_eq!(picture.natural, Natural::Pixels(48, 32));
+    }
+
+    #[test]
+    fn a_portrait_photo_decodes_once_at_the_upright_size() {
+        // The same 4:3 aspect ratio as a 4000 x 3000 phone photo.
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(800, 600)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = jpeg.into_inner();
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend(b"\xff\xe1\0\x22Exif\0\0");
+        bytes.extend(exif_tag(6, false));
+        bytes.extend(&jpeg[2..]);
+        let want = Want {
+            size: size(Points(450.0), Points(600.0)),
+            mode: ResizeMode::Contain,
+            scale: 1.0,
+        };
+        let request = Request {
+            location: Location::Memory("portrait.jpg".into(), ImageData::new(bytes)),
+            context: Context::default(),
+            declared: None,
+            want,
+            frames: Frames::All,
+            priority: Priority::Visible,
+            progress: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ticket = images().load_keyed(request.clone(), Box::new(move |r| tx.send(r).unwrap()));
+        let (decoded, key, _lease) = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let picture = decoded.value;
+        assert_eq!(picture.natural, Natural::Pixels(600, 800));
+        let longest = want.longest(picture.natural, 1.0, None);
+        assert_eq!(longest, 724);
+        assert_eq!(key.longest, longest);
+        assert!(!needs_reload(longest, picture.texture.height() as u32));
+        assert!(images().cached(&request).is_some());
+    }
+
+    #[test]
+    fn gdk_fallback_turns_the_thumbnail_and_preserves_natural_size() {
+        let jpeg = oriented_quadrant_jpeg(6, false);
+        let source = gdk::Texture::from_bytes(&glib::Bytes::from(jpeg.as_slice())).unwrap();
+        let picture = from_gdk(source, 24, stated::check(&jpeg).unwrap());
+        assert_eq!(picture.natural, Natural::Pixels(32, 48));
+        assert_eq!(
+            (picture.texture.width(), picture.texture.height()),
+            (16, 24)
+        );
+        assert_quadrants_upright(&picture.texture, "GDK thumbnail");
+    }
+
+    #[cfg(feature = "webp")]
+    #[test]
+    fn animated_webp_turns_every_frame_and_the_poster() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/gallery/spinner.webp");
+        let mut bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[12..16], b"VP8X");
+        // Widen the square canvas to 208 x 192 so a quarter turn is observable.
+        bytes[24] = 207;
+        bytes[20] |= 0x08;
+        let exif = exif_tag(6, false);
+        bytes.extend_from_slice(b"EXIF");
+        bytes.extend_from_slice(&(exif.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&exif);
+        let len = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(Natural::of(&bytes), Some(Natural::Pixels(192, 208)));
+        for frames in [Frames::First, Frames::All] {
+            let target = Target {
+                natural: Natural::of(&bytes),
+                longest: 104,
+                frames,
+            };
+            let picture = decode(&bytes, &target).unwrap();
+            assert_eq!(picture.natural, Natural::Pixels(192, 208));
+            let check = |t: &gdk::Texture| assert_eq!((t.width(), t.height()), (96, 104));
+            check(&picture.texture);
+            if frames == Frames::All {
+                let animation = picture.animation.unwrap();
+                assert!(animation.len() > 1);
+                for frame in animation.cached() {
+                    check(frame);
+                }
+            }
+        }
     }
 
     #[test]

@@ -83,6 +83,10 @@ pub mod notifications;
 // NSH keeps compatible.
 #[doc(hidden)]
 pub mod picked_image;
+// The videos `nsh-extra`'s `Photos.pickVideo` hands over, no API of apps':
+// hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod picked_video;
 // Pixel buffers as Core Graphics images for the macOS and iOS image loaders,
 // no API of apps': hidden from the docs, so it stays out of what NSH keeps
 // compatible.

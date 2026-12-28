@@ -15,7 +15,7 @@
 use nsh_core::{
     BorderStyle, Borders, Color, CornerRadii, ImageRendering, ObjectPosition, Points, ResizeMode,
     SharedResize, ViewStyle,
-    geometry::{Point, px, size},
+    geometry::{Point, Size, px, size},
 };
 use nsh_platform_apple::border_parts::parts_path;
 use objc2::{
@@ -103,6 +103,9 @@ pub(crate) struct Decor {
     front_overlay: Option<Retained<CALayer>>,
     /// The shapes depend on the view's size: update them on resize.
     sized: bool,
+    /// The style's radius for the corners the layer draws itself. They get
+    /// it only where they have room for it.
+    radius: f32,
     /// Layered shadows, gradients, outline, backdrop blur.
     visual: crate::visual::Visual,
     /// A shared element's move runs (`MountItem::FrameContent`): the
@@ -184,10 +187,12 @@ impl Decor {
         self.effect.clone()
     }
 
-    /// True if [`Decor::apply`] must run again when the view is resized.
+    /// True if [`Decor::apply`] must run again now that the view is resized
+    /// to `size`: what it draws depends on the size, or the corners have no
+    /// room in it.
     #[inline]
-    pub(crate) fn sized(&self) -> bool {
-        self.sized
+    pub(crate) fn sized(&self, size: Size<Points>) -> bool {
+        self.sized || self.radius > size.width.0.min(size.height.0) / 2.0
     }
 
     /// Shows `image` with its natural size in points (fading in over `fade`
@@ -708,12 +713,14 @@ impl Decor {
             || style.glass_effect != nsh_core::GlassEffect::None
             || style.outline.is_visible();
 
-        // Corners of the layer itself. Core Animation draws nothing for a
-        // radius over half the short side (`rounded-full` is 9999): clamp
-        // it, and do so again when the size changes.
+        // Corners of the layer itself. Core Animation draws an eye or nothing
+        // for a radius over half the short side (`rounded-full` is 9999):
+        // clamp it, and do so again when the size changes. A view without a
+        // size yet keeps it: UIKit places a header's items on its own.
         let half = w.min(h) / 2.0;
+        self.radius = shared.unwrap_or(0.0);
         let r = match shared {
-            Some(r) if w > 0.0 && h > 0.0 => r.min(half),
+            Some(r) if w > 0.0 || h > 0.0 => r.min(half),
             Some(r) => r,
             None => 0.0,
         } as CGFloat;
@@ -1897,6 +1904,43 @@ mod tests {
         add(ns_string!("bounds.size-4"), 4.0, &|_| {});
         assert_eq!(newest(), 4.0);
         CATransaction::commit();
+    }
+
+    /// A box can get smaller than its corners, and larger again. Its layer
+    /// kept the radius, and Core Animation drew an eye instead of a pill.
+    #[test]
+    fn the_corners_of_a_box_shrink_with_it() {
+        // SAFETY: the view and its layer live on this test thread alone, in
+        // no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = UIView::new(mtm);
+        let mut style = Style::default();
+        style.set("borderRadius", StyleValue::Number(14.0)).unwrap();
+        let mut decor = Decor::default();
+        decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+        for (height, radius) in [
+            (100.0, 14.0),
+            (16.0, 8.0),
+            (0.0, 0.0),
+            (28.0, 14.0),
+            (20.0, 10.0),
+            (60.0, 14.0),
+        ] {
+            view.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(200.0, height)));
+            // As `MountItem::Layout` does.
+            if decor.sized(size(px(200.0), px(height as f32))) {
+                decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+            }
+            assert_eq!(
+                view.layer().cornerRadius(),
+                radius,
+                "at a height of {height}"
+            );
+        }
+        assert!(
+            !decor.sized(size(px(200.0), px(80.0))),
+            "a box with room for its corners is not shaped again"
+        );
     }
 
     /// Once a layout animation resized a view (UIKit's spring on its own

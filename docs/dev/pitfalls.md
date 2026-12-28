@@ -613,6 +613,11 @@ Things that were found the hard way. Read the section of the area you change bef
   it last left it, since UIKit may still move it too.
   `UIPanGestureRecognizer.translationInView:` of a scroll view counts its own scrolling (its bounds' origin), so the
   finger's movement is read in the window and turned by each view's scale, or moving the pager fed back into the drag.
+- **`PHPickerViewController` is presented late, and silently not at all**: another process draws it, so
+  `presentingViewController` stays nil for over a second after `presentViewController` (iOS 26.3 simulator), and a check
+  on the next turn takes that for a refusal. When the sheet it was asked over closes meanwhile, UIKit drops it with only
+  a log line ("whose view is not in the window hierarchy"). `nsh-extra`'s `ios_present.rs` looks until it is up and
+  presents it again over what is there then. Dismissed by other code, it tells its delegate nothing either.
 
 ## Android
 
@@ -988,9 +993,12 @@ Things that were found the hard way. Read the section of the area you change bef
   view that takes the presses (`docs/dev/data-table.md` "Layers"). TalkBack scrolls a scroll view to its end before it
   goes on to what is beside it, so it reached the last rows only, and its touch exploration, which is hovers, stopped at
   the box over them, a button without a name. The body is therefore a `rowgroup` there, and `Box.rowsLayer` (a row
-  group with `pointerEvents` none) makes its rows the content of the vertical scroll view beside it for services
-  (`getParentForAccessibility` and `addChildrenForAccessibility`, which must agree) and lets a finger's hovers through
+  group with `pointerEvents` none or box-none) makes its rows the content of the vertical scroll view beside it for
+  services (`getParentForAccessibility` and `addChildrenForAccessibility`, which must agree) and lets a finger's hovers through
   to them; a mouse's go to the layer that takes the presses, as before. Any other inert box stays closed to both.
+  A view in a cell that sets `pointerEvents` (or a styled bar of a `Scroll`) has the core mount the body `box-none` and
+  the views beside that one `none`: a finger's hovers pass those too (`Box.exploresRows`), and the views the rows are
+  placed from, which are flattened otherwise, are then views of their own that need an area (`rows_read_in_scroll`).
   `tests/table-rows/run.py` checks it on a device or emulator. `adb shell input` does not reach touch exploration on
   Android 17: a virtual touch screen (`adb shell uinput -`) does.
 - **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
@@ -1089,6 +1097,11 @@ Things that were found the hard way. Read the section of the area you change bef
   substitute, as it holds the bar's height where the bar is at the side (landscape) too. Two more differences from
   Android 11: every window that resizes gets the keyboard's inset, the activity's under a dialog too, and a window in
   `adjustPan` or `adjustNothing` gets none, so the keyboard's height stays 0 in it.
+- **Android, measure from the window's insets**: `NshView` subtracts its distance from the window's edges (`WindowGaps`), so
+  `publishEnvironment` takes `getRootWindowInsets()`, never what `onApplyWindowInsets` is handed. In a window that is not
+  edge-to-edge, `DecorView` lays the content out above the navigation bar and takes the bar's height out of every inset it
+  hands on, the keyboard's included: subtracting the distance again puts a field above the keyboard behind it by the bar's
+  height. `tests/keyboard-above-bar` checks it with the device's keyboard.
 - **Android, the keyboard a gesture drives has no duration**: the back swipe that dismisses the keyboard (predictive back,
   seen on Android 16) moves it by hand, and its `WindowInsetsAnimation` reports `getDurationMillis()` as -1. `KeyboardAnimation` takes the
   keyboard's curve and duration from timed moves only: -1 kept as the duration makes `ValueAnimator.setDuration` throw
