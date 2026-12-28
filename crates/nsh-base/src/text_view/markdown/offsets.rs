@@ -1,8 +1,8 @@
 //! What the reader inserts into a Markdown part before parsing it (`cjk.rs`'s
-//! marks, `autolink.rs`'s ends of URLs, the escapes of prose `$`), and the
-//! parsed tree brought back to the text given: its values without the
-//! characters inserted, its positions offsets in that text. So nothing
-//! inserted shows to plugins, which slice the source by positions.
+//! marks and `autolink.rs`'s ends of URLs, where `walk.rs` says, and the escapes
+//! of prose `$`), and the parsed tree brought back to the text given: its values
+//! without the characters inserted, its positions offsets in that text. So
+//! nothing inserted shows to plugins, which slice the source by positions.
 
 use std::borrow::Cow;
 
@@ -12,8 +12,8 @@ use markdown::{
 };
 
 use super::{
-    autolink,
-    cjk::{self, Places, Runs},
+    autolink, cjk,
+    walk::{Absent, walk},
 };
 
 /// The characters inserted that values may hold (escapes are read by the
@@ -22,12 +22,13 @@ const INSERTED: [char; 2] = [cjk::MARK, autolink::END];
 
 /// Markdown `text` as the parser is given it, with what makes it read text
 /// beside CJK characters as this module says: marks beside emphasis
-/// (`cjk.rs`) and, with `urls`, the ends of bare URLs (`autolink.rs`).
-pub(super) fn beside_cjk_text(text: &str, urls: bool) -> (Cow<'_, str>, Inserted) {
+/// (`cjk.rs`) and, with `urls`, the ends of bare URLs (`autolink.rs`). And what
+/// the parser need not look for in it.
+pub(super) fn beside_cjk_text(text: &str, urls: bool) -> (Cow<'_, str>, Inserted, Absent) {
     let mut inserted = Inserted::default();
-    let places = places(text, urls);
+    let (places, absent) = walk(text, urls);
     if places.is_empty() {
-        return (Cow::Borrowed(text), inserted);
+        return (Cow::Borrowed(text), inserted, absent);
     }
     let mut out = String::with_capacity(text.len() + places.len() * cjk::MARK.len_utf8());
     let mut copied = 0;
@@ -38,108 +39,7 @@ pub(super) fn beside_cjk_text(text: &str, urls: bool) -> (Cow<'_, str>, Inserted
         copied = at;
     }
     out.push_str(&text[copied..]);
-    (Cow::Owned(out), inserted)
-}
-
-fn places(text: &str, urls: bool) -> Places {
-    let mut places = Places::new();
-    // Both go beside a CJK character or a curly quotation mark: from U+1100
-    // on, whose first byte is this one.
-    if text.bytes().fold(0, u8::max) < 0xE1 {
-        return places;
-    }
-    let bytes = text.as_bytes();
-    let mut runs = Runs::default();
-    // Whether what is between backticks is code. That is not certain after one
-    // with no other in its line: a later line of the paragraph may have it.
-    let mut code = true;
-    let mut i = 0;
-    while let Some(start) = next_stop(bytes, i) {
-        i = start + 1;
-        match bytes[start] {
-            marker @ (b'*' | b'~') => {
-                while bytes.get(i) == Some(&marker) {
-                    i += 1;
-                }
-                runs.take(text, start..i, &mut places);
-            }
-            b'h' | b'H' | b'w' | b'W' if urls => {
-                if let Some((end, before_cjk)) = autolink::url_end(text, start) {
-                    runs.lose(&mut places);
-                    if before_cjk {
-                        places.push((end, autolink::END));
-                    }
-                    // The parser takes the runs at the end of a bare URL for
-                    // text after it, but not with a mark after them.
-                    i = end;
-                }
-            }
-            b'`' if code && !cjk::escaped(bytes, start) => {
-                while bytes.get(i) == Some(&b'`') {
-                    i += 1;
-                }
-                match code_end(bytes, i, i - start) {
-                    // Neither URLs nor runs are in it, and a pair of runs can
-                    // be around it.
-                    Some(end) => i = end,
-                    None => {
-                        code = false;
-                        runs.lose(&mut places);
-                    }
-                }
-            }
-            b'[' | b'<' | b'|' | b'$' | b'_' | b'{' => runs.lose(&mut places),
-            b'\r' if bytes.get(i) == Some(&b'\n') => {}
-            b'\n' | b'\r' => code |= runs.end_line(&bytes[i..], &mut places),
-            _ => {}
-        }
-    }
-    places
-}
-
-/// The bytes [`places`] looks at.
-const STOPS: [bool; 256] = {
-    let stops = b"*~hHwW`[<|$_{\r\n";
-    let mut is_stop = [false; 256];
-    let mut i = 0;
-    while i < stops.len() {
-        is_stop[stops[i] as usize] = true;
-        i += 1;
-    }
-    is_stop
-};
-
-/// The first of [`STOPS`] in `bytes` from `at` on.
-fn next_stop(bytes: &[u8], mut at: usize) -> Option<usize> {
-    const NO_ASCII: u64 = 0x8080_8080_8080_8080;
-    let is_stop = |&b: &u8| STOPS[b as usize];
-    // Eight bytes at a time while none of them is one: most of a CJK text has
-    // none of ASCII.
-    while let Some(next) = bytes[at..].first_chunk::<8>()
-        && (u64::from_ne_bytes(*next) & NO_ASCII == NO_ASCII
-            || !next.iter().fold(false, |found, b| found | is_stop(b)))
-    {
-        at += 8;
-    }
-    Some(at + bytes[at..].iter().position(is_stop)?)
-}
-
-/// Where the code that starts at byte `at` of `text`, after `ticks` backticks,
-/// ends in this line: after as many again.
-fn code_end(text: &[u8], mut at: usize, ticks: usize) -> Option<usize> {
-    loop {
-        at += text[at..]
-            .iter()
-            .position(|b| matches!(b, b'`' | b'\n' | b'\r'))?;
-        let run = text[at..].iter().take_while(|&&b| b == b'`').count();
-        at += run;
-        if run == ticks {
-            return Some(at);
-        }
-        if run == 0 {
-            return None;
-        }
-    }
+    (Cow::Owned(out), inserted, absent)
 }
 
 /// Insertions into a text, in order: where each starts in the text as
@@ -351,7 +251,7 @@ pub(super) mod tests {
     /// `expected`, and that these come out of the text again.
     #[track_caller]
     pub(in super::super) fn check_inserted(input: &str, expected: &str, inserted: char) {
-        let (text, places) = beside_cjk_text(input, true);
+        let (text, places, _) = beside_cjk_text(input, true);
         assert_eq!(
             text,
             expected.replace('|', inserted.encode_utf8(&mut [0; 4]))

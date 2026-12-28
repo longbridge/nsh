@@ -2547,6 +2547,8 @@ mod tests {
                 "bold",
                 &["https://a.dev", "，请看"],
             ),
+            // After code over two lines.
+            ("`a\nb`**注意：**请看`c`", "bold", &["注意："]),
         ] {
             let (doc, _) = round_trip(md);
             let texts: Vec<_> = doc
@@ -2558,6 +2560,23 @@ mod tests {
                 .map(|n| n.text().unwrap())
                 .collect();
             assert_eq!(texts, marked, "{md}");
+        }
+    }
+
+    #[test]
+    fn a_url_ends_with_its_table_cell() {
+        let row = "| https://a.dev | **「重点」** |";
+        for md in [
+            format!("{row}\n| --- | --- |\n"),
+            format!("| a | b |\n| --- | --- |\n{row}\n"),
+        ] {
+            let schema = crate::rich_editor::tables::test_util::schema();
+            let (doc, _) = round_trip_in(schema, &md);
+            let rows = doc.child(0);
+            let cell = rows.child(rows.child_count() - 1).child(1);
+            let text = cell.child(0).child(0);
+            assert_eq!(text.text(), Some("「重点」"), "{md}");
+            assert!(text.marks().iter().any(|m| m.ty.name() == "bold"), "{md}");
         }
     }
 
