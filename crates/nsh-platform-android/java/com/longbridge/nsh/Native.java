@@ -437,7 +437,7 @@ final class Native {
      * Which view hears a mouse wheel as {@code onWheel} ({@code nsh_core::input::WheelLatch}): {@code views} from the
      * one under the pointer outwards, {@code kinds} 1 listens, 2 scrolls natively, {@code pan} the
      * {@code panActivation} of the first that listens ({@link Mounter#panActivation}) or null; {@code alive}: the view
-     * that took the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
+     * that heard the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
      * never), along {@code scrolledHorizontal}. Returns the view, plus {@link #WHEEL_TAKEN} when it takes the wheel
      * and nothing scrolls; -1 for none.
      */
@@ -529,6 +529,9 @@ final class Native {
 
     /** The UI thread spent {@code nanos} on work of {@code kind} ({@code NshView.PERF_*}) while measuring. */
     static native void perfWork(long handle, int kind, long nanos, boolean changed);
+
+    /** A batch waited {@code nanos} for the UI thread after the engine thread handed it over, while measuring. */
+    static native void perfHop(long handle, long nanos);
 
     /** The display refreshed while measuring; {@code periodNanos}: its refresh period. */
     static native void perfVsync(long handle, long periodNanos);

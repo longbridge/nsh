@@ -152,6 +152,7 @@ fn native(registry: &mut Registry) {
 |---|---|---|
 | 方向键，加 Shift 选择 | 方向键，加 Shift 选择 | 按字符和行移动 |
 | `alt+left` / `alt+right` | `ctrl+left` / `ctrl+right` | 按单词移动 |
+| `cmd+right` | `ctrl+right` | 显示行内建议时，接受下一个词 |
 | `cmd+left` / `cmd+right`、`home` / `end`、`ctrl+a` / `ctrl+e` | `home` / `end` | 行的第一个非空白字符（再按到行首）/ 行尾 |
 | `cmd+up` / `cmd+down` | `ctrl+home` / `ctrl+end` | 文本的开头 / 结尾 |
 | `pageup` / `pagedown` | `pageup` / `pagedown` | 上翻 / 下翻一页 |
@@ -558,7 +559,9 @@ const breakpoints = signal<number[]>([]);
 - 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是空占位符，`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。在选项中，用 `\,` 表示逗号，用 `\|` 表示竖线。例如，在 TypeScript 中设置 `insertText: "${1|a\\,b,c|}"` 会插入 `a,b`。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
 - 光标离开单词、输入空格或其他标点、编辑器失去焦点，以及光标滚出视野时，列表关闭。
 
-在没有列表显示时停止输入一段时间（`inlineCompletionDelay`，默认 300 毫秒），会请求行内补全：`onInlineCompletionRequest({ id, offset, position })`。`presentInlineCompletion(id, text)` 以淡色在光标处显示 `text`，Tab 插入它，Escape、编辑或移动清除它。
+如果补全列表没有打开，停顿一段时间（`inlineCompletionDelay`，默认 300 毫秒）后，编辑器会请求行内补全：`onInlineCompletionRequest({ id, offset, position })`。`presentInlineCompletion(id, text)` 在光标处用淡色显示 `text`。建议显示时，按 Ctrl+Right（macOS 上按 Cmd+Right）插入下一个词，按 Tab 插入整条建议，按 Escape 忽略。编辑文本或移动光标也会清除建议。
+
+以 `request.user.name` 为例，逐词接受时，第一次按快捷键插入 `request`，第二次插入 `.user`，光标后仍显示 `.name`。每次插入都能单独撤销。分词规则与 `moveWordRight` 相同，词前的空格会一起插入。
 
 ```tsx
 let editor!: EditorRef;

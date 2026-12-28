@@ -1100,6 +1100,8 @@ Leave `name` and `version` out of this `nsh.json`: they come from the crate. Pub
 
 A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` beside its `Cargo.toml`: TSX helpers written on top of its native module. Its name and version are then its crate's.
 
+A TSX nshm that ships translated UI text loads its strings with `addTranslations` and declares its keys on `Translations` in `nsh/i18n` so `nsh check` accepts them in apps with their own `locales/` ([Translations in packages](./i18n.md#translations-in-packages)).
+
 ### Dependencies
 
 An nshm lists the nshm it needs in its `nsh.json` `"dependencies"`, in the app's form: from crates.io or Git, with a version requirement as wide as it works with, so that apps and the other nshm they use can agree on one version. A published nshm cannot depend on a directory, nor name `"targets"`: the app chooses where what it links goes ([Using an nshm](#using-an-nshm)). The app's own entry for a package decides where it comes from: an app can take an nshm its nshm depend on from a fork or a local directory while their version requirements still apply.

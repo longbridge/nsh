@@ -780,6 +780,10 @@ mod imp {
             self.host.host_reply(id, result);
         }
 
+        pub(crate) fn throw_module_fake(&self, id: u64, e: &nsh_core::element::Exception) {
+            self.host.throw_module_fake(id, e);
+        }
+
         pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
             self.host.animations_finished(finished);
         }
@@ -994,6 +998,10 @@ mod stub {
         }
 
         pub(crate) fn host_reply(&self, _: u64, _: Result<nsh_core::JsonValue, String>) {
+            match *self {}
+        }
+
+        pub(crate) fn throw_module_fake(&self, _: u64, _: &nsh_core::element::Exception) {
             match *self {}
         }
 

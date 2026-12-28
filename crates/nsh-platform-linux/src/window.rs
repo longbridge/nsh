@@ -1275,7 +1275,7 @@ fn set_attributes(surface: &Rc<Surface>, id: NodeId, diff: &WindowAttributes) {
         let main_title = main_window(surface).and_then(|w| w.title());
         match main_title {
             Some(main) if title.is_empty() => window.set_title(Some(&main)),
-            _ => window.set_title(Some(title)),
+            _ => window.set_title(Some(&crate::text::sanitize_nul(title))),
         }
     }
     if let Some(view) = &view {
@@ -2588,7 +2588,7 @@ pub(crate) fn main_attributes(surface: &Rc<Surface>, diff: &WindowAttributes) {
         return;
     };
     if let Some(title) = &diff.title {
-        window.set_title(Some(title));
+        window.set_title(Some(&crate::text::sanitize_nul(title)));
     }
     apply(surface, &window, surface.root.upcast_ref(), &full, diff);
     if diff.pointer_events.is_some() {

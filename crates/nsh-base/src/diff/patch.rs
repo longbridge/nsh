@@ -77,9 +77,27 @@ pub(crate) fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
     }
     let mut files: Vec<FilePatch> = Vec::new();
     let mut header = Header::Unified;
+    let mut git_headers_left = true;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
+        // A format-patch message can quote a unified diff. Git starts
+        // each actual file with diff --git, even with --no-stat.
+        if git_headers_left
+            && line.starts_with("From ")
+            && line.ends_with(" Mon Sep 17 00:00:00 2001")
+        {
+            if let Some(skip) = lines[i + 1..]
+                .iter()
+                .position(|l| l.starts_with("diff --git "))
+            {
+                i += skip + 1;
+                continue;
+            }
+            // Edited mail may have only --- / +++ headers. Read those
+            // normally without scanning the rest again for each envelope.
+            git_headers_left = false;
+        }
         if let Some(names) = line.strip_prefix("diff --git ") {
             let mut file = FilePatch::default();
             // With --no-prefix a path occurs twice verbatim, even if quoted.
@@ -1019,6 +1037,51 @@ copy to b/copy
             "one\ndeux\nthree\n"
         );
         assert_eq!(files[1].apply("x\n").unwrap(), "y\n");
+    }
+
+    #[test]
+    fn format_patch_skips_a_diff_in_the_commit_message() {
+        let patch = "\
+From 1234 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Explain a previous change
+
+--- before
++++ after
+@@ -1 +1 @@
+-old
++example
+---
+diff --git a/file b/file
+--- a/file
++++ b/file
+@@ -1 +1 @@
+-old
++actual
+";
+        let file = one(patch);
+        assert_eq!(file.new_path.as_deref(), Some("file"));
+        assert_eq!(file.apply("old\n").unwrap(), "actual\n");
+        let no_stat = patch.replace("---\ndiff --git", "diff --git");
+        assert_eq!(one(&no_stat), file);
+        let bad = patch.replace("@@ -1 +1 @@\n-old\n+actual", "@@ bad");
+        assert!(parse_patch(&bad).unwrap_err().starts_with("line 13:"));
+    }
+
+    #[test]
+    fn mail_without_a_git_header_keeps_its_unified_diff() {
+        let patch = "\
+From 1234 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Edited mail
+
+--- before
++++ after
+@@ -1 +1 @@
+-old
++new
+";
+        let file = one(patch);
+        assert_eq!(file.new_path.as_deref(), Some("after"));
+        assert_eq!(file.apply("old\n").unwrap(), "new\n");
     }
 
     #[test]

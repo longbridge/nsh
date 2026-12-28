@@ -51,6 +51,10 @@ Things that were found the hard way. Read the section of the area you change bef
   size, and `FlexItemStyle` hides the ratio from Taffy where it would take the size from the style. An item stretched in a
   column is as wide as its content, as in Chrome. An `aspectRatio` with a maximum across an item that is flexed, or with a
   maximum along one whose size across is set, still follows Taffy.
+  - Taffy takes the size along from a size across in the same way: of the one the style asks for, not of what its minimum and
+    maximum leave. The column around `width: 640, maxWidth: "100%"` was as tall as if the item were 640 wide.
+    `FlexItemStyle` gives Taffy the size they leave (`ratio_held`), but not next to a `flexBasis` in points or an `auto`
+    minimum along.
   - Taffy then takes that height for one the content gave, which percentages do not resolve against: a `100%` high photo in a
     thumbnail kept its own height. `View::ratio_definite` marks it definite for the final layout.
   - A minimum across written `auto` lets content enlarge the item, but not an image, a box with `overflow: "hidden"`, or an item
@@ -621,6 +625,13 @@ Things that were found the hard way. Read the section of the area you change bef
   content rect within the view that started it: started from an editor's sink (a sliver at the caret) it sat on the
   caret whatever the rect said, over the selection's start handle, and took that handle's touches; it starts from the
   root view (`InputBox.openEditMenu`).
+- **Android, the font size setting is a curve**: from Android 14 on a `TextView` grows large text less than small text
+  (at 2, 14sp is 26dp and 24sp is 36dp), so one factor for every text made titles a third larger than the system's.
+  `NshView.withFontCurve` samples `TypedValue.applyDimension` at the points of the system's tables
+  (`Environment::font_curve`), and the core multiplies each span by its own size's factor (`FontScaling::multiplier`),
+  its line height by at most its text's. Code that measures text in the size drawn (the editor, the diff view, the
+  terminal) uses `element::font_scaling()`, not `font_scale()`. `tests/font-scale/run.py` compares each size with a
+  `TextView`'s on a device or emulator.
 - **Android, activities made again for a configuration change**: a change the manifest cannot declare (an overlay
   changing resource paths: the navigation mode, the wallpaper's colors) destroys and recreates the activity in the
   same process. `AppActivity` and `DevActivity` keep the running `NshView` across it
@@ -695,6 +706,20 @@ Things that were found the hard way. Read the section of the area you change bef
   on, and a layout from such a builder breaks lines by the glyphs' ink, wider than the advances text is measured by
   ("Wor" / "k"): `TextLayouts` sets both to false on every builder (`examples/gallery/tests/text-bounds.test.tsx`, on a
   device with `--target android`).
+- **Android, plain lines**: a text in one style limited to one line with an end ellipsis (`numberOfLines: 1`), of up to
+  `CUT_LENGTH` characters, is a `TextLayouts.PlainLine`: a `Layout` over the `String` with the style in its paint,
+  without spans, `PrecomputedText` or line breaking. What a layout's text says must therefore not depend on its spans
+  being there: check `instanceof Spanned`. A style that a run gets by a span needs its place in both; `PlainLineTest`
+  compares the two. `TextLayouts.plain` says which texts are one, and `prepareRuns` lays out the others. Do not try a
+  text as a plain line that may turn out not to be one: its runs would be prepared once its box is known, on the engine
+  thread alone, and not on the text workers with the others, which is slower than preparing them at once. That is why a
+  short text without a limit of one line is none, though it may fit on one. A plain line's paint has the size drawn, in
+  whole pixels; `onTextLayout`'s cap and x heights are of the size asked for (`fontSize`).
+- **Android, plain lines that are cut**: where a plain line does not fit, `Plain.cut` finds the cut from the characters'
+  advances as `StaticLayout` does, with the ellipsis measured in the size asked for and drawn in the whole one. A change
+  to how `Prepared.build` cuts needs the same there. The layout's text is then the cut one, filled up with U+FEFF to the
+  length of the whole, as `StaticLayout`'s. Its size is taken before the UI thread has it, as `getLineWidth` writes to the
+  paint that `draw` uses (`lines`, for `onTextLayout`, still asks any final layout for it).
 - **Android, text hit testing**: `Layout.getOffsetForHorizontal` stops before the last cluster of a wrapped (non-last)
   line, so a hit past its end is snapped to the line's end (`TextLayouts.hitTest`, upstream); `getSelectionPath` adds
   margin rectangles when a range ends at a wrapped line's end, so range boxes come from the run's carets
@@ -1154,7 +1179,8 @@ Things that were found the hard way. Read the section of the area you change bef
   it seeks; a `MediaPlayer` in its error state answers `getDuration` and `start` with another error event, and can repeat the first one
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
-  hidden; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+  hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
+  `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
   `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
   its canvas itself.

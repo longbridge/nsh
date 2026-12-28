@@ -284,9 +284,9 @@ fn check_copies<'a>(doc: &'a Document<'_>) -> Result<(), Error> {
     // Each is read once: an element may have many attributes, and long ones.
     let mut targets = HashMap::new();
     let mut target = |node: Node<'a, 'a>| {
-        *targets
-            .entry(node.id())
-            .or_insert_with(|| href(node).and_then(|id| ids.get(id).copied()))
+        *targets.entry(node.id()).or_insert_with(|| {
+            href(node, node.tag_name().name()).and_then(|id| ids.get(id).copied())
+        })
     };
     let mut costs = HashMap::new();
     let mut copied = 0u64;

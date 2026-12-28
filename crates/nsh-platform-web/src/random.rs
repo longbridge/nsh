@@ -1,4 +1,9 @@
-//! Entropy for portable cryptography comes from the browser's Web Crypto.
+//! Random bytes for the Rust crates of an app, from the browser's Web Crypto.
+//!
+//! The CLI builds every web runtime with `getrandom_backend="custom"`, since
+//! getrandom's own browser backend needs wasm-bindgen. The hook that backend
+//! calls is here, next to `web/nsh.js`, which fills the bytes: this is the
+//! crate every web runtime links, with or without a TSX entry.
 
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
@@ -11,12 +16,12 @@ unsafe extern "C" {
 unsafe extern "Rust" fn __getrandom_v03_custom(
     ptr: *mut u8,
     len: usize,
-) -> Result<(), getrandom_stdlib::Error> {
+) -> Result<(), getrandom_04::Error> {
     // SAFETY: getrandom provides a writable range of exactly `len` bytes;
     // the browser fills that range synchronously before returning.
     if unsafe { __nsh_random_fill(ptr, len) } == 0 {
         Ok(())
     } else {
-        Err(getrandom_stdlib::Error::UNSUPPORTED)
+        Err(getrandom_04::Error::UNSUPPORTED)
     }
 }
