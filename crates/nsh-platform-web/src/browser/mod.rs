@@ -332,6 +332,15 @@ impl Runtime {
                 ));
                 Ok(Value(0))
             }
+            // `setSnapToWindowMargin(points)`, checked by `environment.js`.
+            413 => {
+                let margin = args.index(0)?.as_number().unwrap_or(0.0) as f32;
+                self.bindings.ops.borrow_mut().push(nsh_core::Op::SetProp {
+                    id: nsh_core::ROOT_ID,
+                    prop: nsh_core::Prop::SnapToWindowMargin(nsh_core::geometry::Points(margin)),
+                });
+                Ok(Value(0))
+            }
             // A development bundle starts, and a hot update of it (`hot.js`).
             411 | 412 => {
                 self.bindings.ops.borrow_mut().push(if op == 411 {

@@ -357,3 +357,14 @@ test("setting the theme or the font scale wakes the engine", () => {
   env.api.token("primary");
   assert.deepEqual(log, [402]);
 });
+
+test("setSnapToWindowMargin hands the points to the engine and refuses what is not a distance", () => {
+  const calls = [], log = [];
+  const { env } = environment((op, args) => { calls.push([op, args]); }, () => log.push("wake"));
+  env.api.setSnapToWindowMargin(0);
+  env.api.setSnapToWindowMargin(12.5);
+  assert.deepEqual(calls, [[413, [0]], [413, [12.5]]]);
+  assert.deepEqual(log, ["wake", "wake"]);
+  for (const bad of [-1, NaN, Infinity, "8", null, undefined]) assert.throws(() => env.api.setSnapToWindowMargin(bad), TypeError);
+  assert.equal(calls.length, 2);
+});

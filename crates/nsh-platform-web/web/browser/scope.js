@@ -21,6 +21,15 @@ export { createBackHandler } from "./back.js";
 export { configureAddress } from "./address.js";
 
 
+// `nsh`'s element components and their tags, as nsh-js' `host_component`s.
+const ELEMENTS = {
+  View: "view", Text: "text", Scroll: "scroll", Overlay: "overlay", Image: "image", WebView: "webview", Video: "video",
+  Shader: "shader", ShaderEffect: "shadereffect", ShaderTransition: "shadertransition",
+  ScreenEffect: "screeneffect", ScreenTransition: "screentransition",
+};
+// They draw the whole surface and have no children.
+const CHILDLESS = new Set(["screeneffect", "screentransition"]);
+
 // Public wrappers must share the app's Function/Error/Promise intrinsics.
 export function configureAPIs(nsh, modules, dom, active, env, page = {}) {
   nsh.nextTick = (callback, ...args) => {
@@ -57,12 +66,12 @@ export function configureAPIs(nsh, modules, dom, active, env, page = {}) {
     },
     windows: () => [], focusedWindow: () => null,
     windowState: () => null, displays: () => [],
-    Menu: { setApplicationMenu() {}, popup: () => Promise.resolve() },
+    Menu: { setApplicationMenu() {}, setDockMenu() {}, setMenuBar() {}, perform() {}, popup: () => Promise.resolve() },
     Tray: { set() {} },
     GlobalShortcut: { register: () => Promise.resolve(false), unregister() {}, unregisterAll() {} },
   });
-  for (const [name, tag] of Object.entries({View:"view",Text:"text",Scroll:"scroll",Overlay:"overlay",Image:"image",WebView:"webview",Video:"video",Shader:"shader"})) {
-    const Component = props => {const node = dom.rt.element(tag);dom.rt.spread(node,props);if ("children" in props) dom.rt.insert(node,()=>props.children);return node;};
+  for (const [name, tag] of Object.entries(ELEMENTS)) {
+    const Component = props => {const node = dom.rt.element(tag);dom.rt.spread(node,props);if ("children" in props && !CHILDLESS.has(tag)) dom.rt.insert(node,()=>props.children);return node;};
     nsh[name] = Object.assign(Component, nsh[name]);
   }
   nsh.nativeComponent = (name, spec = {}) => (props = {}) => {
@@ -99,6 +108,16 @@ export function configureAPIs(nsh, modules, dom, active, env, page = {}) {
 
   const mobile = modules.exports.get("nsh/mobile") ?? {};
   mobile.InputAccessoryView = () => null; // Off-iOS behavior, in the app realm.
+  // A tab's icon as `TabBar` decodes it, as nsh-js' `icon`: not a view, so a
+  // child that is one shows nothing.
+  mobile.Icon = props => {
+    const icon = {};
+    for (const key of ["svg", "symbol"]) {
+      const value = props?.[key];
+      if (typeof value === "string") icon[key] = value;
+    }
+    return icon;
+  };
   modules.exports.set("nsh/mobile", mobile);
   const base = modules.exports.get("nsh/base");
   if (base) base.Input = props => { const node = dom.rt.element("input"); dom.rt.spread(node, props); return node; };

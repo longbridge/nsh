@@ -396,7 +396,8 @@ impl Dom {
                 let value = value.call0()?;
                 self.flatten(value, previous, out, depth + 1)?;
             }
-            _ => {
+            // Numbers, strings and BigInts are text.
+            3 | 4 | 9 => {
                 let text = Value::checked(invoke(43, value.0, 0, 0, 0.0))?
                     .as_string()
                     .unwrap_or_default();
@@ -417,6 +418,10 @@ impl Dom {
                 };
                 out.push(node);
             }
+            // An object or a symbol, as nsh-js' `resolve`.
+            _ => self.warnings.borrow_mut().warn(
+                "a child that is not an element, text, array or function is not rendered".into(),
+            ),
         }
         Ok(())
     }

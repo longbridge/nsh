@@ -6315,6 +6315,10 @@
 				setTheme(theme) {
 					write(406, [theme]);
 					tokens.update((value) => value + 1);
+				},
+				setSnapToWindowMargin(points) {
+					if (!Number.isFinite(points) || points < 0) throw new TypeError("setSnapToWindowMargin: expected a number of points, 0 or more");
+					write(413, [points]);
 				}
 			},
 			insets,
@@ -7321,6 +7325,21 @@
 		installFetch: () => installFetch,
 		installTesting: () => installTesting
 	});
+	const ELEMENTS = {
+		View: "view",
+		Text: "text",
+		Scroll: "scroll",
+		Overlay: "overlay",
+		Image: "image",
+		WebView: "webview",
+		Video: "video",
+		Shader: "shader",
+		ShaderEffect: "shadereffect",
+		ShaderTransition: "shadertransition",
+		ScreenEffect: "screeneffect",
+		ScreenTransition: "screentransition"
+	};
+	const CHILDLESS = /* @__PURE__ */ new Set(["screeneffect", "screentransition"]);
 	function configureAPIs(nsh, modules, dom, active, env, page = {}) {
 		nsh.nextTick = (callback, ...args) => {
 			if (typeof callback !== "function") throw new TypeError("nextTick: callback must be a function");
@@ -7361,6 +7380,9 @@
 			displays: () => [],
 			Menu: {
 				setApplicationMenu() {},
+				setDockMenu() {},
+				setMenuBar() {},
+				perform() {},
 				popup: () => Promise.resolve()
 			},
 			Tray: { set() {} },
@@ -7370,20 +7392,11 @@
 				unregisterAll() {}
 			}
 		});
-		for (const [name, tag] of Object.entries({
-			View: "view",
-			Text: "text",
-			Scroll: "scroll",
-			Overlay: "overlay",
-			Image: "image",
-			WebView: "webview",
-			Video: "video",
-			Shader: "shader"
-		})) {
+		for (const [name, tag] of Object.entries(ELEMENTS)) {
 			const Component = (props) => {
 				const node = dom.rt.element(tag);
 				dom.rt.spread(node, props);
-				if ("children" in props) dom.rt.insert(node, () => props.children);
+				if ("children" in props && !CHILDLESS.has(tag)) dom.rt.insert(node, () => props.children);
 				return node;
 			};
 			nsh[name] = Object.assign(Component, nsh[name]);
@@ -7434,6 +7447,14 @@
 		};
 		const mobile = modules.exports.get("nsh/mobile") ?? {};
 		mobile.InputAccessoryView = () => null;
+		mobile.Icon = (props) => {
+			const icon = {};
+			for (const key of ["svg", "symbol"]) {
+				const value = props?.[key];
+				if (typeof value === "string") icon[key] = value;
+			}
+			return icon;
+		};
 		modules.exports.set("nsh/mobile", mobile);
 		const base = modules.exports.get("nsh/base");
 		if (base) base.Input = (props) => {
