@@ -1141,7 +1141,9 @@ browsers' touches into what phones report:
   sent with the request): a browser paints an iframe whose scheme differs from its document's opaque. Same-origin ancestor frames are elevated together; a cross-origin immediate
   host registers `hostPlayerFrame(iframe)` and accepts requests only from that frame's window through a
   transferred MessagePort. Install this host before loading the player. The last layer's removal, stop,
-  navigation or frame removal releases the host's size, focus, inert state and scroll lock. A host that
+  navigation or frame removal releases the host's size, focus, inert state and scroll lock. The host gives the
+  iframe the focus only when it does not have it: in Chrome, `focus()` on an iframe of another origin that has it
+  already takes it from the view inside, such as the alert's button (`click-browser.test.mjs`). A host that
   itself crosses another origin needs that outer embedder's cooperation; it cannot bypass that boundary.
   `Sheet` uses a web modal root around its existing overlays, with its own animation and close lifecycle.
   The documentation player enables viewport dialogs, so the website's iframe demos use this path.

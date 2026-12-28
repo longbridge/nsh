@@ -2731,7 +2731,8 @@ function frameViewport(frame, colorScheme) {
     placeholder?.remove(); outer?.release(); throw error;
   }
   const unlock = lockViewportPage(frame);
-  frame.focus({ preventScroll: true });
+  // Not again to a frame that has it: Chrome then takes it from the focused view of a page of another origin.
+  if (focused !== frame) frame.focus({ preventScroll: true });
   const state = frame._nshViewport = { users: 1, rect, release() {
     if (frame._nshViewport !== state || --state.users) return;
     observer.disconnect();
@@ -2740,7 +2741,7 @@ function frameViewport(frame, colorScheme) {
     if (popover === null) frame.removeAttribute("popover"); else frame.setAttribute("popover", popover);
     unlock();
     placeholder?.remove(); outer?.release(); delete frame._nshViewport;
-    if (focused?.isConnected) focused.focus({ preventScroll: true });
+    if (focused?.isConnected && focused !== doc.activeElement) focused.focus({ preventScroll: true });
   } };
   const observer = new win.MutationObserver(() => {
     if (!frame.isConnected) { state.users = 1; state.release(); }
