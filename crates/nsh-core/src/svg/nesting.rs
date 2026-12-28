@@ -58,7 +58,7 @@ impl Nesting {
     pub(super) fn of(doc: &Document<'_>) -> Option<Self> {
         let sheets = Sheets::of(doc);
         let nesting = Self::within(doc, &sheets, None)?;
-        let length: usize = sheets.texts.iter().map(String::len).sum();
+        let length: usize = sheets.texts.iter().map(|text| text.len()).sum();
         // Reading the rules takes the stack of a selector.
         if nesting.levels <= super::MAX_LEVELS
             || sheets.levels > super::MAX_INLINE_LEVELS
@@ -74,7 +74,7 @@ impl Nesting {
     /// to more than is drawn: the classes tell that they are not in each other.
     /// There is none if the rules hold more than [`MAX_VALUES`] or lead to more
     /// than [`MAX_LINKS`].
-    pub(super) fn by_class(doc: &Document<'_>, sheets: &Sheets) -> Option<Self> {
+    pub(super) fn by_class(doc: &Document<'_>, sheets: &Sheets<'_>) -> Option<Self> {
         let mut rules = simplecss::StyleSheet::new();
         for text in &sheets.texts {
             rules.parse_more(text);
@@ -91,7 +91,7 @@ impl Nesting {
     /// is one of the elements that have it, not one from anywhere.
     fn within(
         doc: &Document<'_>,
-        sheets: &Sheets,
+        sheets: &Sheets<'_>,
         rules: Option<&simplecss::StyleSheet<'_>>,
     ) -> Option<Self> {
         let mut graph = Graph::default();
@@ -180,16 +180,16 @@ fn is_plain_gradient(node: Node<'_, '_>) -> bool {
 
 /// What the document's stylesheets hold.
 #[derive(Default)]
-pub(super) struct Sheets {
+pub(super) struct Sheets<'a> {
     /// Their texts.
-    texts: Vec<String>,
+    texts: Vec<Cow<'a, str>>,
     /// The levels of the longest selector, which simplecss reads and matches
     /// recursively.
     levels: u64,
 }
 
-impl Sheets {
-    pub(super) fn of(doc: &Document<'_>) -> Self {
+impl<'a> Sheets<'a> {
+    pub(super) fn of(doc: &'a Document<'_>) -> Self {
         let mut sheets = Self::default();
         for style in doc.descendants() {
             if style.tag_name().name() != "style" {
@@ -197,7 +197,7 @@ impl Sheets {
             }
             let text = style_text(style);
             sheets.levels = sheets.levels.max(selector_levels(&text));
-            sheets.texts.push(text.into_owned());
+            sheets.texts.push(text);
         }
         sheets
     }
@@ -429,7 +429,7 @@ impl<'a> Graph<'a> {
     fn add_references(
         &mut self,
         doc: &'a Document<'_>,
-        sheets: &'a Sheets,
+        sheets: &'a Sheets<'_>,
         rules: Option<&'a simplecss::StyleSheet<'_>>,
     ) -> Option<()> {
         self.add_vertex(Vertex::default())?;

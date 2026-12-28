@@ -60,7 +60,7 @@ pub use self::drawing::drawing;
 use self::{
     nesting::Nesting,
     references::{
-        Cut, Element, Expanded, Link, References, Resource, ResourceKind, Styled, Target,
+        Cut, Element, Expanded, Link, References, Resource, ResourceKind, SheetName, Styled, Target,
         layout_cost,
     },
     sniff::sniff_text,
@@ -632,7 +632,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let total = self.document(doc).ok()?;
         let (mut most, mut most_marker) = (0, 0);
         if let Styled::Drawn(resources) = styled {
-            for &resource in resources {
+            for &SheetName { resource, .. } in resources {
                 let body = self.resource_body(resource as usize, 0).ok()?;
                 if body.has_text {
                     return None;

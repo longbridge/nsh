@@ -8,7 +8,7 @@
 //! only what is drawn, when it is drawn: a document can define much that it
 //! never uses.
 
-use std::{collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
@@ -153,9 +153,17 @@ pub(super) enum Styled {
     /// No resource.
     Nothing,
     /// These resources, for elements that no resource draws.
-    Drawn(Vec<u32>),
+    Drawn(Vec<SheetName>),
     /// Any resource, for any element.
     Unknown,
+}
+
+/// A resource that a stylesheet names.
+#[derive(Clone, Copy)]
+pub(super) struct SheetName {
+    /// The place in the stylesheet, after the `#`.
+    at: usize,
+    pub(super) resource: u32,
 }
 
 /// The values a child that says `inherit` gets, those usvg keeps, by
@@ -330,6 +338,9 @@ pub(super) struct References<'a, 'input> {
     /// By [`NodeId`]: whether an element or one around it names a marker or a
     /// pattern, if that is known.
     painted: Vec<Option<bool>>,
+    /// The first element `painted` was looked up for. Most documents have their
+    /// resources in one, and need no list.
+    first_painted: Option<(NodeId, bool)>,
     known: Vec<Expansion>,
     /// The cuts made where the elements being expanded are, in that order.
     cuts: Vec<Cut>,
@@ -368,6 +379,7 @@ impl<'a, 'input> References<'a, 'input> {
             inherits: false,
             has_uses: false,
             painted: Vec::new(),
+            first_painted: None,
             known: Vec::new(),
             cuts: Vec::new(),
             latest: [Named::default(); 32],
@@ -506,68 +518,81 @@ impl<'a, 'input> References<'a, 'input> {
 
     /// What the stylesheets may name.
     pub(super) fn styled(&mut self) -> Styled {
+        // Most sheets are small, so a list that is not made takes less than
+        // reading one: `names` holds what a sheet names, and what is left of
+        // the sheets before it.
         let mut classes = Vec::new();
-        let mut resources = Vec::new();
+        let mut names = Vec::new();
         for style in 0..self.styles.len() {
             let Some(style) = self.doc.get_node(self.styles[style]) else {
                 continue;
             };
             let text = style_text(style);
-            let Some(named) = self.sheet_names(&text) else {
+            let mut kept = names.len();
+            if !self.sheet_names(&text, &mut names) {
                 return Styled::Unknown;
-            };
-            let Some(&(mut next, _)) = named.first() else {
+            }
+            let mut next = kept;
+            if next == names.len() {
                 continue;
-            };
-            let mut named = named.into_iter().peekable();
+            }
             let is_read = each_rule(&text, |selectors, declarations| {
-                if next >= declarations.end {
-                    return true;
-                }
                 let mut is_styled = false;
-                while let Some((at, resource)) = named.next_if(|&(at, _)| at < declarations.end) {
-                    if at < declarations.start {
+                while let Some(&name) = names.get(next)
+                    && name.at < declarations.end
+                {
+                    next += 1;
+                    // Not in a rule that simplecss reads.
+                    if name.at < declarations.start {
                         continue;
                     }
                     is_styled = true;
                     // Others are for each piece of text, or several in one value.
-                    let kind = self.resources[resource as usize].kind;
+                    let kind = self.resources[name.resource as usize].kind;
                     if matches!(kind, ResourceKind::Pattern | ResourceKind::Filter) {
                         return false;
                     }
-                    resources.push(resource);
+                    names[kept] = name;
+                    kept += 1;
                 }
-                next = named.peek().map_or(usize::MAX, |&(at, _)| at);
-                !is_styled || add_classes(&text[selectors], &mut classes)
+                !is_styled
+                    || match &text {
+                        Cow::Borrowed(text) => {
+                            add_classes(&text[selectors], &mut classes, |name| name.into())
+                        }
+                        Cow::Owned(text) => add_classes(&text[selectors], &mut classes, |name| {
+                            name.to_owned().into()
+                        }),
+                    }
             });
             if !is_read {
                 return Styled::Unknown;
             }
+            names.truncate(kept);
         }
         if self.unsure {
             return Styled::Unknown;
         }
-        if resources.is_empty() {
+        if names.is_empty() {
             return Styled::Nothing;
         }
         classes.sort_unstable();
-        resources.sort_unstable();
-        resources.dedup();
+        names.sort_unstable_by_key(|name| name.resource);
+        names.dedup_by_key(|name| name.resource);
         if self.are_classless(&classes) {
-            Styled::Drawn(resources)
+            Styled::Drawn(names)
         } else {
             Styled::Unknown
         }
     }
 
-    /// The resources that the stylesheet `text` may name, each with the place
-    /// after its `#`. `None` if it may have an element inherit one, or has more
-    /// than are looked for. It is not read as CSS: what looks like a value
-    /// counts anywhere.
-    fn sheet_names(&mut self, text: &str) -> Option<Vec<(usize, u32)>> {
-        let mut named = Vec::new();
+    /// Adds the resources that the stylesheet `text` may name to `names`.
+    /// `false` if it may have an element inherit one, or has more than are
+    /// looked for. It is not read as CSS: what looks like a value counts
+    /// anywhere.
+    fn sheet_names(&mut self, text: &str, names: &mut Vec<SheetName>) -> bool {
         if !text.contains("url") && !text.contains("inherit") {
-            return Some(named);
+            return true;
         }
         let bytes = text.as_bytes();
         let is_sign = |byte| (byte == b'#') | (byte == b':');
@@ -583,8 +608,10 @@ impl<'a, 'input> References<'a, 'input> {
             if bytes[at - 1] == b'#' {
                 match mention(text, at) {
                     Mention::None => {}
-                    Mention::Id(id) => named.extend(self.last(id).map(|resource| (at, resource))),
-                    Mention::Long => return None,
+                    Mention::Id(id) => {
+                        names.extend(self.last(id).map(|resource| SheetName { at, resource }));
+                    }
+                    Mention::Long => return false,
                 }
                 continue;
             }
@@ -595,11 +622,11 @@ impl<'a, 'input> References<'a, 'input> {
                 let name = bytes[..at - 1].trim_ascii_end();
                 let own: [&[u8]; 4] = [b"clip-path", b"mask", b"filter", b"/"];
                 if own.iter().any(|own| name.ends_with(own)) {
-                    return None;
+                    return false;
                 }
             }
         }
-        Some(named)
+        true
     }
 
     /// The resource that has the id `id`, whatever it is.
@@ -612,7 +639,7 @@ impl<'a, 'input> References<'a, 'input> {
 
     /// Whether no resource draws an element that has one of the sorted `classes`
     /// or inherits from one.
-    fn are_classless(&mut self, classes: &[String]) -> bool {
+    fn are_classless(&mut self, classes: &[Cow<'_, str>]) -> bool {
         let mut left = self.doc.descendants().len();
         let mut is_classless = |node: Node<'_, '_>| {
             left = left.saturating_sub(1);
@@ -622,11 +649,7 @@ impl<'a, 'input> References<'a, 'input> {
                     // A copy has all of its classes read again.
                     left = left.saturating_sub(attribute.value().len() / 64);
                     let mut names = attribute.value().split_ascii_whitespace();
-                    names.all(|name| {
-                        classes
-                            .binary_search_by(|of| of.as_str().cmp(name))
-                            .is_err()
-                    })
+                    names.all(|name| classes.binary_search_by(|of| (**of).cmp(name)).is_err())
                 })
         };
         for index in 0..self.resources.len() {
@@ -659,22 +682,34 @@ impl<'a, 'input> References<'a, 'input> {
     }
 
     /// Whether an element around `node`, where that is written, names a marker
-    /// or a pattern. What a resource holds inherits it.
+    /// or a pattern. What a resource holds inherits it. After one that is, it may
+    /// say so of others: the document is no longer sure then.
     pub(super) fn is_painted_around(&mut self, node: Node<'a, 'input>) -> bool {
         if !self.has_markers && !self.has_patterns {
             return false;
         }
+        let around = |node: &Node<'a, 'input>| node.parent_element();
+        let Some(parent) = around(&node) else {
+            return false;
+        };
+        let Some((first, is_painted)) = self.first_painted else {
+            let mut outer = std::iter::successors(Some(parent), around);
+            let is_painted = outer.any(|around| self.names_paint(around));
+            self.first_painted = Some((parent.id(), is_painted));
+            return is_painted;
+        };
+        if first == parent.id() {
+            return is_painted;
+        }
         if self.painted.is_empty() {
             self.painted = vec![None; self.doc.descendants().len()];
         }
-        let around = |node: &Node<'a, 'input>| node.parent_element();
         // Most resources are next to each other.
-        let parent = around(&node).map(|parent| self.painted[parent.id().get_usize()]);
-        if let Some(Some(known)) = parent {
+        if let Some(known) = self.painted[parent.id().get_usize()] {
             return known;
         }
         let mut is_painted = false;
-        for around in std::iter::successors(around(&node), around) {
+        for around in std::iter::successors(Some(parent), around) {
             if let Some(known) = self.painted[around.id().get_usize()] {
                 is_painted = known;
                 break;
@@ -684,7 +719,7 @@ impl<'a, 'input> References<'a, 'input> {
                 break;
             }
         }
-        for around in std::iter::successors(around(&node), around) {
+        for around in std::iter::successors(Some(parent), around) {
             let painted = &mut self.painted[around.id().get_usize()];
             if painted.is_some() {
                 break;
@@ -1251,12 +1286,16 @@ fn end_of_at_rule(rule: &[u8]) -> Option<usize> {
 }
 
 /// Adds the classes that `selectors` are for, unless they are for anything else.
-fn add_classes(selectors: &str, classes: &mut Vec<String>) -> bool {
+fn add_classes<'a, 'b>(
+    selectors: &'b str,
+    classes: &mut Vec<Cow<'a, str>>,
+    name: impl Fn(&'b str) -> Cow<'a, str>,
+) -> bool {
     let is_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
     selectors.split(',').all(|selector| {
         let class = selector.trim_ascii().strip_prefix('.');
         let class = class.filter(|class| class.bytes().all(is_name));
-        classes.extend(class.map(str::to_owned));
+        classes.extend(class.map(&name));
         class.is_some()
     })
 }
@@ -1494,14 +1533,92 @@ mod tests {
         ] {
             let body = r#"<mask id="a"/><mask id="b"/><mask id="d)e"/>"#;
             let named = read(body, |references| {
-                let named = references.sheet_names(sheet)?;
-                let id = |(_, resource): (usize, u32)| {
-                    let node = references.resources[resource as usize].node;
+                let mut names = Vec::new();
+                let is_read = references.sheet_names(sheet, &mut names);
+                let id = |name: &SheetName| {
+                    let node = references.resources[name.resource as usize].node;
                     node.attribute("id").unwrap()
                 };
-                Some(named.into_iter().map(id).collect::<Vec<_>>().join(" "))
+                is_read.then(|| names.iter().map(id).collect::<Vec<_>>().join(" "))
             });
             assert_eq!(named.as_deref(), ids, "{sheet}");
+        }
+    }
+
+    #[test]
+    fn svg_references_join_what_several_stylesheets_name() {
+        let resources = r#"<mask id="a"/><mask id="b"/><clipPath id="c"/><pattern id="p"/>"#;
+        for (sheets, expected) in [
+            (
+                &[".x{mask:url(#b)}", ".y{mask:url(#a)}.z{mask:url(#b)}"][..],
+                Some("a b"),
+            ),
+            // Only what is in a rule counts, in each of the sheets.
+            (
+                &[
+                    "@media (x:y){.x{mask:url(#a)}}.x{mask:url(#b)}",
+                    ".x{fill:red}",
+                    "@media (x:y){.x{mask:url(#a)}}.y{clip-path:url(#c)}",
+                ],
+                Some("b c"),
+            ),
+            (
+                &["@media (x:y){.x{mask:url(#a)}}", ".x{fill:red}"],
+                Some(""),
+            ),
+            // A comment splits the text of a sheet.
+            (&[".x{fill:red}<!-- -->.y{mask:url(#a)}"], Some("a")),
+            (&[".x{mask:url(#b)}", ".y{fill:url(#p)}"], None),
+            (&[".x{mask:url(#b)}", "g{mask:url(#a)}"], None),
+            (&[".x{mask:url(#b)}", ".in{mask:url(#a)}"], None),
+        ] {
+            let sheets: String = sheets
+                .iter()
+                .map(|sheet| format!("<style>{sheet}</style>"))
+                .collect();
+            let body = format!(r#"{resources}<mask id="d"><path class="in"/></mask>{sheets}"#);
+            let named = read(&body, |references| match references.styled() {
+                Styled::Nothing => Some(String::new()),
+                Styled::Drawn(names) => {
+                    let node = |name: &SheetName| references.resources[name.resource as usize].node;
+                    let ids = names.iter().filter_map(|name| node(name).attribute("id"));
+                    Some(ids.collect::<Vec<_>>().join(" "))
+                }
+                Styled::Unknown => None,
+            });
+            assert_eq!(named.as_deref(), expected, "{sheets}");
+        }
+    }
+
+    #[test]
+    fn svg_references_know_what_is_painted_around() {
+        let body = r##"<pattern id="p"/><g fill="url(#p)"><g><mask id="a"/><mask id="b"/></g><mask id="c"/></g><g><mask id="d"/></g><mask id="e"/>"##;
+        let painted = |order: &[usize]| {
+            read(body, |references| {
+                order
+                    .iter()
+                    .map(|&index| {
+                        let node = references.resources[index].node;
+                        (index, references.is_painted_around(node))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Asked for as the first, or after others that are in other elements.
+        for order in [
+            &[0, 5, 4, 1][..],
+            &[1],
+            &[2],
+            &[3],
+            &[4, 0, 2],
+            &[5, 3],
+            &[4, 4, 5],
+        ] {
+            let expected: Vec<_> = order
+                .iter()
+                .map(|&index| (index, (1..4).contains(&index)))
+                .collect();
+            assert_eq!(painted(order), expected);
         }
     }
 
