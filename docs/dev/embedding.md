@@ -595,7 +595,8 @@ NSH draws (`src/layers.rs`).
   a cookie, out of the cache's files in both: its body is in a mapped file without a name (`unnamed_files.rs`), which
   goes with the process. A session stores a permanent redirect (301, 308) before it asks its delegate, so the cache
   itself, an `NSURLCache` subclass (`GuardedCache`), has those in memory only. `run_app` makes the system's shared cache
-  one, over the same files (`guard_shared_cache`), before the first session is made; in a host's process that cache is
+  one, over the same files (`guard_shared_cache`), on another thread; the first session waits for it, so take the shared
+  one from `http_store::shared_session`. In a host's process that cache is
   the host's and stays as it is, so a redirect an embedded Rust root gets with credentials may be in its files. NSH's
   own image cache follows the server's caching headers alone. Hosts that want one
   login pass a token over `nsh/host`.

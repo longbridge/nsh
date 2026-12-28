@@ -13,7 +13,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, MutexGuard, Once, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -28,8 +28,7 @@ use objc2::{
 use objc2_foundation::{
     NSCachedURLResponse, NSData, NSHTTPCookieStorage, NSHTTPURLResponse, NSObjectProtocol,
     NSString, NSURL, NSURLCache, NSURLCacheStoragePolicy, NSURLRequest, NSURLRequestCachePolicy,
-    NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSURLSessionDataTask, NSURLSessionTask,
-    ns_string,
+    NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSURLSessionDataTask, ns_string,
 };
 use rustc_hash::FxHashMap;
 
@@ -89,6 +88,7 @@ impl EmbeddedApp {
 /// Sessions share the stores of the configuration they are made with.
 pub fn configuration(app: Option<&EmbeddedApp>) -> Retained<NSURLSessionConfiguration> {
     let Some(app) = app else {
+        shared_cache_guarded();
         return NSURLSessionConfiguration::defaultSessionConfiguration();
     };
     // Its cookies and credentials are its own; its cache is, too, but in
@@ -127,11 +127,14 @@ define_class!(
             let private = (status(&response).is_some_and(|status| (300..400).contains(&status))
                 && is_signed_in(request, &response, self.ivars().as_deref()))
                 .then(|| in_memory(proposed, &proposed.data()));
-            if let Some(private) = &private
-                && private.data().length() + ENTRY_OVERHEAD > self.memoryCapacity() / IN_MEMORY
-            {
-                // The memory does not take it, and it is not to go elsewhere.
-                return;
+            if let Some(private) = &private {
+                // One from before the sign-in would stay on the disk, and
+                // answer again after a restart.
+                self.removeCachedResponseForRequest(request);
+                if private.data().length() + ENTRY_OVERHEAD > self.memoryCapacity() / IN_MEMORY {
+                    // The memory does not take it, and it is not to go elsewhere.
+                    return;
+                }
             }
             let proposed = private.as_deref().unwrap_or(proposed);
             // SAFETY: the method overridden, with arguments of its types.
@@ -162,28 +165,40 @@ impl GuardedCache {
     }
 }
 
+/// Whether this process is the app's own ([`guard_shared_cache`]).
+static OWN_PROCESS: AtomicBool = AtomicBool::new(false);
+
 /// Makes the system's shared cache a [`GuardedCache`], over the same files.
 /// For a process that is the app's own, before its first request: a session
 /// keeps the cache it was made with. (In a host's process the shared cache is
-/// the host's.)
+/// the host's.) It loads the system's HTTP stack, which takes milliseconds,
+/// so another thread does it while the app starts.
 pub fn guard_shared_cache() {
+    OWN_PROCESS.store(true, Ordering::Release);
+    ahead(shared_cache_guarded);
+}
+
+/// Returns once the shared cache is the one it is to be.
+fn shared_cache_guarded() {
     static GUARD: Once = Once::new();
+    if !OWN_PROCESS.load(Ordering::Acquire) {
+        return;
+    }
     GUARD.call_once(|| {
-        // Asking for the system's own makes it, which takes a tenth of a
-        // millisecond of the launch: on macOS its size is known.
-        let (memory, disk) = if cfg!(target_os = "macos") {
-            (MEMORY_CAPACITY, DISK_CAPACITY)
-        } else {
-            let shared = NSURLCache::sharedURLCache();
-            (shared.memoryCapacity(), shared.diskCapacity())
-        };
+        let shared = NSURLCache::sharedURLCache();
         NSURLCache::setSharedURLCache(&GuardedCache::new(
-            memory,
-            disk,
+            shared.memoryCapacity(),
+            shared.diskCapacity(),
             None,
             Some(NSHTTPCookieStorage::sharedHTTPCookieStorage()),
         ));
     });
+}
+
+/// The system's shared session, which has the shared cache.
+pub fn shared_session() -> Retained<NSURLSession> {
+    shared_cache_guarded();
+    NSURLSession::sharedSession()
 }
 
 /// Runs `prepare` on another thread, soon: an app that was just loaded has

@@ -370,14 +370,7 @@ impl FetchTask for Failed {
 
 /// The head of an HTTP response to `task`, whose session follows redirects if
 /// `follow`. (The request is copied to be looked at, so only when it matters.)
-fn head(
-    response: &NSURLResponse,
-    task: &NSURLSessionTask,
-    follow: bool,
-) -> Result<HttpHead, String> {
-    let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() else {
-        return Err("not an HTTP response".to_owned());
-    };
+fn head(response: &NSHTTPURLResponse, task: &NSURLSessionTask, follow: bool) -> HttpHead {
     let url = response.URL();
     let redirected =
         follow && (requested(task).as_ref().zip(url.as_ref())).is_some_and(|(r, url)| r != url);
@@ -386,7 +379,7 @@ fn head(
         .and_then(|url| url.absoluteString())
         .map(|url| url.to_string())
         .unwrap_or_default();
-    let (keys, values) = http.allHeaderFields().to_vecs();
+    let (keys, values) = response.allHeaderFields().to_vecs();
     let headers = keys
         .iter()
         .zip(values.iter())
@@ -396,14 +389,14 @@ fn head(
             Some((k.to_string(), v.to_string()))
         })
         .collect();
-    Ok(HttpHead {
-        status: http.statusCode() as u16,
+    HttpHead {
+        status: response.statusCode() as u16,
         // HTTP/2 and 3 have no reason phrases; browsers report "" too.
         status_text: String::new(),
         redirected,
         url,
         headers,
-    })
+    }
 }
 
 /// The URL the task was made with.
@@ -486,18 +479,19 @@ define_class!(
             response: &NSURLResponse,
             completion: &block2::DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
         ) {
-            match head(response, task, self.ivars().follow) {
-                Ok(head) => {
-                    let answer = Answer::new(&head.headers);
-                    report(self.ivars().session, task, FetchEvent::Head(head));
-                    completion.call((NSURLSessionResponseDisposition::Allow,));
-                    self.settle(task, response, answer);
-                }
-                Err(e) => {
-                    report(self.ivars().session, task, FetchEvent::Failed(e));
-                    completion.call((NSURLSessionResponseDisposition::Cancel,));
-                }
-            }
+            let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() else {
+                let error = "not an HTTP response".to_owned();
+                report(self.ivars().session, task, FetchEvent::Failed(error));
+                completion.call((NSURLSessionResponseDisposition::Cancel,));
+                return;
+            };
+            // First, so that the body is on its way meanwhile. It is reported
+            // on this queue, after the head.
+            completion.call((NSURLSessionResponseDisposition::Allow,));
+            let head = head(http, task, self.ivars().follow);
+            let answer = Answer::new(&head.headers);
+            report(self.ivars().session, task, FetchEvent::Head(head));
+            self.settle(task, response, answer);
         }
 
         #[unsafe(method(URLSession:dataTask:willCacheResponse:completionHandler:))]
@@ -752,8 +746,9 @@ mod tests {
     /// What a response is known to be allowed when its head arrives.
     #[test]
     fn credentials_settle_how_much_of_a_response_is_stored() {
-        own_app();
-        let stores = MemoryOnly::of(None, &http_store::configuration(None));
+        // An app of its own: other tests change the cookies of the process's.
+        let app = EmbeddedApp::new(Some("com.example.settle"), &CacheOptions::at(CacheLocation::Off));
+        let stores = MemoryOnly::of(Some(&app), &http_store::configuration(Some(&app)));
         let header = |name: &str| [(name.to_owned(), "x".to_owned())];
         let url = NSURL::URLWithString(&NSString::from_str("https://settle.example/")).unwrap();
         let response = NSURLResponse::initWithURL_MIMEType_expectedContentLength_textEncodingName(
@@ -935,7 +930,7 @@ mod tests {
         let server = Server::start();
         let app = own_app();
         let token: &[_] = &[("Authorization", "Bearer secret-token")];
-        let images = crate::image::transport(NSURLSession::sharedSession);
+        let images = crate::image::transport(http_store::shared_session);
         let image = |path: &str| {
             let image = images.get(Get {
                 url: &format!("{}{path}", server.url),
