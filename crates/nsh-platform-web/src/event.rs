@@ -52,11 +52,10 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
                 .and_then(|v| v.as_str())
                 .and_then(mouse_button);
             let at_rest = value.get("atRest").and_then(|v| v.as_bool()) == Some(true);
-            EventPayload::Mouse(with_pointer(
-                nsh_core::MouseEvent::new(position, page_position, modifiers, pressed_button)
-                    .at_rest(at_rest),
-                &value,
-            ))
+            let mut event =
+                nsh_core::MouseEvent::new(position, page_position, modifiers, pressed_button);
+            event.at_rest = at_rest;
+            EventPayload::Mouse(with_pointer(event, &value))
         }
         // `{ position, pagePosition, delta, phase, modifiers }`, as
         // handlers get it.

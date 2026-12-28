@@ -1880,7 +1880,10 @@ fn a_tooltip_the_content_brings_under_the_pointer_waits_for_it_to_move() {
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
     give_tooltip(&mut c, 2, 4, "Saves it");
     c.commit();
-    let still = EventPayload::Mouse(crate::MouseEvent::default().at_rest(true));
+    let still = EventPayload::Mouse(crate::MouseEvent {
+        at_rest: true,
+        ..Default::default()
+    });
     let moved = EventPayload::Mouse(crate::MouseEvent::default());
     let press = touch_down(vec![2, ROOT_ID]);
     use EventKind::{MouseEnter, MouseLeave, MouseMove, PressDown, Touch};

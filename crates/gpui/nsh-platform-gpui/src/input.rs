@@ -3240,13 +3240,13 @@ fn hover_link(
             && listens(&l)
         {
             let (lx, ly) = local(&view, x, y);
-            let event = nsh_core::MouseEvent::new(
+            let mut event = nsh_core::MouseEvent::new(
                 nsh_core::geometry::point(Points(lx), Points(ly)),
                 nsh_core::geometry::point(Points(x), Points(y)),
                 modifiers.core(),
                 button,
-            )
-            .at_rest(input.rest.is_at_rest());
+            );
+            event.at_rest = input.rest.is_at_rest();
             surface.event(l.node, kind, EventPayload::Mouse(event));
         }
     }
@@ -3313,13 +3313,13 @@ fn tell_mouse(
     button: Option<nsh_core::MouseButton>,
 ) {
     let (location_x, location_y) = local(view, x, y);
-    let event = nsh_core::MouseEvent::new(
+    let mut event = nsh_core::MouseEvent::new(
         nsh_core::geometry::point(Points(location_x), Points(location_y)),
         nsh_core::geometry::point(Points(x), Points(y)),
         modifiers.core(),
         button,
-    )
-    .at_rest(surface.input.rest.is_at_rest());
+    );
+    event.at_rest = surface.input.rest.is_at_rest();
     let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(event));
 }
@@ -3483,8 +3483,7 @@ fn set_hovered(
     button: Option<nsh_core::MouseButton>,
 ) {
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    surface.input.rest.hovered(&old, &views, listening);
-    let (left, entered) = input::hover_changes(&old, &views);
+    let (left, entered) = surface.input.rest.hovered(&old, &views, listening);
     for v in left {
         set_state(surface, v, HOVERED, false);
         mouse_event(surface, v, EventKind::MouseLeave, at, modifiers, button);

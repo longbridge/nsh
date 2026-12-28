@@ -973,13 +973,13 @@ fn hover_link(surface: &Surface, view: Option<&NshView>, x: f32, y: f32) {
             && listens(&l)
         {
             let (lx, ly) = local(surface, &v, x, y);
-            let event = MouseEvent::new(
+            let mut event = MouseEvent::new(
                 point(Points(lx), Points(ly)),
                 point(Points(x), Points(y)),
                 mouse.modifiers,
                 mouse.pressed,
-            )
-            .at_rest(input.rest.is_at_rest());
+            );
+            event.at_rest = input.rest.is_at_rest();
             surface.event(l.node, kind, EventPayload::Mouse(event));
         }
     }
@@ -4099,8 +4099,7 @@ fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32, mouse: Mo
         surface.input.hover_target.borrow_mut().take();
     }
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    surface.input.rest.hovered(&old, &views, listening);
-    let (left, entered) = input::hover_changes(&old, &views);
+    let (left, entered) = surface.input.rest.hovered(&old, &views, listening);
     for v in left {
         set_state(surface, v, HOVERED, false);
         mouse_event(surface, v, EventKind::MouseLeave, x, y, mouse);
@@ -4481,7 +4480,8 @@ fn listening(view: &NshView) -> (NodeId, nsh_core::EventMask) {
 }
 
 fn tell_mouse(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f32, mouse: Mouse) {
-    let event = mouse_at(surface, view, x, y, mouse).at_rest(surface.input.rest.is_at_rest());
+    let mut event = mouse_at(surface, view, x, y, mouse);
+    event.at_rest = surface.input.rest.is_at_rest();
     let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }

@@ -4189,8 +4189,7 @@ fn set_hovered(
         surface.input.hover_target.borrow_mut().take();
     }
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    surface.input.rest.hovered(&old, &views, listening);
-    let (left, entered) = input::hover_changes(&old, &views);
+    let (left, entered) = surface.input.rest.hovered(&old, &views, listening);
     for v in left {
         set_state(surface, v, HOVERED, false);
         hover_event(
@@ -4573,10 +4572,9 @@ fn mouse_payload(
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
 ) -> EventPayload {
-    EventPayload::Mouse(with_pen(
-        mouse_at(view, (x, y), modifiers.core(), button).at_rest(surface.input.rest.is_at_rest()),
-        pen,
-    ))
+    let mut event = mouse_at(view, (x, y), modifiers.core(), button);
+    event.at_rest = surface.input.rest.is_at_rest();
+    EventPayload::Mouse(with_pen(event, pen))
 }
 
 /// The mouse at `(x, y)` (root coordinates) over `view`.

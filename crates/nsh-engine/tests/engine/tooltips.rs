@@ -114,7 +114,8 @@ impl Screen {
 
     fn pointer(&self, name: &str, kind: EventKind, at_rest: bool) {
         let at = point(px(1.0), px(1.0));
-        let mouse = MouseEvent::new(at, at, Modifiers::default(), None).at_rest(at_rest);
+        let mut mouse = MouseEvent::new(at, at, Modifiers::default(), None);
+        mouse.at_rest = at_rest;
         self.engine
             .control()
             .dispatch_event(self.named[name], kind, EventPayload::Mouse(mouse));

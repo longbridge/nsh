@@ -2247,13 +2247,13 @@ fn hover_link(surface: &Surface, link: Option<(NshView, nsh_core::TextLink)>, x:
             && listens(&l)
         {
             let (lx, ly) = local(surface, &view, x, y);
-            let event = nsh_core::MouseEvent::new(
+            let mut event = nsh_core::MouseEvent::new(
                 point(Points(lx), Points(ly)),
                 point(Points(x), Points(y)),
                 modifiers(state),
                 pressed_button(surface, state),
-            )
-            .at_rest(input.rest.is_at_rest());
+            );
+            event.at_rest = input.rest.is_at_rest();
             surface.event(l.node, kind, EventPayload::Mouse(with_pen(event)));
         }
     }
@@ -3550,8 +3550,7 @@ fn thumb_cursor(surface: &Surface, view: Option<&NshView>, on_thumb: bool) {
 /// `pointerleave` / `pointerenter`.
 fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32) {
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    surface.input.rest.hovered(&old, &views, listening);
-    let (left, entered) = input::hover_changes(&old, &views);
+    let (left, entered) = surface.input.rest.hovered(&old, &views, listening);
     let state = surface
         .input
         .last_state
@@ -3911,8 +3910,8 @@ fn tell_mouse(
     state: gdk::ModifierType,
 ) {
     let button = pressed_button(surface, state);
-    let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button)
-        .at_rest(surface.input.rest.is_at_rest());
+    let mut event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
+    event.at_rest = surface.input.rest.is_at_rest();
     let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }

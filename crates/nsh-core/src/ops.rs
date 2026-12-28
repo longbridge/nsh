@@ -548,7 +548,10 @@ pub struct MouseEvent {
     pub tilt_x: f32,
     /// The pen's tilt in degrees, as [`TouchPoint::tilt_y`].
     pub tilt_y: f32,
-    /// Whether the content moved, not the mouse ([`Self::at_rest`]).
+    /// Whether the mouse rests (for platforms:
+    /// [`MouseRest`](crate::input::MouseRest)): since it last moved, the
+    /// content under it did, so a view it enters came to the mouse, and what
+    /// it moves is a modifier key. A tooltip waits for the mouse's own move.
     #[doc(hidden)]
     pub at_rest: bool,
 }
@@ -571,16 +574,6 @@ impl Default for MouseEvent {
 }
 
 impl MouseEvent {
-    /// The event as reported while the mouse rests (for platforms:
-    /// [`MouseRest`](crate::input::MouseRest)): since it last moved, the
-    /// content under it did, so a view it enters came to the mouse, and what
-    /// it moves is a modifier key. A tooltip waits for the mouse's own move.
-    #[doc(hidden)]
-    pub fn at_rest(mut self, at_rest: bool) -> Self {
-        self.at_rest = at_rest;
-        self
-    }
-
     /// The event as reported by a pen (or a pressure-sensing touchpad):
     /// `pointer_type`, `pressure` from 0 to 1, and tilt in degrees.
     pub fn with_pointer(

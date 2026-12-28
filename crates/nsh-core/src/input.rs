@@ -989,12 +989,18 @@ pub fn hoverable(tracked: u16, events: EventMask) -> bool {
 /// those it left, from the inside out, and those it came over, from the
 /// outside in, as with the DOM's `pointerleave` / `pointerenter`.
 pub fn hover_changes<'a, V: PartialEq>(
-    old: &'a [V],
-    new: &'a [V],
+    mut old: &'a [V],
+    mut new: &'a [V],
 ) -> (
     impl Iterator<Item = &'a V> + 'a,
     impl Iterator<Item = &'a V> + 'a,
 ) {
+    // The views around them mostly stay: leave those out of the search.
+    while let ([old_inner @ .., a], [new_inner @ .., b]) = (old, new)
+        && a == b
+    {
+        (old, new) = (old_inner, new_inner);
+    }
     (
         old.iter().filter(move |v| !new.contains(v)),
         new.iter().rev().filter(move |v| !old.contains(v)),
@@ -1007,7 +1013,7 @@ pub fn hover_changes<'a, V: PartialEq>(
 /// whether or not it listens to moves, for the tooltip that waits for one:
 /// asking for it would mount events for every trigger a scroll takes through
 /// under the mouse. For the backends; while the mouse moves on from view to
-/// view, each call here is one comparison.
+/// view, nothing is noted here.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct MouseRest {
@@ -1056,28 +1062,49 @@ impl MouseRest {
         self.last.get() == LastMoved::MouseFirst
     }
 
-    /// The views under the mouse went from `old` to `new`; `listening` gives a
-    /// view's id and what it listens to.
+    /// The [`hover_changes`] from `old` to `new`, each noted here as it is
+    /// told; `listening` gives a view's id and what it listens to.
     #[inline]
-    pub fn hovered<V: PartialEq>(
-        &self,
-        old: &[V],
-        new: &[V],
-        listening: impl Fn(&V) -> (NodeId, EventMask),
+    pub fn hovered<'a, V: PartialEq>(
+        &'a self,
+        old: &'a [V],
+        new: &'a [V],
+        listening: impl Fn(&V) -> (NodeId, EventMask) + Copy + 'a,
+    ) -> (
+        impl Iterator<Item = &'a V> + 'a,
+        impl Iterator<Item = &'a V> + 'a,
     ) {
-        if self.last.get() == LastMoved::Mouse {
-            return;
-        }
+        let (left, entered) = hover_changes(old, new);
+        let at_rest = self.is_at_rest();
+        let any_brought = at_rest || self.is_first_move();
+        let hears = move |view: &V| {
+            let (id, events) = listening(view);
+            events.contains(EventKind::MouseEnter).then_some(id)
+        };
+        (
+            left.inspect(move |view| {
+                if any_brought && let Some(id) = hears(view) {
+                    self.brought.borrow_mut().retain(|&brought| brought != id);
+                }
+            }),
+            entered.inspect(move |view| {
+                if at_rest && let Some(id) = hears(view) {
+                    self.bring(id, new, hears);
+                }
+            }),
+        )
+    }
+
+    /// The content brought view `id`, one of those under the mouse now
+    /// (`hovered`).
+    #[inline(never)]
+    fn bring<V>(&self, id: NodeId, hovered: &[V], hears: impl Fn(&V) -> Option<NodeId>) {
         let mut brought = self.brought.borrow_mut();
-        brought.retain(|&id| new.iter().any(|view| listening(view).0 == id));
-        if self.is_at_rest() {
-            let came = new
-                .iter()
-                .filter(|view| !old.contains(view))
-                .map(&listening);
-            let heard = came.filter(|(_, events)| events.contains(EventKind::MouseEnter));
-            brought.extend(heard.map(|(id, _)| id));
+        // Views that were removed under the mouse left without being told.
+        if brought.len() >= hovered.len() {
+            brought.retain(|&id| hovered.iter().any(|view| hears(view) == Some(id)));
         }
+        brought.push(id);
     }
 
     /// Those of the views under the mouse (`hovered`) that hear its first move
@@ -2622,6 +2649,10 @@ mod tests {
         let (left, entered) = hover_changes(&[3, 2, 1], &[5, 4, 1]);
         assert_eq!(left.collect::<Vec<_>>(), vec![&3, &2]);
         assert_eq!(entered.collect::<Vec<_>>(), vec![&4, &5]);
+        // 3 stays while a view around it goes and another comes.
+        let (left, entered) = hover_changes(&[3, 2, 1], &[3, 4, 5, 1]);
+        assert_eq!(left.collect::<Vec<_>>(), vec![&2]);
+        assert_eq!(entered.collect::<Vec<_>>(), vec![&5, &4]);
     }
 
     #[test]
@@ -2634,30 +2665,40 @@ mod tests {
             (id, events)
         };
         let rest = MouseRest::default();
+        let hovered = |old: &[NodeId], new: &[NodeId]| {
+            let (left, entered) = rest.hovered(old, new, listening);
+            (left.count(), entered.count())
+        };
         // The mouse came itself: only what the view listens to.
-        rest.hovered(&[], &[2], listening);
+        assert_eq!(hovered(&[], &[2]), (0, 1));
         assert!(!rest.is_first_move());
         rest.rest();
-        rest.hovered(&[2], &[3, 4, 8, 9, 2], listening);
+        assert_eq!(hovered(&[2], &[3, 4, 8, 9, 2]), (0, 4));
         // A modifier key is told as a move where the mouse rests.
         assert!(!rest.is_first_move());
         // The content moved again before the mouse's move was told: 4 went.
         rest.moved();
         assert!(rest.is_first_move());
         rest.rest();
-        rest.hovered(&[3, 4, 8, 9, 2], &[3, 8, 9, 2], listening);
+        assert_eq!(hovered(&[3, 4, 8, 9, 2], &[3, 8, 9, 2]), (1, 0));
         rest.moved();
         // The mouse's own move may take it to 4.
-        rest.hovered(&[3, 8, 9, 2], &[4, 3, 8, 9, 2], listening);
+        assert_eq!(hovered(&[3, 8, 9, 2], &[4, 3, 8, 9, 2]), (0, 1));
         assert!(rest.is_first_move());
         assert_eq!(rest.first_move(&[4, 3, 8, 9, 2], listening), [3]);
         assert!(!rest.is_first_move());
         // The content moved, and brought no view that listens.
         rest.rest();
-        rest.hovered(&[4, 3, 8, 9, 2], &[3, 8, 2], listening);
-        rest.hovered(&[3, 8, 2], &[9, 3, 8, 2], listening);
+        assert_eq!(hovered(&[4, 3, 8, 9, 2], &[3, 8, 2]), (2, 0));
+        assert_eq!(hovered(&[3, 8, 2], &[9, 3, 8, 2]), (0, 1));
         rest.moved();
         assert!(!rest.is_first_move());
+        // Views that are removed under the mouse do not add up.
+        rest.rest();
+        for id in 10..20 {
+            assert_eq!(hovered(&[2], &[id, 2]), (0, 1));
+        }
+        assert!(rest.brought.borrow().len() <= 2);
     }
 
     #[test]

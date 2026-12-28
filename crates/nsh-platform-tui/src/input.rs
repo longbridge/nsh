@@ -553,16 +553,17 @@ impl Pointer {
             .find(|g| g.id == id)
             .map_or_else(Point::default, |g| g.frame.origin);
         let pressed = self.drag.is_some().then_some(nsh_core::MouseButton::Left);
-        EventPayload::Mouse(
-            nsh_core::MouseEvent::new(page - origin, page, modifiers, pressed)
-                .at_rest(self.rest.is_at_rest()),
-        )
+        let mut event = nsh_core::MouseEvent::new(page - origin, page, modifiers, pressed);
+        event.at_rest = self.rest.is_at_rest();
+        EventPayload::Mouse(event)
     }
 
     /// Hovers `hovered`, reporting whether that changed anything: a view
     /// left or entered must be drawn again even when none is hovered now.
     fn set_hovered(&mut self, hovered: Vec<NodeId>, cx: &mut PointerContext<'_>) -> bool {
-        let (left, entered) = nsh_core::input::hover_changes(&self.hovered, &hovered);
+        let (left, entered) = self
+            .rest
+            .hovered(&self.hovered, &hovered, listening(cx.tree));
         let changes: Vec<_> = left
             .into_iter()
             .map(|&id| (id, false, EventKind::MouseLeave))
@@ -593,8 +594,6 @@ impl Pointer {
                 }
             }
         }
-        self.rest
-            .hovered(&self.hovered, &hovered, listening(cx.tree));
         self.hovered = hovered;
         changed
     }
@@ -1097,7 +1096,7 @@ pub(crate) fn dispatch(
 }
 
 /// A view's id and what it listens to.
-fn listening(tree: &Mounter) -> impl Fn(&NodeId) -> (NodeId, nsh_core::EventMask) {
+fn listening(tree: &Mounter) -> impl Fn(&NodeId) -> (NodeId, nsh_core::EventMask) + Copy {
     |&id| {
         (
             id,
