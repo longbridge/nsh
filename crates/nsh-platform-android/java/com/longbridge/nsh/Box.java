@@ -760,6 +760,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (child != shaderTexture && child != gpuTexture && child != content) {
             Box owner = scaling();
             if (owner == null) {
+                if (BACKDROPS && Backdrop.recording && Backdrop.drawWithoutNode(canvas, this, child)) return false;
                 if (BACKDROPS && Backdrop.recording && Backdrop.drawKept(canvas, this, child)) return false;
                 return super.drawChild(canvas, child, drawingTime);
             }
@@ -773,7 +774,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             canvas.restore();
             return more;
         }
-        if (child == content) return super.drawChild(canvas, child, drawingTime);
+        if (child == content) {
+            if (BACKDROPS && Backdrop.recording && Backdrop.drawWithoutNode(canvas, this, child)) return false;
+            return super.drawChild(canvas, child, drawingTime);
+        }
         Rect bounds = shaderBounds();
         bounds.set(0, 0, getWidth(), getHeight());
         canvas.save();
@@ -800,8 +804,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * the same until an invalidation in it, or of it, is reported.
      */
     boolean contained() {
-        return getClass() == Box.class && getVisibility() == VISIBLE && !Effects.layered(this) && !hasShader() && !screen()
-                && gpuTexture == null && getAnimation() == null && (clip && content == null || spilling == 0);
+        return getClass() == Box.class && getVisibility() == VISIBLE && drawsOnlyViews()
+                && (clip && content == null || spilling == 0);
+    }
+
+    /** Whether it draws nothing but its {@link Decor} and its children, as they are and where they are. */
+    boolean drawsOnlyViews() {
+        return !Effects.layered(this) && !hasShader() && !screen() && gpuTexture == null && getAnimation() == null;
     }
 
     /** Its node is deleted: its shader goes, with its pictures and the surface it drew over. */
@@ -1488,9 +1497,20 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         drawChildren(canvas);
     }
 
+    /** The most pieces {@link #drawInCorners} draws the children in: three bands and four corners. */
+    static final int PIECES = 7;
+
+    /** Whether it may draw its children in pieces ({@link #drawInCorners}). */
+    boolean drawsInPieces() {
+        return clip && decor.clipsContinuous();
+    }
+
     /** Draws the children as they are. */
     private void drawChildren(Canvas canvas) {
-        clearSkipped();
+        // Into a backdrop, the children are drawn once, not in pieces: each piece would hold their blurs again
+        // ({@link Backdrop#bound}). What its own display list left out, it still does.
+        boolean once = BACKDROPS && Backdrop.recording && (!canvas.isHardwareAccelerated() || Backdrop.drawsFlat(this));
+        if (!once) clearSkipped();
         recheckAll();
         // The outline clips at the border's outer edge, so children would cover
         // the border at the corners: like CSS, a uniform border clips inside it.
@@ -1502,18 +1522,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
             // 17). A box holding one clips to the path instead, which draws its children once.
             // Nor while a shared element's move scales the children: the pieces take their unscaled bounds.
-            if (decor.clipsContinuous() && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
+            if (!once && decor.clipsContinuous() && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
                     && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
             }
-            culledCorners = false;
+            if (!once) culledCorners = false;
             canvas.save();
             canvas.clipPath(shape);
             super.dispatchDraw(canvas);
             canvas.restore();
         } else {
-            culledCorners = false;
+            if (!once) culledCorners = false;
             super.dispatchDraw(canvas);
         }
     }

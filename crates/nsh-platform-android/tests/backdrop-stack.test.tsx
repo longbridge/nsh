@@ -1,0 +1,26 @@
+// Run with --target android (API 31+): 40 blurred views over one another. Each held the ones before it, and the
+// RenderThread walked them again for each: the memory of the first frame ended the app (#8715).
+import { type App, open, test } from "nsh/test";
+import { middles } from "./pixels";
+
+/** The last blur comes to show `color`. */
+async function shows(app: App, color: number[], tolerance = 25) {
+  let last: number[] = [];
+  for (let i = 0; i < 20; i++) {
+    [last] = await middles(app, ["top"]);
+    if (last.every((c, k) => Math.abs(c - color[k]) <= tolerance)) return;
+    await app.wait(100);
+  }
+  throw new Error(`the blur shows ${last}, not ${color}`);
+}
+
+test("a stack of blurred views shows what is in and behind it as it changes", async () => {
+  const app = await open("./BackdropStack.tsx");
+  await shows(app, [255, 0, 0]);
+  await app.press("id:blue");
+  await shows(app, [0, 0, 255]);
+  await app.press("id:show");
+  await shows(app, [255, 255, 255], 40);
+  await app.press("id:web");
+  await shows(app, [0, 255, 0], 40);
+});
