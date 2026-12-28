@@ -47,6 +47,8 @@ impl PartialEq for Cell {
     }
 }
 
+static EMPTY: Cell = Cell::Empty;
+
 impl Cell {
     /// The text a cell shows: numbers without a trailing `.0`, booleans as
     /// words, a gap as nothing.
@@ -119,6 +121,53 @@ pub struct DataTableRows {
     names: FxHashMap<String, usize>,
     /// Columns by position of array rows.
     indexed: Vec<Vec<Cell>>,
+    /// The cells of the columns above that are left without places, as JS
+    /// rows with many rare fields leave them ([`Filling`]).
+    loose: Option<Box<LooseCells>>,
+}
+
+/// A cell of a column without places.
+#[derive(Debug, Clone, PartialEq)]
+struct LooseCell {
+    row: u32,
+    column: ColumnId,
+    cell: Cell,
+}
+
+/// A column of either kind: its index in `named` or `indexed`, and which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ColumnId(u32);
+
+impl ColumnId {
+    fn named(at: usize) -> Self {
+        Self((at as u32) << 1)
+    }
+
+    fn indexed(at: usize) -> Self {
+        Self((at as u32) << 1 | 1)
+    }
+}
+
+/// Cells in the order of their rows, then of their columns.
+#[derive(Debug, Clone, PartialEq)]
+struct LooseCells {
+    cells: Vec<LooseCell>,
+    /// Where each row's cells start, and the end of the last.
+    starts: Vec<u32>,
+}
+
+impl LooseCells {
+    fn row(&self, row: usize) -> &[LooseCell] {
+        match (self.starts.get(row), self.starts.get(row + 1)) {
+            (Some(&start), Some(&end)) => &self.cells[start as usize..end as usize],
+            _ => &[],
+        }
+    }
+}
+
+fn find_loose(row: &[LooseCell], column: ColumnId) -> Option<&Cell> {
+    let at = row.binary_search_by_key(&column, |c| c.column).ok()?;
+    Some(&row[at].cell)
 }
 
 impl DataTableRows {
@@ -190,24 +239,55 @@ impl DataTableRows {
     /// The cell of `row` (0-based among the rows given) for a column named
     /// `key` that is at `position` among the columns.
     pub(crate) fn cell(&self, row: usize, key: &str, position: usize) -> &Cell {
-        static EMPTY: Cell = Cell::Empty;
         // A named column can come from another row in a mix of objects and arrays.
         if !self.named.is_empty()
             && let Some(&c) = self.names.get(key)
-            && let Some(cell) = self.named[c].get(row)
-            && !matches!(cell, Cell::Empty)
         {
-            return cell;
+            match self.named[c].get(row) {
+                Some(Cell::Empty) => {}
+                Some(cell) => return cell,
+                None => return self.loose_named(row, c, position),
+            }
         }
-        self.indexed
-            .get(position)
-            .and_then(|column| column.get(row))
-            .unwrap_or(&EMPTY)
+        let Some(column) = self.indexed.get(position) else {
+            return &EMPTY;
+        };
+        if row >= column.len() {
+            return self.loose_indexed(row, position);
+        }
+        &column[row]
+    }
+
+    // The rest of `cell` once it met a column without places. Two functions
+    // rather than one, and never inlined: the common reads stay as short as
+    // they are without loose cells.
+
+    /// From the column `named`, which has no places.
+    #[cold]
+    #[inline(never)]
+    fn loose_named(&self, row: usize, named: usize, position: usize) -> &Cell {
+        find_loose(self.loose_row(row), ColumnId::named(named))
+            .or_else(|| self.indexed.get(position)?.get(row))
+            .unwrap_or_else(|| self.loose_indexed(row, position))
+    }
+
+    /// From the column at `position`, which has no places.
+    #[cold]
+    #[inline(never)]
+    fn loose_indexed(&self, row: usize, position: usize) -> &Cell {
+        find_loose(self.loose_row(row), ColumnId::indexed(position)).unwrap_or(&EMPTY)
+    }
+
+    fn loose_row(&self, row: usize) -> &[LooseCell] {
+        self.loose.as_ref().map_or(&[], |loose| loose.row(row))
     }
 
     /// A hash of every field of `row` (0-based among the rows given): the
     /// same while none of them changes.
     pub(crate) fn row_hash(&self, row: usize) -> u64 {
+        if self.loose.is_some() {
+            return self.loose_row_hash(row);
+        }
         let mut h = FxHasher::default();
         for (key, &c) in &self.names {
             key.hash(&mut h);
@@ -217,6 +297,39 @@ impl DataTableRows {
             hash_cell(column.get(row), &mut h);
         }
         h.finish()
+    }
+
+    /// [`Self::row_hash`] with columns without places: the same hash.
+    #[cold]
+    #[inline(never)]
+    fn loose_row_hash(&self, row: usize) -> u64 {
+        let mut h = FxHasher::default();
+        for (key, cell) in self.row_named(row) {
+            key.hash(&mut h);
+            hash_cell(cell, &mut h);
+        }
+        for cell in self.row_indexed(row) {
+            hash_cell(cell, &mut h);
+        }
+        h.finish()
+    }
+
+    /// The cells of `row` by field.
+    fn row_named(&self, row: usize) -> impl Iterator<Item = (&String, Option<&Cell>)> {
+        let loose = self.loose_row(row);
+        self.names.iter().map(move |(key, &c)| {
+            let cell = self.named[c].get(row);
+            (key, cell.or_else(|| find_loose(loose, ColumnId::named(c))))
+        })
+    }
+
+    /// The cells of `row` by position.
+    fn row_indexed(&self, row: usize) -> impl Iterator<Item = Option<&Cell>> {
+        let loose = self.loose_row(row);
+        self.indexed.iter().enumerate().map(move |(c, column)| {
+            let cell = column.get(row);
+            cell.or_else(|| find_loose(loose, ColumnId::indexed(c)))
+        })
     }
 
     fn named_column(&mut self, key: &str) -> &mut Vec<Cell> {
@@ -231,41 +344,25 @@ impl DataTableRows {
         &mut self.named[at]
     }
 
-    fn indexed_column(&mut self, position: usize) -> &mut Vec<Cell> {
-        while self.indexed.len() <= position {
-            self.indexed.push(vec![Cell::Empty; self.len]);
-        }
-        &mut self.indexed[position]
-    }
-
     /// Rows made of `rows`, each a list of cells by position.
     #[cfg(test)]
     pub(crate) fn from_arrays(rows: Vec<Vec<Cell>>) -> DataTableRows {
-        let mut data = DataTableRows {
-            len: rows.len(),
-            ..Default::default()
-        };
+        let mut data = Filling::new(rows.len());
         for (r, row) in rows.into_iter().enumerate() {
-            for (c, cell) in row.into_iter().enumerate() {
-                data.indexed_column(c)[r] = cell;
-            }
+            data.put(r, &RowCells::Array(row.into_iter().enumerate().collect()));
         }
-        data
+        data.finish()
     }
 
     /// Rows made of `rows`, each a list of (field, cell).
     #[cfg(test)]
     pub(crate) fn from_objects(rows: Vec<Vec<(&str, Cell)>>) -> DataTableRows {
-        let mut data = DataTableRows {
-            len: rows.len(),
-            ..Default::default()
-        };
+        let mut data = Filling::new(rows.len());
         for (r, row) in rows.into_iter().enumerate() {
-            for (key, cell) in row {
-                data.named_column(key)[r] = cell;
-            }
+            let cells = row.into_iter().map(|(key, cell)| (key.to_owned(), cell));
+            data.put(r, &RowCells::Object(cells.collect()));
         }
-        data
+        data.finish()
     }
 }
 
@@ -274,6 +371,7 @@ impl PartialEq for DataTableRows {
         self.len == other.len
             && self.named == other.named
             && self.indexed == other.indexed
+            && self.loose == other.loose
             && self.names == other.names
     }
 }
@@ -330,21 +428,196 @@ impl RowCells {
     }
 }
 
-impl DataTableRows {
+/// The most places the columns of JS rows get before their cells ask for
+/// them: 48 MB.
+const PLACES: usize = 2 << 20;
+/// Past [`PLACES`], a column gets a place per row once one in this many of
+/// the rows has a cell in it.
+const ROWS_PER_CELL: usize = 32;
+
+fn add_places(column: &mut Vec<Cell>, places: usize) {
+    column.reserve_exact(places);
+    column.extend(std::iter::repeat_with(|| Cell::Empty).take(places));
+}
+
+/// Rows being filled from JS, one after the other.
+///
+/// A column has a place for every row, so that a cell is read by its index.
+/// Rows that each bring fields of their own would then take the square of
+/// what they hold, so past [`PLACES`] a new column starts without places
+/// and its cells wait in `loose`. It is due its places once they are worth
+/// it, and gets them with the others due when most of `loose` is theirs;
+/// the columns never due stay loose.
+struct Filling {
+    data: DataTableRows,
+    /// Places given to columns on their first cell.
+    places: usize,
+    loose: Vec<LooseCell>,
+    /// How many cells each column put in `loose`.
+    counts: FxHashMap<ColumnId, u32>,
+    due: Vec<ColumnId>,
+    /// How many cells of `loose` are of the columns due.
+    moving: usize,
+}
+
+impl Filling {
+    fn new(len: usize) -> Self {
+        Filling {
+            data: DataTableRows::new(len),
+            places: 0,
+            loose: Vec::new(),
+            counts: FxHashMap::default(),
+            due: Vec::new(),
+            moving: 0,
+        }
+    }
+
     /// Puts `cells` in row `r`.
     fn put(&mut self, r: usize, cells: &RowCells) {
         match cells {
             RowCells::Array(cells) => {
                 for (c, cell) in cells {
-                    self.indexed_column(*c)[r] = cell.clone();
+                    if *c >= self.data.indexed.len() {
+                        self.add_indexed(*c);
+                    }
+                    let column = &mut self.data.indexed[*c];
+                    if r < column.len() {
+                        column[r] = cell.clone();
+                    } else {
+                        self.put_loose(r, ColumnId::indexed(*c), cell.clone());
+                    }
                 }
             }
             RowCells::Object(cells) => {
                 for (key, cell) in cells {
-                    self.named_column(key)[r] = cell.clone();
+                    let c = match self.data.names.get(key) {
+                        Some(&c) => c,
+                        None => self.add_named(key),
+                    };
+                    let cell = cell.clone();
+                    match self.data.named[c].get_mut(r) {
+                        Some(place) => *place = cell,
+                        None => self.put_loose(r, ColumnId::named(c), cell),
+                    }
                 }
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_indexed(&mut self, position: usize) {
+        while self.data.indexed.len() <= position {
+            let column = self.new_column();
+            self.data.indexed.push(column);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_named(&mut self, key: &str) -> usize {
+        let column = self.new_column();
+        let c = self.data.named.len();
+        self.data.named.push(column);
+        self.data.names.insert(key.to_owned(), c);
+        c
+    }
+
+    fn new_column(&mut self) -> Vec<Cell> {
+        let len = self.data.len;
+        if self.places + len > PLACES {
+            return Vec::new();
+        }
+        self.places += len;
+        vec![Cell::Empty; len]
+    }
+
+    #[inline(never)]
+    fn put_loose(&mut self, r: usize, column: ColumnId, cell: Cell) {
+        self.loose.push(LooseCell {
+            row: r as u32,
+            column,
+            cell,
+        });
+        let count = self.counts.entry(column).or_default();
+        *count += 1;
+        let (count, worth) = (*count as usize, self.data.len.div_ceil(ROWS_PER_CELL));
+        if count == worth {
+            self.due.push(column);
+            self.moving += count;
+        } else if count > worth {
+            self.moving += 1;
+        }
+        if self.moving * 2 > self.loose.len() {
+            self.give_places(r + 1);
+        }
+    }
+
+    fn column(data: &mut DataTableRows, column: ColumnId) -> &mut Vec<Cell> {
+        let at = (column.0 >> 1) as usize;
+        if column.0 & 1 == 0 {
+            &mut data.named[at]
+        } else {
+            &mut data.indexed[at]
+        }
+    }
+
+    /// Gives the columns due their places, with cells in the first `rows`
+    /// rows so far.
+    #[cold]
+    #[inline(never)]
+    fn give_places(&mut self, rows: usize) {
+        // The places of the rows to come wait until the loose cells are
+        // gone, so that a table never takes the room of both.
+        let due = std::mem::take(&mut self.due);
+        for &id in &due {
+            add_places(Self::column(&mut self.data, id), rows);
+        }
+        let data = &mut self.data;
+        self.loose.retain_mut(|loose| {
+            match Self::column(data, loose.column).get_mut(loose.row as usize) {
+                Some(place) => {
+                    *place = std::mem::take(&mut loose.cell);
+                    false
+                }
+                None => true,
+            }
+        });
+        self.loose.shrink_to_fit();
+        self.moving = 0;
+        for &id in &due {
+            let len = self.data.len;
+            add_places(Self::column(&mut self.data, id), len - rows);
+        }
+    }
+
+    fn finish(mut self) -> DataTableRows {
+        if !self.due.is_empty() {
+            self.give_places(self.data.len);
+        }
+        let mut cells = self.loose;
+        if !cells.is_empty() {
+            cells.sort_by_key(|c| (c.row, c.column));
+            // Two names of one row can read as the same field, when they
+            // differ only in lone surrogates: the last cell wins.
+            cells.dedup_by(|next, kept| {
+                let same = (next.row, next.column) == (kept.row, kept.column);
+                if same {
+                    std::mem::swap(&mut kept.cell, &mut next.cell);
+                }
+                same
+            });
+            let mut starts = Vec::with_capacity(self.data.len + 1);
+            let mut at = 0;
+            for row in 0..=self.data.len {
+                while cells.get(at).is_some_and(|c| (c.row as usize) < row) {
+                    at += 1;
+                }
+                starts.push(at as u32);
+            }
+            self.data.loose = Some(Box::new(LooseCells { cells, starts }));
+        }
+        self.data
     }
 }
 
@@ -427,10 +700,7 @@ impl JsValue for DataTableRows {
         let len = value
             .array_len()?
             .ok_or_else(|| value.expected("an array of rows"))?;
-        let mut data = DataTableRows {
-            len,
-            ..Default::default()
-        };
+        let mut data = Filling::new(len);
         ROWS.with(|cache| {
             // A row's getter running JS that reads another table's `data`
             // finds the cache busy: that read goes without it.
@@ -454,7 +724,7 @@ impl JsValue for DataTableRows {
             if let Some(cache) = &mut cache {
                 cache.evict();
             }
-            Ok(data)
+            Ok(data.finish())
         })
     }
 
@@ -463,18 +733,15 @@ impl JsValue for DataTableRows {
         let mut rows = Vec::with_capacity(self.len);
         for r in 0..self.len {
             let row = JsOwned::new(host, host.new_object()?);
-            let named = self.names.iter().map(|(k, &c)| (k.clone(), &self.named[c]));
-            let indexed = self
-                .indexed
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i.to_string(), c));
-            for (key, column) in named.chain(indexed) {
-                let raw = match &column[r] {
-                    Cell::Empty => continue,
-                    Cell::Number(n) => host.new_number(*n),
-                    Cell::Bool(b) => host.new_bool(*b),
-                    Cell::Text(s) => host.new_string(s)?,
+            let named = self.row_named(r).map(|(key, cell)| (key.clone(), cell));
+            let indexed = self.row_indexed(r).enumerate();
+            let indexed = indexed.map(|(i, cell)| (i.to_string(), cell));
+            for (key, cell) in named.chain(indexed) {
+                let raw = match cell {
+                    None | Some(Cell::Empty) => continue,
+                    Some(Cell::Number(n)) => host.new_number(*n),
+                    Some(Cell::Bool(b)) => host.new_bool(*b),
+                    Some(Cell::Text(s)) => host.new_string(s)?,
                 };
                 host.set_field(row.get().raw(), &key, raw)?;
             }
@@ -572,10 +839,7 @@ mod tests {
 
     #[test]
     fn mixed_object_and_array_rows_keep_each_rows_cells() {
-        let mut mixed = DataTableRows {
-            len: 3,
-            ..Default::default()
-        };
+        let mut mixed = Filling::new(3);
         mixed.put(0, &RowCells::Array(vec![(0, Cell::Text("Fig".into()))]));
         mixed.put(
             1,
@@ -588,6 +852,7 @@ mod tests {
             2,
             &RowCells::Object(vec![("price".into(), Cell::Number(2.0))]),
         );
+        let mixed = mixed.finish();
 
         assert_eq!(mixed.cell(0, "name", 0).text(), "Fig");
         assert_eq!(mixed.cell(0, "price", 1), &Cell::Empty);
@@ -597,5 +862,173 @@ mod tests {
         assert_eq!(mixed.cell(2, "name", 0), &Cell::Empty);
         assert_eq!(mixed.cell(2, "price", 1), &Cell::Number(2.0));
         assert_eq!(mixed.cell(2, "missing", 0), &Cell::Empty);
+    }
+
+    /// The places and loose cells `rows` keeps.
+    fn kept(rows: &DataTableRows) -> (usize, usize) {
+        let columns = rows.named.iter().chain(&rows.indexed);
+        let loose = rows.loose.as_ref().map_or(0, |loose| loose.cells.len());
+        (columns.map(Vec::capacity).sum(), loose)
+    }
+
+    /// Fills `rows` × `columns` where `filled`, by field or by position,
+    /// and checks the cells of one row in 11.
+    fn check(
+        rows: usize,
+        columns: usize,
+        array: bool,
+        filled: impl Fn(usize, usize) -> bool,
+    ) -> DataTableRows {
+        let value = |r: usize, c: usize| Cell::Number((r * columns + c) as f64);
+        let build = || {
+            let mut data = Filling::new(rows);
+            for r in 0..rows {
+                let cells = (0..columns).filter(|&c| filled(r, c));
+                data.put(
+                    r,
+                    &if array {
+                        RowCells::Array(cells.map(|c| (c, value(r, c))).collect())
+                    } else {
+                        RowCells::Object(cells.map(|c| (c.to_string(), value(r, c))).collect())
+                    },
+                );
+            }
+            data.finish()
+        };
+        let data = build();
+        let keys: Vec<_> = (0..columns).map(|c| c.to_string()).collect();
+        for r in (0..rows).step_by(11) {
+            for (c, key) in keys.iter().enumerate() {
+                let expected = if filled(r, c) {
+                    value(r, c)
+                } else {
+                    Cell::Empty
+                };
+                assert_eq!(data.cell(r, key, c), &expected, "row {r}, column {c}");
+            }
+        }
+        assert_eq!(data.cell(rows, "0", 0), &Cell::Empty);
+        assert_eq!(data, build());
+        data
+    }
+
+    #[test]
+    fn rows_with_a_field_of_their_own_take_the_room_of_their_cells() {
+        let rows = 20_000;
+        let mut data = Filling::new(rows);
+        for r in 0..rows {
+            data.put(
+                r,
+                &RowCells::Object(vec![
+                    (format!("id{r}"), Cell::Number(r as f64)),
+                    ("name".into(), Cell::Bool(true)),
+                ]),
+            );
+        }
+        let data = data.finish();
+        let (places, loose) = kept(&data);
+        // One place per row and field would be 400 million.
+        assert!(places <= PLACES + rows, "{places} places");
+        assert!(loose <= rows);
+        for r in (0..rows).step_by(7).chain([rows - 1]) {
+            assert_eq!(data.cell(r, &format!("id{r}"), 0), &Cell::Number(r as f64));
+            assert_eq!(data.cell(r, "id3", 0) != &Cell::Empty, r == 3);
+            assert_eq!(data.cell(r, "name", 1), &Cell::Bool(true));
+        }
+    }
+
+    #[test]
+    fn one_wide_row_does_not_reserve_the_others() {
+        for array in [false, true] {
+            let data = check(10_000, 400, array, |r, _| r == 0);
+            assert_eq!(kept(&data), (PLACES / 10_000 * 10_000, 400 - 209));
+        }
+    }
+
+    #[test]
+    fn a_large_table_gives_filled_columns_their_places() {
+        let (rows, columns) = (50_000, 60);
+        for array in [false, true] {
+            let full = |_, _| true;
+            let late = |r, _| r == 0 || r >= 40_000;
+            let every_30th = |r, c| (r + c) % 30 == 0;
+            for data in [
+                check(rows, columns, array, full),
+                check(rows, columns, array, late),
+                check(rows, columns, array, every_30th),
+            ] {
+                assert_eq!(kept(&data), (rows * columns, 0));
+            }
+            // Full columns after rare ones that took all the places.
+            let data = check(rows, columns, array, |r, c| c >= 50 || r % 100 == 0);
+            let given = PLACES / rows;
+            assert_eq!(kept(&data), (rows * (given + 10), 500 * (50 - given)));
+        }
+    }
+
+    #[test]
+    fn loose_cells_count_in_a_rows_hash() {
+        let table = |change: Option<(usize, &str, f64)>| {
+            let mut data = Filling::new(PLACES);
+            for r in 0..3 {
+                let cells = ["a", "b", "c"].map(|key| match change {
+                    Some((at, k, n)) if at == r && k == key => (key.into(), Cell::Number(n)),
+                    _ => (key.into(), Cell::Number(1.0)),
+                });
+                data.put(r, &RowCells::Object(cells.into()));
+            }
+            data.finish()
+        };
+        let before = table(None);
+        assert_eq!(kept(&before), (PLACES, 6));
+        for key in ["a", "b", "c"] {
+            let after = table(Some((1, key, 2.0)));
+            assert_ne!(before, after);
+            assert_eq!(before.row_hash(0), after.row_hash(0));
+            assert_ne!(before.row_hash(1), after.row_hash(1));
+            assert_eq!(before.row_hash(2), after.row_hash(2));
+        }
+    }
+
+    #[test]
+    fn mixed_rows_keep_their_loose_cells_apart() {
+        let mut mixed = Filling::new(PLACES);
+        let named = |n| ("x".to_owned(), Cell::Number(n));
+        mixed.put(
+            0,
+            &RowCells::Object(vec![("full".into(), Cell::Bool(true))]),
+        );
+        mixed.put(
+            1,
+            &RowCells::Array(vec![(0, Cell::Number(1.0)), (1, Cell::Number(2.0))]),
+        );
+        mixed.put(2, &RowCells::Object(vec![named(3.0)]));
+        let mixed = mixed.finish();
+        assert_eq!(kept(&mixed), (PLACES, 3));
+        assert_eq!(mixed.cell(1, "x", 0), &Cell::Number(1.0));
+        assert_eq!(mixed.cell(1, "x", 1), &Cell::Number(2.0));
+        assert_eq!(mixed.cell(1, "full", 7), &Cell::Empty);
+        assert_eq!(mixed.cell(2, "x", 0), &Cell::Number(3.0));
+        assert_eq!(mixed.cell(2, "full", 0), &Cell::Empty);
+        assert_eq!(mixed.cell(0, "full", 0), &Cell::Bool(true));
+    }
+
+    #[test]
+    fn the_last_cell_of_a_field_read_twice_in_a_row_wins() {
+        let mut data = Filling::new(PLACES);
+        let cells = [
+            ("full", 1.0),
+            ("a", 2.0),
+            ("b", 3.0),
+            ("full", 4.0),
+            ("a", 5.0),
+        ];
+        let cells = cells.map(|(key, n)| (key.to_owned(), Cell::Number(n)));
+        data.put(0, &RowCells::Object(cells.into()));
+        let data = data.finish();
+        assert_eq!(kept(&data), (PLACES, 2));
+        assert_eq!(data.cell(0, "full", 0), &Cell::Number(4.0));
+        assert_eq!(data.cell(0, "a", 0), &Cell::Number(5.0));
+        assert_eq!(data.cell(0, "b", 0), &Cell::Number(3.0));
     }
 }
