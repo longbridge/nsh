@@ -1169,6 +1169,22 @@ impl Host {
         });
     }
 
+    /// Rejects call `id` of a stand-in with what the test's function threw
+    /// ([`Exception::thrown`](nsh_core::element::Exception::thrown)).
+    /// `nsh test`'s hook, not part of the embedding API.
+    #[doc(hidden)]
+    pub fn throw_module_fake(&self, id: u64, e: &nsh_core::element::Exception) {
+        if !self.cx.is_live() {
+            return;
+        }
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::host_channel::throw_fake(cx.as_raw().as_ptr(), id, e);
+            });
+            self.run_jobs();
+        });
+    }
+
     /// Installs the meaning of `process.exit(code)` for this VM. The callback
     /// runs on the owning engine thread after the app's exit capability check.
     /// NSH never terminates the embedding process itself.
