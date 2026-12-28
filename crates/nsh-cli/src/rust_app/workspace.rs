@@ -349,13 +349,32 @@ incremental = false
                 self.hack_dependency(),
             ),
         )?;
+        let (describe_expr, split_fns) = self.describe_split_code("");
+        write(
+            &ws.join("describe/main.rs"),
+            &format!(
+                "//! Describes the app's UI sets for `nsh`: one JSON document on standard\n\
+                 //! output (nsh-core `ui::description`). A set `#[native_module]` split\n\
+                 //! is made both ways, and its parts kept only when it registers the same.\n\n\
+                 fn main() {{\n    \
+                 println!(\"{{}}\", {describe_expr});\n}}\n{}{split_fns}{HACK_USE}",
+                self.app_sets("")
+            ),
+        )
+    }
+
+    /// The `describe_split(&[...], &[...])` expression and `split_*()` helper
+    /// functions for `self.crates`, gated under `cfg`, shared between
+    /// `<ws>/describe` and the desktop development hosts' `--nsh-describe`
+    /// fast path.
+    pub(super) fn describe_split_code(&self, cfg: &str) -> (String, String) {
         let calls: Vec<String> = self.crates.iter().map(set_fn).collect();
         let splits: Vec<String> = self.crates.iter().map(split_fn).collect();
         let mut split_fns = String::new();
         for krate in &self.crates {
             split_fns.push_str(&format!(
                 "\n/// The parts of the UI set of the crate {}, if `#[native_module]` split it.\n\
-                 fn {}() -> Option<nsh_core::element::description::Split> {{\n    \
+                 {cfg}fn {}() -> Option<nsh_core::element::description::Split> {{\n    \
                  #[allow(unused_imports)]\n    use {}::*;\n    {SPLIT}()\n}}\n",
                 krate.package,
                 split_fn(krate),
@@ -364,20 +383,15 @@ incremental = false
         }
         split_fns.push_str(&format!(
             "\n// Without the entry: not split.\n\
-             #[allow(unused_imports)]\nuse nsh_core::element::__private::native_module_unsplit as {SPLIT};\n"
+             {cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::native_module_unsplit as {SPLIT};\n"
         ));
-        write(
-            &ws.join("describe/main.rs"),
-            &format!(
-                "//! Describes the app's UI sets for `nsh`: one JSON document on standard\n\
-                 //! output (nsh-core `ui::description`). A set `#[native_module]` split\n\
-                 //! is made both ways, and its parts kept only when it registers the same.\n\n\
-                 fn main() {{\n    \
-                 println!(\"{{}}\", nsh_core::element::description::describe_split(&[{}], &[{}]));\n}}\n{}{split_fns}{HACK_USE}",
+        (
+            format!(
+                "nsh_core::element::description::describe_split(&[{}], &[{}])",
                 calls.join(", "),
-                splits.join(", "),
-                self.app_sets("")
+                splits.join(", ")
             ),
+            split_fns,
         )
     }
 
@@ -1374,6 +1388,10 @@ opt-level = \"s\"
         // only those the app uses ([`runner_feature_args`]); by default,
         // all of them.
         let release = dir.ends_with("-app");
+        // Desktop development hosts (`macos-host`, `windows-host`) also answer
+        // `--nsh-describe` so `nsh run` / `nsh dev` compiles and links one
+        // binary instead of building a separate `describe` executable first.
+        let self_describe = matches!(dir, "macos-host" | "windows-host");
         let (lib_dep, base_dep, platform_dep, features) = if release {
             let all = runner_features(platform);
             let forward: String = all
@@ -1401,11 +1419,16 @@ opt-level = \"s\"
             } else {
                 src(lib)
             };
+            let features = if self_describe {
+                "\n[features]\ndefault = [\"nsh-core/declarations\"]\n".to_owned()
+            } else {
+                String::new()
+            };
             (
                 lib_dep,
                 self.nsh.dep("nsh-base", HIGHLIGHT),
                 src(platform),
-                String::new(),
+                features,
             )
         };
         write(
@@ -1450,11 +1473,22 @@ opt-level = \"s\"
         if !main && main_rs.exists() {
             return self.write_link_script(ws, dir);
         }
+        let (describe_check, split_fns) = if self_describe {
+            let (expr, split_fns) = self.describe_split_code(&cfg);
+            let check = format!(
+                "\n    #[cfg({os})]\n    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(\"--nsh-describe\")) {{\n        \
+                 println!(\"{{}}\", {expr});\n        \
+                 return std::process::ExitCode::SUCCESS;\n    }}"
+            );
+            (check, split_fns)
+        } else {
+            (String::new(), String::new())
+        };
         write(
             &main_rs,
             &format!(
                 "//! The {name} {what} with `nsh/base` and the app's Rust components.\n{subsystem}\n\
-                 fn main(){exit} {{\n    #[cfg({os})]\n    {platform}::set_ui_sets({sets});{set_components}{set_root}\n    {lib}::main()\n}}\n{}{components_fn}{root_fn}{hack_use}",
+                 fn main(){exit} {{{describe_check}\n    #[cfg({os})]\n    {platform}::set_ui_sets({sets});{set_components}{set_root}\n    {lib}::main()\n}}\n{}{split_fns}{components_fn}{root_fn}{hack_use}",
                 self.app_sets(&cfg)
             ),
         )?;

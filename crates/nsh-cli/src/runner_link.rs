@@ -39,6 +39,7 @@ use anyhow::Context as _;
 pub(crate) enum Os {
     Windows,
     Macos,
+    Ios,
     Linux,
 }
 
@@ -47,7 +48,7 @@ impl Os {
     fn flavor(self) -> &'static str {
         match self {
             Os::Windows => "gnu",
-            Os::Macos => "darwin",
+            Os::Macos | Os::Ios => "darwin",
             Os::Linux => "gnu",
         }
     }
@@ -56,7 +57,8 @@ impl Os {
     fn component(self) -> &'static str {
         match self {
             Os::Windows => "windows-linker",
-            Os::Macos => "macos-linker",
+            // iOS link kits run on macOS and share the same Mach-O `rust-lld`.
+            Os::Macos | Os::Ios => "macos-linker",
             Os::Linux => "linux-linker",
         }
     }
@@ -66,7 +68,7 @@ impl Os {
         match self {
             Os::Windows => kit.join("bin").join("ld.lld.exe"),
             // Next to `lib/libLLVM.dylib`, which it loads.
-            Os::Macos => kit.join("linker/bin/rust-lld"),
+            Os::Macos | Os::Ios => kit.join("linker/bin/rust-lld"),
             // With the LLVM library it loads, in `linker/lib`.
             Os::Linux => kit.join("linker/bin/ld.lld"),
         }
@@ -76,7 +78,7 @@ impl Os {
     fn toolchain_linker(self) -> &'static str {
         match self {
             Os::Windows => "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe",
-            Os::Macos => "lib/rustlib/aarch64-apple-darwin/bin/rust-lld",
+            Os::Macos | Os::Ios => "lib/rustlib/aarch64-apple-darwin/bin/rust-lld",
             Os::Linux => "lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld",
         }
     }
@@ -200,6 +202,17 @@ fn part_of_gate(arg: &str) -> Option<&str> {
     (have == format!("nsh_have_{part}")).then_some(part)
 }
 
+/// Shared distribution linker for kits that reuse another target's linker
+/// component (iOS kits reuse `macos-linker`'s Mach-O `rust-lld`).
+fn shared_linker(os: Os, kit: &Path) -> Option<PathBuf> {
+    if os != Os::Ios {
+        return None;
+    }
+    let root = crate::component::distribution()?;
+    kit.starts_with(root.join("runtime"))
+        .then(|| root.join("runtime/macos/nsh-macos-app.link/linker/bin/rust-lld"))
+}
+
 /// Adds the kit's linker, the component `windows-linker`, `macos-linker`
 /// or `linux-linker`, when `kit` is an installed distribution's and has no
 /// linker yet: the linker (`rust-lld`) comes with the first app packaged,
@@ -209,6 +222,14 @@ pub(crate) fn ensure_linker(os: Os, kit: &Path) -> anyhow::Result<()> {
     if own.is_file() || std::env::var_os("NSH_LLD").is_some() {
         return Ok(());
     }
+    if let Some(shared) = shared_linker(os, kit) {
+        if shared.is_file() {
+            return Ok(());
+        }
+        if let Some(root) = crate::component::distribution() {
+            return crate::component::ensure(&root, os.component(), &shared);
+        }
+    }
     match crate::component::distribution() {
         Some(root) if kit.starts_with(root.join("runtime")) => {
             crate::component::ensure(&root, os.component(), &own)
@@ -217,12 +238,17 @@ pub(crate) fn ensure_linker(os: Os, kit: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// The linker: the kit's own, else `NSH_LLD`, else the `rust-lld` of a
-/// Rust toolchain.
+/// The linker: the kit's own, else a shared distribution linker (iOS reuses
+/// `macos-linker`), else `NSH_LLD`, else the `rust-lld` of a Rust toolchain.
 fn linker(os: Os, kit: &Path) -> anyhow::Result<PathBuf> {
     let own = os.own_linker(kit);
     if own.is_file() {
         return Ok(own);
+    }
+    if let Some(shared) = shared_linker(os, kit)
+        && shared.is_file()
+    {
+        return Ok(shared);
     }
     if let Some(lld) = std::env::var_os("NSH_LLD") {
         return Ok(lld.into());
@@ -349,5 +375,23 @@ mod tests {
         fs::write(kit.join(ARGS), TEMPLATE).unwrap();
         assert_eq!(kit_for(&runner), Some(kit));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ios_link_kit_uses_darwin_flavor_and_macos_linker() {
+        assert_eq!(Os::Ios.flavor(), "darwin");
+        assert_eq!(Os::Ios.component(), "macos-linker");
+        let dir = std::env::temp_dir().join(format!("nsh-ios-link-kit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let kit = dir.join("nsh-ios-app.link");
+        fs::create_dir_all(&kit).unwrap();
+        let runner = dir.join("nsh-ios-app");
+        fs::write(
+            kit.join(ARGS),
+            "-alias\n_nsh_have_editor\n_nsh_part_editor\n",
+        )
+        .unwrap();
+        assert_eq!(kit_for(&runner), Some(kit));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

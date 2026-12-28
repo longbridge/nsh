@@ -478,17 +478,46 @@ impl RustApp {
         PREBUILDING.store(true, std::sync::atomic::Ordering::Relaxed);
         let _prebuilding = Prebuilding;
         crate::module_meta::clear_cache();
-        self.describe()?;
+        clear_metadata_cache();
         let runtimes = RUNTIMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // When rebuilding a desktop dev host that supports `--nsh-describe`,
+        // build that host once and describe from it instead of linking a
+        // separate `describe` binary too.
+        let describe_host = runtimes.iter().find_map(|&(platform, runner, ref triple)| {
+            (!runner && triple.is_none() && self.can_describe_via_host(platform))
+                .then_some(platform)
+        });
+        if !self.is_rust_root() || self.has_crate_assets() {
+            self.describe_with(describe_host)?;
+        }
         for (platform, runner, triple) in runtimes {
             self.runtime(platform, runner, triple.as_deref())?;
         }
         Ok(())
     }
 
+    /// Whether `platform`'s development host supports `--nsh-describe` on this
+    /// machine so `nsh run` / `nsh dev` can build and link one executable
+    /// instead of both `describe` and the host.
+    pub(crate) fn can_describe_via_host(&self, platform: Platform) -> bool {
+        !self.is_rust_root()
+            && ((cfg!(target_os = "macos") && platform == Platform::MacOs)
+                || (cfg!(windows) && platform == Platform::Windows))
+    }
+
     /// Describes the app's sets: what each registers, and how a web
     /// runtime made for a TSX app links it ([`SetSplit`]).
     pub(crate) fn describe(&self) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
+        self.describe_with(None)
+    }
+
+    /// Like [`Self::describe`], optionally reusing `host_platform`'s
+    /// development host (`--nsh-describe`) when [`Self::can_describe_via_host`]
+    /// holds, avoiding a separate `describe` binary build and link.
+    pub(crate) fn describe_with(
+        &self,
+        host_platform: Option<Platform>,
+    ) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
         let what = self.crates_what();
         // Another `nsh` describing the same app (parallel `nsh test`) builds
         // the same program in the same target directory: Cargo relinks it
@@ -496,15 +525,19 @@ impl RustApp {
         // the run below the program may be missing (#5950). Building,
         // stamping and running it hold the workspace's describe lock.
         let _lock = lock_file(&self.workspace.join(DESCRIBE_LOCK))?;
-        let program = self.build_profiled(
-            &self.workspace,
-            &self.bin("describe"),
-            None,
-            false,
-            self.describe_profile(),
-            &[],
-            &what,
-        )?;
+        let via_host = host_platform.filter(|&p| self.can_describe_via_host(p));
+        let program = match via_host {
+            Some(platform) => self.runtime(platform, false, None)?,
+            None => self.build_profiled(
+                &self.workspace,
+                &self.bin("describe"),
+                None,
+                false,
+                self.describe_profile(),
+                &[],
+                &what,
+            )?,
+        };
         let cache = self.workspace.join("description.json");
         let stamp = stamp(&program)?;
         let cached = fs::read_to_string(&cache).ok().and_then(|text| {
@@ -515,7 +548,11 @@ impl RustApp {
         let text = match cached {
             Some(text) => text,
             None => {
-                let output = Command::new(&program)
+                let mut cmd = Command::new(&program);
+                if via_host.is_some() {
+                    cmd.arg("--nsh-describe");
+                }
+                let output = cmd
                     .output()
                     .with_context(|| format!("run {}", program.display()))?;
                 if !output.status.success() {

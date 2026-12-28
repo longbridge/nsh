@@ -2872,10 +2872,11 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         PackageTarget::Tui => unreachable!("packaged above"),
         PackageTarget::Gpui => unreachable!("refused above"),
     };
-    let runner = runtime::file(platform, true)?;
+    let mut runner = runtime::file(platform, true)?;
     if options.target == PackageTarget::Ios && !lipo_archs(&runner)?.iter().any(|a| a == "arm64") {
         bail!("iOS device runner must contain arm64: {}", runner.display());
     }
+    let linked = link_ios_runner(&options, config, &built, &mut runner);
 
     fs::create_dir_all(options.out)?;
     let app = options.out.join(format!("{name}.app"));
@@ -2884,8 +2885,12 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     }
     let resources = app.join("nsh");
     fs::create_dir_all(&resources)?;
-    fs::copy(&runner, app.join(&executable))
-        .with_context(|| format!("copy {}", runner.display()))?;
+    let copy_result = fs::copy(&runner, app.join(&executable))
+        .with_context(|| format!("copy {}", runner.display()));
+    if let Some(linked) = linked {
+        let _ = fs::remove_file(linked);
+    }
+    copy_result?;
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
@@ -4232,6 +4237,59 @@ fn link_macos_runner(
             ));
             ui::debug(format!("left out: {}", left_out.join(", ")));
             runner.path = linked.clone();
+            Some(linked)
+        }
+        Err(e) => {
+            step.done("kept the prebuilt runner");
+            ui::warn(format!(
+                "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
+            ));
+            let _ = fs::remove_file(&linked);
+            None
+        }
+    }
+}
+
+/// Links the app's own iOS runner when a prebuilt runner ships with a link
+/// kit (`nsh-ios-app.link/`, [`crate::runner_link`]): only the parts the
+/// app imports, in place of the prebuilt runner. Returns the linked binary
+/// to remove once copied into the `.app`; a failure keeps the prebuilt
+/// runner with a warning.
+fn link_ios_runner(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    built: &crate::build::Built,
+    runner: &mut PathBuf,
+) -> Option<PathBuf> {
+    use crate::runner_link::Os;
+    if crate::rust_app::current().is_some() {
+        return None;
+    }
+    let uses = built.native_use.as_ref()?;
+    let kit = crate::runner_link::kit_for(runner)?;
+    let gates = crate::native_features::part_gates(
+        Some(uses),
+        &config.features,
+        Default::default(),
+        options.target,
+    );
+    if let Err(e) = crate::runner_link::ensure_linker(Os::Ios, &kit) {
+        ui::warn(format!("could not add the runner's linker: {e:#}"));
+    }
+    if let Err(e) = fs::create_dir_all(options.out) {
+        ui::warn(format!("kept the prebuilt runner: {e}"));
+        return None;
+    }
+    let linked = options.out.join("nsh-ios-app.linked");
+    let step = ui::Step::start("linking the runner with the parts the app imports");
+    match crate::runner_link::link(Os::Ios, &kit, &gates, &linked) {
+        Ok(left_out) => {
+            step.done(format!(
+                "linked the runner without {} parts",
+                left_out.len()
+            ));
+            ui::debug(format!("left out: {}", left_out.join(", ")));
+            *runner = linked.clone();
             Some(linked)
         }
         Err(e) => {

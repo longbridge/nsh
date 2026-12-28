@@ -1303,9 +1303,13 @@ program that describes them, builds the hosts and runners with them, and does ev
   hot reload hosts keep interpreter, layout and Objective-C bridge performance while application Rust code retains debug
   settings. Objective-C signature checks stay enabled: their encoding parser needs optimization too, since every native
   message checks its signature in debug builds.
-- Before a command on the app (`build`, `test`, `dev`, `run`, `package`, `publish`, `check`) `nsh` builds `describe`
-  ("building the Rust crate …": Cargo decides whether the app's Rust code changed) and runs it when the program is
-  new, keeping its output in `.nsh/rust/description.json` with the program's size and time (`RustApp::describe`). The
+- Before a command on the app (`build`, `test`, `dev`, `run`, `package`, `publish`, `check`) `nsh` describes the app's
+  sets ("building the Rust crate …": Cargo decides whether the app's Rust code changed) and runs the describer when the
+  program is new, keeping its output in `.nsh/rust/description.json` with the program's size and time
+  (`RustApp::describe` / `RustApp::describe_with`). On macOS and Windows `nsh run` / `nsh dev` (and Rust restarts via
+  `RustApp::prebuild`), the generated desktop development host (`macos-host` / `windows-host`) handles `--nsh-describe`
+  before UI initialization, so the session builds and links one binary instead of both `describe` and the host; other
+  commands and platforms build the lightweight `describe` binary. The
   description must be in this `nsh`'s format and of its version, with one set per crate, followed by the submodules it
   serves (`Registry::submodule`, each marked with its crate's set), and a specifier each that is neither one of nsh's
   modules (`nsh`, `nsh/...`, the runtime's registries, `nsh/base`) nor another set's; a
@@ -1450,11 +1454,14 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   (`left_out`). The bundler reads the lock's `module`s (`nsh_bundler::nshm::modules`): one the build's UI sets lack
   and no `resolve.alias` replaces is refused in a static import and kept external in an `import()`
   (`NshPlugin::left_out`); the plugin resolves before the alias, so where the nshm is linked its module wins.
-- `rust_app::cargo_nshm`: the Rust nshm the app's own crates (`"rust"`) reach through Cargo alone are linked as well,
+- `rust_app::cargo_nshm` (`cargo_nshm_cached`): the Rust nshm the app's own crates (`"rust"`) reach through Cargo alone are linked as well,
   after the listed crates, by package name: packages of the crates' graph (normal dependencies) that depend on
   `nsh-core` and have a `#[native_module]` at their root (`specifier_of`, the test `manifest.rs` applies). The
   generated crates depend on each where Cargo takes it for the app (its path, registry version or Git reference), with
-  no features of their own; one `"dependencies"` lists too is linked once, as listed (`with_found`).
+  no features of their own; one `"dependencies"` lists too is linked once, as listed (`with_found`). The resolved
+  modules and workspace root are cached on disk in `<app>/.nsh/cargo-nshm-cache.json`, keyed by the running CLI version
+  and the `(size, mtime)` stamps of local manifests, crate roots, and `Cargo.lock`, skipping the full `cargo metadata`
+  subprocess on warm runs.
 - The bundler aliases each locked TSX export to its installed file (`ResolveSetup::with_nshm`, after the app's own
   `resolve.alias`), so it compiles into the app's bundle; `init::write_types` writes `.nsh/types/<specifier>.d.ts`
   re-exporting the source for `nsh check`.
@@ -1491,10 +1498,16 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   so build scripts see `PROFILE=release`.
 - `BuiltOnce` skips Cargo for a build whose manifests name only generated or installed paths: it records a fingerprint
   (this nsh's binary, the manifests and lock, the package's generated files, the command line and Cargo's environment)
-  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. The record also
+  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. External path
+  dependencies' file digests are indexed by `(size, mtime)` in `<workspace>/.built/stat-cache.json` (with a 2-second
+  racy-modification window that always re-hashes recently edited files), avoiding re-reading hundreds of megabytes of
+  unchanged source files on every invocation. The record also
   keeps the variables the last build's units read (a build script's `rerun-if-env-changed`, a crate's `env!`), so a
   change to one runs Cargo as it would rebuild those units. Even a no-op Cargo takes a moment, and a Cargo that copies
   its binaries anew each time makes macOS check the signature again on launch.
+- For native host builds (`triple.is_none()`), `apply_fast_linker` automatically passes a faster linker when the user
+  has not configured `RUSTFLAGS` / `CARGO_TARGET_*_LINKER` or set `NSH_FAST_LINKER=0`: `wild` → `mold` → `ld.lld` →
+  NSH's bundled `ld.lld` on Linux, and `lld-link.exe` on Windows (macOS leaves Xcode's `ld` untouched).
 
 `nsh check` does not `cargo check` nshm (only `nsh.json`'s crates outside `~/.nsh/nshms`). Not yet: a registry of TSX nshm, prebuilt
 binaries, cleaning old versions, per-target support checks and an OTA check of the shell's linked modules.

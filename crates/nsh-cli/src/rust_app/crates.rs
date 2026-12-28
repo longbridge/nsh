@@ -795,7 +795,7 @@ pub(crate) fn of(
     let CargoModules {
         modules: found,
         app_root,
-    } = cargo_nshm(&crates)?;
+    } = cargo_nshm_cached(dir, &crates)?;
     if !modules.is_empty() || !found.is_empty() {
         let mut named: Vec<(String, AppCrate)> = crates
             .iter()
@@ -1128,6 +1128,126 @@ pub(super) fn closing_bracket(attr: &str) -> Option<usize> {
 pub(super) struct CargoModules {
     pub(super) modules: Vec<(String, AppCrate)>,
     pub(super) app_root: Option<PathBuf>,
+}
+
+/// Cached wrapper around [`cargo_nshm`]: stores the resolved Cargo-only nshm
+/// list and workspace root in `<app_dir>/.nsh/cargo-nshm-cache.json` keyed by
+/// the `(size, mtime)` stamps of the app's manifests, local `src/lib.rs`, and
+/// `Cargo.lock`. Eliminates the full cross-platform `cargo metadata`
+/// subprocess (300–2000 ms) on warm invocations when no manifest or lock file
+/// changed.
+pub(super) fn cargo_nshm_cached(
+    app_dir: &Path,
+    crates: &[AppCrate],
+) -> anyhow::Result<CargoModules> {
+    if crates.is_empty() {
+        return Ok(CargoModules {
+            modules: Vec::new(),
+            app_root: None,
+        });
+    }
+    let fingerprint = cargo_nshm_fingerprint(crates);
+    let cache_path = app_dir.join(".nsh").join("cargo-nshm-cache.json");
+    if let Some(fp) = &fingerprint
+        && let Some(cached) = read_cargo_nshm_cache(&cache_path, fp)
+    {
+        return Ok(cached);
+    }
+    let result = cargo_nshm(crates)?;
+    if let Some(fp) = fingerprint.or_else(|| cargo_nshm_fingerprint(crates)) {
+        write_cargo_nshm_cache(&cache_path, &fp, &result);
+    }
+    Ok(result)
+}
+
+/// Fingerprint of the manifests, crate roots, and lock files that determine
+/// [`cargo_nshm`]'s output. Returns `None` when a crate's workspace has no
+/// `Cargo.lock` yet so the first resolution always runs `cargo metadata`.
+pub(super) fn cargo_nshm_fingerprint(crates: &[AppCrate]) -> Option<String> {
+    let mut hash = Sha256::new();
+    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    let mut dirs = watched(crates, None);
+    dirs.sort();
+    dirs.dedup();
+    for dir in &dirs {
+        let manifest = dir.join("Cargo.toml");
+        hash.update(b"\0m:");
+        hash.update(manifest.to_string_lossy().as_bytes());
+        hash.update(b"=");
+        hash.update(binary_stamp(&manifest)?.as_bytes());
+        let lib = dir.join("src").join("lib.rs");
+        if let Some(stamp) = binary_stamp(&lib) {
+            hash.update(b"\0s:");
+            hash.update(stamp.as_bytes());
+        }
+    }
+    let mut roots: Vec<PathBuf> = crates
+        .iter()
+        .map(|c| owning_workspace_root(&c.dir).unwrap_or_else(|| c.dir.clone()))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    for root in &roots {
+        let manifest = root.join("Cargo.toml");
+        let lock = root.join("Cargo.lock");
+        hash.update(b"\0r:");
+        hash.update(manifest.to_string_lossy().as_bytes());
+        hash.update(b"=");
+        hash.update(binary_stamp(&manifest)?.as_bytes());
+        hash.update(b"\0l:");
+        hash.update(binary_stamp(&lock)?.as_bytes());
+    }
+    Some(crate::hex(&hash.finalize()))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedCargoNshm {
+    fingerprint: String,
+    app_root: Option<PathBuf>,
+    modules: Vec<(String, String, PathBuf, Option<String>)>,
+}
+
+fn read_cargo_nshm_cache(path: &Path, fingerprint: &str) -> Option<CargoModules> {
+    let text = fs::read_to_string(path).ok()?;
+    let cached: CachedCargoNshm = serde_json::from_str(&text).ok()?;
+    if cached.fingerprint != fingerprint {
+        return None;
+    }
+    let mut modules = Vec::with_capacity(cached.modules.len());
+    for (label, package, dir, source) in cached.modules {
+        if !dir.is_dir() {
+            return None;
+        }
+        let mut krate = AppCrate::new(package, dir);
+        krate.link = Link::Cargo(source);
+        modules.push((label, krate));
+    }
+    Some(CargoModules {
+        modules,
+        app_root: cached.app_root,
+    })
+}
+
+fn write_cargo_nshm_cache(path: &Path, fingerprint: &str, result: &CargoModules) {
+    let modules = result
+        .modules
+        .iter()
+        .map(|(label, c)| {
+            let source = match &c.link {
+                Link::Cargo(s) => s.clone(),
+                _ => None,
+            };
+            (label.clone(), c.package.clone(), c.dir.clone(), source)
+        })
+        .collect();
+    let cached = CachedCargoNshm {
+        fingerprint: fingerprint.to_owned(),
+        app_root: result.app_root.clone(),
+        modules,
+    };
+    if let Ok(text) = serde_json::to_string(&cached) {
+        let _ = write(path, &text);
+    }
 }
 
 /// The nshm the app's `crates` depend on through Cargo, transitively,

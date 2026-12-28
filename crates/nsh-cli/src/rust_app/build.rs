@@ -226,6 +226,8 @@ impl RustApp {
             if triple == "wasm32-unknown-unknown" {
                 crate::runtime::web_build_flags(&mut cmd);
             }
+        } else {
+            apply_fast_linker(&mut cmd);
         }
         if let Some(profile) = profile {
             cmd.args(["--profile", profile]);
@@ -1113,11 +1115,14 @@ impl BuiltOnce {
         }
         aliases.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
         let portable = |text: &std::ffi::OsStr| relative_to(&aliases, text);
+        let stat_cache_path = workspace.join(".built").join("stat-cache.json");
+        let mut stat_cache = StatCache::load(&stat_cache_path);
         let mut hash = sha2::Sha256::new();
         hash.update(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes());
         // This nsh, by content: another build of it may generate other code.
-        // Cached once per process so repeated builds skip re-hashing 80–440 MB.
-        hash.update(current_exe_hash()?.as_bytes());
+        // Indexed by `(len, mtime)` in `stat_cache` and cached in-process so
+        // warm invocations skip re-hashing the 80–440 MB CLI binary.
+        hash.update(current_exe_hash_cached(&mut stat_cache)?.as_bytes());
         for name in ["Cargo.toml", "Cargo.lock"] {
             hash.update(fs::read(workspace.join(name)).ok()?);
         }
@@ -1204,20 +1209,36 @@ impl BuiltOnce {
         }
         hash_dir(&mut hash, &member).ok()?;
         let mut budget = EXTERNAL_HASH_CAP;
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         for dir in &external {
             hash.update(b"\0external:");
             hash.update(relative_to(&aliases, dir.as_os_str()).as_bytes());
             if dir.is_dir() {
-                hash_dir_limited(&mut hash, dir, &mut budget).ok()?;
+                hash_dir_stat_cached(
+                    &mut hash,
+                    dir,
+                    &mut budget,
+                    &aliases,
+                    &mut stat_cache,
+                    now_nanos,
+                )
+                .ok()?;
             } else {
-                let bytes = fs::read(dir).ok()?;
-                if (bytes.len() as u64) > budget {
-                    return None;
-                }
-                budget -= bytes.len() as u64;
-                hash.update(&bytes);
+                hash_file_stat_cached(
+                    &mut hash,
+                    dir,
+                    &mut budget,
+                    &aliases,
+                    &mut stat_cache,
+                    now_nanos,
+                )
+                .ok()?;
             }
         }
+        stat_cache.save_if_dirty(&stat_cache_path);
         hash.update(cmd.get_program().as_encoded_bytes());
         for arg in cmd.get_args() {
             hash.update(b"\0");
@@ -1468,14 +1489,42 @@ pub(super) fn binary_stamp(path: &Path) -> Option<String> {
     Some(format!("{}:{time}", meta.len()))
 }
 
-/// SHA-256 of the running `nsh` executable, cached once per process.
-fn current_exe_hash() -> Option<&'static str> {
+/// SHA-256 of the running `nsh` executable, cached in-process and persisted
+/// by `(len, mtime)` in `stat_cache` so subsequent CLI invocations skip
+/// reading and hashing the 80–440 MB CLI binary.
+fn current_exe_hash_cached(stat_cache: &mut StatCache) -> Option<String> {
     static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    HASH.get_or_init(|| {
-        let exe = env::current_exe().ok()?;
-        content_hash(&exe)
-    })
-    .as_deref()
+    if let Some(cached) = HASH.get() {
+        return cached.clone();
+    }
+    let exe = env::current_exe().ok()?;
+    let meta = fs::metadata(&exe).ok()?;
+    let len = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    const KEY: &str = "__nsh_exe__";
+    if mtime_nanos > 0
+        && let Some((cached_len, cached_mtime, cached_digest)) = stat_cache.entries.get(KEY)
+        && *cached_len == len
+        && *cached_mtime == mtime_nanos
+    {
+        let digest = cached_digest.clone();
+        let _ = HASH.set(Some(digest.clone()));
+        return Some(digest);
+    }
+    let digest = content_hash(&exe)?;
+    if mtime_nanos > 0 {
+        stat_cache
+            .entries
+            .insert(KEY.to_owned(), (len, mtime_nanos, digest.clone()));
+        stat_cache.dirty = true;
+    }
+    let _ = HASH.set(Some(digest.clone()));
+    Some(digest)
 }
 
 /// The SHA-256 of a file's content.
@@ -1581,6 +1630,232 @@ pub(super) fn toml_paths(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Racy-file safety margin for [`StatCache`]: files modified within the last
+/// two seconds are always re-read and hashed from disk so same-tick or
+/// same-length rapid edits never collide on coarse filesystem timestamps.
+const STAT_CACHE_RACY_WINDOW_NANOS: u128 = 2_000_000_000;
+
+/// Persistent per-workspace stat-to-SHA-256 index (`<workspace>/.built/stat-cache.json`)
+/// used by [`BuiltOnce`] to avoid re-reading hundreds of megabytes of unchanged
+/// external crate sources on every invocation.
+#[derive(Default)]
+struct StatCache {
+    entries: std::collections::BTreeMap<String, (u64, u128, String)>,
+    dirty: bool,
+}
+
+impl StatCache {
+    fn load(path: &Path) -> Self {
+        let entries = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Self {
+            entries,
+            dirty: false,
+        }
+    }
+
+    fn save_if_dirty(&self, path: &Path) {
+        if !self.dirty {
+            return;
+        }
+        if let Some(dir) = path.parent()
+            && fs::create_dir_all(dir).is_ok()
+            && let Ok(text) = serde_json::to_string(&self.entries)
+        {
+            let _ = write(path, &text);
+        }
+    }
+}
+
+/// Hashes a single file into `hash` using `cache` when its `(len, mtime)` is
+/// unchanged and strictly older than [`STAT_CACHE_RACY_WINDOW_NANOS`].
+fn hash_file_stat_cached(
+    hash: &mut sha2::Sha256,
+    path: &Path,
+    budget: &mut u64,
+    aliases: &[(PathBuf, &str)],
+    cache: &mut StatCache,
+    now_nanos: u128,
+) -> std::io::Result<()> {
+    use sha2::Digest as _;
+    let meta = fs::metadata(path)?;
+    let len = meta.len();
+    if len > *budget {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "directory too large to hash",
+        ));
+    }
+    *budget -= len;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = relative_to(aliases, path.as_os_str());
+    let safe_to_trust =
+        mtime_nanos > 0 && now_nanos.saturating_sub(mtime_nanos) > STAT_CACHE_RACY_WINDOW_NANOS;
+    if safe_to_trust
+        && let Some((cached_len, cached_mtime, cached_digest)) = cache.entries.get(&key)
+        && *cached_len == len
+        && *cached_mtime == mtime_nanos
+    {
+        hash.update(cached_digest.as_bytes());
+        return Ok(());
+    }
+    let bytes = fs::read(path)?;
+    let digest: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if mtime_nanos > 0 {
+        cache
+            .entries
+            .insert(key, (len, mtime_nanos, digest.clone()));
+        cache.dirty = true;
+    }
+    hash.update(digest.as_bytes());
+    Ok(())
+}
+
+/// Walks `dir` in sorted order like [`hash_dir_limited`], using [`StatCache`]
+/// to skip reading unchanged external files older than the racy window.
+fn hash_dir_stat_cached(
+    hash: &mut sha2::Sha256,
+    dir: &Path,
+    budget: &mut u64,
+    aliases: &[(PathBuf, &str)],
+    cache: &mut StatCache,
+    now_nanos: u128,
+) -> std::io::Result<()> {
+    use sha2::Digest as _;
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) && dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "symlinked directory in hashed crate",
+        ));
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<Result<_, _>>()?;
+    entries.sort();
+    for path in entries {
+        if path
+            .file_name()
+            .is_some_and(|n| matches!(n.to_str(), Some("target" | ".git" | "node_modules")))
+        {
+            continue;
+        }
+        hash.update(path.file_name().unwrap_or_default().as_encoded_bytes());
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() && path.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "symlinked directory in hashed crate",
+            ));
+        }
+        if meta.is_dir() {
+            hash_dir_stat_cached(hash, &path, budget, aliases, cache, now_nanos)?;
+        } else {
+            hash_file_stat_cached(hash, &path, budget, aliases, cache, now_nanos)?;
+        }
+    }
+    Ok(())
+}
+
+/// Configures a faster native linker (`wild`, `mold`, `ld.lld` on Linux;
+/// `lld-link.exe` on Windows) for host builds when the user has not opted out
+/// (`NSH_FAST_LINKER=0`) or configured their own linker / rustflags.
+/// macOS leaves Apple's `ld` untouched (Xcode 15+ `ld_prime` is already fast
+/// and handles Mach-O signing/entitlements directly).
+pub(super) fn apply_fast_linker(cmd: &mut Command) {
+    if env::var_os("NSH_FAST_LINKER").is_some_and(|v| v == "0") {
+        return;
+    }
+    if env::var_os("RUSTFLAGS").is_some() || env::var_os("CARGO_ENCODED_RUSTFLAGS").is_some() {
+        return;
+    }
+    let Some(host) = crate::runtime::rustc_host(None) else {
+        return;
+    };
+    let upper = host.to_ascii_uppercase().replace('-', "_");
+    if env::var_os(format!("CARGO_TARGET_{upper}_RUSTFLAGS")).is_some()
+        || env::var_os(format!("CARGO_TARGET_{upper}_LINKER")).is_some()
+    {
+        return;
+    }
+    if let Some(config_arg) = detected_fast_linker_config(&host) {
+        cmd.args(["--config", config_arg]);
+    }
+}
+
+/// Cached `--config` argument selecting the fastest available native linker
+/// for `host`, computed once per process.
+fn detected_fast_linker_config(host: &str) -> Option<&'static str> {
+    static CONFIG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            if cfg!(target_os = "linux") {
+                let path_var = env::var_os("PATH");
+                let bundled = crate::runtime::cli_exe().ok().and_then(|exe| {
+                    exe.parent().map(|bin| {
+                        bin.join("../runtime/linux/nsh-linux-app.link/linker/bin/ld.lld")
+                    })
+                });
+                fast_linker_config_linux(host, path_var.as_deref(), bundled.as_deref())
+            } else if cfg!(windows) {
+                let path_var = env::var_os("PATH");
+                fast_linker_config_windows(host, path_var.as_deref())
+            } else {
+                None
+            }
+        })
+        .as_deref()
+}
+
+/// Selects the fastest available Linux linker (`wild`, `mold`, `ld.lld` on
+/// `PATH`, or NSH's bundled `ld.lld`) and formats its Cargo `--config` flag.
+pub(super) fn fast_linker_config_linux(
+    host: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    bundled_lld: Option<&Path>,
+) -> Option<String> {
+    if let Some(paths) = path_var {
+        for (bin, flag) in [("wild", "wild"), ("mold", "mold"), ("ld.lld", "lld")] {
+            if env::split_paths(paths).any(|dir| dir.join(bin).is_file()) {
+                return Some(format!(
+                    "target.{host}.rustflags=[\"-C\", \"link-arg=-fuse-ld={flag}\"]"
+                ));
+            }
+        }
+    }
+    if let Some(lld) = bundled_lld.filter(|p| p.is_file()) {
+        let escaped = lld
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        return Some(format!(
+            "target.{host}.rustflags=[\"-C\", \"link-arg=-fuse-ld={escaped}\"]"
+        ));
+    }
+    None
+}
+
+/// Selects `lld-link.exe` on Windows when present on `PATH`.
+pub(super) fn fast_linker_config_windows(
+    host: &str,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let paths = path_var?;
+    if env::split_paths(paths).any(|dir| dir.join("lld-link.exe").is_file()) {
+        return Some(format!("target.{host}.linker=\"lld-link.exe\""));
+    }
+    None
 }
 
 /// The most content [`BuiltOnce`] hashes from external path

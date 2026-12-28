@@ -6057,3 +6057,185 @@ fn workspace_carries_the_apps_patch_tables() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn desktop_dev_hosts_support_nsh_describe_in_one_binary() {
+    let dir = std::env::temp_dir().join(format!("nsh-host-describe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let native = dir.join("native");
+    write_crate(&native, "app-native", "", "");
+    let app = app(&dir, &[("app-native", native)], None);
+    app.write_workspace().unwrap();
+    for host in ["macos-host", "windows-host"] {
+        let manifest =
+            std::fs::read_to_string(app.workspace.join(host).join("Cargo.toml")).unwrap();
+        assert!(
+            manifest.contains("default = [\"nsh-core/declarations\"]"),
+            "{host} must enable nsh-core/declarations by default: {manifest}"
+        );
+        let main = std::fs::read_to_string(app.workspace.join(host).join("main.rs")).unwrap();
+        assert!(
+            main.contains("--nsh-describe"),
+            "{host} must support --nsh-describe: {main}"
+        );
+        assert!(
+            main.contains("describe_split"),
+            "{host} must call describe_split: {main}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fast_linker_selection_prefers_wild_then_mold_then_lld_then_bundled() {
+    let dir = std::env::temp_dir().join(format!("nsh-fast-linker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let bundled = dir.join("bundled/ld.lld");
+    std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+    std::fs::write(&bundled, b"").unwrap();
+
+    // No linker on PATH falls back to bundled ld.lld.
+    let cfg = super::fast_linker_config_linux(
+        "x86_64-unknown-linux-gnu",
+        Some(bin.as_os_str()),
+        Some(&bundled),
+    )
+    .unwrap();
+    assert!(cfg.contains("-fuse-ld="), "{cfg}");
+    assert!(cfg.contains("bundled"), "{cfg}");
+
+    // ld.lld on PATH beats bundled.
+    std::fs::write(bin.join("ld.lld"), b"").unwrap();
+    assert_eq!(
+        super::fast_linker_config_linux(
+            "x86_64-unknown-linux-gnu",
+            Some(bin.as_os_str()),
+            Some(&bundled)
+        )
+        .as_deref(),
+        Some("target.x86_64-unknown-linux-gnu.rustflags=[\"-C\", \"link-arg=-fuse-ld=lld\"]")
+    );
+
+    // mold beats ld.lld.
+    std::fs::write(bin.join("mold"), b"").unwrap();
+    assert_eq!(
+        super::fast_linker_config_linux(
+            "x86_64-unknown-linux-gnu",
+            Some(bin.as_os_str()),
+            Some(&bundled)
+        )
+        .as_deref(),
+        Some("target.x86_64-unknown-linux-gnu.rustflags=[\"-C\", \"link-arg=-fuse-ld=mold\"]")
+    );
+
+    // wild beats mold.
+    std::fs::write(bin.join("wild"), b"").unwrap();
+    assert_eq!(
+        super::fast_linker_config_linux(
+            "x86_64-unknown-linux-gnu",
+            Some(bin.as_os_str()),
+            Some(&bundled)
+        )
+        .as_deref(),
+        Some("target.x86_64-unknown-linux-gnu.rustflags=[\"-C\", \"link-arg=-fuse-ld=wild\"]")
+    );
+
+    // Windows selects lld-link.exe when on PATH.
+    assert_eq!(
+        super::fast_linker_config_windows("x86_64-pc-windows-msvc", Some(bin.as_os_str())),
+        None
+    );
+    std::fs::write(bin.join("lld-link.exe"), b"").unwrap();
+    assert_eq!(
+        super::fast_linker_config_windows("x86_64-pc-windows-msvc", Some(bin.as_os_str()))
+            .as_deref(),
+        Some("target.x86_64-pc-windows-msvc.linker=\"lld-link.exe\"")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn built_once_writes_stat_cache_and_detects_racy_same_length_edits() {
+    let dir = std::env::temp_dir().join(format!("nsh-stat-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join(".nsh/rust");
+    let ext = dir.join("native");
+    std::fs::create_dir_all(ws.join("pkg")).unwrap();
+    std::fs::create_dir_all(ext.join("src")).unwrap();
+    std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"pkg\"]\n").unwrap();
+    std::fs::write(ws.join("Cargo.lock"), "version = 4\n").unwrap();
+    std::fs::write(
+        ws.join("pkg/Cargo.toml"),
+        format!(
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n[dependencies]\nnative = {{ path = {:?} }}\n",
+            ext.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ext.join("Cargo.toml"),
+        "[package]\nname = \"native\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(ext.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["build", "-p", "pkg"]);
+    let first = super::BuiltOnce::of(&ws, "pkg", &cmd).unwrap();
+    assert!(
+        ws.join(".built/stat-cache.json").is_file(),
+        "BuiltOnce should persist stat-cache.json for external crate sources"
+    );
+    let second = super::BuiltOnce::of(&ws, "pkg", &cmd).unwrap();
+    assert_eq!(first.fingerprint, second.fingerprint);
+
+    // Rapid same-length edit inside the 2s racy window must still invalidate.
+    std::fs::write(ext.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+    let third = super::BuiltOnce::of(&ws, "pkg", &cmd).unwrap();
+    assert_ne!(
+        second.fingerprint, third.fingerprint,
+        "rapid edit inside racy window must not serve stale fingerprint"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cargo_nshm_cache_hits_on_unchanged_manifests_and_invalidates_on_edit() {
+    let dir = std::env::temp_dir().join(format!("nsh-cargo-nshm-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let krate_dir = dir.join("native");
+    write_crate(&krate_dir, "app-native", "", "");
+    std::fs::write(krate_dir.join("Cargo.lock"), "version = 4\n").unwrap();
+    let krate = AppCrate::new("app-native".into(), krate_dir.clone());
+
+    let fp1 = super::cargo_nshm_fingerprint(std::slice::from_ref(&krate))
+        .expect("fingerprint present when Cargo.lock exists");
+    // Pre-populate cache file and verify cargo_nshm_cached returns it without invoking cargo.
+    let cache_path = dir.join(".nsh/cargo-nshm-cache.json");
+    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cache_path,
+        serde_json::json!({
+            "fingerprint": fp1,
+            "app_root": krate_dir,
+            "modules": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hit = super::cargo_nshm_cached(&dir, std::slice::from_ref(&krate)).unwrap();
+    assert_eq!(hit.app_root.as_deref(), Some(krate_dir.as_path()));
+    assert!(hit.modules.is_empty());
+
+    // Editing Cargo.toml changes the fingerprint.
+    std::fs::write(
+        krate_dir.join("Cargo.toml"),
+        "[package]\nname = \"app-native\"\nversion = \"0.2.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let fp2 = super::cargo_nshm_fingerprint(std::slice::from_ref(&krate)).unwrap();
+    assert_ne!(fp1, fp2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

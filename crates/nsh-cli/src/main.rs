@@ -1634,6 +1634,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         }
     }
     let needs_describe = needs_describe(&app, types, target, &command);
+    let describe_host = describe_host_platform(&app, &command);
     let mut restarted = false;
     loop {
         if ui::stop_requested() {
@@ -1645,7 +1646,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         module_meta::clear_cache();
         rust_app::clear_metadata_cache();
         if needs_describe {
-            match app.describe() {
+            match app.describe_with(describe_host) {
                 Ok((sets, splits)) => set_app_sets(sets, splits),
                 // Its build failed and waited for the next change already.
                 Err(e) if e.downcast_ref::<rust_app::Restart>().is_some() => continue,
@@ -1688,6 +1689,23 @@ fn needs_describe(
         || matches!(command, Command::Test { .. })
         || target == Some(nsh_core::platform::Os::Web)
         || app.has_crate_assets()
+}
+
+/// The desktop development host platform that can describe the app directly via
+/// `--nsh-describe` for `command`, avoiding a separate `describe` binary build
+/// and link during `nsh run` / `nsh dev`.
+fn describe_host_platform(app: &rust_app::RustApp, command: &Command) -> Option<runtime::Platform> {
+    let target = match command {
+        Command::Run { target, .. }
+        | Command::Dev {
+            target,
+            server_only: false,
+            ..
+        } => *target,
+        _ => return None,
+    };
+    let platform = target.platform();
+    app.can_describe_via_host(platform).then_some(platform)
 }
 
 fn shares_dev_build(command: &Command) -> bool {

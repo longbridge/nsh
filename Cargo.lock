@@ -3839,6 +3839,7 @@ version = "0.11.1"
 dependencies = [
  "log",
  "nsh-base",
+ "nsh-core",
  "nsh-engine",
  "nsh-platform-apple",
  "nsh-platform-ios",
