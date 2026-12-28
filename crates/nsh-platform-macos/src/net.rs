@@ -366,15 +366,21 @@ impl FetchTask for Failed {
     fn cancel(self: Box<Self>) {}
 }
 
-/// The head of an HTTP response.
-fn head(response: &NSURLResponse, requested: Option<Retained<NSURL>>) -> Result<HttpHead, String> {
+/// The head of an HTTP response to `task`, whose session follows redirects if
+/// `follow`. (The request is copied to be looked at, so only when it matters.)
+fn head(
+    response: &NSURLResponse,
+    task: &NSURLSessionTask,
+    follow: bool,
+) -> Result<HttpHead, String> {
     let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() else {
         return Err("not an HTTP response".to_owned());
     };
     let url = response.URL();
-    let redirected = (requested.as_ref().zip(url.as_ref())).is_some_and(|(r, url)| r != url);
+    let redirected =
+        follow && (requested(task).as_ref().zip(url.as_ref())).is_some_and(|(r, url)| r != url);
     let url = url
-        .or(requested)
+        .or_else(|| requested(task))
         .and_then(|url| url.absoluteString())
         .map(|url| url.to_string())
         .unwrap_or_default();
@@ -478,12 +484,12 @@ define_class!(
             response: &NSURLResponse,
             completion: &block2::DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
         ) {
-            match head(response, requested(task)) {
+            match head(response, task, self.ivars().follow) {
                 Ok(head) => {
                     let answer = Answer::new(&head.headers);
                     report(self.ivars().session, task, FetchEvent::Head(head));
                     completion.call((NSURLSessionResponseDisposition::Allow,));
-                    self.settle(task, answer);
+                    self.settle(task, response, answer);
                 }
                 Err(e) => {
                     report(self.ivars().session, task, FetchEvent::Failed(e));
@@ -527,8 +533,8 @@ define_class!(
 );
 
 impl Delegate {
-    /// Settles how much of `task`'s response is stored.
-    fn settle(&self, task: &NSURLSessionTask, answer: Answer) {
+    /// Settles how much of `response`, `task`'s, is stored.
+    fn settle(&self, task: &NSURLSessionTask, response: &NSURLResponse, answer: Answer) {
         let key = (self.ivars().session, task.taskIdentifier());
         let known = |keep: Option<Keep>| {
             let mut tasks = tasks().lock().expect("tasks");
@@ -538,7 +544,8 @@ impl Delegate {
         };
         // Not under the lock: it asks the cookies.
         if let Some(keep) = known(None) {
-            known(Some(self.ivars().memory_only.settle(keep, task, answer)));
+            let keep = self.ivars().memory_only.settle(keep, response, answer);
+            known(Some(keep));
         }
     }
 
@@ -571,6 +578,7 @@ mod tests {
     /// A server on this machine that answers every request with the `Cookie`
     /// it came with; `/set/<name>` sets a cookie, and `/cached/…` may be
     /// cached (`/cached/size/<bytes>/…`: with so many more).
+    /// `/moved/<status>/<name>` redirects to `/to/<name>`.
     struct Server {
         url: String,
         /// Requests answered.
@@ -618,7 +626,13 @@ mod tests {
                             if path.starts_with("/cached/") {
                                 head += "Cache-Control: max-age=600\r\n";
                             }
-                            let answer = format!("HTTP/1.1 200 OK\r\n{head}\r\n{body}");
+                            let mut status = "200";
+                            if let Some(moved) = path.strip_prefix("/moved/") {
+                                let (code, name) = moved.split_once('/').unwrap();
+                                status = code;
+                                head += &format!("Location: /to/{name}\r\n");
+                            }
+                            let answer = format!("HTTP/1.1 {status} OK\r\n{head}\r\n{body}");
                             if socket.write_all(answer.as_bytes()).is_err() {
                                 break;
                             }
@@ -681,10 +695,22 @@ mod tests {
         embedded_network(EmbeddedApp::new(Some(id), &CacheOptions::at(cache)))
     }
 
+    /// The stack of the process's own app, as `run_app` starts it.
+    fn own_app() -> Arc<dyn Network> {
+        http_store::guard_shared_cache();
+        network()
+    }
+
+    /// Where the system keeps the shared cache of this process.
+    fn own_cache() -> std::path::PathBuf {
+        let caches = std::env::home_dir().unwrap().join("Library/Caches");
+        caches.join(std::env::current_exe().unwrap().file_name().unwrap())
+    }
+
     #[test]
     fn an_embedded_app_keeps_its_cookies_to_itself() {
         let server = Server::start();
-        let host = network();
+        let host = own_app();
         let app = || embedded("com.example.cookies", CacheLocation::Off);
         let other = embedded("com.example.other", CacheLocation::Off);
         server.get(&*host, "/set/host", &[], true);
@@ -713,16 +739,23 @@ mod tests {
         });
         assert_eq!(&image.unwrap().body[..], b"/image [app=1]");
         // The process's own app's download as they always did.
-        assert!(network().image_transport().is_none());
+        assert!(own_app().image_transport().is_none());
     }
 
     /// What a response is known to be allowed when its head arrives.
     #[test]
     fn credentials_settle_how_much_of_a_response_is_stored() {
+        own_app();
         let stores = MemoryOnly::of(None, &http_store::configuration(None));
         let header = |name: &str| [(name.to_owned(), "x".to_owned())];
         let url = NSURL::URLWithString(&NSString::from_str("https://settle.example/")).unwrap();
-        let task = NSURLSession::sharedSession().dataTaskWithURL(&url);
+        let response = NSURLResponse::initWithURL_MIMEType_expectedContentLength_textEncodingName(
+            NSURLResponse::alloc(),
+            &url,
+            None,
+            0,
+            None,
+        );
         let plain = Answer::new(&[]);
         let signs_in = Answer::new(&header("set-cookie"));
         let tagged = Answer::new(&header("ETag"));
@@ -730,18 +763,18 @@ mod tests {
         let made = |headers: &[_], store, cookies| stores.keep("GET", headers, store, cookies);
 
         let keep = made(&[], true, true);
-        assert_eq!(stores.settle(keep, &task, plain), Keep::Allowed);
+        assert_eq!(stores.settle(keep, &response, plain), Keep::Allowed);
         let signed_in = made(&header("authorization"), true, false);
         assert_eq!(signed_in, once);
-        assert_eq!(stores.settle(signed_in, &task, plain), once);
+        assert_eq!(stores.settle(signed_in, &response, plain), once);
         let again = Keep::InMemory { again: true };
-        assert_eq!(stores.settle(signed_in, &task, tagged), again);
+        assert_eq!(stores.settle(signed_in, &response, tagged), again);
         assert_eq!(made(&[], true, false), Keep::Allowed);
         assert_eq!(made(&header("Cookie"), false, true), Keep::Nothing);
-        assert_eq!(stores.settle(Keep::Nothing, &task, signs_in), Keep::Nothing);
-        assert_eq!(stores.settle(Keep::Allowed, &task, signs_in), once);
+        assert_eq!(stores.settle(Keep::Nothing, &response, signs_in), Keep::Nothing);
+        assert_eq!(stores.settle(Keep::Allowed, &response, signs_in), once);
         // Another response signed the user in or out while it was under way.
-        assert_eq!(stores.settle(keep, &task, plain), once);
+        assert_eq!(stores.settle(keep, &response, plain), once);
     }
 
     #[test]
@@ -815,12 +848,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Permanent redirects, which a session stores without asking its
+    /// delegate: `app`, whose cache is in `cache`, has those a signed-in user
+    /// got in memory only, whether it follows them or not.
+    fn redirects_of_a_signed_in_user_stay_in_memory(app: &dyn Network, cache: &Path) {
+        let server = Server::start();
+        let run = std::process::id();
+        let get = |path: &str, token: bool, follow: bool| {
+            let mut request = HttpRequest::get(format!("{}{path}", server.url));
+            if token {
+                request = request.header("Authorization", format!("Bearer secret-{run}"));
+            }
+            request.follow_redirects = follow;
+            server.send(app, path, request, true);
+        };
+        let public = format!("/moved/301/public-{run}");
+        get(&public, false, false);
+        let mut own = vec![format!("secret-{run}")];
+        let mut twice = |by: &str, token| {
+            for (code, follow) in [(301, false), (308, false), (301, true), (308, true)] {
+                let name = format!("{by}-{code}-{follow}-{run}");
+                let path = format!("/moved/{code}/{name}");
+                get(&path, token, follow);
+                let sent = server.count();
+                get(&path, token, follow);
+                // (Where it leads to is not cached.)
+                let again = usize::from(follow);
+                assert_eq!(server.count(), sent + again, "{path} was sent again");
+                own.push(format!("/to/{name}"));
+            }
+        };
+        twice("token", true);
+        server.get(app, "/set/sid", &[], true);
+        twice("cookie", false);
+        let sent = server.count();
+        get(&public, false, false);
+        assert_eq!(server.count(), sent, "the public one was sent again");
+        // By the time this one is there, so would the others be.
+        let last = format!("/moved/301/last-{run}");
+        let request = HttpRequest::get(format!("{}{last}", server.url));
+        server.send(app, &last, request, false);
+        written(cache, &format!("/to/last-{run}"));
+        assert!(on_disk(cache, &format!("/to/public-{run}")));
+        for text in own {
+            assert!(!on_disk(cache, &text), "{text} is on the disk");
+        }
+    }
+
+    #[test]
+    fn redirects_a_signed_in_user_of_an_embedded_app_gets_stay_in_memory() {
+        let dir = std::env::temp_dir().join(format!("nsh-http-moved-{}", std::process::id()));
+        let app = embedded("com.example.moved", CacheLocation::Dir(dir.clone()));
+        let cache = dir.join("com.example.moved/http");
+        redirects_of_a_signed_in_user_stay_in_memory(&*app, &cache);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn redirects_a_signed_in_user_of_the_own_app_gets_stay_in_memory() {
+        redirects_of_a_signed_in_user_stay_in_memory(&*own_app(), &own_cache());
+    }
+
     /// Images of the process's own app download in the system's shared
     /// session, whose cache its `fetch` uses.
     #[test]
     fn an_image_does_not_put_an_answer_to_a_signed_in_user_on_the_disk() {
         let server = Server::start();
-        let app = network();
+        let app = own_app();
         let token: &[_] = &[("Authorization", "Bearer secret-token")];
         let images = crate::image::transport(NSURLSession::sharedSession);
         let image = |path: &str| {
@@ -842,8 +936,7 @@ mod tests {
         assert_eq!(server.count(), sent, "sent again");
         let public = format!("/cached/size/3000/public-{}", std::process::id());
         image(&public);
-        let caches = std::env::home_dir().unwrap().join("Library/Caches");
-        let cache = caches.join(std::env::current_exe().unwrap().file_name().unwrap());
+        let cache = own_cache();
         written(&cache, &public);
         assert!(!on_disk(&cache, &own), "on the disk");
     }

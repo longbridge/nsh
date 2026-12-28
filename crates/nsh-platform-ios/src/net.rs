@@ -372,15 +372,21 @@ impl FetchTask for Failed {
     fn cancel(self: Box<Self>) {}
 }
 
-/// The head of an HTTP response.
-fn head(response: &NSURLResponse, requested: Option<Retained<NSURL>>) -> Result<HttpHead, String> {
+/// The head of an HTTP response to `task`, whose session follows redirects if
+/// `follow`. (The request is copied to be looked at, so only when it matters.)
+fn head(
+    response: &NSURLResponse,
+    task: &NSURLSessionTask,
+    follow: bool,
+) -> Result<HttpHead, String> {
     let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() else {
         return Err("not an HTTP response".to_owned());
     };
     let url = response.URL();
-    let redirected = (requested.as_ref().zip(url.as_ref())).is_some_and(|(r, url)| r != url);
+    let redirected =
+        follow && (requested(task).as_ref().zip(url.as_ref())).is_some_and(|(r, url)| r != url);
     let url = url
-        .or(requested)
+        .or_else(|| requested(task))
         .and_then(|url| url.absoluteString())
         .map(|url| url.to_string())
         .unwrap_or_default();
@@ -484,12 +490,12 @@ define_class!(
             response: &NSURLResponse,
             completion: &block2::DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
         ) {
-            match head(response, requested(task)) {
+            match head(response, task, self.ivars().follow) {
                 Ok(head) => {
                     let answer = Answer::new(&head.headers);
                     report(self.ivars().session, task, FetchEvent::Head(head));
                     completion.call((NSURLSessionResponseDisposition::Allow,));
-                    self.settle(task, answer);
+                    self.settle(task, response, answer);
                 }
                 Err(e) => {
                     report(self.ivars().session, task, FetchEvent::Failed(e));
@@ -533,8 +539,8 @@ define_class!(
 );
 
 impl Delegate {
-    /// Settles how much of `task`'s response is stored.
-    fn settle(&self, task: &NSURLSessionTask, answer: Answer) {
+    /// Settles how much of `response`, `task`'s, is stored.
+    fn settle(&self, task: &NSURLSessionTask, response: &NSURLResponse, answer: Answer) {
         let key = (self.ivars().session, task.taskIdentifier());
         let known = |keep: Option<Keep>| {
             let mut tasks = tasks().lock().expect("tasks");
@@ -544,7 +550,8 @@ impl Delegate {
         };
         // Not under the lock: it asks the cookies.
         if let Some(keep) = known(None) {
-            known(Some(self.ivars().memory_only.settle(keep, task, answer)));
+            let keep = self.ivars().memory_only.settle(keep, response, answer);
+            known(Some(keep));
         }
     }
 
