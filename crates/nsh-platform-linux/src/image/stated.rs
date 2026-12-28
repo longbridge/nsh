@@ -38,18 +38,6 @@ pub(super) fn check(bytes: &[u8]) -> Result<Orientation, String> {
 #[derive(Debug, PartialEq)]
 struct Stated(u32, u32, u64);
 
-/// Use the same header for the first decode bucket and Image.getSize.
-pub(super) fn info_size(bytes: &[u8]) -> Option<Natural> {
-    if bytes.starts_with(b"\xff\xd8") || bytes.starts_with(b"\x89PNG") {
-        let (Stated(w, h, _), orientation) = header(bytes)?;
-        return (w > 0 && h > 0).then(|| super::upright(w, h, orientation));
-    }
-    Some(match Natural::of(bytes)? {
-        Natural::Pixels(w, h) => super::upright(w, h, webp_orientation(bytes)),
-        vector => vector,
-    })
-}
-
 fn header(bytes: &[u8]) -> Option<(Stated, Orientation)> {
     let mut orientation = Orientation::NoTransforms;
     let size = match bytes {

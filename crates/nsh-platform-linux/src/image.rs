@@ -65,7 +65,6 @@ use crate::{
 };
 
 pub(crate) mod stated;
-use stated::info_size;
 
 /// Reads `asset:/…` files for the engine (fonts), on the engine thread.
 pub(crate) struct AssetReader(pub(crate) Option<AssetBase>);
@@ -423,7 +422,6 @@ fn images() -> &'static Images<Picture> {
                 Ok((picture.clone(), picture.natural, cost))
             },
         )
-        .with_header(info_size)
     });
     &IMAGES
 }
@@ -725,7 +723,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             &context,
             Priority::Prefetch,
             None,
-            Box::new(move |bytes| match bytes.map(|b| info_size(&b)) {
+            Box::new(move |bytes| match bytes.map(|b| Natural::of(&b)) {
                 Ok(Some(natural)) => report(Ok(natural)),
                 Ok(None) => images()
                     .load(decode, Box::new(move |r| report(r.map(|(d, _)| d.natural))))
@@ -2319,9 +2317,9 @@ mod tests {
                 let tag = format!("orientation={orientation} be={big_endian}");
 
                 assert_eq!(
-                    info_size(&jpeg),
+                    Natural::of(&jpeg),
                     Some(Natural::Pixels(32, 48)),
-                    "{tag} info_size"
+                    "{tag} header"
                 );
 
                 let full = decoded(&jpeg, 0).unwrap();
@@ -2352,9 +2350,9 @@ mod tests {
         image::RgbaImage::new(40, 20)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        assert_eq!(info_size(&png), Some(Natural::Pixels(40, 20)));
+        assert_eq!(Natural::of(&png), Some(Natural::Pixels(40, 20)));
         assert_eq!(
-            info_size(SVG_LOGO),
+            Natural::of(SVG_LOGO),
             Some(Natural::Vector(size(Points(48.0), Points(24.0))))
         );
     }
@@ -2368,7 +2366,7 @@ mod tests {
         encoder
             .write_image(&[0; 6], 3, 2, ExtendedColorType::L8)
             .unwrap();
-        assert_eq!(info_size(&png), Some(Natural::Pixels(2, 3)));
+        assert_eq!(Natural::of(&png), Some(Natural::Pixels(2, 3)));
         let picture = decoded(&png, 0).unwrap();
         assert_eq!(picture.natural, Natural::Pixels(2, 3));
         assert_eq!((picture.texture.width(), picture.texture.height()), (2, 3));
@@ -2379,7 +2377,7 @@ mod tests {
         let (exif, data, end) = (at(b"eXIf"), at(b"IDAT"), at(b"IEND"));
         assert!(exif < data);
         let late = [&png[..exif], &png[data..end], &png[exif..data], &png[end..]].concat();
-        assert_eq!(info_size(&late), Some(Natural::Pixels(3, 2)));
+        assert_eq!(Natural::of(&late), Some(Natural::Pixels(3, 2)));
         assert_eq!(decoded(&late, 0).unwrap().natural, Natural::Pixels(3, 2));
     }
 
@@ -2462,7 +2460,7 @@ mod tests {
         bytes.extend_from_slice(&exif);
         let len = (bytes.len() - 8) as u32;
         bytes[4..8].copy_from_slice(&len.to_le_bytes());
-        assert_eq!(info_size(&bytes), Some(Natural::Pixels(192, 208)));
+        assert_eq!(Natural::of(&bytes), Some(Natural::Pixels(192, 208)));
         for frames in [Frames::First, Frames::All] {
             let target = Target {
                 natural: Natural::of(&bytes),

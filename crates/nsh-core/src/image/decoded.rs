@@ -205,7 +205,6 @@ pub struct Images<V> {
     memory: MemoryCache<Key, Decoded<V>>,
     shared: Arc<Shared<V>>,
     loader: &'static Loader,
-    header: fn(&[u8]) -> Option<Natural>,
 }
 
 impl<V> Clone for Images<V> {
@@ -214,7 +213,6 @@ impl<V> Clone for Images<V> {
             memory: self.memory.clone(),
             shared: self.shared.clone(),
             loader: self.loader,
-            header: self.header,
         }
     }
 }
@@ -385,16 +383,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             loader,
             memory,
             shared,
-            header: Natural::of,
         }
-    }
-
-    /// Read the size as this backend displays it before choosing the first
-    /// decode bucket. A cached size already has the decoder's orientation.
-    #[doc(hidden)]
-    pub fn with_header(mut self, header: fn(&[u8]) -> Option<Natural>) -> Self {
-        self.header = header;
-        self
     }
 
     /// These images, loaded by `loader` (tests: a loader of their own).
@@ -606,7 +595,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         let natural = self
             .natural(&source)
             .or_else(|| bytes.rgba().map(|(w, h, _)| Natural::Pixels(w, h)))
-            .or_else(|| (self.header)(&bytes));
+            .or_else(|| Natural::of(&bytes));
         let (key, target) = self.key(request, &source, natural);
         // Lock order is strictly stage -> pending -> loader.decodes so a
         // concurrent give_up cannot slip between recording s.decode and
