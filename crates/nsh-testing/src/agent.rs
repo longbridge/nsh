@@ -2086,6 +2086,15 @@ pub trait Native: Send + Sync {
     /// Answers the dialog the app shows now (the oldest): presses its
     /// button with the text `button`, or closes it without one.
     fn answer_dialog(&self, button: Option<&str>) -> Result<(), String>;
+    /// How the oldest dialog the app shows now is presented: `"waiting"`
+    /// while it has not shown, `"alert"` in a modal loop of its own,
+    /// `"sheet"` attached to a window, or `None` when no dialog is pending.
+    fn dialog_presentation(&self) -> Result<Option<&'static str>, String> {
+        Err(crate::failure::unsupported_here(
+            "dialogPresentation()",
+            "only the macOS test agent reports how a system dialog is presented",
+        ))
+    }
     /// Time the agent spent waiting for the app to settle. A platform that
     /// synthesizes click counts can exclude this from its inter-click interval.
     fn did_settle(&self, _elapsed: Duration) {}
@@ -2665,6 +2674,10 @@ impl Agent {
             TestStep::PendingDialog => {
                 serde_json::to_value(self.scene.pending_dialog()?).map_err(|e| e.to_string())
             }
+            TestStep::DialogPresentation => match self.native.dialog_presentation()? {
+                Some(presentation) => Ok(Value::from(presentation)),
+                None => Ok(Value::Null),
+            },
             TestStep::AnswerDialog { button } => done(self.answer_dialog(button.as_deref())),
             TestStep::Picks => {
                 let picks: Vec<nsh_dev::protocol::TestPick> = self

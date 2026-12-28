@@ -802,6 +802,11 @@ impl Native for MacNative {
             .unwrap_or_else(|| Err("the window is gone".into()))
     }
 
+    fn dialog_presentation(&self) -> Result<Option<&'static str>, String> {
+        self.on_surface(crate::system::dialog_presentation)
+            .ok_or_else(|| "the window is gone".into())
+    }
+
     fn animating(&self) -> bool {
         self.on_main(|surface, _| surface.animating())
             .unwrap_or(false)

@@ -1,8 +1,9 @@
-//! Alerts (`AlertDialog`) while the main window is out of sight, as a tray
-//! app's (nsh.json `window.defaultVisible: false`): a sheet of the hidden
-//! main window was never seen, and `show()` waited for the window to show.
-//! Read from the real AppKit windows, the alerts answered with input posted
-//! to the app as the system posts it (a click, Escape, Return):
+//! Alerts (`AlertDialog`) with the main window hidden and shown. A sheet of
+//! the hidden main window was never seen, and `show()` waited for the window
+//! to show; a regular alert now shows on its own, as AppKit's sheet opening
+//! animation delayed its first frame. Read from the real AppKit windows, the
+//! alerts answered with input posted to the app as the system posts it (a
+//! click, Escape, Return):
 //! - with the main window hidden, an alert shows on its own: a window of
 //!   its own, no sheet, in front (the app active, the alert's window key
 //!   and on the screen), the main window still hidden, and the app's
@@ -10,7 +11,8 @@
 //!   Escape the cancel button;
 //! - two alerts, the second raised while the first shows, show one at a
 //!   time, in order;
-//! - with the main window shown, the alert is a sheet of it, as before;
+//! - with the main window shown, a regular alert is app-modal, while an
+//!   action sheet is still a sheet of it;
 //! - the app stopping while one shows on its own takes it away, unanswered.
 //!
 //! An alert on its own runs a modal loop, so the checks inside it run from
@@ -43,7 +45,7 @@ use nsh_platform_macos::{
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
         NSButton, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSModalResponseAbort,
-        NSView, NSWindow, NSWindowOcclusionState, NSWindowStyleMask,
+        NSView, NSWindow, NSWindowAnimationBehavior, NSWindowOcclusionState, NSWindowStyleMask,
     },
     objc2_foundation::{
         NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSRunLoop,
@@ -61,13 +63,16 @@ static FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The alerts each step raises, by name (the second of step 3 a moment
 /// after the first, while it shows). Each has the buttons "Cancel" (the
 /// cancel action, `cancel`) and "<name> OK" (`ok`, the default one).
-const STEPS: [&[&str]; 5] = [
+const STEPS: [&[&str]; 6] = [
     &["First"],
     &["Second"],
     &["Third", "Fourth"],
     &["Fifth"],
     &["Sixth"],
+    &["Seventh"],
 ];
+/// The step whose alert is an action sheet while the main window is shown.
+const ACTION_SHEET_STEP: usize = 5;
 
 /// How long an alert may take to show as it should.
 const ALERT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,14 +88,15 @@ thread_local! {
     static MAIN: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
 }
 
-/// Raises alert `name`; its answer goes to [`ANSWERS`].
-fn raise(name: &'static str) {
-    let answer = alert_dialog()
+/// Raises alert `name`, an action sheet if `sheet`; its answer goes to
+/// [`ANSWERS`].
+fn raise(name: &'static str, sheet: bool) {
+    let dialog = alert_dialog()
         .title(name)
         .description("An alert of the native checks.")
         .cancel("cancel", "Cancel")
-        .action("ok", format!("{name} OK"))
-        .show();
+        .action("ok", format!("{name} OK"));
+    let answer = if sheet { dialog.action_sheet() } else { dialog }.show();
     spawn(async move {
         let action = answer
             .await
@@ -115,9 +121,9 @@ fn Alerts() -> impl IntoElement {
         }
         done.set(step);
         let names = STEPS[step - 1];
-        raise(names[0]);
+        raise(names[0], step == ACTION_SHEET_STEP);
         if let Some(&second) = names.get(1) {
-            set_timeout(Duration::from_millis(150), move || raise(second));
+            set_timeout(Duration::from_millis(150), move || raise(second, false));
         }
         set_timeout(Duration::from_millis(300), move || raised.set(step));
     });
@@ -265,6 +271,8 @@ enum Act {
     Click,
     /// Press Escape: its cancel button.
     Escape,
+    /// Press Return: its default button.
+    Return,
     /// Stop the app.
     Stop,
 }
@@ -286,6 +294,8 @@ enum Phase {
 struct Watch {
     step: usize,
     alerts: &'static [(&'static str, Act)],
+    /// Whether the main window stays visible while the alerts show.
+    main_visible: bool,
     /// The alert watched now.
     at: Cell<usize>,
     phase: RefCell<Phase>,
@@ -313,6 +323,7 @@ impl Watch {
                                 click(&alert, &ok);
                             }
                             Act::Escape => key(&alert, "\u{1b}", ESCAPE),
+                            Act::Return => key(&alert, "\r", RETURN),
                             Act::Stop => stop_app(),
                         }
                         self.since.set(Instant::now());
@@ -420,7 +431,16 @@ impl Watch {
         if alert == main || alert.sheetParent().is_some() {
             return Err("it is a sheet".into());
         }
-        if main.isVisible() {
+        if alert.animationBehavior() != NSWindowAnimationBehavior::None {
+            return Err("its window opens with an animation".into());
+        }
+        if self.main_visible && !main.isVisible() {
+            return Err("the main window went out of sight".into());
+        }
+        if self.main_visible && main.attachedSheet().is_some() {
+            return Err("the main window has a sheet".into());
+        }
+        if !self.main_visible && main.isVisible() {
             return Err("the main window showed".into());
         }
         let shown = alerts_shown(&app).len();
@@ -478,9 +498,22 @@ fn until<T>(what: &str, timeout: Duration, mut found: impl FnMut() -> Option<T>)
 /// Raises step `step`'s alerts with the main window hidden and does to
 /// each what `alerts` says, once it shows on its own as it should.
 fn alone(step: usize, alerts: &'static [(&'static str, Act)]) {
+    watched_alerts(step, alerts, false);
+}
+
+/// Raises step `step`'s regular alerts with the main window shown and does
+/// to each what `alerts` says.
+fn beside_main(step: usize, alerts: &'static [(&'static str, Act)]) {
+    watched_alerts(step, alerts, true);
+}
+
+/// Raises step `step`'s alerts and does to each what `alerts` says, once it
+/// shows as it should.
+fn watched_alerts(step: usize, alerts: &'static [(&'static str, Act)], main_visible: bool) {
     let watch = Rc::new(Watch {
         step,
         alerts,
+        main_visible,
         at: Cell::new(0),
         phase: RefCell::new(Phase::Show),
         since: Cell::new(Instant::now()),
@@ -558,7 +591,6 @@ pub(super) fn run() {
     until("the app's content", Duration::from_secs(5), || {
         mounted("alerts").then_some(())
     });
-
     // The main window hidden: each alert on its own, answered by a click
     // on its button, then by Escape (its cancel button).
     alone(1, &[("First", Act::Click)]);
@@ -575,43 +607,53 @@ pub(super) fn run() {
         ("Fourth", Some("cancel")),
     ]);
 
-    // The main window shown: a sheet of it, as before, its default button
-    // Return.
+    // The main window shown: a regular alert is app-modal, its default
+    // button Return.
     main.makeKeyAndOrderFront(None);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     until("the main window in front", Duration::from_secs(5), || {
         (on_screen(&main) && main.isKeyWindow()).then_some(())
     });
-    STEP.store(4, Ordering::SeqCst);
-    let sheet = until("the alert as a sheet", Duration::from_secs(5), || {
+    beside_main(4, &[("Fifth", Act::Return)]);
+    until("the regular alert's answer", Duration::from_secs(5), || {
+        (ANSWERS.lock().unwrap().len() >= 5).then_some(())
+    });
+    until("the regular alert gone", Duration::from_secs(5), || {
+        (app.modalWindow().is_none() && alerts_shown(&app).is_empty()).then_some(())
+    });
+
+    // An action sheet still belongs to the main window.
+    STEP.store(ACTION_SHEET_STEP, Ordering::SeqCst);
+    let sheet = until("the action sheet", Duration::from_secs(5), || {
         main.attachedSheet()
     });
     assert!(
-        button(&sheet, "Fifth OK").is_some(),
-        "the sheet is the alert's"
+        button(&sheet, "Sixth OK").is_some(),
+        "the sheet is the action sheet's"
     );
     assert!(
         app.modalWindow().is_none(),
-        "a sheet leaves the app's other windows to the user (no app-modal window)"
+        "an action sheet leaves the app's other windows to the user"
     );
     until(
-        "the sheet with the keyboard",
+        "the action sheet with the keyboard",
         Duration::from_secs(5),
         || sheet.isKeyWindow().then_some(()),
     );
-    key(&sheet, "\r", RETURN);
-    until("the sheet's answer", Duration::from_secs(5), || {
-        (ANSWERS.lock().unwrap().len() >= 5).then_some(())
+    let ok = button(&sheet, "Sixth OK").expect("the action sheet's button");
+    click(&sheet, &ok);
+    until("the action sheet's answer", Duration::from_secs(5), || {
+        (ANSWERS.lock().unwrap().len() >= 6).then_some(())
     });
-    until("the sheet gone", Duration::from_secs(5), || {
+    until("the action sheet gone", Duration::from_secs(5), || {
         main.attachedSheet().is_none().then_some(())
     });
 
     // Hidden again: the app stopping while its alert shows on its own takes
     // the alert away, unanswered.
     main.orderOut(None);
-    alone(5, &[("Sixth", Act::Stop)]);
+    alone(6, &[("Seventh", Act::Stop)]);
     until("the alert gone", Duration::from_secs(5), || {
         (app.modalWindow().is_none() && alerts_shown(&app).is_empty()).then_some(())
     });
@@ -627,9 +669,10 @@ pub(super) fn run() {
         ("Third", Some("ok")),
         ("Fourth", Some("cancel")),
         ("Fifth", Some("ok")),
+        ("Sixth", Some("ok")),
     ]);
     println!(
-        "window_alert: alerts on their own in front with the main window hidden, \
-         one at a time; a sheet with it shown; gone with the app"
+        "window_alert: alerts on their own with the main window hidden and shown, \
+         one at a time; an action sheet with it shown; gone with the app"
     );
 }

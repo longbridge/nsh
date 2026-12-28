@@ -464,6 +464,7 @@ Tab 和键盘焦点仍按布局判断：即使把抽屉平移到窗口外，Tab 
 | `await app.forward()` | 像浏览器的前进按钮那样在浏览器历史中前进。仅限 `--target web`；其他情况下以 `ERR_NSH_TEST_UNSUPPORTED` reject。 |
 | `app.onDialog(handler)` | 回答应用之后弹出的对话框（`Alert.alert`、操作表）：`handler` 接收对话框（`title`、`message`、`buttons`、`cancelable`、`sheet`），返回要按的按钮文字，返回 `null` 则不按按钮直接关闭；也可以返回其中之一的 promise（等别的事发生后再回答）。 |
 | `app.dialogs()` | 应用弹出过的对话框，按顺序排列。 |
+| `app.dialogPresentation()` | macOS 后端当前如何呈现最早一个尚未回答的对话框：显示前为 `"waiting"`，在自己的应用级模态循环中为 `"alert"`，附着到窗口时为 `"sheet"`，没有待回答的对话框时为 `null`。仅 macOS 支持；其他目标会以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝。 |
 | `app.onPick(handler)` | 回答应用之后发起的选取（`Picker.pickImages`、`Picker.pickFiles`）：`handler` 接收这次选取的要求（`kind`：`"images"` 或 `"files"`，`multiple`、`limit`、`maxDimension`、`quality`、`format`、`filters`、`maxSize`），返回用户选中的文件（`{ name, type?, data: Uint8Array }`，原样交给应用；超过 `maxSize` 的文件到应用时不带内容，`status` 为 `"tooLarge"`），返回 `null` 则取消，也可以返回其中之一的 promise。没有 handler 时选取都会被取消。无界面运行和每个 `--target` 均支持，不会弹出系统选取器。 |
 | `app.picks()` | 应用发起过的选取，按顺序排列。 |
 | `await app.fake(name, method, args?)` | 按名称调用原生模块在无界面运行中代替设备的模拟实现，`args` 是一个数组，应用静止后 resolve 为它的 JSON 回答。模拟实现有哪些方法由模块自己的文档说明：`nsh-extra` 的语音识别器是 `"nsh-extra/speech"`（[`Speech`](./nshm.md#speech)：`app.fake("nsh-extra/speech", "hear", ["hello"])` 代替用户说话），分享面板是 `"nsh-extra/share"`（[`Share`](./nshm.md#share)：`app.fake("nsh-extra/share", "answer", [{ action: "shared" }])` 代替用户作答）。仅限无界面运行。 |

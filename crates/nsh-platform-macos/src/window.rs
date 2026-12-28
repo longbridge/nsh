@@ -624,9 +624,10 @@ pub(crate) fn key_root(surface: &Surface) -> NshView {
         .unwrap_or_else(|| surface.root.clone())
 }
 
-/// The window a sheet the user asked for (an alert, an open or save panel:
-/// [`panel_window`]) slides down from: the app's own window that has the
-/// keyboard when it has a title bar to hang it from, else the main window.
+/// The window a sheet the user asked for (an action sheet, an open or save
+/// panel: [`panel_window`]) slides down from: the app's own window that has
+/// the keyboard when it has a title bar to hang it from, else the main
+/// window.
 pub(crate) fn sheet_window(surface: &Surface) -> Option<Retained<NSWindow>> {
     let own = surface.windows.try_borrow().ok().and_then(|windows| {
         windows
@@ -637,13 +638,14 @@ pub(crate) fn sheet_window(surface: &Surface) -> Option<Retained<NSWindow>> {
     own.or_else(|| surface.root.ns().window())
 }
 
-/// The window an open or save panel, or an alert ([`crate::system`]),
-/// slides down from: the [`sheet_window`] while the user sees it
-/// ([`panel_placement`]). A sheet of a window out of sight (a tray app's
-/// hidden main window, a minimized one, one kept off every screen) stays
-/// out of sight with it, so the panel shows in a window of its own instead
-/// (`None`), the app activated first as `focus()` activates it: a panel of
-/// an inactive app opens behind the front app's windows.
+/// The window an open or save panel or an action sheet slides down from:
+/// the [`sheet_window`] while the user sees it ([`panel_placement`]). A
+/// sheet of a window out of sight (a tray app's hidden main window, a
+/// minimized one, one kept off every screen) stays out of sight with it, so
+/// the panel shows in a window of its own instead (`None`), the app
+/// activated first as `focus()` activates it: a panel of an inactive app
+/// opens behind the front app's windows. A regular alert ([`crate::system`])
+/// is always app-modal, but asks this first for that activation.
 pub(crate) fn panel_window(surface: &Surface) -> Option<Retained<NSWindow>> {
     let app = NSApplication::sharedApplication(surface.mtm);
     if keyboard_in_inactive_panel(&app) && !in_background(surface.mtm) {

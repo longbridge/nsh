@@ -3372,6 +3372,15 @@ impl App {
         self.with(|app| Ok(app.dialogs()?.iter().map(Dialog::from).collect()))
     }
 
+    /// How the platform presents the oldest dialog not answered yet:
+    /// `"waiting"` before it shows, `"alert"` in a modal loop of its own,
+    /// `"sheet"` attached to a window, or `null` when no dialog is pending.
+    /// macOS runs only: the other targets reject with
+    /// `ERR_NSH_TEST_UNSUPPORTED`.
+    pub fn dialog_presentation(&self) -> Result<Option<String>, JsError> {
+        self.with(|app| app.dialog_presentation())
+    }
+
     /// The actions of the context menu the app shows (`Menu.popup`), a
     /// submenu's after its label (`"Share > Mail"`); `null` when none is
     /// open.

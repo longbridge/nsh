@@ -271,6 +271,9 @@ pub(crate) trait Driver: Send {
         selector: Option<&str>,
     ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, String>;
     fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String>;
+    /// How the oldest dialog not answered is presented by the platform now:
+    /// `"waiting"`, `"alert"`, `"sheet"`, or `None` when one is not pending.
+    fn dialog_presentation(&mut self) -> Result<Option<String>, String>;
     /// The open context menu's actions, `None` when none is open.
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String>;
     fn clipboard(&mut self) -> Result<Option<String>, String>;
@@ -598,6 +601,12 @@ impl Driver for Headless {
     fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
         self.catch_up();
         Ok(self.screen().dialogs().to_vec())
+    }
+    fn dialog_presentation(&mut self) -> Result<Option<String>, String> {
+        Err(crate::failure::unsupported_here(
+            "dialogPresentation()",
+            "only the macOS test agent reports how a system dialog is presented",
+        ))
     }
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String> {
         self.catch_up();
@@ -1194,6 +1203,9 @@ impl Driver for Remote {
     }
     fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
         self.query(TestStep::Dialogs)
+    }
+    fn dialog_presentation(&mut self) -> Result<Option<String>, String> {
+        self.query(TestStep::DialogPresentation)
     }
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String> {
         self.query(TestStep::Menu)

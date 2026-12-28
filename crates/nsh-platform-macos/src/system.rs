@@ -2,20 +2,20 @@
 //! the clipboard, exiting; the system's settings followed into
 //! [`Environment`].
 //!
-//! Dialogs are `NSAlert`s ([`show_dialog`]). One is a sheet of the window
-//! the user is in while they see that window. A sheet of a window out of
-//! sight (a tray app's hidden main window, the app hidden, the window
-//! minimized or off every screen) would stay out of sight with it, its
-//! answer waiting for the window to show, so the alert then shows on its
+//! Dialogs are `NSAlert`s ([`show_dialog`]). A regular alert shows on its
 //! own, in front, the app activated first: the open and save panels' rule
-//! ([`crate::window::panel_window`]). AppKit shows an alert on its own only
-//! app-modal, in a modal loop of its own (`runModal`), which
-//! [`run_alone`] enters from a turn of the main run loop, never from the
-//! batch that raised the alert or from a main-queue block. Neither form
-//! blocks the main thread: the modal loop runs the main queue (the app's
-//! batches, the test agent's calls), the display link and the surface's
-//! timers, so the app goes on while the alert shows; only input to the
-//! app's other windows waits for the answer.
+//! ([`crate::window::panel_window`]). An action sheet is a sheet of the
+//! window the user is in while they see that window; of a window out of
+//! sight (a tray app's hidden main window, the app hidden, the window
+//! minimized or off every screen), it would stay out of sight with it, its
+//! answer waiting for the window to show, so it then shows on its own too.
+//! AppKit shows an alert on its own only app-modal, in a modal loop of its
+//! own (`runModal`), which [`run_alone`] enters from a turn of the main run
+//! loop, never from the batch that raised the alert or from a main-queue
+//! block. Neither form blocks the main thread: the modal loop runs the main
+//! queue (the app's batches, the test agent's calls), the display link and
+//! the surface's timers, so the app goes on while the alert shows; only
+//! input to the app's other windows waits for the answer.
 //!
 //! The environment follows:
 //! - the color scheme: the system's, live, whatever appearance the app
@@ -123,8 +123,9 @@ use objc2_app_kit::{
     NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
     NSModalPanelRunLoopMode, NSModalResponse, NSModalResponseAbort, NSPasteboard,
     NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeString,
-    NSScreen, NSSystemColorsDidChangeNotification, NSTextField, NSView, NSWorkspace,
-    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
+    NSScreen, NSSystemColorsDidChangeNotification, NSTextField, NSView, NSWindowAnimationBehavior,
+    NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCalendar, NSCurrentLocaleDidChangeNotification, NSData,
@@ -1421,14 +1422,14 @@ fn follow_text_field(
 }
 
 /// Shows `dialog` as an `NSAlert`, its buttons in the dialog's order (see
-/// the comment on `order`); the cancel button answers Escape. It is a sheet
-/// of the window the user is in while they see that window; else it shows
-/// on its own, in front, the app activated first
+/// the comment on `order`); the cancel button answers Escape. A regular
+/// alert shows on its own, in front, the app activated first
 /// ([`crate::window::panel_window`]), after any alert shown on its own now
-/// ([`run_alone`]). A surface in no window (an embedded `AppView` out of
-/// its window) shows its alert on its own too, app-modal in the app that
-/// embeds it, as the open and save panels do. Answers the button's index;
-/// -1 when it closes without one.
+/// ([`run_alone`]). An action sheet is a sheet of the window the user is in
+/// while they see that window; else it shows on its own too. A surface in
+/// no window (an embedded `AppView` out of its window) shows its alert on
+/// its own, app-modal in the app that embeds it, as the open and save panels
+/// do. Answers the button's index; -1 when it closes without one.
 fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let mtm = surface.mtm;
     let alert = NSAlert::new(mtm);
@@ -1494,9 +1495,12 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     alert
         .window()
         .setAppearance(Some(&surface.root.ns().effectiveAppearance()));
-    // The window the user is in (a window of the app's own when it has the
-    // keyboard) while they see it; `None`: on its own, the app activated.
-    let window = crate::window::panel_window(surface);
+    // Only an action sheet belongs to the window. AppKit's sheet opening
+    // animation delays a regular alert's first frame; it shows on its own.
+    // Both still ask `panel_window` first: it also activates the app when
+    // the window is hidden, minimized or out of sight.
+    let panel = crate::window::panel_window(surface);
+    let window = if dialog.sheet { panel } else { None };
     SYSTEM.with(|s| {
         s.borrow_mut().dialogs.push(Shown {
             surface: Rc::downgrade(surface),
@@ -1665,6 +1669,9 @@ fn run_alone() {
         let Some(alert) = next else {
             return;
         };
+        alert
+            .window()
+            .setAnimationBehavior(NSWindowAnimationBehavior::None);
         let response = alert.runModal();
         alert.window().orderOut(None);
         closed(&alert, response);
@@ -1719,6 +1726,24 @@ pub(crate) fn wake(app: &NSApplication) {
     ) {
         app.postEvent_atStart(&event, true);
     }
+}
+
+/// How the oldest unanswered dialog of `surface` is presented now: waiting
+/// for its turn, an app-modal alert, or a sheet of the surface's window.
+#[cfg(feature = "dev")]
+pub(crate) fn dialog_presentation(surface: &Rc<Surface>) -> Option<&'static str> {
+    SYSTEM.with(|s| {
+        s.borrow()
+            .dialogs
+            .iter()
+            .filter(|d| !d.answer.answered.get())
+            .find(|d| d.surface.upgrade().is_some_and(|x| Rc::ptr_eq(&x, surface)))
+            .and_then(|d| match d.shows {
+                Shows::Waiting => Some("waiting"),
+                Shows::Alone => Some("alert"),
+                Shows::Sheet => Some("sheet"),
+            })
+    })
 }
 
 /// Answers the oldest dialog shown on `surface` as a user would: presses

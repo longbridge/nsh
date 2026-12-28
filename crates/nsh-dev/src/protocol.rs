@@ -1176,6 +1176,11 @@ pub enum TestStep {
     Dialogs,
     /// The oldest dialog not answered yet: an `nsh_core::AlertDialogRequest`, or null.
     PendingDialog,
+    /// How the oldest dialog not answered yet is presented now
+    /// (`app.dialogPresentation`): `"waiting"` while it has not shown,
+    /// `"alert"` when its own modal loop runs, `"sheet"` when it is attached
+    /// to a window, or null when no dialog is pending.
+    DialogPresentation,
     /// Answers the oldest dialog not answered yet: presses its button
     /// `button`, or closes it without one.
     AnswerDialog {
