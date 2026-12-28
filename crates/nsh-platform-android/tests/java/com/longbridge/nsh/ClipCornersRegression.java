@@ -102,7 +102,7 @@ public final class ClipCornersRegression extends Instrumentation {
         list.addView(row);
         window.addView(list);
         for (Layout label : new Layout[] {price(0), price(4), price(-4), price(4.2f),
-                label("AV", 42, 4.2f, 2), label("abc abc ", 42, -4, 4, 8)}) {
+                label("AV", 42, 4.2f, 2), label("MARKET", 42, -1.05f, 6), label("abc abc ", 42, -4, 4, 8)}) {
             price.layout(0, 0, 280, 80);
             price.setLayout(label, 8, 8, 260, 64);
             tick.setTranslationX(tick.getTranslationX() + 1);

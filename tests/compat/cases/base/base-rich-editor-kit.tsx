@@ -67,6 +67,10 @@ function App() {
       const bold = editor.run(command("toggleBold"));
       return `${selected} ${bold} ${editor.isActive("bold")}`;
     });
+    step("Past the end", () => {
+      const editor = createRichEditor({ extensions: [StarterKit], content: "Hello" });
+      return `${editor.run(setTextSelection(99))} ${editor.run(insertText("!"))} ${editor.getText()}`;
+    });
     step("Configure", () => {
       const editor = createRichEditor({
         extensions: [StarterKit.configure({ bold: false, heading: { levels: [1, 2] } })],

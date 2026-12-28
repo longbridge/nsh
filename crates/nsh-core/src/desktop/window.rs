@@ -529,6 +529,9 @@ attributes! {
     shadow: bool = "shadow", plain;
     /// It shows in screen captures and recordings.
     capture: bool = "capture", plain;
+    /// A mouse wheel's notches glide in its scroll views, the built-in
+    /// components' included; one that sets its own `smoothWheel` keeps it.
+    smooth_wheel: bool = "smoothWheel", plain;
     /// Progress on its taskbar button or the Dock's icon.
     progress: Option<WindowProgress> = "progress", nullable;
 }
@@ -566,6 +569,7 @@ impl WindowAttributes {
             backdrop: Some(Backdrop::None),
             shadow: Some(true),
             capture: Some(true),
+            smooth_wheel: Some(false),
             progress: Some(None),
         };
         match kind {
@@ -1176,6 +1180,14 @@ impl WindowRecord {
             implicit,
             builtin,
         }
+    }
+
+    /// Its scroll views glide a mouse wheel's notches (`smoothWheel`).
+    pub(crate) fn smooth_wheel(&self) -> bool {
+        self.pending
+            .smooth_wheel
+            .or(self.sent.smooth_wheel)
+            .unwrap_or(false)
     }
 
     /// Which of its sides follow its content (`sizeToContent`): (width,

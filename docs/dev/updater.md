@@ -42,7 +42,7 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    wait or stall timeout, deleting its `.part` files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
    - On desktop, unpacks next to the app (at most 8 GiB, and 1,000,000 parts in the paths of its entries and 64 in one, `install::LIMITS`; permissions kept, but no
-     set-user-ID, set-group-ID or sticky bit), checks the new app, swaps it in (or, on Windows when Restart
+     set-user-ID, set-group-ID or sticky bit; symbolic links are made last, so an archive with an entry behind one is refused), checks the new app, swaps it in (or, on Windows when Restart
      Manager confirms that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
      once the app's windows and media engines have closed; locks held by another process or of unknown ownership reject
      immediately with the holding process names when known), then restarts the app as
@@ -135,15 +135,16 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
 6. The engine reports the trial: a fatal error (`AppError::is_fatal`) deletes `trying.nshpkg` (the next launch goes
    back), and so does a package whose requirements the engine's own UI sets do not meet, which runs no code (the
    launcher checked it against the profile of the same sets, so only an embedder running other sets gets there, and
-   the engine's updater does not download it again); `TRIAL_PERIOD` (10 s) after the first frame, or the engine stopping before (the user quit), it is healthy:
+   the engine's updater does not download it again); `TRIAL_PERIOD` (10 s) after the first frame, or the engine stopping before (the user quit) without cutting a script off, it is healthy:
    it becomes `current.nshpkg` and then its build is accepted in the trust store (`updates/trust`). Past the period the
    engine thread, on its own clock, hands the platform a main-thread task (`MountSink::run_on_main_thread`) whose
    answer (`Message::TrialHealthy`) tells the trial on the engine thread, so both threads must still run work. A
    process crash tells nothing, nor does an engine or a main thread that hangs (the task never runs), so the file
-   stays and the next launch goes back.
+   stays and the next launch goes back. A trial ends only for its own package: `PackageTrial` leaves a
+   `trying.nshpkg` alone that holds another one, put there by another view's launch.
 7. With the updater enabled, `restartToPackage` rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no
-   `next.nshpkg`. With a package ready, it restarts as `Application.restart()` on the desktop. iOS and Android
-   reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and the package runs at the next cold start.
+   `next.nshpkg`. With a package ready, it restarts as `Application.restart()` on the desktop. On iOS and Android the
+   platform's view launches again in place (Decisions, **Restarting in place**).
 
 A package runs as the installed app: the shipped app's id (a package of another id is refused), URL schemes,
 trusted paths and update configuration (`Bundle::updater_config`: `nsh/updater` reads the shipped
@@ -220,6 +221,32 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is
   checked before the swap; after it the app is the new one, whether or not it starts.
+- **Restarting in place** is `restartToPackage` on iOS and Android, where no app can start itself again. The view runs
+  its launcher once more in the same process, and what the desktops get from one process ending before the next starts
+  comes from the order:
+  1. The view stops the running engine: the quit listeners run, storage is written, its thread is joined
+     (`Engine`'s `Drop`). Stopped on purpose, a package on trial has passed it and becomes `current.nshpkg`, unless
+     the stop had to cut a script off, which has the time quit listeners get to end first. The app's alerts and modals,
+     which iOS and Android present over the view, go with it.
+  2. Only then the launcher picks what runs (`updates::launch`, `package_to_run`), so `next.nshpkg` gets a trial of its
+     own. Picked first, the launch would take the running trial for a crash and delete it, and the engine stopped after
+     it would accept the new package's file, untried, under the old one's receipt. The launch also removes the
+     extracted assets the old engine reads. For the same reason the embedding API's `nsh_app_load_bundle` and
+     `NshView.loadAssetBundle` stop a running app before they pick.
+  3. The view loads it, as when any app replaces another there: a new engine, a new VM, the links and notifications
+     that arrive go to it.
+
+  The core asks for it through `UpdaterHost::relaunch`, which the engine has from the bundle (`Bundle::with_relaunch`,
+  set by the view that loads it) and calls as a main-thread task. A task that comes after its app was replaced does
+  nothing. iOS launches again from what `updates::launch` got (`updates::Launcher`: the shipped bundle's file is read
+  again, its policy kept, under the path it had when it was loaded, links resolved; only a bundle inside the app's own),
+  Android from the APK's directory (`NshView.relaunch`). A host that launched nothing, such as a development host or one
+  that loaded a bundle from outside its own app, has none, and `restartToPackage` rejects with
+  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. So it does while another app of the process runs from the same updates
+  directory (a second view; `updates::Running` counts them, from the launch that picks what runs until the engine has
+  stopped, as a view without a size starts its engine later): the launch would delete the assets that one reads, or its
+  trial. The main-thread task looks, so no view loads in between. What is the process's stays: linked nshm
+  keep their statics, as when a view loads another app. Until the new app's first frame the view shows its background.
 - **Installing on quit** stages now and swaps at exit, rather than doing the whole install at exit: everything that can
   refuse the update (the archive, the id, the executable, `codesign`) refuses while the app can still say so, and
   quitting only renames, so it adds no visible delay. The swap runs in the runner after its run loop returns, not in a
@@ -271,12 +298,15 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
 ## Limits
 
 - No revocation list reaches `updates/trust`: `TrustStore::update_revocations` is called for host apps (`NshTrust`) and
-  `nsh verify` only. An app stops trusting a key with a new app build that has other `packages.roots`.
+  `nsh verify` only. An app stops trusting a key with a new app build that has other `packages.roots`; builds accepted
+  under the old root then no longer count for rollback protection (`signed-packages.md`, "Verification"). A build that a
+  runtime up to 0.11 accepted has no recorded root and always counts.
 - iOS and Android Google Play (`.aab`) builds only check and report a link (`--link`): stores do not allow replacing
   the binary, and neither `.aab` bundles nor the embedded `nsh.aar` SDK declare `REQUEST_INSTALL_PACKAGES` or
   `UpdateApkProvider`. Direct Android `.apk` builds self-update via the system package installer; OTA packages of the
   app's code update on every native platform.
 - Android does not support `installOnQuit` (the system package installer requires interactive confirmation) or zstd
   delta patches for signed APKs.
-- No in-process reload into a downloaded package: it runs from the next start (`restartToPackage` on the desktop).
+- A package that fails after a restart in place leaves the view as a failed start does: the app goes back at its next
+  start, not at once.
 - Downgrades are refused by the version check; a signed manifest of an older version is therefore harmless.

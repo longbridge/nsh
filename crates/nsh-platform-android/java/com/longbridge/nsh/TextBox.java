@@ -17,7 +17,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import java.util.ArrayList;
 
 /**
- * Draws a StaticLayout made on the engine thread: no text layout here. A
+ * Draws a layout made on the engine thread: no text layout here. A
  * group: the views of its attachments (views and images inside the text)
  * are its children, placed on their placeholders by the core.
  */
@@ -340,6 +340,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (link >= 0) pressLink(link);
         else if (press != null) press.click();
         return true;
+    }
+
+    /** Not where an element around it says it ({@link Mounter#saidAround}). */
+    @Override
+    public boolean isImportantForAccessibility() {
+        return super.isImportantForAccessibility() && !mounter.saidAround(this);
     }
 
     /** Screen readers read the text (unless a label replaces it). */
@@ -667,12 +673,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
      * Tells accessibility services that the text is another, as `TextView.setText` does: they hold the node they read,
      * and TalkBack speaks a live region's change from this event alone. A label is read in the text's place, and
      * reports its own changes. In a list's cell that now shows another row no text changed, which a live region would
-     * speak: the cell has them read again ({@link Mounter#inCellShown}).
+     * speak: the cell has them read again ({@link Mounter#inCellShown}). One an element around it says ({@link
+     * Mounter#saidAround}) still reports: a live region may be around both.
      */
     private void reportText() {
         AccessibilityManager manager = mounter.host.accessibility();
         if (manager == null || !manager.isEnabled() || getContentDescription() != null || !isShown()
-                || !isImportantForAccessibility() || mounter.inCellShown(this)) return;
+                || !super.isImportantForAccessibility() || mounter.inCellShown(this)) return;
         if (getAccessibilityLiveRegion() != ACCESSIBILITY_LIVE_REGION_NONE) {
             A11y.sendContentChange(this, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT);
         } else if (getParent() != null) {
@@ -691,17 +698,33 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /**
      * Where its glyphs reach, in this view's pixels (left, top, right, bottom), measured as the layout is set; null
      * when it is not measured (before API 29, a right-to-left run, a tab, an ellipsis, justified text, a text shadow,
-     * decorations or span backgrounds). Then it is not known to draw inside ({@link #drawsInside}).
+     * decorations or span backgrounds), and then it is not known to draw inside ({@link #drawsInside}).
      */
     private float[] ink;
     private static final android.graphics.Rect INK = new android.graphics.Rect();
+    private static final android.graphics.Path OUTLINE = new android.graphics.Path();
+    private static final android.graphics.RectF REACH = new android.graphics.RectF();
     private static final android.text.TextPaint RUN = new android.text.TextPaint();
 
-    /**
-     * The glyphs' reach over the first {@code shown} lines. Ask for each line's origin only once: Android walks
-     * the line's spans again for every {@code getPrimaryHorizontal}, enough to stall input on a long styled line.
-     */
     private float[] measureInk(int shown) {
+        float[] k = ink(layout, drawn(), shown, contentWidth);
+        if (k == null || k[0] == k[2]) return k;
+        k[0] += contentX;
+        k[1] += contentY;
+        k[2] += contentX;
+        k[3] += contentY;
+        return k;
+    }
+
+    /**
+     * The glyphs' reach over the first {@code shown} lines of {@code layout}, drawn with {@code drawn}: each run of one
+     * paint (its metric spans applied) measured by {@code Paint.getTextBounds}, which shapes as the layout did
+     * (Minikin's cache keeps what it shaped), at its position on its line. Each line's origin is asked for only once:
+     * Android walks the line's spans again for every {@code getPrimaryHorizontal}, enough to stall input on a long
+     * styled line. {@code width}: the box's, past which a doubtful right edge is measured closer. On the UI thread only: it
+     * measures with {@link #INK}, {@link #OUTLINE}, {@link #REACH} and {@link #RUN}.
+     */
+    static float[] ink(Layout layout, Layout drawn, int shown, float width) {
         if (android.os.Build.VERSION.SDK_INT < 29) return null;
         android.text.TextPaint base = layout.getPaint();
         if (base.getShadowLayerRadius() > 0) return null;
@@ -716,8 +739,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
         // Its lines spread past their runs' advances, to positions not measured here.
         if (TextLayouts.justified(layout)) return null;
         android.text.TextPaint tp = RUN;
-        Layout drawing = drawn();
-        CharSequence chars = drawing.getText();
+        CharSequence chars = drawn.getText();
+        boolean trims = android.os.Build.VERSION.SDK_INT >= 35 && !(chars instanceof PrecomputedText);
         float left = Float.MAX_VALUE, top = Float.MAX_VALUE, right = -Float.MAX_VALUE, bottom = -Float.MAX_VALUE;
         for (int line = 0; line < shown; line++) {
             if (layout.getParagraphDirection(line) != Layout.DIR_LEFT_TO_RIGHT || layout.getLineContainsTab(line)
@@ -728,8 +751,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
             if (start == end) continue;
             if (rightToLeft(text, start, end)) return null;
             int baseline = layout.getLineBaseline(line);
-            float x = drawing.getPrimaryHorizontal(start);
-            float prefixX = x;
+            float x = drawn.getPrimaryHorizontal(start), trimmed = 0;
             for (int at = start; at < end; ) {
                 int next = spanned == null ? end
                         : spanned.nextSpanTransition(at, end, android.text.style.MetricAffectingSpan.class);
@@ -740,59 +762,45 @@ final class TextBox extends android.view.ViewGroup implements Node {
                         span.updateMeasureState(tp);
                     }
                 }
+                // Half the letter spacing, which `SameLines` leaves out at a line's ends.
+                float half = trims ? tp.getLetterSpacing() * tp.getTextSize() / 2 : 0;
                 tp.getTextBounds(text, at, next, INK);
                 if (!INK.isEmpty()) {
                     float y = baseline + tp.baselineShift;
-                    float l = Math.min(x, prefixX) + INK.left;
-                    float r = Math.max(x, prefixX) + INK.right;
-                    if (at == start && android.os.Build.VERSION.SDK_INT >= 35 && !(chars instanceof PrecomputedText)) {
-                        // SameLines drops the leading half-space. Only the first run's glyphs shift relative
-                        // to their own origin; trimming the other end changes the advance, not the ink.
-                        float half = tp.getLetterSpacing() * tp.getTextSize() / 2;
-                        if (half > 0) {
-                            float shifted = l - half;
-                            // getTextBounds rounds out *before* the shift. Resolve a doubtful left edge in
-                            // float, only for a single line (the layout bounds combine all lines).
-                            if (shifted + contentX < 0 && l + contentX >= 0 && drawing.getLineCount() == 1) {
-                                android.graphics.RectF bounds = drawing.computeDrawingBoundingBox();
-                                if (!bounds.isEmpty()) shifted = x + bounds.left;
-                            }
-                            l = Math.min(l, shifted);
-                        } else {
-                            r -= half;
-                        }
+                    float pen = at == start ? x - half : x;
+                    // A glyph's own bounds are whole pixels and the line's first glyph is at x: no fraction to its left.
+                    float l = at == start ? x + (float) Math.ceil(INK.left - half) : x + INK.left;
+                    float r = pen + INK.right;
+                    // These bounds were rounded out before the shift: where it alone takes them past the box, ask the
+                    // outlines, but not of a color emoji, which has none. Glyphs snap to quarter pixels, and their
+                    // soft edge adds a little.
+                    if (r > width && (at == start ? x : x - trimmed) + INK.right <= width) {
+                        tp.getTextPath(android.text.TextUtils.substring(text, at, next), 0, next - at, 0, 0, OUTLINE);
+                        OUTLINE.computeBounds(REACH, true);
+                        if (INK.right - REACH.right < 2) r = Math.min(r, pen + REACH.right + 0.375f);
                     }
                     left = Math.min(left, l);
                     right = Math.max(right, r);
                     top = Math.min(top, y + INK.top);
                     bottom = Math.max(bottom, y + INK.bottom);
                 }
-                // Advance even across whitespace. Match TextLine: cached widths for PrecomputedText,
-                // otherwise shape in this metric run's context, with the left edge on the first run only.
+                // Across whitespace too, as TextLine advances: by the measured widths, or by the run on its own.
                 if (next < end) {
                     if (chars instanceof PrecomputedText) {
                         x += ((PrecomputedText) chars).getWidth(at, next);
-                        prefixX = x;
                     } else {
-                        if (android.os.Build.VERSION.SDK_INT >= 35 && at == start) {
+                        if (trims && at == start) {
                             tp.setFlags(tp.getFlags() | android.graphics.Paint.TEXT_RUN_FLAG_LEFT_EDGE);
                         }
-                        float advance = tp.getRunAdvance(chars, at, next, at, next, false, next);
-                        // A horizontal query at the next boundary treats this run as the end of a prefix.
-                        // Keep that bound too, without asking TextLine to walk the whole prefix again.
-                        prefixX = x + advance;
-                        if (android.os.Build.VERSION.SDK_INT >= 35 && tp.getLetterSpacing() != 0) {
-                            tp.setFlags(tp.getFlags() | android.graphics.Paint.TEXT_RUN_FLAG_RIGHT_EDGE);
-                            prefixX = x + tp.getRunAdvance(chars, at, next, at, next, false, next);
-                        }
-                        x += advance;
+                        x += tp.getRunAdvance(chars, at, next, at, next, false, next);
                     }
+                    trimmed = half;
                 }
                 at = next;
             }
         }
         if (left > right) return new float[] {0, 0, 0, 0};
-        return new float[] {contentX + left, contentY + top, contentX + right, contentY + bottom};
+        return new float[] {left, top, right, bottom};
     }
 
     /** Whether {@code chars} has a right-to-left character in [{@code start}, {@code end}): its runs reorder. */

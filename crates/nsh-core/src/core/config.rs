@@ -83,6 +83,8 @@ impl<M: TextEngine> Core<M> {
             cull_reclaim_order: Vec::new(),
             overlay_scratch: Vec::new(),
             cull_epoch: 0,
+            whole_selection: None,
+            child_orders: Default::default(),
             reclaim_epoch: 0,
             cull_settled: Default::default(),
             cull_settled_epoch: u64::MAX,
@@ -163,6 +165,8 @@ impl<M: TextEngine> Core<M> {
             z_restacked: false,
             tab_places_stale: false,
             key_ancestry_dirty: false,
+            smooth_windows: false,
+            smooth_stale: false,
             mount_projected: false,
             batches: 0,
             retags: None,
@@ -216,7 +220,7 @@ impl<M: TextEngine> Core<M> {
             ch_styled: Vec::new(),
             ch_readers: 0,
             color_changed: Vec::new(),
-            font_scale: 1.0,
+            font_scaling: crate::platform::FontScaling::NONE,
             ui_scale: 1.0,
             ui_scaled: Default::default(),
             default_font: None,
@@ -402,15 +406,17 @@ impl<M: TextEngine> Core<M> {
     /// Sets the user's preferred text size (1.0 is the default): text that
     /// allows font scaling is laid out again.
     pub fn set_font_scale(&mut self, scale: f32) {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
-        if scale == self.font_scale {
+        self.set_font_scaling(crate::platform::FontScaling::new(scale, None));
+    }
+
+    /// [`Self::set_font_scale`] where text of each size grows by its own
+    /// factor.
+    #[doc(hidden)]
+    pub fn set_font_scaling(&mut self, scaling: crate::platform::FontScaling) {
+        if scaling == self.font_scaling {
             return;
         }
-        self.font_scale = scale;
+        self.font_scaling = scaling;
         self.ch_changed(self.root);
         self.font_sized_changed(self.root);
         self.relayout_text();

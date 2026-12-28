@@ -68,7 +68,7 @@ use nsh_platform_apple::{web_download, web_frame};
 use objc2::{
     DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
-    runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
+    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, ProtocolObject, Sel},
 };
 use objc2_app_kit::{
     NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSTextView, NSView, NSWindow,
@@ -870,6 +870,98 @@ fn show_covered_in_tests(web: &AnyObject, key: u64) {
     }
 }
 
+/// The `WKWebView` the web views are: one that reports its page taking and
+/// leaving the keyboard, which a click does without NSH ([`page_focus`]).
+/// Made at run time, as WebKit is loaded then.
+fn web_view_class() -> Option<&'static AnyClass> {
+    const NAME: &CStr = c"NshWKWebView";
+    if let Some(made) = class(NAME) {
+        return Some(made);
+    }
+    let mut builder = ClassBuilder::new(NAME, class(c"WKWebView")?)?;
+    // SAFETY: both methods have `NSResponder`'s signatures.
+    unsafe {
+        builder.add_method(
+            objc2::sel!(becomeFirstResponder),
+            become_first_responder as unsafe extern "C-unwind" fn(_, _) -> _,
+        );
+        builder.add_method(
+            objc2::sel!(resignFirstResponder),
+            resign_first_responder as unsafe extern "C-unwind" fn(_, _) -> _,
+        );
+    }
+    Some(builder.register())
+}
+
+unsafe extern "C-unwind" fn become_first_responder(this: &AnyObject, _: Sel) -> Bool {
+    let Some(superclass) = class(c"WKWebView") else {
+        return Bool::NO;
+    };
+    // SAFETY: NSView's standard responder transition.
+    let accepted: bool = unsafe { msg_send![super(this, superclass), becomeFirstResponder] };
+    if accepted {
+        page_focus(this, true);
+    }
+    Bool::new(accepted)
+}
+
+unsafe extern "C-unwind" fn resign_first_responder(this: &AnyObject, _: Sel) -> Bool {
+    let Some(superclass) = class(c"WKWebView") else {
+        return Bool::NO;
+    };
+    // SAFETY: NSView's standard responder transition.
+    let accepted: bool = unsafe { msg_send![super(this, superclass), resignFirstResponder] };
+    if accepted {
+        page_focus(this, false);
+    }
+    Bool::new(accepted)
+}
+
+/// The page of `web` took or left the keyboard: its node's view has
+/// `focus:` and reports it, as [`NshView`] does for itself.
+fn page_focus(web: &AnyObject, on: bool) {
+    if crate::popup::refocusing() {
+        return;
+    }
+    let Some((surface, view)) = page_host(web) else {
+        return;
+    };
+    if on {
+        // SAFETY: a WKWebView is an NSView.
+        focus_moved(Some(unsafe { as_view(web) }));
+    }
+    // A `focusable` view that handed the focus to its page has it already.
+    let focused = view.state().states & nsh_core::tailwind::state::FOCUSED != 0;
+    if focused == on {
+        return;
+    }
+    crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, on);
+    let kind = if on {
+        EventKind::Focus
+    } else {
+        EventKind::Blur
+    };
+    surface.event(view.id(), kind, EventPayload::None);
+}
+
+/// The surface and node view of the web view `object` is, if it is one with
+/// a host (a spare one has none yet). Found through its delegate: in
+/// WebKit's full-screen window its superviews are not ours.
+pub(crate) fn page_host(object: &AnyObject) -> Option<(Rc<Surface>, NshView)> {
+    let web_class = class(c"NshWKWebView")?;
+    // SAFETY: `isKindOfClass:` of any object.
+    let web: bool = unsafe { msg_send![object, isKindOfClass: web_class] };
+    if !web {
+        return None;
+    }
+    // SAFETY: a WKWebView getter.
+    let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![object, navigationDelegate] };
+    let delegate = delegate?;
+    let emitter = &delegate.downcast_ref::<WebHandler>()?.ivars().emitter;
+    let view = emitter.view.load().and_then(|v| NshView::from_ns(&v))?;
+    Some((emitter.surface.upgrade()?, view))
+}
+
 /// Makes a spare `WKWebView` ([`SpareWeb`]) unless there is one.
 fn make_spare_web() {
     if WEB_SPARE.with(|s| s.borrow().is_some()) || !webkit() {
@@ -882,7 +974,7 @@ fn make_spare_web() {
             if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
                 let _: () = msg_send![&config, setProcessPool: &*pool];
             }
-            let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView")?, alloc];
+            let alloc: Allocated<AnyObject> = msg_send![web_view_class()?, alloc];
             let web: Retained<AnyObject> =
                 msg_send![alloc, initWithFrame: NSRect::ZERO, configuration: &*config];
             let no: Retained<AnyObject> = msg_send![class(c"NSNumber")?, numberWithBool: false];
@@ -1031,7 +1123,7 @@ pub(crate) fn end_waiting_focus(
 
 /// `focus()` on a web view ([`crate::input::focus_page`]); without WebKit
 /// there is no page to take it.
-fn focus_page(surface: &Rc<Surface>, view: &NshView, reveal: bool) {
+pub(crate) fn focus_page(surface: &Rc<Surface>, view: &NshView, reveal: bool) {
     // The hosts are not borrowed while the first responder moves.
     let web = match surface.native.hosts.borrow().get(&view.id()) {
         Some(Host::Web(web)) => web.web.clone(),
@@ -1404,9 +1496,8 @@ pub(crate) fn component_animated(
 
 // --- Keyboard focus -----------------------------------------------------------------
 
-/// The component, or the `focusable` web view ([`hand_to_page`]), that has
-/// NSH's keyboard focus: its view is the first responder, or a view in it
-/// is (`handed`).
+/// The component that has NSH's keyboard focus: its view is the first
+/// responder, or a view in it is (`handed`).
 struct Focused {
     surface: u64,
     id: NodeId,
@@ -1442,28 +1533,23 @@ pub(crate) fn handing_in(view: &NshView) -> bool {
 }
 
 /// The keyboard moves from `view`, a `focusable` web view with NSH's focus,
-/// to its page (`page`, in `window`): the view keeps the focus and reports
-/// its blur once the keyboard leaves the page ([`focus_moved`]), as a
-/// component's view does.
-pub(crate) fn hand_to_page(surface: &Surface, view: &NshView, window: &NSWindow, page: &NSView) {
-    FOCUSED.set(Some(Focused {
-        surface: surface.key(),
-        id: view.id(),
-        view: Retained::from(view.ns()),
-        handed: true,
-    }));
+/// to its page (`page`, in `window`): the view keeps `focus:` as it resigns,
+/// and the page reports the blur once it resigns ([`page_focus`]).
+pub(crate) fn hand_to_page(view: &NshView, window: &NSWindow, page: &NSView) {
     let was = HANDING_IN.replace(Some(view.id()));
     crate::popup::make_first_responder(window, Some(page));
     HANDING_IN.set(was);
 }
 
 /// Whether `view` holds NSH's keyboard focus through its component's own
-/// views.
-pub(crate) fn holds_focus(view: &NshView) -> bool {
+/// views, or is a web view whose page has it.
+pub(crate) fn holds_focus(surface: &Surface, view: &NshView) -> bool {
     FOCUSED.with_borrow(|f| {
         f.as_ref()
             .is_some_and(|f| f.handed && *f.view == *view.ns())
-    })
+    }) || view
+        .key_window()
+        .is_some_and(|window| focused_web(surface, &window) == Some(view.id()))
 }
 
 /// The first responder of `window` (or of the overlay panel that has its
@@ -3038,7 +3124,7 @@ impl WebHost {
             // SAFETY: WebKit's documented API, sent dynamically; a
             // WKWebView is an NSView.
             unsafe {
-                let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView")?, alloc];
+                let alloc: Allocated<AnyObject> = msg_send![web_view_class()?, alloc];
                 let web: Retained<AnyObject> = msg_send![
                     alloc,
                     initWithFrame: NSRect::ZERO,

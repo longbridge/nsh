@@ -181,42 +181,41 @@ impl Selections {
             return;
         }
         self.primary = self.primary.min(self.all.len() - 1);
-        let mut indexed: Vec<(usize, Selection)> = self.all.drain(..).enumerate().collect();
-        crate::sort::sort_by_key(&mut indexed, |(_, s)| (s.start(), s.end()));
-        let mut merged: Vec<Selection> = Vec::with_capacity(indexed.len());
-        let mut primary_at = 0;
-        for (index, selection) in indexed {
-            let is_primary = index == self.primary;
-            if let Some(last) = merged.last_mut() {
-                // Touching selections stay apart (a caret right after a
-                // selection too); equal ones and overlapping ones merge.
-                let overlaps = selection.start() < last.end() || selection.range() == last.range();
-                if overlaps {
-                    let start = last.start().min(selection.start());
-                    let end = last.end().max(selection.end());
-                    let reversed = if is_primary {
-                        selection.is_reversed()
-                    } else {
-                        last.is_reversed()
-                    };
-                    *last = if reversed {
-                        Selection::new(end, start)
-                    } else {
-                        Selection::new(start, end)
-                    };
-                    if is_primary {
-                        primary_at = merged.len() - 1;
-                    }
-                    continue;
-                }
-            }
-            if is_primary {
-                primary_at = merged.len();
-            }
-            merged.push(selection);
+        // Nearly always all are in order and apart: nothing to do.
+        let apart = |w: &[Selection]| w[1].start() >= w[0].end() && w[0].range() != w[1].range();
+        let Some(ordered) = self.all.windows(2).position(|w| !apart(w)) else {
+            return;
+        };
+        let key = |s: &Selection| (s.start(), s.end());
+        if !self.all[ordered..].is_sorted_by_key(key) {
+            let primary = self.all[self.primary];
+            crate::sort::sort_by_key(&mut self.all, key);
+            // Before those equal to it, which merge into it below.
+            self.primary = self.all.partition_point(|s| key(s) < key(&primary));
+            self.all[self.primary] = primary;
         }
-        self.all = merged;
-        self.primary = primary_at;
+        let (mut index, mut kept, primary) = (0, 0, self.primary);
+        self.all.dedup_by(|s, last| {
+            index += 1;
+            // Touching selections stay apart (a caret right after a
+            // selection too); equal ones and overlapping ones merge.
+            let merges = s.start() < last.end() || s.range() == last.range();
+            if merges {
+                let (start, end) = (last.start(), last.end().max(s.end()));
+                let reversed = if index == primary { s } else { &mut *last }.is_reversed();
+                *last = if reversed {
+                    Selection::new(end, start)
+                } else {
+                    Selection::new(start, end)
+                };
+            } else {
+                kept += 1;
+            }
+            if index == primary {
+                self.primary = kept;
+            }
+            merges
+        });
     }
 }
 

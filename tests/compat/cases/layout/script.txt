@@ -54,6 +54,8 @@ frame id:ratio-stretch-a 0 0 300 100
 frame id:ratio-grow-a 0 0 300 100
 frame id:ratio-shrink-a 0 0 300 75
 frame id:ratio-fill-a 0 0 80 40
+frame id:ratio-max-a 0 0 200 50
+frame id:ratio-max-b 0 50 50 20
 frame id:absolute-tl 20 10 50 20
 frame id:absolute-br 240 75 50 20
 frame id:absolute-fill 10 0 260 100

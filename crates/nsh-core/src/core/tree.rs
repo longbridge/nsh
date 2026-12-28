@@ -321,6 +321,7 @@ impl<M: TextEngine> Core<M> {
         // Swap the slot in place in both logical and layout child vectors.
         self.cull_epoch += 1;
         self.invalidate_column(parent);
+        self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
         self.nodes[new_key as usize].parent = parent;
         // The placeholder's key is freed below: what the parent settled of
@@ -466,6 +467,7 @@ impl<M: TextEngine> Core<M> {
         {
             before = Some(bar);
         }
+        self.selected_texts_changed(parent);
         let Some(depth) = self
             .depth_outside(child, parent)
             .filter(|_| child != self.root)
@@ -518,6 +520,7 @@ impl<M: TextEngine> Core<M> {
                 .root
                 .as_ref()
                 .is_some_and(|r| r.held);
+        self.list_motion.taken_from = None;
         if old_parent != NO_KEY {
             self.unlink_inner(
                 child,
@@ -821,6 +824,9 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
         self.note_departure(key);
+        if !self.lists.is_empty() {
+            self.note_taken_out(key);
+        }
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -846,6 +852,7 @@ impl<M: TextEngine> Core<M> {
             self.restoring_modal_focus = true;
         }
         let parent = self.nodes[key as usize].parent;
+        self.selected_texts_changed(parent);
         let kind = self.nodes[key as usize].kind;
         let ranked = self.nodes[key as usize].stack_rank() != (0, false);
         let defer = !in_reorder_batch && can_defer && {
@@ -1019,6 +1026,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.detached_children = false;
+        self.forget_child_order(parent);
+        let node = &mut self.nodes[parent as usize];
         let layout = node.layout;
         let mut children = std::mem::take(&mut node.children);
         let mut kept = 0u32;
@@ -1209,6 +1218,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
+        self.forget_child_order(key);
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.font_sized_readers -= usize::from(node.rare().canvas_font_size.is_some());

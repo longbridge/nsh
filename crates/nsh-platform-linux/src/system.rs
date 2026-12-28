@@ -1167,14 +1167,16 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         Command::Desktop(command) => crate::chrome::command(surface, command),
         Command::SetClipboard(text) => {
             if let Some(display) = gdk::Display::default() {
-                display.clipboard().set_text(text);
+                display.clipboard().set_text(&crate::text::sanitize_nul(text));
             }
         }
         Command::SetClipboardItem(item) => match &item.html {
             Some(html) => set_clipboard_html(&item.text, html),
             None => {
                 if let Some(display) = gdk::Display::default() {
-                    display.clipboard().set_text(&item.text);
+                    display
+                        .clipboard()
+                        .set_text(&crate::text::sanitize_nul(&item.text));
                 }
             }
         },
@@ -1481,8 +1483,9 @@ fn dialog_card(sheet: bool) -> gtk::Box {
 
 /// A dialog's title or message.
 fn dialog_label(text: &str, class: &str, sheet: bool) -> gtk::Label {
+    let text = crate::text::sanitize_nul(text);
     let label = gtk::Label::builder()
-        .label(text)
+        .label(text.as_ref())
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         // Wrapped labels ask for their whole text's width otherwise; the
@@ -1565,8 +1568,9 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let order: Rc<RefCell<Vec<gtk::Button>>> = Rc::default();
     let make_button = |index: usize| {
         let b = &buttons[index];
+        let text = crate::text::sanitize_nul(&b.text);
         let button = gtk::Button::builder()
-            .label(&b.text)
+            .label(text.as_ref())
             .css_classes(["nsh-dialog-button"])
             .build();
         match b.style {
@@ -1869,9 +1873,10 @@ pub(crate) fn set_clipboard_html(text: &str, html: &str) {
     let Some(display) = gdk::Display::default() else {
         return;
     };
+    let text = crate::text::sanitize_nul(text);
     let providers = [
         gdk::ContentProvider::for_bytes("text/html", &glib::Bytes::from(html.as_bytes())),
-        gdk::ContentProvider::for_value(&glib::Value::from(text)),
+        gdk::ContentProvider::for_value(&glib::Value::from(text.as_ref())),
     ];
     let provider = gdk::ContentProvider::new_union(&providers);
     if let Err(err) = display.clipboard().set_content(Some(&provider)) {

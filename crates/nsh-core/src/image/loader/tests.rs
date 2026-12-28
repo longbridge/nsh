@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use super::*;
@@ -1498,6 +1498,60 @@ fn same_size_file_replacement_with_newer_mtime_reloads_and_updates_key_of() {
     assert_ne!(key1, key2);
     assert!(images.memory().contains(&key2));
     assert!(!images.memory().contains(&key1));
+}
+
+#[test]
+fn a_file_put_in_place_with_the_same_length_and_modification_time_reloads() {
+    let dir = TempDir::new("reload-same-stamp");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("swatch.png");
+    let next_path = dir.0.join("next.png");
+    let red = crate::image::rgba_png(1, 1, &[255, 0, 0, 255]);
+    let blue = crate::image::rgba_png(1, 1, &[0, 0, 255, 255]);
+    let green = crate::image::rgba_png(1, 1, &[0, 255, 0, 255]);
+    assert_eq!(red.len(), blue.len());
+    assert_eq!(red.len(), green.len());
+    let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let loader = own_loader();
+    let read = || {
+        let (tx, rx) = mpsc::channel();
+        loader
+            .read(
+                Location::File(path.clone()),
+                &Context::default(),
+                Priority::Visible,
+                None,
+                Box::new(move |r| tx.send(r.map(|b| b.to_vec())).unwrap()),
+            )
+            .detach();
+        next(&rx).unwrap()
+    };
+    // The system's clock for a file's change time ticks every few
+    // milliseconds.
+    let tick = || std::thread::sleep(Duration::from_millis(50));
+
+    write_file_at(&path, &red, modified);
+    write_file_at(&next_path, &blue, modified);
+    assert_eq!(read(), red);
+    let stamp = loader.file_key(&path).unwrap();
+    assert_eq!(stamped_file_path(&stamp), Some(path.as_path()));
+
+    // Reading a file changes nothing about it.
+    tick();
+    assert_eq!(read(), red);
+    assert_eq!(loader.file_key(&path).unwrap(), stamp);
+
+    // Another file renamed over it.
+    std::fs::rename(&next_path, &path).unwrap();
+    assert_eq!(read(), blue);
+    assert_ne!(loader.file_key(&path).unwrap(), stamp);
+    assert_eq!(lock(&loader.encoded).entries.len(), 1);
+
+    // Written again in place, its modification time set back.
+    tick();
+    write_file_at(&path, &green, modified);
+    assert_eq!(read(), green);
+    assert_eq!(lock(&loader.encoded).entries.len(), 1);
 }
 
 #[test]

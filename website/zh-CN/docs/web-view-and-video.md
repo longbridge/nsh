@@ -16,7 +16,9 @@ Web 视图和视频播放器把平台自己的网页引擎和媒体播放器作�
 
 它们背后的框架（WebKit、AVFoundation）在应用第一次用到时才加载，所以从不显示网页或视频的应用不会在启动时为它们付出代价。
 
-页面播放的视频在每个平台上都在 Web 视图里播放，iPhone 也一样——否则 WebKit 会把第一帧交给系统的全屏播放器（页面上的 `playsinline` 拦不住）。页面自己的控件要求全屏时，仍能占满整个屏幕：在 Apple 的 Web 视图和 Android 上，`element.requestFullscreen()` 会像在浏览器里一样接管屏幕。在 Android 上，页面占着屏幕时系统栏会隐藏，按返回键会退出全屏，和页面自己的退出按钮一样。
+页面播放的视频在每个平台上都在 Web 视图里播放，iPhone 也一样——否则 WebKit 会把第一帧交给系统的全屏播放器（页面上的 `playsinline` 拦不住）。页面自己的控件要求全屏时，仍能占满整个屏幕：在 Apple 的 Web 视图和 Android 上，`element.requestFullscreen()` 会像在浏览器里一样接管屏幕。在 Android 上，页面占着屏幕时系统栏会隐藏，按返回键会退出全屏，和页面自己的退出按钮一样。在 Web 上，只要浏览器允许页面全屏，页面就能占满屏幕（iPhone 上的 Safari 不允许）；应用打开对话框或提示框时，页面会退出全屏。
+
+在 Web 上，页面自己的“复制”按钮可以使用：用户在页面里点击后，`navigator.clipboard.writeText()` 会写入剪贴板，前提是页面处于安全上下文（HTTPS）。NSH 没有给页面读取剪贴板的权限。如果应用自己运行在 `iframe` 里，它只能把外层页面给它的权限交给网页：需要在那个 `iframe` 上写 `allow="fullscreen; clipboard-write"`。
 
 在 [macOS](./macos.md) 上，Web 视图没有自己的滚动视图：`scrollable={false}` 时，鼠标滚轮和触控板滚动的是它外面的应用滚动视图，
 而不是页面；页面仍可用键盘和它自己的脚本滚动。
@@ -81,7 +83,7 @@ pub fn App() -> impl IntoElement {
 | `html` | `string` | | 内联 HTML，代替 `src` 显示。 |
 | `baseUrl` | `string` | | `html` 中相对 URL 的解析基准。它需要与该地址的页面相同的授权（`webview.hosts`，或网页视图[提供的 scheme](#应用自带的页面)）；未授权时 HTML 不带基准 URL 加载，`onError` 报告 `ERR_ACCESS_DENIED`。 |
 | `allowOrigin` | `string` | | 除 `webview.hosts` 之外，这个网页视图还可以显示和导航到的一个源，用于应用运行时才知道的源（例如用户填写的服务器）：`scheme://host[:port]`，`http` 或 `https`，精确匹配（相同的 scheme、主机和端口，不包括子域名）。需要在 [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview) 中声明 `"runtimeOrigin": true`；其他值会被拒绝并给出提示。与 `src` 在同一次渲染中设置时，对这个 `src` 生效；之后再改，从下一次导航开始生效。其他网页视图和页面打开的窗口都没有它。 |
-| `allowNavigation` | `string[]` | | 收窄这个网页视图可以显示和导航到的主机，写法与 `webview.hosts` 相同（`*`、`*.example.com` 或主机名）。不在其中的页面在发出请求前就被拒绝（[在 Windows 上](./sandbox-and-capabilities.md#webview)它的 `GET` 仍可能发出），并通过 `onError` 报告，`code` 为 `ERR_ACCESS_DENIED`，带上 `url`。Android 上，已授权的网站用 307、308 转发表单的 `POST` 时，请求发出后才拒绝，网页视图变为空白。它不会放宽应用的授权；空列表拒绝所有网页；无法解析的模式会被拒绝并给出提示。其他 scheme（`about:blank`、应用自己的文件和 URL scheme）仍按应用自己的规则。 |
+| `allowNavigation` | `string[]` | | 收窄这个网页视图可以显示和导航到的主机，写法与 `webview.hosts` 相同（`*`、`*.example.com` 或主机名）。不在其中的页面在发出请求前就被拒绝（[在 Windows 上](./sandbox-and-capabilities.md#webview)它的 `GET` 仍可能发出），并通过 `onError` 报告，`code` 为 `ERR_ACCESS_DENIED`，带上 `url`。Android 上，已授权的网站用 307、308 转发表单的 `POST` 时，请求发出后才拒绝，网页视图变为空白。它不会放宽应用的授权；空列表拒绝所有网页；无法解析的模式会被拒绝并给出提示。其他 scheme（`about:blank`、应用自己的文件和 URL scheme）仍按应用自己的规则。在 Web 上不起作用。 |
 | `injectedJavaScript` | `string` | | 每个页面加载完成后运行。 |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | 在每个页面自己的脚本之前运行。请通过 `window` 与页面共享名称（`window.bridge = {…}`）：在 Android 和 Windows 上，顶层的 `const`、`let`、`class` 只在这段脚本内有效。在 Android 9 之前的系统或旧版 Android System WebView 上，从 URL 加载的页面可能在自己最早的脚本之后才运行它。 |
 | `javaScriptEnabled` | `boolean` | `true` | 页面可以运行脚本。 |
@@ -516,7 +518,7 @@ web_view("https://example.com/preview").incognito(true).flex_1()
 }
 ```
 
-检查覆盖网页视图的 `src` 以及页面发起的每一次顶层导航（链接、重定向、修改 `location`）；它在平台询问能否继续导航时由原生决定。在 Windows 上，此时被拒绝页面的 `GET` 可能已经发出。页面自己的子资源（脚本、图片、iframe）属于网页内容自身的事情，不做检查。`*.example.com` 只匹配子域名；要包括裸域名，还需列出 `example.com`。没有 `"capabilities"` 键的应用可以显示任何页面。[应用提供的 scheme](#应用自带的页面) 的页面不需要列出主机。见[沙箱与能力声明](./sandbox-and-capabilities.md)。
+检查覆盖网页视图的 `src` 以及页面发起的每一次顶层导航（链接、重定向、修改 `location`）；它在平台询问能否继续导航时由原生决定。在 Windows 上，此时被拒绝页面的 `GET` 可能已经发出。页面自己的子资源（脚本、图片、iframe）属于网页内容自身的事情，不做检查。`*.example.com` 只匹配子域名；要包括裸域名，还需列出 `example.com`。没有 `"capabilities"` 键的应用可以显示任何页面。[应用提供的 scheme](#应用自带的页面) 的页面不需要列出主机。在 Web 上，发布的应用由浏览器执行这项检查，与原生平台[有些不同](./sandbox-and-capabilities.md#webview)，例如应用自己的 `html` 里的 iframe 也会检查。见[沙箱与能力声明](./sandbox-and-capabilities.md)。
 
 ### 没有网页引擎时
 
