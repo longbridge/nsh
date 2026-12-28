@@ -83,7 +83,8 @@ fn name_field() -> impl IntoElement {
 | `keyboardType` | `.keyboard_type(KeyboardType::Email)` | `"default" \| "number-pad" \| "decimal-pad" \| "numeric" \| "numbers-and-punctuation" \| "email-address" \| "phone-pad" \| "url"` | `"default"` | 键盘布局（[各取值](../docs/forms-and-keyboard.md#键盘与自动填充)；`numbers-and-punctuation` 在 iOS 上有负号）。 |
 | `returnKeyType` | `.return_key_type(ReturnKeyType::Next)` | `"default" \| "done" \| "go" \| "next" \| "search" \| "send"` | `"default"` | 回车键的标签。 |
 | `autoCapitalize` | `.auto_capitalize(AutoCapitalize::None)` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | 自动大写。 |
-| `autoCorrect` | `.auto_correct(..)` | `boolean` | `true` | 系统的自动更正：拼写，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。 |
+| `autoCorrect` | `.auto_correct(..)` | `boolean` | `true` | 系统的自动更正，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。拼写由 `spellCheck` 控制。 |
+| `spellCheck` | `.spell_check(..)` | `boolean` | 平台默认 | 是否用下划线标出拼写错误的单词，并提供系统建议。未设置时，Android、Windows、Web 和 macOS 多行输入框跟随 `autoCorrect`。iOS 由系统决定，`autoCorrect` 关闭时不绘制下划线。macOS 单行输入框保留 AppKit 自身状态。Linux 忽略该项，不绘制下划线。密码和 Windows 只读字段从不检查。Android 和 Windows 上的键盘行为见[键盘与自动填充](../docs/forms-and-keyboard.md#键盘与自动填充)。 |
 | `autoComplete` | `.auto_fill(AutoFill::OneTimeCode)` | `AutoComplete \| TextContentType` | | 输入框内容的类型，用于 iOS、Android 和 Web 上的自动填充：`"username"`、`"current-password"`、`"new-password"`、`"one-time-code"`、`"email"`、`"tel"`、`"postal-code"`、`"cc-number"`、`"off"` 等。 |
 | `pasteBehavior` | `.paste_behavior(PasteBehavior::Report)` | `"insert" \| "report"` | `"insert"` | 粘贴做什么：`"insert"` 插入粘贴的文本，`"report"` 不插入任何内容，由应用处理 `onPaste` 报告的内容。图片和文件从不插入。 |
 | `pasteMaxSize` | `.paste_max_size(20 << 20)` | `number` | 读取所有文件 | 读取的粘贴文件的最大字节数。更大的文件只带名称、类型和大小，在 `onPaste` 的 `tooLarge` 中到达；iOS、Android 和 Web 在复制字节前先检查大小（[表单与键盘](../docs/forms-and-keyboard.md#粘贴图片和文件)）。 |

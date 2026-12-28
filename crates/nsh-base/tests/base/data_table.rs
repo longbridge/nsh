@@ -11,7 +11,8 @@ use std::{
 use nsh_base::{
     DataTableApi, DataTableCell, DataTableCellPosition, DataTableCellRange, DataTableColumn,
     DataTableColumnGroup, DataTableColumnMove, DataTableRows, DataTableSelection, DataTableSort,
-    DataTableSortDirection, data_table, resize_handle,
+    DataTableSortDirection, ScrollbarLook, ScrollbarTheme, data_table, dialog, popover,
+    resize_handle,
 };
 use nsh_core::{
     Command, Cursor, MountItem, NodeId, Size,
@@ -3214,6 +3215,142 @@ fn has_move_indicator(app: &Headless) -> bool {
         .any(|n| (n.bounds.size.width.0 - 2.0).abs() < 0.01 && n.bounds.size.height.0 >= 20.0)
 }
 
+/// Four of the twelve scrolling columns fit between the two fixed ones.
+#[component]
+fn WideColumnDrag() -> impl IntoElement {
+    use nsh_base::data_table::ColumnFixed;
+
+    let rename = signal(false);
+    on_key("f8", move |_| rename.set(true));
+    let offset = signal(Points::ZERO);
+    let moves = signal(0);
+    let last = signal(String::new());
+    view()
+        .child(
+            data_table()
+                .h(px(140.0))
+                .row_header(false)
+                .row_count(Some(2))
+                .columns(move || {
+                    let mut columns: Vec<_> = (0..14)
+                        .map(|i| {
+                            let mut c = column(&format!("c{i}"));
+                            c.width = Some(px(100.0));
+                            c
+                        })
+                        .collect();
+                    columns[0].fixed = ColumnFixed::Left;
+                    columns[13].fixed = ColumnFixed::Right;
+                    if rename.get() {
+                        columns[0].title = Some("Left".into());
+                    }
+                    columns
+                })
+                .on_scroll(move |event: &nsh_base::DataTableEvent| {
+                    if let nsh_base::DataTableEvent::Scroll(at, ..) = event {
+                        offset.set(at.x);
+                    }
+                })
+                .on_column_move(move |e: &DataTableColumnMove| {
+                    moves.update(|n| *n += 1);
+                    last.set(format!("{} {}->{}", e.key, e.from, e.to));
+                }),
+        )
+        .child(text(move || format!("Offset {}", offset.get().0)))
+        .child(text(move || format!("Moves {}", moves.get())))
+        .child(text(move || last.get()))
+}
+
+fn start_wide_column_drag() -> Headless {
+    let mut app = desktop(EngineConfig {
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<WideColumnDrag>())
+    });
+    app.pause_clock().unwrap();
+    app
+}
+
+fn hold_title(app: &mut Headless, title: &str, x: f32) {
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("text:{title}"),
+                position: Some(point(px(20.0), px(10.0))),
+            },
+            TouchAction::Move {
+                position: point(px(x), px(10.0)),
+            },
+        ],
+    )])
+    .unwrap();
+}
+
+#[test]
+fn a_held_title_scrolls_to_both_ends_and_drops_once() {
+    use std::time::Duration;
+
+    let mut app = start_wide_column_drag();
+    hold_title(&mut app, "c0", 496.0);
+    app.run_for(Duration::from_millis(160)).unwrap();
+    assert!(app.shows("Offset 0"), "a fixed column never scrolls");
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+
+    // Four points inside the scrolling area's right edge. No further
+    // moves: the original title scrolls well outside the column window.
+    hold_title(&mut app, "c1", 396.0);
+    app.run_for(Duration::from_secs(2)).unwrap();
+    assert!(app.shows("Offset 800"));
+    assert!(app.shows("Moves 0"));
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+    assert!(app.shows("Moves 1"));
+    assert!(app.shows("c1 1->12"));
+    assert!(!has_move_indicator(&app));
+
+    // The same title is now against the right fixed column.
+    hold_title(&mut app, "c1", -296.0);
+    app.run_for(Duration::from_secs(2)).unwrap();
+    assert!(app.shows("Offset 0"));
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+    assert!(app.shows("Moves 2"));
+    assert!(app.shows("c1 12->1"));
+}
+
+#[test]
+fn cancelling_a_title_drag_or_changing_columns_stops_edge_scrolling() {
+    use std::time::Duration;
+
+    for rename in [false, true] {
+        let mut app = start_wide_column_drag();
+        hold_title(&mut app, "c1", 396.0);
+        app.run_for(Duration::from_millis(160)).unwrap();
+        if rename {
+            app.press_key("f8").unwrap();
+            app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+                .unwrap();
+        } else {
+            app.touch(&[TouchPointer::new(1, vec![TouchAction::Cancel])])
+                .unwrap();
+        }
+        let offset = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|s| s.starts_with("Offset "))
+            .unwrap()
+            .to_owned();
+        assert_ne!(offset, "Offset 0");
+        assert_ne!(offset, "Offset 800");
+        app.run_for(Duration::from_secs(1)).unwrap();
+        assert!(app.shows(&offset));
+        assert!(app.shows("Moves 0"));
+        assert!(!has_move_indicator(&app));
+    }
+}
+
 #[test]
 fn hiding_columns_during_column_drag_cancels_drag_without_panicking() {
     let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
@@ -3925,4 +4062,292 @@ fn a_load_that_fails_is_not_repeated() {
         "{:?}",
         app.screen().texts()
     );
+}
+
+/// A table whose `selection` the app gives before its rows have loaded.
+#[component]
+fn SelectionBeforeRows() -> impl IntoElement {
+    let len = signal(0_usize);
+    let table = component_ref::<nsh_base::DataTable>();
+    let shown = signal(String::new());
+    let mut selection = DataTableSelection::default();
+    selection.row = Some(1);
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .row_selectable(true)
+                .columns(vec![column("symbol")])
+                .data(move || {
+                    let symbols = ["AAPL", "MSFT"].into_iter().take(len.get());
+                    DataTableRows::new(len.get()).texts("symbol", symbols)
+                })
+                .selection(Some(selection))
+                .component_ref(&table),
+        )
+        .child(view().on_press(move || len.set(2)).child(text("Load")))
+        .child(view().on_press(move || len.set(0)).child(text("Clear")))
+        .child(
+            view()
+                .on_press(move || {
+                    if let Some(api) = table.api::<DataTableApi>() {
+                        shown.set(format!("{:?}", api.selection().and_then(|s| s.row)));
+                    }
+                })
+                .child(text("Ask")),
+        )
+        .child(text(move || format!("Selected {}", shown.get())))
+}
+
+#[test]
+fn a_selection_given_before_the_rows_applies_once_they_load() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        SelectionBeforeRows,
+    >()));
+    app.press("Load").unwrap();
+    app.wait_for("MSFT").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+    // It comes back with the rows, selected again by a press or not.
+    app.press("text:MSFT").unwrap();
+    app.press("Clear").unwrap();
+    app.press("Load").unwrap();
+    app.wait_for("MSFT").unwrap();
+    app.press("Clear").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+    app.press("Load").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+    // The user's own selection is not replaced by it on the next load.
+    app.press("text:AAPL").unwrap();
+    app.press("Clear").unwrap();
+    app.press("Load").unwrap();
+    app.wait_for("MSFT").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+}
+
+/// A table whose `selection` names a column its first columns lack.
+#[component]
+fn SelectionBeforeColumns() -> impl IntoElement {
+    let columns = signal(vec![column("loading")]);
+    let table = component_ref::<nsh_base::DataTable>();
+    let shown = signal(String::new());
+    let mut selection = DataTableSelection::default();
+    selection.column = Some(1);
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .column_selectable(true)
+                .columns(columns)
+                .data(DataTableRows::new(1).texts("symbol", ["AAPL"]))
+                .selection(Some(selection))
+                .component_ref(&table),
+        )
+        .child(
+            view()
+                .on_press(move || columns.set(vec![column("symbol"), column("last")]))
+                .child(text("Load")),
+        )
+        .child(
+            view()
+                .on_press(move || columns.set(Vec::new()))
+                .child(text("Clear")),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    if let Some(api) = table.api::<DataTableApi>() {
+                        shown.set(format!("{:?}", api.selection().and_then(|s| s.column)));
+                    }
+                })
+                .child(text("Ask")),
+        )
+        .child(text(move || format!("Selected {}", shown.get())))
+}
+
+#[test]
+fn a_selection_given_before_its_column_applies_once_it_is_there() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        SelectionBeforeColumns,
+    >()));
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+    app.press("Load").unwrap();
+    app.wait_for("AAPL").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+    // And again after the columns were taken away.
+    app.press("Clear").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected None").unwrap();
+    app.press("Load").unwrap();
+    app.press("Ask").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+}
+
+/// What stands beside the button in each cell of [`CellNeighbors`].
+const NEIGHBORS: [&str; 5] = ["not-set", "none", "auto", "box-none", "scroll"];
+
+/// A scroll view whose bar has a look of its own, which the core draws in
+/// views that set `pointerEvents` themselves.
+fn styled_scroll() -> impl IntoElement {
+    let mut look = ScrollbarLook::default();
+    look.thumb_class = Some("bg-gray-500".into());
+    let mut theme = ScrollbarTheme::default();
+    theme.vertical = Some(look);
+    scroll()
+        .size(px(24.0))
+        .scrollbar(theme)
+        .child(view().size(px(24.0)))
+}
+
+/// A view beside a button that does not overlap it, as `neighbor` says.
+fn neighbor(neighbor: &str) -> AnyElement {
+    let beside = view().size(px(24.0));
+    match neighbor {
+        "none" => beside.pointer_events(PointerEvents::None).into_element(),
+        "auto" => beside.pointer_events(PointerEvents::Auto).into_element(),
+        "box-none" => beside.pointer_events(PointerEvents::BoxNone).into_element(),
+        "scroll" => styled_scroll().into_element(),
+        _ => beside.into_element(),
+    }
+}
+
+/// A table of one row with a column for each of [`NEIGHBORS`]: its cell has
+/// a button and that neighbor beside it.
+#[component]
+fn CellNeighbors() -> impl IntoElement {
+    let heard = signal(String::from("nothing"));
+    let entered = signal(String::from("nothing"));
+    let columns: Vec<_> = NEIGHBORS
+        .iter()
+        .map(|key| {
+            let mut c = column(key);
+            c.width = Some(px(110.0));
+            c
+        })
+        .collect();
+    view()
+        .child(
+            data_table()
+                .h(px(160.0))
+                .columns(columns)
+                .data(DataTableRows::new(1).texts("not-set", ["1"]))
+                .render_cell(move |cell: &DataTableCell| {
+                    let key = NEIGHBORS[cell.column as usize];
+                    view()
+                        .flex_row()
+                        .on_mouse_enter(move |_: &MouseEvent| entered.set(key.to_owned()))
+                        .on_mouse_leave(move |_: &MouseEvent| entered.set("nothing".into()))
+                        .child(
+                            view()
+                                .test_id(&format!("button-{key}"))
+                                .size(px(24.0))
+                                .on_press(move || heard.set(format!("button {key}"))),
+                        )
+                        .child(neighbor(key))
+                })
+                .on_row_press(move |_: &nsh_base::DataTablePress| heard.set("row".into())),
+        )
+        .child(view().test_id("out").h(px(20.0)))
+        .child(text(move || format!("Pressed {}", heard.get())))
+        .child(text(move || format!("Entered {}", entered.get())))
+}
+
+/// #8598: a view that sets `pointerEvents` in a cell left the rest of the
+/// cell without the presses and hovers the hit layer passes on.
+#[test]
+fn a_cells_button_takes_its_press_whatever_pointer_events_the_view_beside_it_sets() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<CellNeighbors>(),
+    ));
+    let mut heard = Vec::new();
+    for key in NEIGHBORS {
+        app.press(&format!("id:button-{key}")).unwrap();
+        app.settle();
+        heard.push((
+            key,
+            app.screen().count(&format!("Pressed button {key}")) == Ok(1),
+        ));
+    }
+    assert!(heard.iter().all(|(_, pressed)| *pressed), "{heard:?}");
+}
+
+#[test]
+fn a_cells_views_hear_the_mouse_whatever_pointer_events_a_view_in_it_sets() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<CellNeighbors>(),
+    ));
+    let mut heard = Vec::new();
+    for key in NEIGHBORS {
+        app.hover(&format!("id:button-{key}")).unwrap();
+        app.settle();
+        heard.push((key, app.screen().count(&format!("Entered {key}")) == Ok(1)));
+        app.hover("id:out").unwrap();
+        app.settle();
+        assert_eq!(app.screen().count("Entered nothing"), Ok(1), "left {key}");
+    }
+    assert!(heard.iter().all(|(_, entered)| *entered), "{heard:?}");
+}
+
+/// A table whose cell opens a popover, or a dialog, with a button beside a
+/// scroll view with a bar of its own look.
+fn cell_popup(in_dialog: bool) -> impl IntoElement {
+    let heard = signal("nothing");
+    view()
+        .child(
+            data_table()
+                .h(px(160.0))
+                .columns(vec![column("a")])
+                .data(DataTableRows::new(1).texts("a", ["1"]))
+                .render_cell(move |_: &DataTableCell| {
+                    let content = view()
+                        .flex_row()
+                        .child(
+                            view()
+                                .test_id("inside")
+                                .size(px(24.0))
+                                .on_press(move || heard.set("inside")),
+                        )
+                        .child(styled_scroll());
+                    if in_dialog {
+                        dialog().label("Details").child(content).into_element()
+                    } else {
+                        popover()
+                            .default_open(true)
+                            .trigger(view().size(px(20.0)))
+                            .child(content)
+                            .into_element()
+                    }
+                }),
+        )
+        .child(text(move || format!("Pressed {}", heard.get())))
+}
+
+#[component]
+fn CellPopover() -> impl IntoElement {
+    cell_popup(false)
+}
+
+#[component]
+fn CellDialog() -> impl IntoElement {
+    cell_popup(true)
+}
+
+/// #8598: what a cell opens shows over the table, not under its hit layer,
+/// so its views take the pointer themselves.
+#[test]
+fn a_popup_a_cell_opens_takes_presses_beside_a_view_with_pointer_events_of_its_own() {
+    for config in [
+        EngineConfig::new(nsh_testing::windowed_root::<CellPopover>()),
+        EngineConfig::new(nsh_testing::windowed_root::<CellDialog>()),
+    ] {
+        let mut app = desktop(config);
+        app.wait_for("id:inside").unwrap();
+        app.press("id:inside").unwrap();
+        app.wait_for("Pressed inside").unwrap();
+    }
 }

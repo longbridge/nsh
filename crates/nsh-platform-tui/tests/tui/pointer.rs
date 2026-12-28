@@ -3,7 +3,7 @@
 use nsh_platform_tui::{Bundle, Handled, MouseKind};
 use ratatui_core::{backend::TestBackend, style::Color, terminal::Terminal};
 
-use super::app::{draw_until, mouse, reversed, surface};
+use super::app::{draw_until, draw_until_true, mouse, reversed, surface};
 
 #[test]
 fn hover_styles_and_events_follow_the_pointer_and_clear_outside_the_surface() {
@@ -45,6 +45,44 @@ fn hover_styles_and_events_follow_the_pointer_and_clear_outside_the_surface() {
     view.handle(mouse(MouseKind::Move, 41, 0));
     draw_until(&mut view, &mut terminal, &rx, "outside");
     assert_eq!(terminal.backend().buffer()[(1, 1)].bg, rest, "back at rest");
+}
+
+/// A press gives the view under the pointer a `hover:` style: it shows
+/// without the pointer leaving and coming back, and ends when it leaves.
+#[test]
+fn a_hover_style_a_press_adds_shows_under_the_pointer() {
+    use nsh_platform_tui::MouseButton::Left;
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r##"
+        import { mount, signal, View, Text } from "nsh";
+        const on = signal(true);
+        mount(() => <View>
+            <View onPress={() => on.set(!on())}
+                class={`active:opacity-50 ${on() ? "" : "hover:pl-[32px]"}`}>
+                <Text>{on() ? "yes" : "no"}</Text>
+            </View>
+        </View>);
+    "##,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "yes");
+    let starts_at =
+        |t: &Terminal<TestBackend>, x: u16| t.backend().buffer()[(x, 0)].symbol() == "n";
+    view.handle(mouse(MouseKind::Move, 1, 0));
+    view.handle(mouse(MouseKind::Down(Left), 1, 0));
+    view.handle(mouse(MouseKind::Up(Left), 1, 0));
+    draw_until_true(&mut view, &mut terminal, &rx, "no hover", |t| {
+        starts_at(t, 1)
+    });
+    view.handle(mouse(MouseKind::Move, 1, 6));
+    draw_until_true(&mut view, &mut terminal, &rx, "still hovered", |t| {
+        starts_at(t, 0)
+    });
 }
 
 #[test]

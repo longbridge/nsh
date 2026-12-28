@@ -133,6 +133,13 @@ pub mod parts {
             .provides("extra-photos");
     }
 
+    /// Registers `PhotosPicker`'s native UIKit view on iOS (called from
+    /// `nsh-ios-app`'s `nsh_have_extra_photos` Link Kit gate).
+    #[cfg(all(target_os = "ios", feature = "photos"))]
+    pub fn register_photos_components(components: &nsh_platform_ios::Components) {
+        super::photos::register_components(components);
+    }
+
     #[cfg(feature = "push")]
     pub fn push(registry: &mut Registry) {
         super::push::install(registry);

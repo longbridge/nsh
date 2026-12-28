@@ -205,6 +205,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Behavior | `resizable`, `movable`, `minimizable`, `maximizable`, `closable` | What the user may do with it. The app's requests are not limited by them. |
 | | `focusable` | It takes the keyboard focus. |
 | | `activate` | It activates the app and takes the focus when it opens or shows. On macOS a popup takes the focus without activating the app, as Spotlight does. |
+| | `smoothWheel` | The scroll views in it glide with a mouse wheel's notches, those inside `Tree`, `Editor`, `Select` and other components included (`false`, the default). A `Scroll` or list that sets its own [`smoothWheel`](../docs/scrolling.md#behavior-props) keeps it, and one with `wheelMomentum` scrolls with momentum instead. |
 | Closing | `closeOnPress` | A press of its close button or the close key closes it at once (`true`, the default); `false`: the app hears `closePress` and closes it when it decides ([Closing](#closing)). |
 | | `closeOnEscape`, `closeOnBlur` | Escape, or losing the focus, closes it. |
 | Layering | `level` | `"normal"`, `"floating"` (above normal windows), `"aboveDock"` (above the Dock and the taskbar), `"desktopIcon"` (macOS desktop icon level on every space or the bottom of the z-order on Windows), or `"screenSaver"` (above popup menus on macOS). |

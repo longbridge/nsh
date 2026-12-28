@@ -364,6 +364,7 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
             limits: nsh_engine::Limits::standalone(),
             handoff: nsh_platform_apple::handoff::declared(),
             host: options.host,
+            own_app: true,
             ..SurfaceOptions::default()
         },
     );

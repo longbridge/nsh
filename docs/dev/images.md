@@ -59,7 +59,7 @@
 - **Loading and memory** (`nsh_core::image`, the design in `image-loading-design.md`; Linux, Windows, macOS, the terminal and
   GPUI: iOS and Android keep their own loaders, above). One loader per process (`image::loader`) reads every view's, canvas's, `getSize` / `prefetch`'s and `element::svg`'s bytes: a
   `Location` (`http(s)`, a file, `asset:/` by the surface's `AssetBase` — the dev server, a directory, or
-  `Directories` looked in in order — or the engine's `Assets` reader, bytes in memory) named by one source key (`Location::key`; a file outside `AssetBase` stamps its cache key with its size and modification time, and its cache entries stay bound to that key until a dedicated `nsh-image-stat` check thread — separate from the download slots — finds a new size or mtime, retires the old L3/L4 entries, and swaps in the reloaded picture. Nothing watches files: a file is looked at when a view mounts or loads its picture. A picture whose bytes are in L3 but not decoded at the size asked for goes through that thread too, not a download slot. Already-mounted views keep their picture until mounted or reloaded again, one-shot loads — canvas bitmaps, menu/tray/notification icons, and placeholders — and uncached macOS filtered variants answer with the cached file while scheduling a passive metadata check so a change made just before the load is picked up on the next load, iOS and Android keep their own native loaders and do not get this check, and an in-place rewrite with the exact same byte size and modification time is not detected); one read per key in flight, later requests waiting on it; reads
+  `Directories` looked in in order — or the engine's `Assets` reader, bytes in memory) named by one source key (`Location::key`; a file outside `AssetBase` stamps its cache key with its size, modification time and change time (`st_ctime`, NTFS's `ChangeTime`: a file put in its place with the same size and modification time counts as another), and its cache entries stay bound to that key until a dedicated `nsh-image-stat` check thread — separate from the download slots — finds a new size or time, retires the old L3/L4 entries, and swaps in the reloaded picture. Nothing watches files: a file is looked at when a view mounts or loads its picture. A picture whose bytes are in L3 but not decoded at the size asked for goes through that thread too, not a download slot. Already-mounted views keep their picture until mounted or reloaded again, one-shot loads — canvas bitmaps, menu/tray/notification icons, and placeholders — and uncached macOS filtered variants answer with the cached file while scheduling a passive metadata check so a change made just before the load is picked up on the next load, and iOS and Android keep their own native loaders and do not get this check); one read per key in flight, later requests waiting on it; reads
   and downloads on their own threads apart from decodes, both highest `Priority` first (`Visible`, `Normal`, `Prefetch`; `Ticket::set_priority` moves
   a waiting one); the download itself is a `Transport` (`Context::transport`, else the process's
   `set_transport`, else ureq with feature `loader`): macOS sets an `NSURLSession` one and builds without ureq (the system's proxies,
@@ -99,18 +99,18 @@
   evicting the entry releases its bitmaps (`on_evict`). macOS (`nsh-platform-macos` `image.rs`): ImageIO thumbnails
   (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks; an upright image
   at its own size draws straight into its surface, with no thumbnail in between) and the bucket's SVG raster; each
-  frame of an 8-bit sRGB / Display P3 image, still or animated (and SVG / transparent RGBA decodes), is backed by a
+  frame of an 8-bit sRGB / Display P3 image, still or animated (and SVG and RGBA pictures), is backed by a
   single non-volatile `'BGRA'` `IOSurface` handed directly to Core Animation (tagged with `kIOSurfaceColorSpace`),
   reserving one page-rounded store instead of two, for at most `MAX_SURFACES` (12,000) frames at once: macOS gives a
   process 16,384 surfaces, and one-page frames would take nearly all of them as they fill the budget; frames past it,
-  HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
+  HDR / >8-bit, non-sRGB/P3 and
   filtered pictures keep `CGImage` backing and reserve two page-rounded stores per frame (decoded pixels plus Core
   Animation's display copy, a conservative estimate, not a process footprint cap); a tint mask shows the same surface;
   secondary consumers (filters, canvas, menu icons) materialize a `CGImage` on demand;
   a blur and the view's color matrix are baked into a variant (an entry of its own in the same budget, keyed by the decoded entry
   and the look) on a GCD queue; a view starts once its decoration sees a size and loads a larger bucket when it
   grows or its window moves to a denser screen;
-  it downloads through `UrlSession` (the shared `NSURLSession`, a task delegate per download handing the
+  it downloads through `UrlSession` (the shared `NSURLSession` or an embedded app's, a task delegate per download handing the
   response and data to the loader thread, which cancels the task when its ticket is dropped, past `TIMEOUT` or past
   `MAX_BYTES`; every redirect checked by `loader::redirect`, at most `MAX_REDIRECTS`). GPUI (`nsh-platform-gpui` `image.rs`): the decoded `RenderImage` and, on the main thread, its picture
   (`PICTURES`, dropped when the entry is evicted, so its textures leave the atlases once no view shows them); the
@@ -235,12 +235,15 @@
   Without it, `rgba` lays out at its pixel width and height in points. The builder sets the source's existing
   size metadata, as `ImageAsset::size` does; the key, pixel data and reported pixel dimensions stay the same.
   Windows, macOS, Linux and GPUI take the pixels in their decoder closures (`from_rgba`: no decode or
-  downsampling). macOS scans the alpha bytes: fully opaque buffers become sRGB `NoneSkipLast` CGImages over a
-  data provider holding the original `ImageData`, with no pixel copy or premultiplication; the provider releases
-  its source when its last image reference goes away (reserving backing storage plus a display copy). Buffers with
-  transparency premultiply directly into an sRGB `'BGRA'` `IOSurface` (reserving a single page-rounded store, falling
-  back to bitmap storage if surface allocation fails).
-  iOS makes its images the same way (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
+  downsampling). macOS writes them into an sRGB `'BGRA'` `IOSurface` on the decoding thread (one page-rounded
+  store), premultiplying unless every alpha is 255. Opaque buffers take that copy too: a `CGImage` over the buffer
+  itself needs none, but Core Animation then converts and copies it on the main thread, in the commit that first
+  shows it (`tests/native/rgba_pages_bench.rs`). Only when no surface can be made does an opaque buffer become an
+  sRGB `NoneSkipLast` CGImage over a data provider holding the original `ImageData`, and one with transparency a
+  premultiplied bitmap.
+  A filter reads a `CGImage`, so pictures with a blur or a color matrix skip the surface: they decode to those two
+  images in a cache of their own (`filter_sources`, the same budget), and only the filtered copy is made.
+  iOS makes those two images always (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
   pixels into its bitmap, premultiplied, with no decode (`Native.pixels`), and keeps that bitmap cached like any
   image's until the buffer's last source goes, so a view shown again finds it. The browser's `<img>` shows files
   only: it gets a PNG made when the source is handed over and not kept. The other backends copy into their own
@@ -364,7 +367,10 @@
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
-  while parsing, before the layer estimate runs. usvg and resvg recurse into nested elements and references, and a
+  while parsing, before the layer estimate runs. The count visits an element at each place it is drawn, so what an
+  element refers to is read from its attributes at the first visits only and then kept (`svg/references.rs`), and the
+  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit.
+  usvg and resvg recurse into nested elements and references, and a
   stack overflow ends the process, so `svg/nesting.rs` first bounds how deep: over 48 levels a document is drawn on a
   thread with a stack for them (GCD workers have 512 KiB), over 32 Ki it is refused. The bound may count too much but
   must never count too little: anything that could be a reference is one. The system font database is scanned only

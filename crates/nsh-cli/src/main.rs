@@ -42,6 +42,7 @@ mod run;
 mod runner_link;
 mod runtime;
 mod rust_app;
+mod rustc_cache;
 mod self_update;
 mod sign;
 mod store;
@@ -673,6 +674,10 @@ enum Command {
         /// newer release cannot move them.
         #[arg(long)]
         base_url: Option<String>,
+        /// The channel this release is for, one of `nsh.json`'s
+        /// `updater.channels`: apps take the manifest only from that channel.
+        #[arg(long)]
+        channel: Option<String>,
         /// The directory the manifest is written to.
         #[arg(short, long, default_value = ".")]
         out: PathBuf,
@@ -1114,6 +1119,15 @@ impl Command {
 
 /// Runs the command line; errors are printed.
 fn main() -> ExitCode {
+    if let Some(cache_dir) = std::env::var_os(rustc_cache::ACTIVE_ENV)
+        && let Some(rustc) = std::env::args_os().nth(1)
+    {
+        return rustc_cache::run(
+            PathBuf::from(cache_dir),
+            rustc,
+            std::env::args_os().skip(2).collect(),
+        );
+    }
     #[cfg(unix)]
     raise_open_file_limit();
     // `--target` naming a platform outside NSH: its executable runs the
@@ -1618,6 +1632,8 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
     }
+    let needs_describe = needs_describe(&app, types, target, &command);
+    let describe_host = describe_host_platform(&app, &command);
     let mut restarted = false;
     loop {
         if ui::stop_requested() {
@@ -1627,18 +1643,24 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         // among what a session watches: what its crates declare is read
         // anew, `ios.linkerArgs` and the `Info.plist` keys with it.
         module_meta::clear_cache();
-        match app.describe() {
-            Ok((sets, splits)) => set_app_sets(sets, splits),
-            // Its build failed and waited for the next change already.
-            Err(e) if e.downcast_ref::<rust_app::Restart>().is_some() => continue,
-            // The code just saved does not describe: wait for the fix.
-            Err(e) if restarted => {
-                app.wait_after(&e)?;
-                continue;
+        rust_app::clear_metadata_cache();
+        if needs_describe {
+            match app.describe_with(describe_host) {
+                Ok((sets, splits)) => set_app_sets(sets, splits),
+                // Its build failed and waited for the next change already.
+                Err(e) if e.downcast_ref::<rust_app::Restart>().is_some() => continue,
+                // The code just saved does not describe: wait for the fix.
+                Err(e) if restarted => {
+                    app.wait_after(&e)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         }
-        if types && let Some(entry) = command.entry_mut() {
+        if types
+            && needs_describe
+            && let Some(entry) = command.entry_mut()
+        {
             init::write_types_for(entry);
         }
         match dispatch(command.clone()) {
@@ -1650,6 +1672,43 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             result => return result,
         }
     }
+}
+
+/// Whether this command needs the describing program's output (`SetDescription`).
+///
+/// Pure Rust apps (`nsh.json` `"root"`) without crate `assets/` directories
+/// mount their root component directly and never read UI set descriptions on
+/// native `nsh run`, `nsh dev`, or `nsh package` — even when `tsconfig.json`
+/// is present for `App.test.tsx`. Only `nsh test`, `nsh check`/`nsh build`
+/// with TypeScript, web targets, or apps with crate `assets/` need `describe`.
+fn needs_describe(
+    app: &rust_app::RustApp,
+    types: bool,
+    target: Option<nsh_core::platform::Os>,
+    command: &Command,
+) -> bool {
+    !app.is_rust_root()
+        || (types && matches!(command, Command::Build { .. } | Command::Check { .. }))
+        || matches!(command, Command::Test { .. })
+        || target == Some(nsh_core::platform::Os::Web)
+        || app.has_crate_assets()
+}
+
+/// The desktop development host platform that can describe the app directly via
+/// `--nsh-describe` for `command`, avoiding a separate `describe` binary build
+/// and link during `nsh run` / `nsh dev`.
+fn describe_host_platform(app: &rust_app::RustApp, command: &Command) -> Option<runtime::Platform> {
+    let target = match command {
+        Command::Run { target, .. }
+        | Command::Dev {
+            target,
+            server_only: false,
+            ..
+        } => *target,
+        _ => return None,
+    };
+    let platform = target.platform();
+    app.can_describe_via_host(platform).then_some(platform)
 }
 
 fn shares_dev_build(command: &Command) -> bool {
@@ -1942,6 +2001,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             previous,
             previous_package,
             base_url,
+            channel,
             out,
         } => updater::manifest(updater::ManifestOptions {
             archives: &archives,
@@ -1953,6 +2013,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             previous: &previous,
             previous_packages: &previous_package,
             base_url: base_url.as_deref(),
+            channel: channel.as_deref(),
             out: &out,
         }),
         Command::Certify {
@@ -2712,6 +2773,89 @@ mod command_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn pure_rust_apps_without_typescript_or_assets_skip_describe() {
+        use std::{fs, path::Path};
+
+        let dir = std::env::temp_dir().join(format!("nsh-skip-describe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let checkout =
+            dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        let core = checkout.join("crates/nsh-core");
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"pure-rust-test\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nnsh-core = {{ path = {:?} }}\n",
+                core.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(dir.join("nsh.json"), r#"{ "rust": ".", "root": "App" }"#).unwrap();
+
+        let entry = dir.join("nsh.json");
+        let app = super::rust_app::of(&entry, false, Some(nsh_core::platform::Os::MacOs))
+            .unwrap()
+            .unwrap();
+        let run_native = Cli::try_parse_from(["nsh", "run"]).unwrap().command;
+        let pkg_native = Cli::try_parse_from(["nsh", "package", "--target", "macos"])
+            .unwrap()
+            .command;
+        let build_cmd = Cli::try_parse_from(["nsh", "build"]).unwrap().command;
+        let check_cmd = Cli::try_parse_from(["nsh", "check"]).unwrap().command;
+        let test_cmd = Cli::try_parse_from(["nsh", "test"]).unwrap().command;
+        let run_web = Cli::try_parse_from(["nsh", "run", "--target", "web"])
+            .unwrap()
+            .command;
+
+        // Native `nsh run` and `nsh package` skip `describe` even when
+        // `tsconfig.json` exists for `App.test.tsx`.
+        for has_ts in [false, true] {
+            assert!(!super::needs_describe(
+                &app,
+                has_ts,
+                Some(nsh_core::platform::Os::MacOs),
+                &run_native
+            ));
+            assert!(!super::needs_describe(
+                &app,
+                has_ts,
+                Some(nsh_core::platform::Os::MacOs),
+                &pkg_native
+            ));
+        }
+        // `nsh build` / `nsh check` with TypeScript, `nsh test`, and web target
+        // still need describe.
+        assert!(!super::needs_describe(&app, false, None, &build_cmd));
+        assert!(super::needs_describe(&app, true, None, &build_cmd));
+        assert!(super::needs_describe(&app, true, None, &check_cmd));
+        assert!(super::needs_describe(
+            &app,
+            false,
+            Some(nsh_core::platform::Os::MacOs),
+            &test_cmd
+        ));
+        assert!(super::needs_describe(
+            &app,
+            false,
+            Some(nsh_core::platform::Os::Web),
+            &run_web
+        ));
+
+        // Adding an `assets/` directory to the crate re-enables describe.
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        assert!(super::needs_describe(
+            &app,
+            false,
+            Some(nsh_core::platform::Os::MacOs),
+            &run_native
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

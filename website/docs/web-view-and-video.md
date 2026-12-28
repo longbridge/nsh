@@ -16,7 +16,9 @@ The web view and the video player embed the platform's own web engine and media 
 
 The frameworks behind them (WebKit, AVFoundation) are loaded the first time an app uses one, so apps that never show a web page or a video do not pay for them at launch.
 
-A video a page plays plays inside the web view on every target, an iPhone included, where WebKit otherwise hands the first frame to the system's full-screen player (`playsinline` on the page does not stop it). A page whose own control asks for the whole screen still gets it: on the Apple web views and on Android `element.requestFullscreen()` takes the display, as it does in the browser. On Android the system bars hide while the page has the screen, and Back leaves it, as the page's own exit does.
+A video a page plays plays inside the web view on every target, an iPhone included, where WebKit otherwise hands the first frame to the system's full-screen player (`playsinline` on the page does not stop it). A page whose own control asks for the whole screen still gets it: on the Apple web views and on Android `element.requestFullscreen()` takes the display, as it does in the browser. On Android the system bars hide while the page has the screen, and Back leaves it, as the page's own exit does. On the web the page fills the screen where the browser lets a page do so (Safari on an iPhone does not), and leaves it when the app opens a dialog or an alert.
+
+On the web, a page's own "Copy" button works: `navigator.clipboard.writeText()` writes the clipboard after the user's click in the page, if the page has a secure context (HTTPS). NSH gives the page no right to read the clipboard. An app that itself runs in an `iframe` can pass on only what its host page allows it: `allow="fullscreen; clipboard-write"` on that frame.
 
 On [macOS](./macos.md) the web view has no scroll view of its own: with `scrollable={false}` the mouse wheel and the
 trackpad scroll the app's scroll views around it instead of the page, which still scrolls with its keyboard and its
@@ -85,7 +87,7 @@ In Rust each prop is a builder method in snake case (`injected_java_script`, `ja
 | `html` | `string` | | Inline HTML, shown instead of `src`. |
 | `baseUrl` | `string` | | What `html`'s relative URLs resolve against. It needs the same grant as a page there (`webview.hosts`, or a scheme the web view [serves](#pages-the-app-ships)); without it the HTML loads with no base URL and `onError` reports `ERR_ACCESS_DENIED`. |
 | `allowOrigin` | `string` | | One more origin this web view may show and navigate to besides `webview.hosts`, for an origin known only while the app runs (a server the user named): `scheme://host[:port]`, `http` or `https`, matched exactly (same scheme, host and port; never a subdomain). Needs `"runtimeOrigin": true` in [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview); another value is refused with a message. Set in the same render as `src`, it applies to it; changed later, from the next navigation. Other web views and the windows a page opens do not have it. |
-| `allowNavigation` | `string[]` | | Narrows the hosts this web view may show and navigate to, with the same host patterns as `webview.hosts` (`*`, `*.example.com`, a host name). A page outside them is refused before its request is made and reported to `onError` with `code` `ERR_ACCESS_DENIED` and its `url`. On Android, where a granted site sends a form's `POST` on (307, 308), it is refused after the request and the view is left empty. It never widens the app's grant, an empty list refuses every web page, and a pattern that does not read is refused with a message. Other schemes (`about:blank`, the app's files and URL schemes) keep the app's own rules. |
+| `allowNavigation` | `string[]` | | Narrows the hosts this web view may show and navigate to, with the same host patterns as `webview.hosts` (`*`, `*.example.com`, a host name). A page outside them is refused before its request is made ([on Windows](./sandbox-and-capabilities.md#webview) its `GET` may still be sent) and reported to `onError` with `code` `ERR_ACCESS_DENIED` and its `url`. On Android, where a granted site sends a form's `POST` on (307, 308), it is refused after the request and the view is left empty. It never widens the app's grant, an empty list refuses every web page, and a pattern that does not read is refused with a message. Other schemes (`about:blank`, the app's files and URL schemes) keep the app's own rules. It has no effect on the web. |
 | `injectedJavaScript` | `string` | | Runs after each page loads. |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | Runs before each page's own scripts. Share names with the page through `window` (`window.bridge = {…}`): on Android and Windows a top-level `const`, `let` or `class` stays local to the script. Before Android 9, or with an old Android System WebView, a page loaded from a URL can run it after its first scripts. |
 | `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. |
@@ -201,7 +203,7 @@ pub fn browser() -> impl IntoElement {
 
 ### Messaging between the page and the app
 
-Pages talk to the app with `window.nsh.postMessage(string)`, which arrives as `on_message` (`onMessage`). The app talks to the page with the ref's `post_message` (`postMessage(string)`), which arrives in the page as a `message` event on `window`. Messages are strings; send JSON for structured data. Treat what arrives as untrusted data and check it before acting on it: any script the page runs can post, and on Android `window.nsh` is in every frame of the page, `iframe`s included.
+Pages talk to the app with `window.nsh.postMessage(string)`, which arrives as `on_message` (`onMessage`). The app talks to the page with the ref's `post_message` (`postMessage(string)`), which arrives in the page as a `message` event on `window`. Messages are strings; send JSON for structured data. Treat what arrives as untrusted data and check it before acting on it: any script the page runs can post. Frames inside the page (`iframe`s) cannot: a frame that has something for the app sends it to the page with `parent.postMessage`, and the page decides what to pass on. On Android this takes a system WebView that runs scripts at a document's start (Android 9 or later, with a WebView kept up to date); with an older one the frames can post too.
 
 ```tsx tabs
 import { mount, signal, Text, View, WebView, type WebViewRef } from "nsh";
@@ -337,9 +339,10 @@ web_view_html(html, None).url_scheme("app-image", serve).flex_1()
 The handler runs on the platform's main thread, so it returns at once; the request is answered once, then or later
 and from any thread, with `respond` (bytes and a MIME type) or `fail` (the image's `error` event, a rejected `fetch`).
 A request dropped unanswered fails. When the page no longer needs it (it navigated, the web view went),
-`is_cancelled()` turns true and an answer is dropped. Answers carry `Access-Control-Allow-Origin: *`, so a page's
-scripts can `fetch` them whatever the page's origin, and a Content-Security-Policy names the scheme as any source
-(`img-src app-image:`).
+`is_cancelled()` turns true and an answer is dropped. Answers carry the page's own origin as `Access-Control-Allow-Origin`, so
+the page's scripts can `fetch` them and those of a frame of another origin cannot. A page without an origin (HTML without
+a `baseUrl`, a file) is not told from other documents without one, such as sandboxed frames, so HTML that shows other
+sites sets a `baseUrl`. A Content-Security-Policy names the scheme as any source (`img-src app-image:`).
 
 A scheme is a letter followed by letters, digits, `+`, `-` or `.`, and none of the web's or the system's (`http`,
 `https`, `file`, `data`, `blob`, `about`, ...). Several schemes are several calls. Like `incognito`, the schemes are
@@ -475,6 +478,19 @@ let input = signal(false);
 spawn(async move { input.set(web_input_available().await) });
 ```
 
+### Giving a page the keyboard
+
+On the web, `focus()` on the web view's ref gives its page the keyboard, as a click into the page does, and `blur()` takes it back: call it when a layer of the app over the page closes, or for a document the app has just opened. The page hears its window's `focus` event, and puts its caret there: a browser lets a page focus a field of its own only once it has the keyboard, and forgets the field it had when the keyboard leaves.
+
+```html
+<textarea></textarea>
+<script>
+  addEventListener("focus", () => document.querySelector("textarea").focus());
+</script>
+```
+
+A web view with `focusable={false}`, or in a disabled view, does not take the keyboard. One with `focusable` is a stop of Tab of its own on the web: `focus()` focuses the view, not its page.
+
 ### Website data
 
 A web view keeps the website data of its pages (cookies, local storage, IndexedDB, the cache) with the app's, so a
@@ -514,7 +530,7 @@ If your `nsh.json` declares `"capabilities"`, a web view may only show and navig
 }
 ```
 
-The check covers the web view's `src` and every top-level navigation the page makes (links, redirects, `location` changes); it is decided natively when the platform asks whether a navigation may proceed. A page's own subresources (scripts, images, frames) are the web content's business and are not checked. `*.example.com` matches subdomains only; list `example.com` as well for the bare domain. An app without a `"capabilities"` key may show any page. Pages of [a scheme the app serves](#pages-the-app-ships) need no host. See [Sandbox and capabilities](./sandbox-and-capabilities.md).
+The check covers the web view's `src` and every top-level navigation the page makes (links, redirects, `location` changes); it is decided natively when the platform asks whether a navigation may proceed. On Windows a refused page's `GET` may already have been sent by then. A page's own subresources (scripts, images, frames) are the web content's business and are not checked. `*.example.com` matches subdomains only; list `example.com` as well for the bare domain. An app without a `"capabilities"` key may show any page. Pages of [a scheme the app serves](#pages-the-app-ships) need no host. On the web the browser makes the check for a published app, with [some differences](./sandbox-and-capabilities.md#webview): frames inside your own `html` are checked too, for example. See [Sandbox and capabilities](./sandbox-and-capabilities.md).
 
 ### When there is no web engine
 

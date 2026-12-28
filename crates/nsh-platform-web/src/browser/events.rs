@@ -210,16 +210,19 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             ("mimeTypes", strings(&file_mime_types(uris))?),
             ("files", Value::array(Vec::new())?),
             ("links", Value::array(Vec::new())?),
+            ("modifiers", modifiers(&Default::default())?),
         ])?,
         EventPayload::FileDropAt {
             uris,
             page_position,
+            modifiers: held,
         } => object([
             ("uris", strings(uris)?),
             ("mimeTypes", strings(&file_mime_types(uris))?),
             ("files", Value::array(Vec::new())?),
             ("links", Value::array(Vec::new())?),
             ("pagePosition", point(*page_position)?),
+            ("modifiers", modifiers(held)?),
         ])?,
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
@@ -252,6 +255,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
                 ("mimeTypes", strings(&mime_types)?),
                 ("files", Value::array(files)?),
                 ("links", strings(&drop.links)?),
+                ("modifiers", modifiers(&drop.modifiers)?),
             ])?;
             if let Some(at) = drop.page_position {
                 out.set("pagePosition", &point(at)?)?;

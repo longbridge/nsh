@@ -23,7 +23,7 @@
 // as the ref's `hunkBounds` gives it), and the ref scrolls them to an
 // offset (`setScrollOffset`) and reads it (`scrollOffset`): an overview
 // ruler's parts. With `ignoreWhitespace`, a line that changed only in
-// whitespace counts no change.
+// whitespace counts no change. A pure rename shows both paths.
 import { Text, View, signal } from "nsh";
 import { DiffView, type DiffHunkBounds, type DiffViewRef } from "nsh/base";
 
@@ -43,17 +43,27 @@ const ADDED = `--- a/notes.txt
 @@ -41,0 +42 @@
 +${LONG}
 `;
-const FILES = `diff --git a/a.ts b/a.ts
+const FILES = `From 1234 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Update two files
+
+An earlier version changed this line:
+--- before
++++ after
+@@ -1 +1 @@
+-old
++example
+---
+diff --git a/a.ts b/a.ts
 --- a/a.ts
 +++ b/a.ts
 @@ -1,2 +1,2 @@
  alpha
 -beta
 +BETA
-diff --git a/b.ts b/b.ts
+diff --git b/a.ts b/a.ts
 new file mode 100644
 --- /dev/null
-+++ b/b.ts
++++ b/a.ts
 @@ -0,0 +1 @@
 +gamma
 `;
@@ -244,6 +254,10 @@ export default function BaseDiff() {
           const stats = await whitespaceDiff.stats();
           whitespace.set(`${stats.added} ${stats.deleted} ${stats.hunks}`);
         }}
+      />
+      <DiffView
+        patch={"diff --git a/old.ts b/new.ts\nsimilarity index 100%\nrename from old.ts\nrename to new.ts\n"}
+        style={{ width: 390, height: 20 }}
       />
     </View>
   );

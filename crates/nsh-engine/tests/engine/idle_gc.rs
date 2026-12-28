@@ -93,9 +93,11 @@ setInterval(() => {
 mount(() => <View><Text>{`tick ${tick()}`}</Text></View>);
 "#,
     );
-    // The first mount made nodes: one collection, then a memory reading.
+    // The first mount made nodes: one collection, then a memory reading, which
+    // is a step of its own.
     wait_for(&rx, Duration::from_secs(10), || {
-        monitor.snapshot().gc.count > 0
+        let snapshot = monitor.snapshot();
+        snapshot.gc.count > 0 && snapshot.memory.is_some()
     });
     let first = monitor
         .snapshot()

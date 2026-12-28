@@ -163,8 +163,9 @@ view()
 | `onAuxClick` | `.on_aux_click` | `AuxClickEvent` | 非主鼠标按键在 10 点阈值内按下并松开、且未被既有动作消费：`button`（为 `"other"` 时附带 `nativeButton`）、`position`、`pagePosition` 和 `modifiers`；在 `onMouseUp` 之后从最近存活共享祖先触发（见[辅助按键点击](./index.md#auxiliary-clicks)）。桌面平台、终端和 Web 支持，iOS 和 Android 不报告。 |
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | 在视图上请求了上下文菜单：辅助按钮、浏览器中的键盘，或 macOS 和 Windows 上的读屏软件（见[上下文菜单](./index.md#上下文菜单)）。 |
 | `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }`（`FileDragEvent`） | 本地文件或网页链接进入当前拖放目标，附带文件列表、类型和链接。 |
+| `onFileDragOver` | `.on_file_drag_over` | `MouseEvent` | 拖动在当前拖放目标上移动，或停留时修饰键有变化，每帧最多一次（macOS、Windows、Linux 与 Web）。 |
 | `onFileDragLeave` | `.on_file_drag_leave` | 无 | 本地文件或网页链接离开当前拖放目标。 |
-| `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition? }`（`FileDropEvent`） | 拖放目标收到本地文件、目录或网页链接（桌面、iOS、Android 与 Web）。 |
+| `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition?, modifiers }`（`FileDropEvent`） | 拖放目标收到本地文件、目录或网页链接（桌面、iOS、Android 与 Web）。 |
 | `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`；`onDragOver`：`{ value, x, y, width, height }`（`DragEvent`） | 放置目标接受的拖动进入其上方 / 在其上移动并给出指针位置 / 离开它。 |
 | `onDrop` | `.on_drop` | `{ value, x, y, width, height }`（`DragEvent`） | 应用内的拖动在该视图上松开；监听它即使视图成为放置目标。 |
 | `onLayout` | `.on_layout` | `{ bounds }`（`Bounds<Points>`） | 相对父视图的 frame 发生变化。 |
@@ -194,6 +195,17 @@ view()
 在 Android 上，带有 `onFileDrop` 的视图接收其他应用在分屏或自由窗口中拖入的文件，例如从相册拖来的照片、从文件管理器拖来的文档。按与触摸相同的命中规则，由最近的监听视图接收。与 iOS 一样，Android 只在松手时才开放拖动数据：`onFileDragEnter` 给出 `uris: []`，`onFileDrop` 给出复制到应用缓存目录里的文件的 `file:` URL（文件名取提供方应用给的名字，名字没有扩展名时按类型补上），顺序与拖动项一致，并带 `pagePosition`；之后视图收到 `onFileDragLeave`。NSH 不删除这些副本，由系统适时清理缓存目录：应用要保留的文件请自行移走或上传。只带文字或链接的拖动不是文件拖动，仍交给文本输入框；视图里的文本输入框上方拖动的文件交给该视图。
 
 监听 `onFileDrop` 的视图也会在 `onFileDragEnter` 和 `onFileDrop` 的 `links` 字段中收到从浏览器拖入的网页链接（Rust 中为 `FileDragEvent::links` 和 `FileDropEvent::links`）。`uris` 仍然只包含本地 `file:` URL。只有带主机名的绝对 `http:` 和 `https:` URL 才算网页链接。Native Shell 会忽略其他协议（`javascript:`、`data:`、`ftp:`）、相对 URL 和纯文本。同一拖动项同时提供文件（本地文件、承诺文件或图片数据）和 URL 时，只按文件送达。同一次拖动中的多个项各自落入对应字段，并保持拖动顺序。macOS（AppKit）、Linux（GTK）、Windows（Win32）和 Web 支持接收链接，iOS、Android 和 GPUI 后端上 `links` 目前为空。在 Win32 上，从浏览器拖入的本地 `file:` 链接会和 `CF_HDROP` 一样落在 `uris` 中，以图片数据拖入的图片落在 `files` 中。在 Linux 上，从浏览器拖出的图片会作为链接出现在 `links` 中；在 Windows 上，只以承诺文件内容提供的图片会作为链接出现在 `links` 中。在 Web 和 Windows 上，带有文件的拖动只送达文件。浏览器在松手前隐藏拖动数据，因此 Web 上的 `onFileDragEnter` 给出空的 `links`。
+
+`onFileDragOver` 告诉应用拖动在目标中的位置（`position`）和按住的修饰键（`modifiers`）：拖动进入、移动，或者停留时按下、松开某个键，都会触发。`onFileDrop` 的 `modifiers` 是松手那一刻按住的键，因此实际操作与提示一致：
+
+```tsx
+<View
+  onFileDragOver={({ modifiers }) => copying.set(modifiers.control)}
+  onFileDrop={({ uris, modifiers }) => receive(uris, modifiers.control ? "copy" : "move")}
+/>
+```
+
+两者适用于 macOS、Windows、Linux 和 Web，其他平台的 `onFileDrop` 不报告按键。移动或复制文件由应用自己完成：来源得到的操作始终是复制，光标也显示复制。在 macOS 上按住 Control 拖动时系统只提供链接操作，拖动会离开目标，请改用 Option 或 Command。在 Wayland 上，合成器可能不把其他应用拖动时的按键告诉应用，这时 `modifiers` 中没有按键。
 
 ```tsx tabs
 const hint = signal("");

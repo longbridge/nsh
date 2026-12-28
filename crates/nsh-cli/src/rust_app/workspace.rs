@@ -77,7 +77,7 @@ impl RustApp {
         // A Rust app's runners too (`nsh.json` "root"), only then: they
         // name its root component.
         let rust = if self.root.is_some() {
-            ", \"rust-linux\", \"rust-macos\", \"rust-windows\", \"rust-ios\", \"rust-android\", \"rust-web\", \"rust-app\""
+            ", \"rust-dev-dylib\", \"rust-linux\", \"rust-macos\", \"rust-windows\", \"rust-ios\", \"rust-android\", \"rust-web\", \"rust-app\""
         } else {
             ""
         };
@@ -113,10 +113,11 @@ panic = \"abort\"
 strip = \"none\"
 
 # The release runners `nsh package` builds: fat LTO over one codegen unit
-# (as nsh's `Cargo.toml` builds its own) and no symbol table, for size. A
-# profile of their own, so `nsh run --release` keeps building its host
-# without LTO and with its symbols. Host proc-macro dylibs and build scripts
-# stay unstripped so macOS's linker never produces broken LINKEDIT tables.
+# and no symbol table, for minimum binary size and full release runtime
+# performance. A profile of their own, so `nsh run --release` keeps
+# building its host without LTO and with its symbols. Host proc-macro
+# dylibs and build scripts stay unstripped so macOS's linker never produces
+# broken LINKEDIT tables.
 [profile.{RUNNER_PROFILE}]
 inherits = \"release\"
 lto = \"fat\"
@@ -241,7 +242,7 @@ incremental = false
                 self.app_components(android, "nsh", "android"),
             ),
         )?;
-        self.share_nsh(ws);
+        self.share_nsh(ws)?;
         self.unify_features(ws);
         Ok(())
     }
@@ -251,19 +252,43 @@ incremental = false
     /// share one core: from the patches its manifest has for them, when it
     /// has any (built against a checkout, or a nightly with nshm), or at the
     /// release its generated crates ask crates.io for.
-    pub(super) fn share_nsh(&self, ws: &Path) {
+    pub(super) fn share_nsh(&self, ws: &Path) -> anyhow::Result<()> {
         let names = || -> Vec<&str> { NSH_CRATES.iter().chain(OWN_NSHM).copied().collect() };
         if self.nsh.source().is_some() || self.nightly_patched() {
-            crate::nsh_lock::follow_patches(ws, &names(), VERSION);
+            let mut left = crate::nsh_lock::follow_patches(ws, &names());
+            // Cargo moves what the app pins to what nsh's crates ask for
+            // when they are new to the lock, from crates.io or a checkout.
+            // From Git it does not, and every later build would fail with
+            // such a lock.
+            if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. })
+                && self.lock_is_the_apps(ws)
+                && settle_lock(ws)?
+            {
+                left = crate::nsh_lock::follow_patches(ws, &names());
+            }
+            crate::nsh_lock::warn_unpatched(&left, VERSION);
         } else if self.nsh == Nsh::Registry && self.links_others() {
             crate::nsh_lock::share_release(ws, &names(), VERSION);
         }
+        Ok(())
     }
 
     /// Whether crates other than nsh's own, which may ask for nsh from
     /// crates.io, are linked: the app's own crates or its nshm.
     fn links_others(&self) -> bool {
         !self.modules.is_empty() || self.crates.iter().any(|c| !c.is_nsh())
+    }
+
+    /// Whether the lock of the generated workspace `ws` is still the one
+    /// [`seed_lock`] copied: Cargo adds the workspace's own packages to it
+    /// the first time it resolves it. One of them is looked for by its whole
+    /// name, as `nsh init` names an app's own package `nsh-app-…` too. Only
+    /// the main workspace has such a copy, not GPUI's or the terminal's.
+    pub(super) fn lock_is_the_apps(&self, ws: &Path) -> bool {
+        let own = format!("name = {:?}", self.bin("describe"));
+        ws == self.workspace
+            && fs::read_to_string(ws.join("Cargo.lock"))
+                .is_ok_and(|lock| !lock.lines().any(|line| line == own))
     }
 
     /// Whether the workspace sends crates.io's nsh to a nightly's commit:
@@ -322,13 +347,32 @@ incremental = false
                 self.hack_dependency(),
             ),
         )?;
+        let (describe_expr, split_fns) = self.describe_split_code("");
+        write(
+            &ws.join("describe/main.rs"),
+            &format!(
+                "//! Describes the app's UI sets for `nsh`: one JSON document on standard\n\
+                 //! output (nsh-core `ui::description`). A set `#[native_module]` split\n\
+                 //! is made both ways, and its parts kept only when it registers the same.\n\n\
+                 fn main() {{\n    \
+                 println!(\"{{}}\", {describe_expr});\n}}\n{}{split_fns}{HACK_USE}",
+                self.app_sets("")
+            ),
+        )
+    }
+
+    /// The `describe_split(&[...], &[...])` expression and `split_*()` helper
+    /// functions for `self.crates`, gated under `cfg`, shared between
+    /// `<ws>/describe` and the desktop development hosts' `--nsh-describe`
+    /// fast path.
+    pub(super) fn describe_split_code(&self, cfg: &str) -> (String, String) {
         let calls: Vec<String> = self.crates.iter().map(set_fn).collect();
         let splits: Vec<String> = self.crates.iter().map(split_fn).collect();
         let mut split_fns = String::new();
         for krate in &self.crates {
             split_fns.push_str(&format!(
                 "\n/// The parts of the UI set of the crate {}, if `#[native_module]` split it.\n\
-                 fn {}() -> Option<nsh_core::element::description::Split> {{\n    \
+                 {cfg}fn {}() -> Option<nsh_core::element::description::Split> {{\n    \
                  #[allow(unused_imports)]\n    use {}::*;\n    {SPLIT}()\n}}\n",
                 krate.package,
                 split_fn(krate),
@@ -337,20 +381,15 @@ incremental = false
         }
         split_fns.push_str(&format!(
             "\n// Without the entry: not split.\n\
-             #[allow(unused_imports)]\nuse nsh_core::element::__private::native_module_unsplit as {SPLIT};\n"
+             {cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::native_module_unsplit as {SPLIT};\n"
         ));
-        write(
-            &ws.join("describe/main.rs"),
-            &format!(
-                "//! Describes the app's UI sets for `nsh`: one JSON document on standard\n\
-                 //! output (nsh-core `ui::description`). A set `#[native_module]` split\n\
-                 //! is made both ways, and its parts kept only when it registers the same.\n\n\
-                 fn main() {{\n    \
-                 println!(\"{{}}\", nsh_core::element::description::describe_split(&[{}], &[{}]));\n}}\n{}{split_fns}{HACK_USE}",
+        (
+            format!(
+                "nsh_core::element::description::describe_split(&[{}], &[{}])",
                 calls.join(", "),
-                splits.join(", "),
-                self.app_sets("")
+                splits.join(", ")
             ),
+            split_fns,
         )
     }
 
@@ -399,6 +438,7 @@ incremental = false
     /// `prompt_for_update` ([`rust_code_use`]) register the prompt's window
     /// ([`Self::rust_sets`]); iOS and Android ask in the system's alert.
     pub(super) fn write_rust_runners(&self, ws: &Path, root: &RootConfig) -> anyhow::Result<()> {
+        self.write_rust_dev_dylib(ws)?;
         let prompts = rust_code_use(self).prompt_for_update;
         for dir in ["rust-linux", "rust-macos", "rust-windows", "rust-ios"] {
             let update_window = prompts && dir != "rust-ios";
@@ -600,6 +640,56 @@ incremental = false
         )
     }
 
+    /// Writes `<ws>/rust-dev-dylib`: a Rust `dylib` crate bundling NSH's
+    /// runtime crates (`nsh-core`, `nsh-base`, `nsh-{macos,linux}-app`,
+    /// `nsh-platform-{macos,linux}`) for desktop debug `nsh run` builds
+    /// (`--features dev-dylib`). Built once per workspace so incremental edits
+    /// to the app's Rust code link a ~200 KB binary instead of a 100+ MB
+    /// static executable. Never enabled for release packages.
+    pub(super) fn write_rust_dev_dylib(&self, ws: &Path) -> anyhow::Result<()> {
+        let pkg = self.bin("rust-dev-dylib");
+        let lib = pkg.replace('-', "_");
+        write(
+            &ws.join("rust-dev-dylib/Cargo.toml"),
+            &format!(
+                "[package]\nname = {pkg:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
+                 [lib]\nname = {lib:?}\npath = \"lib.rs\"\ncrate-type = [\"dylib\"]\n\n\
+                 [dependencies]\nnsh-core = {}\nnsh-base = {}\n\n\
+                 [target.'cfg(target_os = \"macos\")'.dependencies]\n\
+                 nsh-macos-app = {}\nnsh-platform-macos = {}\n\n\
+                 [target.'cfg(target_os = \"linux\")'.dependencies]\n\
+                 nsh-linux-app = {}\nnsh-platform-linux = {}\n",
+                self.nsh.dep("nsh-core", ""),
+                self.nsh.dep("nsh-base", &self.rust_base_keys()),
+                self.nsh.dep("nsh-macos-app", ", default-features = false"),
+                self.nsh.dep(
+                    "nsh-platform-macos",
+                    &self.rust_platform_keys("nsh-platform-macos")
+                ),
+                self.nsh.dep("nsh-linux-app", ", default-features = false"),
+                self.nsh.dep(
+                    "nsh-platform-linux",
+                    &self.rust_platform_keys("nsh-platform-linux")
+                ),
+            ),
+        )?;
+        write(
+            &ws.join("rust-dev-dylib/lib.rs"),
+            "//! Dynamic development runtime library for fast incremental `nsh run`\n\
+             //! relinking on macOS and Linux. Never linked into release packages.\n\n\
+             pub use nsh_base;\n\
+             pub use nsh_core;\n\
+             #[cfg(target_os = \"macos\")]\n\
+             pub use nsh_macos_app;\n\
+             #[cfg(target_os = \"macos\")]\n\
+             pub use nsh_platform_macos;\n\
+             #[cfg(target_os = \"linux\")]\n\
+             pub use nsh_linux_app;\n\
+             #[cfg(target_os = \"linux\")]\n\
+             pub use nsh_platform_linux;\n",
+        )
+    }
+
     /// Writes the crate `<ws>/<dir>` (`rust-linux`, `rust-macos`,
     /// `rust-windows`, `rust-ios`): the platform's release
     /// runner (`nsh-linux-app`, ...) without the feature `js`, whose
@@ -635,12 +725,30 @@ incremental = false
                 false,
             ),
         };
+        let supports_dylib = matches!(dir, "rust-macos" | "rust-linux");
+        let dylib_pkg = self.bin("rust-dev-dylib");
+        let dylib_lib = dylib_pkg.replace('-', "_");
+        let dylib_feature = if supports_dylib {
+            format!("\n[features]\ndev-dylib = [\"dep:{dylib_pkg}\"]\n")
+        } else {
+            String::new()
+        };
+        let dylib_dep = if supports_dylib {
+            format!("{dylib_pkg} = {{ path = \"../rust-dev-dylib\", optional = true }}\n")
+        } else {
+            String::new()
+        };
+        let dylib_extern = if supports_dylib {
+            format!("\n#[cfg(feature = \"dev-dylib\")]\nextern crate {dylib_lib};\n")
+        } else {
+            String::new()
+        };
         write(
             &ws.join(dir).join("Cargo.toml"),
             &format!(
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
-                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n\
-                 [dependencies]\n{lib} = {}\n\
+                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n{dylib_feature}\n\
+                 [dependencies]\n{dylib_dep}{lib} = {}\n\
                  nsh-core = {}\nnsh-base = {}\n{app}\n\n\
                  [target.'cfg({os})'.dependencies]\n{platform} = {}\n",
                 self.bin(dir),
@@ -676,7 +784,7 @@ incremental = false
             &ws.join(dir).join("main.rs"),
             &format!(
                 "//! The Rust app's executable: its root with `nsh/base` and the app's\n\
-                 //! components, on {lib}'s runner; no JS runtime.\n{subsystem}\n\
+                 //! components, on {lib}'s runner; no JS runtime.\n{subsystem}{dylib_extern}\n\
                  fn main(){ret} {{\n    \
                  #[cfg({os})]\n    {{\n        \
                  {platform}::set_ui_sets({sets});{set_components}\n        \
@@ -686,6 +794,9 @@ incremental = false
                 self.root_fn(&cfg, root),
             ),
         )?;
+        if supports_dylib {
+            write(&ws.join(dir).join("build.rs"), RUST_DEV_DYLIB_BUILD_RS)?;
+        }
         // The app's crates' linker arguments and simulator entitlements are
         // written before each build ([`RustApp::build_with`]); leave an
         // existing script in place so repeated builds keep its mtime.
@@ -1066,7 +1177,7 @@ opt-level = \"s\"
             true,
         )?;
         self.write_host(&ws, "gpui-host", "nsh-gpui-host", "development host", true)?;
-        self.share_nsh(&ws);
+        self.share_nsh(&ws)?;
         Ok(ws)
     }
 
@@ -1084,7 +1195,7 @@ opt-level = \"s\"
             false,
         )?;
         self.write_tui_host(&ws)?;
-        self.share_nsh(&ws);
+        self.share_nsh(&ws)?;
         Ok(ws)
     }
 
@@ -1099,26 +1210,23 @@ opt-level = \"s\"
     ) -> anyhow::Result<()> {
         let path = ws.join("Cargo.toml");
         let mut manifest = base.to_owned();
-        // Code the app does not write is built as for release, once: nsh's
-        // crates, its nshm and their dependencies start and run at speed,
-        // and keep only line tables (a far smaller binary to link and
-        // load). These run on every interaction: Objective-C signature
-        // checks stay enabled, their parser optimized as well as the bridge.
-        manifest.push_str(
-            "\n[profile.dev.package.\"*\"]\nopt-level = 3\ndebug = \"line-tables-only\"\n",
-        );
-        // A shared build is nobody's code to debug: it is a release build
-        // (its development host serves `--release` as well), keeping only
-        // line tables, and nothing is kept to build it again faster.
+        // A shared build (`~/.nsh/builds/`) is built once for installed nshm
+        // and reused across apps (including `nsh run --release`), so it builds
+        // optimized throughout. A user's own workspace (`!self.shared`) keeps
+        // non-hot dependencies unoptimized with line tables only, matching
+        // NSH's own root `Cargo.toml`, and optimizes only the hot-path crates
+        // (`DEV_OPTIMIZED_CRATES`) at `opt-level = 3` so cold `nsh run` builds
+        // skip full LLVM optimization on ~900k LOC of framework crates while
+        // keeping interactive frame pacing smooth.
         if self.shared {
             manifest.push_str(
-                "\n[profile.dev]\nopt-level = 3\ndebug = \"line-tables-only\"\ndebug-assertions = false\noverflow-checks = false\nincremental = false\n",
+                "\n[profile.dev.package.\"*\"]\nopt-level = 3\ndebug = \"line-tables-only\"\n\
+                 \n[profile.dev]\nopt-level = 3\ndebug = \"line-tables-only\"\ndebug-assertions = false\noverflow-checks = false\nincremental = false\n",
             );
-        }
-        for package in ["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"] {
-            manifest.push_str(&format!(
-                "\n[profile.dev.package.{package}]\nopt-level = 3\n"
-            ));
+        } else {
+            manifest.push_str(
+                "\n[profile.dev.package.\"*\"]\nopt-level = 0\ndebug = \"line-tables-only\"\n",
+            );
         }
         // The app's own Rust code stays easy to debug and quick to build
         // again; so do nsh's crates built from a checkout, which change.
@@ -1144,6 +1252,15 @@ opt-level = \"s\"
                     .filter(|c| c.is_nsh())
                     .map(|c| c.package()),
             );
+        }
+        for package in DEV_OPTIMIZED_CRATES
+            .iter()
+            .copied()
+            .filter(|package| !changing.contains(package))
+        {
+            manifest.push_str(&format!(
+                "\n[profile.dev.package.{package}]\nopt-level = 3\n"
+            ));
         }
         for package in changing {
             manifest.push_str(&format!(
@@ -1341,6 +1458,10 @@ opt-level = \"s\"
         // only those the app uses ([`runner_feature_args`]); by default,
         // all of them.
         let release = dir.ends_with("-app");
+        // Desktop development hosts (`macos-host`, `windows-host`) also answer
+        // `--nsh-describe` so `nsh run` / `nsh dev` compiles and links one
+        // binary instead of building a separate `describe` executable first.
+        let self_describe = matches!(dir, "macos-host" | "windows-host");
         let (lib_dep, base_dep, platform_dep, features) = if release {
             let all = runner_features(platform);
             let forward: String = all
@@ -1368,11 +1489,16 @@ opt-level = \"s\"
             } else {
                 src(lib)
             };
+            let features = if self_describe {
+                "\n[features]\ndefault = [\"nsh-core/declarations\"]\n".to_owned()
+            } else {
+                String::new()
+            };
             (
                 lib_dep,
                 self.nsh.dep("nsh-base", HIGHLIGHT),
                 src(platform),
-                String::new(),
+                features,
             )
         };
         write(
@@ -1417,11 +1543,22 @@ opt-level = \"s\"
         if !main && main_rs.exists() {
             return self.write_link_script(ws, dir);
         }
+        let (describe_check, split_fns) = if self_describe {
+            let (expr, split_fns) = self.describe_split_code(&cfg);
+            let check = format!(
+                "\n    #[cfg({os})]\n    if matches!(\n        std::env::args_os().nth(1).and_then(|a| a.into_string().ok()).as_deref(),\n        Some(\"--nsh-describe\" | \"--split\")\n    ) {{\n        \
+                 println!(\"{{}}\", {expr});\n        \
+                 return std::process::ExitCode::SUCCESS;\n    }}"
+            );
+            (check, split_fns)
+        } else {
+            (String::new(), String::new())
+        };
         write(
             &main_rs,
             &format!(
                 "//! The {name} {what} with `nsh/base` and the app's Rust components.\n{subsystem}\n\
-                 fn main(){exit} {{\n    #[cfg({os})]\n    {platform}::set_ui_sets({sets});{set_components}{set_root}\n    {lib}::main()\n}}\n{}{components_fn}{root_fn}{hack_use}",
+                 fn main(){exit} {{{describe_check}\n    #[cfg({os})]\n    {platform}::set_ui_sets({sets});{set_components}{set_root}\n    {lib}::main()\n}}\n{}{split_fns}{components_fn}{root_fn}{hack_use}",
                 self.app_sets(&cfg)
             ),
         )?;

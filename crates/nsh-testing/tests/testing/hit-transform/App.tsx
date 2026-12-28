@@ -86,7 +86,7 @@ function App() {
         <Text>Open drawer</Text>
       </View>
       {/* A wide page scaled to fit a narrow window. */}
-      <View style={{ ...box(0, 580, 800, 120), transformOrigin: "top left", transform: [{ scale: 0.4 }] }}>
+      <View style={{ ...box(0, 660, 800, 120), transformOrigin: "top left", transform: [{ scale: 0.4 }] }}>
         <View testID="start" style={box(520, 0, 180, 80)} onPress={() => pressed.set("start")}>
           <Text>Start game</Text>
         </View>

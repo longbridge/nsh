@@ -107,6 +107,14 @@ error 2 tests: 1 passed, 1 failed (0.9s)
 退出码结束。`nsh init` 会随应用创建一个 `App.test.tsx`，`nsh check` 会连同其他代码一起对测试文件做类型检查
 （`.nsh/types` 中声明了 `nsh/test`）。
 
+无界面测试中，若点击时找不到屏幕上的匹配项，但唯一匹配的视图在视口外或被祖先视图完全裁掉，
+且能从它找到这次操作的目标，报错会给出该视图的位置和尺寸（单位为点）。
+操作仍以 `ERR_NSH_TEST_NOT_FOUND` 失败。
+
+仓库里也可以有用其他测试工具的包。`nsh test` 查找测试文件时，会跳过导入 `bun:test`、`node:test`、`vitest`、`@jest/globals`
+或 `@playwright/test` 而没有导入 `nsh/test` 的文件，并说明跳过了多少个。命令行中写明的文件照常运行；`nsh.json` 的
+`resolve.alias` 替换了某个测试工具时，它的文件也照常运行。
+
 每个测试文件在各自的引擎上运行，文件中的测试按顺序逐个运行。`open` 在另一个全新的引擎上启动应用，因此测试之间从不
 共享状态；测试结束时，它打开的应用会被关闭。测试在抛出异常、返回的 promise 被 reject 或超时时失败：超时默认 30 秒，
 也可以用 `test` 的第三个参数按毫秒指定（`test("syncs", body, 60_000)`）；`open` 等待平台 host 启动的时间（见[在真实平台上运行](#在真实平台上运行)）不计入超时。带有自己
@@ -214,7 +222,7 @@ expect(app.shows("Conversation c-43")).toBe(true);
 | 替身 | 应用拿到的 |
 |---|---|
 | 值 | 直接拿到这个值：本是函数的导出变成同步返回该值的函数，其他导出就是这个值。 |
-| 函数 | 每次调用都拿到一个 promise，同步导出也是如此：函数收到调用的参数，promise 兑现为函数的返回值（或它返回的 promise 兑现的值），函数抛出的错误让 promise reject。 |
+| 函数 | 每次调用都拿到一个 promise，同步导出也是如此：函数收到调用的参数，promise 兑现为函数的返回值（或它返回的 promise 兑现的值），函数抛出的错误让 promise reject，应用拿到的错误保留它的 `name`、`message`、`code` 和其他属性。 |
 
 应用同步调用的函数，用值做替身就保持同步；应用 await 的函数，用函数做替身。
 
@@ -233,7 +241,7 @@ await app.press("Sign out");
 expect(saved).toEqual([["token", null]]);
 ```
 
-参数和回答以 JSON 值传递。替换只在 headless 运行：使用 `--target` 时，`modules` 会以 `ERR_NSH_TEST_UNSUPPORTED` reject。使用 `--target` 时测试文件本身在 `nsh` 里运行，不在宿主里，所以它可以导入
+参数、回答和错误的属性以 JSON 值传递。替换只在 headless 运行：使用 `--target` 时，`modules` 会以 `ERR_NSH_TEST_UNSUPPORTED` reject。使用 `--target` 时测试文件本身在 `nsh` 里运行，不在宿主里，所以它可以导入
 应用的原生模块，但不能调用：这些导出是占位，一用就抛错。要用这个模块，请通过 `open` 启动的应用。
 
 键对应一个导出或它自身的成员，例如类的静态方法：实例沿用类的方法，`#[class]` 导出的值替身会整个替换这个类。对不上任何导出或成员的键会被跳过，并在日志中给出警告。

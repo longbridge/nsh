@@ -383,7 +383,7 @@ fn delete_item(on_select: impl Fn() + 'static) -> impl IntoElement {
 
 没有 `open` 时，菜单自己保存状态（`Menu` 的初始值为 `defaultOpen`）。有 `open` 时，状态由应用持有，并在 `onOpenChange({ open, reason })` 中修改它，原因为 `"triggerPress"`、`"select"`、`"pressOutside"`、`"backdropPress"`、`"cancel"`、`"contextMenu"` 或 `"longPress"`。
 
-以弹出层呈现时，在外部按压会关闭菜单。在桌面平台上这次按压会继续传给指针下的内容，辅助按键单击除外：在打开的菜单外面右键只会把它收起，和在各平台自己的菜单外面单击一样。`closeOnPressOutside={false}` 则让菜单保持打开：`onCancel` 仍会收到这次按压，在它外面右键时也会打开这次单击要的菜单（某一行的 `onContextMenu`、平台的菜单）。列表旁的筛选菜单在 `onCancel` 里自己关闭，右键单击某一行时就能一次关掉它并打开这一行的菜单：
+以弹出层呈现时，在外部按压会关闭菜单。在桌面平台上这次按压会继续传给指针下的内容，辅助按键单击除外：在打开的菜单外面右键只会把它收起，和在各平台自己的菜单外面单击一样。切换到另一个窗口或应用时，菜单也会关闭。`closeOnPressOutside={false}` 则让菜单保持打开：`onCancel` 仍会收到这次按压，在它外面右键时也会打开这次单击要的菜单（某一行的 `onContextMenu`、平台的菜单）。列表旁的筛选菜单在 `onCancel` 里自己关闭，右键单击某一行时就能一次关掉它并打开这一行的菜单：
 
 ```tsx
 const filterOpen = signal(false);

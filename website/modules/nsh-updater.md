@@ -26,8 +26,8 @@ The module can be imported on every platform:
 | Platform | `checkForUpdate` | `downloadUpdate`, `installAndRestart`, `installOnQuit` | Packages |
 | --- | --- | --- | --- |
 | macOS, Windows, Linux (packaged) | Checks the source | Download and replace the app | Check, download, `restartToPackage` restarts into it |
-| Android (packaged `.apk`) | Checks the source (`android-<arch>`, falling back to `android`) | `downloadUpdate` and `installAndRestart` download, verify and open the system APK installer (`installOnQuit` rejects) | Check and download; the package runs from the next start |
-| iOS, Android (`.aab` / `--link`) | Checks the source; `url` is the store link (`nsh update-manifest --link`) | Reject: send the user to `url` | Check and download; the package runs from the next start |
+| Android (packaged `.apk`) | Checks the source (`android-<arch>`, falling back to `android`) | `downloadUpdate` and `installAndRestart` download, verify and open the system APK installer (`installOnQuit` rejects) | Check, download, `restartToPackage` runs it in the app's place |
+| iOS, Android (`.aab` / `--link`) | Checks the source; `url` is the store link (`nsh update-manifest --link`) | Reject: send the user to `url` | Check, download, `restartToPackage` runs it in the app's place |
 | Web, development runs, apps without `"updater"` | Resolves `null` | Reject | `checkForPackage` resolves `null`, `runningPackage()` is `null`, `shellInfo()` has no `version` |
 
 It needs no capability: `capabilities.network` does not apply, since the app's code cannot choose where these requests
@@ -137,8 +137,9 @@ const update = await checkForUpdate(wantsBeta() ? { channel: "beta" } : undefine
 
 Every channel is checked as the default source is: the same `publicKey`, and only a newer version is
 offered. Leaving a channel therefore never goes back: an app on `1.3.0-beta.2` that checks the default source again is
-offered `1.3.0`, not `1.2.0`. Publish each channel's manifest with `nsh update-manifest` as usual; a channel's
-archives' relative URLs resolve next to its own manifest.
+offered `1.3.0`, not `1.2.0`. Publish a channel's manifest with `nsh update-manifest --channel <name>`: apps then take
+it only from that channel. One written without `--channel` is taken from any source, so a release for everyone can be
+the same file in each. A channel's archives' relative URLs resolve next to its own manifest.
 
 ## downloadUpdate
 
@@ -293,10 +294,13 @@ leaves nothing behind).
 function restartToPackage(): Promise<void>;
 ```
 
-On macOS, Windows and Linux, this restarts the app into the downloaded package as `Application.restart()` does.
-The promise settles only on failure. With the updater enabled, a missing package gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`.
-Call `downloadPackage()` first. On iOS and Android, a downloaded package runs at the next start and this call rejects
-with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
+Restarts the app into the downloaded package. This run ends as when the user quits the app, so the promise settles only
+on failure. On macOS, Windows and Linux the app starts again as `Application.restart()` does. On iOS and Android, where
+an app cannot start itself, the package takes this run's place in the same process and view: the app begins at its first
+screen, what it stored stays and what it only had in memory is gone. The first run is a [trial](#at-the-next-start)
+either way. While another view of the same process runs the app too, or loaded it and has yet to show it, the call
+rejects on iOS and Android with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, and the package runs from the app's next start.
+With the updater enabled, a missing package gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`: call `downloadPackage()` first.
 
 ### runningPackage
 
@@ -335,10 +339,11 @@ development runs, where `packages` is `false`.
 
 The app runs the newest package that verifies and is newer than the build it shipped with. The first run of a new
 package is a trial: once it has run 10 seconds past its first frame, or the user quits it, it becomes the installed
-package. If it fails to start or its VM stops, or the app crashes before, the app goes back to the package it ran
-before (or the code it shipped with) and deletes the new one. A package runs as the installed app: its id, URL
-schemes and update source, and at most the capabilities the installed app declares. An app update with a newer build
-replaces the packages of older builds.
+package. If it fails to start or its VM stops, or the app crashes before, the app goes back to the package it ran before
+(or the code it shipped with) and deletes the new one. So it does when the user quits and the app's code, a `quit`
+listener for example, blocks for more than 200 ms and has to be cut off; one that awaits a promise does not count
+against it. A package runs as the installed app: its id, URL schemes and update source, and at most the capabilities the
+installed app declares. An app update with a newer build replaces the packages of older builds.
 
 ```tsx
 import { checkForPackage, downloadPackage, restartToPackage } from "nsh/updater";
@@ -346,8 +351,8 @@ import { checkForPackage, downloadPackage, restartToPackage } from "nsh/updater"
 const found = await checkForPackage();
 if (found) {
   await downloadPackage();
-  // Desktop: restart now. iOS and Android: it runs from the next start.
-  await restartToPackage().catch(() => {});
+  // It runs from the next start. Restart into it now, once the user says so:
+  await restartToPackage();
 }
 ```
 
@@ -471,6 +476,7 @@ file; with it, unsigned manifests are refused. `channels` names other manifests 
 | `allowHttp` | boolean | Allows plain HTTP for runtime feeds named by `source: "runtime"` |
 | `channels` | object | Channel name (letters, digits, `-`, `_`, `.`) to the HTTPS URL of its manifest, for `checkForUpdate({ channel })`. Requires `publicKey` |
 | `publicKey` | string | The Ed25519 key that signs the manifests (`latest.json.sig`). Required with `url` and `channels` |
+| `replaces` | string[] | Ids the app had before: apps installed under them take this app's manifests. Any other app refuses them |
 | `packages.roots` | string[] | Root public keys (`nsh keygen`'s `root.pub`) whose certified release keys sign the app's [OTA packages](#ota-updates). Without it the app runs no packages |
 | `packages.source` | `"runtime"` | The app's code names the package manifest at each check: `checkForPackage({ url })`. Requires `publicKey`; `github` and `url` become optional |
 | `packages.allowHttp` | boolean | With `source: "runtime"`: the feed may be plain HTTP. Its signature, notes and package stay on its origin when served over plain HTTP |

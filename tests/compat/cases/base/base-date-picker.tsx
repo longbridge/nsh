@@ -42,7 +42,7 @@ function App() {
   const due = signal<DatePickerValue>("2026-10-09");
   const opened = signal("Open: none");
   const trip = signal("Trip: none");
-  const meet = signal("Meet: none");
+  const meet = signal<DatePickerValue>("2026-10-09T09:30");
   const stay = signal<DatePickerValue>(["2026-10-05", "2026-10-07"]);
   const stayOpen = signal(false);
   const stayed = signal("Stay: none");
@@ -51,7 +51,7 @@ function App() {
       <Text>{`Due: ${due()}`}</Text>
       <Text>{opened()}</Text>
       <Text>{trip()}</Text>
-      <Text>{meet()}</Text>
+      <Text>{`Meet: ${meet()}`}</Text>
       <DatePicker
         value={due()}
         onChange={({ value }) => due.set(value)}
@@ -86,8 +86,8 @@ function App() {
         trigger={<View testID="trip" style={{ height: 30 }}><Text>TripTrigger</Text></View>}
       />
       <DatePicker
-        defaultValue="2026-10-09T09:30"
-        onChange={({ value }) => meet.set(`Meet: ${value}`)}
+        value={meet()}
+        onChange={({ value }) => meet.set(value)}
         accessibilityLabel="Meet"
         timePrecision="minute"
         hourCycle="h12"
@@ -98,6 +98,7 @@ function App() {
         renderItem={(item) => <Item item={item} />}
         trigger={<View testID="meet" style={{ height: 30 }}><Text>MeetTrigger</Text></View>}
       />
+      <View testID="restore-time" style={{ height: 20 }} onPress={() => meet.set("2026-10-12T02:45")} />
       <DatePicker
         range
         value={stay()}
