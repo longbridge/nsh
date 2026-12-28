@@ -13167,7 +13167,9 @@ class Player {
       target.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     };
     this.undrawnFocus = (e) => {
-      if (!this.root.contains(e.target) || !e.isTrusted || document.documentElement.getClientRects().length) return;
+      // The window's own blur comes here too, and a window is no Node.
+      if (!(e.target instanceof Node && this.root.contains(e.target))) return;
+      if (!e.isTrusted || document.documentElement.getClientRects().length) return;
       quiet(e);
       if (e.type === "blur") requestAnimationFrame(() => back(e.target));
     };

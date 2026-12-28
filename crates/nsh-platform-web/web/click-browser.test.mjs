@@ -218,6 +218,8 @@ test('Enter answers an alert over the host of a sandboxed iframe, and the field 
   const field = p.view(2)._field;
   let left = 0;
   field.addEventListener('blur', () => { left++; });
+  let errors = 0;
+  addEventListener('error', () => { errors++; });
   let tries = 0;
   await until('the field has the focus', () => {
     if (document.activeElement === field) return true;
@@ -238,8 +240,10 @@ test('Enter answers an alert over the host of a sandboxed iframe, and the field 
   await until('Enter reaches the app', () => pressed);
   await pause();
   await until('the field has the focus again', () => document.activeElement === field);
+  // As the browser does when the user goes to another window.
+  dispatchEvent(new FocusEvent('blur'));
   // To the alert: the app does not hear what the host does to the focus.
-  parent.postMessage({ result: heard.join() + ', left ' + left }, '*');
+  parent.postMessage({ result: heard.join() + ', left ' + left + ', errors ' + errors }, '*');
 </script>`;
     return `<!doctype html><body style="margin:0"><iframe sandbox="allow-scripts" style="width:300px;height:200px;border:0"></iframe>
 <script type="module">
@@ -259,5 +263,5 @@ test('Enter answers an alert over the host of a sandboxed iframe, and the field 
   });
   frame.srcdoc = ${JSON.stringify(app).replaceAll('</script', '<\\/script')};
 </script>`;
-  }), '1, left 1');
+  }), '1, left 1, errors 0');
 });
