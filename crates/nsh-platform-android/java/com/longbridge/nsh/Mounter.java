@@ -1375,6 +1375,11 @@ final class Mounter {
             Dynamic d = statics.get(childId);
             applyDynamic(child, d != null ? d : new Dynamic());
         }
+        if (child.getParent() == group && group instanceof Box) {
+            ((Box) group).moveChild(child, beforeId >= 0 ? views.get(beforeId) : null);
+            if (parent instanceof ScrollBox) markStickyDirty((ScrollBox) parent);
+            return;
+        }
         // Moved with the focus inside (the views of a layout-only parent that gets an Android view, #5929):
         // removing it gives the focus to the window's root, and the keys typed next with it. The focus is
         // taken back once the view is in again, a move the app does not hear (`moving`).
