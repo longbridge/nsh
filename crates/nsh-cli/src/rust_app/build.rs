@@ -470,7 +470,11 @@ impl RustApp {
             if release { "" } else { " (debug)" },
             crate::runtime::other_triple(platform, triple)
         );
-        let features = self.rust_runner_args(platform, release);
+        let mut features = self.rust_runner_args(platform, release);
+        if use_rust_dev_dylib(platform, release, self.shared, triple) {
+            features.push("--features".into());
+            features.push("dev-dylib".into());
+        }
         let features: Vec<&str> = features.iter().map(String::as_str).collect();
         self.build_profiled(
             &self.workspace,
@@ -1766,6 +1770,79 @@ fn hash_dir_stat_cached(
         }
     }
     Ok(())
+}
+
+/// Build script emitted for `rust-macos` and `rust-linux` so debug builds
+/// using `--features dev-dylib` embed `@rpath` entries pointing at the build's
+/// `deps/` directory and the Rust toolchain's `target-libdir`, allowing the
+/// binary to launch standalone without `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`.
+pub(super) const RUST_DEV_DYLIB_BUILD_RS: &str = r#"//! Embeds runtime library search paths (`-Wl,-rpath`) when built with
+//! `--features dev-dylib` so the dynamically linked debug runner launches
+//! directly without `DYLD_LIBRARY_PATH` or `LD_LIBRARY_PATH`.
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=RUSTC");
+    if std::env::var_os("CARGO_FEATURE_DEV_DYLIB").is_none() {
+        return;
+    }
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "macos" && target_os != "linux" {
+        return;
+    }
+    if let Ok(out) = std::env::var("OUT_DIR") {
+        if let Some(profile) = std::path::Path::new(&out).ancestors().nth(3) {
+            println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{}/deps", profile.display());
+        }
+    }
+    if target_os == "macos" {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/deps");
+    } else {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN/deps");
+    }
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if let Ok(output) = std::process::Command::new(rustc)
+        .args(["--print", "target-libdir"])
+        .output()
+        && output.status.success()
+    {
+        let libdir = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !libdir.is_empty() {
+            println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{libdir}");
+        }
+    }
+}
+"#;
+
+/// Whether a pure Rust app's runner build should link dynamically against
+/// `<ws>/rust-dev-dylib` for fast incremental relinking: debug native builds
+/// on macOS and Linux in user workspaces, unless `NSH_DEV_DYLIB=0` opts out.
+pub(super) fn use_rust_dev_dylib(
+    platform: Platform,
+    release: bool,
+    shared: bool,
+    triple: Option<&str>,
+) -> bool {
+    use_rust_dev_dylib_with(
+        platform,
+        release,
+        shared,
+        triple,
+        env::var_os("NSH_DEV_DYLIB").as_deref(),
+    )
+}
+
+pub(super) fn use_rust_dev_dylib_with(
+    platform: Platform,
+    release: bool,
+    shared: bool,
+    triple: Option<&str>,
+    opt_out: Option<&std::ffi::OsStr>,
+) -> bool {
+    !release
+        && !shared
+        && triple.is_none()
+        && matches!(platform, Platform::MacOs | Platform::Linux)
+        && !opt_out.is_some_and(|v| v == "0")
 }
 
 /// Configures a faster native linker (`wild`, `mold`, `ld.lld` on Linux;

@@ -677,62 +677,49 @@ fn a_rust_runner_turns_web_views_on_like_its_package() {
 }
 
 #[test]
-fn rust_runners_turn_on_every_feature_in_development_and_used_ones_in_packages() {
+fn rust_runners_keep_used_features_in_development_and_packages() {
     use crate::runtime::Platform;
-    let unused = || -> (Vec<&'static str>, bool) { panic!("development reads no code") };
-    // `nsh run`: every feature the platform crate has of the list.
-    let dev = super::rust_runner_features(Platform::MacOs, false, unused);
-    assert_eq!(dev[0], "--features");
-    let all = super::rust_app_platform_features("nsh-platform-macos");
-    assert_eq!(
-        dev[1],
-        all.iter()
-            .map(|f| format!("nsh-platform-macos/{f}"))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    assert!(dev[1].contains("nsh-platform-macos/editor"), "{dev:?}");
-    let linux = super::rust_runner_features(Platform::Linux, false, unused);
-    assert!(
-        linux[1]
-            .ends_with("nsh-platform-linux/net,nsh-platform-linux/sound,nsh-platform-linux/webp")
-    );
-    let windows = super::rust_runner_features(Platform::Windows, false, unused);
-    assert!(windows[1].ends_with("nsh-platform-windows/net,nsh-platform-windows/webp"));
-    // A package: only what the code uses, of what the crate has.
-    assert!(super::rust_runner_features(Platform::MacOs, true, || (vec![], true)).is_empty());
-    assert_eq!(
-        super::rust_runner_features(Platform::MacOs, true, || (
-            vec!["plot", "net", "math"],
-            true
-        )),
-        [
-            "--features",
-            "nsh-platform-macos/math,nsh-platform-macos/plot"
-        ]
-    );
-    assert_eq!(
-        super::rust_runner_features(Platform::Linux, true, || (vec![], true)),
-        [
-            "--features",
-            "nsh-platform-linux/sound,nsh-platform-linux/webp"
-        ]
-    );
-    // The WebP decoder whatever the code spells: data names it.
-    assert_eq!(
-        super::rust_runner_features(Platform::Linux, true, || (vec![], false)),
-        ["--features", "nsh-platform-linux/webp"]
-    );
-    assert_eq!(
-        super::rust_runner_features(Platform::Windows, true, || (vec![], false)),
-        ["--features", "nsh-platform-windows/webp"]
-    );
-    // What `nsh.json` keeps, whatever the code spells.
+    // Both `nsh run` (`release = false`) and `nsh package` (`release = true`)
+    // trim unused optional features based on what the app's Rust code uses.
+    for release in [false, true] {
+        assert!(
+            super::rust_runner_features(Platform::MacOs, release, || (vec![], true)).is_empty()
+        );
+        assert_eq!(
+            super::rust_runner_features(Platform::MacOs, release, || (
+                vec!["plot", "net", "math"],
+                true
+            )),
+            [
+                "--features",
+                "nsh-platform-macos/math,nsh-platform-macos/plot"
+            ]
+        );
+        assert_eq!(
+            super::rust_runner_features(Platform::Linux, release, || (vec![], true)),
+            [
+                "--features",
+                "nsh-platform-linux/sound,nsh-platform-linux/webp"
+            ]
+        );
+        // The WebP decoder whatever the code spells: data names it.
+        assert_eq!(
+            super::rust_runner_features(Platform::Linux, release, || (vec![], false)),
+            ["--features", "nsh-platform-linux/webp"]
+        );
+        assert_eq!(
+            super::rust_runner_features(Platform::Windows, release, || (vec![], false)),
+            ["--features", "nsh-platform-windows/webp"]
+        );
+    }
+    // What `nsh.json` keeps, whatever the code spells (dev and release alike).
     super::set_rust_kept_features(vec!["math".into(), "js".into()]);
-    assert_eq!(
-        super::rust_runner_features(Platform::MacOs, true, || (vec![], false)),
-        ["--features", "nsh-platform-macos/math"]
-    );
+    for release in [false, true] {
+        assert_eq!(
+            super::rust_runner_features(Platform::MacOs, release, || (vec![], false)),
+            ["--features", "nsh-platform-macos/math"]
+        );
+    }
     assert_eq!(
         super::rust_web_features(|| vec!["shader", "websocket", "updater"]),
         ["nsh-platform-web/shader", "nsh-platform-web/math"]
@@ -743,7 +730,7 @@ fn rust_runners_turn_on_every_feature_in_development_and_used_ones_in_packages()
         super::rust_web_features(|| vec!["plot", "net", "highlight"]),
         ["nsh-platform-web/highlight", "nsh-platform-web/plot"]
     );
-    assert!(super::rust_runner_features(Platform::Tui, false, unused).is_empty());
+    assert!(super::rust_runner_features(Platform::Tui, false, || (vec![], false)).is_empty());
 }
 
 /// A Rust app has no bundle, which does not keep `shader` (and with it
@@ -6237,5 +6224,101 @@ fn cargo_nshm_cache_hits_on_unchanged_manifests_and_invalidates_on_edit() {
     .unwrap();
     let fp2 = super::cargo_nshm_fingerprint(std::slice::from_ref(&krate)).unwrap();
     assert_ne!(fp1, fp2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pure_rust_desktop_runners_wire_optional_dev_dylib_and_respect_opt_out() {
+    use crate::runtime::Platform;
+    assert!(super::use_rust_dev_dylib_with(
+        Platform::MacOs,
+        false,
+        false,
+        None,
+        None
+    ));
+    assert!(super::use_rust_dev_dylib_with(
+        Platform::Linux,
+        false,
+        false,
+        None,
+        None
+    ));
+    // Opt-out via NSH_DEV_DYLIB=0, release packages, cross builds, shared
+    // workspaces, and non-Unix desktops stay statically linked.
+    assert!(!super::use_rust_dev_dylib_with(
+        Platform::MacOs,
+        false,
+        false,
+        None,
+        Some(std::ffi::OsStr::new("0"))
+    ));
+    assert!(!super::use_rust_dev_dylib_with(
+        Platform::MacOs,
+        true,
+        false,
+        None,
+        None
+    ));
+    assert!(!super::use_rust_dev_dylib_with(
+        Platform::MacOs,
+        false,
+        true,
+        None,
+        None
+    ));
+    assert!(!super::use_rust_dev_dylib_with(
+        Platform::MacOs,
+        false,
+        false,
+        Some("x86_64-apple-darwin"),
+        None
+    ));
+    assert!(!super::use_rust_dev_dylib_with(
+        Platform::Windows,
+        false,
+        false,
+        None,
+        None
+    ));
+
+    let dir = std::env::temp_dir().join(format!("nsh-rust-dev-dylib-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let native = dir.join("native");
+    write_crate(&native, "app-native", "", "");
+    let app = app(
+        &dir,
+        &[("app-native", native)],
+        Some(super::RootConfig {
+            component: "App".into(),
+            theme: None,
+            appearance: None,
+            app_id: Some("com.example.dylib".into()),
+            status_bar: None,
+            url_schemes: Vec::new(),
+            links: None,
+            window: None,
+            application: None,
+            capabilities: None,
+            translations: None,
+            app_info: "{}".into(),
+        }),
+    );
+    app.write_workspace().unwrap();
+    let dylib_toml =
+        std::fs::read_to_string(app.workspace.join("rust-dev-dylib/Cargo.toml")).unwrap();
+    assert!(
+        dylib_toml.contains("crate-type = [\"dylib\"]"),
+        "{dylib_toml}"
+    );
+    for runner in ["rust-macos", "rust-linux"] {
+        let toml = std::fs::read_to_string(app.workspace.join(runner).join("Cargo.toml")).unwrap();
+        assert!(toml.contains("dev-dylib = [\"dep:"), "{toml}");
+        assert!(toml.contains("optional = true"), "{toml}");
+        let main = std::fs::read_to_string(app.workspace.join(runner).join("main.rs")).unwrap();
+        assert!(main.contains("#[cfg(feature = \"dev-dylib\")]"), "{main}");
+        let build = std::fs::read_to_string(app.workspace.join(runner).join("build.rs")).unwrap();
+        assert!(build.contains("CARGO_FEATURE_DEV_DYLIB"), "{build}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

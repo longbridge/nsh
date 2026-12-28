@@ -1348,13 +1348,20 @@ program that describes them, builds the hosts and runners with them, and does ev
   applies what waits first.
 - **Rust apps.** With `"root": "<path in the crate>"` in `nsh.json` (in the first crate `"rust"` lists), the app's
   directory resolves to its `nsh.json` (`entry::resolve`; a named `App.tsx` stays the TSX entry), and the app runs with
-  no JS: `rust_app::RootConfig` (with `"theme"`, `"appearance"`, `"statusBar"` and `"id"`) adds the members `rust-linux`,
-  `rust-macos`, `rust-windows`, `rust-ios` (each the platform's release runner library without its feature `js`, whose
-  `run_rust` mounts the generated `app_root()`), `rust-android` (`nsh::ui_sets!` and `nsh::main!`,
-  `nsh-platform-android` without `js`; the APK's manifest gets the `com.longbridge.nsh.RUST` meta-data `AppActivity`
-  reads) and `rust-web` (`docs/dev/web.md`), and the root to `test` (`app_root()`: `open(".")` of a test
+  no JS: `rust_app::RootConfig` (with `"theme"`, `"appearance"`, `"statusBar"` and `"id"`) adds the members
+  `rust-dev-dylib`, `rust-linux`, `rust-macos`, `rust-windows`, `rust-ios` (each the platform's release runner library
+  without its feature `js`, whose `run_rust` mounts the generated `app_root()`), `rust-android` (`nsh::ui_sets!` and
+  `nsh::main!`, `nsh-platform-android` without `js`; the APK's manifest gets the `com.longbridge.nsh.RUST` meta-data
+  `AppActivity` reads) and `rust-web` (`docs/dev/web.md`), and the root to `test` (`app_root()`: `open(".")` of a test
   starts it). None of them, nor `describe`, links nsh-js, QuickJS, rolldown or the bundler: a Rust app compiles none of
-  them to build, run or package it; `nsh test` runs the crates' `cargo test` and TypeScript tests, so its runner links QuickJS (not the bundler). `RustApp::runtime`, `android` and `web` build those
+  them to build, run or package it; `nsh test` runs the crates' `cargo test` and TypeScript tests, so its runner links
+  QuickJS (not the bundler). Both `nsh run` and `nsh package` trim unused optional platform features based on what the
+  app's Rust code uses and `nsh.json` `"features"` (`rust_runner_features`), and native `nsh run` / `nsh package` skip
+  building `describe` when the crates have no `assets/` directory (even if `tsconfig.json` exists for `App.test.tsx`).
+  On macOS and Linux, debug `nsh run` builds of `rust-macos` / `rust-linux` link dynamically against `rust-dev-dylib`
+  (`--features dev-dylib`, with `-Wl,-rpath` embedded by `build.rs`; `NSH_DEV_DYLIB=0` opts out) so incremental Rust
+  edits link a ~200 KB binary instead of a 100+ MB static executable, while `nsh package` and `--release` stay
+  statically linked. `RustApp::runtime`, `android` and `web` build those
   instead; `nsh package` ships no bundle (`build::rust_root`: the crates' assets only); `nsh run` runs the desktops'
   runner in debug in place (`NSH_APP_DIR`: its `nsh` directory, and the app's logs on stderr; a release build ignores
   it), Catalyst's in an app

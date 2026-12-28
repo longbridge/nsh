@@ -1658,7 +1658,10 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
                 Err(e) => return Err(e),
             }
         }
-        if types && let Some(entry) = command.entry_mut() {
+        if types
+            && needs_describe
+            && let Some(entry) = command.entry_mut()
+        {
             init::write_types_for(entry);
         }
         match dispatch(command.clone()) {
@@ -1674,10 +1677,11 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
 
 /// Whether this command needs the describing program's output (`SetDescription`).
 ///
-/// Pure Rust apps (`nsh.json` `"root"`) without TypeScript, without crate
-/// `assets/` directories, and on non-web non-test commands mount their root
-/// component directly and never read UI set descriptions, skipping a separate
-/// `describe` binary build and link on every run and edit.
+/// Pure Rust apps (`nsh.json` `"root"`) without crate `assets/` directories
+/// mount their root component directly and never read UI set descriptions on
+/// native `nsh run`, `nsh dev`, or `nsh package` — even when `tsconfig.json`
+/// is present for `App.test.tsx`. Only `nsh test`, `nsh check`/`nsh build`
+/// with TypeScript, web targets, or apps with crate `assets/` need `describe`.
 fn needs_describe(
     app: &rust_app::RustApp,
     types: bool,
@@ -1685,7 +1689,7 @@ fn needs_describe(
     command: &Command,
 ) -> bool {
     !app.is_rust_root()
-        || types
+        || (types && matches!(command, Command::Build { .. } | Command::Check { .. }))
         || matches!(command, Command::Test { .. })
         || target == Some(nsh_core::platform::Os::Web)
         || app.has_crate_assets()
@@ -2804,30 +2808,34 @@ mod command_tests {
         let pkg_native = Cli::try_parse_from(["nsh", "package", "--target", "macos"])
             .unwrap()
             .command;
+        let build_cmd = Cli::try_parse_from(["nsh", "build"]).unwrap().command;
+        let check_cmd = Cli::try_parse_from(["nsh", "check"]).unwrap().command;
         let test_cmd = Cli::try_parse_from(["nsh", "test"]).unwrap().command;
         let run_web = Cli::try_parse_from(["nsh", "run", "--target", "web"])
             .unwrap()
             .command;
 
-        assert!(!super::needs_describe(
-            &app,
-            false,
-            Some(nsh_core::platform::Os::MacOs),
-            &run_native
-        ));
-        assert!(!super::needs_describe(
-            &app,
-            false,
-            Some(nsh_core::platform::Os::MacOs),
-            &pkg_native
-        ));
-        // TypeScript tests, `nsh test`, and web target still need describe.
-        assert!(super::needs_describe(
-            &app,
-            true,
-            Some(nsh_core::platform::Os::MacOs),
-            &run_native
-        ));
+        // Native `nsh run` and `nsh package` skip `describe` even when
+        // `tsconfig.json` exists for `App.test.tsx`.
+        for has_ts in [false, true] {
+            assert!(!super::needs_describe(
+                &app,
+                has_ts,
+                Some(nsh_core::platform::Os::MacOs),
+                &run_native
+            ));
+            assert!(!super::needs_describe(
+                &app,
+                has_ts,
+                Some(nsh_core::platform::Os::MacOs),
+                &pkg_native
+            ));
+        }
+        // `nsh build` / `nsh check` with TypeScript, `nsh test`, and web target
+        // still need describe.
+        assert!(!super::needs_describe(&app, false, None, &build_cmd));
+        assert!(super::needs_describe(&app, true, None, &build_cmd));
+        assert!(super::needs_describe(&app, true, None, &check_cmd));
         assert!(super::needs_describe(
             &app,
             false,

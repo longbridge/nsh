@@ -77,7 +77,7 @@ impl RustApp {
         // A Rust app's runners too (`nsh.json` "root"), only then: they
         // name its root component.
         let rust = if self.root.is_some() {
-            ", \"rust-linux\", \"rust-macos\", \"rust-windows\", \"rust-ios\", \"rust-android\", \"rust-web\", \"rust-app\""
+            ", \"rust-dev-dylib\", \"rust-linux\", \"rust-macos\", \"rust-windows\", \"rust-ios\", \"rust-android\", \"rust-web\", \"rust-app\""
         } else {
             ""
         };
@@ -440,6 +440,7 @@ incremental = false
     /// `prompt_for_update` ([`rust_code_use`]) register the prompt's window
     /// ([`Self::rust_sets`]); iOS and Android ask in the system's alert.
     pub(super) fn write_rust_runners(&self, ws: &Path, root: &RootConfig) -> anyhow::Result<()> {
+        self.write_rust_dev_dylib(ws)?;
         let prompts = rust_code_use(self).prompt_for_update;
         for dir in ["rust-linux", "rust-macos", "rust-windows", "rust-ios"] {
             let update_window = prompts && dir != "rust-ios";
@@ -641,6 +642,56 @@ incremental = false
         )
     }
 
+    /// Writes `<ws>/rust-dev-dylib`: a Rust `dylib` crate bundling NSH's
+    /// runtime crates (`nsh-core`, `nsh-base`, `nsh-{macos,linux}-app`,
+    /// `nsh-platform-{macos,linux}`) for desktop debug `nsh run` builds
+    /// (`--features dev-dylib`). Built once per workspace so incremental edits
+    /// to the app's Rust code link a ~200 KB binary instead of a 100+ MB
+    /// static executable. Never enabled for release packages.
+    pub(super) fn write_rust_dev_dylib(&self, ws: &Path) -> anyhow::Result<()> {
+        let pkg = self.bin("rust-dev-dylib");
+        let lib = pkg.replace('-', "_");
+        write(
+            &ws.join("rust-dev-dylib/Cargo.toml"),
+            &format!(
+                "[package]\nname = {pkg:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
+                 [lib]\nname = {lib:?}\npath = \"lib.rs\"\ncrate-type = [\"dylib\"]\n\n\
+                 [dependencies]\nnsh-core = {}\nnsh-base = {}\n\n\
+                 [target.'cfg(target_os = \"macos\")'.dependencies]\n\
+                 nsh-macos-app = {}\nnsh-platform-macos = {}\n\n\
+                 [target.'cfg(target_os = \"linux\")'.dependencies]\n\
+                 nsh-linux-app = {}\nnsh-platform-linux = {}\n",
+                self.nsh.dep("nsh-core", ""),
+                self.nsh.dep("nsh-base", &self.rust_base_keys()),
+                self.nsh.dep("nsh-macos-app", ", default-features = false"),
+                self.nsh.dep(
+                    "nsh-platform-macos",
+                    &self.rust_platform_keys("nsh-platform-macos")
+                ),
+                self.nsh.dep("nsh-linux-app", ", default-features = false"),
+                self.nsh.dep(
+                    "nsh-platform-linux",
+                    &self.rust_platform_keys("nsh-platform-linux")
+                ),
+            ),
+        )?;
+        write(
+            &ws.join("rust-dev-dylib/lib.rs"),
+            "//! Dynamic development runtime library for fast incremental `nsh run`\n\
+             //! relinking on macOS and Linux. Never linked into release packages.\n\n\
+             pub use nsh_base;\n\
+             pub use nsh_core;\n\
+             #[cfg(target_os = \"macos\")]\n\
+             pub use nsh_macos_app;\n\
+             #[cfg(target_os = \"macos\")]\n\
+             pub use nsh_platform_macos;\n\
+             #[cfg(target_os = \"linux\")]\n\
+             pub use nsh_linux_app;\n\
+             #[cfg(target_os = \"linux\")]\n\
+             pub use nsh_platform_linux;\n",
+        )
+    }
+
     /// Writes the crate `<ws>/<dir>` (`rust-linux`, `rust-macos`,
     /// `rust-windows`, `rust-ios`): the platform's release
     /// runner (`nsh-linux-app`, ...) without the feature `js`, whose
@@ -676,12 +727,30 @@ incremental = false
                 false,
             ),
         };
+        let supports_dylib = matches!(dir, "rust-macos" | "rust-linux");
+        let dylib_pkg = self.bin("rust-dev-dylib");
+        let dylib_lib = dylib_pkg.replace('-', "_");
+        let dylib_feature = if supports_dylib {
+            format!("\n[features]\ndev-dylib = [\"dep:{dylib_pkg}\"]\n")
+        } else {
+            String::new()
+        };
+        let dylib_dep = if supports_dylib {
+            format!("{dylib_pkg} = {{ path = \"../rust-dev-dylib\", optional = true }}\n")
+        } else {
+            String::new()
+        };
+        let dylib_extern = if supports_dylib {
+            format!("\n#[cfg(feature = \"dev-dylib\")]\nextern crate {dylib_lib};\n")
+        } else {
+            String::new()
+        };
         write(
             &ws.join(dir).join("Cargo.toml"),
             &format!(
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
-                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n\
-                 [dependencies]\n{lib} = {}\n\
+                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n{dylib_feature}\n\
+                 [dependencies]\n{dylib_dep}{lib} = {}\n\
                  nsh-core = {}\nnsh-base = {}\n{app}\n\n\
                  [target.'cfg({os})'.dependencies]\n{platform} = {}\n",
                 self.bin(dir),
@@ -717,7 +786,7 @@ incremental = false
             &ws.join(dir).join("main.rs"),
             &format!(
                 "//! The Rust app's executable: its root with `nsh/base` and the app's\n\
-                 //! components, on {lib}'s runner; no JS runtime.\n{subsystem}\n\
+                 //! components, on {lib}'s runner; no JS runtime.\n{subsystem}{dylib_extern}\n\
                  fn main(){ret} {{\n    \
                  #[cfg({os})]\n    {{\n        \
                  {platform}::set_ui_sets({sets});{set_components}\n        \
@@ -727,6 +796,9 @@ incremental = false
                 self.root_fn(&cfg, root),
             ),
         )?;
+        if supports_dylib {
+            write(&ws.join(dir).join("build.rs"), RUST_DEV_DYLIB_BUILD_RS)?;
+        }
         // The app's crates' linker arguments and simulator entitlements are
         // written before each build ([`RustApp::build_with`]); leave an
         // existing script in place so repeated builds keep its mtime.
