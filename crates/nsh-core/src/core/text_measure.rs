@@ -1945,6 +1945,10 @@ pub(super) fn narrower_lines<M: TextEngine>(
     if clamp > 0 && lines > clamp {
         return None;
     }
+    // No lines once the engine stops (`UiScaled::set_stop_flag`).
+    if lines < 2 {
+        return None;
+    }
     let (mut lo, mut hi) = (width * ((lines - 1) as f32 / lines as f32), width);
     let mut found = None;
     for _ in 0..8 {

@@ -1002,6 +1002,18 @@ impl<M: TextEngine> Core<M> {
         if found.len() < MIN_BATCH {
             return;
         }
+        if self.text_engine.stopping() {
+            // One empty text for the batch: a call to the platform for each
+            // adds up.
+            let empty = Rc::new(self.text_engine.prepare(&AttributedText::default()));
+            for node in found {
+                if let Some(LeafContext::Text(t)) = self.layout.get_node_context_mut(node) {
+                    t.prepared = Some(empty.clone());
+                    self.measure_cache.record_prepared(node);
+                }
+            }
+            return;
+        }
         let started = self.measure_cache.timing.then(crate::time::Instant::now);
         let colors_from_text = self.text_engine.draws_colors_from_text();
         // The distinct texts to prepare, and which of them each block takes.

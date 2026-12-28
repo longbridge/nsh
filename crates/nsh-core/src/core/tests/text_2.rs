@@ -3601,6 +3601,32 @@ fn cells_shown_again_prepare_nothing() {
     assert_eq!(*c.text_engine.batched.borrow(), [12, 12]);
 }
 
+/// Once the engine stops, a batch of texts left takes one empty text's
+/// typesetting and layout: the platform is not called for each.
+#[test]
+fn texts_left_once_stopped_share_an_empty_one() {
+    let mut c = Core::new(
+        FakeEngine {
+            batches: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    c.set_stop_flag(stop.clone());
+    let labels: Vec<String> = (0..12).map(|i| format!("label {i}")).collect();
+    rows_of(&mut c, 100, &labels);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    c.commit();
+    assert!(c.text_engine.batched.borrow().is_empty());
+    let calls = (c.text_engine.prepares.get() + c.text_engine.layouts.get()) as usize;
+    assert!(
+        calls < labels.len(),
+        "{calls} calls for {} texts",
+        labels.len()
+    );
+}
+
 /// Texts changed together (a list's rows taking other items) are prepared
 /// in one batch before their new sizes are looked at, and are laid out as
 /// an engine preparing each on its own lays them out. A text whose size is

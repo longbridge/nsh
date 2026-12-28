@@ -3199,7 +3199,8 @@ pub struct Engine {
     panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Serializes shutdown with the embedding app's sends.
     host: HostChannel,
-    /// Interrupts running JS when the engine stops.
+    /// Interrupts running JS and cuts the turn under way short when the
+    /// engine stops.
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// The app has quit listeners (`on_app_quit`, `Application.on("quit")`):
     /// a drop gives them [`QUIT_TIMEOUT`] before interrupting JS. So it does
@@ -3513,6 +3514,10 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
                         return false;
                     }
                 }
+            }
+            // The shutdown message is behind what is queued.
+            if driver.state.stopping() {
+                return true;
             }
             driver.turn();
             driver.state.record_perf(started);
@@ -3954,6 +3959,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         // the UI scale (`Core::set_ui_scale`).
         let app_env = config.environment.at_ui_scale();
         let mut core = Core::new(text_engine.clone(), config.viewport / app_env.ui_scale);
+        core.set_stop_flag(stop.clone());
         core.set_ui_scale(app_env.ui_scale);
         // Explicit `<Window>` scenes default to `"platform"` (Windows and
         // Linux quit when the last window closes; macOS stays in the Dock),
@@ -4195,6 +4201,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let js_appearance = core.appearance();
         let state = State {
             core,
+            stop: stop.clone(),
             late_fonts,
             published_content_height: None,
             js_tokens,
@@ -5569,6 +5576,9 @@ fn register_asset_font<M: TextEngine>(
 
 struct State<M: TextEngine> {
     core: Core<M>,
+    /// Set by the dropping [`Engine`], whose thread waits for this one: the
+    /// turn under way ends as soon as it can and shows nothing.
+    stop: Arc<std::sync::atomic::AtomicBool>,
     /// Fonts registered for the app that waited for the WOFF decoder and
     /// then failed, to report ([`State::report_late_fonts`]).
     late_fonts: LateFontErrors,
@@ -6490,6 +6500,10 @@ impl<M: TextEngine> State<M> {
         more
     }
 
+    fn stopping(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
         // Timed for the performance monitor and the trace only. The paced
         // binds below keep their own clock: it bounds them.
@@ -6578,6 +6592,11 @@ impl<M: TextEngine> State<M> {
             let mut runs = self.op_runs.drain(..).peekable();
             let mut run_end = 0;
             while let Some(op) = ops.next() {
+                if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.core
+                        .discard_ops(std::iter::once(op).chain(ops.by_ref()));
+                    break;
+                }
                 self.nodes_changed_since_gc |= changes_nodes(&op);
                 // How many ops after this one belong to its run of props.
                 let at = total - ops.len() - 1;
@@ -6672,6 +6691,23 @@ impl<M: TextEngine> State<M> {
             // in the next round, once JS has handled them, and shows in this
             // batch.
             let answers = self.core.has_due_answers();
+            if self.stopping() {
+                // The sizes in them are not the texts' own.
+                self.events.retain(|event| {
+                    !matches!(
+                        event,
+                        JsEvent::LayoutListener { .. }
+                            | JsEvent::Event(
+                                _,
+                                EventKind::Layout
+                                    | EventKind::TextLayout
+                                    | EventKind::ContentSizeChange,
+                                _,
+                            )
+                    )
+                });
+                break;
+            }
             if self.binds.is_empty()
                 && self.events.is_empty()
                 && !posted
@@ -6742,6 +6778,10 @@ impl<M: TextEngine> State<M> {
 
     /// Publishes the settled turn, even when only its content height changed.
     fn submit_mount(&mut self, sink: &dyn MountSink, batch: Option<MountBatch>) -> bool {
+        // Laid out without its texts: the last frame stays.
+        if self.stopping() {
+            return false;
+        }
         if sink.needs_content_height() {
             // In the platform's points, as the batch's frames.
             let scale = self.core.ui_scale();
@@ -10437,7 +10477,7 @@ mod engine_thread_lost_tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -10482,6 +10522,77 @@ mod engine_thread_lost_tests {
     #[component]
     fn Label() -> impl IntoElement {
         view().child(text("hi"))
+    }
+
+    /// Takes a while over each text, as a platform's engine does over a long
+    /// one, and counts them.
+    struct SlowText {
+        inner: ApproxTextEngine,
+        typeset: Arc<AtomicUsize>,
+    }
+
+    impl TextEngine for SlowText {
+        type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            if !text.text.is_empty() {
+                self.typeset.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.inner.prepare(text)
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+            self.inner.measure(prepared, max_width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+            self.inner.layout(prepared, size)
+        }
+    }
+
+    struct CountingSink(Arc<AtomicUsize>);
+
+    impl MountSink for CountingSink {
+        fn submit(&self, _: MountBatch) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    const TEXTS: usize = 1000;
+
+    #[component]
+    fn ManyTexts() -> impl IntoElement {
+        view().children((0..TEXTS).map(|i| text(format!("text {i}"))))
+    }
+
+    /// The main thread waits for the engine as it drops it: the texts the
+    /// turn under way has left are not typeset, and the frame without them
+    /// is not shown.
+    #[test]
+    fn dropping_the_engine_does_not_wait_for_the_texts_left_to_typeset() {
+        let typeset = Arc::new(AtomicUsize::new(0));
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let count = typeset.clone();
+        let engine = Engine::start(
+            EngineConfig::new(App::Rust(Root::of::<ManyTexts>())),
+            || SlowText {
+                inner: ApproxTextEngine,
+                typeset: count,
+            },
+            CountingSink(submitted.clone()),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while typeset.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(typeset.load(Ordering::SeqCst) > 0, "no text was typeset");
+        drop(engine);
+        let typeset = typeset.load(Ordering::SeqCst);
+        assert!(typeset < TEXTS / 2, "typeset {typeset} of {TEXTS} texts");
+        assert_eq!(submitted.load(Ordering::SeqCst), 0, "showed the frame");
     }
 
     /// A panic ends the engine thread instead of leaving it dead under a

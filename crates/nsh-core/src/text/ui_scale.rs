@@ -8,7 +8,14 @@
 //! platform's points and gives the core what comes back in the app's. The
 //! layouts it makes are the platform's, mounted as they are.
 
-use std::{cell::Cell, ops::Range};
+use std::{
+    cell::{Cell, OnceCell},
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use super::{
     AttachmentAlignments, AttributedText, PrepareRequest, ResolvedTextStyle, TextEngine,
@@ -19,9 +26,15 @@ use crate::geometry::{Bounds, Point, Points, Size};
 /// A text engine typesetting at a UI scale: lengths go to the inner engine
 /// multiplied by it, and come back divided. At 1.0 every call goes through
 /// unchanged.
+///
+/// Every text of the core is typeset through it, so it is also where
+/// typesetting ends once the engine stops ([`UiScaled::set_stop_flag`]).
 pub(crate) struct UiScaled<M> {
     inner: M,
     scale: Cell<f32>,
+    stop: OnceCell<Arc<AtomicBool>>,
+    /// The layout every text takes once `stop` is set.
+    empty: OnceCell<TextLayout>,
 }
 
 impl<M> UiScaled<M> {
@@ -29,7 +42,22 @@ impl<M> UiScaled<M> {
         Self {
             inner,
             scale: Cell::new(1.0),
+            stop: OnceCell::new(),
+            empty: OnceCell::new(),
         }
+    }
+
+    /// Once `stop` is set, texts are typeset as empty ones, so nothing laid
+    /// out from then on may be shown. A call the inner engine is in, a batch
+    /// too, ends first.
+    pub(crate) fn set_stop_flag(&self, stop: Arc<AtomicBool>) {
+        let _ = self.stop.set(stop);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.stop
+            .get()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
     }
 
     pub(crate) fn set_scale(&self, scale: f32) {
@@ -130,6 +158,9 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
     type Prepared = M::Prepared;
 
     fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+        if self.stopping() {
+            return self.inner.prepare(&AttributedText::default());
+        }
         match self.scaled() {
             Some(s) => self.inner.prepare(&text.ui_scaled(s)),
             None => self.inner.prepare(text),
@@ -141,6 +172,9 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
         text: &AttributedText,
         alignments: &AttachmentAlignments,
     ) -> Self::Prepared {
+        if self.stopping() {
+            return self.inner.prepare(&AttributedText::default());
+        }
         match self.scaled() {
             Some(s) => self
                 .inner
@@ -155,6 +189,9 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
         alignments: &AttachmentAlignments,
         options: &TextOptions,
     ) -> Self::Prepared {
+        if self.stopping() {
+            return self.inner.prepare(&AttributedText::default());
+        }
         match self.scaled() {
             Some(s) => self.inner.prepare_with(
                 &text.ui_scaled(s),
@@ -166,6 +203,10 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
     }
 
     fn prepare_batch(&self, texts: &[PrepareRequest<'_>]) -> Vec<Self::Prepared> {
+        if self.stopping() {
+            let empty = AttributedText::default();
+            return texts.iter().map(|_| self.inner.prepare(&empty)).collect();
+        }
         let Some(s) = self.scaled() else {
             return self.inner.prepare_batch(texts);
         };
@@ -195,6 +236,9 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        if self.stopping() {
+            return Size::new(Points::ZERO, Points::ZERO);
+        }
         match self.scaled() {
             Some(s) => self.inner.measure(prepared, max_width.map(|w| w * s)) / s,
             None => self.inner.measure(prepared, max_width),
@@ -202,6 +246,9 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
     }
 
     fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
+        if self.stopping() {
+            return Points::ZERO;
+        }
         match self.scaled() {
             Some(s) => self.inner.measure_advance(prepared) / s,
             None => self.inner.measure_advance(prepared),
@@ -209,6 +256,9 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
     }
 
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
+        if self.stopping() {
+            return None;
+        }
         match self.scaled() {
             Some(s) => self
                 .inner
@@ -239,6 +289,13 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
     }
 
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+        if self.stopping() {
+            let empty = self.empty.get_or_init(|| {
+                let empty = self.inner.prepare(&AttributedText::default());
+                self.inner.layout(&empty, size)
+            });
+            return empty.clone();
+        }
         match self.scaled() {
             Some(s) => self.inner.layout(prepared, size * s),
             None => self.inner.layout(prepared, size),
@@ -246,6 +303,9 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
     }
 
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
+        if self.stopping() {
+            return Vec::new();
+        }
         let lines = self.inner.lines(layout);
         match self.scaled() {
             Some(s) => lines.into_iter().map(|l| unscaled_line(l, s)).collect(),
@@ -254,6 +314,9 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
     }
 
     fn attachments(&self, layout: &TextLayout) -> Vec<Option<Point<Points>>> {
+        if self.stopping() {
+            return Vec::new();
+        }
         let mut places = self.inner.attachments(layout);
         if let Some(s) = self.scaled() {
             for place in places.iter_mut().flatten() {
