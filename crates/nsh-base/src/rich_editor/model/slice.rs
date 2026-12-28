@@ -84,8 +84,12 @@ impl Slice {
     }
 
     /// The slice without `from..to` (in its own coordinates), which must be
-    /// flat (not crossing node boundaries).
+    /// flat (not crossing node boundaries); an error when `from` is after
+    /// `to`.
     pub fn remove_between(&self, from: usize, to: usize) -> Result<Slice, ReplaceError> {
+        if from > to {
+            return Err(ReplaceError("Removing an inverted range".into()));
+        }
         Ok(Slice::new(
             remove_range(&self.content, from + self.open_start, to + self.open_start)?,
             self.open_start,
@@ -314,5 +318,18 @@ mod tests {
         assert_eq!(read(para, 1, 1).unwrap().size(), 0);
         // With no content nothing is open.
         assert_eq!(read(serde_json::json!([]), 1, 1).unwrap(), Slice::empty());
+    }
+
+    #[test]
+    fn remove_between_refuses_an_inverted_range() {
+        let s = schema();
+        let para = Fragment::from(p(&s, vec![t(&s, "hello")]));
+        for open in [0, 1] {
+            let sl = Slice::new(para.clone(), open, open);
+            assert!(sl.remove_between(3, 1).is_err());
+            assert!(sl.remove_between(1, 0).is_err());
+            assert!(sl.remove_between(1, 3).is_ok());
+            assert!(sl.remove_between(2, 2).is_ok());
+        }
     }
 }

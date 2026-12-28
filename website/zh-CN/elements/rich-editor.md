@@ -96,6 +96,10 @@ mount(() => (
 
 编辑器框变矮时（软件键盘顶起页面、窗口被缩小等），如果光标之前就在可视区域内，编辑器会滚动以保持光标可见，像多行 `Input` 一样；光标本来就在视野之外（用户滚去了别处）时，尺寸变化不会把视图拉回光标。
 
+### 鼠标选区
+
+在桌面端，双击一个词，第二次按下鼠标时不要松开，直接拖动就能按整词选择。三击后按住拖动可以按整段选择。反向拖过起点时，最初选中的词或段落仍会保留在选区内。
+
 ### 触摸选区
 
 在 iOS 和 Android 上，编辑器像平台自己的文本视图一样选择文本。长按选中手指下的词，之后移动手指按整词扩展选区；在空白处长按则放置光标。双击选中一个词，三击选中整段。触摸产生的选区两端各有一个手柄（`selectionHandle`，主题 `primary` 色的圆点；在 iOS 上圆点连着一条同色的竖线，沿那一端所在的行），手指拖动手柄即可移动那一端。手指抬起时，系统编辑菜单在选区上方打开，提供剪切、拷贝、粘贴和全选；点按选区会再次打开它，点按光标则打开粘贴和全选。菜单只提供适用的操作：全部选中后不再提供全选，只读编辑器只提供拷贝和全选。每个操作都是编辑器的事务，因此工具栏的 `isActive` 跟随选区，`toggleMark` 作用于它，撤销可以撤回剪切或粘贴。在 iOS 17 及更高版本上，键盘的触控板（按住空格键，或在 iPad 的键盘上用两指）像在文本视图中一样移动光标：沿着一行移动，也能移到上一行或下一行，并滚动以让光标保持可见。点按、键盘、输入法和鼠标的选择方式不变。
@@ -216,6 +220,8 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 
 粗体、斜体和删除线可以从软换行处开始或结束。例如，取消同一段落中第二行的加粗后，RichEditor 会把结束标记 `**` 写在软换行之前。重新导入后，第一行仍是粗体。
 
+选中的标点也会保留粗体、斜体和删除线。例如，在 `点击“保存”继续` 中加粗 `“保存”`，导出 Markdown 再导入后，“保存”这两个字和两侧的引号仍是粗体，前后的文字保持原样。
+
 导入 `[https://example.org](/guide "Guide")` 时，链接显示 `https://example.org`，跳转地址是 `/guide`，标题是 `Guide`。
 链接文字或图片替代文字中的网址（例如 `https://example.org/file_name`）在导出 Markdown 再导入后保持原样。
 引用式链接和图片可以使用文档中任意位置的定义。导出 Markdown 时，目标地址和可选标题会写在链接或图片旁边。
@@ -256,7 +262,7 @@ RichEditor 会将链接文字、图片替代文字、地址和标题中的回车
 | `wrapInList(name, attrs?)` | 用列表包裹选中的块 |
 | `splitListItem(name)` / `sinkListItem(name)` / `liftListItem(name)` | 拆分、缩进或减少缩进列表项 |
 | `undo()` / `redo()` | 撤销或重做修改（需要 `history()`） |
-| `selectAll()`、`setTextSelection(anchor, head?)`、`setNodeSelection(pos)` | 选择 |
+| `selectAll()`、`setTextSelection(anchor, head?)`、`setNodeSelection(pos)` | 选择。`setTextSelection` 的两端超出文档时，取文字的开头或末尾 |
 | `insertText(text)`、`insertContent(content, format?)` | 在选区处插入文字或内容 |
 | `setNodeAttribute(pos, attr, value)` | 设置某位置节点的属性，作为一次可撤销的修改 |
 | `command(name)` | 按名称取无参数的命令：`"splitBlock"`、`"joinBackward"`、`"exitCode"`、`"newlineInCode"`、`"selectParentNode"`…… |
@@ -434,8 +440,36 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 ```
 
 - `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。handler 返回 `false` 时把按键交回（对应 ProseMirror 的 `handleKeyDown` 返回 `false`）：编辑器随后像没有捕获这个键一样移动光标或删除。返回值在下一个 JS 轮次才到，期间文档或选区变了（先输入了别的键），这次交回就会丢弃。
-- `editor.setDecorations(key, decorations)`：不改变文档就能绘制的行内属性、节点属性和[文字里的组件](#components-in-the-text)。它们随每次修改移动，直到再次设置。属性有 `class`，以及与 ProseMirror 一样的 `style`：写成 CSS 声明（`"color: #f00; font-size: 20px"`），可用元素 `style` 支持的属性，并覆盖类名。
+- `editor.setDecorations(key, decorations)`：给行内文字或节点设置样式、隐藏文字，或绘制[文字里的组件](#components-in-the-text)，都不改变文档。装饰会随编辑移动，直到再次设置。属性有 `class`，以及与 ProseMirror 一样的 `style`：写成 CSS 声明（`"color: #f00; font-size: 20px"`），可用元素 `style` 支持的属性，并覆盖类名。
 - `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。两者都可以读取编辑器（`editor.selection`、`editor.getJSON()`……），在它们返回之前，读到的是事务应用前的状态。要修改编辑器，请从 `appendTransaction` 返回事务：在这两个钩子里直接修改编辑器会被拒绝（`run`、`insertContent`、`pasteText` 和 `pasteHTML` 返回 `false`，`dispatch`、`setContent` 和 `setDecorations` 抛出错误）。`on("revision", …)` 收到每次修改，包括输入。
+
+#### 隐藏文字，保留原文
+
+用行内装饰可以隐藏纯文本里的 Markdown 标记。下面的编辑器只显示 `Plan`，星号不占空间。`editor.getText()` 仍然返回 `**Plan**`。
+
+```tsx
+import { RichEditorPlugin, createRichEditor, starterKit } from "nsh/base";
+
+const editor = createRichEditor({
+  content: "**Plan**",
+  plugins: [starterKit(), new RichEditorPlugin("syntax")],
+});
+editor.setDecorations("syntax", [
+  { kind: "inline", from: 1, to: 3, attrs: { style: "display: none" } },
+  { kind: "inline", from: 7, to: 9, attrs: { style: "display: none" } },
+]);
+```
+
+把 `display: none` 写在 `attrs.style` 里。只设置 `attrs.class` 无法隐藏文字。图片、提及等行内叶子节点仍然可见。
+
+第一段文字从位置 1 开始，隐藏范围包含 `from`，不包含 `to`。位置按 UTF-16 码元计数，范围的两端都要落在字符边界上。
+调用 `editor.setDecorations("syntax", [])` 即可重新显示星号。
+
+左右方向键会跳过隐藏的字符。在上例的开头按一次右方向键，光标就移到 `P` 后面。默认情况下，在隐藏范围两端输入的文字仍然可见。
+没有选区时，Backspace 和 Delete 会跳过标记，删除对应方向的可见字符。在开头按 Delete 会删掉 `P`，文档变成 `**lan**`；在 `P` 前按 Backspace 会保留前面的两个星号。
+
+即使段首或段尾有隐藏标记，按 Backspace 或 Delete 也能合并相邻段落，标记会保留。
+用 Ctrl+Backspace 或 Ctrl+Delete 按词删除时（macOS 上把 Ctrl 换成 Option），删除范围内的隐藏标记也会一起删掉。
 
 #### 文字里的组件
 

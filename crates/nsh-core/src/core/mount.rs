@@ -74,6 +74,8 @@ impl<M: TextEngine> Core<M> {
         let has_attachments = self.attachment_blocks.contains(&key);
         let node = &mut self.nodes[key as usize];
         if node.created || node.layout.is_none() {
+            // Put back, or moved: maybe to another window.
+            self.smooth_stale |= self.smooth_windows;
             return;
         }
         let was_opaque_overlay = node.is_overlay();
@@ -450,6 +452,9 @@ impl<M: TextEngine> Core<M> {
             component.slots_changed.set(!component.slots.is_empty());
             flags |= dirty::COMPONENT;
         }
+        if flags & dirty::SCROLL != 0 && self.smooth_windows && self.follow_smooth_wheel(key) {
+            flags |= dirty::SCROLL_BEHAVIOR;
+        }
         flags
     }
 
@@ -749,7 +754,7 @@ impl<M: TextEngine> Core<M> {
             }
             if flags & dirty::PAN != 0 {
                 let mut values = node.rare().gestures;
-                if !node.pan_enabled {
+                if node.prop_bits & prop_bit::PAN_DISABLED != 0 {
                     values.pan_x = None;
                     values.pan_y = None;
                 }
@@ -874,10 +879,12 @@ impl<M: TextEngine> Core<M> {
                         .caret_color
                         .or(node.text_style.caret_color)
                         .or(class.and_then(|c| c.caret_color));
-                    config.style = scaled(
-                        self.inherited_text_style(key).inherit(&node.text_style),
-                        node.rare().paragraph.font_multiplier(self.font_scale),
-                    );
+                    let style = self.inherited_text_style(key).inherit(&node.text_style);
+                    let multiplier = node
+                        .rare()
+                        .paragraph
+                        .font_multiplier(&self.font_scaling, style.font_size);
+                    config.style = scaled(style, multiplier);
                     config.align = directed_align(
                         node.text_style.text_align.unwrap_or_default(),
                         node.rtl && !node.text_style.text_align_physical,

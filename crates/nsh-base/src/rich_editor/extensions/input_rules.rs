@@ -725,7 +725,7 @@ pub(crate) fn mark_match(
 /// A rule that inserts a node of `ty` when the typed text matches, as
 /// Tiptap's `nodeInputRule`. With a first capture group, the group is
 /// replaced by the node (an inline node: `![alt](src)` for an image) and
-/// the typed character is kept before it is replaced; without one, a block
+/// the rest of the match stays, typed text included; without one, a block
 /// node goes in before the textblock and the match is deleted (`---` for a
 /// horizontal rule, leaving the textblock after it).
 pub fn node_input_rule(regex: Regex, ty: NodeType, get_attrs: Option<GetAttrs>) -> InputRule {
@@ -735,23 +735,17 @@ pub fn node_input_rule(regex: Regex, ty: NodeType, get_attrs: Option<GetAttrs>) 
         let mut tr = state.tr();
         match found.group(1).filter(|group| !group.is_empty()) {
             Some(group) => {
-                let full = &found.text;
-                let offset = utf16_len(&full[..full.rfind(group)?]);
-                let mut match_start = start + offset;
-                let mut end = end;
-                if match_start > end {
-                    match_start = end;
-                } else {
-                    end = match_start + utf16_len(group);
-                }
-                let last = full.chars().last()?;
-                let last_len = last.len_utf16();
-                tr.insert_text(
-                    &last.to_string(),
-                    Some(start + found.len_utf16() - last_len),
-                    None,
-                );
-                tr.replace_with(match_start, end, node.into()).ok()?;
+                // The typed text goes in first, over the selection it
+                // replaces, so that the document holds the whole match.
+                let committed = found
+                    .prefix_len
+                    .unwrap_or(end.saturating_sub(start))
+                    .min(found.len_utf16());
+                let typed = utf16_tail(&found.text, committed);
+                tr.insert_text(typed, Some(start + committed), Some(end));
+                let group_start = start + found.group_offset(1)?;
+                let group_end = group_start + utf16_len(group);
+                tr.replace_with(group_start, group_end, node.into()).ok()?;
             }
             None if !found.text.is_empty() => {
                 let at = if ty.is_inline() {
@@ -917,6 +911,65 @@ mod tests {
         assert_eq!(undone.doc().child(0).ty().name(), "paragraph");
         assert_eq!(undone.doc().child(0).text_content(), "# ");
         assert!(!undo_input_rule(&undone, None));
+    }
+
+    // A paragraph of `text` with the image rule and the cursor at its start.
+    fn image_state(text: &str) -> EditorState {
+        use crate::rich_editor::extensions::{ExtensionManager, kit};
+        let starter =
+            kit::starter_kit().configure(serde_json::json!({ "image": { "inline": true } }));
+        let schema = ExtensionManager::with_core(vec![starter])
+            .unwrap()
+            .schema()
+            .clone();
+        let plugins = vec![input_rules(kit::image_rules(&schema))];
+        let state = EditorState::create(EditorStateConfig::new(schema).plugins(plugins)).unwrap();
+        let mut tr = state.tr();
+        tr.insert_text(text, Some(1), None);
+        state.apply(tr).unwrap()
+    }
+
+    // The first paragraph's text, `*` for an image.
+    fn inline(state: &EditorState) -> String {
+        let block = state.doc().child(0);
+        let size = block.content().size();
+        block.text_between(0, size, None, Some("*"))
+    }
+
+    #[test]
+    fn a_node_rule_keeps_the_text_after_a_long_commit() {
+        // A keyboard's suggestion or dictation commits it at once.
+        let state = type_range(&image_state("hello world"), 1, 1, "![a](b)");
+        assert_eq!(inline(&state), "*hello world");
+        let state = type_range(&image_state("x hello"), 3, 3, "![😀](b)");
+        assert_eq!(inline(&state), "x *hello");
+        // Part of the match is in the document already.
+        let state = type_range(&image_state("![a hello"), 4, 4, "](b)");
+        assert_eq!(inline(&state), "* hello");
+    }
+
+    #[test]
+    fn a_node_rule_replaces_the_selection() {
+        let state = type_range(&image_state("![a](bxyz after"), 7, 10, ")");
+        assert_eq!(inline(&state), "* after");
+        let state = type_range(&image_state("x xyz after"), 3, 6, "![a](b)");
+        assert_eq!(inline(&state), "x * after");
+    }
+
+    #[test]
+    fn a_node_rule_with_an_inner_group_keeps_the_typed_character() {
+        let schema = image_state("a").schema().clone();
+        let ty = schema.node_type("image").unwrap();
+        let get_attrs: GetAttrs =
+            Arc::new(|found| Some(Attrs::from_iter([("src".into(), found.group(1)?.into())])));
+        let rule = node_input_rule(Regex::new(r":(\w+):$").unwrap(), ty, Some(get_attrs));
+        let plugins = vec![input_rules(vec![rule])];
+        let state = EditorState::create(EditorStateConfig::new(schema).plugins(plugins)).unwrap();
+        let mut tr = state.tr();
+        tr.insert_text("a:b after", Some(1), None);
+        let state = state.apply(tr).unwrap();
+        assert_eq!(inline(&type_range(&state, 4, 4, ":")), "a:*: after");
+        assert_eq!(inline(&type_range(&state, 1, 1, ":b:")), ":*:a:b after");
     }
 
     #[test]

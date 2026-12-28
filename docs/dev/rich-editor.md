@@ -65,6 +65,11 @@ If moving a space would leave a delimiter against a soft break, a character refe
 that space inside the mark. A link whose label consists of Unicode spaces moves with its label
 when the enclosing mark has to close before it.
 
+CommonMark cannot open emphasis or strikethrough between a letter and punctuation, or close it
+between punctuation and a letter. The writer encodes the letter next to the delimiter as a
+character reference. For example, `**Plan.**&#78;ext` keeps the period bold and `Next` plain.
+The writer and `TextView` share the Unicode punctuation and symbol check in `mdast_parse.rs`.
+
 ## Steps and transactions
 
 Every change is a step: it applies to a document or fails, has a `StepMap` that maps positions across it, inverts
@@ -131,7 +136,15 @@ created. Its hooks:
 - Events: `handle_key_down`, `handle_text_input`, `handle_paste` are asked in plugin order and the first that returns
   `true` consumes the event; the view's default handling runs only when none does. Keymaps and input rules are plugins
   of this kind, so their order in the plugin list is their priority.
-- `decorations`: inline, view and node decorations the view draws without changing the document.
+- `decorations`: inline, replacement, view and node decorations change how the view draws the document.
+  An inline decoration with `display: none` in `attrs.style` hides text like Rust's `Decoration::conceal(from, to)`.
+  The editor checks the style directly, not `attrs.class`. Inline leaves such as images and mentions stay visible.
+  Both the native transaction and its JSON form carry the range and its `spec`. The view maps each run of
+  hidden text to a single drawn offset. The keyboard uses the inline map's zero-width text runs:
+  arrow keys step from the far edge in the direction of travel. When only hidden text separates a caret
+  from the block edge, the Backspace and Delete keymaps see the caret at that edge so they can join
+  blocks or lift list items without a separate selection transaction. Word deletion includes any hidden
+  text inside the deleted span. Linux visual movement keeps one caret stop per hidden range.
 - `view_created` / `view_updated` / `view_destroyed`: the plugin's part of a view's life.
 
 Asynchronous work (a link preview, a spell check, a server's answer) never edits a stored state: when the result comes
@@ -374,7 +387,9 @@ view's box is the range box the text engine placed its attachment at);
 a caret the pointer places at the caret's own position (a press or tap on it) keeps the stored marks, as in
 prosemirror-view, which dispatches no equal selection (`updateSelection`); the position decides, since such a press
 may change the caret's affinity;
-a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step;
+a drag extends through `create_selection_between`. After a double or triple press, `DragOrigin` keeps both ends of
+the pressed word or textblock. As in a long press's sweep, dragging back past it anchors at its end.
+Past the viewport's top or bottom the drag scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step;
 a drag from a press that selected a node keeps the node selected, and moves nothing, until the pointer gets past the
 node (`at_pressed_node`), so a click whose pointer wobbles is still a click. Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
@@ -747,7 +762,9 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
 
 - `TableMap` (`map.rs`): the grid of a table, each slot the offset of the cell covering it, computed as
   prosemirror-tables does with its `problems` (`TableProblem`: collisions, missing cells, overlong row spans,
-  disagreeing column widths, zero size). Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
+  disagreeing column widths, zero size). The width pass visits each cell once. It carries the column count of
+  active rowspans forward and subtracts each span's columns at the first row it no longer covers.
+  Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
   1..=65534), and a grid past `TableMap::MAX_SLOTS` (2^20) maps empty with `TableProblem::TooLarge`, which
   `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. What makes or grows a table refuses to go
   past it too: `create_table`, adding a row or column, a paste of cells (its content then goes in as any other), a

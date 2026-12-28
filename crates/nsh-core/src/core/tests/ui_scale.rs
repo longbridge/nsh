@@ -45,6 +45,10 @@ fn scene() -> Vec<Op> {
                 ("borderWidth", Number(0.5)),
                 ("borderRadius", Number(8.0)),
                 ("boxShadow", Str("0 2px 4px rgba(0,0,0,0.5)")),
+                (
+                    "backgroundImage",
+                    Str("radial-gradient(12px 50%, red, blue)"),
+                ),
                 ("transform", Str("translateX(4px) rotate(10deg)")),
             ],
         ),
@@ -279,7 +283,16 @@ fn view_styles_scale_their_lengths() {
         })
         .unwrap();
     assert_eq!(style.border_radius, px(10.0));
-    let shadow = style.effects.as_ref().unwrap().box_shadows[0];
+    let effects = style.effects.as_ref().unwrap();
+    let shadow = effects.box_shadows[0];
+    let crate::GradientKind::Radial { circle, size, x, y } = effects.background_images[0].kind
+    else {
+        panic!();
+    };
+    assert_eq!(
+        size.radii(circle, point(x, y), size_pt(125.0, 50.0)),
+        size_pt(15.0, 25.0)
+    );
     assert_eq!((shadow.offset_y, shadow.blur), (px(2.5), px(5.0)));
     let ops = style.transform.ops();
     assert_eq!(ops[0].kind, TransformKind::TranslateX);

@@ -107,6 +107,10 @@ error 2 tests: 1 passed, 1 failed (0.9s)
 退出码结束。`nsh init` 会随应用创建一个 `App.test.tsx`，`nsh check` 会连同其他代码一起对测试文件做类型检查
 （`.nsh/types` 中声明了 `nsh/test`）。
 
+无界面测试中，若点击时找不到屏幕上的匹配项，但唯一匹配的视图在视口外或被祖先视图完全裁掉，
+且能从它找到这次操作的目标，报错会给出该视图的位置和尺寸（单位为点）。
+操作仍以 `ERR_NSH_TEST_NOT_FOUND` 失败。
+
 仓库里也可以有用其他测试工具的包。`nsh test` 查找测试文件时，会跳过导入 `bun:test`、`node:test`、`vitest`、`@jest/globals`
 或 `@playwright/test` 而没有导入 `nsh/test` 的文件，并说明跳过了多少个。命令行中写明的文件照常运行；`nsh.json` 的
 `resolve.alias` 替换了某个测试工具时，它的文件也照常运行。

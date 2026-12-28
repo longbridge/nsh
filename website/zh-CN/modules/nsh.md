@@ -1121,7 +1121,7 @@ view().border_2().border_color(move || accent_color().unwrap_or(AdaptiveColor::r
 const fontScale: Accessor<number>;
 ```
 
-用户偏好的文字大小相对于默认大小的比例（`1` 为默认；iOS 上是动态字体，Android 上是字体大小设置），或嵌入它的应用设置的文字大小；应用设置了自己的文字大小时为应用的值（[`setFontScale`](#setfontscale)）。响应式。Rust：`font_scale() -> f32`。除非设置了 `allowFontScaling={false}`，文本本身已经会随之缩放；当其他尺寸（例如文字旁边的图标）也需要跟随时再读取它。
+用户偏好的文字大小相对于默认大小的比例（`1` 为默认；iOS 上是动态字体，Android 上是字体大小设置），或嵌入它的应用设置的文字大小；应用设置了自己的文字大小时为应用的值（[`setFontScale`](#setfontscale)）。响应式。Rust：`font_scale() -> f32`。除非设置了 `allowFontScaling={false}`，文本本身已经会随之缩放；当其他尺寸（例如文字旁边的图标）也需要跟随时再读取它。在 Android 14 及以上，大字放大的倍数小于这个数：为 2 时，24 点的标题按 36 点绘制，旁边用 `fontScale()` 计算尺寸的图标却会放大到 48 点（[文字大小](../docs/device-and-environment.md#文字大小)）。
 
 ### locale
 
@@ -3210,7 +3210,7 @@ interface KeyBindingOptions {
 | `keymap.bind({ … })` | 每个按键组合一次 `on_key` |
 | `keymap.label(keystroke)` | `key_label(keystroke)` |
 
-在 `<Window>` 内创建的绑定是窗口作用域：只有该窗口有焦点时才触发。在应用根创建的绑定是应用级；`scope: "app"` 明确表示这一点，而在应用根写 `scope: "window"` 会报错（没有可作用的窗口）。在桌面端，`forFocus` 绑定无论在哪里创建，都只在有焦点的视图所在的窗口触发，除非写了 `scope: "app"`：键盘切到另一个窗口时，原来的窗口仍保留自己的焦点。Rust 绑定与创建它的组件（所有者）同生命周期；处理函数收到的是你写下的按键组合。
+在 `<Window>` 内创建的绑定是窗口作用域：只有该窗口有焦点时才触发。在应用根创建的绑定是应用级；`scope: "app"` 明确表示这一点，而在应用根写 `scope: "window"` 会报错（没有可作用的窗口）。在桌面端，在视图的事件处理函数（如 `onFocus`）里，或由窗口中的组件、effect 创建的 `forFocus` 绑定，只在那个窗口触发，应用的第一个窗口也一样，除非写了 `scope: "app"`：键盘切到另一个窗口时，原来的窗口仍保留自己的焦点。在其他地方创建的（`await` 之后、应用根中与 `<Window>` 并列的位置）是应用级。Rust 绑定与创建它的组件（所有者）同生命周期；处理函数收到的是你写下的按键组合。
 
 快捷键在 macOS、Windows、Linux 和浏览器中可用（浏览器自己的按键，比如 Ctrl+T 或 Cmd+W，不会传给页面），在接了硬件键盘的 iOS 和 Android 上也可用：iPad 的键盘、在 Mac 上运行的 iPad 应用、平板或 Chromebook 的键盘，以及模拟器的键盘。同一份代码在所有平台上运行；没有键盘时，不会有按键触发这些绑定。
 

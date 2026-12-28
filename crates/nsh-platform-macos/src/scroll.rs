@@ -684,14 +684,17 @@ fn unstretched(p: f32, min: f32, max: f32, r: Rubber) -> f32 {
 /// its deltas having put content at `raw` and it showing at `p`: `(raw,
 /// shown)` after it. Past an edge a move further out stretches the content
 /// ([`stretched`]), and a move back takes the stretch back one to one, as
-/// AppKit's does (what goes past the edge then scrolls the content).
+/// AppKit's does (what goes past the edge then scrolls the content). A view
+/// that does not bounce has no stretch to take back: it stays at the edge,
+/// and a move back scrolls it at once.
 fn gesture_move(raw: f32, p: f32, d: f32, min: f32, max: f32, r: Rubber) -> (f32, f32) {
     if (p < min && d > 0.0) || (p > max && d < 0.0) {
         let shown = p + d;
         return (unstretched(shown, min, max, r), shown);
     }
     let raw = raw + d;
-    (raw, stretched(raw, min, max, r))
+    let shown = stretched(raw, min, max, r);
+    (if r.bounces { raw } else { shown }, shown)
 }
 
 /// The fingers' speed through a trackpad gesture as AppKit's scrolling
@@ -961,17 +964,26 @@ fn limit_zoom(b: &ScrollBehavior, scale: f32, rubber: bool) -> f32 {
     }
 }
 
-/// The offset reported to the engine and in events: UIKit's
-/// `contentOffset`, within the content.
+/// The offset reported to the engine and in events: the one that shows, but
+/// once the fingers lift where they left the content, which the frames then
+/// get to ([`Resampled`]).
 fn reported(state: &ViewState) -> (f32, f32) {
+    let lifted = |s: &ScrollState| !matches!(s.live.phase, Phase::Wheel { gesture: true, .. });
+    content_offset(state, |s| if lifted(s) { goal(s) } else { pos(s) })
+}
+
+/// UIKit's `contentOffset` with the view scrolled to `at`: within the
+/// content.
+fn content_offset(state: &ViewState, at: impl Fn(&ScrollState) -> Offset) -> (f32, f32) {
     let Some(s) = &state.scroll else {
         return (0.0, 0.0);
     };
+    let at = at(s);
     let (mx, my) = s.max((state.frame.size.width.0, state.frame.size.height.0));
     let inset = s.behavior.content_inset.map(|v| v.0);
     (
-        s.x.clamp(0.0, mx) - inset.left,
-        s.y.clamp(0.0, my) - inset.top,
+        at.x.clamp(0.0, mx) - inset.left,
+        at.y.clamp(0.0, my) - inset.top,
     )
 }
 
@@ -1002,7 +1014,7 @@ fn set_phase(view: &NshView, phase: Phase) {
 }
 
 /// Whether the user may scroll `view`.
-fn enabled(view: &NshView) -> bool {
+pub(crate) fn enabled(view: &NshView) -> bool {
     view.state()
         .scroll
         .as_ref()
@@ -1213,18 +1225,22 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
     surface.event(id, kind, EventPayload::Scroll(point(Points(x), Points(y))));
 }
 
-/// Ends a glide, a spring back or a snap a new input interrupts
-/// (`onMomentumEnd` for a glide or a snap after a flick, as UIKit sends
-/// when a drag catches a glide).
+/// Ends what moves or holds the view as something else takes it: a glide, a
+/// spring back or a snap (`onMomentumEnd` for a glide or a snap after a
+/// flick, as UIKit sends when a drag catches a glide), or the user's drag
+/// (`onScrollDragEnd`, which letting go then does not send again).
 fn interrupt(surface: &Rc<Surface>, view: &NshView) {
     settle(surface, view);
-    let momentum = matches!(
-        phase(view),
-        Phase::Coast { momentum: true, .. } | Phase::Animate { momentum: true, .. }
-    );
+    let ended = match phase(view) {
+        Phase::Coast { momentum: true, .. } | Phase::Animate { momentum: true, .. } => {
+            Some(EventKind::MomentumEnd)
+        }
+        Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. } => Some(EventKind::ScrollDragEnd),
+        _ => None,
+    };
     set_phase(view, Phase::Idle);
-    if momentum {
-        emit(surface, view, EventKind::MomentumEnd);
+    if let Some(kind) = ended {
+        emit(surface, view, kind);
     }
 }
 
@@ -1565,7 +1581,7 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
             s.live.alpha = 0.0;
         }
         s.live.report = true;
-        let (x, y) = reported(&state);
+        let (x, y) = content_offset(&state, pos);
         (state.id, x, y, pulled)
     };
     crate::surface::quiet(|| {
@@ -3356,7 +3372,7 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]
 
 /// `ScrollBehavior`.
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
-    let (inset, refresh, held, zoom) = {
+    let (inset, refresh, held, zoom, stopped) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -3372,9 +3388,9 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
         } else {
             1.0
         };
-        if !behavior.enabled && matches!(s.live.phase, Phase::Thumb { .. } | Phase::Wheel { .. }) {
-            s.live.phase = Phase::Idle;
-        }
+        // The user scrolls it and may not any more.
+        let stopped =
+            !behavior.enabled && matches!(s.live.phase, Phase::Thumb { .. } | Phase::Wheel { .. });
         // A refresh in progress keeps the room of the indicator now showing.
         let held = (refresh
             && !s.horizontal
@@ -3382,7 +3398,8 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
             && main(s) < 0.0
             && !matches!(s.live.phase, Phase::Wheel { gesture: true, .. }))
         .then(|| behavior.refresh_inset().0);
-        (inset, refresh, held, (zoom != s.zoom).then_some(zoom))
+        let zoom = (zoom != s.zoom).then_some(zoom);
+        (inset, refresh, held, zoom, stopped)
     };
     if let Some(zoom) = zoom {
         zoom_to(surface, view, zoom, None, false);
@@ -3395,7 +3412,10 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
         update_overlays(view);
     }
     refade(surface, view);
-    if let Some(room) = held {
+    if stopped {
+        end_input(surface, view);
+    } else if let Some(room) = held {
+        interrupt(surface, view);
         let to = current(view).with(false, -room);
         animate_to(surface, view, to, ANIMATION, false, false);
     }
@@ -3434,8 +3454,10 @@ pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool
     }
     let at = |y: f32| current(view).with(false, y);
     if refreshing && pos <= 0.5 {
+        interrupt(surface, view);
         animate_to(surface, view, at(-inset), ANIMATION, false, false);
     } else if !refreshing && pos < 0.0 {
+        interrupt(surface, view);
         animate_to(surface, view, at(0.0), ANIMATION, false, false);
     }
 }
@@ -3741,7 +3763,7 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
         !s.horizontal
             && !s.live.refreshing
             && state.events.contains(EventKind::Refresh)
-            && s.behavior.refreshes(Points(main(s)))
+            && s.behavior.refreshes(Points(goal(s).y))
     };
     if refresh {
         // Shown right away, as UIRefreshControl does; JS turns it off.
@@ -4007,18 +4029,21 @@ pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
     moved_to(surface, view, pos);
 }
 
-/// The grabbed indicator was let go: it fades from now, snapping views
-/// settle on a snap point.
+/// The grabbed indicator was let go.
 pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
-    if !matches!(phase(view), Phase::Thumb { .. }) {
-        return;
+    if matches!(phase(view), Phase::Thumb { .. }) {
+        end_input(surface, view);
     }
-    set_phase(view, Phase::Idle);
+}
+
+/// The user's scroll ends where it is: the indicator fades from now, the
+/// view springs back from past an edge or settles on a snap point.
+fn end_input(surface: &Rc<Surface>, view: &NshView) {
+    interrupt(surface, view);
     if let Some(s) = view.state_mut().scroll.as_mut() {
         s.live.shown = now(surface);
     }
     ensure_ticking(surface, view);
-    emit(surface, view, EventKind::ScrollDragEnd);
     release(surface, view, Offset::default(), 0.0);
 }
 
@@ -4234,6 +4259,11 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, ti
     };
     set_phase(view, Phase::Idle);
     if gesture {
+        // `onScroll` tells first of where the fingers left the content.
+        if let Some(s) = view.state_mut().scroll.as_mut() {
+            s.live.report |= goal(s) != pos(s);
+        }
+        report(surface, view);
         emit(surface, view, EventKind::ScrollDragEnd);
         pulled_to_refresh(surface, view);
     }
@@ -5224,6 +5254,13 @@ mod tests {
             (-120.0, -6.0)
         );
         assert_eq!(gesture_move(-120.0, -6.0, 10.0, 0.0, 600.0, r), (4.0, 4.0));
+        // Without a bounce, fingers that went past an edge scroll back at once.
+        let past = gesture_move(580.0, 580.0, 300.0, 0.0, 600.0, rigid);
+        assert_eq!(past, (600.0, 600.0));
+        assert_eq!(
+            gesture_move(past.0, past.1, -10.0, 0.0, 600.0, rigid),
+            (590.0, 590.0)
+        );
         let refresh = Rubber {
             bounces: true,
             refresh: Some(64.0),

@@ -354,7 +354,7 @@ design and its reasons: `reactive-components.md`.
   | `pixelRatio()`, `Math.round(x * pixelRatio()) / pixelRatio()`, `platform.os` / `version` / `idiom` / `desktop` / `catalyst` | `pixel_ratio()`, `round_to_nearest_pixel(v)`, `os()`, `os_version()`, `idiom()`, `is_desktop()`, `is_catalyst()` |
   | `Intl.NumberFormat()`, `toLocaleString()` (the user's locale) | `locale()` (a `Locale`: `de-DE`; reading subscribes), formatted with a Rust crate: `Intl` and the locale-aware `toLocale*String`s are JS globals of TS apps |
   | `requestAnimationFrame(cb)`, `cancelAnimationFrame` | `request_animation_frame(\|at\| ..)` returns a `Spawned`; in a task `next_frame().await` (an `Instant`), once per frame in a loop |
-  | a view's `direction` style | `.direction(LayoutDirection::Rtl)` (`Styled`); the surface's direction follows the user's language |
+  | a view's `direction` style | `.direction(LayoutDirection::Rtl)` (`Styled`); the surface's direction follows the language the app shows |
   | `import logo from "./logo@2x.png"`, `import font from "./a.ttf"` | `const LOGO: ImageAsset = asset!("logo@2x.png");` (`image(LOGO)` lays out at its natural size), `const A: FontAsset = asset!("a.ttf");` (`.font_family(A.family)`), with `registry.assets(assets!())` (below) |
   | `Image.getSize(src)`, `Image.prefetch(src)` | `image_size(src)` / `prefetch_image(src)`: answers to await in a task |
   | `Clipboard.writeText(text)`, `Clipboard.write({ text, html })`, `await Clipboard.readText()` / `hasText()`, `writeImage(src)`, `readImage()` / `hasImage()`, `readFiles()` (`nsh`'s `Clipboard`) | `set_clipboard_text(text)`, `set_clipboard_item(item)` (a `ClipboardItem`: one item as a plain object of its formats, `text` and `html`, named as GPUI's and the DOM's), `clipboard_text()` / `clipboard_has_text()`, `set_clipboard_image(uri)`, `clipboard_image()` (an `Option<ClipboardImage>`) / `clipboard_has_image()`, `clipboard_files()`: answers to await in a task (the app's `capabilities.clipboard` applies as for JS) |
@@ -648,10 +648,11 @@ The engine hands the core what views may read (`element::Environment`: window, s
 font scale, reduced motion, screen reader, direction, pixel ratio, OS, its version, idiom, locale). The core keeps
 each part in a signal of the surface (`element/ambient.rs`), as it does the theme, the globals and each screen's or modal's
 insets: `window()` and the like read them, so a binding that read a part runs again when it changes and nothing else
-does. The surface's direction follows the user's language: its root's (`Prop::LayoutDirection`, which JS sets from
-the language), else the platform's; in a Rust app the core sets the root's direction from the language from the start
-and again when it changes. A view's `direction` style sets its subtree's, and each node's resolved direction is what
-layout, text and overlay placement read.
+does. The surface's direction follows the language the app shows: the one it picked (`set_locale`), else the one of the
+user's that its translations have (`Core::lays_out_rtl`, which the engine asks before it hands the environment on, and
+again once new translations change the answer). It is the root's (`Prop::LayoutDirection`): JS sets it from the
+environment, and in a Rust app the core does. A view's `direction` style sets its subtree's, and each node's resolved
+direction is what layout, text and overlay placement read.
 
 ## In a terminal
 
@@ -855,7 +856,7 @@ element: at the view's first mount, before the host's native view is sent, the c
 region goes in the host view. Besides the component's own props, JS sets a view's props on the host
 (`nsh_core::element::HOST_PROPS`, declared as `ComponentHostProps`): classes, styles, `testID`, its
 accessibility, `tooltip`, `focusable`,
-`onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragLeave`, `onFileDrop`), the mouse over it
+`onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragOver`, `onFileDragLeave`, `onFileDrop`), the mouse over it
 (`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseUp`), `onContextMenu`, the keyboard focus coming in and
 leaving (`onFocusIn`, `onFocusOut`) and the actions assistive
 technologies perform (`onAccessibilityAction`), so a component is a drop
@@ -926,7 +927,8 @@ bound props, the bound parts of its style, a list's bound layout) are taken off 
 applied as they are, and each bound part becomes a render effect of the graph whose runs queue a `Patch` with the new
 value (`Text`, `Attrs`, `Style`, `Layout`, `Nested`, a list's `Rows`). The core keeps what it applied last per node
 (`BoundNode`) and applies a patch against it with the field diffs of host props and styles, so a change sends only
-what changed.
+what changed. That record is the only one of a bound node's props: its `Expanded` keeps the refs alone, as no patch
+reaches it and it would hold the first values (an image's pixels) for as long as the node is shown.
 
 - **Patches are taken at the start of each commit round**, with the events views emitted, until none are left:
   writes in one event, task or JS turn coalesce into one run of each binding (the graph's batch), and their changes
@@ -1400,7 +1402,9 @@ open on the desktops, each edit reported, until the selected day is pressed agai
 while in a sheet (touch screens, the `sheet` the content is made for) a tap on a day picks it at its time and closes,
 as a single date does: a touch has no double click (`api-naming.md`). Each pick is reported before its `"select"`,
 so an app that controls `open` and does not follow a `"select"` keeps the popup open and closes it itself (a pending
-value committed from its `footer`). The app's `header` and `footer` slots are the popup's first and last children,
+value committed from its `footer`). A draft time follows the current value through a `linked_signal`. Restoring
+the committed value on Cancel restores its time too, including for the trigger's accessibility value.
+The app's `header` and `footer` slots are the popup's first and last children,
 around the content, so their Tab stops come before and after the calendar's. The trigger's keys are bound while it has the
 focus: Return opens and closes (`gpui-base`'s `Confirm`), Delete and Backspace clear while it is closed. The value
 crosses to JS in the HTML inputs' forms (`date`, `datetime-local`), at the precision of `timePrecision`

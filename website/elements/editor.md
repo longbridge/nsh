@@ -73,7 +73,7 @@ of more than 20,000 characters show without the built-in highlighting.
 
 - **Controlled**: pass `value` and set it again in `onChange`, which reports the whole new text. A `value` the app
   changes (a file loaded, a formatter's output) replaces the text as one edit undo takes back, and the carets and
-  folds away from what changed stay where they are.
+  folds away from what changed stay with their text.
 - **Uncontrolled**: pass `defaultValue` and read the text from `onChange` or the ref's `value()`.
 
 An app that keeps its own copy of the text, such as a syntax tree or a language server's document, updates it from
@@ -205,6 +205,7 @@ elsewhere (`keymap`'s keystrokes).
 |---|---|---|
 | Arrows, with Shift to select | Arrows, with Shift to select | Move by character and row |
 | `alt+left` / `alt+right` | `ctrl+left` / `ctrl+right` | Move by word |
+| `cmd+right` | `ctrl+right` | Accept the next word while an inline suggestion is visible |
 | `cmd+left` / `cmd+right`, `home` / `end`, `ctrl+a` / `ctrl+e` | `home` / `end` | The line's first non-blank character (then its start) / the line's end |
 | `cmd+up` / `cmd+down` | `ctrl+home` / `ctrl+end` | The start / end of the text |
 | `pageup` / `pagedown` | `pageup` / `pagedown` | Up / down a page |
@@ -272,6 +273,9 @@ its groups as `$1` and `${name}`.
 
 To add a suffix one line at a time, search for `$` with `regex: true`. Once the caret is at a line end,
 `replace("!")` appends `!` and moves the caret to the end of the next line.
+
+To trim trailing spaces too, search for `[ ]*$` and select the first match. Each call to `replace("!")`
+replaces the spaces with `!` or appends `!` if there are none. It then selects the next line's match.
 
 `inSelection` finds only inside what was selected when it turned on (the carets' lines when nothing was): the scope
 stays while it stays on, through edits, as the selection moves from match to match. `findWithSelection` (`cmd+e` on
@@ -700,8 +704,10 @@ it near the bottom of the window):
   you type and cancels acceptance if you edit inside an extra replacement.
 - An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
   `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
-  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes. A nested placeholder inserts its
-  default text. The first placeholder is selected, Tab and Shift+Tab walk the stops, and placeholders with the same
+  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes.
+  Within a choice, use `\,` for a literal comma and `\|` for a literal pipe. In TypeScript, for example,
+  `insertText: "${1|a\\,b,c|}"` inserts `a,b`. A nested placeholder inserts its default text.
+  The first placeholder is selected, Tab and Shift+Tab walk the stops, and placeholders with the same
   number are selected and edited together. `$0` (else the snippet's end) is last; Escape or an edit outside the
   placeholders ends the walk. Only `"snippet"` items are expanded; another item inserts its text as it is.
 - The list closes as the caret leaves the word, on a space or other punctuation, when the editor loses the focus and
@@ -709,7 +715,12 @@ it near the bottom of the window):
 
 A pause in typing (`inlineCompletionDelay`, 300 ms by default) with no list showing asks for an inline completion:
 `onInlineCompletionRequest({ id, offset, position })`. `presentInlineCompletion(id, text)` shows `text` at the caret in
-a muted color, Tab inserts it, and Escape, an edit or a move clears it.
+a muted color. While the suggestion is visible, press Ctrl+Right (Cmd+Right on macOS) to insert the next word,
+Tab to insert the whole suggestion or Escape to dismiss it. Editing the text or moving the caret also clears it.
+
+For example, with `request.user.name`, pressing the word shortcut twice inserts `request` and then `.user`.
+The editor still shows `.name` at the caret. Each press is one undo step. The editor uses the same word
+boundaries as `moveWordRight` and includes any leading spaces.
 
 ```tsx
 let editor!: EditorRef;

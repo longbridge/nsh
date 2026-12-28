@@ -115,6 +115,10 @@ are cut to a few KB (`… (<n> more characters)` marks what is left), so a long 
 shows all of them. Any failure makes `nsh test` exit with a non-zero code. `nsh init` creates an `App.test.tsx` with
 the app, and `nsh check` type checks test files with the rest (`.nsh/types` declares `nsh/test`).
 
+If a headless press finds no match on screen, the error can still point to a view outside the viewport or entirely
+clipped by an ancestor. When a single match would give the press a target, the error reports the view's bounds
+in points. The press still fails with `ERR_NSH_TEST_NOT_FOUND`.
+
 A repository can also hold a package with tests for another runner. When it looks for test files, `nsh test` leaves out
 those that import `bun:test`, `node:test`, `vitest`, `@jest/globals` or `@playwright/test` instead of `nsh/test`, and
 says how many. A file you name runs, and so do the files of a runner that `resolve.alias` in `nsh.json` replaces.

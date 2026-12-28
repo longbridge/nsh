@@ -229,6 +229,19 @@ mod dirty {
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
 }
 
+/// What a node's props say in a bit each (`Node::prop_bits`).
+mod prop_bit {
+    /// `panEnabled={false}`: its pan listeners and values are kept while
+    /// their native gesture is disabled.
+    pub(super) const PAN_DISABLED: u8 = 1;
+    /// A scroll view sets its own `smoothWheel`, which its behavior has;
+    /// without the bit the behavior has its window's
+    /// ([`super::Core::follow_smooth_wheel`]). Kept in the node, which
+    /// setting any prop writes: in [`super::ScrollState`] it would be one
+    /// more cache line.
+    pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
+}
+
 /// A layout root other than the surface's: screens, modals and header
 /// items are laid out on their own, at a size their container gives them.
 #[derive(Debug, Default)]
@@ -311,15 +324,16 @@ impl Default for Paragraph {
 }
 
 impl Paragraph {
-    /// The factor applied to font sizes for the user's text size setting.
-    fn font_multiplier(&self, font_scale: f32) -> f32 {
+    /// The factor applied to text of `size` for the user's text size setting.
+    fn font_multiplier(&self, scaling: &crate::platform::FontScaling, size: Points) -> f32 {
         if !self.allow_font_scaling {
             return 1.0;
         }
+        let multiplier = scaling.multiplier(size);
         if self.max_font_multiplier >= 1.0 {
-            font_scale.min(self.max_font_multiplier)
+            multiplier.min(self.max_font_multiplier)
         } else {
-            font_scale
+            multiplier
         }
     }
 }
@@ -826,8 +840,8 @@ impl<T: SharedDefault> PartialEq<T> for Sparse<T> {
 }
 
 /// A node's flags about its children's positions among them (`first:`,
-/// `odd:`…) and its own spacing among its siblings, kept in a byte: the
-/// core keeps one record per node.
+/// `odd:`…), its own spacing among its siblings and whether it only wraps
+/// its content, kept in a byte: the core keeps one record per node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Positional(u8);
 
@@ -850,8 +864,13 @@ impl Positional {
     /// and those under it are resolved again on the next insert
     /// (`Core::container_moved`), not on detach.
     const LEFT_CONTAINER: Self = Self(32);
+    /// It is a render's placeholder (`renders.rs`).
+    const RENDER_PLACE: Self = Self(64);
+    /// It only wraps its content: a view that passes its position on, or a
+    /// render's placeholder.
+    const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
     /// A placement watch has recorded a container here or below.
-    const PLACEMENT: Self = Self(64);
+    const PLACEMENT: Self = Self(128);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -981,8 +1000,8 @@ struct Node {
     root: Option<Box<RootState>>,
     /// Recycling slot (or role) of a list cell.
     slot: Option<CellSlot>,
-    /// Keeps pan listeners and values while their native gesture is disabled.
-    pan_enabled: bool,
+    /// What its props say in a bit each ([`prop_bit`]).
+    prop_bits: u8,
     /// A drag source (`dragValue`): it listens to touches (`drag.rs`).
     drag_source: bool,
     /// The native view exists.
@@ -1128,7 +1147,7 @@ struct Rare {
     /// native parent it is inserted into differs (`sync_key_parents`).
     key_parent: Option<NodeId>,
     /// `copyText`: what a copy of its text gives in its place as an
-    /// attachment (or as the content of a render placed there).
+    /// attachment (or as what is shown in one, `Core::attachment_content`).
     copy_text: Option<Arc<str>>,
     /// It stands clear of the software keyboard: `env(keyboard-inset-height)`
     /// reads 0 in it and in its subtree (`Prop::ClearsKeyboard`).
@@ -1290,8 +1309,22 @@ impl Node {
         self.kind == Kind::Overlay || self.fixed_view
     }
 
+    /// It shows in a root view or a window of its own, so what moves its
+    /// parent does not move it.
+    fn shows_apart(&self) -> bool {
+        self.is_overlay() || self.kind == Kind::Modal
+    }
+
     fn is_layout_root(&self) -> bool {
         self.kind.is_root() || self.fixed_view || self.decoration
+    }
+
+    /// Whether it only wraps its content: a view of a component's that says
+    /// so ([`Prop::PassPosition`]), or the placeholder of a render.
+    ///
+    /// [`Prop::PassPosition`]: crate::ops::Prop::PassPosition
+    fn wraps_content(&self) -> bool {
+        self.positional.has(Positional::WRAPS)
     }
 
     pub(super) fn has_ranked_children(&self) -> bool {
@@ -1343,7 +1376,7 @@ impl Node {
     /// on it goes on to the nearest enabled listener around it.
     fn mounted_events(&self) -> EventMask {
         let mut events = self.events;
-        if !self.pan_enabled {
+        if self.prop_bits & prop_bit::PAN_DISABLED != 0 {
             events.set(EventKind::PanStart, false);
             events.set(EventKind::PanEnd, false);
         }
@@ -1569,7 +1602,7 @@ impl Node {
             input: matches!(kind, Kind::Input).then(Box::default),
             root: kind.is_root().then(Box::default),
             slot: None,
-            pan_enabled: true,
+            prop_bits: 0,
             drag_source: false,
             created: false,
             culled: false,
@@ -2206,6 +2239,12 @@ pub struct Core<M: TextEngine> {
     /// op, a layout, a frame set, a view made elsewhere. The columns
     /// culling found are kept while it stays (`cull.rs`).
     cull_epoch: u64,
+    /// What a view with everything selected last reported
+    /// (`selection_ends.rs`).
+    whole_selection: Option<selection_ends::WholeSelection>,
+    /// How the children of long parents a selection reached are listed
+    /// (`selection_ends.rs`).
+    child_orders: std::cell::RefCell<selection_ends::ChildOrders>,
     /// Raised when any node's intrinsic reclaimability changes without a
     /// `cull_epoch` bump (hover/press/focus state or overlay creation).
     reclaim_epoch: u64,
@@ -2427,6 +2466,12 @@ pub struct Core<M: TextEngine> {
     /// the shown overlays' `key_parent` overrides are found again
     /// ([`Core::sync_key_parents`]).
     key_ancestry_dirty: bool,
+    /// A window has had `smoothWheel` on: until one has, no scroll view
+    /// looks for its window's.
+    smooth_windows: bool,
+    /// Scroll views may have another window's `smoothWheel`, or their
+    /// window's from before it changed ([`Core::sync_smooth_wheel`]).
+    smooth_stale: bool,
     /// Mount the states nodes show as parts of a control
     /// ([`MountItem::ProjectStates`]).
     mount_projected: bool,
@@ -2607,7 +2652,7 @@ pub struct Core<M: TextEngine> {
     /// with it (`currentColor`; [`Core::sync_colors`]).
     color_changed: Vec<(Key, NodeId)>,
     /// The user's preferred text size (1.0 is the default).
-    font_scale: f32,
+    font_scaling: crate::platform::FontScaling,
     /// How much larger than the platform's points the surface is drawn
     /// ([`Core::set_ui_scale`]; 1.0 is the default).
     ui_scale: f32,

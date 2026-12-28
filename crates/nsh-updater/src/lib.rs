@@ -1215,8 +1215,13 @@ fn resolve(base: &str, url: &str) -> String {
     }
 }
 
-/// An archive as it arrives: refuses more bytes than the manifest says, and
-/// [`Download::finish`] anything but its hash and size.
+/// The largest archive downloaded when the manifest does not say its size
+/// (`nsh update-manifest` always does): 4 GiB.
+const UNSIZED_LIMIT: u64 = 4 << 30;
+
+/// An archive as it arrives: refuses more bytes than the manifest says (4 GiB
+/// when it says no size), and [`Download::finish`] anything but its hash and
+/// size.
 #[derive(Debug)]
 pub struct Download {
     hash: Sha256,
@@ -1238,12 +1243,19 @@ impl Download {
 
     /// Counts and hashes `chunk`; the bytes so far.
     pub fn update(&mut self, chunk: &[u8]) -> Result<u64, Error> {
-        self.received += chunk.len() as u64;
-        if self.size.is_some_and(|size| self.received > size) {
-            return Err(Error::Download(format!(
-                "more than the {} bytes the manifest says",
-                self.size.unwrap_or_default()
-            )));
+        self.received = self.received.saturating_add(chunk.len() as u64);
+        match self.size {
+            Some(size) if self.received > size => {
+                return Err(Error::Download(format!(
+                    "more than the {size} bytes the manifest says"
+                )));
+            }
+            None if self.received > UNSIZED_LIMIT => {
+                return Err(Error::Download(format!(
+                    "more than {UNSIZED_LIMIT} bytes, and the manifest says no size"
+                )));
+            }
+            _ => {}
         }
         self.hash.update(chunk);
         Ok(self.received)
@@ -2838,6 +2850,12 @@ mod tests {
         let mut short = Download::new(&sha256(b"arc"), Some(7));
         short.update(b"arc").unwrap();
         assert!(short.finish().is_err());
+
+        // Without a size, what arrives still ends somewhere.
+        let mut unsized_ = Download::new(&sha256(bytes), None);
+        unsized_.received = UNSIZED_LIMIT - 7;
+        assert_eq!(unsized_.update(bytes).unwrap(), UNSIZED_LIMIT);
+        assert!(unsized_.update(b"x").is_err());
     }
 
     #[test]

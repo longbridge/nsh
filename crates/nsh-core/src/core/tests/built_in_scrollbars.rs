@@ -803,6 +803,37 @@ fn a_watched_input_reports_its_scrolling_without_a_bar_of_its_own() {
 }
 
 #[test]
+fn an_input_in_a_long_view_takes_another_bar_in_its_place() {
+    let (mut c, _) = input_view(true);
+    // Enough children for a released one to be let go of later.
+    for i in 0..40 {
+        add(&mut c, 100 + i * 2, Tag::View, 2, &[]);
+    }
+    c.commit();
+    let theme = ScrollbarSetting::Themed(std::sync::Arc::new(json!({ "mode": "always" })));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 6,
+            prop: Prop::Scrollbar(theme),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let [(bar, before)] = bars_beside(&batch)[..] else {
+        panic!("the bar made again: {:?}", batch.items)
+    };
+    assert_eq!(before, Some(8), "just above the input");
+    let key = c.key(2).unwrap();
+    let ids: Vec<NodeId> = c.nodes[key as usize]
+        .children
+        .iter()
+        .map(|&k| c.nodes[k as usize].id)
+        .collect();
+    assert_eq!(ids[..3], [6, bar, 8]);
+    assert_eq!(ids.len(), 43);
+}
+
+#[test]
 fn a_theme_of_the_views_own_shows_a_bar_and_false_none() {
     let theme = ScrollbarSetting::Themed(std::sync::Arc::new(json!({ "mode": "always" })));
     let (_, batch) = scroll_view(false, Some(theme));

@@ -56,12 +56,7 @@ fn main() {
     rich_editor::run();
     editor::run();
     other_thread::run();
-    // Reads through hit tests alone.
-    if display::asleep() {
-        println!("accessibility initial disabled: skipped, the display is asleep");
-    } else {
-        initial_disabled::run();
-    }
+    initial_disabled::run();
 }
 
 #[cfg(not(target_os = "macos"))]

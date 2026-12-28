@@ -57,7 +57,7 @@
 //! calendars other than the Gregorian, `NumberFormat`'s `numberingSystem`
 //! option (the tag's extension is honored),
 //! `currencySign: "accounting"` (written as `standard`) and currency names
-//! (written as codes). The constructors need `new`.
+//! (written as codes).
 
 mod collate;
 mod date;

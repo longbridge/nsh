@@ -388,7 +388,8 @@ TSX's `fetch` follows the Fetch standard with the differences that make sense fo
 - **`redirect: "manual"`** gives the 3xx response itself (with its `Location` header) rather than an opaque redirect. `redirect: "error"` rejects on a redirect.
 - **`data:` and `blob:` URLs** are answered locally. `URL.createObjectURL(blob)` makes a `blob:` URL that `fetch` can read until you revoke it.
 - **`asset:/` URLs** are the files the app ships, read from the app's own files with no capability needed ([Reading a file at run time](./images-and-assets.md#reading-a-file-at-run-time)).
-- Browser-only options (`mode`, `credentials`, `cache`, `referrer`, `integrity`, `keepalive`, `priority`) are accepted for compatibility with libraries.
+- **Cookies** are kept on macOS and iOS, by the platform's network stack: a standalone app's as any Mac or iPhone app's, an app embedded in another in memory and by its own id, apart from the host app and from other embedded apps ([Embedding](./embedding.md#working-with-the-host)). `credentials: "omit"` leaves them out. Android, Linux and Windows keep none, so send the session your server gave you in a header where the app runs on several platforms.
+- Browser-only options (`mode`, `referrer`, `integrity`, `keepalive`, `priority`) are accepted for compatibility with libraries. [`cache` and `credentials`](../modules/globals.md#differences-from-browsers) work where the platform keeps an HTTP cache and cookies.
 
 Libraries built on `fetch` (and on `AbortController`, `FormData` and streams) generally work unchanged. There is no `XMLHttpRequest`; native hosts provide the global `WebSocket` and the [`websocket` module](../modules/standard-modules.md), checked against the same grants as `fetch`.
 

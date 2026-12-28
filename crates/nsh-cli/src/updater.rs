@@ -462,16 +462,25 @@ fn write_delta(
             (tar, sha)
         };
         let mut patch = Vec::new();
-        nsh_updater::delta::make(&base, &result, &mut patch)?;
-        Ok((base_sha, result_sha, patch))
+        match nsh_updater::delta::make(&base, &result, &mut patch) {
+            Ok(()) => Ok(Ok((base_sha, result_sha, patch))),
+            Err(nsh_updater::Error::Download(too_large)) => Ok(Err(too_large)),
+            Err(e) => Err(e.into()),
+        }
     })();
     let _ = fs::remove_dir_all(&scratch);
-    let (base, result, patch) =
-        made.with_context(|| format!("a patch from {}", previous.display()))?;
+    let made = made.with_context(|| format!("a patch from {}", previous.display()))?;
     let file = archive
         .file_name()
         .and_then(|f| f.to_str())
         .context("the archive has no file name")?;
+    let (base, result, patch) = match made {
+        Ok(made) => made,
+        Err(too_large) => {
+            ui::warn(format!("no patch from {from} for {file}: {too_large}"));
+            return Ok(None);
+        }
+    };
     if patch.len() as u64 * 10 > bytes.len() as u64 * 9 {
         ui::plain(format!(
             "no patch from {from} for {file}: {} bytes, the archive {}",

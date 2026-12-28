@@ -259,6 +259,22 @@ pub(super) struct FrameGeometry {
     pub(super) selection_margins: (Points, Points),
 }
 
+/// The size [`rounded`] gives a layout root of `size` at `at`.
+pub(super) fn rounded_size(
+    at: taffy::Point<f32>,
+    size: taffy::Size<f32>,
+    ratio: taffy::Size<f32>,
+) -> taffy::Size<f32> {
+    let extent = |at, length, ratio: f32| {
+        let (start, end) = edges(at, length, ratio);
+        ((end - start) / f64::from(ratio)) as f32
+    };
+    taffy::Size {
+        width: extent(at.x, size.width, ratio.width),
+        height: extent(at.y, size.height, ratio.height),
+    }
+}
+
 /// `layout` rounded as Taffy's rounding pass (`taffy::round_layout`) rounds
 /// it, to device pixels of `ratio` pixels per point on each axis
 /// ([`round`]; on a grid surface a Cell is a pixel: [`terminal_layout::Grid::ratio`]),
