@@ -1,6 +1,10 @@
 //! The `TextView` component: a [`Document`] shown with the primitives.
 
-use std::{cell::OnceCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use nsh_core::{
     LinkMenu, LinkMenuItem, PointerEvents, ResizeMode, TouchEvent,
@@ -8,16 +12,14 @@ use nsh_core::{
     desktop::MenuRole,
     element::{
         InContext, Reactive, Renderer, StyleRefinement,
-        desktop::{
-            __register_link_menu, __touch_popup_menu_at, LinkMenuRegistration, MenuItem,
-            popup_menu_at,
-        },
+        desktop::{__register_link_menu, __touch_popup_menu_at, MenuItem, popup_menu_at},
     },
     geometry::{DefiniteLength, Edges, Length},
     keymap::Modifiers,
     platform::Os,
     prelude::*,
 };
+use rustc_hash::FxHashMap;
 
 use super::{
     Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
@@ -374,19 +376,23 @@ impl TextViewApi {
     }
 }
 
-/// Per-`TextView` shared interior state (search match targets and the lazily
-/// registered iOS link-menu handler, which goes with the view).
-#[derive(Default)]
+/// What the blocks of one `TextView` share.
 struct FoundState {
-    matches: std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>,
-    ios_menu: OnceCell<LinkMenuRegistration>,
+    /// The texts holding search matches (`revealRange`).
+    matches: RefCell<FxHashMap<u32, ElementRef>>,
+    /// The `TextView`'s owner, on iOS and Android: link menus outlive the
+    /// rows of the document and go with the view.
+    touch_owner: Option<Owner>,
+    /// The id its link menus report to on iOS, registered for the first link
+    /// that has one; `0` before that.
+    ios_menu: Cell<u32>,
 }
 
 type Found = Rc<FoundState>;
 
 /// The rows a view shows, by their block's place: what `revealRange`
 /// brings into view for a range outside the search matches.
-type Rows = Rc<std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>>;
+type Rows = Rc<RefCell<FxHashMap<usize, ElementRef>>>;
 
 /// The selection of a [`TextView`] changed (`onSelectionChange`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
@@ -591,7 +597,11 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             }
         })
     });
-    let found: Found = Rc::default();
+    let found: Found = Rc::new(FoundState {
+        matches: RefCell::default(),
+        touch_owner: matches!(os(), Os::Ios | Os::Android).then(Owner::current),
+        ios_menu: Cell::new(0),
+    });
     let row_found = found.clone();
     let blocks: Rows = Rc::default();
     let row_blocks = blocks.clone();
@@ -664,10 +674,6 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         found: found.clone(),
         blocks: blocks.clone(),
     });
-    let platform_os = os();
-    let touch_link_menu = matches!(platform_os, Os::Ios | Os::Android);
-    let touch_owner = (platform_os == Os::Android).then(Owner::current);
-    let in_context_menu = touch_link_menu && use_context::<crate::menu::InContextMenu>().is_some();
     // The text outside links listens only when the items have some for it:
     // without a listener the platform's own menu shows there. On iOS and
     // Android `onContextMenu` is secondary-button / indirect-pointer only, so
@@ -795,16 +801,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .__pass_position(true)
                     .element_ref(&root)
                     .child(dynamic(move || {
-                        let cx = Cx::read(
-                            &props,
-                            cx,
-                            plugins.clone(),
-                            math_loaded,
-                            found.clone(),
-                            platform_os,
-                            touch_owner,
-                            in_context_menu,
-                        );
+                        let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
                         if !is_terminal()
                             && props.options.get().streaming
                             && cx.render_table_actions.is_none()
@@ -836,16 +833,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             if notes.is_empty() {
                 return None;
             }
-            let cx = Cx::read(
-                &props,
-                cx,
-                plugins.clone(),
-                math_loaded,
-                found.clone(),
-                platform_os,
-                touch_owner,
-                in_context_menu,
-            );
+            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
             cx.task.set(tasks.get());
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
@@ -982,19 +970,16 @@ struct Cx {
     context_menu: Vec<TextViewMenuItem>,
     context_menu_prop: Prop<Vec<TextViewMenuItem>>,
     scope: Scope<TextViewEvent>,
-    /// The texts holding search matches (`revealRange`) and lazy iOS menu id.
+    /// What the `TextView`'s blocks share.
     found: Found,
     /// Precomputed link menu strategy for this render (avoids per-link `os()`
     /// and `context_menu` scans).
     link_menu_mode: LinkMenuMode,
     /// The `LinkMenu` the links of this render share, made for the first.
     ios_shared_menu: OnceCell<Arc<LinkMenu>>,
-    /// `TextView` component owner on Android so popups survive document
-    /// recycles and clean up when the `TextView` unmounts.
-    touch_owner: Option<Owner>,
-    /// Whether this `TextView` sits inside a `ContextMenu` trigger on a touch
-    /// platform, where links must claim touch holds.
-    in_context_menu: bool,
+    /// Whether the `TextView` is in a `ContextMenu`'s trigger, where links
+    /// with a touch menu claim the hold. Read for the first of them.
+    in_context_menu: OnceCell<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1037,19 +1022,15 @@ fn touch_menu_kind(items: &[TextViewMenuItem]) -> TouchMenuKind {
 }
 
 impl Cx {
-    #[allow(clippy::too_many_arguments)]
     fn read(
         props: &TextViewProps,
         scope: Scope<TextViewEvent>,
         plugins: Rc<MarkdownPlugins>,
         math_loaded: Signal<bool>,
         found: Found,
-        platform_os: Os,
-        touch_owner: Option<Owner>,
-        in_context_menu: bool,
     ) -> Self {
         let context_menu = props.context_menu.get();
-        let link_menu_mode = match platform_os {
+        let link_menu_mode = match os() {
             Os::Ios => LinkMenuMode::Ios(touch_menu_kind(&context_menu)),
             Os::Android => LinkMenuMode::Android(touch_menu_kind(&context_menu)),
             _ => LinkMenuMode::Desktop,
@@ -1087,8 +1068,7 @@ impl Cx {
             found,
             link_menu_mode,
             ios_shared_menu: OnceCell::new(),
-            touch_owner,
-            in_context_menu,
+            in_context_menu: OnceCell::new(),
         }
     }
 
@@ -1110,20 +1090,22 @@ impl Cx {
     /// Lazily registers the `TextView`'s iOS link-menu handler on first eligible
     /// link so link-free `TextView`s allocate and attach nothing.
     fn ios_menu_owner(&self) -> u32 {
-        self.found
-            .ios_menu
-            .get_or_init(|| {
-                let (scope, links) = (self.scope, self.links_prop);
-                __register_link_menu(move |item, url| {
-                    select_context_menu_item(
-                        scope,
-                        links.get_untracked(),
-                        SharedString::from(item.to_owned()),
-                        Some(SharedString::from(url.to_owned())),
-                    );
-                })
-            })
-            .id()
+        let id = self.found.ios_menu.get();
+        if id != 0 {
+            return id;
+        }
+        let owner = self.found.touch_owner.expect("iOS TextView owner");
+        let (scope, links) = (self.scope, self.links_prop);
+        let id = __register_link_menu(owner, move |item, url| {
+            select_context_menu_item(
+                scope,
+                links.get_untracked(),
+                SharedString::from(item.to_owned()),
+                Some(SharedString::from(url.to_owned())),
+            );
+        });
+        self.found.ios_menu.set(id);
+        id
     }
 
     /// Link menu metadata carried on eligible links for iOS's root-level
@@ -1165,7 +1147,10 @@ impl Cx {
     }
 
     fn attach_touch_claim<E: Interactive>(&self, el: E) -> E {
-        if !self.in_context_menu {
+        let in_context_menu = self
+            .in_context_menu
+            .get_or_init(|| use_context::<crate::menu::InContextMenu>().is_some());
+        if !in_context_menu {
             return el;
         }
         let link_ref = element_ref();
@@ -1200,7 +1185,7 @@ impl Cx {
                 self.attach_touch_claim(el.__link_menu(url.clone(), menu))
             }
             LinkMenuMode::Android(kind) => {
-                let Some(owner) = self.touch_owner else {
+                let Some(owner) = self.found.touch_owner else {
                     return el;
                 };
                 if !self.touch_link_eligible(kind, url) {
