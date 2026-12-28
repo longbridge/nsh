@@ -40,6 +40,12 @@ fn aligned(start: f32, len: f32, viewport: f32, offset: f32, align: ScrollAlignm
     }
 }
 
+/// Whether `node` was laid out: its frame is a place in its parent.
+#[inline]
+fn has_frame(node: &super::Node) -> bool {
+    (node.created || node.culled) && node.layout.is_some() && valid(&node.frame)
+}
+
 /// Where a view is, from the last layout (`ref.measure()`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Measurement {
@@ -227,10 +233,10 @@ pub(super) struct Nodes {
 /// `p` added to the node's frame origin (as the walk up from a
 /// descendant has it) is at `scale * p + offset` in its root view.
 #[derive(Clone, Copy, Default)]
-pub(super) struct PageOrigin {
+struct PageOrigin {
     /// 0: never worked out (the nodes' epoch starts at 1).
     epoch: u64,
-    pub(super) scale: f32,
+    scale: f32,
     offset: (f32, f32),
     /// Whether the node hangs from the main tree's root ([`Core::in_tree`]).
     in_tree: bool,
@@ -1154,15 +1160,32 @@ impl<M: TextEngine> Core<M> {
     /// views around it shows it (`Measurement::frame` keeps the size it is
     /// laid out at). What is placed against the view goes by this.
     pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        let m = self.measure(id)?;
-        let scale = self.page_origin(self.key(id).ok()?).scale;
-        Some(Bounds {
-            origin: m.page,
-            size: Size {
-                width: m.frame.size.width * scale,
-                height: m.frame.size.height * scale,
+        self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
+    }
+
+    /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.
+    pub(super) fn shown(&self, key: Key) -> Option<(Bounds<Points>, f32)> {
+        let node = &self.nodes[key as usize];
+        if !has_frame(node) {
+            return None;
+        }
+        let origin = self.page_origin(key);
+        // Detached (not in the tree): no position.
+        if !origin.in_tree {
+            return None;
+        }
+        let scale = origin.scale;
+        let size = node.frame.size;
+        Some((
+            Bounds {
+                origin: point(Points(origin.offset.0), Points(origin.offset.1)),
+                size: Size {
+                    width: size.width * scale,
+                    height: size.height * scale,
+                },
             },
-        })
+            scale,
+        ))
     }
 
     /// [`Self::measure`], with the size of the root view its page position
@@ -1172,7 +1195,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn measure_in_root(&self, id: NodeId) -> Option<(Measurement, Size<Points>)> {
         let key = self.key(id).ok()?;
         let node = &self.nodes[key as usize];
-        if !(node.created || node.culled) || node.layout.is_none() || !valid(&node.frame) {
+        if !has_frame(node) {
             return None;
         }
         let origin = self.page_origin(key);
@@ -1205,7 +1228,7 @@ impl<M: TextEngine> Core<M> {
     /// `key`'s [`PageOrigin`] for the nodes' current epoch, worked out
     /// for it and the ancestors not remembered yet, from the outermost
     /// down.
-    pub(super) fn page_origin(&self, key: Key) -> PageOrigin {
+    fn page_origin(&self, key: Key) -> PageOrigin {
         let epoch = self.nodes.epoch;
         let mut pages = self.nodes.pages.borrow_mut();
         if let Some(&page) = pages.get(key as usize)
