@@ -75,13 +75,25 @@ fn bmp_size(bytes: &[u8]) -> Option<(u32, u32)> {
 /// Sniffs the MIME type of an image from its header using `imagesize`.
 /// Passed to [`set_reader`] by the web gate.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
-    use imagesize::ImageType;
+    use imagesize::{Compression, ImageType};
+    /// The brands of an image whose codec `imagesize` does not tell: those
+    /// of any codec, then AVC's, VVC's and EVC's.
+    const IMAGE_BRANDS: [&[u8]; 12] = [
+        b"mif1", b"msf1", b"mif2", b"miaf", b"avci", b"avcs", b"vvic", b"vvis", b"evbi", b"evbs",
+        b"evmi", b"evms",
+    ];
     Some(match imagesize::image_type(bytes).ok()? {
         ImageType::Jpeg => "image/jpeg",
         ImageType::Png => "image/png",
         ImageType::Gif => "image/gif",
         ImageType::Webp => "image/webp",
-        ImageType::Heif(imagesize::Compression::Av1) => "image/avif",
+        ImageType::Heif(Compression::Av1) => "image/avif",
+        // `imagesize` takes every ISO media file for an image: a movie too.
+        ImageType::Heif(Compression::Unknown)
+            if !bytes.get(8..12).is_some_and(|b| IMAGE_BRANDS.contains(&b)) =>
+        {
+            return None;
+        }
         ImageType::Heif(_) => "image/heic",
         ImageType::Tiff => "image/tiff",
         ImageType::Bmp => "image/bmp",
@@ -148,5 +160,24 @@ mod tests {
         assert_eq!(image_mime(PNG_2X3), Some("image/png"));
         assert_eq!(blob_size(b"not an image"), None);
         assert_eq!(image_mime(b"not an image"), None);
+    }
+
+    #[test]
+    fn a_movie_is_no_image() {
+        let file = |brand: &[u8; 4]| {
+            let mut bytes = b"\0\0\0\x18ftyp".to_vec();
+            bytes.extend(brand);
+            bytes.extend(b"\0\0\0\0isommp42");
+            bytes
+        };
+        for movie in [b"qt  ", b"mp42", b"isom", b"M4V ", b"3gp5"] {
+            assert_eq!(sniff(&file(movie)), None);
+        }
+        assert_eq!(sniff(&file(b"heic")), Some("image/heic"));
+        // Images whose codec `imagesize` does not tell.
+        for image in [b"mif1", b"avci", b"vvic", b"evbi"] {
+            assert_eq!(sniff(&file(image)), Some("image/heic"));
+        }
+        assert_eq!(sniff(&file(b"avif")), Some("image/avif"));
     }
 }
