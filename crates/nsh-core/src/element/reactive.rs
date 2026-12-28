@@ -66,7 +66,7 @@ pub(crate) struct RustData {
     /// Hosts with at least one event handler registered (the core keeps
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
-    listened: rustc_hash::FxHashSet<crate::NodeId>,
+    pub(super) listened: rustc_hash::FxHashSet<crate::NodeId>,
     /// What components read of the core (the free functions of [`super`]).
     pub(crate) ambient: super::Ambient,
     /// The APIs views registered, by host ([`super::Scope::methods`]).

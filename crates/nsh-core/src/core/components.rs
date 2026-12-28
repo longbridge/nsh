@@ -8244,8 +8244,13 @@ impl<M: TextEngine> Core<M> {
         let Some(mut inst) = self.components.instances.remove(&host) else {
             return;
         };
-        self.components.ended.remove(&host);
-        self.components.released_hosts.remove(&host);
+        // Mostly empty, and every component released comes here.
+        if !self.components.ended.is_empty() {
+            self.components.ended.remove(&host);
+        }
+        if !self.components.released_hosts.is_empty() {
+            self.components.released_hosts.remove(&host);
+        }
         self.components.releasing_hosts.insert(host);
         // The app's element in a slot: the holder takes the slot's props.
         self.target_released(host);
@@ -8275,15 +8280,14 @@ impl<M: TextEngine> Core<M> {
             }
             self.apply_actions();
         }
+        self.spare_left_children(host, &mut inst);
+        self.release_regions(std::mem::take(&mut inst.regions), deleted);
         // What it listened to is heard no more. Only the records go here: the
         // listeners hold the app's values, dropped with the instance once
         // everything is released.
-        for id in inst.event_handlers.nodes() {
-            self.components.runtime.set_listened(id, false);
-        }
-        self.spare_left_children(host, &mut inst);
-        self.release_regions(std::mem::take(&mut inst.regions), deleted);
-        self.components.runtime.forget_host(host);
+        self.components
+            .runtime
+            .forget_host(host, inst.event_handlers.nodes());
         if let Some(owner) = inst.cell_owner.take() {
             owner.dispose();
         }

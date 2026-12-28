@@ -27,6 +27,11 @@ thread_local! {
     static LIFETIMES: RefCell<Vec<Weak<()>>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// What each [`Pulse`] that went read of its listeners in its cleanup.
+    static HEARD_AT_CLEANUP: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+}
+
 #[derive(Event)]
 enum PulseEvent {
     Fired,
@@ -34,6 +39,9 @@ enum PulseEvent {
 
 #[component]
 fn Pulse(cx: Scope<PulseEvent>) -> impl IntoElement {
+    crate::element::cleanup(move || {
+        HEARD_AT_CLEANUP.with(|heard| heard.borrow_mut().push(cx.has_listeners()));
+    });
     text("pulse").on_press(move || cx.emit(PulseEvent::Fired))
 }
 
@@ -1064,7 +1072,15 @@ fn a_released_view_leaves_no_listened_records() {
                 let listened = c.components.runtime.listened();
                 assert!(!listened.is_empty(), "{shown:?} in_window={in_window}");
                 assert_eq!(listened, heard_hosts(&c), "{shown:?}");
+                HEARD_AT_CLEANUP.with(|heard| heard.borrow_mut().clear());
                 set(&mut c, false);
+                // Its listeners go after its cleanup, as when it goes alone.
+                let heard = HEARD_AT_CLEANUP.with(|heard| heard.borrow().clone());
+                assert!(!heard.is_empty(), "{shown:?} in_window={in_window}");
+                assert!(
+                    heard.iter().all(|&heard| heard),
+                    "{shown:?} in_window={in_window}: {heard:?}"
+                );
                 let left = c.components.runtime.listened();
                 assert!(
                     left.is_empty(),
