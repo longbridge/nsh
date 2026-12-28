@@ -13,7 +13,7 @@ use markdown::{
 
 use super::{
     autolink, cjk,
-    walk::{Absent, walk},
+    walk::{Found, walk},
 };
 
 /// The characters inserted that values may hold (escapes are read by the
@@ -24,11 +24,11 @@ const INSERTED: [char; 2] = [cjk::MARK, autolink::END];
 /// beside CJK characters as this module says: marks beside emphasis
 /// (`cjk.rs`) and, with `urls`, the ends of bare URLs (`autolink.rs`). And what
 /// the parser need not look for in it.
-pub(super) fn beside_cjk_text(text: &str, urls: bool) -> (Cow<'_, str>, Inserted, Absent) {
+pub(super) fn beside_cjk_text(text: &str, urls: bool) -> (Cow<'_, str>, Inserted, Found) {
     let mut inserted = Inserted::default();
-    let (places, absent) = walk(text, urls);
+    let (places, found) = walk(text, urls);
     if places.is_empty() {
-        return (Cow::Borrowed(text), inserted, absent);
+        return (Cow::Borrowed(text), inserted, found);
     }
     let mut out = String::with_capacity(text.len() + places.len() * cjk::MARK.len_utf8());
     let mut copied = 0;
@@ -39,7 +39,7 @@ pub(super) fn beside_cjk_text(text: &str, urls: bool) -> (Cow<'_, str>, Inserted
         copied = at;
     }
     out.push_str(&text[copied..]);
-    (Cow::Owned(out), inserted, absent)
+    (Cow::Owned(out), inserted, found)
 }
 
 /// Insertions into a text, in order: where each starts in the text as

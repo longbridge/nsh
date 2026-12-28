@@ -37,7 +37,7 @@ use markdown::{
 };
 
 pub use self::incremental::MarkdownStream;
-use self::{container::Segment, walk::Absent};
+use self::{container::Segment, walk::Found};
 pub(crate) use self::{
     incremental::{Incremental, Parsed, SharedBlock},
     streaming::repair_streaming,
@@ -186,9 +186,9 @@ fn parse_trees<'s>(
 /// of the tree again (`offsets.rs`): its positions are offsets in `text`.
 fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     // MDX has no autolink literals.
-    let (mut source, mut inserted, absent) = offsets::beside_cjk_text(text, !parser.options.mdx);
+    let (mut source, mut inserted, found) = offsets::beside_cjk_text(text, !parser.options.mdx);
     let strip = !inserted.is_empty();
-    let mut root = Mdast(parse_tree(parser, &source, first, absent));
+    let mut root = Mdast(parse_tree(parser, &source, first, found));
     if parser.options.math {
         // Pairs of `$` that are prose: their opening `$` escaped, the text
         // is read again, as a whole (emphasis may span the pair); a
@@ -220,7 +220,7 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
                     escaped_dollars.sort_unstable();
                 }
                 current = with_escaped_dollars(&base, &escaped_dollars);
-                root = Mdast(parse_tree(parser, &current, first, absent));
+                root = Mdast(parse_tree(parser, &current, first, found));
                 opens.clear();
                 prose_math(&root, &current, &mut opens);
             }
@@ -228,7 +228,7 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
             // leave a literal `\` inside inline code, autolinks, or math.
             while !settled && retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
                 current = with_escaped_dollars(&base, &escaped_dollars);
-                root = Mdast(parse_tree(parser, &current, first, absent));
+                root = Mdast(parse_tree(parser, &current, first, found));
             }
             if !escaped_dollars.is_empty() {
                 inserted.insert(&escaped_dollars, 1);
@@ -248,9 +248,9 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
 /// as parsed.
 #[cfg(feature = "rich-editor")]
 pub(crate) fn read_tree(text: &str) -> Result<Mdast, String> {
-    let (source, inserted, absent) = offsets::beside_cjk_text(text, true);
+    let (source, inserted, found) = offsets::beside_cjk_text(text, true);
     let mut options = github();
-    absent.leave_out(&mut options.constructs);
+    found.limit(&mut options.constructs);
     let mut root = Mdast(to_mdast(&source, options)?);
     if !inserted.is_empty() {
         offsets::strip_tree(&mut root);
@@ -309,7 +309,7 @@ thread_local! {
     static SOURCES_SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn parse_tree(parser: &Parser, text: &str, first: bool, absent: Absent) -> Node {
+fn parse_tree(parser: &Parser, text: &str, first: bool, found: Found) -> Node {
     #[cfg(test)]
     {
         LONGEST_PARSE.with(|longest| longest.set(longest.get().max(text.len())));
@@ -317,7 +317,7 @@ fn parse_tree(parser: &Parser, text: &str, first: bool, absent: Absent) -> Node 
     }
     let options = |mdx| {
         let mut options = options(parser, first, mdx);
-        absent.leave_out(&mut options.constructs);
+        found.limit(&mut options.constructs);
         options
     };
     let mdx = parser.options.mdx;

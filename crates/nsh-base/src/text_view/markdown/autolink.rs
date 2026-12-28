@@ -13,7 +13,7 @@
 //! every character.
 
 use super::{
-    cjk::{escaped, is_cjk},
+    cjk::is_cjk,
     walk::{ByteSet, byte_set},
 };
 
@@ -24,19 +24,18 @@ pub(super) const END: char = '\u{85}';
 
 /// Where the URL that starts at byte `at` of `source` with a prefix of `prefix`
 /// bytes ends, and whether [`END`] goes there: a bare one that CJK text ends.
-/// `None` where the parser starts none. `in_row` tells whether the line may be a
-/// row of a table.
+/// `None` where the parser starts none. `ends` tells of a `|`, a `>` or a
+/// backtick whether it may end what the URL is in: a cell, a tag or code.
 pub(super) fn url_end(
     source: &str,
     at: usize,
     prefix: usize,
-    mut in_row: impl FnMut(usize) -> bool,
+    mut ends: impl FnMut(usize) -> bool,
 ) -> Option<(usize, bool)> {
     if !may_start(&source.as_bytes()[..at], prefix) {
         return None;
     }
     let bytes = source.as_bytes();
-    let destination = is_destination(&source[..at]);
     let start = at + prefix;
     // Whether its path has started, as far as it was looked for.
     let (mut in_path, mut looked) = (false, start);
@@ -49,29 +48,32 @@ pub(super) fn url_end(
         end += len;
         let c = source[end..].chars().next()?;
         let rest = &source[end + c.len_utf8()..];
-        let at_end = match c {
+        match c {
             // Where the parser ends a literal itself.
-            '<' => true,
-            ']' => !opened && rest.starts_with(['(', '[']),
-            '|' => !escaped(bytes, end) && in_row(end),
-            // The end of the attribute or the destination it is, where it is no
-            // literal: what comes after it is not its own.
-            '"' | '\'' => source[..at].ends_with(c) && ends_tag(rest),
-            ')' | '>' => destination,
-            c => c.is_whitespace(),
-        };
-        if at_end {
-            return Some((end, false));
-        }
-        // All CJK characters are from here on.
-        if !destination && c >= '\u{1100}' {
-            // Letters of any script belong to a path (`/wiki/中文`); before the
-            // path starts, a CJK letter is prose after the host.
-            in_path = in_path || bytes[looked..end].contains(&b'/');
-            looked = end;
-            if is_cjk_punctuation(c) || !in_path && is_cjk(c) {
-                return Some((end, true));
+            '<' => return Some((end, false)),
+            ']' if !opened && rest.starts_with(['(', '[']) => return Some((end, false)),
+            '|' | '>' if ends(end) => return Some((end, false)),
+            '`' if ends(end) => {
+                // Else the URL goes on, over what is not its own if CJK text comes
+                // next. The character ends it, and in code it does nothing.
+                let after = rest.trim_start_matches(|c: char| c.is_ascii_punctuation());
+                return Some((
+                    end,
+                    after.starts_with(|c| is_cjk(c) || is_cjk_punctuation(c)),
+                ));
             }
+            c if c.is_whitespace() => return Some((end, false)),
+            // All CJK characters are from here on.
+            '\u{1100}'.. => {
+                // Letters of any script belong to a path (`/wiki/中文`); before the
+                // path starts, a CJK letter is prose after the host.
+                in_path = in_path || bytes[looked..end].contains(&b'/');
+                looked = end;
+                if is_cjk_punctuation(c) || !in_path && is_cjk(c) {
+                    return Some((end, true));
+                }
+            }
+            _ => {}
         }
         opened |= c == '[';
         end += c.len_utf8();
@@ -80,19 +82,7 @@ pub(super) fn url_end(
 }
 
 /// The ASCII characters that [`url_end`] looks at.
-const MAY_END: ByteSet = byte_set(b"\t\n\x0b\x0c\r \"')<>[]|");
-
-/// Whether a URL after `before` is in angle brackets or the destination of a
-/// link or a definition.
-fn is_destination(before: &str) -> bool {
-    let written = before.trim_end_matches([' ', '\t']);
-    before.ends_with('<') || written.ends_with("](") || written.ends_with("]:")
-}
-
-/// Whether a tag ends at the start of `rest`.
-fn ends_tag(rest: &str) -> bool {
-    rest.starts_with('>') || rest.starts_with("/>")
-}
+const MAY_END: ByteSet = byte_set(b"\t\n\x0b\x0c\r <>[]`|");
 
 /// CJK and full-width punctuation and curly quotation marks: symbols and
 /// punctuation (`、。「」…`), vertical and small forms, and the full-width
@@ -142,15 +132,6 @@ fn may_start(before: &[u8], prefix: usize) -> bool {
         Some(b) => !b.is_ascii_alphabetic(),
         None => true,
     }
-}
-
-/// Whether the parser may find a URL or an e-mail address in `text`.
-pub(super) fn may_have_url(text: &[u8]) -> bool {
-    text.iter().enumerate().any(|(at, b)| match b {
-        b'@' => true,
-        b'h' | b'H' | b'w' | b'W' => prefix(&text[at..]).is_some(),
-        _ => false,
-    })
 }
 
 #[cfg(test)]
@@ -228,6 +209,8 @@ mod tests {
             "[https://a.dev](https://a.dev)**「重点」**",
             "[**https://a.dev**](https://a.dev)**，请看**",
             "[存档](https://b.dev/2020/https://a.dev)，请看",
+            "[跳转](/go?to=https://a.dev)**「重点」**",
+            "![图](/img?src=https://a.dev/b.png \"https://a.dev\")，请看",
             "<a href='https://a.dev'>请看</a>",
             "<img src=\"https://a.dev/b.png\"/>请看",
         ] {
@@ -239,10 +222,16 @@ mod tests {
             "https://a.dev/a[0](b)|，请看",
         );
         check("https://a.dev/o'/，请看", "https://a.dev/o'/|，请看");
-        // Not in code: that ends in the next line, or a destination has the backtick.
+        // Not in code: that ends on the next line, or a destination has the
+        // backtick.
         check(
             "`a\nb` https://a.dev，见 `c`",
             "`a\nb` https://a.dev|，见 `c`",
+        );
+        // In code, which is not certain there.
+        check(
+            "`a\nb` 和 `https://a.dev`**「重点」**",
+            "`a\nb` 和 `https://a.dev|`**「重点」**",
         );
         check(
             "[a](/`b) https://a.dev，见 `c`",
@@ -256,6 +245,8 @@ mod tests {
         for text in [
             "|https://a.dev|重点，|\n|---|---|",
             "> |a|b|\r\n> |---|:-:|\r\n> |https://a.dev|重点，|",
+            // The cell goes on, and so does the link.
+            "|[a\\|b](/c?d=https://a.dev)，|\n|---|",
         ] {
             assert_eq!(prepared(text), text);
         }

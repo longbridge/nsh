@@ -2750,10 +2750,36 @@ mod tests {
                 "bold",
                 &["https://a.dev", "，请看"],
             ),
+            // After a URL inside a destination or a title.
+            (
+                "[跳转](/go?to=https://a.dev)**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            (
+                "[**跳转**](/go?to=https://a.dev)*「重点」*",
+                "italic",
+                &["「重点」"],
+            ),
+            (
+                "![图](/img?src=https://a.dev/b.png)**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            (
+                "[跳转](/go \"见 https://a.dev\")**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
             // After code over two lines.
             ("`a\nb`**注意：**请看`c`", "bold", &["注意："]),
+            (
+                "`a\nb` 和 `https://a.dev`**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
         ] {
-            let (doc, _) = round_trip(md);
+            let (doc, _) = round_trip_inline(md);
             let texts: Vec<_> = doc
                 .child(0)
                 .content()
