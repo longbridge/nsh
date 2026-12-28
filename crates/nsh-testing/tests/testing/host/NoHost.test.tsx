@@ -1,3 +1,4 @@
+import { Image } from "nsh";
 import { expect, open, test } from "nsh/test";
 
 test("without a page host, calls reject", async () => {
@@ -27,9 +28,16 @@ test("what a module's stand-in throws reaches the app as it is", async () => {
     },
   });
   await app.press("label:prefetch");
-  await app.waitFor("text:result: rejected: RangeError SESSION_EXPIRED the session is over");
+  await app.waitFor("text:result: rejected: RangeError: the session is over SESSION_EXPIRED");
   await app.press("label:prefetch");
-  await app.waitFor("text:result: rejected: undefined SESSION_EXPIRED the session is over");
+  await app.waitFor("text:result: rejected: [object Object] SESSION_EXPIRED");
+});
+
+test("what a stand-in's native call rejects with reaches the app as an error", async () => {
+  const load = () => Image.getSize("https://example.com/a.png");
+  const app = await open("./App.tsx", { modules: { nsh: { "Image.prefetch": load } } });
+  await app.press("label:prefetch");
+  await app.waitFor("text:result: rejected: Error: headless runs load no images -");
 });
 
 test("without a page host, posts are dropped", async () => {

@@ -24,7 +24,7 @@ function App() {
   const prefetch = () =>
     Image.prefetch("https://example.com/a.png").then(
       () => result.set("prefetched"),
-      (e: Error & { code?: string }) => result.set(`rejected: ${e.name} ${e.code ?? "-"} ${e.message}`),
+      (e: Error & { code?: string }) => result.set(`rejected: ${e} ${e.code ?? "-"}`),
     );
   return (
     <View>

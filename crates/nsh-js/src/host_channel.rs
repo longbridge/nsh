@@ -534,7 +534,7 @@ pub(crate) fn throw_fake(cx: Ctx, id: u64, e: &Exception) {
     let Some(call) = channel(cx).calls.borrow_mut().remove(&id) else {
         return;
     };
-    // Told by the stack: an error has one, unless the test emptied it.
+    // Only an error has a stack, an empty one when native code made it.
     let thrown = if e.stack.is_some() {
         rethrown(cx, &e.message, properties)
     } else {
@@ -551,7 +551,12 @@ fn rethrown(cx: Ctx, message: &str, properties: &JsonValue) -> V {
         Some("RangeError") => JsError::Range,
         _ => JsError::Error,
     };
-    let e = error(cx, class(message.to_owned()));
+    let e = error(cx, class(String::new()));
+    // Not given to `class`: QuickJS cuts a `TypeError`'s and a `RangeError`'s
+    // at 255 bytes.
+    if let Ok(message) = js::string(cx, message) {
+        let _ = js::define(cx, e.raw(), "message", message, false);
+    }
     for (key, value) in properties.as_object().into_iter().flatten() {
         let given = matches!(
             (key.as_str(), value.as_str()),
@@ -826,7 +831,7 @@ Image.getSize("b.png", {{ at: 2 }}).then((s) => report("size " + s.width));
         host.eval_source(&format!(
             r#"{REPORT}
 import {{ Image }} from "nsh";
-for (let i = 0; i < 4; i++)
+for (let i = 0; i < 6; i++)
   Image.getSize("a.png").catch((e) =>
     report(`${{e instanceof RangeError}} ${{e instanceof Error}} ${{e}} ${{JSON.stringify(e)}}`));
 "#
@@ -834,20 +839,31 @@ for (let i = 0; i < 4; i++)
         .unwrap();
         host.run_jobs();
         let calls = bridge.fake_calls.borrow().clone();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 6);
+        let long = "é".repeat(200);
+        let stack = Some("    at load (test.js:1:1)");
         let thrown = [
             (
-                true,
+                stack,
                 json!({ "name": "RangeError", "message": "expired", "code": "SESSION", "tries": [1, 2] }),
             ),
-            (true, json!({ "name": "AbortError", "message": "given up" })),
-            (false, json!({ "code": "SESSION", "message": "expired" })),
-            (false, json!(404)),
+            (
+                stack,
+                json!({ "name": "AbortError", "message": "given up" }),
+            ),
+            // Native code made it, with no JS running.
+            (
+                Some(""),
+                json!({ "name": "Error", "message": "no network" }),
+            ),
+            (stack, json!({ "name": "RangeError", "message": long })),
+            (None, json!({ "code": "SESSION", "message": "expired" })),
+            (None, json!(404)),
         ];
-        for (call, (is_error, thrown)) in calls.iter().zip(thrown) {
+        for (call, (stack, thrown)) in calls.iter().zip(thrown) {
             let message = thrown.get("message").and_then(JsonValue::as_str);
             let mut exception = Exception::from(message.unwrap_or("404").to_owned());
-            exception.stack = is_error.then(|| "    at load (test.js:1:1)".to_owned());
+            exception.stack = stack.map(str::to_owned);
             exception.thrown = Some(thrown);
             host.throw_module_fake(call.0, &exception);
         }
@@ -856,6 +872,8 @@ for (let i = 0; i < 4; i++)
             [
                 r#"true true RangeError: expired {"code":"SESSION","tries":[1,2]}"#,
                 r#"false true AbortError: given up {"name":"AbortError"}"#,
+                "false true Error: no network {}",
+                &format!("true true RangeError: {long} {{}}"),
                 r#"false false [object Object] {"code":"SESSION","message":"expired"}"#,
                 "false false 404 404",
             ]
