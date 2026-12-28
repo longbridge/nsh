@@ -1116,6 +1116,12 @@ fn whatwg_stripped(uri: &str) -> Cow<'_, str> {
     }
 }
 
+/// Whether a browser reads `url` as a `javascript:` address, which runs code
+/// in the page shown now instead of loading one.
+pub(crate) fn is_script_address(url: &str) -> bool {
+    scheme_of(&whatwg_stripped(url)).is_some_and(|s| s.eq_ignore_ascii_case("javascript"))
+}
+
 /// The scheme `uri` starts with (`[A-Za-z][A-Za-z0-9+.-]*:`), if any.
 fn scheme_of(uri: &str) -> Option<&str> {
     let (scheme, _) = uri.split_once(':')?;

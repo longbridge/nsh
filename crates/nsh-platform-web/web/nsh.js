@@ -2358,8 +2358,9 @@ function importGlue(url, base) {
 /**
  * The script a web view's HTML starts with: the first message from the
  * player carrying `token` hands it the port `window.nsh.postMessage`
- * writes to, and which runs `injectJavaScript` and history steps. The
- * page's own `message` listeners never see that message.
+ * writes to, and which runs `injectJavaScript` and history steps and
+ * brings what the app posts, for the page's `message` listeners. They
+ * never see the message with the port.
  */
 function webBridge(token) {
   return `(() => {
@@ -2397,16 +2398,29 @@ function webBridge(token) {
     if (port || e.source !== parent || e.data !== "nsh:web" || !e.ports[0]) return;
     e.stopImmediatePropagation();
     port = e.ports[0];
+    const { origin } = e;
     port.onmessage = (m) => {
       const d = m.data;
       if (d && d.eval != null) { try { (0, eval)(String(d.eval)); } catch (err) { console.error(err); } }
       else if (d && d.go) history.go(d.go);
+      else if (d && d.message != null) dispatchEvent(new MessageEvent("message", { data: d.message, origin, source: parent }));
       else if (d && d.closes != null) closes = !!d.closes;
     };
     tell(${JSON.stringify(token)});
     for (const data of queue.splice(0)) tell(text(data));
   });
 })();`;
+}
+
+/** The most a web view keeps for a page that has not answered: another
+ * site's page never does. */
+const WEB_VIEW_HELD = 1000;
+
+/** Adds `data` to what is `held` for a web view's page; the oldest goes
+ * once there are `WEB_VIEW_HELD`. */
+function keepForPage(held, data) {
+  if (held.length >= WEB_VIEW_HELD) held.shift();
+  held.push(data);
 }
 
 /// The most bytes of a WebSocket's messages held for an app that does not
@@ -13376,7 +13390,8 @@ class Player {
    * `srcdoc` in a sandbox with an origin of its own (it never reaches the
    * player's page), with a bridge script first: the page's
    * `window.nsh.postMessage(data)` reaches `onMessage`
-   * through a `MessageChannel`, and `injectJavaScript` runs through it.
+   * through a `MessageChannel`, and `injectJavaScript` and what the app
+   * posts reach the page through it.
    * `injectedJavaScriptBeforeContentLoaded` / `injectedJavaScript` are
    * scripts at the document's start and end. A URL loads as it is
    * (sandboxed without its origin when it is the player's own); the browser
@@ -13414,6 +13429,7 @@ class Player {
     el._port = null;
     this.stopReporting(el);
     el._token = html != null && js ? crypto.getRandomValues(new Uint32Array(4)).join("-") : null;
+    el._early = el._token ? [] : null;
     const sandbox = ["allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-downloads"];
     if (js) sandbox.push("allow-scripts");
     // A relative URL is the site's (`linkHref`), which no `<base href>`
@@ -13538,7 +13554,11 @@ class Player {
       // and what the app sends waits here.
       const token = el._token;
       const { port1: port, port2 } = new MessageChannel();
-      const waiting = { held: [], postMessage(data) { this.held.push(data); }, close() { port.close(); } };
+      // What the app posted since a load that brought no token (HTML replaced
+      // since, another site's page) is for this one still.
+      const held = [...(el._port?.held ?? []).filter((data) => "message" in data), ...(el._early ?? [])];
+      const waiting = { held, postMessage(data) { keepForPage(this.held, data); }, close() { port.close(); } };
+      el._early = null;
       port.onmessage = (e) => {
         if (el._port !== waiting || e.data !== token) return;
         port.onmessage = (e) => {
@@ -13900,12 +13920,25 @@ class Player {
         if (!frame) break;
         this.webLoading(el);
         // The frame is another origin: it is loaded again rather than told to.
-        if (frame.hasAttribute("srcdoc")) frame.srcdoc = frame.srcdoc;
+        if (frame.hasAttribute("srcdoc")) {
+          if (el._token) el._early ??= [];
+          frame.srcdoc = frame.srcdoc;
+        }
         else if (frame.getAttribute("src")) frame.src = frame.getAttribute("src");
         this.webNavigation(el, "onLoadStart", true);
         break;
       }
-      case "postMessage": el?._frameEl?.contentWindow?.postMessage(args[0], "*"); break;
+      case "postMessage": {
+        const frame = el?._frameEl;
+        if (!frame) break;
+        // To the app's HTML, not to another site's page the frame shows by
+        // now: over the port, or kept until the HTML has loaded. HTML
+        // without scripts hears nothing.
+        if (el._early) keepForPage(el._early, { message: args[0] });
+        else if (el._port) el._port.postMessage({ message: args[0] });
+        else if (!frame.hasAttribute("srcdoc")) frame.contentWindow?.postMessage(args[0], "*");
+        break;
+      }
       case "injectJavaScript":
       case "goBack":
       case "goForward":
