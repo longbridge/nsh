@@ -669,6 +669,8 @@ editor.run(insertContent({
 
 `open`（默认 `true`）是这个块第一次画出来时的状态：从文档里读（`<details open>`），之后的收合由视图自己记着。按标题行前面的三角开合；收合不是编辑，不是一步撤销、不会把文档标成改过，只读的编辑器也能开合。收起时内容不画，光标也就进不去——里面的光标会移到标题行末尾，想往里走的方向键停在标题行上。
 
+启用 `Details` 时，Markdown 导入和导出会保留折叠块：写成 `<details>` 或 `<details open>`，加上一行的 `<summary>` HTML 元素和 Markdown 正文，`TextView` 也会照常渲染。在视图中展开或收起不会改动文档的 `open` 属性，因此 `getMarkdown()` 导出的仍是初始展开状态。摘要中的行内格式和转义字符会保留，换行会写成 `&#13;` 和 `&#10;`。未闭合的 `<details>`、孤立的 `</details>`，以及未启用 `Details` 的 schema 会将其保留为普通文字。
+
 ## 表格
 
 `TableKit` 提供 Tiptap 的表格：`RichTable`（Tiptap 的 `Table`）、`RichTableRow`、`RichTableHeader` 和 `RichTableCell`。它与 `StarterKit` 一起添加：
