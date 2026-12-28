@@ -18,7 +18,7 @@
 //! ([`Shape`], the outline of `nsh_core::shape`), since GSK's rounded
 //! rectangles only have elliptical corners. Views with circular corners keep
 //! GSK's rounded nodes, which are cheaper, but for a shadow that an older GTK
-//! draws as a cross ([`ContinuousShadow::is_cross`]).
+//! draws as a cross ([`Shape::shadow_slices_overlap`]).
 //!
 //! `maskImage` ([`push_mask`]) draws the topmost gradient of the list, as iOS
 //! and macOS do: its alpha masks the view's box, so what overflows the box
@@ -28,7 +28,7 @@
 //! cache shared by equal geometry, preserving GSK's raster cache while views
 //! move. Animated geometry replaces old entries rather than retaining every frame.
 
-use std::{cell::RefCell, collections::VecDeque};
+use std::{cell::RefCell, collections::VecDeque, sync::OnceLock};
 
 use gtk4::{self as gtk, gdk, graphene, gsk, prelude::*};
 use nsh_core::{
@@ -420,16 +420,6 @@ impl ContinuousShadow {
             && (self.shape.w != other.shape.w || self.shape.h != other.shape.h)
     }
 
-    /// Whether GSK's outset shadow is a cross in `widget`'s window.
-    fn is_cross(&self, widget: &gtk::Widget) -> bool {
-        let (_, _, spread, blur) = self.params;
-        self.shape.shadow_slices_overlap(spread, blur)
-            // The `gl` renderer from 4.18 on is another one.
-            && gtk::minor_version() < 18
-            && (widget.native().and_then(|n| n.renderer()))
-                .is_some_and(|r| r.type_().name() == "GskGLRenderer")
-    }
-
     fn append(self, snapshot: &gtk::Snapshot, widget: &gtk::Widget) {
         // A retained BlurNode still runs its GPU passes on every snapshot.
         // Render immutable decoration once, without downloading its pixels.
@@ -499,7 +489,9 @@ impl ContinuousShadow {
             if resizing {
                 if self.inset {
                     draw_continuous_inset_shadow(snapshot, &self.shape, &self.color, self.params);
-                } else if self.is_cross(widget) {
+                } else if slices_shadows(widget)
+                    && (self.shape).shadow_slices_overlap(self.params.2, self.params.3)
+                {
                     draw_continuous_outset_shadow(snapshot, &self.shape, &self.color, self.params);
                 } else {
                     let s = &self.shape;
@@ -581,6 +573,33 @@ fn forget_freed_nodes_textures(renderer: &gsk::Renderer) {
     for _ in 0..2 {
         renderer.render_texture(&empty, None);
     }
+}
+
+/// Whether GSK cuts outset shadows into nine slices: the `gl` renderer before
+/// 4.18 does. GTK takes the same renderer for every window, so the answer for
+/// the first one is kept.
+fn slices_shadows(widget: &gtk::Widget) -> bool {
+    static SLICES: OnceLock<bool> = OnceLock::new();
+    *SLICES.get_or_init(|| {
+        let renderer = widget.native().and_then(|n| n.renderer());
+        gtk::minor_version() < 18 && renderer.is_some_and(|r| r.type_().name() == "GskGLRenderer")
+    })
+}
+
+fn continuous_outset_shadow(
+    snapshot: &gtk::Snapshot,
+    shape: &Shape,
+    color: &gdk::RGBA,
+    params: (f32, f32, f32, f32),
+    widget: &gtk::Widget,
+) {
+    ContinuousShadow {
+        shape: *shape,
+        color: *color,
+        params,
+        inset: false,
+    }
+    .append(snapshot, widget);
 }
 
 fn continuous_inset_shadow(
@@ -745,27 +764,31 @@ pub(crate) fn draw_background(
         // CSS lists the top layer first.
         for b in e.box_shadows.iter().rev() {
             if !b.inset && b.is_visible() {
-                let shadow = ContinuousShadow {
-                    shape: shape.unwrap_or_else(|| Shape::new((0.0, 0.0, w, h), radii, false)),
-                    color: rgba(b.color),
-                    params: (b.offset_x.0, b.offset_y.0, b.spread.0, b.blur.0.max(0.0)),
-                    inset: false,
+                let draw = |shape: &Shape| {
+                    let params = (b.offset_x.0, b.offset_y.0, b.spread.0, b.blur.0.max(0.0));
+                    continuous_outset_shadow(snapshot, shape, &rgba(b.color), params, widget);
                 };
-                if shape.is_some() || shadow.is_cross(widget) {
-                    shadow.append(snapshot, widget);
-                } else {
-                    let (dx, dy, spread, blur) = shadow.params;
-                    outset_shadow(
-                        snapshot,
-                        &outline,
-                        &shadow.color,
-                        dx,
-                        dy,
-                        spread,
-                        blur,
-                        soft,
-                    );
+                if let Some(shape) = &shape {
+                    draw(shape);
+                    continue;
                 }
+                if slices_shadows(widget) {
+                    let shape = Shape::new((0.0, 0.0, w, h), radii, false);
+                    if shape.shadow_slices_overlap(b.spread.0, b.blur.0.max(0.0)) {
+                        draw(&shape);
+                        continue;
+                    }
+                }
+                outset_shadow(
+                    snapshot,
+                    &outline,
+                    &rgba(b.color),
+                    b.offset_x.0,
+                    b.offset_y.0,
+                    b.spread.0,
+                    b.blur.0.max(0.0),
+                    soft,
+                );
             }
         }
     }
