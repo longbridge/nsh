@@ -520,27 +520,24 @@ pub(crate) fn deliver(cx: Ctx, name: &str, data: JsonValue) {
 /// (`ERR_NSH_HOST_ERROR`), or a stand-in's with what it threw.
 pub(crate) fn settle(cx: Ctx, id: u64, result: Result<JsonValue, Exception>) {
     let result = result.map_err(|e| match &e.thrown {
-        Some(thrown) => rethrown(cx, thrown),
+        // Only an error has a stack.
+        Some(properties) if e.stack.is_some() => rethrown(cx, &e.message, properties),
+        Some(value) => from_json(cx, value),
         None => error(cx, nsh_core::host_channel::host_error(&e.message)),
     });
     finish(cx, id, result);
 }
 
-/// What `thrown` was in the VM of the test ([`Exception::thrown`]): an error
-/// of its class with its properties, as a native module's is, or the value
-/// itself.
-fn rethrown(cx: Ctx, thrown: &JsonValue) -> V {
-    let text = |key| thrown.get(key).and_then(JsonValue::as_str);
-    let Some(message) = text("message") else {
-        return from_json(cx, thrown);
-    };
-    let class = match text("name") {
+/// The error that a test's function threw in the VM of the test, of its class
+/// and with its `properties` ([`Exception::thrown`]), as a native module's is.
+fn rethrown(cx: Ctx, message: &str, properties: &JsonValue) -> V {
+    let class = match properties.get("name").and_then(JsonValue::as_str) {
         Some("TypeError") => JsError::Type,
         Some("RangeError") => JsError::Range,
         _ => JsError::Error,
     };
     let e = error(cx, class(message.to_owned()));
-    for (key, value) in thrown.as_object().into_iter().flatten() {
+    for (key, value) in properties.as_object().into_iter().flatten() {
         let given = matches!(
             (key.as_str(), value.as_str()),
             ("message", _) | ("name", Some("Error" | "TypeError" | "RangeError"))
@@ -811,7 +808,7 @@ Image.getSize("b.png", {{ at: 2 }}).then((s) => report("size " + s.width));
         host.eval_source(&format!(
             r#"{REPORT}
 import {{ Image }} from "nsh";
-for (let i = 0; i < 3; i++)
+for (let i = 0; i < 4; i++)
   Image.getSize("a.png").catch((e) =>
     report(`${{e instanceof RangeError}} ${{e instanceof Error}} ${{e}} ${{JSON.stringify(e)}}`));
 "#
@@ -819,14 +816,20 @@ for (let i = 0; i < 3; i++)
         .unwrap();
         host.run_jobs();
         let calls = bridge.fake_calls.borrow().clone();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         let thrown = [
-            json!({ "name": "RangeError", "message": "expired", "code": "SESSION", "tries": [1, 2] }),
-            json!({ "name": "AbortError", "message": "given up" }),
-            json!(404),
+            (
+                true,
+                json!({ "name": "RangeError", "message": "expired", "code": "SESSION", "tries": [1, 2] }),
+            ),
+            (true, json!({ "name": "AbortError", "message": "given up" })),
+            (false, json!({ "code": "SESSION", "message": "expired" })),
+            (false, json!(404)),
         ];
-        for (call, thrown) in calls.iter().zip(thrown) {
-            let mut exception = Exception::from("its message".to_owned());
+        for (call, (is_error, thrown)) in calls.iter().zip(thrown) {
+            let message = thrown.get("message").and_then(JsonValue::as_str);
+            let mut exception = Exception::from(message.unwrap_or("404").to_owned());
+            exception.stack = is_error.then(|| "    at load (test.js:1:1)".to_owned());
             exception.thrown = Some(thrown);
             host.host_reply(call.0, Err(exception));
         }
@@ -835,6 +838,7 @@ for (let i = 0; i < 3; i++)
             [
                 r#"true true RangeError: expired {"code":"SESSION","tries":[1,2]}"#,
                 r#"false true AbortError: given up {"name":"AbortError"}"#,
+                r#"false false [object Object] {"code":"SESSION","message":"expired"}"#,
                 "false false 404 404",
             ]
         );
