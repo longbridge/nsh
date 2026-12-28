@@ -227,10 +227,10 @@ pub(super) struct Nodes {
 /// `p` added to the node's frame origin (as the walk up from a
 /// descendant has it) is at `scale * p + offset` in its root view.
 #[derive(Clone, Copy, Default)]
-struct PageOrigin {
+pub(super) struct PageOrigin {
     /// 0: never worked out (the nodes' epoch starts at 1).
     epoch: u64,
-    scale: f32,
+    pub(super) scale: f32,
     offset: (f32, f32),
     /// Whether the node hangs from the main tree's root ([`Core::in_tree`]).
     in_tree: bool,
@@ -1149,6 +1149,22 @@ impl<M: TextEngine> Core<M> {
         self.measure_in_root(id).map(|(m, _)| m)
     }
 
+    /// The box view `id` takes up in its root view: from where
+    /// [`Self::measure`] places it, as large as the zoom of the scroll
+    /// views around it shows it (`Measurement::frame` keeps the size it is
+    /// laid out at). What is placed against the view goes by this.
+    pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        let m = self.measure(id)?;
+        let scale = self.page_origin(self.key(id).ok()?).scale;
+        Some(Bounds {
+            origin: m.page,
+            size: Size {
+                width: m.frame.size.width * scale,
+                height: m.frame.size.height * scale,
+            },
+        })
+    }
+
     /// [`Self::measure`], with the size of the root view its page position
     /// is in (a window's content, a modal, the surface), from the same
     /// layout: what a view placed by where it is in its window compares
@@ -1189,7 +1205,7 @@ impl<M: TextEngine> Core<M> {
     /// `key`'s [`PageOrigin`] for the nodes' current epoch, worked out
     /// for it and the ancestors not remembered yet, from the outermost
     /// down.
-    fn page_origin(&self, key: Key) -> PageOrigin {
+    pub(super) fn page_origin(&self, key: Key) -> PageOrigin {
         let epoch = self.nodes.epoch;
         let mut pages = self.nodes.pages.borrow_mut();
         if let Some(&page) = pages.get(key as usize)

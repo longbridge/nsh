@@ -1978,6 +1978,189 @@ fn an_anchored_overlay_lands_on_whole_device_pixels() {
     }
 }
 
+/// Scroll view 2 at (40, 60), holding what `anchor` adds, scrolled by
+/// (10, 10) and zoomed to `zoom`: a point `p` of its content shows at
+/// `(30, 50) + p * zoom`. Overlay 8, 30 × 16, is 4 points from its anchor.
+fn beside_a_zoomed_anchor(
+    zoom: f32,
+    anchor: crate::overlay::OverlayAnchor,
+    add_anchor: impl Fn(&mut Core<FakeEngine>),
+) -> Core<FakeEngine> {
+    use StyleValue::Number;
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &at(40.0, 60.0, 240.0, 300.0),
+    );
+    add_anchor(&mut c);
+    add(&mut c, 8, Tag::Overlay, ROOT_ID, &[]);
+    add(
+        &mut c,
+        10,
+        Tag::View,
+        8,
+        &[("width", Number(30.0)), ("height", Number(16.0))],
+    );
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(8, crate::OverlayProp::Anchor(anchor)),
+            overlay_prop(8, crate::OverlayProp::Offset(px(4.0))),
+            overlay_prop(8, crate::OverlayProp::Margin(px(0.0))),
+        ],
+    );
+    c.commit().unwrap();
+    // While it is open, as a pinch reports it.
+    c.set_scroll_offset(2, point(px(10.0), px(10.0)), u32::MAX);
+    c.set_zoom(2, zoom);
+    c.commit();
+    c
+}
+
+fn shown_at(c: &Core<FakeEngine>, id: NodeId) -> Bounds<Points> {
+    c.nodes[c.key(id).unwrap() as usize].frame
+}
+
+#[test]
+fn overlays_go_beside_a_zoomed_anchor_as_large_as_it_shows() {
+    use StyleValue::{Number, Str};
+
+    use crate::overlay::{Align, OverlayAnchor, Placement};
+    // The same 48 × 24 box at (20, 30) in the content: a view, and what a
+    // stretched wrapper draws around its child.
+    let node = |c: &mut Core<FakeEngine>| {
+        add(c, 4, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+    };
+    let content = |c: &mut Core<FakeEngine>| {
+        add(c, 3, Tag::View, 2, &at(20.0, 30.0, 100.0, 60.0));
+        add(
+            c,
+            4,
+            Tag::View,
+            3,
+            &[
+                ("paddingLeft", Number(4.0)),
+                ("paddingRight", Number(4.0)),
+                ("paddingTop", Number(2.0)),
+                ("paddingBottom", Number(2.0)),
+            ],
+        );
+        add(
+            c,
+            6,
+            Tag::View,
+            4,
+            &[
+                ("width", Number(40.0)),
+                ("height", Number(20.0)),
+                ("alignSelf", Str("flex-start")),
+            ],
+        );
+    };
+    for zoom in [0.5, 1.0, 2.0] {
+        let (x, y) = (30.0 + 20.0 * zoom, 50.0 + 30.0 * zoom);
+        let (w, h) = (48.0 * zoom, 24.0 * zoom);
+        for mut c in [
+            beside_a_zoomed_anchor(zoom, OverlayAnchor::Node(4), node),
+            beside_a_zoomed_anchor(zoom, OverlayAnchor::Content(4), content),
+        ] {
+            // The platforms place their popup windows against it.
+            let anchor = c.overlay(c.key(8).unwrap()).unwrap().native_anchor;
+            assert_eq!(anchor.unwrap().bounds, rect(x, y, w, h), "at {zoom}");
+            for (align, along) in [(Align::Start, 0.0), (Align::Center, 0.5), (Align::End, 1.0)] {
+                let (ax, ay) = (x + (w - 30.0) * along, y + (h - 16.0) * along);
+                for (placement, to) in [
+                    (Placement::Top, (ax, y - 20.0)),
+                    (Placement::Bottom, (ax, y + h + 4.0)),
+                    (Placement::Left, (x - 34.0, ay)),
+                    (Placement::Right, (x + w + 4.0, ay)),
+                ] {
+                    apply(
+                        &mut c,
+                        vec![
+                            overlay_prop(8, crate::OverlayProp::Placement(placement)),
+                            overlay_prop(8, crate::OverlayProp::Align(align)),
+                        ],
+                    );
+                    c.commit();
+                    assert_eq!(
+                        shown_at(&c, 8),
+                        rect(to.0, to.1, 30.0, 16.0),
+                        "{placement:?} {align:?} at {zoom}"
+                    );
+                }
+            }
+        }
+        // What `ref.measure()` tells keeps the layout's size.
+        let c = beside_a_zoomed_anchor(zoom, OverlayAnchor::Node(4), node);
+        let told = c.measure(4).unwrap();
+        assert_eq!(told.frame, rect(20.0, 30.0, 48.0, 24.0));
+        assert_eq!(told.page, point(px(x), px(y)));
+    }
+}
+
+#[test]
+fn overlays_beside_a_zoomed_row_go_outside_the_menu_around_it() {
+    use StyleValue::Number;
+
+    use crate::overlay::{Align, OverlayAnchor, Placement};
+    let menu = |c: &mut Core<FakeEngine>| {
+        let mut style = at(20.0, 30.0, 60.0, 60.0).to_vec();
+        style.push(("padding", Number(6.0)));
+        add(c, 4, Tag::View, 2, &style);
+        add(c, 6, Tag::View, 4, &[("height", Number(20.0))]);
+    };
+    for zoom in [0.5, 1.0, 2.0] {
+        let mut c = beside_a_zoomed_anchor(zoom, OverlayAnchor::Beside { node: 6, edges: 4 }, menu);
+        // The row is 48 × 20 at (26, 36), the menu 60 × 60 at (20, 30).
+        let (right, bottom) = (30.0 + 80.0 * zoom, 50.0 + 56.0 * zoom);
+        for (placement, to) in [
+            (Placement::Right, (right + 4.0, bottom - 16.0)),
+            (
+                Placement::Bottom,
+                (30.0 + 74.0 * zoom - 30.0, 50.0 + 90.0 * zoom + 4.0),
+            ),
+        ] {
+            apply(
+                &mut c,
+                vec![
+                    overlay_prop(8, crate::OverlayProp::Placement(placement)),
+                    overlay_prop(8, crate::OverlayProp::Align(Align::End)),
+                ],
+            );
+            c.commit();
+            assert_eq!(
+                shown_at(&c, 8),
+                rect(to.0, to.1, 30.0, 16.0),
+                "{placement:?} at {zoom}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overlays_cover_the_middle_of_a_zoomed_anchor() {
+    for zoom in [0.5, 1.0, 2.0] {
+        let mut c = beside_a_zoomed_anchor(zoom, crate::overlay::OverlayAnchor::Node(4), |c| {
+            add(c, 4, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+        });
+        apply(
+            &mut c,
+            vec![overlay_prop(8, crate::OverlayProp::Cover(Some(10)))],
+        );
+        c.commit();
+        // Its start on the anchor's, its middle on the anchor's.
+        assert_eq!(
+            shown_at(&c, 8),
+            rect(30.0 + 20.0 * zoom, 50.0 + 42.0 * zoom - 8.0, 30.0, 16.0),
+            "at {zoom}"
+        );
+    }
+}
+
 #[test]
 fn overlays_with_a_cover_lay_that_view_over_the_anchor() {
     use StyleValue::Number;
