@@ -84,6 +84,11 @@ pub mod picked_image;
 // compatible.
 #[doc(hidden)]
 pub mod rgba;
+// Rust's bytes as `NSData` without a copy, for the backends' images and
+// request bodies, no API of apps': hidden from the docs, so it stays out of
+// what NSH keeps compatible.
+#[doc(hidden)]
+pub mod shared_data;
 // Whether a view shows through the ancestors that clip it, for the backends'
 // view trees, no API of apps': hidden from the docs, so it stays out of what
 // NSH keeps compatible.

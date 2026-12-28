@@ -25,7 +25,7 @@ use nsh_core::{
     host_channel::ModuleFake,
     prelude::*,
 };
-use nsh_engine::{HostCall, HostChannel, HttpBody, HttpRequest};
+use nsh_engine::{HostCall, HostChannel, HttpRequest};
 
 use crate::{
     MemoryStorage,
@@ -2143,10 +2143,8 @@ impl From<&HttpRequest> for StubRequest {
             method: request.method.clone(),
             url: request.url.clone(),
             headers: Entries(request.headers.iter().cloned().collect()),
-            body: match &request.body {
-                HttpBody::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                _ => None,
-            },
+            body: (request.body.as_bytes())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
         }
     }
 }
