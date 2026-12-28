@@ -8,8 +8,7 @@ name: iOS
 # by hand), so it needs neither a Mac, whose runners are scarce, nor Apple's
 # SDK; Rust application's macOS check compiles nsh-platform-apple's C for iOS.
 # Pull requests run it only when they touch what it builds; main runs it every
-# three hours when it moved, which saves the dependencies' cache pull requests
-# restore.
+# three hours when it moved.
 
 on:
   schedule:
@@ -108,12 +107,9 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-ios
           components: clippy
-      # huacnlee/cargo, and the dependencies' builds: main's runs save
-      # them, pull requests restore them.
-      - name: Cargo
-        uses: ./.github/actions/cargo
-        with:
-          cache: ios
+      # With rustup's cargo and no cache: huacnlee/cargo builds the dependencies
+      # in full, and one links a library for iOS. Checking them all takes about
+      # a minute.
       # The release's features: the embedding API (`embed`) and the
       # development host (`dev`), and nsh-extra's iOS modules.
       - name: Clippy
