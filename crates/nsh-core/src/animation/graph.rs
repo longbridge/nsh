@@ -229,7 +229,8 @@ pub struct Graph {
     /// Reusable BFS buffers for [`Graph::depends`].
     depends_scratch: RefCell<DependsScratch>,
     /// Monotonic stamp of changes to the active driver set (running leaf
-    /// values, composite programs and settling snaps). Steady ticking does
+    /// values, composite programs and the steps they are at, and settling
+    /// snaps). Steady ticking does
     /// not change it, so visibility reachability can stay cached.
     drivers_epoch: u64,
     /// Monotonic stamp incremented for each dirty propagation pass.
@@ -661,6 +662,7 @@ impl Step {
                     match step.advance(g, now, at, finished)? {
                         (true, end) => {
                             *index += 1;
+                            g.drivers_epoch += 1;
                             at = end;
                             *start = Some(end);
                         }
@@ -679,6 +681,7 @@ impl Step {
                 for (step, end) in steps.iter_mut().zip(ends.iter_mut()) {
                     if end.is_none() {
                         *end = step.advance(g, now, at, finished);
+                        g.drivers_epoch += u64::from(end.is_some());
                         interrupted |= matches!(*end, Some((false, _)));
                     }
                 }
@@ -2107,6 +2110,23 @@ impl Graph {
                 .animating
                 .iter()
                 .any(|&node| self.running_id(node).is_some_and(|id| id < LEAF_IDS))
+    }
+
+    /// The highest frame rate the running animations need, when they all
+    /// repeat forever and each asked for one: [`Graph::frame_rate`] while
+    /// not [`Graph::is_finishing`], in one pass. `None` otherwise.
+    pub(crate) fn loop_frame_rate(&self) -> Option<f32> {
+        if !self.snaps.is_empty() {
+            return None;
+        }
+        let mut rate: Option<f32> = None;
+        for p in self.programs.iter() {
+            let hz = p.frame_rate.filter(|_| p.root.endless())?;
+            rate = Some(rate.map_or(hz, |cur| cur.max(hz)));
+        }
+        // What a composite's steps run is in its rate; anything else ends.
+        let steps = |&node: &NodeId| self.running_id(node).is_some_and(|id| id >= LEAF_IDS);
+        rate.filter(|_| self.animating.iter().all(steps))
     }
 
     /// When the next animation that ends by itself ends (seconds, on the

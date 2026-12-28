@@ -120,7 +120,8 @@ const RESIZE_WAIT: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// How long after a deadline the timer that keeps it fires
 /// ([`Surface::keep_deadline`]): more than a frame, so while the window
-/// shows the display link's frame always comes first.
+/// shows the display link's frame comes first (unless all that runs asked
+/// for less than 20 frames per second).
 const LATE: f64 = 0.05;
 
 /// How long a test's app waits for the link's frame before one runs
@@ -439,7 +440,8 @@ pub(crate) struct Surface {
     ticking: Cell<usize>,
     /// How many of the frame callbacks have only cosmetic work left (a
     /// scroll indicator fading out, keyframes repeating forever): what
-    /// [`Surface::moving`] and [`Surface::animating`] do not count.
+    /// [`Surface::moving`] and [`Surface::animating`] do not count, nor
+    /// [`Surface::defers_batches`] those that also asked for a rate.
     cosmetic_frames: Cell<usize>,
     /// The model of the app the agent's steps see: a test session's (`nsh
     /// test --target`), or a development session's (`nsh test --attach`).
@@ -1544,9 +1546,13 @@ impl Surface {
     /// Frame demand of the animation graph, using the live mounter tree
     /// only when the epoch-keyed cache misses.
     fn anim_wants_frames(&self) -> bool {
-        let Ok(anim) = self.anim.try_borrow() else {
-            return true;
-        };
+        self.anim
+            .try_borrow()
+            .map_or(true, |anim| self.graph_wants_frames(&anim))
+    }
+
+    /// [`Self::anim_wants_frames`] of the graph, borrowed already.
+    fn graph_wants_frames(&self, anim: &nsh_core::animation::Animator) -> bool {
         if !anim.animating() {
             return false;
         }
@@ -1563,27 +1569,48 @@ impl Surface {
     /// make them wait: what it draws shows in the frame it was asked for.
     /// Neither does freeing deleted views ([`Self::add_release_callback`]),
     /// nor an image's wait for a size that ended ([`Self::size_waiting`]),
-    /// nor endless animations that all asked for a lower rate (a 30 Hz
-    /// spinner): their next frame may be several refreshes away, and they
-    /// never end, so every batch of the window would run at their rate.
+    /// nor endless animations that all asked for a lower rate than the
+    /// screen's (a 30 Hz spinner): their next frame may be several refreshes
+    /// away, and they never end, so every batch of the window would wait for
+    /// their rate.
     fn defers_batches(&self) -> bool {
-        // A callback that is cosmetic without a rate (a scroll indicator's
-        // fade) or has a rate but ends makes the two counts differ from how
-        // many there are, so the lower one never covers it.
-        let (capped, _) = self.capped_frames.get();
-        let loops = self.cosmetic_frames.get().min(capped);
         !self.queued.borrow().is_empty()
-            || self.frame_callbacks.borrow().len() > self.release_frames.get() + loops
-            || (self.anim_wants_frames() && !self.anim_loops_capped())
+            || self.callbacks_hold_batches()
+            || self.anim_holds_batches()
             || self.size_waiting()
     }
 
-    /// Whether all the animation graph runs is endless and asked for a
-    /// lower rate than the screen's.
-    fn anim_loops_capped(&self) -> bool {
-        self.anim
-            .try_borrow()
-            .is_ok_and(|anim| anim.frame_rate().is_some() && !anim.finishing())
+    /// Whether a frame callback holds batches ([`Self::defers_batches`]).
+    fn callbacks_hold_batches(&self) -> bool {
+        let calls = self.frame_callbacks.borrow().len();
+        let releases = self.release_frames.get();
+        if calls <= releases {
+            return false;
+        }
+        // An endless callback that asked for a rate is in both counts. If
+        // any other is in one or neither (a transition, keyframes that end,
+        // a scroll indicator's fade), the lower count does not cover it.
+        let (capped, highest) = self.capped_frames.get();
+        let loops = self.cosmetic_frames.get().min(capped);
+        calls > releases + loops || !self.below_screen_rate(highest)
+    }
+
+    /// Whether the animation graph holds batches ([`Self::defers_batches`]):
+    /// it wants frames, for more than endless animations at a lower rate.
+    fn anim_holds_batches(&self) -> bool {
+        self.anim.try_borrow().map_or(true, |anim| {
+            self.graph_wants_frames(&anim)
+                && !anim
+                    .loop_frame_rate()
+                    .is_some_and(|hz| self.below_screen_rate(hz))
+        })
+    }
+
+    /// Whether frames at `hz` skip refreshes of the screen the display link
+    /// was last asked on; any rate does before a first link.
+    fn below_screen_rate(&self, hz: f32) -> bool {
+        let max = self.link_screen_max.get();
+        max == 0.0 || hz < max
     }
 
     /// Whether the display link should run (animations, frame callbacks,
@@ -3124,6 +3151,12 @@ mod tests {
         let _guard = detached_views_lock();
         // Uncapped, the next frame is one refresh away.
         assert!(bound_view(vec![endless(1, None)]).defers_batches());
+        // As at the screen's own rate, whoever asked for it.
+        let surface = bound_view(vec![endless(1, Some(60.0))]);
+        surface.link_screen_max.set(120.0);
+        assert!(!surface.defers_batches());
+        surface.link_screen_max.set(60.0);
+        assert!(surface.defers_batches());
         // Capped, but it ends.
         let mut driver = timing(1_000.0);
         if let Driver::Timing { frame_rate, .. } = &mut driver {
@@ -3189,11 +3222,12 @@ mod tests {
             frame();
         }
         assert!(!surface.defers_batches());
-        // Keyframes that end, capped or not beside an uncapped cosmetic one
-        // (a scroll indicator's fade), hold them.
+        // So do capped keyframes that end.
         keyframes(false, Some(30.0));
         frame();
         assert!(surface.defers_batches());
+        // An uncapped cosmetic one (a scroll indicator's fade) beside them
+        // does not make up for the one that ends.
         keyframes(true, None);
         frame();
         assert!(surface.defers_batches());

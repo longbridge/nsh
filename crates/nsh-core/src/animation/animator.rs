@@ -58,6 +58,10 @@ pub struct Animator {
     /// active-driver epoch and invalidated by edge, binding, visibility
     /// and sticky changes.
     wants_frames_cache: Cell<Option<(u64, bool)>>,
+    /// Cached answer of [`Animator::loop_frame_rate`], keyed by the graph's
+    /// active-driver epoch and invalidated by animation ops (one replacing
+    /// the animation of a value leaves the epoch).
+    loop_rate_cache: Cell<Option<(u64, Option<f32>)>>,
     /// Reusable traversal buffers for reachability recomputation.
     reach_scratch: RefCell<ReachScratch>,
     /// Views whose non-component bindings need evaluation on the next
@@ -99,6 +103,7 @@ impl Default for Animator {
             bindings: FxHashMap::default(),
             node_views: FxHashMap::default(),
             wants_frames_cache: Cell::new(None),
+            loop_rate_cache: Cell::new(None),
             reach_scratch: RefCell::new(ReachScratch::default()),
             dirty_views: FxHashSet::default(),
             dirty_component_views: FxHashSet::default(),
@@ -176,6 +181,7 @@ impl Animator {
                 ) {
                     self.invalidate_wants_frames();
                 }
+                self.loop_rate_cache.set(None);
                 self.graph.apply(op.clone(), &mut self.finished);
             }
             MountItem::ComponentPropSlots { id, names } => {
@@ -404,7 +410,28 @@ impl Animator {
     /// The highest frame rate the graph's running animations need
     /// ([`Graph::frame_rate`]): `None`, the screen's highest.
     pub fn frame_rate(&self) -> Option<f32> {
-        self.graph.frame_rate()
+        match self.loop_rate_cache.get() {
+            // Endless animations that all have a rate need just that.
+            Some((epoch, rate @ Some(_))) if epoch == self.graph.drivers_epoch() => rate,
+            _ => self.graph.frame_rate(),
+        }
+    }
+
+    /// The highest frame rate the running animations need, when they all
+    /// repeat forever and each asked for one (a 30 Hz spinner): `None` when
+    /// one ends by itself or wants the screen's highest, or none runs. Kept
+    /// until what runs changes, so asking for each batch costs the same
+    /// however many run.
+    pub fn loop_frame_rate(&self) -> Option<f32> {
+        let epoch = self.graph.drivers_epoch();
+        if let Some((cached, rate)) = self.loop_rate_cache.get()
+            && cached == epoch
+        {
+            return rate;
+        }
+        let rate = self.graph.loop_frame_rate();
+        self.loop_rate_cache.set(Some((epoch, rate)));
+        rate
     }
 
     /// True while an animation that ends by itself runs, not one looping
@@ -1395,5 +1422,114 @@ mod tests {
         assert!(a.cached_wants_frames().is_some());
         a.apply(&MountItem::Delete { id: 10 });
         assert!(a.cached_wants_frames().is_none());
+    }
+
+    /// A composite of `spec` on key and id `id`.
+    fn composite(id: u32, spec: Composite) -> MountItem {
+        MountItem::Animation(AnimationOp::StartComposite {
+            animation: id,
+            key: id,
+            spec,
+        })
+    }
+
+    #[test]
+    fn loop_frame_rate_follows_what_runs() {
+        let run = |node, hz| Composite::Run {
+            node,
+            driver: Driver::Timing {
+                to: 1.0,
+                duration_ms: 200.0,
+                easing: Easing::Linear,
+                delay_ms: 0.0,
+                frame_rate: hz,
+            },
+        };
+        let forever = |child| Composite::Loop {
+            child: Box::new(child),
+            iterations: None,
+            reset: true,
+        };
+        let mut a = Animator::default();
+        for node in 1..=4 {
+            a.apply(&MountItem::Animation(AnimationOp::CreateValue {
+                node,
+                value: 0.0,
+            }));
+        }
+        let mut now = 0.0;
+        // The kept answer is the graph's own, on every frame.
+        let mut frames = |a: &mut Animator, seconds: f64| {
+            let end = now + seconds;
+            while now < end {
+                a.tick_frame(now);
+                let rate = a.graph.frame_rate();
+                let looping = rate.filter(|_| !a.graph.is_finishing());
+                assert_eq!(a.frame_rate(), rate, "at {now}");
+                assert_eq!(a.loop_frame_rate(), looping, "at {now}");
+                assert_eq!(a.loop_frame_rate(), looping, "kept, at {now}");
+                assert_eq!(a.frame_rate(), rate, "kept, at {now}");
+                now += 1.0 / 60.0;
+            }
+        };
+        assert_eq!(a.loop_frame_rate(), None);
+        a.apply(&composite(1, forever(run(1, Some(30.0)))));
+        frames(&mut a, 0.5);
+        assert_eq!(a.loop_frame_rate(), Some(30.0));
+        a.apply(&composite(2, forever(run(2, Some(24.0)))));
+        frames(&mut a, 0.5);
+        assert_eq!(a.loop_frame_rate(), Some(30.0));
+        // One that ends beside them, until it does.
+        a.apply(&composite(3, run(3, Some(30.0))));
+        assert_eq!(a.loop_frame_rate(), None);
+        frames(&mut a, 0.5);
+        assert_eq!(a.loop_frame_rate(), Some(30.0));
+        // Delays before a loop: no value starts or stops as they end.
+        a.apply(&composite(
+            3,
+            Composite::Sequence(vec![
+                Composite::Delay(100.0),
+                forever(Composite::Sequence(vec![
+                    Composite::Delay(300.0),
+                    run(3, Some(30.0)),
+                ])),
+            ]),
+        ));
+        assert_eq!(a.loop_frame_rate(), None);
+        frames(&mut a, 0.2);
+        assert_eq!(a.loop_frame_rate(), Some(30.0));
+        // A loop stopped beside a part that runs on, which now ends.
+        a.apply(&composite(
+            3,
+            Composite::Parallel {
+                children: vec![forever(run(3, Some(30.0))), forever(run(4, Some(30.0)))],
+                stop_together: false,
+            },
+        ));
+        frames(&mut a, 0.1);
+        assert_eq!(a.loop_frame_rate(), Some(30.0));
+        a.apply(&MountItem::Animation(AnimationOp::Stop { node: 4 }));
+        frames(&mut a, 0.5);
+        // Another animation in the place of a loop's own, on its value.
+        a.apply(&composite(3, forever(run(3, Some(30.0)))));
+        frames(&mut a, 0.1);
+        assert_eq!(a.loop_frame_rate(), Some(30.0));
+        a.apply(&MountItem::Animation(AnimationOp::Start {
+            node: 3,
+            animation: 9,
+            driver: Driver::Timing {
+                to: 5.0,
+                duration_ms: 200.0,
+                easing: Easing::Linear,
+                delay_ms: 0.0,
+                frame_rate: Some(30.0),
+            },
+        }));
+        assert_eq!(a.loop_frame_rate(), None);
+        frames(&mut a, 0.5);
+        a.apply(&composite(4, forever(run(4, None))));
+        assert_eq!(a.loop_frame_rate(), None);
+        frames(&mut a, 0.1);
+        assert_eq!(a.loop_frame_rate(), None);
     }
 }
