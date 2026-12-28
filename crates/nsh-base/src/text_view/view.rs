@@ -3044,20 +3044,19 @@ impl Cx {
         // blocks or with kitty graphics); one that cannot shows its alt text
         // in brackets in its box instead.
         let (width, height) = (image.width, image.height);
+        let in_line = matches!(flow, ImageFlow::Inline(_));
         // It failed to load: it takes no room, and its alt text shows.
         let failed = signal(false);
+        let says_both = match (width, height) {
+            (Some(ImageLength::Points(_)), Some(ImageLength::Points(_))) => true,
+            // On its own, its height follows from its share of the text's width.
+            (Some(ImageLength::Fraction(_)), Some(ImageLength::Points(_))) => in_line,
+            _ => false,
+        };
         // Its natural size (a pixel a point, as a browser takes it), once
         // known, for what it does not say itself.
-        let natural = signal(None::<Size<Points>>);
-        let sized = match (width, height) {
-            (Some(ImageLength::Points(w)), Some(ImageLength::Points(h))) => Some((w, h)),
-            _ => None,
-        };
-        let ratio = sized
-            .filter(|&(w, h)| w > px(0.0) && h > px(0.0))
-            .map(|(w, h)| w / h);
-        if sized.is_none() {
-            let src = image.src.clone();
+        let natural = (!says_both).then(|| {
+            let (natural, src) = (signal(None::<Size<Points>>), image.src.clone());
             spawn(async move {
                 if let Ok(size) = image_size(src).await {
                     natural.set(Some(Size::new(
@@ -3066,7 +3065,9 @@ impl Cx {
                     )));
                 }
             });
-        }
+            natural
+        });
+        let natural = move || natural.and_then(|size| size.get());
         // Until then: on its own nothing, or a square of the size it asks
         // for; in a line most of the line, or as tall as the line.
         let (blank, blank_ratio) = match (flow, width) {
@@ -3076,7 +3077,7 @@ impl Cx {
             }
             (ImageFlow::Inline(line), _) => (px(line * 0.75), 1.0),
         };
-        let aspect = move || match natural.get() {
+        let aspect = move || match natural() {
             Some(s) if s.width > px(0.0) && s.height > px(0.0) => s.width / s.height,
             _ => blank_ratio,
         };
@@ -3086,7 +3087,7 @@ impl Cx {
             match (width, height) {
                 (Some(w), _) => DefiniteLength::from(w).into(),
                 (None, Some(ImageLength::Points(h))) => (h * aspect()).into(),
-                (None, _) => natural.get().map_or(blank, |s| s.width).into(),
+                (None, _) => natural().map_or(blank, |s| s.width).into(),
             }
         };
         let el = nsh_core::element::image(image.src.clone())
@@ -3094,9 +3095,20 @@ impl Cx {
             .object_fit(ResizeMode::Contain)
             .label(SharedString::from(image.alt.clone()))
             .when_some(image.title.clone(), |el, title| el.hint(title));
-        let el = match ratio {
-            Some(ratio) => el.aspect_ratio(ratio),
-            None => el.aspect_ratio(aspect),
+        let el = match (width, height) {
+            (Some(ImageLength::Points(w)), Some(ImageLength::Points(h)))
+                if w > px(0.0) && h > px(0.0) =>
+            {
+                el.aspect_ratio(w / h)
+            }
+            // A side is zero, or the width a share: the height is as it says.
+            (_, Some(ImageLength::Points(h))) if says_both && in_line => {
+                el.h(move || match failed.get() {
+                    true => px(0.0),
+                    false => h,
+                })
+            }
+            _ => el.aspect_ratio(aspect),
         };
         let el = match press {
             Some(press) => el.role(role).on_press(press),
@@ -3105,28 +3117,9 @@ impl Cx {
         let el = el
             .when_some(link_menu, |el, menu| el.on_context_menu(menu))
             .when_some(hint, |el, hint| el.tooltip(hint));
-        let alt = image.alt.clone();
-        let alt = when(failed, move || alt_text(alt.clone()));
-        match flow {
-            // The width is a box's around it, so the image's height follows
-            // the width it ends up with, not the one it asked for.
-            ImageFlow::Block => {
-                let el = el.rounded(px(8.0)).w(move || -> Length {
-                    match failed.get() {
-                        true => px(0.0).into(),
-                        false => relative(1.0).into(),
-                    }
-                });
-                view()
-                    .w(move || match failed.get() {
-                        true => Length::Auto,
-                        false => asked(),
-                    })
-                    .max_w(relative(1.0))
-                    .child(self.part(el, Part::Image))
-                    .child(alt)
-                    .into_element()
-            }
+        let around = view().max_w(relative(1.0));
+        let (el, around) = match flow {
+            ImageFlow::Block => (el.rounded(px(8.0)), around),
             ImageFlow::Inline(line) => {
                 // How far it moves down follows from the height it asks for.
                 // One narrowed to the text's width is lower than that and
@@ -3138,7 +3131,7 @@ impl Cx {
                         el.translate_y(move || shift(w / aspect()))
                     }
                     (None, _) => {
-                        el.translate_y(move || shift(natural.get().map_or(blank, |s| s.height)))
+                        el.translate_y(move || shift(natural().map_or(blank, |s| s.height)))
                     }
                     // As tall as it is laid out.
                     (Some(ImageLength::Fraction(_)), _) => {
@@ -3149,29 +3142,38 @@ impl Cx {
                         .translate_y(move || shift(tall.get()))
                     }
                 };
+                (el, around.flex_row())
+            }
+        };
+        let (el, around) = match width {
+            None | Some(ImageLength::Points(_)) if in_line => {
                 let el = el.max_w(relative(1.0)).w(move || match failed.get() {
                     true => px(0.0).into(),
                     false => asked(),
                 });
-                // A height in points that comes with no ratio is the image's:
-                // beside a share of the text's width, or where a side is zero.
-                let el = match height {
-                    Some(ImageLength::Points(h)) if width.is_some() && ratio.is_none() => {
-                        el.h(move || match failed.get() {
-                            true => px(0.0),
-                            false => h,
-                        })
-                    }
-                    _ => el,
-                };
-                view()
-                    .flex_row()
-                    .__pass_position(true)
-                    .child(self.part(el, Part::Image))
-                    .child(alt)
-                    .into_element()
+                (el, around)
             }
-        }
+            // The width is that of the box around it: a share is of the
+            // text's, and on its own the image's height follows the width it
+            // ends up with, not the one it asked for.
+            _ => (
+                el.w(move || -> Length {
+                    match failed.get() {
+                        true => px(0.0).into(),
+                        false => relative(1.0).into(),
+                    }
+                }),
+                around.w(move || match failed.get() {
+                    true => Length::Auto,
+                    false => asked(),
+                }),
+            ),
+        };
+        let alt = image.alt.clone();
+        around
+            .child(self.part(el, Part::Image))
+            .child(when(failed, move || alt_text(alt.clone())))
+            .into_element()
     }
 }
 

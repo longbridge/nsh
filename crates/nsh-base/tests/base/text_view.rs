@@ -1079,8 +1079,9 @@ fn an_apps_images_of_a_paragraph_stand_side_by_side_where_they_fit() {
 }
 
 /// Images that say no size, or only one side of it: in a line, and several
-/// in a paragraph. And some with a side of zero, as emails have them for
-/// space and to count who reads them.
+/// in a paragraph. One that is a share of the text wide and says its height.
+/// And some with a side of zero, as emails have them for space and to count
+/// who reads them.
 #[component]
 fn UnsizedImages() -> impl IntoElement {
     text_view().html(concat!(
@@ -1088,6 +1089,7 @@ fn UnsizedImages() -> impl IntoElement {
         "<p>Text <img src='https://example.com/b.png' alt='Tall' height='30'></p>",
         "<p><img src='https://example.com/c.png' alt='One'><img src='https://example.com/d.png' alt='Two'></p>",
         "<p>Text <img src='https://example.com/wide.png' alt='Wide'></p>",
+        "<p>Text <img src='https://example.com/i.png' alt='Share' width='40%' height='200'></p>",
         "<p>Text <img src='https://example.com/e.png' alt='Thin' width='0' height='10'>",
         "<img src='https://example.com/f.png' alt='Flat' width='10' height='0'>",
         "<img src='https://example.com/g.png' alt='None' width='0'></p>",
@@ -1139,6 +1141,7 @@ fn an_image_in_a_line_has_its_natural_size_at_most_the_texts_width() {
         ("One", 120.0, 60.0),
         ("Two", 120.0, 60.0),
         ("Wide", 300.0, 100.0),
+        ("Share", 120.0, 200.0),
         ("Thin", 0.0, 10.0),
         ("Flat", 10.0, 0.0),
         ("None", 0.0, 0.0),
