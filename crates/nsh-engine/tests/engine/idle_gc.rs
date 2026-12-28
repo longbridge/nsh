@@ -291,12 +291,18 @@ mount(() => (
         until_text(&rx, "cell 4");
         press();
     }
+    // Once more, until a reading counts it: the reading compared below is
+    // one of after the tables, not the first one still standing.
+    press();
+    until_text(&rx, "cell 4");
+    wait_for(&rx, Duration::from_secs(10), || nodes(&monitor) > closed);
+    press();
     // A reading counts what the collection before it freed.
     let end = Instant::now() + Duration::from_secs(20);
     while nodes(&monitor) != closed && Instant::now() < end {
         drain(&rx, Duration::from_millis(100));
     }
-    assert_eq!(nodes(&monitor), closed, "ten tables, all closed");
+    assert_eq!(nodes(&monitor), closed, "eleven tables, all closed");
 }
 
 #[test]

@@ -5471,6 +5471,70 @@ const report = (v) => text(String(v));
     }
 
     #[test]
+    fn functions_of_a_view_go_in_any_order() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { element, prop } from "nsh:rt";
+            globalThis.view = element("view");
+            const it = new WeakRef(view);
+            globalThis.weak = [0, 1, 2, 3, 4].map((i) => {
+                const own = it.deref(), f = () => [i, own];
+                prop(view, "canDrop", f);
+                return new WeakRef(f);
+            });
+            globalThis.give = () => prop(view, "canDrop", () => view);"#,
+        )
+        .unwrap();
+        let there = |host: &Host| {
+            host.eval_source(&format!(
+                "{REPORT}report(weak.map((w) => w.deref() ? 1 : 0).join(''));"
+            ))
+            .unwrap();
+            reported(host)
+        };
+        let mut held = ops(&host)
+            .into_iter()
+            .filter(|op| !matches!(op, Op::Create { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(held.len(), 5);
+        // One between two others, the last one given and the first.
+        for (at, left) in [(2, "11011"), (3, "11010"), (0, "01010")] {
+            drop(held.remove(at));
+            host.collect_garbage();
+            assert_eq!(there(&host), [left]);
+        }
+        // Another one takes a place that is free.
+        host.eval_script("give.js", "give();").unwrap();
+        let another = ops(&host);
+        host.collect_garbage();
+        assert_eq!(there(&host), ["01010"]);
+        // The rest go with the view.
+        host.eval_script("forget.js", "view = null; give = null;")
+            .unwrap();
+        host.collect_garbage();
+        assert_eq!(there(&host), ["00000"]);
+        // Their callbacks find other functions in those places, and leave
+        // them.
+        host.eval_source(
+            r#"import { element, prop } from "nsh:rt";
+            globalThis.view = element("view");
+            globalThis.weak = [0, 1, 2].map(() => {
+                const f = () => view;
+                prop(view, "canDrop", f);
+                return new WeakRef(f);
+            });"#,
+        )
+        .unwrap();
+        let new = ops(&host);
+        drop(held);
+        drop(another);
+        host.collect_garbage();
+        assert_eq!(there(&host), ["111"]);
+        drop(new);
+        assert_eq!(there(&host), ["000"]);
+    }
+
+    #[test]
     fn a_function_rust_let_go_of_goes_with_no_collection() {
         let host = Host::new().unwrap();
         host.eval_source(

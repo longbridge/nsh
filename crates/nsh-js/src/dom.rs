@@ -186,9 +186,11 @@ struct NodeData {
     /// platform key is skipped only while nothing else wrote over it.
     platform_keys: Vec<(Box<str>, bool)>,
     /// Values of props that may hold native animation nodes (`style`,
-    /// `pan`, ...), kept alive with the view (owned). Under [`FUNCTION`],
-    /// the keys (numbers) of functions Rust keeps for the view.
+    /// `pan`, ...), kept alive with the view (owned).
     retained: Vec<(std::borrow::Cow<'static, str>, JsValue)>,
+    /// The first of the functions Rust keeps for the view (0: none), as
+    /// the functions' table numbers them (`classes::new_view_callback`).
+    functions: u32,
     /// A `<Scroll>`'s content container (`contentStyle` /
     /// `contentClass`), one of its children that takes the others
     /// ([`DETACHED`]: none).
@@ -943,6 +945,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         context_menu: false,
         platform_keys: Vec::new(),
         retained: Vec::new(),
+        functions: 0,
         parent_ptr: ptr::null_mut(),
         first_child: ptr::null_mut(),
         last_child: ptr::null_mut(),
@@ -1052,41 +1055,22 @@ pub(crate) fn retain(cx: *mut JsContext, node: JsValue, key: &'static str, value
     }
 }
 
-/// What a function Rust keeps for a node is under in `NodeData::retained`
-/// (no prop's name has a space).
-const FUNCTION: &str = "kept function";
-
-/// The function's key a [`FUNCTION`] entry holds: always a float.
-fn function_key(v: JsValue) -> u64 {
-    // SAFETY: an inline read of the number `keep_function` made.
-    unsafe { qjs::JS_VALUE_GET_FLOAT64(v) as u64 }
-}
-
-/// Notes that the function Rust keeps under `key` lives through node `id`
-/// (`classes::new_view_callback`); `false` with no such node. `kept` tells
-/// whether Rust still has the function of a key noted before.
-pub(crate) fn keep_function(
+/// Reads or moves the head of the functions Rust keeps for node `id`
+/// (`NodeData::functions`); `None` with no such node, or with the renderer
+/// going. `f` runs no JS.
+pub(crate) fn kept_functions<R>(
     cx: *mut JsContext,
     id: NodeId,
-    key: u64,
-    kept: impl Fn(u64) -> bool,
-) -> bool {
-    let p = dom(cx).by_id(id);
-    if p.is_null() {
-        return false;
+    f: impl FnOnce(&mut u32) -> R,
+) -> Option<R> {
+    let state = crate::state::state(cx);
+    if state.is_null() {
+        return None;
     }
-    // SAFETY: live node data; no JS runs, and the entries let go of are
-    // numbers.
-    let retained = unsafe { &mut (*p).retained };
-    // The keys of functions Rust let go of leave when room is needed: a
-    // prop set again and again keeps a few. As much room as what stays
-    // takes, so that many functions are not gone over at each one.
-    if retained.len() == retained.capacity() {
-        retained.retain(|(k, v)| *k != FUNCTION || kept(function_key(*v)));
-        retained.reserve(retained.len() + 1);
-    }
-    retained.push((FUNCTION.into(), qjs::__JS_NewFloat64(key as f64)));
-    true
+    // SAFETY: a projection of the live state's renderer.
+    let p = unsafe { &(*state).dom }.by_id(id);
+    // SAFETY: live node data, read by no one else until `f` returns.
+    (!p.is_null()).then(|| f(unsafe { &mut (*p).functions }))
 }
 
 /// Whether the value the node keeps under `key` is an animated value.
@@ -1473,7 +1457,15 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
         }
     }
     let data = unsafe { Box::from_raw(p) };
+    let mut functions = None;
     if let Some(state) = crate::state::of_runtime(rt) {
+        // Before anything else is freed: a callback going with it would
+        // look for the head of its view's functions. With no state, the
+        // context frees them.
+        if data.functions != 0 {
+            // SAFETY: a projection of the live state's field.
+            functions = Some(unsafe { &(*state).classes }.take_functions(data.functions));
+        }
         // SAFETY: a projection of the live state's renderer.
         let d = unsafe { &(*state).dom };
         let index = (data.id >> 1) as usize;
@@ -1503,13 +1495,14 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
         .into_iter()
         .map(|(_, v)| v)
         .chain(data.touch.into_iter().map(|(_, v)| v))
+        .chain(data.retained.into_iter().map(|(_, v)| v))
     {
         unsafe { qjs::JS_FreeValueRT(rt, v) };
     }
-    for (key, v) in data.retained {
-        if key == FUNCTION {
-            crate::classes::free_function_rt(rt, function_key(v));
-        } else {
+    if let Some((first, rest)) = functions {
+        // SAFETY: the references the functions' table owned.
+        unsafe { qjs::JS_FreeValueRT(rt, first) };
+        for v in rest {
             unsafe { qjs::JS_FreeValueRT(rt, v) };
         }
     }
@@ -1537,15 +1530,16 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
     for &(_, v) in &data.handlers {
         unsafe { qjs::JS_MarkValue(rt, v, mark) };
     }
-    for &(_, v) in &data.touch {
+    for v in data
+        .touch
+        .iter()
+        .map(|&(_, v)| v)
+        .chain(data.retained.iter().map(|&(_, v)| v))
+    {
         unsafe { qjs::JS_MarkValue(rt, v, mark) };
     }
-    for (key, v) in &data.retained {
-        if *key == FUNCTION {
-            crate::classes::mark_function_rt(rt, function_key(*v), mark);
-        } else {
-            unsafe { qjs::JS_MarkValue(rt, *v, mark) };
-        }
+    if data.functions != 0 {
+        crate::classes::mark_functions_rt(rt, data.functions, mark);
     }
     unsafe { qjs::JS_MarkValue(rt, data.popped, mark) };
 }
