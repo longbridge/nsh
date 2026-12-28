@@ -6066,6 +6066,10 @@ fn desktop_dev_hosts_support_nsh_describe_in_one_binary() {
             "{host} must support --nsh-describe: {main}"
         );
         assert!(
+            main.contains("--split"),
+            "{host} must forward describe_split's --split subprocess flag: {main}"
+        );
+        assert!(
             main.contains("describe_split"),
             "{host} must call describe_split: {main}"
         );

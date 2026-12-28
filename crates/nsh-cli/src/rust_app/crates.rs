@@ -2179,12 +2179,14 @@ static DECLARED_METADATA_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<DeclaredMetadataKey, serde_json::Value>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Drops cached `cargo metadata --no-deps` results (called on Rust restarts).
+/// Drops cached `cargo metadata --no-deps` and per-turn built binary entries
+/// (called on Rust restarts).
 pub(crate) fn clear_metadata_cache() {
     DECLARED_METADATA_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    clear_session_builds();
 }
 
 /// What `cargo metadata --no-deps` gives for the crate in `dir`: the

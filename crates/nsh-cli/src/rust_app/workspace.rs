@@ -1548,7 +1548,7 @@ opt-level = \"s\"
         let (describe_check, split_fns) = if self_describe {
             let (expr, split_fns) = self.describe_split_code(&cfg);
             let check = format!(
-                "\n    #[cfg({os})]\n    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(\"--nsh-describe\")) {{\n        \
+                "\n    #[cfg({os})]\n    if matches!(\n        std::env::args_os().nth(1).and_then(|a| a.into_string().ok()).as_deref(),\n        Some(\"--nsh-describe\" | \"--split\")\n    ) {{\n        \
                  println!(\"{{}}\", {expr});\n        \
                  return std::process::ExitCode::SUCCESS;\n    }}"
             );

@@ -243,10 +243,39 @@ impl RustApp {
         } else if release {
             cmd.arg("--release");
         }
+        // If this CLI process already built this exact target since the last
+        // Rust restart (e.g. `macos-host` built for `--nsh-describe` and then
+        // launched 100ms later by `nsh run`), reuse it in 0 ms without a
+        // second Cargo invocation.
+        let session_key = SessionBuildKey {
+            workspace: workspace.to_path_buf(),
+            package: package.to_owned(),
+            triple: triple.map(str::to_owned),
+            release,
+            profile: profile.map(str::to_owned),
+            extra: extra.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        if let Some(cached) = SESSION_BUILT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session_key)
+            .filter(|p| p.is_file())
+            .cloned()
+        {
+            ui::debug(format!(
+                "{what}: built already in this session ({})",
+                ui::path(&cached)
+            ));
+            return Ok(cached);
+        }
         // Built once with what cannot change since: nothing to ask Cargo.
         let once = BuiltOnce::of(workspace, package, &cmd);
         if let Some(path) = once.as_ref().and_then(BuiltOnce::built) {
             ui::debug(format!("{what}: built already ({})", ui::path(&path)));
+            SESSION_BUILT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_key, path.clone());
             return Ok(path);
         }
         let profile_dir = |mut path: PathBuf, triple: Option<&str>| {
@@ -329,6 +358,10 @@ impl RustApp {
             }
             once.record(&path, &dirs);
         }
+        SESSION_BUILT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_key, path.clone());
         Ok(path)
     }
 
@@ -1846,13 +1879,66 @@ pub(super) fn use_rust_dev_dylib_with(
         && !opt_out.is_some_and(|v| v == "0")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionBuildKey {
+    workspace: PathBuf,
+    package: String,
+    triple: Option<String>,
+    release: bool,
+    profile: Option<String>,
+    extra: Vec<String>,
+}
+
+/// Binaries already built during the current CLI turn (cleared on Rust
+/// restarts via [`clear_session_builds`]) so `describe_with(host)` followed
+/// immediately by `runtime::file(host)` never runs Cargo twice in one turn.
+static SESSION_BUILT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<SessionBuildKey, PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Drops per-turn built binary cache entries (called on Rust restarts).
+pub(super) fn clear_session_builds() {
+    SESSION_BUILT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Whether `cargo` is `huacnlee/cargo`, which already maintains its own global
+/// `shared-deps` artifact cache (`~/.cargo/targets/shared-deps`). Setting
+/// `RUSTC_WRAPPER` on top of it would alter every unit hash and invalidate
+/// that shared cache, so NSH's built-in `rustc_cache` defers to it.
+fn cargo_has_shared_deps_cache(program: &std::ffi::OsStr) -> bool {
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<std::ffi::OsString, bool>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&val) = map.get(program) {
+        return val;
+    }
+    let has = Command::new(program)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("huacnlee/cargo"));
+    map.insert(program.to_os_string(), has);
+    has
+}
+
 /// Wires NSH's built-in content-addressed `rustc` artifact cache
 /// (`RUSTC_WRAPPER=<current_exe>`) when the user has not configured their own
-/// `RUSTC_WRAPPER` or disabled caching via `NSH_RUSTC_CACHE=0`.
+/// `RUSTC_WRAPPER`, disabled caching via `NSH_RUSTC_CACHE=0`, or uses
+/// `huacnlee/cargo` (which already provides native global `shared-deps`
+/// caching; set `NSH_RUSTC_CACHE=1` to force-enable).
 pub(super) fn apply_rustc_cache(cmd: &mut Command) {
     if env::var_os("RUSTC_WRAPPER").is_some()
         || env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "0")
     {
+        return;
+    }
+    let forced = env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "1");
+    if !forced && cargo_has_shared_deps_cache(cmd.get_program()) {
         return;
     }
     if let Ok(exe) = env::current_exe()
