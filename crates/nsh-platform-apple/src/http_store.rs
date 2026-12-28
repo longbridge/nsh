@@ -169,10 +169,17 @@ impl GuardedCache {
 pub fn guard_shared_cache() {
     static GUARD: Once = Once::new();
     GUARD.call_once(|| {
-        let shared = NSURLCache::sharedURLCache();
+        // Asking for the system's own makes it, which takes a tenth of a
+        // millisecond of the launch: on macOS its size is known.
+        let (memory, disk) = if cfg!(target_os = "macos") {
+            (MEMORY_CAPACITY, DISK_CAPACITY)
+        } else {
+            let shared = NSURLCache::sharedURLCache();
+            (shared.memoryCapacity(), shared.diskCapacity())
+        };
         NSURLCache::setSharedURLCache(&GuardedCache::new(
-            shared.memoryCapacity(),
-            shared.diskCapacity(),
+            memory,
+            disk,
             None,
             Some(NSHTTPCookieStorage::sharedHTTPCookieStorage()),
         ));
@@ -501,8 +508,8 @@ impl MemoryOnly {
         if !signed_in && urls.last.is_empty() {
             return Some(proposed.retain());
         }
-        // (A task without a URL has no answer.)
-        let url = task.currentRequest()?.URL()?.hash();
+        // (The request's, too, but that would be copied to be looked at.)
+        let url = proposed.response().URL()?.hash();
         let last = urls.last.get(&url).copied();
         let public = !signed_in && last.is_none_or(|last| last.public);
         if public && !urls.grown {

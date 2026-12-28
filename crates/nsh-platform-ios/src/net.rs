@@ -254,7 +254,9 @@ impl UrlSessionNetwork {
         if request.method != "GET" {
             ns.setHTTPMethod(&NSString::from_str(&request.method));
         }
-        ns.setCachePolicy(cache_policy(request.cache));
+        if request.cache != HttpCache::Default {
+            ns.setCachePolicy(cache_policy(request.cache));
+        }
         if !cookies {
             ns.setHTTPShouldHandleCookies(false);
         }
