@@ -3756,6 +3756,10 @@ pub fn MenuList(props: MenuListProps, cx: Scope<NoEvent>) -> impl IntoElement {
     )
     .bounces(false)
     .scrollbar(false)
+    // A row acts on the first tap while the software keyboard is up, as the
+    // items around the list do ([`items_scroll`]): a tap asks the nearest
+    // scroll view.
+    .keyboard_taps(KeyboardTaps::Handled)
     .element_ref(&list)
     .viewability(Viewability {
         item_visible_threshold: Some(Percentage(0.995)),
