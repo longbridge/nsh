@@ -760,6 +760,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tsv_quotes_the_texts_that_would_break_it() {
+        let tsv = |text: &str| {
+            let mut out = String::new();
+            Cell::Text(text.into()).write_tsv(&mut out);
+            out
+        };
+        for plain in [
+            "",
+            "plain",
+            "l\u{ed}nea \u{4e2d}\u{6587} \u{2212}1",
+            "a 'b', c",
+        ] {
+            assert_eq!(tsv(plain), plain);
+        }
+        assert_eq!(tsv("a\tb"), "\"a\tb\"");
+        assert_eq!(tsv("a\nb"), "\"a\nb\"");
+        assert_eq!(tsv("a\rb"), "\"a\rb\"");
+        assert_eq!(tsv("\u{4e2d}\"b\""), "\"\u{4e2d}\"\"b\"\"\"");
+    }
+
+    #[test]
     fn a_rows_hash_follows_every_field_of_it_alone() {
         let rows = |b: &str| {
             DataTableRows::from_objects(vec![
