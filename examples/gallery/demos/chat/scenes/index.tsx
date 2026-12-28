@@ -1,4 +1,4 @@
-import { untracked } from "nsh";
+import { cleanup, untracked } from "nsh";
 import type { Card } from "../cards";
 import { FocusPlot } from "./FocusPlot";
 import { MotionCheck } from "./MotionCheck";
@@ -14,8 +14,9 @@ export function SceneCard(props: { card: Card }) {
     <Each of={[props.card]} key={(card) => card.id}>
       {(item) => {
         const card = untracked(item);
-        // Made once more, by a row that comes back, it is no news.
-        setTimeout(() => (card.fresh = false), 1200);
+        // Made once more, by a row that comes back, it is no news. Until then
+        // it is, also what comes into it late, such as a search's last page.
+        cleanup(() => (card.fresh = false));
         switch (card.kind) {
           case "plot":
             return <FocusPlot card={card} />;

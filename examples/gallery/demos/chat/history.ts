@@ -14,7 +14,7 @@ const basics: string[] = [
   "Is `count.set` safe to pass around?",
   "Yes. `set` and `update` are bound to their signal in TSX, so `[1, 2].forEach(count.set)` works.",
   "Do I need to batch my writes?",
-  "Not for speed: ten `set` calls in one handler still make one commit. Use `batch` when effects and computed values should see all the writes at once.",
+  "Not in an event handler: it already runs in one batch, so effects run once, after it. Use `batch` elsewhere, such as after an `await`, when several writes should count as one change.",
   "Which thread does my code run on?",
   "An engine thread, never the main one. Each turn becomes one batch of native view operations that reaches the main thread in one hop.",
   "What part of NSH is JavaScript, then?",

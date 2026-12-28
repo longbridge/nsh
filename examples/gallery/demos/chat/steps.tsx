@@ -53,7 +53,7 @@ export function Timeline(props: { steps: Step[]; live: boolean }) {
             fontSize: 14,
             lineHeight: 20,
             fontWeight: step().state === "running" ? "600" : "400",
-            color: step().state === "running" ? colors.text : step().state === "waiting" ? colors.faint : colors.muted,
+            color: step().state === "running" ? colors.text : colors.muted,
             transitionProperty: "color",
             transitionDuration: 240,
           }}
@@ -61,7 +61,7 @@ export function Timeline(props: { steps: Step[]; live: boolean }) {
           {step().title}
         </Text>
         <If when={step().note && step().state !== "waiting"}>
-          <Text style={{ flexShrink: 1, fontSize: 13, lineHeight: 20, color: colors.faint, fontVariant: ["tabular-nums"] }}>{step().note}</Text>
+          <Text style={{ flexShrink: 1, fontSize: 13, lineHeight: 20, color: colors.muted, fontVariant: ["tabular-nums"] }}>{step().note}</Text>
         </If>
       </View>
     </Rise>

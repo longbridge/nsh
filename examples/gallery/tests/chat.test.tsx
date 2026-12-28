@@ -4,6 +4,7 @@
 // and taking it back, and the phone's layout. The local CLIs are never asked
 // unless chosen.
 import { type App, expect, open, test } from "nsh/test";
+import { explain, notStarted } from "../demos/chat/local";
 
 const desktop = { platform: "macos", width: 1440, height: 1000, clock: {} } as const;
 const phone = { platform: "ios", width: 390, height: 844, clock: {} } as const;
@@ -552,4 +553,408 @@ test("the mascot has no timer waiting in the background, and goes on when the ap
   await app.setLifecycle("active");
   await app.clock!.runFor(20_000);
   expect(app.shows("text:Timers 0")).toBe(false);
+});
+
+// --- What goes on, and what ends --------------------------------------------
+
+/** The demo alone, with its timers, animations and (played) CLIs counted. */
+const counted = async (options: typeof desktop | typeof phone = desktop) => {
+  const app = await open("./fixtures/chat.tsx", options);
+  await app.waitFor("What should we build?");
+  return app;
+};
+const count = async (app: App, what: "Timers" | "moves" | "loops" | "CLIs") => {
+  await app.clock!.runFor(40);
+  return Number(new RegExp(`${what} (\\d+)`).exec(app.texts().find((t) => t.startsWith("Timers "))!)![1]);
+};
+/** What the CLI was asked the `n`th time. */
+const asked = (app: App, n: number) => app.texts().filter((t) => t.startsWith("User: "))[n - 1];
+/** Steps the clock, which stands still from here, to where `selector` shows: a reply is caught in the middle. */
+const until = async (app: App, selector: string) => {
+  app.clock!.pause();
+  for (let i = 0; i < 400 && !app.shows(selector); i++) await app.clock!.runFor(20);
+  expect(app.shows(selector)).toBe(true);
+};
+const useClaude = async (app: App) => {
+  await app.press("label:Answers from NSH");
+  await app.press("text:Claude (local CLI)");
+};
+const remove = async (app: App, title: string) => {
+  await app.press(`label:More for ${title}`);
+  await app.press("text:Delete");
+};
+const attach = async (app: App) => {
+  app.onPick(() => [{ name: "mine.png", type: "image/png", data: new Uint8Array([1, 2, 3]) }]);
+  await app.press("label:Add");
+  await app.press("label:Choose a photo");
+  await app.waitFor("mine.png");
+};
+
+test("the app beside a conversation is that conversation's", async () => {
+  const app = await start(desktop);
+  await build(app);
+  await app.press("label:Add a 5-minute break");
+  await finish(app);
+  await app.press("label:New chat");
+  await play(app, "timer");
+  await app.press("role:button[Start]");
+  await app.clock!.runFor(9000);
+  await app.press("role:button[Pause]");
+  expect(app.shows("role:button[Break]")).toBe(false);
+  await app.press("role:button[Focus timer] >> nth=1");
+  await app.clock!.runFor(1000);
+  expect(app.shows("label:Version 2: 5-minute break")).toBe(true);
+  expect(app.shows("role:button[Break]")).toBe(true);
+  expect(left(app)).toBe(25 * 60);
+  // What is done in it is done to its own timer.
+  await app.press("role:button[5 min] >> nth=0");
+  await app.press("role:button[Focus timer] >> nth=0");
+  await app.clock!.runFor(1000);
+  expect(left(app)).toBeLessThan(25 * 60);
+  expect(left(app)).toBeGreaterThan(20 * 60);
+});
+
+test("on a phone the app in the sheet is that conversation's, and the timer stays in its reply when a version is restored", async () => {
+  const app = await start(phone);
+  await build(app);
+  await app.press("label:New chat");
+  await app.clock!.runFor(800);
+  await build(app);
+  await app.press("label:Use a calmer color");
+  await finish(app);
+  await app.press("label:Open version 2");
+  await app.press("label:Version 1: First version");
+  await app.press("label:Restore version 1");
+  await app.press("label:Close the app");
+  await app.clock!.runFor(800);
+  // No reply built the version restored: the app runs in the last one that built any, and says what it is.
+  expect(app.count("role:button[Start]")).toBe(1);
+  expect(app.shows("Version 3 · First version, restored")).toBe(true);
+  await app.press("label:Open version 3");
+  expect(app.shows("label:Version 3: First version, restored")).toBe(true);
+  await app.press("label:Close the app");
+  await app.clock!.runFor(800);
+  await app.press("label:Conversations");
+  await app.press("role:button[Focus timer] >> nth=1");
+  await app.clock!.runFor(800);
+  await app.press("label:Open version 1");
+  expect(app.count("text:v1")).toBe(1);
+  expect(app.shows("text:v2")).toBe(false);
+});
+
+/** Stops the reply; what it had under way ends. */
+const halt = async (app: App) => {
+  await app.press("label:Stop");
+  await app.clock!.runFor(1500);
+};
+
+test("a stop is at once", async () => {
+  const app = await start(desktop);
+  await app.press("label:Build me a focus timer");
+  await until(app, "text:Planning the timer");
+  await app.press("label:Stop");
+  expect(app.shows("You stopped this reply.")).toBe(true);
+  expect(app.shows("label:Reply status")).toBe(false);
+});
+
+test("a reply that was stopped makes what is missing when it is written again", async () => {
+  const app = await start(desktop);
+  await app.press("label:Build me a focus timer");
+  await until(app, "text:Writing FocusTimer.tsx");
+  await halt(app);
+  await app.press("label:Regenerate");
+  app.clock!.resume();
+  await finish(app);
+  expect(says(app, "Here is your focus timer")).toBe(true);
+  expect(app.shows("label:Version 1: First version")).toBe(true);
+  expect(left(app)).toBe(25 * 60);
+
+  // A change stopped on its way is made too; one that is there is not made twice.
+  app.clock!.pause();
+  await app.press("label:Add a 5-minute break");
+  await until(app, "text:Planning the change");
+  await halt(app);
+  await app.press("label:Regenerate >> nth=1");
+  app.clock!.resume();
+  await finish(app);
+  expect(app.shows("role:button[Break]")).toBe(true);
+  await app.press("label:Regenerate >> nth=1");
+  await finish(app);
+  expect(app.shows("label:Version 2: 5-minute break")).toBe(true);
+  expect(app.shows("text:v3")).toBe(false);
+});
+
+test("a search that was stopped says so, and is done whole when written again", async () => {
+  const app = await start(desktop);
+  app.clock!.pause();
+  await ask(app, "/docs");
+  await until(app, "text:Searching the documentation");
+  await halt(app);
+  await app.press("label:Regenerate");
+  await until(app, "label:Source 1: Lists");
+  await halt(app);
+  expect(app.shows("text:Searching")).toBe(false);
+  expect(app.texts().some((t) => /^Stopped after \d of 4 pages$/.test(t))).toBe(true);
+  await app.press("label:Regenerate");
+  app.clock!.resume();
+  await finish(app);
+  expect(app.count("text:NSH documentation")).toBe(1);
+  expect(app.shows("label:Source 4: Animation")).toBe(true);
+  expect(app.count("role:link")).toBe(4);
+  expect(says(app, "[1]")).toBe(false);
+});
+
+test("an earlier version restored while the next is planned keeps its number", async () => {
+  const app = await start(desktop);
+  await build(app);
+  await app.press("label:Add a 5-minute break");
+  await finish(app);
+  await app.press("label:Version 1: First version");
+  app.clock!.pause();
+  await app.press("label:Show today's sessions");
+  await until(app, "text:Planning the change");
+  await app.press("label:Restore version 1");
+  app.clock!.resume();
+  await finish(app);
+  expect(app.texts().filter((t) => /^v\d$/.test(t))).toEqual(["v4", "v3", "v2", "v1"]);
+});
+
+test("the mark beside a reply moves on its own while words come in", async () => {
+  const app = await counted();
+  app.clock!.pause();
+  await ask(app, "Which one is it?");
+  // Its loop has begun some time after the first words.
+  for (let i = 0; i < 40 && !says(app, "I am a scr"); i++) await app.clock!.runFor(50);
+  await app.clock!.runFor(400);
+  const before = { moves: await count(app, "moves"), loops: await count(app, "loops") };
+  const words = app.texts().find((t) => t.startsWith("I am a scr"))!.length;
+  await app.clock!.runFor(500);
+  expect(says(app, "I am a scr")).toBe(true);
+  expect(app.shows("label:Reply status")).toBe(true);
+  expect(app.texts().join("").length).toBeGreaterThan(words);
+  // The loop to write by began, and the words start nothing.
+  expect(before.loops).toBeGreaterThan(0);
+  expect((await count(app, "moves")) - before.moves).toBeLessThan(6);
+  expect(await count(app, "loops")).toBe(before.loops);
+});
+
+test("a deleted conversation does nothing more, and goes on when it is taken back", async () => {
+  const app = await counted();
+  await useClaude(app);
+  app.clock!.pause();
+  await ask(app, "First question");
+  await app.type("id:composer", "Second question");
+  await app.press("label:Send after this reply");
+  expect(await count(app, "CLIs")).toBe(1);
+  await remove(app, "First question");
+  expect(await count(app, "CLIs")).toBe(0);
+  await app.clock!.runFor(3000);
+  expect(app.shows("id:asked-2")).toBe(false);
+  await app.press("role:button[Undo]");
+  expect(app.shows("You stopped this reply.")).toBe(true);
+  app.clock!.resume();
+  await app.waitFor("Answer 2.", { timeout: 20_000 });
+  expect(asked(app, 2)).toContain("Second question");
+});
+
+test("a message that waits for the network does not leave a deleted conversation", async () => {
+  const app = await start(desktop);
+  app.clock!.pause();
+  await ask(app, "/offline");
+  await remove(app, "When does a computed value run again?");
+  await app.clock!.runFor(5000);
+  await app.press("role:button[Undo]");
+  expect(app.shows("Sends when you are back online")).toBe(true);
+  app.clock!.resume();
+  await app.waitFor("label:Good reply", { timeout: 60_000 });
+  expect(app.shows("Sends when you are back online")).toBe(false);
+});
+
+test("nothing goes on once the demo is left", async () => {
+  const app = await counted();
+  // A timer that runs in a conversation deleted for good, one in a conversation that can still be taken back.
+  for (let i = 0; i < 2; i++) {
+    if (i) await app.press("label:New chat");
+    await play(app, "timer");
+    await app.press("role:button[Start]");
+    await app.clock!.runFor(300);
+    await remove(app, "Focus timer");
+    if (!i) await app.waitFor("role:button[Undo]", { state: "gone", timeout: 60_000 });
+  }
+  // And a message that waits, a CLI that answers.
+  app.clock!.pause();
+  await ask(app, "/offline");
+  await app.press("label:New chat");
+  await useClaude(app);
+  await ask(app, "First question");
+  await app.type("id:composer", "Second question");
+  await app.press("label:Send after this reply");
+  expect(await count(app, "CLIs")).toBe(1);
+  await app.press("label:Leave the demo");
+  expect(await count(app, "CLIs")).toBe(0);
+  expect(await count(app, "Timers")).toBe(0);
+  await app.clock!.runFor(20_000);
+  expect(await count(app, "Timers")).toBe(0);
+  expect(app.shows("id:asked-2")).toBe(false);
+});
+
+test("a CLI answers the question it is asked again, from the start", async () => {
+  const app = await counted();
+  await useClaude(app);
+  await ask(app, "First question");
+  await finish(app);
+  await ask(app, "Second question");
+  await finish(app);
+  expect(asked(app, 2)).toBe("User: First question\n\nAssistant: Answer 1.\n\nUser: Second question");
+  await app.press("label:Regenerate >> nth=0");
+  await finish(app);
+  expect(asked(app, 3)).toBe("User: First question");
+});
+
+test("another model does not go on in the middle of a reply", async () => {
+  const app = await counted();
+  await ask(app, "/retry");
+  await app.waitFor("role:button[Retry]", { timeout: 60_000 });
+  await useClaude(app);
+  await app.press("role:button[Retry]");
+  await finish(app);
+  expect(app.shows("text:Answer 1.")).toBe(true);
+  expect(says(app, "builds the app, opens it")).toBe(false);
+});
+
+test("an attachment waits with its message, and is not taken for the demo's photo", async () => {
+  const app = await start(desktop);
+  await app.press("label:Build me a focus timer");
+  await app.waitFor("label:Reply status");
+  await attach(app);
+  await app.type("id:composer", "What is in this photo?");
+  await app.press("label:Send after this reply");
+  expect(app.shows("mine.png")).toBe(true);
+  expect(app.shows("label:Remove the attachment")).toBe(false);
+  await app.waitFor("label:Good reply >> nth=1", { timeout: 60_000 });
+  expect(app.shows("mine.png")).toBe(true);
+  expect(says(app, "I cannot open what you attached")).toBe(true);
+  expect(app.shows("launch-at-night.jpg")).toBe(false);
+
+  await app.press("label:New chat");
+  await ask(app, "/offline");
+  await attach(app);
+  await app.type("id:composer", "And this?");
+  await app.press("label:Send");
+  await app.waitFor("label:Good reply >> nth=1", { timeout: 60_000 });
+  expect(app.shows("mine.png")).toBe(true);
+  expect(says(app, "I cannot open what you attached")).toBe(true);
+});
+
+test("a CLI is told of an attachment it cannot open, and so is the user", async () => {
+  const app = await counted();
+  await attach(app);
+  expect(app.shows("Claude cannot open attachments here. It gets the name only.")).toBe(false);
+  await useClaude(app);
+  expect(app.shows("Claude cannot open attachments here. It gets the name only.")).toBe(true);
+  await ask(app, "What is this?");
+  expect(asked(app, 1)).toContain('User: What is this?\n[The user attached "mine.png". You only have its name and cannot open it');
+});
+
+test("a version without a break starts a session, not the rest of one", async () => {
+  const app = await start(desktop);
+  await build(app);
+  await app.press("label:Add a 5-minute break");
+  await finish(app);
+  await app.press("role:button[Break]");
+  await app.press("role:button[Start]");
+  await app.clock!.runFor(3000);
+  await app.press("label:Version 1: First version");
+  expect(left(app)).toBe(25 * 60);
+  expect(app.shows("role:button[Start]")).toBe(true);
+  expect(app.accessibility("role:button[25 min]")?.selected).toBe(true);
+  await app.press("role:button[Reset]");
+  expect(left(app)).toBe(25 * 60);
+  // The version with the break starts where this one is, and has its break as before.
+  await app.press("label:Version 2: 5-minute break");
+  expect(app.accessibility("role:button[Focus]")?.selected).toBe(true);
+  expect(left(app)).toBe(25 * 60);
+  await app.press("role:button[Break]");
+  expect(left(app)).toBe(5 * 60);
+});
+
+test("the photo's spots are for the pointer, its names for everyone", async () => {
+  const app = await start(desktop);
+  await play(app, "photo");
+  for (let i = 0; i < 5; i++) expect(app.shows(`role:button[${["Light trail", "Clouds", "Booster", "Legs", "Floodlight"][i]}]`)).toBe(true);
+  await app.press("id:spot-4");
+  expect(app.accessibility("role:button[Floodlight]")?.selected).toBe(true);
+
+  // The Tab key goes from the number in the text past the photo to the first name.
+  const parts = await open("./fixtures/chat-parts.tsx", desktop);
+  await parts.keyboard.press("tab");
+  await parts.keyboard.press("enter");
+  expect(parts.openedUrls().length).toBe(1);
+  await parts.keyboard.press("tab");
+  await parts.keyboard.press("space");
+  expect(parts.accessibility("role:button[Light trail]")?.selected).toBe(true);
+});
+
+test("a number in the text opens its source; a finger's tap shows it first", async () => {
+  const page = "https://nsh.dev/docs/";
+  const app = await start(desktop);
+  await play(app, "docs");
+  await app.press("role:link >> nth=0");
+  expect(app.openedUrls().length).toBe(1);
+  expect(app.openedUrls()[0]).toContain(page);
+
+  const small = await start(phone);
+  await play(small, "docs");
+  await small.press("role:link >> nth=0");
+  await small.clock!.runFor(400);
+  expect(small.openedUrls()).toEqual([]);
+  await small.press("role:button[Open the page]");
+  expect(small.openedUrls().length).toBe(1);
+});
+
+test("a new chat during the flight has its mascot in place", async () => {
+  const app = await counted();
+  app.clock!.pause();
+  /** How much it moves when pressed: on its way, or as the small mark, it does not hop. */
+  const hop = async () => {
+    const before = await count(app, "moves");
+    await app.press("id:mascot");
+    return (await count(app, "moves")) - before;
+  };
+  expect(await hop()).toBeGreaterThan(1);
+  await app.clock!.runFor(3000);
+  await app.press("label:Build me a focus timer");
+  await app.clock!.runFor(150);
+  await app.press("label:New chat");
+  await app.clock!.runFor(3000);
+  expect(await hop()).toBeGreaterThan(1);
+  // It is itself again: it can go to the next reply.
+  await app.press("label:Build me a focus timer");
+  await app.clock!.runFor(1000);
+  expect(app.shows("id:mascot")).toBe(false);
+  expect(app.viewStyle("id:mark")?.opacity).toBe(1);
+});
+
+test("a screen reader hears where a reply is", async () => {
+  const app = await start(desktop);
+  const heard = () => app.accessibility("id:reply-phase")?.label ?? "";
+  expect(heard()).toBe("");
+  app.clock!.pause();
+  await ask(app, "/retry");
+  await until(app, "text:Writing");
+  expect(heard()).toBe("Writing");
+  app.clock!.resume();
+  await app.waitFor("role:button[Retry]", { timeout: 60_000 });
+  expect(heard()).toBe("The connection dropped before I finished.");
+  await app.press("role:button[Retry]");
+  await finish(app);
+  expect(heard()).toBe("Reply finished");
+});
+
+test("only a CLI that did not start is called missing", () => {
+  expect(notStarted("Claude", Object.assign(new Error("no"), { code: "ENOENT" })).text).toContain("not installed");
+  expect(explain("Claude", "model: sonnet-0 not found")).toBe("The claude CLI stopped before it answered.");
+  expect(explain("Claude", "The author field is missing")).toBe("The claude CLI stopped before it answered.");
+  expect(explain("Codex", "Not logged in. Please run /login")).toContain("not signed in");
+  expect(explain("Codex", "error: unexpected argument '--json'")).toContain("too old");
 });

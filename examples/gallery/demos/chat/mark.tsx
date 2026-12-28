@@ -3,7 +3,7 @@
 // eyes, two pupils), the small mark beside a reply is the logo's SVG in two
 // (the arch and its bead); at rest each stacks up to the picture on the brand
 // page. Only whole layers move, on native values that JS starts.
-import { type AnimatedValue, createAnimatedValue, Easing, effect, Image, lifecycle, type Point, reduceMotion, untracked, View, type ViewRef } from "nsh";
+import { type AnimatedValue, computed, createAnimatedValue, Easing, effect, Image, lifecycle, type Point, reduceMotion, untracked, View, type ViewRef } from "nsh";
 import { isDark, motion, terminal } from "../../ui";
 import archDark from "./mark/arch-dark.webp";
 import archLight from "./mark/arch-light.webp";
@@ -80,8 +80,10 @@ export type MascotRef = {
   pointer: (at: Point | null) => void;
   /** Where the user writes; `null` once nothing is written. */
   caret: (at: Point | null) => void;
-  /** Flies to the small mark whose middle is `to`, `size` points large, and becomes it. */
-  become: (to: Point, size: number) => Promise<unknown>;
+  /** Flies to the small mark whose middle is `to`, `size` points large, and becomes it: `false` when `home` was called before it got there. */
+  become: (to: Point, size: number) => Promise<boolean>;
+  /** Back in its place at once, as itself, wherever it was on its way to. */
+  home: () => void;
 };
 
 /** The mascot: it looks at what the user does, and now and then does something itself. */
@@ -136,6 +138,8 @@ export function Mascot(props: { ref: (mascot: MascotRef) => void }) {
   let turn = 0;
   let busy = false;
   let flying = false;
+  /** Which flight it is on. */
+  let trip = 0;
   let inside = false;
   /** When the user last did something here. */
   let touched = 0;
@@ -263,9 +267,22 @@ export function Mascot(props: { ref: (mascot: MascotRef) => void }) {
       wake();
       if (!busy) look(home);
     },
+    home: () => {
+      trip++;
+      if (!flying) return;
+      flying = false;
+      busy = false;
+      for (const [value, rest] of [[flight.x, 0], [flight.y, 0], [flight.size, 1], [flight.one, 0]] as const) {
+        value.stop();
+        value.set(rest);
+      }
+      home = AHEAD;
+      look(home);
+    },
     become: async (to, size) => {
+      const mine = ++trip;
       const m = await view?.measure();
-      if (!m) return;
+      if (!m || mine !== trip) return false;
       flying = true;
       wake();
       squash.timing(0, { duration: 80 });
@@ -278,6 +295,7 @@ export function Mascot(props: { ref: (mascot: MascotRef) => void }) {
       void flight.one.timing(1, { duration: 380, easing: Easing.linear });
       void flight.size.timing(size / LOGO.side, timing);
       await flight.y.timing(to.y - m.pagePosition.y - LOGO.y, { duration: 380, easing: Easing.bezier(0.5, 0, 0.2, 1) });
+      return mine === trip;
     },
   });
 
@@ -348,17 +366,20 @@ export function Mark(props: { size: number; mood: Mood; /** The mascot is still 
     y.spring(to.y, spring);
   };
 
+  // By its value: a reply that streams asks for the same mood with every word,
+  // and starting over each time would leave the loop no chance to begin.
+  const now = computed(() => props.mood);
   let was: Mood = "idle";
   effect(() => {
-    const mood = props.mood;
+    const mood = now();
     const before = was;
     was = mood;
     const quiet = reduceMotion();
     lean.spring(mood === "error" && !quiet ? -7 : 0, SWAY);
     if (mood === "thinking" || mood === "writing") {
       const thinking = mood === "thinking";
-      look({ x: -5.5, y: thinking ? -3 : 2 });
-      if (quiet) return;
+      if (quiet) return look({ x: -5.5, y: thinking ? -3 : 2 });
+      y.spring(thinking ? -3 : 2, motion.settle);
       // From where it is to the start of the loop, then native for good.
       void x.timing(-5.5, { duration: 220, easing: Easing.out(Easing.quad) }).then(({ finished }) => {
         if (!finished || was !== mood) return;

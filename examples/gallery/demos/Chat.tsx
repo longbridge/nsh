@@ -1,4 +1,4 @@
-import { batch, createAnimatedValue, createMotion, Easing, effect, keyboardFrame, List, type ListRef, platform, type Point, reduceMotion, safeAreaInsets, signal, Text, untracked, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import { batch, cleanup, createAnimatedValue, createMotion, Easing, effect, keyboardFrame, List, type ListRef, platform, type Point, reduceMotion, safeAreaInsets, signal, Text, untracked, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
 import { Sheet } from "nsh/base";
 import { alpha, backdrop, Button, colors, finish, focusRing, follow, motion, paneWidth, RoundButton, sheetGrabber, sheetPanel, terminal, TERMINAL_COLUMN, TERMINAL_ROW } from "../ui";
 import { ArtifactBody } from "./chat/artifact";
@@ -8,6 +8,7 @@ import { Mascot, MASCOT, type MascotRef } from "./chat/mark";
 import { MARK, MessageRow } from "./chat/rows";
 import { scenario } from "./chat/scripts";
 import { Sidebar } from "./chat/sidebar";
+import type { Ask } from "./chat/local";
 import { type Conversation, createStore } from "./chat/store";
 
 /** The sidebar's width, and the pane widths from which it shows and the app a reply built opens beside the conversation. */
@@ -33,8 +34,8 @@ const ROW: ViewStyle = terminal ? { alignItems: "center" } : { flexDirection: "r
  * lays the parts out: the conversations, the messages with the composer
  * floating over them, and the app a reply built beside them.
  */
-export function Chat() {
-  const store = createStore();
+export function Chat(props: { /** Runs a local CLI (default: the real one). */ ask?: Ask }) {
+  const store = createStore(props.ask);
   const { current, empty } = store;
   const insets = safeAreaInsets();
 
@@ -101,8 +102,17 @@ export function Chat() {
   const shown = createAnimatedValue(1);
   /** Hears where the small mark of the reply is while the mascot is on its way to it. */
   let landing: ((at: Point) => void) | undefined;
+  /** The next step of its leaving: giving up on a small mark that does not show, or going once it has faded. */
+  let leave: number | undefined;
+  cleanup(() => clearTimeout(leave));
   const meet = () => {
+    // It may still be on its way to a reply that was left.
+    clearTimeout(leave);
     landing = undefined;
+    if (untracked(store.flying)) {
+      mascot?.home();
+      shown.set(0);
+    }
     batch(() => {
       store.flying.set(false);
       present.set(true);
@@ -118,16 +128,17 @@ export function Chat() {
       store.flying.set(false);
       if (reduceMotion()) shown.set(0);
       else shown.timing(0, { duration: 110, easing: Easing.in(Easing.quad) });
-      setTimeout(() => untracked(empty) || present.set(false), reduceMotion() ? 0 : 130);
+      clearTimeout(leave);
+      leave = setTimeout(() => present.set(false), reduceMotion() ? 0 : 130);
     };
     if (terminal || reduceMotion() || messages.length > 2 || !store.arriving.has(messages[0].id) || c.offline()) return fade();
     store.flying.set(true);
-    const late = setTimeout(fade, 200);
+    leave = setTimeout(fade, 200);
     landing = (at) => {
-      clearTimeout(late);
+      clearTimeout(leave);
       landing = undefined;
-      void mascot?.become(at, MARK).then(() => {
-        if (untracked(empty) || !untracked(store.flying)) return;
+      void mascot?.become(at, MARK).then((landed) => {
+        if (!landed) return;
         batch(() => {
           store.flying.set(false);
           present.set(false);
@@ -186,7 +197,7 @@ export function Chat() {
             <Each of={IDEAS}>
               {(pair) => (
                 <View style={{ ...ROW, maxWidth: "100%" }}>
-                  <Each of={pair()}>{(text) => <Suggestion label={text()} disabled={choosing()} onPress={() => store.say(untracked(current), text())} />}</Each>
+                  <Each of={pair()}>{(text) => <Suggestion label={text()} disabled={choosing()} onPress={() => store.say(untracked(current), { text: text() })} />}</Each>
                 </View>
               )}
             </Each>
@@ -338,7 +349,7 @@ export function Chat() {
         </View>
       </If>
       {conversation}
-      <If when={panelMounted() ? (artifact() ?? leaving) : null}>
+      <If when={panelMounted() ? (panel() ? artifact() : leaving) : null}>
         {(a) => (
           <View style={{ position: "absolute", top: 0, bottom: 0, end: 0, width: panelWidth(), backgroundColor: colors.background, borderStartWidth: 1, borderStartColor: colors.line, translate: [away.mul(untracked(panelWidth)), 0] }}>
             <ArtifactBody store={store} artifact={a()} onClose={() => a().open.set(false)} />

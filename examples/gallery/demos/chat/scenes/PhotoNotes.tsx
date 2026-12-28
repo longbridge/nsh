@@ -43,13 +43,15 @@ export function PhotoNotes(props: { card: PhotoCard }) {
             }}
             style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, opacity: spot() ? 1 : 0, pointerEvents: "none", transitionProperty: "opacity", transitionDuration: 200 }}
           />
-          {/* The smaller things over the larger ones, so each can be pressed. */}
-          <Each of={[1, 0, 3, 2, 4]}>
-            {(i) => {
-              const s = SPOTS[i()];
-              return <View testID={`spot-${i()}`} onPress={() => pick(i())} style={{ position: "absolute", left: `${s.x * 100}%`, top: `${s.y * 100}%`, width: `${s.w * 100}%`, height: `${s.h * 100}%` }} />;
-            }}
-          </Each>
+          {/* The smaller things over the larger ones, so each can be pressed. For a pointer or a finger only: the names under the photo do the same. */}
+          <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, pointerEvents: "box-none" }}>
+            <Each of={[1, 0, 3, 2, 4]}>
+              {(i) => {
+                const s = SPOTS[i()];
+                return <View testID={`spot-${i()}`} focusable={false} accessible={false} onPress={() => pick(i())} style={{ position: "absolute", left: `${s.x * 100}%`, top: `${s.y * 100}%`, width: `${s.w * 100}%`, height: `${s.h * 100}%` }} />;
+              }}
+            </Each>
+          </View>
         </If>
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: terminal ? 0 : 8 }}>

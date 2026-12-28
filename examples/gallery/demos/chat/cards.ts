@@ -13,7 +13,7 @@ export type RowsCard = Base<"rows"> & { liked: Signal<ReadonlySet<number>> };
 export type WeatherCard = Base<"weather"> & { unit: Signal<"C" | "F">; /** The hour picked to go out. */ hour: Signal<number> };
 export type MotionCard = Base<"motion">;
 export type PuzzleCard = Base<"puzzle"> & { /** What the ball costs, in cents. */ ball: Signal<number> };
-export type DocsCard = Base<"docs"> & { /** How many results have come in. */ found: Signal<number>; open: Signal<number | null> };
+export type DocsCard = Base<"docs"> & { /** How many results have come in. */ found: Signal<number>; state: Signal<"searching" | "done" | "stopped">; open: Signal<number | null> };
 export type PhotoCard = Base<"photo"> & { spot: Signal<number | null> };
 export type Card = PlotCard | RowsCard | WeatherCard | MotionCard | PuzzleCard | DocsCard | PhotoCard;
 
@@ -34,7 +34,7 @@ export function createCard(kind: CardKind, fresh: boolean): Card {
     case "puzzle":
       return { ...base, kind, ball: signal(10) };
     case "docs":
-      return { ...base, kind, found: signal(fresh ? 0 : DOCS.length), open: signal<number | null>(null) };
+      return { ...base, kind, found: signal(fresh ? 0 : DOCS.length), state: signal<"searching" | "done" | "stopped">(fresh ? "searching" : "done"), open: signal<number | null>(null) };
     case "photo":
       return { ...base, kind, spot: signal<number | null>(null) };
   }

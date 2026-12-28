@@ -1,7 +1,7 @@
 // The source of the focus timer the assistant writes, version by version.
-// `timer.tsx` is the same component running in the reply: its state and its
-// views are these lines, switched on by the same features, so the Code tab
-// shows what the Preview tab runs.
+// `timer.tsx` runs the same timer in the reply: the state and the views are
+// these, switched on by the same features. It adds what one app that stands
+// for every version needs, the switching and its motion.
 
 /** What a follow-up adds to the timer. They stack, in any order. */
 export type Feature = "break" | "calm" | "sessions";

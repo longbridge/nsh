@@ -58,7 +58,11 @@ export function createTimer(features: () => readonly Feature[]) {
     minutes.set(value);
     rest(false);
   };
-  return { features, minutes, left, running, resting, sessions, ring, start, pause, reset, rest, choose, dispose: () => clearInterval(tick) };
+  /** Another version runs it now. One without a break has no use for the rest of one: it stands at the start of a session. */
+  const fit = () => {
+    if (untracked(resting) && !has("break")) rest(false);
+  };
+  return { features, fit, minutes, left, running, resting, sessions, ring, start, pause, reset, rest, choose, dispose: () => clearInterval(tick) };
 }
 
 function Pill(props: { label: string; on?: boolean; onPress: () => void }) {

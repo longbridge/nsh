@@ -1,7 +1,7 @@
 // The app a conversation built: running, as source, and version by version.
 // One body, shown in the panel beside the conversation or in a sheet over it;
 // and the card that stands for it in the reply.
-import { Clipboard, computed, effect, platform, Scroll, signal, Text, token, View, windowSize } from "nsh";
+import { cleanup, Clipboard, computed, effect, type JSX, platform, Scroll, signal, Text, token, untracked, View, windowSize } from "nsh";
 import { Editor, type EditorRef } from "nsh/base";
 import { Button, colors, finish, focusRing, follow, IconTile, mono, motion, radius, Segmented, terminal, TERMINAL_ROW } from "../../ui";
 import { IconButton, Rise, SETTLE } from "./controls";
@@ -18,6 +18,7 @@ const tabs = [
 export function CopyButton(props: { label: string; text: () => string }) {
   const copied = signal(false);
   let timer: number | undefined;
+  cleanup(() => clearTimeout(timer));
   return (
     <IconButton
       icon={copied() ? { glyph: "check" } : { glyph: "copy" }}
@@ -31,6 +32,15 @@ export function CopyButton(props: { label: string; text: () => string }) {
         timer = setTimeout(() => copied.set(false), 1600);
       }}
     />
+  );
+}
+
+/** Views of one app, made anew for another: what they keep and animate is that app's. */
+function Per(props: { artifact: Artifact; children: (a: Artifact) => JSX.Element }) {
+  return (
+    <Each of={[props.artifact]} key={(a) => a.id}>
+      {(a) => props.children(untracked(a))}
+    </Each>
   );
 }
 
@@ -85,7 +95,7 @@ function Versions(props: { store: Store; artifact: Artifact }) {
           {(v, i) => (
             <Rise still={i() !== 0 || a.versions().length === 1}>
               <View
-                onPress={() => a.shown.set(v().number)}
+                onPress={() => props.store.show(a, v().number)}
                 role="button"
                 accessibilityLabel={`Version ${v().number}: ${v().name}`}
                 accessibilityState={{ selected: a.shown() === v().number }}
@@ -94,7 +104,7 @@ function Versions(props: { store: Store; artifact: Artifact }) {
                 focusVisibleStyle={focusRing(-2)}
                 style={{ height: ROW, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 10, borderRadius: radius.control, transitionProperty: "opacity", transitionDuration: 150 }}
               >
-                <Text style={{ width: 22, fontSize: 12, fontVariant: ["tabular-nums"], color: a.shown() === v().number ? colors.accent : colors.faint }}>v{v().number}</Text>
+                <Text style={{ width: 22, fontSize: 12, fontVariant: ["tabular-nums"], color: a.shown() === v().number ? colors.text : colors.muted }}>v{v().number}</Text>
                 <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, color: a.shown() === v().number ? colors.text : colors.muted }}>{v().name}</Text>
                 <If when={a.shown() === v().number && i() > 0 && !a.writing()}>
                   <Button label="Restore" accessibilityLabel={`Restore version ${v().number}`} size="small" variant="secondary" onPress={() => props.store.restore(a, v())} />
@@ -110,6 +120,10 @@ function Versions(props: { store: Store; artifact: Artifact }) {
 
 /** Preview or code, and the versions under them. */
 export function ArtifactBody(props: { store: Store; artifact: Artifact; onClose: () => void; sheet?: boolean }) {
+  return <Per artifact={props.artifact}>{(a) => <Body store={props.store} artifact={a} onClose={props.onClose} sheet={props.sheet} />}</Per>;
+}
+
+function Body(props: { store: Store; artifact: Artifact; onClose: () => void; sheet?: boolean }) {
   const a = props.artifact;
   const code = () => (a.writing() ?? a.versions().find((v) => v.number === a.shown()))?.code ?? "";
   // The app as it stands goes on running while its next version is written.
@@ -129,7 +143,7 @@ export function ArtifactBody(props: { store: Store; artifact: Artifact; onClose:
           <If when={has()} else={
               <View style={{ margin: "auto", alignItems: "center", gap: 10 }}>
                 <Progress />
-                <Text style={{ fontSize: 13, color: colors.faint }}>It runs here once it is written.</Text>
+                <Text style={{ fontSize: 13, color: colors.muted }}>It runs here once it is written.</Text>
               </View>
             }>
             <Scroll style={{ flex: 1 }} contentStyle={{ flexGrow: 1, justifyContent: "center", padding: 24 }}>
@@ -158,11 +172,17 @@ function Tail(props: { code: string }) {
 }
 
 /** The app in the reply that built it: a line that opens it, and where nothing is beside the conversation the app itself. */
-export function ArtifactCard(props: { artifact: Artifact; message: Assistant; live: boolean; beside: boolean; onOpen: () => void }) {
+type CardProps = { store: Store; artifact: Artifact; message: Assistant; /** No later reply built a version. */ last: boolean; live: boolean; beside: boolean; onOpen: () => void };
+export function ArtifactCard(props: CardProps) {
+  return <Per artifact={props.artifact}>{(a) => <Card store={props.store} artifact={a} message={props.message} last={props.last} live={props.live} beside={props.beside} onOpen={props.onOpen} />}</Per>;
+}
+
+function Card(props: CardProps) {
   const a = props.artifact;
-  const version = (): Version | undefined => a.versions().find((v) => v.number === props.message.version);
-  const newest = () => props.message.version === a.versions().at(-1)?.number || (props.live && !props.message.version);
-  const inline = () => !props.beside && newest();
+  // By the replies, not by the newest version: one restored has no reply of its own.
+  const inline = () => !props.beside && (props.last || (props.live && !props.message.version));
+  /** The app itself says which version runs; a line on its own stands for the one its reply built. */
+  const version = (): Version | undefined => a.versions().find((v) => v.number === (inline() && props.message.version ? a.shown() : props.message.version));
   const isOpen = () => props.beside && a.open() && a.shown() === props.message.version;
   return (
     <Rise
@@ -180,7 +200,7 @@ export function ArtifactCard(props: { artifact: Artifact; message: Assistant; li
     >
       <View
         onPress={() => {
-          if (props.message.version) a.shown.set(props.message.version);
+          if (props.message.version && !inline()) props.store.show(a, props.message.version);
           props.onOpen();
         }}
         role="button"
@@ -196,7 +216,7 @@ export function ArtifactCard(props: { artifact: Artifact; message: Assistant; li
           <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text }}>Focus timer</Text>
           <Text style={{ numberOfLines: 1, fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>{version() ? `Version ${version()!.number} · ${version()!.name}` : "Being written"}</Text>
         </View>
-        <Text style={{ fontSize: 13, color: isOpen() ? colors.faint : colors.accent }}>{isOpen() ? "Shown" : inline() ? "Expand" : "Show"}</Text>
+        <Text style={{ fontSize: 13, color: isOpen() ? colors.muted : colors.text }}>{isOpen() ? "Shown" : inline() ? "Expand" : "Show"}</Text>
       </View>
       <If when={inline()}>
         <View style={{ borderTopWidth: terminal ? 0 : 1, borderTopColor: colors.line, padding: a.writing() && !a.versions().length ? 0 : 20, transitionProperty: "opacity", transitionDuration: 240, transitionTimingFunction: SETTLE }}>

@@ -1,7 +1,7 @@
 // Where the user writes: the text, what goes with it, whose answer it is and
 // one button that sends or stops. While a reply is written its state shows
 // at the top, and what is sent meanwhile waits there for its turn.
-import { computed, effect, type InputRef, keymap, Picker, platform, type Point, reduceMotion, Scroll, type ScrollRef, signal, Text, token, untracked, View, type ViewRef } from "nsh";
+import { announce, computed, effect, type InputRef, keymap, Picker, platform, type Point, reduceMotion, Scroll, type ScrollRef, signal, Text, token, untracked, View, type ViewRef } from "nsh";
 import { Input, Menu, MenuItem } from "nsh/base";
 import { LucideIcon } from "../../icons";
 import { alpha, colors, finish, focusRing, follow, menuIndicator, menuItemGlyph, menuItemLabel, menuItemLook, MenuMark, menuItemSize, menuPopup, motion, popupSurface, Spinner, terminal, TERMINAL_COLUMN, TERMINAL_ROW, Tip } from "../../ui";
@@ -96,16 +96,18 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
   // --- Attachments --------------------------------------------------------
 
   const photo = async () => {
+    const to = c();
     const [picked] = await Picker.pickImages({ maxDimension: 2048, quality: 0.85 });
-    if (picked) c().attachment.set({ image: URL.createObjectURL(picked.file), name: picked.file.name, size: sizeOf(picked.file.size) });
+    if (picked) store.attach(to, { image: URL.createObjectURL(picked.file), name: picked.file.name, size: sizeOf(picked.file.size) });
   };
   const file = async () => {
+    const to = c();
     const [picked] = await Picker.pickFiles();
-    if (picked?.file) c().attachment.set({ name: picked.file.name, size: sizeOf(picked.file.size) });
+    if (picked?.file) store.attach(to, { name: picked.file.name, size: sizeOf(picked.file.size) });
   };
 
   // The box grows by a tray or a chip in one move, its text staying put.
-  const shape = () => `${!!run()}${c().offline()}${c().queue().length}${!!c().attachment()}`;
+  const shape = () => `${!!run()}${c().offline()}${c().queue().length}${!!c().attachment()}${!!c().attachment() && store.model() !== "NSH"}`;
   let shown = untracked(shape);
   effect(() => {
     const next = shape();
@@ -121,6 +123,27 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
     return i < 0 ? "" : `${i + 1} of ${steps.length}`;
   };
   const model = () => models.find((m) => m.value === store.model())!;
+
+  // A screen reader hears where the reply is as that changes, never its words or seconds.
+  const phase = computed(() => {
+    const doing = run()?.doing();
+    if (doing) return doing;
+    if (c().offline()) return "Offline. Your message sends when you are back.";
+    const last = c().messages().at(-1);
+    if (last?.kind !== "assistant") return "";
+    return last.status === "error" ? (last.error?.text ?? "") : last.status === "stopped" ? "Reply stopped" : "Reply finished";
+  });
+  let heard = { c: untracked(c), phase: untracked(phase) };
+  const spoken = signal("");
+  effect(() => {
+    const now = { c: c(), phase: phase() };
+    // Another conversation is no news of a reply.
+    const news = now.c === heard.c && now.phase !== heard.phase;
+    heard = now;
+    if (!news || !now.phase) return;
+    if (platform.os === "ios" || platform.os === "linux") announce(now.phase);
+    else untracked(() => spoken.set(now.phase));
+  });
 
   const tray = () => (
     <Rise index={2} from={0} style={{ paddingHorizontal: terminal ? 0 : 10, paddingTop: terminal ? 0 : 4, gap: terminal ? 0 : 2 }}>
@@ -138,15 +161,18 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
             <Spinner size={12} tint={colors.accent} />
           </If>
           <Text style={{ flexShrink: 1, numberOfLines: 1, fontSize: 13, color: colors.text }}>{run()?.doing()}</Text>
-          <Text style={{ flex: 1, fontSize: 13, color: colors.faint, fontVariant: ["tabular-nums"] }}>{step()}</Text>
-          <Text style={{ fontSize: 13, color: colors.faint, fontVariant: ["tabular-nums"] }}>{run()?.seconds()} s</Text>
+          <Text style={{ flex: 1, fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] }}>{step()}</Text>
+          <Text style={{ fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] }}>{run()?.seconds()} s</Text>
         </View>
       </If>
       <Each of={c().queue()} key={(q) => q.id}>
         {(q) => (
           <View style={{ minHeight: terminal ? TERMINAL_ROW : 30, flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Text style={{ fontSize: 13, color: colors.faint }}>Next</Text>
-            <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, color: colors.muted }}>{q().text}</Text>
+            <Text style={{ fontSize: 13, color: colors.muted }}>Next</Text>
+            <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, color: colors.muted }}>{q().text || q().attachment?.name}</Text>
+            <If when={q().text && q().attachment}>
+              <Text style={{ flexShrink: 1, numberOfLines: 1, fontSize: 13, color: colors.muted }}>{q().attachment?.name}</Text>
+            </If>
             <IconButton icon={{ glyph: "close" }} label="Do not send this" word="Cancel" onPress={() => store.unqueue(q().id)} />
           </View>
         )}
@@ -224,7 +250,7 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
             {...menuItemLook()}
           >
             <Text style={menuItemLabel()}>{m().label}</Text>
-            <Text style={{ fontSize: menuItemSize.note, color: colors.faint }}>{m().note}</Text>
+            <Text style={{ fontSize: menuItemSize.note, color: colors.muted }}>{m().note}</Text>
           </MenuItem>
         )}
       </Each>
@@ -283,7 +309,7 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
                   <Text style={{ width: 72, fontSize: pointer ? 13 : 15, fontWeight: "500", color: colors.text }}>/{s().command}</Text>
                   <Text style={{ flex: 1, numberOfLines: 1, fontSize: pointer ? 13 : 15, color: colors.muted }}>{s().prompt}</Text>
                   <If when={!props.slim}>
-                    <Text style={{ numberOfLines: 1, fontSize: 12, color: colors.faint }}>{s().note}</Text>
+                    <Text style={{ numberOfLines: 1, fontSize: 12, color: colors.muted }}>{s().note}</Text>
                   </If>
                 </View>
               )}
@@ -297,6 +323,9 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
   return (
     <View>
       <If when={listing()}>{list}</If>
+      <If when={!terminal}>
+        <View testID="reply-phase" accessible accessibilityLabel={spoken()} accessibilityLiveRegion="polite" focusable={false} style={{ position: "absolute", width: 1, height: 1, pointerEvents: "none" }} />
+      </If>
       <View
         ref={box}
         style={{
@@ -313,8 +342,11 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
         <If when={run() || c().offline() || c().queue().length}>{tray()}</If>
         <If when={c().attachment()}>
           {(a) => (
-            <Rise style={{ padding: terminal ? 0 : 4 }}>
-              <AttachmentChip attachment={a()} onRemove={() => c().attachment.set(null)} />
+            <Rise style={{ padding: terminal ? 0 : 4, gap: terminal ? 0 : 6 }}>
+              <AttachmentChip attachment={a()} onRemove={() => store.attach(c(), null)} />
+              <If when={store.model() !== "NSH"}>
+                <Text style={{ paddingHorizontal: terminal ? 0 : 4, fontSize: 12, lineHeight: 16, color: colors.muted }}>{store.model()} cannot open attachments here. It gets the name only.</Text>
+              </If>
             </Rise>
           )}
         </If>
@@ -338,7 +370,7 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
           accessibilityLabel="Message"
           onContentSizeChange={({ size }) => height.set(Math.min(terminal ? 5 * TERMINAL_ROW : 132, Math.max(terminal ? TERMINAL_ROW : 22, size.height)))}
           style={{
-            placeholderColor: colors.faint,
+            placeholderColor: colors.muted,
             caretColor: colors.accent,
             selectionColor: colors.accent,
             backgroundColor: "transparent",
@@ -352,7 +384,7 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
         />
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
           {add}
-          <If when={store.local} else={<Text style={{ paddingHorizontal: 6, fontSize: 13, color: colors.faint }}>Scripted demo</Text>}>
+          <If when={store.local} else={<Text style={{ paddingHorizontal: 6, fontSize: 13, color: colors.muted }}>Scripted demo</Text>}>
             {answers}
           </If>
           <View style={{ flex: 1 }} />

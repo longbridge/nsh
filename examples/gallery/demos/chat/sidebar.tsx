@@ -58,21 +58,30 @@ export function Sidebar(props: { store: Store; onChoose?: () => void }) {
     change();
   };
   // Taken back here, where it was done: a toast would lie over the composer.
-  const deleted = signal<{ title: string; undo: () => void } | null>(null);
+  const deleted = signal<{ title: string; undo: () => void; forget: () => void } | null>(null);
   let expires: number | undefined;
-  const remove = (c: Conversation) => {
+  /** The time to take it back is over. */
+  const forget = () => {
     clearTimeout(expires);
-    expires = setTimeout(() => deleted.set(null), 8000);
-    rearrange(() => deleted.set({ title: untracked(c.title), undo: store.remove(c) }));
+    untracked(deleted)?.forget();
+  };
+  const remove = (c: Conversation) => {
+    forget();
+    expires = setTimeout(() => {
+      forget();
+      deleted.set(null);
+    }, 8000);
+    rearrange(() => deleted.set({ title: untracked(c.title), ...store.remove(c) }));
   };
   const undo = () => {
     const last = untracked(deleted);
+    clearTimeout(expires);
     rearrange(() => {
       deleted.set(null);
       last?.undo();
     });
   };
-  cleanup(() => clearTimeout(expires));
+  cleanup(forget);
 
   const entry = (icon: LucideIconName, label: string, onSelect: () => void, danger = false) => (
     <MenuItem onSelect={onSelect} destructive={danger} {...menuItemLook()}>
@@ -193,7 +202,7 @@ export function Sidebar(props: { store: Store; onChoose?: () => void }) {
           accessibilityLabel="Search conversations"
           autoCapitalize="none"
           autoCorrect={false}
-          style={{ flex: 1, height: terminal ? TERMINAL_ROW : 30, fontSize: platform.desktop ? 13 : 16, color: colors.text, placeholderColor: colors.faint, caretColor: colors.accent, selectionColor: colors.accent, backgroundColor: "transparent" }}
+          style={{ flex: 1, height: terminal ? TERMINAL_ROW : 30, fontSize: platform.desktop ? 13 : 16, color: colors.text, placeholderColor: colors.muted, caretColor: colors.accent, selectionColor: colors.accent, backgroundColor: "transparent" }}
         />
         <If when={query()}>
           <View onPress={() => query.set("")} role="button" accessibilityLabel="Clear the search" hitSlop={8} hoverStyle={{ backgroundColor: token("hover") }} focusVisibleStyle={focusRing()} style={{ minWidth: 20, height: terminal ? TERMINAL_ROW : 20, borderRadius: 10, alignItems: "center", justifyContent: "center" }}>
@@ -214,13 +223,13 @@ export function Sidebar(props: { store: Store; onChoose?: () => void }) {
               if ("c" in it) return row(it.c);
               return (
                 <View style={{ height: HEAD, justifyContent: "flex-end", paddingBottom: terminal ? 0 : 6, paddingHorizontal: terminal ? TERMINAL_COLUMN : 10 }}>
-                  <Text style={{ fontSize: 12, fontWeight: "500", color: colors.faint }}>{it.head}</Text>
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: colors.muted }}>{it.head}</Text>
                 </View>
               );
             }}
           </Each>
           <If when={!items().length}>
-            <Text style={{ paddingHorizontal: 10, paddingTop: wholeRows(16), fontSize: 13, color: colors.faint }}>Nothing found for “{query().trim()}”.</Text>
+            <Text style={{ paddingHorizontal: 10, paddingTop: wholeRows(16), fontSize: 13, color: colors.muted }}>Nothing found for “{query().trim()}”.</Text>
           </If>
         </View>
       </Scroll>

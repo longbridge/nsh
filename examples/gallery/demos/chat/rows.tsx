@@ -1,6 +1,6 @@
 // The rows of a conversation. A finished message is plain data; the one being
 // written reads the run's own signals, so a word changes its text alone.
-import { type Accessor, createMotion, Easing, effect, Image, type Point, reduceMotion, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { type Accessor, cleanup, computed, createMotion, Easing, effect, Image, type Point, reduceMotion, Text, untracked, View, type ViewRef } from "nsh";
 import { alpha, Button, colors, focusRing, radius, terminal, TERMINAL_COLUMN, TERMINAL_ROW } from "../../ui";
 import { ArtifactCard, CopyButton } from "./artifact";
 import { IconButton, Rise, slide, Suggestion } from "./controls";
@@ -124,8 +124,7 @@ function Thought(props: { text: string; seconds: number | null; open: boolean; o
 }
 
 /** What went wrong in one sentence, what was said about it behind a press. */
-function Trouble(props: { text: string; detail: string; onRetry: () => void }) {
-  const open = signal(false);
+function Trouble(props: { text: string; detail: string; open: boolean; onToggle: () => void; onRetry: () => void }) {
   let root: ViewRef | undefined;
   return (
     <View ref={root} style={{ gap: terminal ? 0 : 8 }}>
@@ -134,17 +133,17 @@ function Trouble(props: { text: string; detail: string; onRetry: () => void }) {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
           <Button label="Retry" size="small" variant="secondary" onPress={props.onRetry} />
           <Button
-            label={open() ? "Hide details" : "Details"}
+            label={props.open ? "Hide details" : "Details"}
             size="small"
             variant="ghost"
             onPress={() => {
               if (!reduceMotion()) root?.animateLayout(slide(240));
-              open.set(!open());
+              props.onToggle();
             }}
           />
         </View>
       </View>
-      <If when={open()}>
+      <If when={props.open}>
         <Rise from={-4} style={{ paddingHorizontal: 12, paddingVertical: terminal ? 0 : 10, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.inset }}>
           <Text style={{ userSelect: "text", fontSize: 13, lineHeight: 19, color: colors.muted }}>{props.detail}</Text>
         </Rise>
@@ -157,6 +156,8 @@ function AssistantRow(props: { store: Store; c: Conversation; m: Assistant; besi
   const { store } = props;
   const m = () => props.m;
   const run = () => (props.c.run()?.id === m().id ? props.c.run() : null);
+  /** No later reply built a version of the app: it runs in this one where nothing is beside. */
+  const last = () => props.c.messages().findLast((x) => x.kind === "assistant" && !!x.version)?.id === m().id;
   const latest = () => props.c.messages().at(-1)?.id === m().id;
   const steps = () => (run()?.steps().length ? run()!.steps() : m().steps);
   const md = () => run()?.md() ?? m().md;
@@ -172,24 +173,32 @@ function AssistantRow(props: { store: Store; c: Conversation; m: Assistant; besi
   };
   const measured = () => {
     const f = m().measured;
-    if (!f) return "";
+    // Stopped before its first word, there is nothing to count.
+    if (!f || (!f.words && !f.lines)) return "";
     const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
     return `${f.lines ? `${count(f.lines, "line")} of code and ` : ""}${count(f.words, "word")} in ${f.seconds} s`;
   };
   const rate = (rating: "up" | "down") => store.setMessage(m().id, (x) => ({ ...x, rating: x.rating === rating ? undefined : rating }));
   const card = () => (m().version || (run() && props.c.artifact()?.writing() && !props.beside) ? props.c.artifact() : null);
   /** Actions and follow-ups come in one after the other as a reply ends here, not as a row scrolls back. */
-  let sawIt = false;
+  const sawIt = () => store.watched.has(m().id);
   effect(() => {
-    if (run()) sawIt = true;
+    const id = m().id;
+    if (run()) store.watched.add(id);
+  });
+  // The row goes on to another message, or away: this one is no news in it again.
+  const shown = computed(() => m().id);
+  effect(() => {
+    const id = shown();
+    cleanup(() => store.watched.delete(id));
   });
   // A part that joins the reply moves the mark under it, instead of it being somewhere else at once.
   let root: ViewRef | undefined;
-  const parts = () => `${!!thought()}${steps().length}${!!card()}${!!m().card}${!!md()}${!!run()}`;
+  const parts = computed(() => `${!!thought()}${steps().length}${!!card()}${!!m().card}${!!md()}${!!run()}`);
   let had = untracked(parts);
   effect(() => {
     const now = parts();
-    if (now !== had && sawIt && !reduceMotion() && !terminal) root?.animateLayout(slide(260));
+    if (now !== had && sawIt() && !reduceMotion() && !terminal) root?.animateLayout(slide(260));
     had = now;
   });
   return (
@@ -205,17 +214,17 @@ function AssistantRow(props: { store: Store; c: Conversation; m: Assistant; besi
       <If when={steps().length}>
         <Timeline steps={steps()} live={!!run()} />
       </If>
-      <If when={card()}>{(a) => <ArtifactCard artifact={a()} message={m()} live={!!run()} beside={props.beside} onOpen={props.onOpen} />}</If>
+      <If when={card()}>{(a) => <ArtifactCard store={store} artifact={a()} message={m()} last={last()} live={!!run()} beside={props.beside} onOpen={props.onOpen} />}</If>
       <If when={m().card}>{(scene) => <SceneCard card={scene()} />}</If>
       <If when={md()}>
         <Markdown cites={m().card?.kind === "docs"} md={md()} id={m().id} streaming={!!run()} caret={run() ? <Caret /> : undefined} />
       </If>
-      <If when={run() ? undefined : m().error}>{(e) => <Trouble text={e().text} detail={e().detail} onRetry={() => store.retry(m())} />}</If>
+      <If when={run() ? undefined : m().error}>{(e) => <Trouble text={e().text} detail={e().detail} open={!!e().open} onToggle={() => store.setMessage(m().id, (x) => ({ ...x, error: x.error && { ...x.error, open: !x.error.open } }))} onRetry={() => store.retry(m())} />}</If>
       <If when={!run() && m().status === "stopped"}>
-        <Text style={{ fontSize: 13, color: colors.faint }}>You stopped this reply.</Text>
+        <Text style={{ fontSize: 13, color: colors.muted }}>You stopped this reply.</Text>
       </If>
       <If when={!run() && m().status !== "error" && m().status !== "writing"}>
-        <Rise still={!sawIt} style={{ flexDirection: "row", alignItems: "center", marginLeft: terminal ? 0 : -7, marginTop: terminal ? 0 : -8, gap: 0 }}>
+        <Rise still={!sawIt()} style={{ flexDirection: "row", alignItems: "center", marginLeft: terminal ? 0 : -7, marginTop: terminal ? 0 : -8, gap: 0 }}>
           <CopyButton label="Copy" text={() => m().md} />
           <IconButton icon={{ glyph: "regenerate" }} label="Regenerate" word="Again" onPress={() => store.regenerate(m())} />
           <IconButton icon={{ glyph: "thumb-up" }} label="Good reply" word="Good" lively on={m().rating === "up"} onPress={() => rate("up")} />
@@ -229,7 +238,7 @@ function AssistantRow(props: { store: Store; c: Conversation; m: Assistant; besi
             <Text style={{ fontSize: 14, color: colors.muted, opacity: store.flying() ? 0 : 1, transitionProperty: "opacity", transitionDuration: 160, transitionDelay: 240 }}>{run()!.doing()}</Text>
           </If>
           <If when={!run() && measured()}>
-            <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{measured()}</Text>
+            <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>{measured()}</Text>
           </If>
         </View>
       </If>
@@ -237,8 +246,8 @@ function AssistantRow(props: { store: Store; c: Conversation; m: Assistant; besi
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: terminal ? TERMINAL_COLUMN * 2 : 8 }}>
           <Each of={store.followUps()}>
             {(text, i) => (
-              <Rise index={i() + 2} still={!sawIt}>
-                <Suggestion label={text()} onPress={() => store.say(props.c, text())} />
+              <Rise index={i() + 2} still={!sawIt()}>
+                <Suggestion label={text()} onPress={() => store.say(props.c, { text: text() })} />
               </Rise>
             )}
           </Each>

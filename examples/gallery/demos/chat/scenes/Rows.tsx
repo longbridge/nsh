@@ -61,7 +61,7 @@ export function Rows(props: { card: RowsCard }) {
         <Button label="First" accessibilityLabel="Go to the first row" size="small" variant="secondary" onPress={() => list?.scrollToIndex({ index: 0, animated: false })} />
         <Button label="Middle" accessibilityLabel="Go to the middle row" size="small" variant="secondary" onPress={() => list?.scrollToIndex({ index: COUNT / 2 - 1, animated: false })} />
         <Button label="Last" accessibilityLabel="Go to the last row" size="small" variant="secondary" onPress={() => list?.scrollToEnd({ animated: false })} />
-        <Text style={{ flex: 1, fontSize: 12, color: colors.faint, textAlign: "right", fontVariant: ["tabular-nums"] }}>{card.liked().size ? `${card.liked().size} marked` : ""}</Text>
+        <Text style={{ flex: 1, fontSize: 12, color: colors.muted, textAlign: "right", fontVariant: ["tabular-nums"] }}>{card.liked().size ? `${card.liked().size} marked` : ""}</Text>
       </View>
     </Frame>
   );

@@ -1,4 +1,4 @@
-import { openUrl, reduceMotion, Text, View, type ViewRef } from "nsh";
+import { openUrl, platform, reduceMotion, Text, View, type ViewRef } from "nsh";
 import { HoverCard } from "nsh/base";
 import { alpha, Button, colors, focusRing, hovered, popupSurface, terminal, TERMINAL_COLUMN } from "../../../ui";
 import type { DocsCard } from "../cards";
@@ -19,6 +19,11 @@ function Number(props: { n: number }) {
 export function Sources(props: { card: DocsCard }) {
   const { card } = props;
   let root: ViewRef | undefined;
+  const note = () => {
+    if (card.state() === "searching") return "Searching";
+    if (card.state() === "stopped" && card.found() < DOCS.length) return card.found() ? `Stopped after ${card.found()} of ${DOCS.length} pages` : "Stopped before the first page";
+    return `${DOCS.length} pages. The search is scripted, the pages are real.`;
+  };
   const row = (source: Source, i: number) => {
     const open = () => card.open() === i;
     return (
@@ -55,8 +60,8 @@ export function Sources(props: { card: DocsCard }) {
     );
   };
   return (
-    <Frame title="NSH documentation" note={card.found() < DOCS.length ? "Searching" : `${DOCS.length} pages. The search is scripted, the pages are real.`} fresh={card.fresh}>
-      <View ref={root} style={{ marginHorizontal: terminal ? 0 : -16, marginBottom: terminal ? 0 : -16, borderTopWidth: terminal ? 0 : 1, borderTopColor: colors.line, minHeight: terminal ? undefined : DOCS.length * 45 }}>
+    <Frame title="NSH documentation" note={note()} fresh={card.fresh}>
+      <View ref={root} style={{ marginHorizontal: terminal ? 0 : -16, marginBottom: terminal ? 0 : -16, borderTopWidth: terminal ? 0 : 1, borderTopColor: colors.line, minHeight: terminal || card.state() === "stopped" ? undefined : DOCS.length * 45 }}>
         <Each of={DOCS.slice(0, card.found())} key={(s) => s.url}>
           {(source, i) => row(source(), i())}
         </Each>
@@ -65,7 +70,11 @@ export function Sources(props: { card: DocsCard }) {
   );
 }
 
-/** A number in the text that shows its source under the pointer and opens it. */
+/**
+ * A number in the text: its source shows under the pointer, and a press opens
+ * the page. A finger has no pointer to rest, so its tap shows the source
+ * instead; the keyboard and a screen reader (`clickCount` 0) open it anywhere.
+ */
 export function Citation(props: { n: number }) {
   const source = DOCS[props.n - 1];
   if (!source || terminal) return <Text style={{ color: colors.muted }}>[{props.n}]</Text>;
@@ -79,7 +88,7 @@ export function Citation(props: { n: number }) {
       popupStyle={{ ...popupSurface(), padding: 0 }}
       trigger={
         <View
-          focusable
+          onPress={(e) => (platform.desktop || e.clickCount === 0) && void openUrl(source.url)}
           role="link"
           accessibilityLabel={`Source ${props.n}, ${source.title}`}
           hoverStyle={{ backgroundColor: alpha(colors.accent, 0.2) }}
