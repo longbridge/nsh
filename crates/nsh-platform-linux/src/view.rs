@@ -1114,15 +1114,17 @@ mod imp {
                     // before GTK applied its style sheet's font.
                     widget.measure(gtk::Orientation::Vertical, -1);
                     let height = rect.size.height.0.ceil().max(0.0) as i32;
-                    if widget.height() != height {
-                        crate::text_input::end_scroll(&widget);
+                    let width = rect.size.width.0.ceil().max(0.0) as i32;
+                    let allocate = || widget.allocate(width, height, -1, Some(t));
+                    if widget.height() == height {
+                        allocate();
+                        continue;
                     }
-                    widget.allocate(
-                        rect.size.width.0.ceil().max(0.0) as i32,
-                        height,
-                        -1,
-                        Some(t),
-                    );
+                    let input = self.state.borrow().input.clone();
+                    match input {
+                        Some(input) => crate::text_input::allocate(&input, &widget, allocate),
+                        None => allocate(),
+                    }
                     continue;
                 }
                 // Popovers (context menus) size and place themselves, on

@@ -271,6 +271,8 @@ pub(crate) struct InputState {
     /// A user edit's `onChangeText` (and the selection after it) waits for
     /// the main loop to be idle.
     pending: Cell<bool>,
+    /// When the user last edited (`glib::monotonic_time`), for [`allocate`].
+    edited_at: Cell<i64>,
     /// A paste was asked for: its insertion (and the deletion of the
     /// selection it replaces) types no key.
     pasting: Cell<bool>,
@@ -400,6 +402,7 @@ impl Ctx {
         // Counted now, so JS values based on the text before it are stale.
         input.count.set(input.count.get() + 1);
         if !input.pending.replace(true) {
+            input.edited_at.set(glib::monotonic_time());
             // Reported ahead of GDK's redraw (`GDK_PRIORITY_REDRAW`, 120) and
             // before the frame the key starts paints ([`flush_pending`]): the
             // edits of one key are reported together without waiting for
@@ -946,6 +949,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         key: Cell::new(None),
         pasting: Cell::new(false),
         pending: Cell::new(false),
+        edited_at: Cell::new(i64::MIN / 2),
         focused: Cell::new(false),
         blink: RefCell::new(None),
         press: Cell::new(None),
@@ -1530,23 +1534,39 @@ fn place(view: &NshView, input: &InputState) {
     }
 }
 
-/// Ends an animated scroll of `widget`, an input's scrolled text, before it is
-/// allocated another height.
+/// Allocates another height to `input`'s hosted `widget` with `allocate`.
 ///
 /// GTK's text view leaves its adjustment as it is while it animates a scroll
 /// to the caret, and a new line starts one just before the core grows the box
 /// for it: the scroll would end a line down, at the old height, with a scroll
 /// bar. Ending it lets the allocation set the adjustment up again (and back to
 /// the top if everything fits). Any earlier, as when the core gives the new
-/// box, another key could start the scroll again before the allocation.
-pub(crate) fn end_scroll(widget: &gtk::Widget) {
-    if let Some(scroller) = widget.downcast_ref::<gtk::ScrolledWindow>()
-        && scroller
-            .child()
-            .is_some_and(|child| child.is::<gtk::TextView>())
+/// box, another key could start the scroll again before the allocation. Where
+/// not everything fits, as in a box at its highest, the caret still needs the
+/// scroll: it starts again, at the new height.
+pub(crate) fn allocate(input: &InputState, widget: &gtk::Widget, allocate: impl FnOnce()) {
+    // GTK's scroll takes 200 ms, and starts within a frame or two.
+    const SCROLL: i64 = 300_000;
+    let editor = input.editor.borrow().clone();
+    let Editor::Area { scroller, view } = &editor else {
+        return allocate();
+    };
+    if scroller.upcast_ref::<gtk::Widget>() != widget {
+        return allocate();
+    }
+    let adjustment = scroller.vadjustment();
+    adjustment.set_value(adjustment.value());
+    allocate();
+    if glib::monotonic_time() - input.edited_at.get() < SCROLL
+        && adjustment.upper() > adjustment.page_size()
     {
-        let adjustment = scroller.vadjustment();
-        adjustment.set_value(adjustment.value());
+        // GTK cannot queue what a scroll needs during an allocation.
+        let view = view.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(view) = view.upgrade() {
+                view.scroll_mark_onscreen(&view.buffer().get_insert());
+            }
+        });
     }
 }
 
@@ -1934,7 +1954,8 @@ fn natural_pixels(height: f32, main: (f32, f32), lead: FontMetrics) -> (i32, i32
     } else {
         baseline
     };
-    let pixels = off.abs().min(most).round() as i32;
+    // Nothing of a very low line may be left there.
+    let pixels = off.abs().min(most.max(0.0)).round() as i32;
     if off > 0.0 { (0, pixels) } else { (pixels, 0) }
 }
 
@@ -3579,10 +3600,91 @@ mod tests {
                     .borrow()
                     .contains("textview { line-height: 0.")
             );
+            // The menus over it keep their own lines.
+            let height = |parent: &gtk::Widget| {
+                let (popover, label) = (gtk::Popover::new(), gtk::Label::new(Some("a")));
+                label.add_css_class("nsh-test");
+                popover.set_child(Some(&label));
+                popover.set_parent(parent);
+                let height = label.measure(gtk::Orientation::Vertical, -1).0;
+                popover.unparent();
+                height
+            };
+            crate::system::install();
+            let _font = crate::gtk_test::UserTheme::new("label.nsh-test { font-size: 40px; }");
+            assert_eq!(
+                height(area.view().upcast_ref()),
+                height(area.surface.root.upcast_ref())
+            );
             let mut config = area.config.clone();
             config.style.line_height = Points(24.0);
             area.configure(&config);
             assert!(!area.input.css.borrow().contains("textview { line-height"));
+            window.destroy();
+        });
+    }
+
+    /// A `lineHeight` that leaves no room for a letter, as a factor given for
+    /// one, is a line without pixels around it.
+    #[test]
+    fn a_tiny_line_height_lays_out_any_font() {
+        crate::gtk_test::run(|| {
+            for low in [0.4, 1.5, 6.0, 9.0, 11.0] {
+                let mut area = Area::new();
+                area.config.style.line_height = Points(low);
+                area.configure(&area.config);
+                let buffer = area.view().buffer();
+                for text in ["\u{4e2d}", "one \u{4e2d}\u{6587}\n\u{4e2d}", "one"] {
+                    buffer.set_text(text);
+                    area.check(&format!("{text:?} in {low}"));
+                }
+            }
+        });
+    }
+
+    /// A box that grows less than its text, as one at its highest, still
+    /// scrolls to the caret.
+    #[test]
+    fn a_box_at_its_highest_shows_the_caret() {
+        crate::gtk_test::run(|| {
+            let (area, window) = shown(|style| style.line_height = Points(20.0), "one", 20.0);
+            let view = area.view();
+            let settings = view.settings();
+            let animated = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            let adjustment = view.vadjustment().expect("an adjustment");
+            assert!(crate::gtk_test::wait_until(
+                || adjustment.page_size() == 20.0
+            ));
+            let buffer = view.buffer();
+            buffer.set_text("1\n2\n3\n4\n5");
+            buffer.place_cursor(&buffer.end_iter());
+            view.scroll_mark_onscreen(&buffer.get_insert());
+            assert!(crate::gtk_test::wait_until(|| adjustment.upper() == 100.0));
+            view.scroll_mark_onscreen(&buffer.get_insert());
+            area.place(50.0);
+            assert!(crate::gtk_test::wait_until(
+                || adjustment.page_size() == 50.0
+            ));
+            let caret = || {
+                let caret = view.cursor_locations(None).0;
+                caret.y() + caret.height()
+            };
+            assert!(crate::gtk_test::wait_until(|| {
+                adjustment.value() + adjustment.page_size() >= f64::from(caret())
+            }));
+
+            // A box that changes long after the last edit scrolls nowhere.
+            area.input.edited_at.set(0);
+            adjustment.set_value(0.0);
+            area.place(40.0);
+            assert!(crate::gtk_test::wait_until(
+                || adjustment.page_size() == 40.0
+            ));
+            let since = std::time::Instant::now();
+            crate::gtk_test::wait_until(|| since.elapsed().as_millis() > 100);
+            assert_eq!(adjustment.value(), 0.0);
+            settings.set_gtk_enable_animations(animated);
             window.destroy();
         });
     }
