@@ -19,7 +19,8 @@
 //! (list binds while scrolling) spread over frames instead of one frame
 //! taking them all. An idle surface applies a batch as soon as it lands:
 //! freeing the views a batch deleted, and an image's ended wait for its
-//! size, do not make later batches wait ([`Surface::defers_batches`]).
+//! size, do not make later batches wait, nor do endless animations that
+//! asked for a lower frame rate ([`Surface::defers_batches`]).
 //!
 //! The one exception to "the main thread never waits for JS": when the
 //! window resizes the root ([`Surface::resized`]) or a window of the
@@ -1561,12 +1562,28 @@ impl Surface {
     /// behind batches already waiting. A frame JS asked for alone does not
     /// make them wait: what it draws shows in the frame it was asked for.
     /// Neither does freeing deleted views ([`Self::add_release_callback`]),
-    /// nor an image's wait for a size that ended ([`Self::size_waiting`]).
+    /// nor an image's wait for a size that ended ([`Self::size_waiting`]),
+    /// nor endless animations that all asked for a lower rate (a 30 Hz
+    /// spinner): their next frame may be several refreshes away, and they
+    /// never end, so every batch of the window would run at their rate.
     fn defers_batches(&self) -> bool {
+        // A callback that is cosmetic without a rate (a scroll indicator's
+        // fade) or has a rate but ends makes the two counts differ from how
+        // many there are, so the lower one never covers it.
+        let (capped, _) = self.capped_frames.get();
+        let loops = self.cosmetic_frames.get().min(capped);
         !self.queued.borrow().is_empty()
-            || self.anim_wants_frames()
-            || self.frame_callbacks.borrow().len() > self.release_frames.get()
+            || self.frame_callbacks.borrow().len() > self.release_frames.get() + loops
+            || (self.anim_wants_frames() && !self.anim_loops_capped())
             || self.size_waiting()
+    }
+
+    /// Whether all the animation graph runs is endless and asked for a
+    /// lower rate than the screen's.
+    fn anim_loops_capped(&self) -> bool {
+        self.anim
+            .try_borrow()
+            .is_ok_and(|anim| anim.frame_rate().is_some() && !anim.finishing())
     }
 
     /// Whether the display link should run (animations, frame callbacks,
