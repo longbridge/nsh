@@ -6,7 +6,7 @@ import { Button, Dialog, Input, RichEditor, StarterKit, createRichEditor } from 
 const editor = createRichEditor({ extensions: [StarterKit] });
 const open = signal(false);
 const closed = signal(0);
-const sheet = signal(false);
+const detent = signal<"medium" | "large" | null>(null);
 
 mount(() => (
   <View>
@@ -25,10 +25,18 @@ mount(() => (
     >
       <Text>In dialog</Text>
     </Dialog>
-    <Button testID="open-sheet" onPress={() => sheet.set(true)}>
-      <Text>Open sheet</Text>
-    </Button>
-    <Dialog open={sheet()} presentation="pageSheet" detents={["medium"]} largestUndimmedDetent="medium">
+    {(["medium", "large"] as const).map((d) => (
+      <Button testID={d} onPress={() => detent.set(d)}>
+        <Text>{d}</Text>
+      </Button>
+    ))}
+    <Dialog
+      open={detent() != null}
+      presentation="pageSheet"
+      detents={["medium", "large"]}
+      detent={detent() ?? "medium"}
+      largestUndimmedDetent="medium"
+    >
       <Text>In sheet</Text>
     </Dialog>
   </View>

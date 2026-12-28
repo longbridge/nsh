@@ -825,7 +825,7 @@ fn a_dialog_over_a_field_takes_escape_and_keeps_text_from_the_field() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 15);
+    assert_eq!(results.len(), 17);
 }
 
 #[test]

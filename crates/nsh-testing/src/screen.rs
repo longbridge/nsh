@@ -106,8 +106,8 @@ struct SheetState {
     app: Option<SheetDetent>,
     /// `grabber`.
     grabber: bool,
-    /// What is behind it takes touches (`largestUndimmedDetent`).
-    undimmed: bool,
+    /// `largestUndimmedDetent`.
+    undimmed: Option<SheetDetent>,
 }
 
 impl SheetState {
@@ -130,24 +130,36 @@ impl SheetState {
             detents: config.detents.clone(),
             app: config.detent,
             grabber: config.grabber,
-            undimmed: config.largest_undimmed_detent.is_some(),
+            undimmed: config.largest_undimmed_detent,
         })
     }
 
     /// The detent it rests at, on a screen `screen` tall.
     fn resting(&self, screen: Points) -> Option<SheetDetent> {
         self.resting.or_else(|| {
-            let height = |d: &SheetDetent| match *d {
-                SheetDetent::Medium => screen.0 * 0.5,
-                SheetDetent::Large => screen.0,
-                SheetDetent::Height(height) => height.0.min(screen.0),
-                SheetDetent::Fraction(fraction) => screen.0 * fraction.0.clamp(0.0, 1.0),
-            };
-            self.detents
-                .iter()
-                .copied()
-                .min_by(|a, b| height(a).total_cmp(&height(b)))
+            let height = |d| detent_height(d, screen);
+            let detents = self.detents.iter().copied();
+            detents.min_by(|&a, &b| height(a).total_cmp(&height(b)))
         })
+    }
+
+    /// Whether what is behind it takes touches, on a screen `screen` tall: it
+    /// rests at its largest undimmed detent or at a lower one.
+    fn is_undimmed(&self, screen: Points) -> bool {
+        let height = |d| detent_height(d, screen);
+        let most = self.undimmed.filter(|d| self.detents.contains(d));
+        most.zip(self.resting(screen))
+            .is_some_and(|(most, at)| height(at) <= height(most))
+    }
+}
+
+/// How high a sheet rests at `detent` on a screen `screen` tall.
+fn detent_height(detent: SheetDetent, screen: Points) -> f32 {
+    match detent {
+        SheetDetent::Medium => screen.0 * 0.5,
+        SheetDetent::Large => screen.0,
+        SheetDetent::Height(height) => height.0.min(screen.0),
+        SheetDetent::Fraction(fraction) => screen.0 * fraction.0.clamp(0.0, 1.0),
     }
 }
 
@@ -3521,15 +3533,16 @@ impl Screen {
     }
 
     /// The view of a dialog over `target` that takes a pointer at the middle
-    /// of what shows of it. A sheet that leaves what is behind it usable is no
-    /// such dialog.
+    /// of what shows of it. An iOS sheet that leaves what is behind it usable
+    /// is no such dialog.
     pub(crate) fn dialog_over(&self, target: NodeId) -> Option<NodeId> {
         let at = self.visible_bounds_in_root(target)?.center();
         let hit = self.hit_pointer_for(target, at);
         let dialog = self.up_to(hit, |v| v.kind == Some(ViewKind::Modal))?;
+        let screen = self.viewport.map_or(Points(0.0), |size| size.height);
         let sheet = self.nodes.get(&dialog)?.sheet.as_ref();
-        let is_over = !self.is_inside(target, dialog) && !sheet.is_some_and(|s| s.undimmed);
-        is_over.then_some(hit)
+        let is_undimmed = self.os == Some(Os::Ios) && sheet.is_some_and(|s| s.is_undimmed(screen));
+        (!is_undimmed && !self.is_inside(target, dialog)).then_some(hit)
     }
 
     /// `id` as a selector a test would write: its test id, else the first

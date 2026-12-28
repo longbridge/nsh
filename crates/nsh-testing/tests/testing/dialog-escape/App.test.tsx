@@ -35,9 +35,18 @@ for (const platform of ["ios", "macos"] as const) {
   });
 }
 
-test("a sheet that leaves the page usable does not keep text from its fields", async () => {
-  const app = await open("./App.tsx", { platform: "ios" });
-  await app.press("id:open-sheet");
-  await app.type("id:input", "x");
-  expect(app.value("id:input")).toBe("x");
-});
+// A sheet of iOS leaves the page usable up to its `largestUndimmedDetent`.
+for (const [platform, detent, usable] of [
+  ["ios", "medium", true],
+  ["ios", "large", false],
+  ["macos", "medium", false],
+] as const) {
+  test(`typing behind a ${detent} sheet on ${platform} ${usable ? "works" : "fails"}`, async () => {
+    const app = await open("./App.tsx", { platform });
+    await app.press(`id:${detent}`);
+    const type = () => app.type("id:input", "x");
+    if (usable) await type();
+    else await expect(type).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });
+    expect(app.value("id:input")).toBe(usable ? "x" : "");
+  });
+}
