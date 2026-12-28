@@ -815,7 +815,7 @@ fn an_edit_reports_its_caret_and_text_in_the_platform_s_order() {
 }
 
 #[test]
-fn escape_reaches_a_dialog_over_a_focused_field() {
+fn a_dialog_over_a_field_takes_escape_and_keeps_text_from_the_field() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
         compile: compiler(vec![nsh_base::registry()]),
@@ -825,7 +825,7 @@ fn escape_reaches_a_dialog_over_a_focused_field() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 12);
+    assert_eq!(results.len(), 17);
 }
 
 #[test]

@@ -2849,13 +2849,16 @@ impl Headless {
     /// view is drawn over it at `at` (in the root) and takes the pointer.
     fn uncovered(&self, id: NodeId, selector: &str, at: Point<Points>) -> Result<(), String> {
         match self.screen.covering(id, at) {
-            Some(cover) => Err(format!(
-                "{}; {}",
-                failure::covered(selector, &self.screen.selector_of(cover)),
-                self.on_screen()
-            )),
+            Some(cover) => Err(self.covered_by(cover, selector)),
             None => Ok(()),
         }
+    }
+
+    /// The failure of a step on the view `selector` names, which view
+    /// `cover` is over.
+    fn covered_by(&self, cover: NodeId, selector: &str) -> String {
+        let covered = failure::covered(selector, &self.screen.selector_of(cover));
+        format!("{covered}; {}", self.on_screen())
     }
 
     /// Whether a view on screen shows the text `text`.
@@ -3375,6 +3378,11 @@ impl Headless {
         let id = self.picked(pick, selector, "input")?;
         if self.screen.input(id).is_some_and(|i| !i.config.editable) {
             return Err(format!("the input `{selector}` is not editable"));
+        }
+        // Nobody can type in an input under a dialog. Other views may be over
+        // one that takes text: a terminal's rows lie over its input.
+        if let Some(cover) = self.screen.dialog_over(id) {
+            return Err(self.covered_by(cover, selector));
         }
         if self.screen.focused() != Some(id) {
             if let Some(old) = self.screen.focused() {
