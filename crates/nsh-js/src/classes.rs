@@ -169,7 +169,8 @@ impl Drop for ClassObject {
 
 /// The callbacks the instance keeps, when the object is its only owner
 /// (otherwise a task or another instance keeps them alive, and they are
-/// roots).
+/// roots). Not a function that lives through a view: the view reports it,
+/// and the table has one reference of it.
 impl Trace for ClassObject {
     fn trace(&self, mark: &mut dyn FnMut(Raw)) {
         if Rc::strong_count(&self.instance) != 1 {
@@ -177,6 +178,7 @@ impl Trace for ClassObject {
         }
         self.instance.trace(&mut Tracer::new(&mut |handle| {
             if let Some(callback) = (handle as &dyn Any).downcast_ref::<JsCallback>()
+                && !callback.of_view
                 && let Some(v) = callback.peek()
             {
                 mark(v);
@@ -601,6 +603,9 @@ pub(crate) struct CallHost<'a> {
     /// The array items and fields read so far: a call reads at most
     /// [`crate::protocol::JSON_ENTRIES`], as JSON conversion does.
     entries: Cell<usize>,
+    /// The view whose prop is being converted: the functions in it live
+    /// through that view ([`new_view_callback`]).
+    view: Option<nsh_core::NodeId>,
 }
 
 impl<'a> CallHost<'a> {
@@ -612,6 +617,7 @@ impl<'a> CallHost<'a> {
             args,
             pending: Cell::new(false),
             entries: Cell::new(0),
+            view: None,
         }
     }
 
@@ -1133,7 +1139,10 @@ impl JsHost for CallHost<'_> {
 
     fn callback(&self, v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
         let v = from_raw(v);
-        js::is_function(self.cx, v).then(|| new_callback(self.cx, v))
+        js::is_function(self.cx, v).then(|| match self.view {
+            Some(view) => new_view_callback(self.cx, view, v),
+            None => new_callback(self.cx, v),
+        })
     }
 
     fn retain(&self, v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
@@ -1411,8 +1420,9 @@ impl JsHost for CallHost<'_> {
 // --- Callbacks ----------------------------------------------------------------------
 
 /// The JS functions Rust's callbacks hold, by key: one reference each,
-/// freed when the callback goes or, with whatever Rust still holds, with
-/// the context.
+/// freed when the callback goes, with the view the function lives through
+/// ([`new_view_callback`]) or, with whatever Rust still holds, with the
+/// context.
 #[derive(Default)]
 pub(crate) struct Functions {
     /// Null once the context is gone.
@@ -1441,6 +1451,8 @@ pub(crate) struct JsCallback {
     functions: Rc<Functions>,
     key: u64,
     posts: Posts,
+    /// The function lives through a view ([`new_view_callback`]).
+    of_view: bool,
 }
 
 impl JsCallback {
@@ -1561,6 +1573,59 @@ impl CallbackHandle for JsCallback {
 
 /// A callback holding JS function `v`.
 pub(crate) fn new_callback(cx: Ctx, v: Raw) -> Rc<dyn CallbackHandle> {
+    Rc::new(keep(cx, v))
+}
+
+/// A callback holding JS function `v`, given in a prop of view `view` (a
+/// table column's `renderCell`, an axis's `format`, `canDrop`): it lives
+/// through the view, whose object reports it to the collector as it does
+/// the view's listeners, so a function that reaches the view (its ref, or
+/// one of a view around it) is a cycle the collector frees. It goes with
+/// the view's object, before the core lets go of the view: a callback used
+/// until then finds its function gone.
+pub(crate) fn new_view_callback(cx: Ctx, view: nsh_core::NodeId, v: Raw) -> Rc<dyn CallbackHandle> {
+    let mut callback = keep(cx, v);
+    callback.of_view = crate::dom::keep_function(cx, view, callback.key, |key| {
+        classes(cx).functions.values.borrow().contains_key(&key)
+    });
+    Rc::new(callback)
+}
+
+/// Reports the function under `key` to the collector, for the view it
+/// lives through ([`new_view_callback`]); nothing once Rust let go of it.
+pub(crate) fn mark_function_rt(rt: *mut qjs::JSRuntime, key: u64, mark: qjs::JS_MarkFunc) {
+    let Some(state) = crate::state::of_runtime(rt) else {
+        return;
+    };
+    // SAFETY: a projection of the live state's field.
+    let classes = unsafe { &(*state).classes };
+    if let Ok(values) = classes.functions.values.try_borrow()
+        && let Some(&v) = values.get(&key)
+    {
+        // SAFETY: the table owns one reference of the function, and only
+        // its view reports it.
+        unsafe { qjs::JS_MarkValue(rt, v, mark) };
+    }
+}
+
+/// Frees the function under `key`: the view it lives through goes. With no
+/// state the context is going, and frees its functions itself.
+pub(crate) fn free_function_rt(rt: *mut qjs::JSRuntime, key: u64) {
+    let Some(state) = crate::state::of_runtime(rt) else {
+        return;
+    };
+    // SAFETY: as above.
+    let classes = unsafe { &(*state).classes };
+    // Taken out first, as in [`JsCallback::release`].
+    let v = classes.functions.values.borrow_mut().remove(&key);
+    if let Some(v) = v {
+        // SAFETY: the reference the table owned.
+        unsafe { qjs::JS_FreeValueRT(rt, v) };
+    }
+}
+
+/// JS function `v` in the functions' table.
+fn keep(cx: Ctx, v: Raw) -> JsCallback {
     let c = classes(cx);
     let functions = c.functions.clone();
     functions.cx.set(cx);
@@ -1569,11 +1634,12 @@ pub(crate) fn new_callback(cx: Ctx, v: Raw) -> Rc<dyn CallbackHandle> {
     // SAFETY: the table owns the new reference.
     let v = unsafe { qjs::JS_DupValue(cx, v) };
     functions.values.borrow_mut().insert(key, v);
-    Rc::new(JsCallback {
+    JsCallback {
         functions,
         key,
         posts: c.posts.clone(),
-    })
+        of_view: false,
+    }
 }
 
 /// The message of what JS threw.
@@ -1727,6 +1793,14 @@ pub(crate) fn host_outside_calls<'a>(cx: Ctx) -> CallHost<'a> {
     CallHost::new(cx, UNDEFINED, UNDEFINED, args(0, std::ptr::null_mut()))
 }
 
+/// The host converting a prop of view `view`, outside calls.
+pub(crate) fn host_of_view<'a>(cx: Ctx, view: nsh_core::NodeId) -> CallHost<'a> {
+    CallHost {
+        view: Some(view),
+        ..host_outside_calls(cx)
+    }
+}
+
 /// Runs `call` of a callback of this context: its reply gets the result
 /// (a promise's, when it settles) or the message of what it threw; without
 /// a reply, what it throws is reported as uncaught.
@@ -1737,7 +1811,9 @@ pub(crate) fn run_call(cx: Ctx, mut call: JsCall) {
         .and_then(JsCallback::value)
         .filter(|(c, _)| *c == cx);
     let Some((_, function)) = function else {
-        call.reply(Err("the function belongs to another VM".to_owned().into()));
+        call.reply(Err("the function is gone or belongs to another VM"
+            .to_owned()
+            .into()));
         return;
     };
     let function = V::dup(cx, function);

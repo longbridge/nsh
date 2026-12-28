@@ -5400,6 +5400,103 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// A view whose function Rust keeps (`build` gives it, the function
+    /// reaching it): mounted, then let go of while `ops` hold the function,
+    /// as the core does until the view is released.
+    fn assert_collected(build: &str) {
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![nsh_base::registry()],
+            ..Default::default()
+        })
+        .unwrap();
+        host.eval_source(&format!(
+            r#"import {{ component, element, prop }} from "nsh:rt";
+            import {{ mount }} from "nsh";
+            import {{ Calendar, DataTable }} from "nsh/base";
+            import {{ PlotAxis }} from "nsh/base/plot";
+            const build = {build};
+            (() => {{
+                let view;
+                const reaches = () => view;
+                globalThis.weak = new WeakRef(reaches);
+                globalThis.dispose = mount(() => view = build(reaches));
+                globalThis.kept = view;
+            }})();"#
+        ))
+        .unwrap();
+        let held = ops(&host);
+        let id = held
+            .iter()
+            .find_map(|op| match op {
+                Op::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("a view");
+        let released = |host: &Host| {
+            ops(host)
+                .iter()
+                .any(|op| matches!(op, Op::Release { id: gone } if *gone == id))
+        };
+        let there = |host: &Host| {
+            host.eval_source(&format!("{REPORT}report(String(!!weak.deref()));"))
+                .unwrap();
+            reported(host)
+        };
+        // Off the tree but held by the app, which may insert it again: the
+        // function is there for it.
+        host.eval_script("unmount.js", "dispose(); dispose = null;")
+            .unwrap();
+        host.collect_garbage();
+        assert!(!released(&host), "{build}: the app holds the view");
+        assert_eq!(there(&host), ["true"], "{build}");
+        host.eval_script("forget.js", "kept = null;").unwrap();
+        host.collect_garbage();
+        assert!(released(&host), "{build}: the function kept the view");
+        assert_eq!(there(&host), ["false"], "{build}");
+        // What Rust still holds lets go after the VM without a trace.
+        drop(host);
+        drop(held);
+    }
+
+    #[test]
+    fn a_function_rust_keeps_for_a_view_does_not_keep_the_view() {
+        for build in [
+            "(f) => component(DataTable, { columns: [{ key: 'a', renderCell: f }] })",
+            "(f) => component(Calendar, { disabledMatcher: f })",
+            "(f) => component(PlotAxis, { placement: 'left', format: f })",
+            "(f) => { const v = element('view'); prop(v, 'canDrop', f); return v; }",
+        ] {
+            assert_collected(build);
+        }
+    }
+
+    #[test]
+    fn a_function_rust_let_go_of_goes_with_no_collection() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { element, prop } from "nsh:rt";
+            globalThis.view = element("view");
+            globalThis.give = () => {
+                const f = () => true;
+                prop(view, "canDrop", f);
+                return new WeakRef(f);
+            };
+            globalThis.first = give();
+            globalThis.second = give();"#,
+        )
+        .unwrap();
+        // The core drops the first function as it takes the second.
+        let mut held = ops(&host);
+        let second = held.pop();
+        drop(held);
+        host.eval_source(&format!(
+            "{REPORT}report(!!first.deref() + ' ' + !!second.deref());"
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["false true"]);
+        drop(second);
+    }
+
     #[test]
     fn an_event_for_a_components_node_never_reaches_the_js_node_below_its_id() {
         // A Rust component's nodes have odd ids; once the component let go
