@@ -4081,6 +4081,7 @@ class Player {
     this.viewportPageRelease?.(); this.viewportPageRelease = null;
     for (const layer of this.frameLayers ?? []) layer.remove();
     this.frameLayers?.clear();
+    if (this.leavingFull) this.leavingFull.focus = null;
     // The next app starts with no alert of the replaced one's, inside the
     // container or over the window: the engine that asked is gone, so none
     // gets `onDialog`.
@@ -4659,13 +4660,18 @@ class Player {
     if (this.inlining?.size) this.placeInline();
     if (this.relating?.size) this.linkRelations();
     if (this.viewportOverlays) this.syncFloats();
+    if (!this.leavingFull) this.focusPending();
+    if (this.woken) this.endOldTransitions(batch);
+  }
+
+  /** The focus asked for by views that were not in the page yet. */
+  focusPending() {
     if (this.focusing?.size) {
       const focusing = this.focusing;
       this.focusing = null;
       for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
     }
     if (this.autoFocusing?.size) this.focusAppeared();
-    if (this.woken) this.endOldTransitions(batch);
   }
 
   /** The `autoFocus` inputs the batch put in the page take the focus now,
@@ -11120,7 +11126,15 @@ class Player {
   }
 
   wireInput(el, field) {
-    field.addEventListener("beforeinput", (e) => this.beforeInput(field, e));
+    field.addEventListener("beforeinput", (e) => {
+      // Where the edit is made: a click moves the caret after its
+      // `pointerup`, a key before its `keyup`. Where the last edit left it,
+      // the text reported since says so. `caretMoved` measures the text, so
+      // it waits for the events after the edit.
+      const left = !el._selection && field.selectionStart === field._edited && field.selectionEnd === field._edited;
+      if (!field._composing && !left) this.reportSelection(el, field);
+      this.beforeInput(field, e);
+    });
     field.addEventListener("input", () => this.textChanged(el, field));
     field.addEventListener("scroll", () => this.inputScrolled(el, field), { passive: true });
     if (typeof ResizeObserver === "function") {
@@ -11131,6 +11145,7 @@ class Player {
     // and commits its text as typed (pinyin letters instead of the
     // characters chosen).
     field.addEventListener("compositionstart", (e) => {
+      this.reportSelection(el, field);
       field._composing = true;
       this.fieldLimit(field);
       this.compositionChanged(el, field, e.data ?? "");
@@ -11311,6 +11326,9 @@ class Player {
     if (field.value === field._known) return;
     field._known = field.value;
     field._count++;
+    // The last selection reported was in the text before.
+    el._selection = null;
+    field._edited = field.selectionStart;
     this.event(el._id, "onChangeText", { text: field.value, count: field._count });
   }
 
@@ -11324,6 +11342,10 @@ class Player {
 
   selectionChanged(el, field) {
     this.caretMoved(el, field);
+    this.reportSelection(el, field);
+  }
+
+  reportSelection(el, field) {
     if (!el._events.has("onSelectionChange")) return;
     const sel = [field.selectionStart ?? 0, field.selectionEnd ?? 0];
     if (el._selection && el._selection[0] === sel[0] && el._selection[1] === sel[1]) return;
@@ -11484,6 +11506,7 @@ class Player {
       // The app's value is never cut to `maxLength`, as on every platform
       // (the browser's `maxlength` limits only the user's edits).
       field.value = text;
+      field._edited = undefined;
       // Keep the caret as core and the native platforms do, at the end if it was there.
       if (document.activeElement === field && field.selectionStart != null) {
         let caret = atEnd ? text.length : Math.min(end, text.length);
@@ -11492,6 +11515,9 @@ class Player {
             text.charCodeAt(caret) >= 0xdc00 && text.charCodeAt(caret) <= 0xdfff) caret--;
         field.setSelectionRange(caret, caret);
         this.selectionChanged(el, field);
+      } else {
+        // The last selection reported was in the text before.
+        el._selection = null;
       }
       this.fieldLimit(field);
     }
@@ -12832,6 +12858,7 @@ class Player {
     el._restoreFocus?.blur();
     el.setAttribute("aria-modal", "true");
     this.root.append(el);
+    this.leaveFullScreen(el);
     if (this.viewportDialogs) {
       this.raise(el);
       // Alerts stay above the dialogs, as over the container.
@@ -12947,7 +12974,13 @@ class Player {
     const layers = this.frameLayers ??= new Set();
     if (layers.has(el)) return;
     layers.add(el);
-    if (layers.size > 1) return;
+    // A frame that has the whole screen cannot be lifted: once it is left (`leaveFullScreen`).
+    if (layers.size === 1 && !this.leavingFull) this.coverHost();
+  }
+
+  /** The page around the app is out of reach, and the app's iframe over it, for the layers held (`holdFrame`). */
+  coverHost() {
+    const layers = this.frameLayers;
     this.viewportPageRelease = lockViewportPage(this.root);
     if (window.parent === window) return;
     const root = this.root, box = root.getBoundingClientRect();
@@ -13207,6 +13240,26 @@ class Player {
       child.inert = (child._kind === "modal" && !!child._leaving) || (!!top && child !== top);
     }
     this.syncPages();
+  }
+
+  /** A web view's page or a video that has the whole screen gives it up for
+   * `top`, the newest modal or alert, unless it is inside it: the browser
+   * draws the full-screen element over the root, and gives nothing around
+   * it the focus or a press, a layer over the window included. What the
+   * modal or alert could not have meanwhile it gets once the screen is
+   * left: the focus, and the page around the app (`coverHost`). */
+  leaveFullScreen(top) {
+    const full = document.fullscreenElement;
+    if (this.leavingFull || !top || !full || full === this.root || !this.root.contains(full) || top.contains(full)) return;
+    const leaving = this.leavingFull = { focus: null };
+    const left = () => {
+      this.leavingFull = null;
+      if (this.frameLayers?.size && !this.viewportPageRelease) this.coverHost();
+      if (leaving.focus !== null) this.op_cmd(["cmd", leaving.focus, "focus"]);
+      this.focusPending();
+      this.dialogs?.[this.dialogs.length - 1]?._focus?.focus({ preventScroll: true });
+    };
+    document.exitFullscreen().then(left, left);
   }
 
   // Web views and videos
@@ -13605,6 +13658,10 @@ class Player {
     const el = this.view(id);
     switch (name) {
       case "focus":
+        if (this.leavingFull) {
+          this.leavingFull.focus = id;
+          break;
+        }
         if (el?._field) {
           if (this.keysOff(el)) break;
           el._field.focus();
@@ -13617,6 +13674,7 @@ class Player {
         // A view that is not a field lets go of the focus it holds only: a
         // field focused elsewhere keeps it. The root (`dismiss_keyboard`)
         // blurs whatever has the focus.
+        if (this.leavingFull && (id === ROOT_ID || id === this.leavingFull.focus)) this.leavingFull.focus = null;
         const active = document.activeElement;
         if (el?._field) el._field.blur();
         else if (id === ROOT_ID || (el && el.contains(active)) || active?._link?.node === id) active?.blur?.();
@@ -15145,7 +15203,9 @@ class Player {
     const desktop = this.desktopUI;
     const backdrop = document.createElement("div");
     backdrop.className = sheet ? "nsh-dialog-backdrop nsh-sheet-backdrop" : "nsh-dialog-backdrop";
-    const focused = document.activeElement;
+    // Until the screen is left (`leaveFullScreen`) the alert under this one has yet to get its focus.
+    const under = this.leavingFull && this.dialogs?.[this.dialogs.length - 1];
+    const focused = under?._focus ?? document.activeElement;
     const restore = focused !== document.body && this.root.contains(focused) ? focused : null;
     let answered = false;
     // A tap's compatibility click lands after the press that opened the
@@ -15283,7 +15343,9 @@ class Player {
     }
     backdrop.addEventListener("click", (e) => e.target === backdrop && down === backdrop && cancelable && close(-1));
     backdrop.append(box);
+    backdrop._focus = focus;
     this.root.append(backdrop);
+    this.leaveFullScreen(backdrop);
     if (this.viewportDialogs) this.raise(backdrop);
     (this.dialogs ??= []).push(backdrop);
     this.scopeFocus();
@@ -15764,6 +15826,9 @@ class Player {
     window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
     window.addEventListener("pointercancel", (e) => this.textDragPointer(e), true);
     window.addEventListener("mousemove", (e) => this.textDragMove(e), true);
+    // A page that asked for the whole screen before a modal or alert opened gets it after.
+    document.addEventListener("fullscreenchange", () =>
+      this.leaveFullScreen(this.dialogs?.[this.dialogs.length - 1] ?? this.topModal()));
     // A selectable view's `onSelectionChange`: what a copy would give.
     document.addEventListener("selectionchange", () => {
       this.mendTextSelection();

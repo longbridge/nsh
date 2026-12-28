@@ -89,3 +89,20 @@ fn drag_and_drop_props_drop_refuse_cancel_and_scroll_a_list() {
         );
     }
 }
+
+#[test]
+fn drops_reach_clipped_destinations_only_where_they_show() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/drag-and-drop");
+    for (file, count) in [("Clipped.test.tsx", 3), ("Moved.test.tsx", 4)] {
+        let results =
+            nsh_testing::run_file(&super::test_run(None), &dir.join(file), &mut |_| {}).unwrap();
+        assert_eq!(results.len(), count);
+        for result in results {
+            assert_eq!(
+                result.failure, None,
+                "{}: {:?}",
+                result.name, result.failure
+            );
+        }
+    }
+}

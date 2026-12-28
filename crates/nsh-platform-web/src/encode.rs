@@ -591,11 +591,20 @@ fn gradient(g: &Gradient) -> String {
             if right { "right" } else { "left" }
         ),
         GradientKind::Radial { circle, size, x, y } => {
+            let explicit;
             let size = match size {
                 GradientSize::ClosestSide => "closest-side",
                 GradientSize::ClosestCorner => "closest-corner",
                 GradientSize::FarthestSide => "farthest-side",
                 GradientSize::FarthestCorner => "farthest-corner",
+                GradientSize::Radii { x, y } => {
+                    explicit = if circle {
+                        origin(x)
+                    } else {
+                        format!("{} {}", origin(x), origin(y))
+                    };
+                    &explicit
+                }
             };
             format!(
                 "{repeating}radial-gradient({} {size} at {}% {}%, {stops})",
@@ -2766,6 +2775,28 @@ mod tests {
             assert!(!layers.update(&mut out, &fill(2, x, Number(1.0), 0.0)));
         }
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn radial_gradient_radii_keep_their_units() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "backgroundImage",
+                nsh_core::StyleValue::Str(
+                    "radial-gradient(2rem, red, blue), repeating-radial-gradient(25% 20px at left, red, blue)",
+                ),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("radial-gradient(circle 32px at 50% 50%,"),
+            "{css}"
+        );
+        assert!(
+            css.contains("repeating-radial-gradient(ellipse 25% 20px at 0% 50%,"),
+            "{css}"
+        );
     }
 
     #[test]

@@ -280,12 +280,14 @@ define_class!(
 );
 
 /// A new window of NSH's class for `kind`, of content size `size`.
+/// `keep_size`: see [`crate::AppOptions::keep_size`].
 fn make_window(
     mtm: MainThreadMarker,
     kind: WindowKind,
     style: NSWindowStyleMask,
     size: NSSize,
     focusable: bool,
+    keep_size: bool,
 ) -> Retained<NSWindow> {
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), size);
     let window: Retained<NSWindow> = if is_panel(kind) {
@@ -307,7 +309,7 @@ fn make_window(
             rect,
             style,
             focusable,
-            false,
+            keep_size,
             in_background(mtm),
             false,
         )
@@ -1976,7 +1978,14 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         activate: held.activate.get(),
     });
     let content = options.default_size.map_or(DEFAULT_SIZE, ns_size);
-    let window = make_window(mtm, kind, style, content, a.focusable.unwrap_or(true));
+    let window = make_window(
+        mtm,
+        kind,
+        style,
+        content,
+        a.focusable.unwrap_or(true),
+        surface.keep_size.get(),
+    );
     if let Some(panel) = window.downcast_ref::<NSPanel>() {
         // A panel stays when the app is not in front: a test's app never
         // is, and an inspector next to another app's window is common.
