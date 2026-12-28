@@ -57,7 +57,6 @@
 //! combobox of several values toggles the item and stays open.
 
 use std::{
-    cell::Cell,
     cmp::Reverse,
     collections::BinaryHeap,
     hash::{Hash, Hasher},
@@ -1481,21 +1480,17 @@ fn sizer(
     inside: Signal<Option<Points>>,
     parts: Parts,
 ) -> AnyElement {
-    let floor = signal(Points::ZERO);
-    let sides = Rc::new(Cell::new(None::<Points>));
-    effect({
-        let sides = sides.clone();
-        let last = Cell::new(1.0_f32);
-        move || {
-            let scale = width.scale.get();
-            if last.replace(scale) == scale {
-                return;
+    // The popup's padding and border around it, its width between them, and
+    // whether it was short of the trigger's: made up for once, it is as wide
+    // because of that.
+    let laid = signal(None::<(Points, Points, bool)>);
+    let floor = computed(move || {
+        let trigger = width.shown().unwrap_or_default();
+        match laid.get() {
+            Some((around, own, short)) if short || own + around + px(0.5) < trigger => {
+                (trigger - around).max(Points::ZERO)
             }
-            // Its frame may stay as it is, and then says nothing.
-            if let Some(sides) = sides.get() {
-                let trigger = untracked(|| width.shown()).unwrap_or_default();
-                floor.set((trigger - sides).max(Points::ZERO));
-            }
+            _ => Points::ZERO,
         }
     });
     let entry = computed(move || {
@@ -1528,11 +1523,8 @@ fn sizer(
         .on_layout(move |frame: &Bounds<Points>| {
             inside.set(Some(frame.size.width));
             let around = frame.origin.x * 2.0;
-            sides.set(Some(around));
-            let trigger = untracked(|| width.shown()).unwrap_or_default();
-            if frame.size.width + around + px(0.5) < trigger {
-                floor.set(trigger - around);
-            }
+            let short = floor.get_untracked() > Points::ZERO;
+            laid.set(Some((around, frame.size.width, short)));
         })
         .child(view().w(move || Length::from(floor.get())))
         .child(

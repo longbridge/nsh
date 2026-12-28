@@ -396,8 +396,11 @@ impl Ed {
         let last = Cell::new(1.0_f32);
         effect(move || {
             let scale = ed.hooks.scale.get();
-            // A zoom lays nothing out, and one still being measured was
-            // taken at the zoom before.
+            // A zoom lays nothing out, and a place needs no new measurement
+            // for it. But a measurement on its way when the zoom changes was
+            // taken at the zoom before and would be read at this one, which
+            // leaves the rows misplaced in the editor until its next layout:
+            // measured again after it, the last answer is of one zoom.
             if last.replace(scale) != scale {
                 untracked(|| ed.measure_place());
             }

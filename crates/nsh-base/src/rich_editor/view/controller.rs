@@ -35,6 +35,7 @@ use super::{
     geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
+    page_map::PageMap,
     render::{
         WINDOWED_BLOCKS, block_index, estimate_block_rect, render_kind, unmounted_block_index,
     },
@@ -185,9 +186,9 @@ pub(crate) struct SelRects {
     keys: rustc_hash::FxHashMap<u64, SelectionKey>,
 }
 
-/// The content's offset from the page (content less page) and the scroll
-/// offset it was noted at.
-pub(super) type PageOffset = (Point<Points>, Points);
+/// Where the content is in the root view, and the scroll offset it was
+/// noted at.
+pub(super) type PageOffset = (PageMap, Points);
 
 /// A drag keeps the whole word or textblock it started on, even in reverse.
 #[derive(Debug, Clone, Copy)]
@@ -200,8 +201,8 @@ enum DragOrigin {
 #[derive(Debug, Clone)]
 struct Drag {
     origin: DragOrigin,
-    /// The press in the content less the press in the root.
-    shift: Point<Points>,
+    /// The root view to the content, at the press.
+    map: PageMap,
     /// The scroll offset at the press.
     scroll: Points,
     /// Set when the press started inside the selection (or on a draggable
@@ -575,8 +576,8 @@ pub(crate) struct Rv {
     pastes: Rc<RefCell<VecDeque<(String, String)>>>,
     /// A task is pasting the waiting pastes.
     pasting: Rc<Cell<bool>>,
-    /// The content point less the page point of the last pointer over the
-    /// content, and the scroll offset then: how a drag the app starts
+    /// Where the last pointer over the content (or the last measurement)
+    /// showed the content, and the scroll offset then: how a drag the app starts
     /// from a page point (a drag handle's) maps into the content.
     pointer: Rc<Cell<Option<PageOffset>>>,
     /// A [`Rv::place`] measurement is in flight.
@@ -593,6 +594,9 @@ pub(crate) struct Rv {
     pub(crate) input: ElementRef,
     pub(crate) scroll: ElementRef,
     pub(crate) content: ElementRef,
+    /// The zoom the editor shows at: a distance in the root view is this
+    /// many times the one in the content.
+    pub(crate) scale: ReadSignal<f32>,
     /// The box the selection reveal brings into view, in the content box:
     /// what the core reveals in the editor's scroll view and the scroll
     /// views around it (`Rv::scroll_into_view`).
@@ -690,6 +694,7 @@ impl Rv {
                 Rc::new(set)
             })
         };
+        let content = element_ref();
         let rv = Rv {
             node_views: Rc::new(RefCell::new(session.node_views())),
             session,
@@ -728,7 +733,8 @@ impl Rv {
             selected: Rc::default(),
             input: element_ref(),
             scroll: element_ref(),
-            content: element_ref(),
+            scale: content.shown_scale(),
+            content,
             reveal_target: element_ref(),
             reveal_rect: signal(Bounds::default()),
             scroll_y: signal(px(0.0)),
@@ -916,6 +922,15 @@ impl Rv {
             let wait = rv.scroll_wait.get();
             if wait.target.is_some() && wait.measuring_slots == 0 {
                 rv.schedule_scroll(false);
+            }
+        });
+        // A zoom moves the content on the page without a layout.
+        let rv = self.clone();
+        let last_scale = Cell::new(1.0_f32);
+        effect(move || {
+            let scale = rv.scale.get();
+            if last_scale.replace(scale) != scale {
+                untracked(|| rv.place());
             }
         });
         // The viewport getting shorter (the software keyboard lifted over
@@ -3382,7 +3397,7 @@ impl Rv {
             return;
         }
         self.note_pointer(at, page);
-        let shift = Point::new(at.x - page.x, at.y - page.y);
+        let map = self.map_at(at, page);
         let scroll = self.scroll_y.get_untracked();
         // A press inside the selection (or on a draggable node) may drag
         // it somewhere else, as prosemirror-view's: it selects only when
@@ -3402,7 +3417,7 @@ impl Rv {
             };
             *self.drag.borrow_mut() = Some(Drag {
                 origin: DragOrigin::Anchor(selection.anchor()),
-                shift,
+                map,
                 scroll,
                 moving: Some(Moving {
                     slice: selection.content(),
@@ -3464,7 +3479,7 @@ impl Rv {
         self.set_pointer_selection(selection, false);
         *self.drag.borrow_mut() = Some(Drag {
             origin,
-            shift,
+            map,
             scroll,
             moving: None,
             node: pressed_node,
@@ -3629,20 +3644,21 @@ impl Rv {
     /// The pointer is over the content at `at` and the page at `page`: the
     /// offset a drag the app starts from the page (a handle's) maps by.
     pub(crate) fn note_pointer(&self, at: Point<Points>, page: Point<Points>) {
-        self.pointer.set(Some((
-            Point::new(at.x - page.x, at.y - page.y),
-            self.scroll_y.get_untracked(),
-        )));
+        self.pointer
+            .set(Some((self.map_at(at, page), self.scroll_y.get_untracked())));
     }
 
-    /// The content point less the root view's point now: the offset the
-    /// pointer (or the last layout) showed, moved by the scroll since.
-    pub(crate) fn page_shift(&self) -> Option<Point<Points>> {
-        let (shift, scroll) = self.pointer.get()?;
-        Some(Point::new(
-            shift.x,
-            shift.y + (self.scroll_y.get_untracked() - scroll),
-        ))
+    /// The map a pointer at `at` in the content and `page` in the root view
+    /// shows.
+    pub(super) fn map_at(&self, at: Point<Points>, page: Point<Points>) -> PageMap {
+        PageMap::new(at, page, self.scale.get_untracked())
+    }
+
+    /// The root view to the content now: what the pointer (or the last
+    /// layout) showed, moved by the scroll since.
+    pub(crate) fn page_map(&self) -> Option<PageMap> {
+        let (map, scroll) = self.pointer.get()?;
+        Some(map.scrolled(self.scroll_y.get_untracked() - scroll))
     }
 
     /// Measures where the content is on the page (after a layout of the
@@ -3656,24 +3672,28 @@ impl Rv {
         if self.placing.replace(true) {
             return;
         }
-        let content = self.content;
-        let pointer = self.pointer.clone();
-        let scroll = self.scroll_y;
-        let drag = self.drag.clone();
-        let placing = self.placing.clone();
-        spawn(async move {
-            let measured = content.measure().await;
-            placing.set(false);
-            if let Some(m) = measured {
-                let at = scroll.get_untracked();
-                let shift = Point::new(-m.page.x, -m.page.y);
-                pointer.set(Some((shift, at)));
-                // A drag begun on an older offset (the content moved on the
-                // page without a layout of its own) maps by the new one.
-                if let Some(drag) = drag.borrow_mut().as_mut() {
-                    drag.shift = Point::new(shift.x, shift.y - (at - drag.scroll));
+        let rv = self.clone();
+        let asked = self.scale.get_untracked();
+        // An effect that asks and runs again does not end the measurement.
+        self.scroll_owner.run(|| {
+            spawn(async move {
+                let measured = rv.content.measure().await;
+                rv.placing.set(false);
+                if let Some(m) = measured {
+                    let at = rv.scroll_y.get_untracked();
+                    let map = rv.map_at(Point::default(), m.page);
+                    rv.pointer.set(Some((map, at)));
+                    // A drag begun on an older offset (the content moved on the
+                    // page without a layout of its own) maps by the new one.
+                    if let Some(drag) = rv.drag.borrow_mut().as_mut() {
+                        drag.map = map.scrolled(drag.scroll - at);
+                    }
+                    // Zoomed on the way, it may be of the zoom before.
+                    if rv.scale.get_untracked() != asked {
+                        rv.place();
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -3685,7 +3705,7 @@ impl Rv {
         if !self.editable() {
             return false;
         }
-        let Some((shift, scroll)) = self.pointer.get() else {
+        let Some((map, scroll)) = self.pointer.get() else {
             return false;
         };
         let state = self.session.state();
@@ -3722,7 +3742,7 @@ impl Rv {
         let scrolled = self.scroll_y.get_untracked() - scroll;
         *self.drag.borrow_mut() = Some(Drag {
             origin: DragOrigin::Anchor(pos),
-            shift: Point::new(shift.x, shift.y - scrolled),
+            map: map.scrolled(-scrolled),
             scroll: self.scroll_y.get_untracked(),
             moving: Some(Moving {
                 slice: Slice::new(carried.content, 0, 0),
@@ -3765,10 +3785,10 @@ impl Rv {
     /// finger (Mac Catalyst): as the desktop's press, once its drag was
     /// claimed, so the drag selects from there.
     pub(crate) fn pointer_press(&self, page: Point<Points>, modifiers: Modifiers) {
-        let Some(shift) = self.page_shift() else {
+        let Some(map) = self.page_map() else {
             return;
         };
-        let at = Point::new(page.x + shift.x, page.y + shift.y);
+        let at = map.to_content(page);
         self.press(at, page, modifiers, 1);
     }
 
@@ -3790,7 +3810,7 @@ impl Rv {
             return;
         };
         let scrolled = self.scroll_y.get_untracked() - drag.scroll;
-        let at = Point::new(page.x + drag.shift.x, page.y + drag.shift.y + scrolled);
+        let at = drag.map.scrolled(scrolled).to_content(page);
         if let Some(moving) = &drag.moving {
             let state = self.session.state();
             // On the node it carries, or moving it right beside itself, the
@@ -4038,7 +4058,7 @@ impl Rv {
             return;
         };
         let scroll_y = self.scroll_y.get_untracked();
-        let y = page.y + drag.shift.y + (scroll_y - drag.scroll) - scroll_y;
+        let y = drag.map.to_content(page).y + (scroll_y - drag.scroll) - scroll_y;
         let viewport = self.viewport.get_untracked();
         let dy = autoscroll::edge_speed(y, viewport.height, autoscroll::AUTOSCROLL_INNER_ZONE);
         let mut auto = self.autoscroll.borrow_mut();

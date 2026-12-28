@@ -368,8 +368,8 @@ fn content(rv: Rv) -> impl IntoElement {
     .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
         let page = request.event.page;
         let on_checkbox = claim
-            .page_shift()
-            .is_some_and(|shift| claim.on_checkbox(Point::new(page.x + shift.x, page.y + shift.y)));
+            .page_map()
+            .is_some_and(|map| claim.on_checkbox(map.to_content(page)));
         if desktop && !on_checkbox {
             request.claim();
         }
@@ -390,9 +390,9 @@ fn content(rv: Rv) -> impl IntoElement {
             return;
         }
         let origin = request.event.gesture.origin;
-        let on_checkbox = move_claim.page_shift().is_some_and(|shift| {
-            move_claim.on_checkbox(Point::new(origin.x + shift.x, origin.y + shift.y))
-        });
+        let on_checkbox = move_claim
+            .page_map()
+            .is_some_and(|map| move_claim.on_checkbox(map.to_content(origin)));
         if !on_checkbox {
             from_claim.set(Some((origin, request.event.modifiers)));
             request.claim();
@@ -3004,7 +3004,8 @@ fn slot(
                     let (Some(slot), Some(block)) = (slot.await, block.await) else {
                         return;
                     };
-                    let origin = Point::new(slot.page.x - block.page.x, slot.page.y - block.page.y);
+                    // Page positions are zoomed with the editor, frames are not.
+                    let origin = (slot.page - block.page) * rv.scale.get_untracked().recip();
                     rv.set_frame(sid, Some(id), Bounds::new(origin, slot.frame.size));
                 })
             });

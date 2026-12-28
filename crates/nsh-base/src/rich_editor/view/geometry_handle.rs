@@ -17,6 +17,7 @@ use nsh_core::prelude::*;
 use super::{
     controller::{PageOffset, Tree},
     geometry::{Geometry, Hit},
+    page_map::PageMap,
     session::{EditorSession, SubscriptionId, ViewGeometry},
 };
 use crate::rich_editor::state::{Affinity, EditorState};
@@ -36,9 +37,40 @@ nsh_core::pooled_thread_local! {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-struct GeometryHandle {
+pub(super) struct GeometryHandle {
     thread: ThreadId,
     id: u64,
+}
+
+/// Where a view shows the document.
+#[derive(Clone)]
+pub(super) enum Shown {
+    /// `RichEditor`'s own, which knows its zoom too.
+    View(Arc<GeometryHandle>),
+    Other(Arc<dyn ViewGeometry>),
+}
+
+impl Shown {
+    pub(super) fn page_map(&self) -> Option<PageMap> {
+        match self {
+            Self::View(view) => view.page_map(),
+            Self::Other(other) => {
+                let shift = other.page_shift()?;
+                Some(PageMap::new(shift, Point::default(), 1.0))
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for Shown {
+    type Target = dyn ViewGeometry;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::View(view) => &**view,
+            Self::Other(other) => &**other,
+        }
+    }
 }
 
 /// Removes the payload on the view's thread, even if its proxy outlives it.
@@ -71,7 +103,7 @@ const _: fn() = || {
 
 /// Registers `local` on the current thread and returns its transferable proxy
 /// paired with the `!Send` lease that cleans up the thread-local entry.
-fn register_geometry(local: LocalGeometry) -> (Arc<dyn ViewGeometry>, GeometryLease) {
+fn register_geometry(local: LocalGeometry) -> (Arc<GeometryHandle>, GeometryLease) {
     let id = NEXT_ID
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .expect("RichEditor geometry IDs exhausted");
@@ -99,7 +131,7 @@ pub(super) fn attach_geometry(
     local: LocalGeometry,
 ) -> GeometryRegistration {
     let (proxy, lease) = register_geometry(local);
-    let id = session.attach_geometry(proxy);
+    let id = session.attach_shown(Shown::View(proxy));
     GeometryRegistration {
         subscription: Some((session.clone(), id)),
         _lease: lease,
@@ -133,17 +165,20 @@ impl GeometryHandle {
             .flatten()?;
         read(&local)
     }
+
+    /// How the root view maps to the content now; `None` before the content
+    /// was measured, and off the view's thread.
+    pub(super) fn page_map(&self) -> Option<PageMap> {
+        self.with(|local| {
+            let (map, scroll) = local.pointer.get()?;
+            Some(map.scrolled(local.scrolled.get() - scroll))
+        })
+    }
 }
 
 impl ViewGeometry for GeometryHandle {
     fn page_shift(&self) -> Option<Point<Points>> {
-        self.with(|local| {
-            let (shift, scroll) = local.pointer.get()?;
-            Some(Point::new(
-                shift.x,
-                shift.y + (local.scrolled.get() - scroll),
-            ))
-        })
+        self.page_map().map(|map| map.shift())
     }
 
     fn table_viewport(&self, pos: usize) -> Option<Bounds<Points>> {
@@ -354,9 +389,10 @@ mod tests {
         );
         assert_eq!(proxy.table_viewport(99), None);
 
-        local
-            .pointer
-            .set(Some((Point::new(px(7.0), px(11.0)), px(3.0))));
+        local.pointer.set(Some((
+            PageMap::new(Point::new(px(7.0), px(11.0)), Point::default(), 1.0),
+            px(3.0),
+        )));
         local.scrolled.set(px(5.0));
         assert_eq!(proxy.page_shift(), Some(Point::new(px(7.0), px(13.0))));
         let foreign = proxy.clone();

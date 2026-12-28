@@ -22,6 +22,7 @@ mod geometry;
 mod geometry_handle;
 mod keys;
 mod node_view;
+mod page_map;
 mod parts;
 mod render;
 mod session;
