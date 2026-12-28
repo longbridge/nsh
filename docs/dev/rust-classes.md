@@ -360,6 +360,10 @@ impl Downloader {
   it alone holds: a `Drop` that moves such an instance out (into a static, a task) keeps the instance, but its
   callbacks are dead (calling fails, posting does nothing). `Trace` never panics, allocates JS values or runs JS
   (it runs in the collector's mark phase), part of its safety contract.
+- **A function in a view's props** (`Renderer` or `Callback` in a component's prop, a table column's `renderCell`
+  among them; `canDrop`) lives through the view: the view's object reports it as it reports the listeners, so a
+  function that reaches its own view, by a ref, is collected with it. It goes with the view's object, shortly before
+  the core lets go of the view; a callback used in between does nothing.
 - **Functions take them too:** `fn on(event: String, listener: Callback<String>) -> Stop` (`listener` kept and posted
   later), and `async` functions and members can `call_async`.
 - **Listeners**: an instance keeps them in a field (`listeners: Vec<Callback<String>>`, added by
