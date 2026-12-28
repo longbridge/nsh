@@ -42,7 +42,7 @@ use super::{
         WINDOWED_BLOCKS, block_index, estimate_block_rect, render_kind, unmounted_block_index,
     },
     session::{
-        ComposedEdit, EditorSession, NodeViews, SubscriptionId, ViewRequest, parse_paste,
+        ComposedEdit, EditorSession, NodeViews, Replaced, SubscriptionId, ViewRequest, parse_paste,
         paste_transaction,
     },
     table::{TableGesture, TableMemo, TablePreview},
@@ -59,9 +59,9 @@ use crate::{
         js::{RichClipboardContent, SliceJson, paste_hooks, take_key_answer},
         model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_slice},
         state::{
-            Affinity, ClickEvent, Decoration, DecorationSet, EditorState, EditorStateConfig,
-            GapCursor, KeyEvent, NodeSelection, Plugin, Selection, TextSelection, Transaction,
-            TransactionOrigin,
+            Affinity, AllSelection, ClickEvent, Decoration, DecorationSet, EditorState,
+            EditorStateConfig, GapCursor, KeyEvent, NodeSelection, Plugin, Selection,
+            TextSelection, Transaction, TransactionOrigin,
         },
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::{Mapping, drop_point},
@@ -445,6 +445,9 @@ struct Composition {
     /// text from there to the caret is what it typed. `None` before its
     /// first edit: a keyboard can compose text the document holds already.
     typed_at: Option<usize>,
+    /// The selection its text went in for, until the composition ends: with
+    /// all of the text gone, it comes back.
+    replaced: Option<Replaced>,
     /// The last text was not applied (the editor cannot be edited, a line
     /// break in it): it is, as an edit, when the composition ends.
     held: bool,
@@ -548,6 +551,13 @@ struct ComposedPlace {
     marks: Vec<Mark>,
 }
 
+impl ComposedPlace {
+    /// The selection the text goes in for, if any.
+    fn replaces(&self) -> Option<Replaced> {
+        replaced(&self.state, &self.before, &self.after)
+    }
+}
+
 impl Sink {
     /// The part of `text` before the editor's caret.
     fn before_caret(&self) -> &str {
@@ -555,17 +565,41 @@ impl Sink {
     }
 
     /// The document has the composition's `text`, its edit from `start` to
-    /// `caret` (bytes), at `place`: the document and the caret after it.
-    fn composed(&mut self, text: &str, start: usize, caret: usize, place: (Node, usize)) {
+    /// `caret` (bytes), at `place`: the document and the caret after it. It
+    /// went in for the selection of `replaced`, or that came back
+    /// (`restored`).
+    fn composed(
+        &mut self,
+        text: &str,
+        (start, caret): (usize, usize),
+        place: (Node, usize),
+        replaced: Option<Replaced>,
+        restored: bool,
+    ) {
         let Some(composition) = &mut self.composition else {
             return;
         };
-        composition.typed_at = Some(composition.typed_at.map_or(start, |at| at.min(start)));
+        if restored {
+            composition.typed_at = None;
+            composition.replaced = None;
+        } else {
+            composition.typed_at = Some(composition.typed_at.map_or(start, |at| at.min(start)));
+            composition.replaced = replaced.or(composition.replaced.take());
+        }
         composition.expects = place;
         text.clone_into(&mut self.text);
         self.caret = (caret < text.len()).then_some(caret);
         self.reported = None;
         self.expect_caret(utf16_len(&text[..caret]));
+    }
+
+    /// The selection that comes back where the composition's edit leaves
+    /// `text` in place of `before` and `after`: none of what it typed.
+    fn restores(&self, before: &str, after: &str, text: &str) -> Option<Replaced> {
+        let composition = self.composition.as_ref()?;
+        let replaced = composition.replaced.as_ref()?;
+        let typed = self.before_caret().get(composition.typed_at?..)?;
+        (text.is_empty() && after.is_empty() && before == typed).then(|| replaced.clone())
     }
 
     /// Reads the composition in the text the platform still held when it
@@ -1961,6 +1995,7 @@ impl Rv {
             schema.text(&edit.inserted, place.marks.clone())
         });
         let mut sink = self.sink.borrow_mut();
+        let restores = sink.restores(&place.before, &place.after, &edit.inserted);
         let Some(composition) = &mut sink.composition else {
             return false;
         };
@@ -1969,6 +2004,7 @@ impl Rv {
             after: place.after.clone(),
             text: edit.inserted,
             composition: composition.id,
+            restores,
         };
         let start = edit.caret - composed.text.len();
         let len = utf16_len(&composed.text);
@@ -2129,7 +2165,18 @@ impl Rv {
             return false;
         };
         match self.session.take_settled() {
-            Some(place) => sink.composed(&pending.text, pending.start, pending.caret, place),
+            Some(settled) => {
+                let place = &pending.place;
+                let typed = pending.node.as_ref().and_then(Node::text);
+                let restores = sink.restores(&place.before, &place.after, typed.unwrap_or(""));
+                sink.composed(
+                    &pending.text,
+                    (pending.start, pending.caret),
+                    settled,
+                    place.replaces(),
+                    restores.is_some(),
+                );
+            }
             None => composition.held = true,
         }
         true
@@ -2206,6 +2253,9 @@ impl Rv {
         }
         // A line break is the Enter key's, once the composition has ended.
         let id = self.sink.borrow().composition.as_ref().map(|c| c.id);
+        let restores = self.sink.borrow().restores(&before, &after, &edit.inserted);
+        let restored = restores.is_some();
+        let over = replaced(&state, &before, &after);
         let tr = id
             .filter(|_| changes && !edit.inserted.contains('\n') && self.editable())
             .and_then(|composition| {
@@ -2214,6 +2264,7 @@ impl Rv {
                     after,
                     text: edit.inserted.clone(),
                     composition,
+                    restores,
                 };
                 composed_transaction(&state, &edit)
             });
@@ -2241,7 +2292,7 @@ impl Rv {
                 let start = edit.caret - edit.inserted.len();
                 self.sink
                     .borrow_mut()
-                    .composed(text, start, edit.caret, place);
+                    .composed(text, (start, edit.caret), place, over, restored);
             }
             self.sync_state();
         }
@@ -2289,7 +2340,9 @@ impl Rv {
         // Taken, and nothing put in: it goes out again.
         if handled && trs.is_empty() {
             let mut tr = state.tr();
-            if tr.delete(from, to).is_ok() {
+            let replaced = self.sink.borrow().restores(&typed, "", "");
+            let restored = replaced.and_then(|was| restore(&mut tr, from, to, &was.0));
+            if restored.is_some() || tr.delete(from, to).is_ok() {
                 tr.set_origin(TransactionOrigin::Input);
                 if let Some(composition) = &self.sink.borrow().composition {
                     tr.set_meta("composition", Value::from(composition.id));
@@ -2777,7 +2830,12 @@ impl Rv {
                 sink.dropped = (!composition.composed.is_empty()).then(|| Dropped {
                     last: composition.composed.clone(),
                     composed: std::mem::take(&mut composition.composed),
-                    held: sink.text.clone(),
+                    // Not in the document yet, where the change was made
+                    // before it was composed.
+                    held: match &composition.pending {
+                        Some(pending) => pending.text.clone(),
+                        None => sink.text.clone(),
+                    },
                     open: composition.apart || composition.start.is_some(),
                     before: composition
                         .platform
@@ -2995,6 +3053,7 @@ impl Rv {
             start,
             marked_at: start,
             typed_at: None,
+            replaced: None,
             held: false,
             expects: (state.doc().clone(), state.selection().head()),
             pending: None,
@@ -3590,7 +3649,7 @@ impl Rv {
     pub(crate) fn select_all(&self) {
         let state = self.session.state();
         let mut tr = state.tr();
-        tr.set_selection(crate::rich_editor::state::AllSelection::new(state.doc()).into());
+        tr.set_selection(AllSelection::new(state.doc()).into());
         self.dispatch(tr);
         self.sync_state();
     }
@@ -7174,7 +7233,11 @@ pub(super) fn composed_transaction(
     } else {
         let (from, to) = caret_text_range(state, before, after)?;
         let mut tr = state.tr();
-        if text.is_empty() {
+        if let Some(replaced) = &edit.restores
+            && restore(&mut tr, from, to, &replaced.0).is_some()
+        {
+            // Back as it was before the composition.
+        } else if text.is_empty() {
             // What is composed next keeps the marks turned on for it.
             let marks = state.doc().resolve(to).ok()?.marks();
             tr.delete(from, to).ok()?;
@@ -7188,6 +7251,48 @@ pub(super) fn composed_transaction(
     tr.scroll_into_view();
     tr.set_meta("composition", Value::from(edit.composition));
     Some(tr)
+}
+
+/// The selection of `state` that a composed text goes in for, in place of
+/// the text `before` the caret and `after` it.
+fn replaced(state: &EditorState, before: &str, after: &str) -> Option<Replaced> {
+    let over = before.is_empty() && after.is_empty() && !state.selection().empty();
+    over.then(|| Replaced(state.clone()))
+}
+
+/// Puts what `was` has selected in place of `from..to`, the text that
+/// replaced it, and selects it. `None`, with `tr` as it was, for what does
+/// not go in where that text is (a block, table cells).
+fn restore(tr: &mut Transaction, from: usize, to: usize, was: &EditorState) -> Option<()> {
+    let selection = was.selection();
+    if selection.is_all() {
+        let doc = tr.doc();
+        let only = doc.child_count() == 1 && doc.child(0).content().size() == to - from;
+        let size = doc.content().size();
+        if !only {
+            return None;
+        }
+        tr.replace_with(0, size, was.doc().content().clone()).ok()?;
+        let all = AllSelection::new(tr.doc());
+        tr.set_selection(all.into());
+        return Some(());
+    }
+    let node = selection.as_node();
+    if !(selection.as_text().is_some() || node.is_some_and(|n| n.node().is_inline())) {
+        return None;
+    }
+    let slice = was
+        .doc()
+        .slice(selection.from(), selection.to(), false)
+        .ok()?;
+    tr.replace(from, to, slice).ok()?;
+    let at = |pos: usize| from + (pos - selection.from());
+    let selection = match node {
+        Some(_) => NodeSelection::create(tr.doc(), from),
+        None => TextSelection::create(tr.doc(), at(selection.anchor()), Some(at(selection.head()))),
+    };
+    tr.set_selection(selection);
+    Some(())
 }
 
 /// The selection as an input method's text replaces it: from the first text to

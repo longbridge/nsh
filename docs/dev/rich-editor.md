@@ -340,7 +340,10 @@ else dispatches (`settle`). The transaction has the composition's id (`compositi
 the commit). No one hears of a key, except that an empty document is not empty any more, or is again
 (`tell_composed`), which a Send button needs. A composition over a selection is drawn at
 the selection's head, and the selection stays until the commit, so a cancel leaves it; a selected block or a gap cursor
-has no place to draw it (`ComposedPlace::at`). A transaction
+has no place to draw it (`ComposedPlace::at`). A transaction started from the state as read takes the text in, also one
+without steps: a meta can hold positions in the document it was read from. The composition keeps the state it replaced
+the selection of (`Composition::replaced`), and with all of its text gone puts that content back (`restore`): text, an
+inline node or a whole document, not a selected block or table cells. A transaction
 started before the text composed was read applies beside it (`EditorState::read_over`): an app that commits a word a
 turn later (`dispatchTransaction`) finds the next one being composed. The composed text is underlined, the caret is drawn after it, as a native text view draws it after its marked
 text (on its line, also where the text after it wraps to the next), while the sink (where the candidates open) stays

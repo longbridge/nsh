@@ -1648,3 +1648,125 @@ fn the_apps_edit_while_composing_is_not_undone_with_the_word() {
     keys(&mut app, &["mod+z"]);
     reads(&mut app, &editor, "ab|x");
 }
+
+/// A change of the app's takes the composed text in, also one that edits
+/// nothing (a collaborator's cursor). Cancelled after that, a composition over
+/// a selection still gives the selection back.
+#[test]
+fn a_cancel_gives_the_selection_back_after_the_app_changed_something() {
+    for os in EVERY_OS {
+        for (lines, over, end) in [
+            (&["abcd", "x"][..], Range::Text(2, 4), "a你d|x"),
+            (&["abcd", "x"], Range::Text(4, 2), "a你d|x"),
+            (&["abcd", "x"], Range::Text(1, 5), "你|x"),
+            (&["ab", "cd", "x"], Range::Text(2, 6), "a你d|x"),
+            (&["ab", "", "cd", "x"], Range::Text(8, 2), "a你d|x"),
+            (&["abcd"], Range::All, "你"),
+            (&["ab", "cd"], Range::All, "你"),
+        ] {
+            for edits in [false, true] {
+                if edits && matches!(over, Range::All) {
+                    continue;
+                }
+                let (mut app, editor, _) = composing_over(os, lines, over);
+                let selected = editor.state().selection().to_json();
+                let change = |app: &mut Headless| {
+                    let mut tr = editor.state().tr();
+                    tr.set_meta("cursor", true.into());
+                    if edits {
+                        let end = tr.doc().content().size() - 1;
+                        tr.insert_text("y", Some(end), None);
+                    }
+                    editor.dispatch(tr).unwrap();
+                    app.settle();
+                    assert!(editor.composing(), "{os:?}");
+                };
+                compose_after(&mut app, os, "", "n");
+                change(&mut app);
+                compose_after(&mut app, os, "", "ni");
+                compose_after(&mut app, os, "", "ni'h");
+                change(&mut app);
+                if !matches!(os, Os::Linux | Os::Windows) {
+                    sink_text(&mut app, "");
+                }
+                compose(&mut app, false, "");
+                app.settle();
+                let y = if edits { "yy" } else { "" };
+                let before = format!("{}{y}", lines.join("|"));
+                let case = format!("{os:?} {before} {end}");
+                assert_eq!(doc_text(editor.state().doc()), before, "{case}");
+                assert_eq!(editor.state().selection().to_json(), selected, "{case}");
+
+                compose_after(&mut app, os, "", "ni");
+                commit_at_once(&mut app, "你", "");
+                app.wait(Duration::from_millis(80)).unwrap();
+                reads(&mut app, &editor, &format!("{end}{y}"));
+                if edits {
+                    // The app's edits are undo steps between the composition's.
+                    continue;
+                }
+                keys(&mut app, &["mod+z"]);
+                reads(&mut app, &editor, &before);
+                assert_eq!(editor.state().selection().to_json(), selected, "{case}");
+            }
+        }
+    }
+}
+
+/// The app deletes the line with a transaction it made before the first key
+/// was composed: what the platform reports of the composition after that is
+/// not typed into the empty line.
+#[test]
+fn a_late_report_is_not_typed_after_a_change_made_before_the_composition() {
+    for os in EVERY_OS {
+        let (mut app, editor) = composing_on(os, "ab");
+        let held = app.screen().input_field_text("id:editor").unwrap();
+        let held = held.unwrap_or_default().to_owned();
+        let mut tr = editor.state().tr();
+        let end = tr.doc().content().size() - 1;
+        tr.delete(1, end).unwrap();
+        compose_after(&mut app, os, &held, "ni");
+        editor.dispatch(tr).unwrap();
+        app.settle();
+        assert!(!editor.composing(), "{os:?}");
+        if !matches!(os, Os::Linux | Os::Windows) {
+            sink_text(&mut app, &format!("{held}ni"));
+        }
+        compose(&mut app, false, "");
+        app.wait(Duration::from_millis(400)).unwrap();
+        assert_eq!(doc_text(editor.state().doc()), "", "{os:?}");
+        sink_text(&mut app, "x");
+        reads(&mut app, &editor, "x");
+    }
+}
+
+/// A plugin that takes the text of a composition over a selection, which a
+/// change of the app's had taken in: the selected text is back.
+#[test]
+fn a_plugin_that_takes_the_text_gives_the_selection_back() {
+    for os in EVERY_OS {
+        let schema = starter::schema();
+        let mut plugins = vec![std::sync::Arc::new(Digits) as Plugin];
+        plugins.extend(starter::plugins(&schema));
+        let doc = schema.node_from_json(&paragraphs(&["1234"])).unwrap();
+        let state = EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins));
+        let editor = EditorSession::new(state.unwrap(), NodeViews::new());
+        let made = editor.clone();
+        let mut app = start_session(move || made.clone(), os, os == Os::MacOs, Idiom::Desktop);
+        app.type_text("id:editor", "").unwrap();
+        let mut tr = editor.state().tr();
+        tr.set_selection(TextSelection::create(tr.doc(), 2, Some(4)));
+        editor.dispatch(tr).unwrap();
+        app.settle();
+        compose_after(&mut app, os, "", "ni");
+        let mut tr = editor.state().tr();
+        tr.set_meta("cursor", true.into());
+        editor.dispatch(tr).unwrap();
+        app.settle();
+        commit_at_once(&mut app, "ni", "");
+        app.wait(Duration::from_millis(80)).unwrap();
+        reads(&mut app, &editor, "1234");
+        let state = editor.state();
+        assert_eq!((state.selection().from(), state.selection().to()), (2, 4));
+    }
+}

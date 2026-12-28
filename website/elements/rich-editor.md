@@ -75,6 +75,11 @@ of it is typed into the new content later. So a Send button that reads `getText(
 sends the word still being composed and starts the next message empty. Moving the caret elsewhere from the app ends the
 composition too and leaves its text; a change elsewhere in the document leaves the composition going.
 
+A transaction the app starts from the state it read during a composition was made for a document with the composed text,
+so dispatching it puts that text in the document and fires `onChange`, also when it only sets a meta (a collaborator's
+cursor). If the user then cancels the composition, the text goes out again, `onChange` fires once more, and a selected
+text it had replaced is back and selected.
+
 `onReadonlyInput()` fires when someone types into an editor that cannot be edited (`editable={false}`,
 the editor's `editable: false` / `setEditable(false)`, or a plugin's `editable`), which stays out of the document: a hardware keyboard's characters, a software keyboard's
 typing and an input method's commit, once per change. An app can use it to offer editing, as a

@@ -297,6 +297,19 @@ pub(crate) struct ComposedEdit {
     /// Groups the composition's edits in the history (the `composition`
     /// meta).
     pub(crate) composition: i64,
+    /// Without `text`: the selection the composition replaced comes back.
+    pub(crate) restores: Option<Replaced>,
+}
+
+/// The state whose selection a composition's text went in for, as a change
+/// took that text in before it was committed.
+#[derive(Debug, Clone)]
+pub(crate) struct Replaced(pub(crate) EditorState);
+
+impl PartialEq for Replaced {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
 }
 
 /// A [`ComposedEdit`] the session's state does not have yet.
@@ -1333,6 +1346,7 @@ mod tests {
             after: String::new(),
             text: text.to_owned(),
             composition: 1,
+            restores: None,
         };
         let base = session.settled_state();
         assert!(session.compose(&base, edit("n")));
