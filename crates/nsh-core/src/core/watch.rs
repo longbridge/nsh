@@ -150,13 +150,19 @@ impl<M: TextEngine> Core<M> {
             if let Err(message) = caught(|| (w.handler)(&measurement, root)) {
                 log::error!(target: "js", "a measure watch failed: {message}");
             }
-            self.apply_actions();
+            let actions = self.apply_actions();
             self.measure_ran.push(w.id);
             match self.measure_runs.iter_mut().find(|(id, _)| *id == w.id) {
                 Some((_, runs)) => *runs += 1,
                 None => self.measure_runs.push((w.id, 1)),
             }
-            ran = true;
+            if actions
+                || self.needs_layout
+                || !self.queue.is_empty()
+                || self.components.has_pending_work()
+            {
+                ran = true;
+            }
         }
         self.measure_seen = seen;
         ran

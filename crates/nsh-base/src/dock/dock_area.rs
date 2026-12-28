@@ -1468,14 +1468,14 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
                     })
                 })
             });
-            let size = move || match a.dock_drag.get() {
+            let size = computed(move || match a.dock_drag.get() {
                 Some(drag) if drag.placement == placement => {
                     shown_dock_size(a, placement, drag.raw)
                 }
                 _ => info
                     .get()
                     .map_or(Points::ZERO, |info| fit_dock(a, placement, info.size)),
-            };
+            });
             // A dock whose last panel left it takes no room until one
             // comes back, open or not.
             let empty = computed(move || a.is_dock_empty(placement));
@@ -1506,11 +1506,11 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
                     // content: the dock's rows are its basis in the column.
                     // Its handle's line takes a Cell of its own on the
                     // edge it hugs, not one of the dock's tabs or content.
-                    DockPlacement::Bottom if terminal => s.basis(size()).pt(px(24.0)),
-                    DockPlacement::Left if terminal => s.w(size()).pr(px(8.0)),
-                    DockPlacement::Right if terminal => s.w(size()).pl(px(8.0)),
-                    DockPlacement::Bottom => s.h(size()),
-                    _ => s.w(size()),
+                    DockPlacement::Bottom if terminal => s.basis(size.get()).pt(px(24.0)),
+                    DockPlacement::Left if terminal => s.w(size.get()).pr(px(8.0)),
+                    DockPlacement::Right if terminal => s.w(size.get()).pl(px(8.0)),
+                    DockPlacement::Bottom => s.h(size.get()),
+                    _ => s.w(size.get()),
                 })
                 .style_when(move || !open(), |s| s.hidden())
                 .app_class(a.props.dock_class)

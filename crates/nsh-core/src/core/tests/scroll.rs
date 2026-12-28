@@ -5262,3 +5262,108 @@ fn a_scroll_lands_where_the_scrolls_after_it_move_its_end() {
     assert_eq!(c.scroll_landed(2, at(230.0)), Some(false));
     assert_eq!(c.scroll_landed(2, at(100.0)), Some(true));
 }
+
+/// During a resize burst, a short `<Scroll>` pane narrows `mark_near_screen`
+/// to its own viewport plus one viewport of overscan instead of using the
+/// taller root viewport, deferring text below the pane's overscan until the
+/// burst ends.
+#[test]
+fn mark_near_screen_clips_to_short_scroll_pane_and_catches_up() {
+    let mut c = Core::new(
+        WordsEngine {
+            greedy: true,
+            ..WordsEngine::default()
+        },
+        size_pt(320.0, 800.0),
+    );
+    c.set_content_culling(false);
+    let text = |id, content, value: &str| {
+        vec![
+            Op::Create { id, tag: Tag::Text },
+            Op::CreateText {
+                id: content,
+                text: value.into(),
+            },
+            Op::Insert {
+                parent: id,
+                child: content,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(240.0)),
+                ("height", StyleValue::Number(100.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    let near = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd";
+    let far = "eeeeeeeeee ffffffffff gggggggggg hhhhhhhhhh";
+    ops.extend(text(3, 4, near));
+    ops.extend([
+        Op::Create {
+            id: 5,
+            tag: Tag::View,
+        },
+        style_op(5, &[("height", StyleValue::Number(300.0))]),
+        Op::Insert {
+            parent: 2,
+            child: 5,
+            before: None,
+        },
+    ]);
+    // Inside the 800pt root viewport, yet beyond the 100pt scroll pane + 100pt overscan.
+    ops.extend(text(6, 7, far));
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let near_before = c.measure(3).unwrap().frame.size.height;
+    let far_before = c.measure(6).unwrap().frame.size.height;
+
+    c.set_resizing(true);
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(90.0)),
+                ("height", StyleValue::Number(100.0)),
+            ],
+        )],
+    );
+    c.commit().unwrap();
+    let near_during = c.measure(3).unwrap().frame.size.height;
+    let far_during = c.measure(6).unwrap().frame.size.height;
+    assert!(
+        near_during > near_before,
+        "visible text inside the scroll pane wraps during resize: {near_before:?} -> {near_during:?}"
+    );
+    assert_eq!(
+        far_during, far_before,
+        "text beyond the scroll pane's 1x overscan waits even inside the root viewport"
+    );
+
+    c.set_resizing(false);
+    c.commit().unwrap();
+    let far_after = c.measure(6).unwrap().frame.size.height;
+    assert_eq!(
+        far_after, near_during,
+        "deferred text catches up once the resize burst ends"
+    );
+}

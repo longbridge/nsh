@@ -66,16 +66,30 @@ pub fn title_bar_insets(
 pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let me = element_ref();
     // Where the bar is in its window (left edge, width, top and height)
-    // and that window's content width, from one layout.
-    let place = signal((
+    // and that window's content width, from one layout. Stored untracked so
+    // ancestor moves only notify style bindings when `insets` actually change.
+    let place = stored((
         Points::ZERO,
         Points::ZERO,
         Points::ZERO,
         Points::ZERO,
         Points::ZERO,
     ));
+    let insets = signal((Points::ZERO, Points::ZERO));
     let window = current_window();
     let area = computed(move || window.title_bar());
+    let sync_insets = move |place: (Points, Points, Points, Points, Points),
+                            area: Edges<Points>| {
+        let (left, width, top, height, window) = place;
+        let next = if !meets_controls(area, top, height) {
+            (Points::ZERO, Points::ZERO)
+        } else {
+            title_bar_insets(area, left, width, window)
+        };
+        if insets.get_untracked() != next {
+            insets.set(next);
+        }
+    };
     // Where it is, in the batch that moves it: when it is laid out, when
     // the window's size changes and when a container around it moves it
     // without changing its frame in its parent (a sidebar hidden, a split
@@ -89,13 +103,15 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     watch_measure(
         move || me.node(),
         move |m: &Measurement, root: Size<Points>| {
-            place.set((
+            let next = (
                 m.page.x,
                 m.frame.size.width,
                 m.page.y,
                 m.frame.size.height,
                 root.width,
-            ));
+            );
+            place.replace(next);
+            sync_insets(next, area.get_untracked());
         },
     );
     // The controls coming into or out of a bar of the same height move
@@ -104,21 +120,12 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     effect(move || {
         let now = area.get();
         untracked(|| {
+            sync_insets(place.get(), now);
             let before = last.replace(now);
             if before != now && before.top == now.top && !reduce_motion() {
                 me.animate_layout(MAKE_ROOM);
             }
         });
-    });
-    let insets = computed(move || {
-        let (left, width, top, height, window) = place.get();
-        let area = area.get();
-        // A bar below the controls (the lower group of a split) keeps
-        // clear of nothing, wherever it is across the window.
-        if !meets_controls(area, top, height) {
-            return (Points::ZERO, Points::ZERO);
-        }
-        title_bar_insets(area, left, width, window)
     });
     view()
         .element_ref(&me)

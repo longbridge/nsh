@@ -171,7 +171,7 @@ pub fn ResizablePanelGroup(
         .on_layout({
             let group = group.clone();
             move |frame: &Bounds<Points>| {
-                if let Some(ended) = group.edit(|m| m.set_container(*frame)) {
+                if let Some(ended) = group.edit_notify(|m| m.set_container(*frame)) {
                     if let Some(handle) = ended.handle {
                         handle.set(ResizeHandleState::Idle);
                     }
@@ -442,7 +442,9 @@ pub fn ResizablePanel(
     };
     view()
         .style_with(move |s| flex.get().apply(s))
-        .on_layout(move |frame: &Bounds<Points>| group.edit(|m| m.set_frame(id, *frame)))
+        .on_layout(move |frame: &Bounds<Points>| {
+            group.edit_notify(|m| ((), m.set_frame(id, *frame)))
+        })
         .child(props.children)
         .into_element()
 }
@@ -490,6 +492,15 @@ impl GroupContext {
     fn edit<R>(&self, f: impl FnOnce(&mut Model) -> R) -> R {
         let out = f(&mut self.model.borrow_mut());
         self.tick.update(|t| *t = t.wrapping_add(1));
+        out
+    }
+
+    /// Like [`Self::edit`], notifying readers only when `f` returns `true`.
+    fn edit_notify<R>(&self, f: impl FnOnce(&mut Model) -> (R, bool)) -> R {
+        let (out, notify) = f(&mut self.model.borrow_mut());
+        if notify {
+            self.tick.update(|t| *t = t.wrapping_add(1));
+        }
         out
     }
 
@@ -733,20 +744,25 @@ impl Model {
         true
     }
 
-    fn set_container(&mut self, frame: Bounds<Points>) -> Option<EndedDrag> {
+    fn set_container(&mut self, frame: Bounds<Points>) -> (Option<EndedDrag>, bool) {
         let prev = self.container;
+        let before_min_scale = self.summary.min_scale;
         self.container = Some(frame);
         self.refresh_layout_summary();
+        let min_scale_changed = self.summary.min_scale != before_min_scale;
         let main_axis_changed =
             prev.is_some_and(|old| old.size.along(self.axis) != frame.size.along(self.axis));
         if !main_axis_changed {
-            return None;
+            return (None, prev.is_none() || min_scale_changed);
         }
+        let had_expected = self.expected.is_some();
+        let had_pending_reset = self.pending_reset.is_some();
         let ended = self.end_drag_with_handle();
         // The captured offsets and expected sizes belong to the old main-axis extent.
         self.expected = None;
         self.pending_reset = None;
-        ended
+        let notify = ended.is_some() || min_scale_changed || had_expected || had_pending_reset;
+        (ended, notify)
     }
 
     fn refresh_layout_summary(&mut self) {
@@ -775,20 +791,35 @@ impl Model {
         entry.props.max().map_or(size, |max| size.min(max))
     }
 
-    fn set_frame(&mut self, id: u64, frame: Bounds<Points>) {
-        if let Some(entry) = self.entry_mut(id) {
-            entry.frame = Some(frame);
-            // Laid out at what the last drag or step decided.
-            if self.drag.is_none() {
-                self.expected = None;
-            }
-            self.sync();
+    fn set_frame(&mut self, id: u64, frame: Bounds<Points>) -> bool {
+        let had_drag = self.drag.is_some();
+        let before_min_scale = self.summary.min_scale;
+        let before_frames_ready = self.summary.frames_ready;
+        let Some(entry) = self.entry_mut(id) else {
+            return false;
+        };
+        if entry.frame == Some(frame) {
+            return false;
         }
+        entry.frame = Some(frame);
+        // Laid out at what the last drag or step decided.
+        if !had_drag {
+            self.expected = None;
+        }
+        let changed_order = self.sync();
+        // While a drag runs with the same visible panel order, handles and
+        // panel flexes follow `expected`, not the trailing laid-out frame.
+        !(had_drag
+            && !changed_order
+            && self.drag.is_some()
+            && before_frames_ready
+            && self.summary.min_scale == before_min_scale)
     }
 
     /// Keep the visible panels together in layout order. GroupContext assigns
     /// increasing ids, so ties and unmeasured panels retain creation order.
-    fn sync(&mut self) {
+    /// Returns whether order or visible count changed.
+    fn sync(&mut self) -> bool {
         use std::cmp::Ordering;
 
         let axis = self.axis;
@@ -817,11 +848,13 @@ impl Model {
         self.refresh_layout_summary();
         // Each edit changes at most one panel's membership. A drag's
         // snapshots are valid only while the same panels keep their order.
-        if reordered || self.summary.visible != previous {
+        let changed = reordered || self.summary.visible != previous;
+        if changed {
             self.expected = None;
             self.drag = None;
             self.pending_reset = None;
         }
+        changed
     }
 
     /// The visible panel at `ix`'s size now, matching
@@ -1324,22 +1357,21 @@ mod tests {
         m.drag(px(60.0));
         // Identical bounds and cross-axis-only resizes leave the drag active.
         let same = m.container.unwrap();
-        assert!(m.set_container(same).is_none());
-        assert!(
-            m.set_container(Bounds::new(
-                point(px(12.0), px(24.0)),
-                size(px(600.0), px(220.0))
-            ))
-            .is_none()
-        );
+        let (ended, notify) = m.set_container(same);
+        assert!(ended.is_none() && !notify);
+        let (ended, notify) = m.set_container(Bounds::new(
+            point(px(12.0), px(24.0)),
+            size(px(600.0), px(220.0)),
+        ));
+        assert!(ended.is_none() && !notify);
         assert!(m.expected.is_some());
         // A main-axis resize ends the drag and returns the last applied sizes.
-        let ended = m
-            .set_container(Bounds::new(
-                point(px(12.0), px(24.0)),
-                size(px(800.0), px(220.0)),
-            ))
-            .expect("main-axis container resize should end active drag");
+        let (ended, notify) = m.set_container(Bounds::new(
+            point(px(12.0), px(24.0)),
+            size(px(800.0), px(220.0)),
+        ));
+        assert!(notify);
+        let ended = ended.expect("main-axis container resize should end active drag");
         let (sizes, _) = ended
             .report
             .expect("drag moved panels before resize interrupted it");
@@ -1448,14 +1480,16 @@ mod tests {
 
         // Gaps: 10 + 15 = 25; first container set (None -> Some) scales 400 into 200.
         set_frames(&mut m, &[(0, 0.0, 60.0), (1, 70.0, 60.0), (2, 145.0, 60.0)]);
-        assert!(m.set_container(rect(0.0, 0.0, 225.0, 100.0)).is_none());
+        let (ended, notify) = m.set_container(rect(0.0, 0.0, 225.0, 100.0));
+        assert!(ended.is_none() && notify);
         assert_eq!(
             (m.flex(0).min, m.flex(1).min, m.flex(2).min),
             (px(50.0), px(100.0), px(50.0))
         );
 
         // Cross-axis change keeps horizontal scale; frame shift widens gap to 85 (room = 140).
-        assert!(m.set_container(rect(0.0, 0.0, 225.0, 40.0)).is_none());
+        let (ended, notify) = m.set_container(rect(0.0, 0.0, 225.0, 40.0));
+        assert!(ended.is_none() && !notify);
         assert_eq!(m.flex(0).min, px(50.0));
         m.set_frame(2, rect(205.0, 0.0, 60.0, 100.0));
         assert_eq!(m.flex(1).min, px(200.0) * (px(140.0) / px(400.0)));
@@ -1853,5 +1887,29 @@ mod tests {
         }
         let (sizes, _) = fixed.end_drag().expect("fixed drag resized");
         assert_eq!(sizes, [150.0, 200.0, 100.0, 350.0].map(px));
+    }
+
+    #[test]
+    fn set_frame_and_set_container_skip_notify_when_drag_state_is_unchanged() {
+        let mut m = model();
+        // Unchanged frame never notifies.
+        assert!(!m.set_frame(0, rect(0.0, 0.0, 200.0, 100.0)));
+        // Main-axis container resize with no drag, expected sizes, pending reset, or min-scale change.
+        let (ended, notify) = m.set_container(rect(0.0, 0.0, 700.0, 100.0));
+        assert!(ended.is_none() && !notify);
+        let (ended, notify) = m.set_container(rect(0.0, 0.0, 600.0, 100.0));
+        assert!(ended.is_none() && !notify);
+
+        // Active drag with unchanged order, visibility, frames_ready, and min_scale skips notify.
+        m.start_drag(0, None);
+        m.drag(px(40.0));
+        assert!(!m.set_frame(0, rect(0.0, 0.0, 240.0, 100.0)));
+        assert!(!m.set_frame(1, rect(240.0, 0.0, 360.0, 100.0)));
+        let (ended, notify) = m.set_container(rect(0.0, 0.0, 600.0, 140.0));
+        assert!(ended.is_none() && !notify);
+
+        // Reordering panels during a drag interrupts it and notifies.
+        assert!(m.set_frame(0, rect(360.0, 0.0, 240.0, 100.0)));
+        assert!(m.drag.is_none());
     }
 }

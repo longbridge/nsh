@@ -6269,12 +6269,15 @@ impl<M: TextEngine> State<M> {
         }
     }
 
-    /// Sends the pending touch move.
+    /// Sends the pending touch move to the owning Rust component or JS.
     fn dispatch_touch_move(&mut self, script: Option<&Script>) {
-        if let Some((id, touch)) = self.touch_move.take()
-            && let Some(script) = script
-        {
-            script.dispatch_event(id, EventKind::Touch, &EventPayload::Touch(touch));
+        if let Some((id, touch)) = self.touch_move.take() {
+            let payload = EventPayload::Touch(touch);
+            if !self.core.component_event(id, EventKind::Touch, &payload)
+                && let Some(script) = script
+            {
+                script.dispatch_event(id, EventKind::Touch, &payload);
+            }
         }
     }
 
@@ -7377,6 +7380,26 @@ fn handle_in_app_points<M: TextEngine>(
             // A built-in menu yields to the app's around it, to a JS
             // listener as to a Rust one.
             let (id, payload) = state.core.event_target(id, event, payload);
+            // Coalesce touch moves for Rust components and JS alike; flush a
+            // pending move before any other event to preserve ordering.
+            if let EventPayload::Touch(touch) = payload {
+                if touch.phase == nsh_core::TouchPhase::Move {
+                    match &mut state.touch_move {
+                        Some((_, pending)) => pending.merge_move(*touch),
+                        None => state.touch_move = Some((id, touch)),
+                    }
+                    return true;
+                }
+                state.dispatch_touch_move(script);
+                let payload = EventPayload::Touch(touch);
+                if !state.core.component_event(id, event, &payload)
+                    && let Some(script) = script
+                {
+                    script.dispatch_event(id, event, &payload);
+                }
+                return true;
+            }
+            state.dispatch_touch_move(script);
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.
@@ -7393,21 +7416,6 @@ fn handle_in_app_points<M: TextEngine>(
             }
             // Events on a Rust component's parts are the component's.
             if state.core.component_event(id, event, &payload) {
-                return true;
-            }
-            if let EventPayload::Touch(touch) = payload {
-                if touch.phase == nsh_core::TouchPhase::Move {
-                    match &mut state.touch_move {
-                        Some((_, pending)) => pending.merge_move(*touch),
-                        None => state.touch_move = Some((id, touch)),
-                    }
-                    return true;
-                }
-                // Moves before a start, end or cancel go first.
-                state.dispatch_touch_move(script);
-                if let Some(script) = script {
-                    script.dispatch_event(id, event, &EventPayload::Touch(touch));
-                }
                 return true;
             }
             let Some(script) = script else { return true };

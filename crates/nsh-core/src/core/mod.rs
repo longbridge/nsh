@@ -2247,6 +2247,10 @@ pub struct Core<M: TextEngine> {
     measure_cache: MeasureCache<M::Prepared>,
     /// Counts the commits of resizes ([`Core::mark_near_screen`]).
     resizing_commit: u32,
+    /// Whether the host reported a live window resize burst.
+    window_resizing: bool,
+    /// Active pointer-driven resize drags (panel groups, dock edges).
+    drag_resizes: u32,
     /// The next layout follows a change of the viewport, or the text that
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).

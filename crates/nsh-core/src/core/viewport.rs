@@ -12,6 +12,14 @@ impl<M: TextEngine> Core<M> {
     /// Ending one drops every text's typesetting state, what texts kept for
     /// the next width included ([`Core::take_text_kept`]).
     pub fn set_resizing(&mut self, resizing: bool) {
+        self.window_resizing = resizing;
+        self.sync_resizing();
+    }
+
+    /// Applies the combined window-resize and drag-resize state to
+    /// `measure_cache.resizing`, settling deferred text once both end.
+    pub(super) fn sync_resizing(&mut self) {
+        let resizing = self.window_resizing || self.drag_resizes > 0;
         if resizing == self.measure_cache.resizing.is_some() {
             return;
         }
@@ -89,15 +97,22 @@ impl<M: TextEngine> Core<M> {
     /// Marks the text within a screen's height of the screen, from where
     /// the last commit put the views, for this commit of a resize. A text
     /// it finds after waiting catches up now.
+    ///
+    /// Ancestor `<Scroll>` views narrow the window to their own viewport
+    /// with one viewport of overscan; non-scroll `overflow_hidden` views
+    /// clip to their own bounds; `fixed_view` nodes reset to the root
+    /// viewport window.
     pub(super) fn mark_near_screen(&mut self) {
         self.resizing_commit = self.resizing_commit.wrapping_add(1).max(1);
         self.measure_cache.resizing = Some(self.resizing_commit);
         let (width, height) = (self.viewport.width.0, self.viewport.height.0);
-        let mut stack = vec![(self.root, 0.0f32, 0.0f32)];
-        while let Some((key, x, y)) = stack.pop() {
+        let root_clip = (-width, -height, 2.0 * width, 2.0 * height);
+        let mut stack = vec![(self.root, 0.0f32, 0.0f32, root_clip)];
+        while let Some((key, x, y, clip)) = stack.pop() {
             let node = &self.nodes[key as usize];
             let frame = node.frame;
             let (mut x, mut y) = (x, y);
+            let mut child_clip = if node.fixed_view { root_clip } else { clip };
             // Not placed yet, or of no size around what overflows it: no
             // telling, so it counts as near.
             // (`Bounds::UNSET` is NaN.)
@@ -106,17 +121,31 @@ impl<M: TextEngine> Core<M> {
                 y += frame.origin.y.0;
                 let (w, h) = (frame.size.width.0, frame.size.height.0);
                 let sized = w > 0.0 && h > 0.0;
-                if sized
-                    && (x + w < -width || x > 2.0 * width || y + h < -height || y > 2.0 * height)
-                {
-                    continue;
+                if sized {
+                    let (cl, ct, cr, cb) = child_clip;
+                    if x + w < cl || x > cr || y + h < ct || y > cb {
+                        continue;
+                    }
+                    if node.scroll.is_some() {
+                        child_clip = (
+                            cl.max(x - w),
+                            ct.max(y - h),
+                            cr.min(x + 2.0 * w),
+                            cb.min(y + 2.0 * h),
+                        );
+                    } else if node.view_style.overflow_hidden {
+                        child_clip = (cl.max(x), ct.max(y), cr.min(x + w), cb.min(y + h));
+                    }
+                    if child_clip.0 >= child_clip.2 || child_clip.1 >= child_clip.3 {
+                        continue;
+                    }
                 }
             }
             if let Some(scroll) = node.scroll.as_deref() {
                 x -= scroll.offset.0;
                 y -= scroll.offset.1;
             }
-            stack.extend(node.children.iter().map(|&child| (child, x, y)));
+            stack.extend(node.children.iter().map(|&child| (child, x, y, child_clip)));
             if let Some(layout) = node.layout
                 && let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout)
             {

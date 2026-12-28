@@ -35,6 +35,8 @@ impl<M: TextEngine> Core<M> {
             geometries: Default::default(),
             measure_cache: MeasureCache::default(),
             resizing_commit: 0,
+            window_resizing: false,
+            drag_resizes: 0,
             resize_settling: false,
             work: WorkCounts::default(),
             phase_clock: PhaseClock::default(),

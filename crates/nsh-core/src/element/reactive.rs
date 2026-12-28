@@ -400,6 +400,12 @@ impl Runtime {
         std::mem::take(&mut graph().data.emits)
     }
 
+    /// Whether components have queued emits waiting to drain.
+    pub(crate) fn has_pending_emits(&self) -> bool {
+        let _entered = self.enter();
+        !graph().data.emits.is_empty()
+    }
+
     /// Records whether the component on `host` has any handler, as the
     /// core registers and drops them.
     pub(crate) fn set_listened(&self, host: crate::NodeId, listened: bool) {

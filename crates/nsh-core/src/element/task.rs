@@ -73,6 +73,10 @@ pub(crate) enum Action {
         takes: bool,
     },
     Command(NodeId, Command),
+    /// Increments (`true`) or decrements (`false`) active pointer-driven
+    /// resize drags (panels, dock edges) so offscreen wrapping text defers
+    /// re-measurement until the drag ends.
+    LiveResize(bool),
     /// A listener a ref adds to its element's node, or takes off it
     /// ([`super::ElementRef::listen_mouse_move`]).
     Listen {

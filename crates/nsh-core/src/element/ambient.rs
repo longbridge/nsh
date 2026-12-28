@@ -752,6 +752,13 @@ pub fn animate_layout(animation: LayoutAnimation) {
     ));
 }
 
+/// Marks a pointer-driven resize drag active (`true`) or ended (`false`),
+/// reference-counted across concurrent handles.
+#[doc(hidden)]
+pub fn set_live_resize(active: bool) {
+    act(Action::LiveResize(active));
+}
+
 /// The screen reader reads `message` (TS:
 /// `announce`).
 pub fn announce_for_accessibility(message: impl Into<String>) {

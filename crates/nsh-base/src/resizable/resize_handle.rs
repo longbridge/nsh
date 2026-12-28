@@ -130,6 +130,12 @@ pub(crate) fn band(
     };
     let drag = std::rc::Rc::new(drag);
     let last_offset = stored(Points::ZERO);
+    let live_resize = stored(false);
+    cleanup(move || {
+        if live_resize.replace(false) {
+            nsh_core::element::set_live_resize(false);
+        }
+    });
     let offset = move |e: &ResponderEvent| e.gesture.delta.along(axis);
     let set = move |next: ResizeHandleState| {
         if state.get_untracked() != next {
@@ -143,6 +149,9 @@ pub(crate) fn band(
                 return;
             }
             last_offset.replace(Points::ZERO);
+            if live_resize.replace(false) {
+                nsh_core::element::set_live_resize(false);
+            }
             set(ResizeHandleState::Idle);
             drag(Drag::End(by));
         }
@@ -255,6 +264,9 @@ pub(crate) fn band(
         }
         let by = offset(e);
         if state.get_untracked() == ResizeHandleState::Pressed && by != Points::ZERO {
+            if !live_resize.replace(true) {
+                nsh_core::element::set_live_resize(true);
+            }
             set(ResizeHandleState::Dragging);
         }
         if state.get_untracked() == ResizeHandleState::Dragging {

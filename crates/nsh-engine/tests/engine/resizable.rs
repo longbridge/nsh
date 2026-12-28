@@ -141,3 +141,398 @@ fn resizable_and_dock_mount_and_update_without_signal_write_warnings() {
         logs::lines_containing_on_thread_of("resizable app starts", "a signal was written in");
     assert!(warned.is_empty(), "{warned:?}");
 }
+
+fn find_vertical_divider(
+    batches: &[nsh_core::MountBatch],
+) -> (u32, nsh_core::Bounds<nsh_core::Points>, Vec<u32>) {
+    let mut frames = std::collections::HashMap::<u32, nsh_core::Bounds<nsh_core::Points>>::new();
+    let mut parents = std::collections::HashMap::<u32, u32>::new();
+    let mut handles = std::collections::HashSet::<u32>::new();
+    for item in batches.iter().flat_map(|b| &b.items) {
+        match item {
+            MountItem::ViewProps { id, props }
+                if props.accessibility.role == nsh_core::AccessibilityRole::Adjustable =>
+            {
+                handles.insert(*id);
+            }
+            MountItem::Frame { id, frame } => {
+                frames.insert(*id, *frame);
+            }
+            MountItem::Insert { parent, child, .. } => {
+                parents.insert(*child, *parent);
+            }
+            _ => {}
+        }
+    }
+    let mut list: Vec<_> = handles
+        .into_iter()
+        .filter_map(|id| frames.get(&id).copied().map(|f| (id, f)))
+        .collect();
+    list.sort_by(|a, b| a.1.origin.x.0.total_cmp(&b.1.origin.x.0));
+    let (id, frame) = list
+        .iter()
+        .copied()
+        .find(|(_, f)| f.size.width.0 < 30.0 && f.size.height.0 > 100.0)
+        .unwrap_or_else(|| panic!("no vertical divider found in {list:?}"));
+    let mut path = vec![id];
+    let mut cur = id;
+    while let Some(&p) = parents.get(&cur) {
+        path.push(p);
+        if p == nsh_core::ROOT_ID {
+            break;
+        }
+        cur = p;
+    }
+    (id, frame, path)
+}
+
+fn touch_on(
+    path: &[u32],
+    phase: nsh_core::TouchPhase,
+    x: f32,
+    y: f32,
+    timestamp: f64,
+) -> EventPayload {
+    use nsh_core::{
+        TouchEvent, TouchPhase, TouchPoint,
+        geometry::{point, px},
+    };
+    EventPayload::Touch(Box::new(TouchEvent {
+        phase,
+        timestamp,
+        modifiers: Default::default(),
+        activated: None,
+        points: vec![TouchPoint {
+            id: 1,
+            target: path[0],
+            path: if phase == TouchPhase::Start {
+                path.to_vec()
+            } else {
+                Vec::new()
+            },
+            page: point(px(x), px(y)),
+            location: point(px(4.0), px(y)),
+            changed: true,
+            pointer_type: nsh_core::PointerType::Mouse,
+            pressure: if phase == TouchPhase::End { 0.0 } else { 1.0 },
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            coalesced: Vec::new(),
+            eraser: false,
+            barrel: false,
+        }],
+    }))
+}
+
+#[derive(Default, Debug)]
+struct DragStats {
+    batches: usize,
+    mount_items: usize,
+    text_items: usize,
+    frame_items: usize,
+}
+
+fn collect_stats(batches: &[nsh_core::MountBatch]) -> DragStats {
+    let mut stats = DragStats {
+        batches: batches.len(),
+        ..Default::default()
+    };
+    for item in batches.iter().flat_map(|b| &b.items) {
+        stats.mount_items += 1;
+        match item {
+            MountItem::Text { .. } => stats.text_items += 1,
+            MountItem::Frame { .. } => stats.frame_items += 1,
+            _ => {}
+        }
+    }
+    stats
+}
+
+const DRAG_BENCH_RESIZABLE_APP: &str = r#"import { mount, Scroll, Text, View } from "nsh";
+import { ResizablePanel, ResizablePanelGroup, TitleBar } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+const PARAS = Array.from(
+  { length: 30 },
+  (_, i) => `Paragraph ${i + 1}: Wrapping long text inside a scrolled split pane to measure relayout and offscreen text updates during a live resize drag.`,
+);
+
+function Pane(props: { label: string }) {
+  return (
+    <View style={{ flex: 1, overflow: "hidden" }}>
+      <TitleBar style={{ height: 32 }}>
+        <Text>{props.label}</Text>
+      </TitleBar>
+      <Scroll style={{ flex: 1 }}>
+        <View style={{ padding: 8, gap: 6 }}>
+          {PARAS.map((p) => (
+            <Text style={{ fontSize: 12 }}>{p}</Text>
+          ))}
+        </View>
+      </Scroll>
+    </View>
+  );
+}
+
+mount(() => (
+  <View style={{ width: 1200, height: 800 }}>
+    <ResizablePanelGroup axis="horizontal" style={{ flex: 1 }}>
+      <ResizablePanel size={240} minSize={140} fixed>
+        <Pane label="Sidebar" />
+      </ResizablePanel>
+      <ResizablePanel minSize={240}>
+        <ResizablePanelGroup axis="vertical" style={{ flex: 1 }}>
+          <ResizablePanel minSize={100}>
+            <ResizablePanelGroup axis="horizontal" style={{ flex: 1 }}>
+              <ResizablePanel minSize={80}><Pane label="A" /></ResizablePanel>
+              <ResizablePanel minSize={80}><Pane label="B" /></ResizablePanel>
+              <ResizablePanel minSize={80}><Pane label="C" /></ResizablePanel>
+            </ResizablePanelGroup>
+          </ResizablePanel>
+          <ResizablePanel minSize={100}>
+            <ResizablePanelGroup axis="horizontal" style={{ flex: 1 }}>
+              <ResizablePanel minSize={80}><Pane label="D" /></ResizablePanel>
+              <ResizablePanel minSize={80}><Pane label="E" /></ResizablePanel>
+              <ResizablePanel minSize={80}><Pane label="F" /></ResizablePanel>
+            </ResizablePanelGroup>
+          </ResizablePanel>
+          <ResizablePanel minSize={100}>
+            <ResizablePanelGroup axis="horizontal" style={{ flex: 1 }}>
+              <ResizablePanel minSize={80}><Pane label="G" /></ResizablePanel>
+              <ResizablePanel minSize={80}><Pane label="H" /></ResizablePanel>
+              <ResizablePanel minSize={80}><Pane label="I" /></ResizablePanel>
+            </ResizablePanelGroup>
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      </ResizablePanel>
+      <ResizablePanel size={280} minSize={160} fixed>
+        <Pane label="Inspector" />
+      </ResizablePanel>
+    </ResizablePanelGroup>
+  </View>
+));
+"#;
+
+const DRAG_BENCH_DOCK_APP: &str = r#"import { mount, Scroll, signal, Text, View } from "nsh";
+import { DockArea, type DockAreaLayout } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+const PARAS = Array.from(
+  { length: 30 },
+  (_, i) => `Paragraph ${i + 1}: Wrapping long text inside a scrolled dock pane to measure relayout and offscreen text updates during a live resize drag.`,
+);
+
+const initial: DockAreaLayout = {
+  left: { layout: { type: "tabs", panels: ["nav"] }, size: 220, open: true },
+  center: {
+    type: "split",
+    axis: "horizontal",
+    children: [
+      { type: "tabs", panels: ["a"] },
+      {
+        type: "split",
+        axis: "vertical",
+        children: [
+          { type: "tabs", panels: ["b"] },
+          { type: "tabs", panels: ["c"] },
+        ],
+      },
+    ],
+  },
+  right: { layout: { type: "tabs", panels: ["inspector"] }, size: 280, open: true },
+};
+
+mount(() => {
+  const layout = signal<DockAreaLayout>(initial);
+  return (
+    <View style={{ width: 1200, height: 800 }}>
+      <DockArea
+        style={{ flex: 1 }}
+        layout={layout()}
+        compact={false}
+        onLayoutChange={({ layout: next }) => layout.set(next)}
+        renderTab={(tab) => <Text>{tab.panel}</Text>}
+        renderPanel={(panel) => (
+          <Scroll style={{ flex: 1 }}>
+            <View style={{ padding: 8, gap: 6 }}>
+              <Text>{panel.id}</Text>
+              {PARAS.map((p) => (
+                <Text style={{ fontSize: 12 }}>{p}</Text>
+              ))}
+            </View>
+          </Scroll>
+        )}
+      />
+    </View>
+  );
+});
+"#;
+
+fn run_drag_bench(app: &str, label: &str, marker: &str) {
+    use nsh_core::TouchPhase;
+    let (engine, rx) = start_with(
+        app,
+        Environment {
+            os: Os::MacOs,
+            window: nsh_core::Size::new(
+                nsh_core::geometry::px(1200.0),
+                nsh_core::geometry::px(800.0),
+            ),
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    engine.control().resize(nsh_core::Size::new(
+        nsh_core::geometry::px(1200.0),
+        nsh_core::geometry::px(800.0),
+    ));
+    let mut initial = until(&rx, |b| shows(b, marker));
+    initial.extend(crate::components::settle(&rx));
+    let (handle, frame, path) = find_vertical_divider(&initial);
+    let start_x = frame.origin.x.0 + 4.0;
+    let y = frame.origin.y.0 + 100.0;
+
+    let started = std::time::Instant::now();
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::Start, start_x, y, 0.0),
+    );
+    let mut drag_batches = Vec::new();
+    for step in 1..=20 {
+        let dx = step as f32 * 4.0;
+        // Send a burst of 4 sub-step moves per turn, matching queued drag events under load.
+        for sub in 0..4 {
+            engine.control().dispatch_event(
+                nsh_core::ROOT_ID,
+                EventKind::Touch,
+                touch_on(
+                    &path,
+                    TouchPhase::Move,
+                    start_x + dx + sub as f32 * 0.5,
+                    y,
+                    (step * 16 + sub * 2) as f64,
+                ),
+            );
+        }
+        if let Ok(batch) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            drag_batches.push(batch);
+            while let Ok(more) = rx.try_recv() {
+                drag_batches.push(more);
+            }
+        }
+    }
+    drag_batches.extend(crate::components::settle(&rx));
+    let drag_elapsed = started.elapsed();
+
+    let end_started = std::time::Instant::now();
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::End, start_x + 80.0, y, 400.0),
+    );
+    let end_batches = crate::components::settle(&rx);
+    let end_elapsed = end_started.elapsed();
+
+    let drag_stats = collect_stats(&drag_batches);
+    let end_stats = collect_stats(&end_batches);
+    eprintln!(
+        "[{label}] handle={handle} frame={frame:?} | drag: {:?}, batches={}, mount_items={}, text_items={}, frame_items={} | end: {:?}, batches={}, text_items={}",
+        drag_elapsed,
+        drag_stats.batches,
+        drag_stats.mount_items,
+        drag_stats.text_items,
+        drag_stats.frame_items,
+        end_elapsed,
+        end_stats.batches,
+        end_stats.text_items
+    );
+    assert!(
+        drag_stats.frame_items > 0,
+        "[{label}] drag moved no frames: {drag_stats:?}"
+    );
+}
+
+#[test]
+fn live_drag_coalesces_moves_and_defers_offscreen_scroll_text() {
+    use nsh_core::TouchPhase;
+    let check = |app: &str, label: &str, marker: &str, expect_end_text: bool| {
+        let (engine, rx) = start_with(
+            app,
+            Environment {
+                os: Os::MacOs,
+                window: nsh_core::Size::new(
+                    nsh_core::geometry::px(1200.0),
+                    nsh_core::geometry::px(800.0),
+                ),
+                ..Environment::default()
+            },
+            None,
+            None,
+        );
+        engine.control().resize(nsh_core::Size::new(
+            nsh_core::geometry::px(1200.0),
+            nsh_core::geometry::px(800.0),
+        ));
+        let mut initial = until(&rx, |b| shows(b, marker));
+        initial.extend(crate::components::settle(&rx));
+        let (_handle, frame, path) = find_vertical_divider(&initial);
+        let start_x = frame.origin.x.0 + 4.0;
+        let y = frame.origin.y.0 + 100.0;
+
+        engine.control().dispatch_event(
+            nsh_core::ROOT_ID,
+            EventKind::Touch,
+            touch_on(&path, TouchPhase::Start, start_x, y, 0.0),
+        );
+        // Enqueue a burst of move events back-to-back before the engine turn runs.
+        for i in 1..=8 {
+            engine.control().dispatch_event(
+                nsh_core::ROOT_ID,
+                EventKind::Touch,
+                touch_on(
+                    &path,
+                    TouchPhase::Move,
+                    start_x + i as f32 * 5.0,
+                    y,
+                    i as f64 * 2.0,
+                ),
+            );
+        }
+        let drag_batches = crate::components::settle(&rx);
+        let drag_stats = collect_stats(&drag_batches);
+        assert!(
+            drag_stats.frame_items > 0,
+            "[{label}] drag burst moved no frames: {drag_stats:?}"
+        );
+        assert!(
+            drag_stats.batches < 8,
+            "[{label}] expected queued TouchPhase::Move events to coalesce, got {drag_stats:?}"
+        );
+
+        engine.control().dispatch_event(
+            nsh_core::ROOT_ID,
+            EventKind::Touch,
+            touch_on(&path, TouchPhase::End, start_x + 40.0, y, 100.0),
+        );
+        let end_batches = crate::components::settle(&rx);
+        let end_stats = collect_stats(&end_batches);
+        if expect_end_text {
+            assert!(
+                end_stats.text_items > 0,
+                "[{label}] expected deferred offscreen text to settle on TouchPhase::End: drag={drag_stats:?}, end={end_stats:?}"
+            );
+        }
+    };
+
+    check(DRAG_BENCH_RESIZABLE_APP, "resizable", "Inspector", true);
+    check(DRAG_BENCH_DOCK_APP, "dock", "inspector", true);
+}
+
+#[test]
+#[ignore]
+fn bench_resizable_and_dock_live_drag() {
+    run_drag_bench(DRAG_BENCH_RESIZABLE_APP, "resizable", "Inspector");
+    run_drag_bench(DRAG_BENCH_DOCK_APP, "dock", "inspector");
+}

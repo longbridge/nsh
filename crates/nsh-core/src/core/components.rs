@@ -1982,6 +1982,15 @@ impl Components {
         self.virtual_lists.contains_key(&list)
     }
 
+    /// Whether component state, JS children, view patches, or reactive emits
+    /// still need another commit round.
+    pub(super) fn has_pending_work(&self) -> bool {
+        !self.dirty.is_empty()
+            || !self.js_kids_dirty.is_empty()
+            || !self.patches.borrow().is_empty()
+            || self.runtime.has_pending_emits()
+    }
+
     pub(super) fn for_viewport(viewport: crate::Size<crate::Points>) -> Self {
         let mut components = Self::default();
         components.environment.window = viewport;
@@ -9622,6 +9631,14 @@ impl<M: TextEngine> Core<M> {
             Action::Command(id, command) => {
                 let _ = self.apply_op(Op::Command { id, command });
             }
+            Action::LiveResize(active) => {
+                if active {
+                    self.drag_resizes = self.drag_resizes.saturating_add(1);
+                } else {
+                    self.drag_resizes = self.drag_resizes.saturating_sub(1);
+                }
+                self.sync_resizing();
+            }
             Action::Listen {
                 id,
                 kind,
@@ -11512,11 +11529,14 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Applies what handlers, handles (element refs, animated values) and
-    /// services asked for, in order.
-    pub(super) fn apply_actions(&mut self) {
-        for action in self.components.executor.take_actions() {
+    /// services asked for, in order. Returns whether any action ran.
+    pub(super) fn apply_actions(&mut self) -> bool {
+        let actions = self.components.executor.take_actions();
+        let had = !actions.is_empty();
+        for action in actions {
             self.apply_action(action);
         }
+        had
     }
 
     /// Replaces `inst`'s listeners of nested component `id`'s emitted events
