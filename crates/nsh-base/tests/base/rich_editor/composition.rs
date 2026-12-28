@@ -1770,3 +1770,64 @@ fn a_plugin_that_takes_the_text_gives_the_selection_back() {
         assert_eq!((state.selection().from(), state.selection().to()), (2, 4));
     }
 }
+
+/// `content` with 2 to 5 selected on Linux, with a `limit` of characters if
+/// any, and "n" composed over that.
+fn composed_over(content: serde_json::Value, limit: Option<usize>) -> (Headless, EditorSession) {
+    use nsh_base::rich_editor::extensions::character_count::{
+        CharacterCountOptions, character_count,
+    };
+    let schema = starter::schema();
+    let mut options = CharacterCountOptions::default();
+    options.limit = limit;
+    let mut plugins = starter::plugins(&schema);
+    plugins.push(character_count(options));
+    let doc = schema.node_from_json(&content).unwrap();
+    let state = EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins));
+    let editor = EditorSession::new(state.unwrap(), NodeViews::new());
+    let made = editor.clone();
+    let mut app = start_session(move || made.clone(), Os::Linux, false, Idiom::Desktop);
+    app.type_text("id:editor", "").unwrap();
+    let mut tr = editor.state().tr();
+    tr.set_selection(TextSelection::create(tr.doc(), 2, Some(5)));
+    editor.dispatch(tr).unwrap();
+    app.settle();
+    compose(&mut app, true, "n");
+    (app, editor)
+}
+
+/// The app filled the room the selected text had, or made its block one that
+/// cannot hold it: a cancel takes the composed text out all the same.
+#[test]
+fn a_cancel_without_room_for_the_selected_text_takes_the_composed_text_out() {
+    let (mut app, editor) = composed_over(paragraphs(&["abcde", "x"]), Some(6));
+    let mut tr = editor.state().tr();
+    let end = tr.doc().content().size() - 1;
+    tr.insert_text("yy", Some(end), None);
+    editor.dispatch(tr).unwrap();
+    app.settle();
+    reads(&mut app, &editor, "ane|xyy");
+    compose(&mut app, false, "");
+    reads(&mut app, &editor, "ae|xyy");
+
+    let text = |text: &str| serde_json::json!({ "type": "text", "text": text });
+    let line = [
+        text("ab"),
+        serde_json::json!({ "type": "hardBreak" }),
+        text("cd"),
+    ];
+    let content = serde_json::json!({
+        "type": "doc",
+        "content": [{ "type": "paragraph", "content": line }],
+    });
+    let (mut app, editor) = composed_over(content, None);
+    let state = editor.state();
+    let code = state.schema().node_type("codeBlock").unwrap().clone();
+    let mut tr = state.tr();
+    tr.set_block_type(1, 1, &code, None).unwrap();
+    editor.dispatch(tr).unwrap();
+    app.settle();
+    reads(&mut app, &editor, "and");
+    compose(&mut app, false, "");
+    reads(&mut app, &editor, "ad");
+}

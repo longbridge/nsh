@@ -64,7 +64,7 @@ use crate::{
             TextSelection, Transaction, TransactionOrigin,
         },
         tables::{CellSelection, cell_around, is_table, table_role},
-        transform::{Mapping, drop_point},
+        transform::{Mapping, Transform, drop_point},
     },
     sink_text::{
         COMPOSITION_END_WAIT, HeldPress, SinkEdit, backspace_len, common_prefix, deleted_text,
@@ -2256,18 +2256,18 @@ impl Rv {
         let restores = self.sink.borrow().restores(&before, &after, &edit.inserted);
         let restored = restores.is_some();
         let over = replaced(&state, &before, &after);
-        let tr = id
+        let mut composed = id
             .filter(|_| changes && !edit.inserted.contains('\n') && self.editable())
-            .and_then(|composition| {
-                let edit = ComposedEdit {
-                    before,
-                    after,
-                    text: edit.inserted.clone(),
-                    composition,
-                    restores,
-                };
-                composed_transaction(&state, &edit)
+            .map(|composition| ComposedEdit {
+                before,
+                after,
+                text: edit.inserted.clone(),
+                composition,
+                restores,
             });
+        let tr = composed
+            .as_ref()
+            .and_then(|edit| composed_transaction(&state, edit));
         {
             let mut sink = self.sink.borrow_mut();
             let Some(composition) = &mut sink.composition else {
@@ -2277,10 +2277,20 @@ impl Rv {
         }
         if let Some(tr) = tr {
             self.note_typed_later(&tr);
-            let place = (tr.doc().clone(), tr.selection().head());
+            let mut place = (tr.doc().clone(), tr.selection().head());
+            let mut through = self.dispatch_let_through(self.keep_selection_in_view(tr));
+            // No room for what it replaced: its own text goes all the same.
+            if through == Some(false)
+                && let Some(edit) = &mut composed
+                && edit.restores.take().is_some()
+                && let Some(tr) = composed_transaction(&state, edit)
+            {
+                place = (tr.doc().clone(), tr.selection().head());
+                through = self.dispatch_let_through(self.keep_selection_in_view(tr));
+            }
             // Refused (a character limit), the sink stays what the document
             // has of it, and the next text brings the whole.
-            if self.dispatch_let_through(self.keep_selection_in_view(tr)) == Some(true) {
+            if through == Some(true) {
                 // With what plugins appended. Else the app commits it later,
                 // or a listener changed the document since.
                 let place = match &*self.own_state.borrow() {
@@ -7285,6 +7295,13 @@ fn restore(tr: &mut Transaction, from: usize, to: usize, was: &EditorState) -> O
         .doc()
         .slice(selection.from(), selection.to(), false)
         .ok()?;
+    // The block can be of another type by now, which has no place for it.
+    let mut fits = Transform::new(tr.doc().clone());
+    fits.replace(from, to, slice.clone()).ok()?;
+    let end = from + (selection.to() - selection.from());
+    if fits.doc().slice(from, end, false).ok()? != slice {
+        return None;
+    }
     tr.replace(from, to, slice).ok()?;
     let at = |pos: usize| from + (pos - selection.from());
     let selection = match node {
