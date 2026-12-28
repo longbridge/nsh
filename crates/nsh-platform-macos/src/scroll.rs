@@ -78,7 +78,6 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint};
 use objc2_quartz_core::{CAGradientLayer, CALayer, CATransform3D};
-
 use rustc_hash::FxHashSet;
 
 use crate::{

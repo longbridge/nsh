@@ -527,11 +527,7 @@ define_class!(
             task: &NSURLSessionDataTask,
             data: &NSData,
         ) {
-            report(
-                self.ivars().session,
-                task,
-                FetchEvent::Data(http_store::to_vec(data)),
-            );
+            report(self.ivars().session, task, FetchEvent::Data(http_store::to_vec(data)));
         }
     }
 );
