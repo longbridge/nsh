@@ -126,6 +126,7 @@ impl Mounter {
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.flush_unparents();
+        crate::transition::end_batch(surface, |p| self.views.get(p.id()).as_ref() == Some(p));
         if !self.dirty_sticky.is_empty() {
             for id in self.dirty_sticky.drain() {
                 if let Some(view) = self.views.get(id) {

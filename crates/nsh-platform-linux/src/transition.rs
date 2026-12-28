@@ -29,7 +29,10 @@
 //! [`ViewState::live`]: crate::view::ViewState::live
 //! [`ViewState::anim`]: crate::view::ViewState::anim
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use gtk4::{graphene, gsk, prelude::*};
 pub(crate) use nsh_core::transition::Live;
@@ -123,7 +126,7 @@ fn back(surface: &Rc<Surface>, view: &NshView) {
     view.set_can_target(true);
     animate(surface, view, Live::revive);
     if animated_out {
-        ended(surface, view);
+        surface.removals.take_out_later(surface.removals.stop(view));
     }
     view.moved();
 }
@@ -184,7 +187,7 @@ pub(crate) fn removing(
 /// keep the display frames going for the deleted view.
 pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
     if surface.removals.any() && dying(view) {
-        ended(surface, view);
+        surface.removals.take_out_later(surface.removals.stop(view));
     }
     view.state_mut().live = None;
 }
@@ -315,44 +318,112 @@ fn dying(view: &NshView) -> bool {
 /// The removals that animate, and what is in the tree only until one ends.
 #[derive(Default)]
 pub(crate) struct Removals {
-    /// The views whose removal animates. Held until it ends: a frame
-    /// callback does not keep its view.
-    running: RefCell<FxHashSet<NshView>>,
+    /// How many views' removals animate.
+    /// One more while a batch has [`Self::gone`].
+    running: Cell<usize>,
+    /// Those views. Held until it ends: a frame callback does not keep its
+    /// view.
+    held: RefCell<FxHashSet<NshView>>,
     /// What the app took out of a view that animates out, or deleted in it,
     /// and that still shows there, by that view ([`key`]). The app may put
     /// the view back, or one around it: these are not in it then.
-    left: RefCell<FxHashMap<usize, Vec<NshView>>>,
+    left: RefCell<FxHashMap<usize, Noted>>,
+    /// Of these, the ones the batch being applied brings back or moves with
+    /// the view around them. They are taken out at its end: the batch often
+    /// puts them back too.
+    gone: RefCell<Noted>,
+    /// Whether [`Self::running`] counts [`Self::gone`].
+    batch: Cell<bool>,
+}
+
+/// Views in the order they were noted, each found at once.
+#[derive(Default)]
+struct Noted {
+    /// `None` where one was removed.
+    views: Vec<Option<NshView>>,
+    /// Where each is, by its [`key`].
+    at: FxHashMap<usize, usize>,
+}
+
+impl Noted {
+    fn is_empty(&self) -> bool {
+        self.at.is_empty()
+    }
+
+    fn add(&mut self, view: NshView) {
+        let next = self.views.len();
+        if *self.at.entry(key(&view)).or_insert(next) == next {
+            self.views.push(Some(view));
+        }
+    }
+
+    /// True if it was there.
+    fn remove(&mut self, view: &NshView) -> bool {
+        let at = self.at.remove(&key(view));
+        at.is_some_and(|at| self.views[at].take().is_some())
+    }
+
+    fn append(&mut self, other: Noted) {
+        if self.is_empty() {
+            *self = other;
+        } else {
+            other.into_views().for_each(|v| self.add(v));
+        }
+    }
+
+    /// Moves those in `view` to `to`. It looks at what is in `view`, not at
+    /// all that is noted: many views may move one after another.
+    fn move_within(&mut self, view: &NshView, to: &mut Noted) {
+        for child in view.child_views() {
+            if self.is_empty() {
+                return;
+            }
+            if self.remove(&child) {
+                to.add(child.clone());
+            }
+            self.move_within(&child, to);
+        }
+    }
+
+    fn into_views(self) -> impl Iterator<Item = NshView> {
+        self.views.into_iter().flatten()
+    }
 }
 
 impl Removals {
     /// Whether the removal of a view animates.
     #[inline]
     pub(crate) fn any(&self) -> bool {
-        !self.running.borrow().is_empty()
+        self.running.get() != 0
     }
 
     /// The surface's views and frame callbacks are gone.
     pub(crate) fn clear(&self) {
-        self.running.take();
+        self.running.set(0);
+        self.held.take();
         self.left.take();
+        self.gone.take();
+        self.batch.set(false);
     }
 
     fn started(&self, view: &NshView) {
-        self.running.borrow_mut().insert(view.clone());
+        self.running.set(self.running.get() + 1);
+        self.held.borrow_mut().insert(view.clone());
     }
 
     /// `view` stays in `root`, which animates out, until that ends.
     fn leave(&self, root: &NshView, view: &NshView) {
         let mut left = self.left.borrow_mut();
-        left.entry(key(root)).or_default().push(view.clone());
+        left.entry(key(root)).or_default().add(view.clone());
     }
 
     /// The removal of `view` animates no more: what stayed in it.
-    fn stop(&self, view: &NshView) -> Vec<NshView> {
-        self.running.borrow_mut().remove(view);
+    fn stop(&self, view: &NshView) -> Noted {
+        self.running.set(self.running.get().saturating_sub(1));
+        self.held.borrow_mut().remove(view);
         let mut left = self.left.borrow_mut();
         if left.is_empty() {
-            return Vec::new();
+            return Noted::default();
         }
         left.remove(&key(view)).unwrap_or_default()
     }
@@ -360,10 +431,22 @@ impl Removals {
     /// `view` leaves with `root` instead of by its own animation, and so does
     /// what stayed in it.
     fn hand_over(&self, view: &NshView, root: &NshView) {
-        let mut views = self.stop(view);
-        views.push(view.clone());
+        let noted = self.stop(view);
         let mut left = self.left.borrow_mut();
-        left.entry(key(root)).or_default().append(&mut views);
+        let all = left.entry(key(root)).or_default();
+        all.append(noted);
+        all.add(view.clone());
+    }
+
+    /// `noted` are taken out at the end of the batch.
+    fn take_out_later(&self, noted: Noted) {
+        if noted.is_empty() {
+            return;
+        }
+        self.gone.borrow_mut().append(noted);
+        if !self.batch.replace(true) {
+            self.running.set(self.running.get() + 1);
+        }
     }
 }
 
@@ -372,65 +455,72 @@ fn key(view: &NshView) -> usize {
     view.as_ptr() as usize
 }
 
-/// The removal of `view` animates no more, as it ended or the view is back:
-/// what the app took out of it since is not in it.
+/// The removal of `view` ended: what the app took out of it since goes too,
+/// as the app may still have it.
 fn ended(surface: &Rc<Surface>, view: &NshView) {
-    take_out(surface, surface.removals.stop(view));
+    let noted = surface.removals.stop(view);
+    if !noted.is_empty() {
+        take_out(surface, noted, |view| {
+            // Borrowed only while a batch is applied, which never ticks.
+            (surface.mounter.try_borrow()).map_or(true, |m| m.views.get(&view.id()) == Some(view))
+        });
+    }
 }
 
 /// `view` is about to go into `parent`, or out of the tree at once. Out of a
 /// view that animates out, it goes without what stayed in it there.
 #[inline]
-pub(crate) fn moving(surface: &Rc<Surface>, view: &NshView, parent: Option<&NshView>) {
+pub(crate) fn moving(surface: &Surface, view: &NshView, parent: Option<&NshView>) {
     if surface.removals.any() {
-        move_out(surface, view, parent);
+        move_out(&surface.removals, view, parent);
     }
 }
 
 #[inline(never)]
-fn move_out(surface: &Rc<Surface>, view: &NshView, parent: Option<&NshView>) {
+fn move_out(removals: &Removals, view: &NshView, parent: Option<&NshView>) {
+    // The app has it in the tree again.
+    removals.gone.borrow_mut().remove(view);
     let Some(root) = dying_ancestor(view) else {
         return;
     };
-    let stays = parent.is_some_and(|p| within(p, &root));
-    let mut views = Vec::new();
+    let mut gone = Noted::default();
     {
-        let mut left = surface.removals.left.borrow_mut();
+        let mut left = removals.left.borrow_mut();
         let Some(all) = left.get_mut(&key(&root)) else {
             return;
         };
-        all.retain(|v| {
-            // The app has it in the tree again.
-            if v == view {
-                return false;
-            }
-            let goes = !stays && within(v, view);
-            if goes {
-                views.push(v.clone());
-            }
-            !goes
-        });
+        all.remove(view);
+        if !all.is_empty() && !parent.is_some_and(|p| within(p, &root)) {
+            all.move_within(view, &mut gone);
+        }
         if all.is_empty() {
             left.remove(&key(&root));
         }
     }
-    take_out(surface, views);
+    removals.take_out_later(gone);
+}
+
+/// The batch is applied: what is not in the views it brought back or moved
+/// is taken out of them. `mounted`: whether the app still has a view.
+#[inline]
+pub(crate) fn end_batch(surface: &Rc<Surface>, mounted: impl Fn(&NshView) -> bool) {
+    if surface.removals.batch.replace(false) {
+        let removals = &surface.removals;
+        removals
+            .running
+            .set(removals.running.get().saturating_sub(1));
+        take_out(surface, removals.gone.take(), mounted);
+    }
 }
 
 /// Takes `views` out of the views they stayed in. Those in a view the app
 /// deleted too go with that one.
-fn take_out(surface: &Rc<Surface>, views: Vec<NshView>) {
-    for view in views {
-        if view.parent_view().is_some_and(|p| mounted(surface, &p)) {
+fn take_out(surface: &Rc<Surface>, noted: Noted, mounted: impl Fn(&NshView) -> bool) {
+    for view in noted.into_views() {
+        if view.parent_view().is_some_and(|p| mounted(&p)) {
             crate::mount::detach(surface, &view);
         }
     }
-}
-
-/// Whether the app still has `view`. While a batch is applied, which holds
-/// the mounter, every view counts as one it has.
-fn mounted(surface: &Surface, view: &NshView) -> bool {
-    (surface.mounter.try_borrow()).map_or(true, |m| m.views.get(&view.id()) == Some(view))
 }
 
 /// Whether `view` is `outer` or in it.

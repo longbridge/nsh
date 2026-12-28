@@ -251,6 +251,7 @@ impl Mounter {
         self.in_batch = false;
         let content_changed = std::mem::replace(&mut self.content_changed, false);
         self.flush_unparents();
+        crate::transition::end_batch(surface, |p| self.views.get(p.id()).as_ref() == Some(p));
         self.report_moved_blurs(surface);
         self.unfocused.clear();
         if !self.dirty_sticky.is_empty() {

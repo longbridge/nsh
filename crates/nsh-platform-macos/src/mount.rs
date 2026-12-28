@@ -593,6 +593,7 @@ impl Mounter {
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
+        crate::transition::end_batch(surface, |p| self.views.get(&p.id()) == Some(p));
         self.report_moved_blurs(surface);
         self.unfocused.get_mut().clear();
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
