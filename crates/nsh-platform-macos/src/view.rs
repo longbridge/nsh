@@ -667,7 +667,7 @@ pub(crate) struct Ivars {
     parent: RefCell<Option<objc2::rc::Weak<ViewObj>>>,
     /// The parent's [`NodeId`], mirrored from [`Ivars::parent`] so visibility
     /// passes walk the tree without weak-reference loads or Objective-C calls.
-    parent_id: Cell<Option<NodeId>>,
+    parent_id: Cell<ParentId>,
     /// The last `setHidden` value written to this `NSView`
     /// ([`NshView::sync_hidden`]).
     ns_hidden: Cell<bool>,
@@ -714,7 +714,31 @@ pub(crate) struct Ivars {
 // `<= 1,008 B` tiny-zone size class instead of spilling to 1,536 / 2,048 B.
 const _: () = assert!(std::mem::size_of::<Ivars>() <= 448);
 
+/// The node of the view a view is in, or of the last one it was in.
+#[derive(Clone, Copy)]
+struct ParentId {
+    last: NodeId,
+    inside: bool,
+}
+
+impl ParentId {
+    /// Of a view that has been in none.
+    const NONE: ParentId = ParentId {
+        last: NodeId::MAX,
+        inside: false,
+    };
+}
+
 impl Ivars {
+    /// The view is taken out of its parent.
+    fn left_parent(&self) {
+        let last = self.parent_id.get().last;
+        self.parent_id.set(ParentId {
+            last,
+            inside: false,
+        });
+    }
+
     /// Those of a new view of node `id` (`lazy`: with no backing layer yet).
     fn new(id: NodeId, kind: ViewKind, lazy: bool) -> Self {
         Ivars {
@@ -734,7 +758,7 @@ impl Ivars {
             scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
             sharpened: Cell::new(0.0),
             parent: RefCell::new(None),
-            parent_id: Cell::new(None),
+            parent_id: Cell::new(ParentId::NONE),
             ns_hidden: Cell::new(false),
             #[cfg(test)]
             test_top_shown: Cell::new(None),
@@ -5143,6 +5167,25 @@ impl NshView {
         }
     }
 
+    /// It goes into `parent`.
+    fn enter(&self, parent: &NshView) {
+        let ivars = self.ivars();
+        *ivars.parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
+        let id = parent.id();
+        let was = ivars.parent_id.replace(ParentId {
+            last: id,
+            inside: true,
+        });
+        if was.last != id && was.last != NodeId::MAX {
+            crate::access::moved();
+        }
+    }
+
+    /// Whether it is the root view of a surface or of a window.
+    pub(crate) fn is_root(&self) -> bool {
+        self.ivars().root.borrow().is_some()
+    }
+
     /// The view's parent view, if it is attached to one.
     pub(crate) fn parent_view(&self) -> Option<NshView> {
         self.ivars()
@@ -5204,12 +5247,13 @@ impl NshView {
 
     /// The view's parent [`NodeId`], if it is attached to one.
     pub(crate) fn parent_id(&self) -> Option<NodeId> {
-        self.ivars().parent_id.get()
+        let parent = self.ivars().parent_id.get();
+        parent.inside.then_some(parent.last)
     }
 
     /// Whether it is in a parent view.
     pub(crate) fn has_parent(&self) -> bool {
-        self.ivars().parent_id.get().is_some() || superview(self.ns()).is_some()
+        self.parent_id().is_some() || superview(self.ns()).is_some()
     }
 
     /// Its child views, bottom to top: its leaves, when it has them.
@@ -5351,8 +5395,7 @@ impl NshView {
                 self.kind(),
                 ViewKind::Native | ViewKind::WebView | ViewKind::Video
             ));
-        *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
-        self.ivars().parent_id.set(Some(parent.id()));
+        self.enter(parent);
         let container = parent.container();
         match Self::stacked_under(parent, &container, before) {
             Some(above) => container.addSubview_positioned_relativeTo(
@@ -5477,8 +5520,7 @@ impl NshView {
             self.ivars().listed_in.set(this);
             *self.ivars().listed_by.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
         }
-        *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
-        self.ivars().parent_id.set(Some(parent.id()));
+        self.enter(parent);
         self.ivars()
             .leaf_of
             .set(Retained::as_ptr(&parent.0) as usize);
@@ -6017,7 +6059,7 @@ impl NshView {
         for leaf in leaves {
             let leaf = NshView(leaf);
             leaf.ivars().parent.borrow_mut().take();
-            leaf.ivars().parent_id.set(None);
+            leaf.ivars().left_parent();
             leaf.ivars().leaf_of.set(0);
             leaf.ivars().listed_in.set(0);
             leaf.ivars().listed_by.borrow_mut().take();
@@ -6104,7 +6146,7 @@ impl NshView {
             old_parent.adjust_waiting(self.ivars().waiting.get(), false);
         }
         self.ivars().parent.borrow_mut().take();
-        self.ivars().parent_id.set(None);
+        self.ivars().left_parent();
         true
     }
 
@@ -6117,7 +6159,7 @@ impl NshView {
         if self.ivars().leaf_of.replace(0) != 0 {
             crate::surface::quiet(|| crate::text::clear_selection_layer(self));
             let parent = self.ivars().parent.borrow_mut().take();
-            self.ivars().parent_id.set(None);
+            self.ivars().left_parent();
             if let Some(parent) = parent.and_then(|p| p.load()).map(NshView) {
                 // Left in its list until the list is next read or the
                 // batch ends ([`NshView::compact_leaves`]).
@@ -6146,7 +6188,7 @@ impl NshView {
             crate::text_input::left(self);
         }
         self.ivars().parent.borrow_mut().take();
-        self.ivars().parent_id.set(None);
+        self.ivars().left_parent();
         self.ns().removeFromSuperview();
     }
 
@@ -6469,7 +6511,7 @@ impl NshView {
         let rect = if self.ivars().layer_shifted.get() {
             // Shown where its layer is (`shift_layer`).
             self.placed_rect()
-        } else if self.ivars().parent_id.get().is_some() {
+        } else if self.parent_id().is_some() {
             self.ivars().ns_frame.get()
         } else {
             self.ns().frame()

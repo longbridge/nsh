@@ -271,6 +271,10 @@ pub(crate) struct Applied {
     ax: AxState,
     /// `spec` is not on the view's attributes yet ([`settle`]).
     pending: bool,
+    /// It has been counted in [`REGIONS`] as a live region.
+    region: bool,
+    /// The [`REGIONS`] in which no live region was found around it.
+    outside: u32,
     /// Stable, non-view columns, created only when an AX client asks.
     columns: Vec<Retained<table::Column>>,
     /// Inline text elements, created only when an AX client asks.
@@ -765,9 +769,12 @@ thread_local! {
     /// Whether any view has been an alert: until one is, a changed text
     /// does not look for one around it.
     static ANY_ALERT: Cell<bool> = const { Cell::new(false) };
-    /// Whether any view has been a live region: until one is, a changed
-    /// text does not look for one around it.
-    static ANY_LIVE: Cell<bool> = const { Cell::new(false) };
+    /// 0 until any view has been a live region, so that a changed text does
+    /// not look for one around it; then another number each time a view that
+    /// was in none could be in one: a view becomes one, or a view that was
+    /// in the tree goes into another parent ([`moved`]). Looking loads a weak
+    /// reference for each view around a text, so each does it once in between.
+    static REGIONS: Cell<u32> = const { Cell::new(0) };
     /// Whether an accessibility client has asked a view anything ([`settle`]).
     static ASKED: Cell<bool> = const { Cell::new(false) };
 }
@@ -1317,9 +1324,14 @@ fn update(view: &NshView) {
         let mut s = view.state_mut();
         let s = &mut *s;
         let a = &s.props().accessibility;
-        if a.live_region != LiveRegion::None {
-            ANY_LIVE.set(true);
+        let region = a.live_region != LiveRegion::None;
+        if region != s.access().is_some_and(|a| a.region) {
+            s.access_mut().region = region;
+            if region {
+                REGIONS.set(REGIONS.get().wrapping_add(1).max(1));
+            }
         }
+        let a = &s.props().accessibility;
         let pressable = is_pressable(s.events);
         // Hidden runs are not read.
         let text = s.text.as_ref().map(|t| spoken(&t.text));
@@ -1352,7 +1364,7 @@ fn update(view: &NshView) {
         // Its name, not its label: a heading's level moves its text between
         // the two attributes, with nothing new to read.
         let renamed = !own_text
-            && (ANY_LIVE.get() || ANY_ALERT.get())
+            && (REGIONS.get() != 0 || ANY_ALERT.get())
             && old.is_some_and(|old| old.name() != spec.name());
         // One element is read in place of what is in it, as a text is, in a
         // region around it too. Not one without a name so far: it mounts,
@@ -2019,7 +2031,8 @@ fn priority(live: LiveRegion) -> NSAccessibilityPriorityLevel {
 /// with a label of its own, which is what is read of it, or in a view whose
 /// new label was announced in this batch.
 fn live_around(view: &NshView) -> Option<LiveRegion> {
-    if !ANY_LIVE.get() {
+    let regions = REGIONS.get();
+    if regions == 0 || view.state().access().is_some_and(|a| a.outside == regions) {
         return None;
     }
     let mut at = Some(view.clone());
@@ -2045,8 +2058,19 @@ fn live_around(view: &NshView) -> Option<LiveRegion> {
         }
         around = true;
         at = v.parent_view();
+        // Not of a tree still to go in: that is no move.
+        if at.is_none() && v.is_root() {
+            view.state_mut().access_mut().outside = regions;
+        }
     }
     None
+}
+
+/// A view that was in the tree goes into another parent, with what is in it.
+pub(crate) fn moved() {
+    if REGIONS.get() != 0 {
+        REGIONS.set(REGIONS.get().wrapping_add(1).max(1));
+    }
 }
 
 #[cfg(test)]
@@ -2597,6 +2621,54 @@ mod tests {
         assert!(take_said().is_empty());
         label(&button, &Some("Retrying".into()));
         assert_eq!(take_said(), ["Retrying"]);
+    }
+
+    /// A text remembers that no live region is around it, until one could be.
+    #[test]
+    fn a_text_finds_a_live_region_it_moves_into_or_that_appears_around_it() {
+        // SAFETY: detached views, on this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (region, _text) = text_in_live_region();
+        let root = NshView::mounted(mtm, 10, ViewKind::View);
+        root.set_surface(std::rc::Weak::new());
+        let group = NshView::mounted(mtm, 11, ViewKind::View);
+        let text = NshView::mounted(mtm, 12, ViewKind::Text);
+        text.insert_before(&group, None);
+        region.insert_before(&root, None);
+        let outside = |text: &NshView| text.state().access().map(|a| a.outside);
+
+        // Not in the tree yet: it goes in without having moved.
+        show_text(&text, "1");
+        show_text(&text, "2");
+        assert_eq!(outside(&text), Some(0));
+        group.insert_before(&root, None);
+        show_text(&text, "3");
+        assert!(take_said().is_empty());
+        assert_eq!(outside(&text), Some(REGIONS.get()));
+
+        // Within its parent, as rows are sorted: nothing new around it.
+        group.unparent();
+        group.insert_before(&root, None);
+        assert_eq!(outside(&text), Some(REGIONS.get()));
+
+        group.unparent();
+        group.insert_before(&region, None);
+        show_text(&text, "4");
+        assert_eq!(take_said(), ["4"]);
+
+        group.unparent();
+        group.insert_before(&root, None);
+        show_text(&text, "5");
+        assert!(take_said().is_empty());
+        set_accessibility(&group, |a| a.live_region = LiveRegion::Polite);
+        show_text(&text, "6");
+        assert_eq!(take_said(), ["6"]);
+        set_accessibility(&group, |a| a.live_region = LiveRegion::None);
+        show_text(&text, "7");
+        assert!(take_said().is_empty());
+        set_accessibility(&group, |a| a.live_region = LiveRegion::Polite);
+        show_text(&text, "8");
+        assert_eq!(take_said(), ["8"]);
     }
 
     #[test]

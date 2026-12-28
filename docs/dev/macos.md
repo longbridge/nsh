@@ -159,8 +159,9 @@ Not announced: what was not there before (a mounting view gets its listeners bef
 without a name), what is hidden, and a text in a view that is one element with a label of its own or whose new label was
 announced in the same batch. What changes in an alert is left to the alert, which is read whole once the batch is in.
 
-Every text update of an app passes here. `ANY_LIVE` keeps the walk to the views around a text away until some view has
-been a live region.
+Every text update of an app passes here, and walking up from a text loads a weak reference for each view around it. A
+text that is in no live region remembers so (`Applied::outside`) until one could be around it: `REGIONS` changes when a
+view becomes a live region and when a view goes into another parent than its last one (`NshView::enter`).
 
 ## Table accessibility
 
