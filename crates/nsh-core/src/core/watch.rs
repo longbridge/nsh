@@ -306,6 +306,7 @@ impl<M: TextEngine> Core<M> {
     /// Notes that a node came into `parent` from another parent or from none:
     /// what an order watch knows to be out of the tree may be back, or a
     /// group may have moved out with it.
+    #[inline]
     pub(super) fn note_arrival(&mut self, parent: Key, child: Key) {
         let node = &self.nodes[child as usize];
         if node.positional.has(Positional::PLACEMENT) {
@@ -471,7 +472,7 @@ impl<M: TextEngine> Core<M> {
             let in_tree = self.in_tree(root);
             marked.push(root);
             while let Some(key) = marked.pop() {
-                if !seen.insert(key) {
+                if roots.len() > 1 && !seen.insert(key) {
                     continue;
                 }
                 let node = &self.nodes[key as usize];
@@ -543,7 +544,8 @@ impl<M: TextEngine> Core<M> {
     /// `None` when it is not in the root's tree.
     fn tree_path(&self, id: NodeId) -> Option<Vec<u32>> {
         let mut key: Key = self.key(id).ok()?;
-        let mut path = Vec::new();
+        // Room for most trees: growing it costs more than the walk.
+        let mut path = Vec::with_capacity(16);
         while key != self.root {
             let parent = self.nodes[key as usize].parent;
             if parent == NO_KEY {

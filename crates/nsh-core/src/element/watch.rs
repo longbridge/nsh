@@ -39,7 +39,7 @@
 //! Such a watch costs a walk up its element's ancestors at the end of each
 //! commit round.
 
-use std::{cell::Cell, collections::BTreeSet, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
 use crate::{
     Measurement, NodeId,
@@ -146,9 +146,10 @@ pub(crate) struct Watches {
     pub(crate) orders: Vec<Order>,
     /// How many of `orders` follow their elements' placement.
     pub(crate) placements: usize,
-    /// The containers of those, each with the watch's id: a commit that
-    /// moves one finds its watches without asking the others.
-    containers: BTreeSet<(NodeId, u32)>,
+    /// The containers of those, each with the watch's id, in order: a
+    /// commit that moves one finds its watches without asking the others.
+    /// Rows come with growing ids, so most go last.
+    containers: Vec<(NodeId, u32)>,
     /// How many of them have an element away and no container: it may
     /// return even on a first insertion.
     pub(crate) uncontained: usize,
@@ -222,14 +223,25 @@ impl Watches {
         if order.placement {
             self.placements -= 1;
             if let Some(container) = order.container {
-                self.containers.remove(&(container, id));
+                self.remove_container(container, id);
             }
         }
         Some(order)
     }
 
     fn order_at(&self, id: u32) -> Option<usize> {
+        // The one just added is asked for first.
+        let last = self.orders.len().checked_sub(1)?;
+        if self.orders[last].id == id {
+            return Some(last);
+        }
         self.orders.binary_search_by_key(&id, |o| o.id).ok()
+    }
+
+    fn remove_container(&mut self, container: NodeId, id: u32) {
+        if let Ok(at) = self.containers.binary_search(&(container, id)) {
+            self.containers.remove(at);
+        }
     }
 
     /// Records where the core found the elements of order watch `id`, if it
@@ -245,10 +257,12 @@ impl Watches {
         self.uncontained += usize::from(order.uncontained());
         if order.placement && before != container {
             if let Some(before) = before {
-                self.containers.remove(&(before, id));
+                self.remove_container(before, id);
             }
-            if let Some(container) = container {
-                self.containers.insert((container, id));
+            if let Some(container) = container
+                && let Err(at) = self.containers.binary_search(&(container, id))
+            {
+                self.containers.insert(at, (container, id));
             }
         }
     }
@@ -263,7 +277,9 @@ impl Watches {
     /// saw it elsewhere when it is `in_tree` or not, all when it is gone
     /// (`None`), as their elements are on their own then.
     pub(crate) fn dirty_contained(&self, node: NodeId, in_tree: Option<bool>) {
-        for &(_, id) in self.containers.range((node, 0)..=(node, u32::MAX)) {
+        let first = self.containers.partition_point(|&(at, _)| at < node);
+        let contained = self.containers[first..].iter();
+        for &(_, id) in contained.take_while(|&&(at, _)| at == node) {
             if let Some(i) = self.order_at(id)
                 && in_tree.is_none_or(|in_tree| in_tree == self.orders[i].away)
             {
