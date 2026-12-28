@@ -203,6 +203,7 @@ fn ZoomedEditor() -> impl IntoElement {
     let selected = signal(String::new());
     let menu = signal(String::new());
     let shown = signal(true);
+    let numbered = signal(true);
     let source = (0..60)
         .map(|i| format!("line {i}"))
         .collect::<Vec<_>>()
@@ -224,6 +225,7 @@ fn ZoomedEditor() -> impl IntoElement {
                                 .component_ref(&ed)
                                 .default_value(source.clone())
                                 .read_only(true)
+                                .line_numbers(move || numbered.get())
                                 .on_hover(move |e: &EditorHoverEvent| {
                                     let b = e.page_bounds;
                                     hovered.set(format!(
@@ -303,6 +305,13 @@ fn ZoomedEditor() -> impl IntoElement {
                 .w(px(20.0))
                 .h(px(20.0))
                 .on_press(move || shown.update(|shown| *shown = !*shown)),
+        )
+        .child(
+            view()
+                .test_id("number")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || numbered.update(|numbered| *numbered = !*numbered)),
         )
         .child(text(move || said.get()))
         .child(text(move || hovered.get()))
@@ -585,6 +594,8 @@ pub(crate) struct LateTurns {
     zooms: Vec<f32>,
     /// Whether a commit follows each before the tasks run.
     committed: bool,
+    /// A button to press again, after so many turns.
+    again: Option<(usize, NodeId)>,
 }
 
 impl LateTurns {
@@ -603,6 +614,7 @@ impl LateTurns {
             said: None,
             zooms: Vec::new(),
             committed: false,
+            again: None,
         };
         turns.settle();
         turns
@@ -628,9 +640,21 @@ impl LateTurns {
         self.press(button, &zooms);
     }
 
+    /// Presses the button numbered `button`, and again `turns` turns later,
+    /// with a commit before the tasks run.
+    fn press_twice(&mut self, button: usize, turns: usize) {
+        self.again = Some((turns, self.button(button)));
+        self.press(button, &[]);
+        assert!(self.again.is_none(), "pressed again");
+    }
+
+    fn button(&self, button: usize) -> NodeId {
+        *self.buttons.iter().nth(button).expect("the button")
+    }
+
     fn press(&mut self, button: usize, zooms: &[f32]) {
         self.zooms = zooms.iter().rev().copied().collect();
-        let id = *self.buttons.iter().nth(button).expect("the button");
+        let id = self.button(button);
         self.core
             .component_event(id, EventKind::Press, &EventPayload::None);
         self.settle();
@@ -661,8 +685,20 @@ impl LateTurns {
                     self.commit();
                 }
             }
+            let waits = self.again.is_some();
+            match self.again.take() {
+                Some((0, id)) => {
+                    self.core
+                        .component_event(id, EventKind::Press, &EventPayload::None);
+                    // Its layout is told before the tasks run.
+                    self.commit();
+                    self.deliver();
+                }
+                Some((turns, id)) => self.again = Some((turns - 1, id)),
+                None => {}
+            }
             self.core.run_component_tasks();
-            let mut busy = self.deliver() || zoom.is_some();
+            let mut busy = self.deliver() || zoom.is_some() || waits;
             busy |= self.commit();
             quiet = if busy { 0 } else { quiet + 1 };
             if quiet == 2 {
@@ -738,5 +774,23 @@ fn an_editor_zoomed_while_it_is_measured_has_its_boxes_where_its_text_shows() {
                 &format!("at {scale}, {turns} turns after, committed {committed}"),
             );
         }
+    }
+}
+
+#[test]
+fn an_editor_laid_out_again_while_it_is_measured_is_measured_again() {
+    const READ: usize = 1;
+    const NUMBER: usize = 3;
+    let mut app = LateTurns::start(&nsh_core::element::Root::of::<ZoomedEditor>());
+    let numbered: [f32; 9] = app.read(READ);
+    app.press(NUMBER, &[]);
+    let bare: [f32; 9] = app.read(READ);
+    assert!(bare[0] < numbered[0], "no numbers before the text");
+    app.press(NUMBER, &[]);
+    // The numbers go and come back, however many turns later.
+    for turns in 0..8 {
+        app.press_twice(NUMBER, turns);
+        let now: [f32; 9] = app.read(READ);
+        assert_near(&now, &numbered, &format!("{turns} turns after"));
     }
 }

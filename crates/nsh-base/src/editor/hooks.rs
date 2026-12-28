@@ -170,6 +170,8 @@ struct Shown {
     /// The zoom: the root view's coordinates are this many times the
     /// editor's own.
     scale: Cell<f32>,
+    /// A measurement of `place` is asked for and has not begun.
+    asked: Cell<bool>,
 }
 
 impl Default for Shown {
@@ -177,6 +179,7 @@ impl Default for Shown {
         Self {
             page: Cell::new(None),
             scale: Cell::new(1.0),
+            asked: Cell::new(false),
         }
     }
 }
@@ -432,10 +435,16 @@ impl Ed {
         }
     }
 
-    /// Measures where the editor and its rows are (after a layout).
+    /// Measures where the editor and its rows are (after a layout). The
+    /// boxes of one layout each ask: until the measurement begins, they ask
+    /// for the same one.
     pub(crate) fn measure_place(&self) {
+        if self.hooks.shown.asked.replace(true) {
+            return;
+        }
         let ed = self.clone();
         self.spawn(async move {
+            ed.hooks.shown.asked.set(false);
             let wrap = ed.props.soft_wrap.get_untracked();
             // Page positions are zoomed with the editor; the rest here is not.
             let (outer, rows, vertical, viewport_x, scale) = loop {
