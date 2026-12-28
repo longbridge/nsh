@@ -1082,6 +1082,7 @@ fn page() -> Environment {
 
 /// What the page knows about the user and the device, as JSON: `idiom`
 /// (`"phone"`, `"pad"`, `"desktop"`), `locale` (a BCP 47 tag), `rtl`,
+/// `explicitDirection` (`rtl` is the page's own, not the locale's),
 /// `reduceMotion`, `accentColor` (`{ light, dark }` hex colors, `null`
 /// without one), `fontScale`, `uiScale` (the page's interface zoom over
 /// the app: `Core::set_ui_scale`), `pixelRatio`, `safeArea` (`[top, right,
@@ -1168,6 +1169,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         env.locale_settings.time_zone = zone;
     }
     env.rtl = flag("rtl").unwrap_or(env.rtl);
+    env.explicit_direction = flag("explicitDirection").unwrap_or(env.explicit_direction);
     env.apple_keyboard = flag("appleKeyboard").unwrap_or(env.apple_keyboard);
     env.reduce_motion = flag("reduceMotion").unwrap_or(env.reduce_motion);
     if let Some(accent) = value.get("accentColor") {
@@ -1227,6 +1229,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.locale = env.locale;
         e.locale_settings = env.locale_settings;
         e.rtl = env.rtl;
+        e.explicit_direction = env.explicit_direction;
         e.apple_keyboard = env.apple_keyboard;
         e.reduce_motion = env.reduce_motion;
         e.accent_color = env.accent_color;
