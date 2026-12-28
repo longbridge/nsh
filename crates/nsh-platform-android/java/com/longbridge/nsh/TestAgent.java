@@ -39,7 +39,8 @@ import java.util.concurrent.TimeUnit;
  * window's views, so they take the path real ones take (scroll views, text
  * fields, gesture detectors). The agent calls from a thread of its own;
  * each call does its work on the main thread and returns when it is done.
- * Coordinates are pixels from the window's top left.
+ * Coordinates are pixels from the window's top left, but for
+ * {@link #layoutBounds}.
  */
 final class TestAgent {
     private TestAgent() {}
@@ -69,6 +70,22 @@ final class TestAgent {
             int[] at = new int[2];
             v.getLocationInWindow(at);
             return new float[] {at[0], at[1], v.getWidth(), v.getHeight()};
+        });
+    }
+
+    /**
+     * {@link #bounds} from the top left of {@code host}, which an embedding app puts anywhere in its window. A view
+     * in another window (a modal's) keeps its bounds there.
+     */
+    static float[] layoutBounds(NshView host, int id) {
+        return onMain(() -> {
+            View v = host.mounter().views.get(id);
+            if (v == null || !v.isShown()) return null;
+            int[] at = new int[2];
+            v.getLocationInWindow(at);
+            int[] root = new int[2];
+            if (v.getRootView() == host.getRootView()) host.getLocationInWindow(root);
+            return new float[] {at[0] - root[0], at[1] - root[1], v.getWidth(), v.getHeight()};
         });
     }
 
