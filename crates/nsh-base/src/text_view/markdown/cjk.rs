@@ -352,6 +352,25 @@ mod tests {
             let html = markdown::to_html_with_options(text, &options).unwrap();
             html.replace(MARK, "")
         };
+        // Compares both readings: whether fewer marks do for this one.
+        let compare = |text: &str| {
+            let (mut every, mut places, mut end) = (text.to_owned(), Places::new(), 0);
+            while let Some(start) = text[end..].find(['*', '~']).map(|at| end + at) {
+                let marker = &text[start..=start];
+                end = start + text[start..].len() - text[start..].trim_start_matches(marker).len();
+                Runs::Unknown.take(text, start..end, &mut places);
+            }
+            for &(at, mark) in places.iter().rev() {
+                every.insert(at, mark);
+            }
+            let (some, _, _) = beside_cjk_text(text, false);
+            assert_eq!(read(&some), read(&every), "{text:?}");
+            some.len() < every.len()
+        };
+        // What looks like code before `请`: the first backtick is in a
+        // destination, or starts code with a `|` that ends no cell.
+        compare("[a](/`b)**注意：**请 `c`");
+        compare("a|b\n-|-\n# c\n`d|`**注意：**请 `e`");
         // A small LCG: no random-number dependency.
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut fewer = 0;
@@ -363,18 +382,7 @@ mod tests {
                     .wrapping_add(1_442_695_040_888_963_407);
                 text.push_str(PIECES[(seed >> 33) as usize % PIECES.len()]);
             }
-            let (mut every, mut places, mut end) = (text.clone(), Places::new(), 0);
-            while let Some(start) = text[end..].find(['*', '~']).map(|at| end + at) {
-                let marker = &text[start..=start];
-                end = start + text[start..].len() - text[start..].trim_start_matches(marker).len();
-                Runs::Unknown.take(&text, start..end, &mut places);
-            }
-            for &(at, mark) in places.iter().rev() {
-                every.insert(at, mark);
-            }
-            let (some, _, _) = beside_cjk_text(&text, false);
-            assert_eq!(read(&some), read(&every), "{text:?}");
-            fewer += usize::from(some.len() < every.len());
+            fewer += usize::from(compare(&text));
         }
         assert!(fewer > 100, "{fewer}");
     }

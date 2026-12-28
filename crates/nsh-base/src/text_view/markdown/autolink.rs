@@ -38,7 +38,8 @@ pub(super) fn url_end(
     let bytes = source.as_bytes();
     let destination = is_destination(&source[..at]);
     let start = at + prefix;
-    let mut in_path = false;
+    // Whether its path has started, as far as it was looked for.
+    let (mut in_path, mut looked) = (false, start);
     // Whether a bracket is open in it: the next one closes that one, and no
     // link's label.
     let mut opened = false;
@@ -66,7 +67,8 @@ pub(super) fn url_end(
         if !destination && c >= '\u{1100}' {
             // Letters of any script belong to a path (`/wiki/中文`); before the
             // path starts, a CJK letter is prose after the host.
-            in_path = in_path || bytes[start..end].contains(&b'/');
+            in_path = in_path || bytes[looked..end].contains(&b'/');
+            looked = end;
             if is_cjk_punctuation(c) || !in_path && is_cjk(c) {
                 return Some((end, true));
             }
@@ -237,10 +239,14 @@ mod tests {
             "https://a.dev/a[0](b)|，请看",
         );
         check("https://a.dev/o'/，请看", "https://a.dev/o'/|，请看");
-        // Code that ends in the next line: this one is not in the code after it.
+        // Not in code: that ends in the next line, or a destination has the backtick.
         check(
             "`a\nb` https://a.dev，见 `c`",
             "`a\nb` https://a.dev|，见 `c`",
+        );
+        check(
+            "[a](/`b) https://a.dev，见 `c`",
+            "[a](/`b) https://a.dev|，见 `c`",
         );
     }
 

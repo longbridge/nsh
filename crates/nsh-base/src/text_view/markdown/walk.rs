@@ -141,16 +141,9 @@ impl Walk<'_> {
         let bytes = self.text.as_bytes();
         let next = at + 1;
         match bytes[at] {
-            marker @ (b'*' | b'~' | b'`') => {
-                let end = next + bytes[next..].iter().take_while(|&&b| b == marker).count();
-                if marker != b'`' {
-                    self.runs.take(self.text, at..end, &mut self.places);
-                } else if self.code && !escaped(bytes, at) {
-                    return self.code(at..end);
-                }
-                return end;
-            }
-            b'h' | b'H' | b'w' | b'W' => return self.url(at).unwrap_or(next),
+            b'`' if self.code && !escaped(bytes, at) => return self.code(at..run_end(bytes, at)),
+            b'`' => {}
+            b'*' | b'~' | b'h' | b'H' | b'w' | b'W' => return self.words(at, bytes.len()),
             b'@' => self.absent.urls = false,
             b'|' => self.runs.lose(self.text, &mut self.places),
             b'\r' if bytes.get(next) == Some(&b'\n') => {}
@@ -165,6 +158,18 @@ impl Walk<'_> {
         next
     }
 
+    /// Takes the run or the URL that may start at byte `at`, of what ends at byte
+    /// `limit` at the latest. Returns where to go on.
+    fn words(&mut self, at: usize, limit: usize) -> usize {
+        let bytes = self.text.as_bytes();
+        if matches!(bytes[at], b'*' | b'~') {
+            let end = run_end(bytes, at);
+            self.runs.take(self.text, at..end, &mut self.places);
+            return end;
+        }
+        self.url(at, limit).unwrap_or(at + 1)
+    }
+
     /// Takes the backticks `ticks`. Returns the end of the code they start, if
     /// they do.
     fn code(&mut self, ticks: Range<usize>) -> usize {
@@ -172,7 +177,20 @@ impl Walk<'_> {
             // Neither URLs nor runs are in it, and a pair of runs can be
             // around it.
             Some(end) => {
-                self.absent.urls &= !autolink::may_have_url(&self.text.as_bytes()[ticks.end..end]);
+                let code = &self.text.as_bytes()[..end];
+                self.absent.urls &= !autolink::may_have_url(&code[ticks.end..]);
+                // After more than text and pairs of runs it may be none: the
+                // first backtick may be in the destination of a link. What goes
+                // beside the words in it does nothing in code.
+                let mut at = ticks.end;
+                while matches!(self.runs, Runs::Unknown)
+                    && let Some(stop) = next_stop(code, at)
+                {
+                    at = match code[stop] {
+                        b'*' | b'~' | b'h' | b'H' | b'w' | b'W' => self.words(stop, end),
+                        _ => stop + 1,
+                    };
+                }
                 end
             }
             None => {
@@ -195,9 +213,9 @@ impl Walk<'_> {
                 .position(|b| matches!(b, b'`' | b'|' | b'\n' | b'\r'))?;
             match bytes[at] {
                 b'`' => {
-                    let run = bytes[at..].iter().take_while(|&&b| b == b'`').count();
-                    at += run;
-                    if run == ticks.len() {
+                    let start = at;
+                    at = run_end(bytes, start);
+                    if at - start == ticks.len() {
                         return Some(at);
                     }
                 }
@@ -207,14 +225,16 @@ impl Walk<'_> {
         }
     }
 
-    /// Takes the URL that may start at byte `at`. Returns its end.
-    fn url(&mut self, at: usize) -> Option<usize> {
-        let prefix = autolink::prefix(&self.text.as_bytes()[at..])?;
+    /// Takes the URL that may start at byte `at`, of what ends at byte `limit`.
+    /// Returns its end.
+    fn url(&mut self, at: usize, limit: usize) -> Option<usize> {
+        let text = &self.text[..limit];
+        let prefix = autolink::prefix(&text.as_bytes()[at..])?;
         self.absent.urls = false;
         if !self.urls {
             return None;
         }
-        let (end, before_cjk) = autolink::url_end(self.text, at, prefix, |at| self.in_row(at))?;
+        let (end, before_cjk) = autolink::url_end(text, at, prefix, |at| self.in_row(at))?;
         self.runs.lose(self.text, &mut self.places);
         if before_cjk {
             self.places.push((end, END));
@@ -237,6 +257,12 @@ impl Walk<'_> {
                 })
             })
     }
+}
+
+/// Where the run of one marker that starts at byte `at` ends.
+fn run_end(bytes: &[u8], at: usize) -> usize {
+    let run = &bytes[at..];
+    at + run.iter().take_while(|&&b| b == run[0]).count()
 }
 
 fn is_blank(b: u8) -> bool {
