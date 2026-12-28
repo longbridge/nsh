@@ -1600,9 +1600,10 @@ impl Surface {
     fn anim_holds_batches(&self) -> bool {
         self.anim.try_borrow().map_or(true, |anim| {
             self.graph_wants_frames(&anim)
-                && !anim
-                    .loop_frame_rate()
+                && (!anim
+                    .frame_rate()
                     .is_some_and(|hz| self.below_screen_rate(hz))
+                    || anim.finishing())
         })
     }
 

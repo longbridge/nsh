@@ -58,9 +58,11 @@ pub struct Animator {
     /// active-driver epoch and invalidated by edge, binding, visibility
     /// and sticky changes.
     wants_frames_cache: Cell<Option<(u64, bool)>>,
-    /// Cached answer of [`Animator::loop_frame_rate`], keyed by
-    /// [`Graph::loops_epoch`].
-    loop_rate_cache: Cell<Option<(u64, Option<f32>)>>,
+    /// Cached answers of [`Animator::frame_rate`] and
+    /// [`Animator::finishing`], keyed by [`Graph::running_epoch`]: asked for
+    /// each batch and frame, they would go through all that runs each time.
+    frame_rate_cache: Cell<Option<(u64, Option<f32>)>>,
+    finishing_cache: Cell<Option<(u64, bool)>>,
     /// Reusable traversal buffers for reachability recomputation.
     reach_scratch: RefCell<ReachScratch>,
     /// Views whose non-component bindings need evaluation on the next
@@ -102,7 +104,8 @@ impl Default for Animator {
             bindings: FxHashMap::default(),
             node_views: FxHashMap::default(),
             wants_frames_cache: Cell::new(None),
-            loop_rate_cache: Cell::new(None),
+            frame_rate_cache: Cell::new(None),
+            finishing_cache: Cell::new(None),
             reach_scratch: RefCell::new(ReachScratch::default()),
             dirty_views: FxHashSet::default(),
             dirty_component_views: FxHashSet::default(),
@@ -409,39 +412,16 @@ impl Animator {
 
     /// The highest frame rate the graph's running animations need
     /// ([`Graph::frame_rate`]): `None`, the screen's highest.
-    pub fn frame_rate(&self) -> Option<f32> {
-        match self.loop_rate_cache.get() {
-            // Endless animations that all have a rate need just that.
-            Some((epoch, rate @ Some(_))) if epoch == self.graph.loops_epoch() => rate,
-            _ => self.graph.frame_rate(),
-        }
-    }
-
-    /// The highest frame rate the running animations need, when they all
-    /// repeat forever and each asked for one (a 30 Hz spinner): `None` when
-    /// one ends by itself or wants the screen's highest, or none runs. Kept
-    /// until what runs changes, so asking for each batch costs the same
-    /// however many run.
     #[inline]
-    pub fn loop_frame_rate(&self) -> Option<f32> {
-        match self.loop_rate_cache.get() {
-            Some((epoch, rate)) if epoch == self.graph.loops_epoch() => rate,
-            _ => self.find_loop_frame_rate(),
-        }
-    }
-
-    /// [`Animator::loop_frame_rate`] once what runs changed.
-    fn find_loop_frame_rate(&self) -> Option<f32> {
-        let rate = self.graph.loop_frame_rate();
-        self.loop_rate_cache
-            .set(Some((self.graph.loops_epoch(), rate)));
-        rate
+    pub fn frame_rate(&self) -> Option<f32> {
+        kept(&self.frame_rate_cache, &self.graph, Graph::frame_rate)
     }
 
     /// True while an animation that ends by itself runs, not one looping
     /// forever ([`Graph::is_finishing`]): what a test's step waits for.
+    #[inline]
     pub fn finishing(&self) -> bool {
-        self.graph.is_finishing()
+        kept(&self.finishing_cache, &self.graph, Graph::is_finishing)
     }
 
     /// A scroll view moved to `offset`: feeds its scroll value. False if no
@@ -692,6 +672,21 @@ fn color(value: AnimationValue) -> Color {
     match value {
         AnimationValue::Color(c) => Color(c),
         other => Color(other.number() as u32),
+    }
+}
+
+/// What `find` answers of `graph`, from `cache` while what runs is the same
+/// ([`Graph::running_epoch`]).
+#[inline]
+fn kept<T: Copy>(cache: &Cell<Option<(u64, T)>>, graph: &Graph, find: fn(&Graph) -> T) -> T {
+    let epoch = graph.running_epoch();
+    match cache.get() {
+        Some((at, answer)) if at == epoch => answer,
+        _ => {
+            let answer = find(graph);
+            cache.set(Some((epoch, answer)));
+            answer
+        }
     }
 }
 
@@ -1481,20 +1476,20 @@ mod tests {
         a
     }
 
-    /// The rates the animator keeps are the graph's own.
+    /// The answers the animator keeps are the graph's own; the rate when
+    /// all that runs is endless.
     #[track_caller]
-    fn check_rates(a: &Animator) -> Option<f32> {
-        let rate = a.graph.frame_rate();
-        let looping = rate.filter(|_| !a.graph.is_finishing());
-        assert_eq!(a.frame_rate(), rate);
-        assert_eq!(a.loop_frame_rate(), looping);
-        assert_eq!(a.loop_frame_rate(), looping, "kept");
-        assert_eq!(a.frame_rate(), rate, "kept");
-        looping
+    fn check_kept(a: &Animator) -> Option<f32> {
+        let (rate, finishing) = (a.graph.frame_rate(), a.graph.is_finishing());
+        for _ in 0..2 {
+            assert_eq!(a.frame_rate(), rate);
+            assert_eq!(a.finishing(), finishing);
+        }
+        rate.filter(|_| !finishing)
     }
 
     #[test]
-    fn loop_frame_rate_follows_what_runs() {
+    fn kept_answers_follow_what_runs() {
         let hz = Some(30.0);
         let start = |node| {
             MountItem::Animation(AnimationOp::Start {
@@ -1508,28 +1503,28 @@ mod tests {
         let mut frames = |a: &mut Animator, n: u32| {
             for _ in 0..n {
                 a.tick_frame(now);
-                check_rates(a);
+                check_kept(a);
                 now += 1.0 / 60.0;
             }
-            check_rates(a)
+            check_kept(a)
         };
-        assert_eq!(check_rates(&a), None);
+        assert_eq!(check_kept(&a), None);
         a.apply(&composite(1, forever(rated_run(1, hz))));
         assert_eq!(frames(&mut a, 30), hz);
         a.apply(&composite(2, forever(rated_run(2, Some(24.0)))));
         assert_eq!(frames(&mut a, 30), hz);
         // One that ends beside them, until it does.
         a.apply(&start(3));
-        assert_eq!(check_rates(&a), None);
+        assert_eq!(check_kept(&a), None);
         assert_eq!(frames(&mut a, 30), hz);
         // A loop on a value that animates takes its place on the next frame.
         a.apply(&start(3));
         a.apply(&composite(3, forever(rated_run(3, hz))));
-        assert_eq!(check_rates(&a), None);
+        assert_eq!(check_kept(&a), None);
         assert_eq!(frames(&mut a, 2), hz);
         // And the other way round, at once.
         a.apply(&start(3));
-        assert_eq!(check_rates(&a), None);
+        assert_eq!(check_kept(&a), None);
         assert_eq!(frames(&mut a, 30), hz);
         // A delay before a loop that begins with one, and beside one: no
         // value starts or stops as it ends.
@@ -1558,7 +1553,7 @@ mod tests {
         ));
         assert_eq!(frames(&mut a, 3), hz);
         a.graph.set(3, 0.5, &mut a.finished);
-        assert_eq!(check_rates(&a), None);
+        assert_eq!(check_kept(&a), None);
         assert_eq!(frames(&mut a, 30), hz);
         a.apply(&composite(4, forever(rated_run(4, None))));
         assert_eq!(frames(&mut a, 3), None);
@@ -1566,7 +1561,7 @@ mod tests {
 
     /// Any mix of starts, stops, sets and frames, asked at any point.
     #[test]
-    fn kept_loop_frame_rate_is_the_graphs() {
+    fn kept_answers_are_the_graphs() {
         fn spec(next: &mut impl FnMut(u32) -> u32, depth: u32) -> Composite {
             let kind = if depth == 0 { next(2) } else { next(6) };
             match kind {
@@ -1629,7 +1624,7 @@ mod tests {
                     }
                 }
                 if next(3) != 0 {
-                    looped += u32::from(check_rates(&a).is_some());
+                    looped += u32::from(check_kept(&a).is_some());
                 }
             }
         }
