@@ -2518,6 +2518,8 @@ enum Message {
     CallerEvent(String, nsh_core::JsonValue),
     /// The embedding app's answer to call `.0` (`host.call`).
     HostReply(u64, Result<nsh_core::JsonValue, String>),
+    /// What the test's function for call `.0` of a stand-in threw.
+    ModuleFakeThrew(u64, Box<nsh_core::element::Exception>),
     /// The embedding app's answer to call `.0` the core made
     /// ([`nsh_core::element::host_call`], and JS's calls without a
     /// channel of their own).
@@ -7616,6 +7618,11 @@ fn handle_in_app_points<M: TextEngine>(
         Message::HostReply(id, result) => {
             if let Some(script) = script {
                 script.host_reply(id, result);
+            }
+        }
+        Message::ModuleFakeThrew(id, exception) => {
+            if let Some(script) = script {
+                script.throw_module_fake(id, &exception);
             }
         }
         Message::CoreHostReply(id, result) => state.core.answer_host(
