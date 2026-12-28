@@ -266,6 +266,11 @@ impl EventHandlers {
         self.by_node.remove(&node).is_some()
     }
 
+    /// Every nested host id that currently has listeners.
+    pub(super) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.by_node.keys().copied()
+    }
+
     /// Drains every nested host id that currently has listeners.
     pub(super) fn drain_nodes(&mut self) -> impl Iterator<Item = NodeId> + '_ {
         self.by_node.drain().map(|(node, _)| node)
@@ -8269,6 +8274,12 @@ impl<M: TextEngine> Core<M> {
                 log::error!(target: "js", "{} failed in its cleanup: {message}", inner.name());
             }
             self.apply_actions();
+        }
+        // What it listened to is heard no more. Only the records go here: the
+        // listeners hold the app's values, dropped with the instance once
+        // everything is released.
+        for id in inst.event_handlers.nodes() {
+            self.components.runtime.set_listened(id, false);
         }
         self.spare_left_children(host, &mut inst);
         self.release_regions(std::mem::take(&mut inst.regions), deleted);

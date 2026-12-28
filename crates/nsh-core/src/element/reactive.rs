@@ -417,6 +417,15 @@ impl Runtime {
         has_listeners(host)
     }
 
+    /// Every host recorded as having a handler, in order.
+    #[cfg(test)]
+    pub(crate) fn listened(&self) -> Vec<crate::NodeId> {
+        let _entered = self.enter();
+        let mut hosts: Vec<_> = graph().data.listened.iter().copied().collect();
+        hosts.sort_unstable();
+        hosts
+    }
+
     /// The user typed into `input`, whose text computation `value` gives.
     pub(crate) fn edited(&self, value: Node, input: crate::NodeId) {
         let _entered = self.enter();
