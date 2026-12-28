@@ -511,9 +511,17 @@ impl Decor {
             self.apply(view, kind, style, background, mtm);
             return;
         };
+        let is_edge = |l: &CALayer| l.downcast_ref().is_some_and(gradient_layer::is_edge);
         let before = self.sized_values(view, &layer);
+        let edges: Vec<bool> = before.iter().map(|(l, ..)| is_edge(l)).collect();
         self.apply(view, kind, style, background, mtm);
-        for (l, key, from) in before {
+        for ((l, key, from), was_edge) in before.into_iter().zip(edges) {
+            // The ends of a gradient drawn as an edge from this size on were
+            // those of its whole line: they change at once, as its colors do.
+            let is_end = key == ns_string!("startPoint") || key == ns_string!("endPoint");
+            if is_end && !was_edge && is_edge(&l) {
+                continue;
+            }
             let Some(to) = crate::interaction::value(&l, key) else {
                 continue;
             };
@@ -2059,6 +2067,35 @@ mod tests {
         }
     }
 
+    /// The layer of `gradient` in a view that a UIKit animation resizes from
+    /// 600 × 100 to 40 × 400.
+    fn gradient_resized_along(
+        gradient: &str,
+        tree: &TestTree,
+        mtm: MainThreadMarker,
+    ) -> Retained<CALayer> {
+        let view = UIView::new(mtm);
+        tree.hold(&view.layer());
+        let resize = |w, h| view.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(w, h)));
+        let mut style = Style::default();
+        style
+            .set("backgroundImage", StyleValue::Str(gradient))
+            .unwrap();
+        let mut decor = Decor::default();
+        resize(600.0, 100.0);
+        decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+
+        resize(40.0, 400.0);
+        let key = ns_string!("bounds.size");
+        let animation = CABasicAnimation::animationWithKeyPath(Some(key));
+        animation.setDuration(100.0);
+        view.layer().addAnimation_forKey(&animation, Some(key));
+        decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+        // SAFETY: a plain getter.
+        let layers = unsafe { view.layer().sublayers() };
+        layers.and_then(|l| l.firstObject()).expect("its layer")
+    }
+
     #[test]
     fn a_gradient_s_picture_moves_with_a_resize_uikit_animates() {
         // SAFETY: the views and their layers live on this test thread alone,
@@ -2071,28 +2108,10 @@ mod tests {
             // Over 100 points this has colors enough, and no picture yet.
             "linear-gradient(0deg, red 0px, blue 1px, white 100%)",
         ] {
-            let view = UIView::new(mtm);
-            tree.hold(&view.layer());
-            let resize = |w, h| view.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(w, h)));
-            let mut style = Style::default();
-            style
-                .set("backgroundImage", StyleValue::Str(gradient))
-                .unwrap();
-            let mut decor = Decor::default();
-            resize(600.0, 100.0);
-            decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
-
-            resize(40.0, 400.0);
-            let key = ns_string!("bounds.size");
-            let animation = CABasicAnimation::animationWithKeyPath(Some(key));
-            animation.setDuration(100.0);
-            view.layer().addAnimation_forKey(&animation, Some(key));
-            decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
-
+            let gradient = gradient_resized_along(gradient, &tree, mtm);
             // SAFETY: a plain getter.
-            let first = |l: &CALayer| unsafe { l.sublayers() }.and_then(|l| l.firstObject());
-            let gradient = first(&view.layer()).expect("a gradient layer");
-            let picture = first(&gradient).expect("its picture");
+            let picture = unsafe { gradient.sublayers() }.and_then(|l| l.firstObject());
+            let picture = picture.expect("its picture");
             let ends = |key: &NSString| {
                 // SAFETY: a plain getter.
                 let animation = unsafe { picture.animationForKey(key) }?;
@@ -2114,6 +2133,27 @@ mod tests {
                 places,
                 [CGPoint::new(300.0, 50.0), CGPoint::new(20.0, 200.0)]
             );
+        }
+    }
+
+    #[test]
+    fn a_gradient_s_ends_move_with_a_resize_unless_it_becomes_an_edge() {
+        // SAFETY: the views and their layers live on this test thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let tree = TestTree::new();
+        for (gradient, moves) in [
+            ("linear-gradient(45deg, red, blue)", true),
+            ("linear-gradient(0deg, red 50%, blue 50%)", true),
+            // An edge over 400 points, not over 100.
+            ("linear-gradient(0deg, red 0px, blue 1px)", false),
+        ] {
+            let layer = gradient_resized_along(gradient, &tree, mtm);
+            for key in [ns_string!("startPoint"), ns_string!("endPoint")] {
+                // SAFETY: a plain getter.
+                let animation = unsafe { layer.animationForKey(key) };
+                assert_eq!(animation.is_some(), moves, "{gradient}: {key}");
+            }
         }
     }
 

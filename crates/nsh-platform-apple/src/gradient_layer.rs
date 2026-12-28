@@ -121,6 +121,12 @@ fn draw_edge(g: &CAGradientLayer, [from, to]: [Stop; 2], line: &Line) {
     unsafe { g.setColors(Some(&NSArray::from_slice(&[&*from, &*from, &*to, &*to]))) };
 }
 
+/// Whether [`set_colors`] drew the only change of color in `g`, whose ends are
+/// then around it.
+pub fn is_edge(g: &CAGradientLayer) -> bool {
+    g.locations().is_none() && g.colors().is_some()
+}
+
 /// The line of a linear gradient over a box of `size`.
 struct Line {
     /// Its direction; `y` goes down.
