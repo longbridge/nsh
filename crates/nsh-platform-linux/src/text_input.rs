@@ -401,8 +401,8 @@ impl Ctx {
         blink::restart(&input);
         // Counted now, so JS values based on the text before it are stale.
         input.count.set(input.count.get() + 1);
+        input.edited_at.set(glib::monotonic_time());
         if !input.pending.replace(true) {
-            input.edited_at.set(glib::monotonic_time());
             // Reported ahead of GDK's redraw (`GDK_PRIORITY_REDRAW`, 120) and
             // before the frame the key starts paints ([`flush_pending`]): the
             // edits of one key are reported together without waiting for
@@ -3662,6 +3662,8 @@ mod tests {
             view.scroll_mark_onscreen(&buffer.get_insert());
             assert!(crate::gtk_test::wait_until(|| adjustment.upper() == 100.0));
             view.scroll_mark_onscreen(&buffer.get_insert());
+            // However long the lines above took.
+            area.input.edited_at.set(glib::monotonic_time());
             area.place(50.0);
             assert!(crate::gtk_test::wait_until(
                 || adjustment.page_size() == 50.0
@@ -3674,15 +3676,20 @@ mod tests {
                 adjustment.value() + adjustment.page_size() >= f64::from(caret())
             }));
 
+            let settle = || {
+                let since = std::time::Instant::now();
+                crate::gtk_test::wait_until(|| since.elapsed().as_millis() > 100);
+            };
+
             // A box that changes long after the last edit scrolls nowhere.
+            settle();
             area.input.edited_at.set(0);
             adjustment.set_value(0.0);
             area.place(40.0);
             assert!(crate::gtk_test::wait_until(
                 || adjustment.page_size() == 40.0
             ));
-            let since = std::time::Instant::now();
-            crate::gtk_test::wait_until(|| since.elapsed().as_millis() > 100);
+            settle();
             assert_eq!(adjustment.value(), 0.0);
             settings.set_gtk_enable_animations(animated);
             window.destroy();
