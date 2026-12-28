@@ -610,6 +610,9 @@ engine has nothing due.
 - **Local time** is the browser's own: app code runs on its engine. Rust's default zone is the page's
   (`nsh.time_zone`: `timeZoneName`, `format/mod.rs` `local_zone_name`).
 - `nsh-package` cannot generate keys there (no `getrandom`); verifying works.
+- **Random bytes** for the crates of an app come from the page: `random.rs` defines getrandom's custom backend (0.3 and
+  0.4), which the CLI selects for every web build, on `crypto.getRandomValues`. Every web runtime links this crate, so
+  a Rust app has it too (`tests/web/random`).
 
 ## Standard modules in the browser
 

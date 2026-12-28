@@ -43,6 +43,7 @@ on:
       - "tests/compat/rust/generic-maps/**"
       - "tests/compat/rust/tagged-enum/**"
       - "tests/web/by-name/**"
+      - "tests/web/random/**"
       - "tests/web/set-shader/**"
       - "tests/web/tree/**"
       - "tests/web/web-view-hosts/**"
@@ -227,6 +228,8 @@ jobs:
         run: cargo build -p nsh-cli --locked
       - name: Test Tree row disposal in Chrome
         run: ./target/debug/nsh test tests/web/tree --target web
+      - name: Test random bytes in an app's Rust crate in Chrome
+        run: ./target/debug/nsh test tests/web/random --target web
       - name: Publish the Rust gallery for the web
         run: |
           # nsh.json "root": a Rust app, mounted with no QuickJS.

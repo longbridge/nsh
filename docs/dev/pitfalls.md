@@ -51,6 +51,10 @@ Things that were found the hard way. Read the section of the area you change bef
   size, and `FlexItemStyle` hides the ratio from Taffy where it would take the size from the style. An item stretched in a
   column is as wide as its content, as in Chrome. An `aspectRatio` with a maximum across an item that is flexed, or with a
   maximum along one whose size across is set, still follows Taffy.
+  - Taffy takes the size along from a size across in the same way: of the one the style asks for, not of what its minimum and
+    maximum leave. The column around `width: 640, maxWidth: "100%"` was as tall as if the item were 640 wide.
+    `FlexItemStyle` gives Taffy the size they leave (`ratio_held`), but not next to a `flexBasis` in points or an `auto`
+    minimum along.
   - Taffy then takes that height for one the content gave, which percentages do not resolve against: a `100%` high photo in a
     thumbnail kept its own height. `View::ratio_definite` marks it definite for the final layout.
   - A minimum across written `auto` lets content enlarge the item, but not an image, a box with `overflow: "hidden"`, or an item

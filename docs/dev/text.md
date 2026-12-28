@@ -97,8 +97,11 @@
   it prepares in batches (`TextEngine::prepares_in_batches`) and there are 8 or more, prepares them with one
   `TextEngine::prepare_batch` call: each distinct text once, a text whose state the commit already has takes that
   state without a request, and the results are shared like the others. CoreText says so and prepares a batch of 32 texts
-  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). The other
-  engines prepare one text at a time, as layout first needs it.
+  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). Android
+  prepares a batch of 24 texts or more on up to four threads, the engine's and workers that live as long as it; each
+  takes the next text when it is done with one, as a phone's cores differ several times in speed. The other engines
+  prepare one text at a time, as layout first needs it. The texts a scroll view holds back are not in such a batch:
+  they are estimated, and measured one by one as their views are made (`Core::measure_for_real`).
 - **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
   `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
   default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile
