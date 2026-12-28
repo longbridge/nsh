@@ -541,6 +541,11 @@ impl ViewState {
         })
     }
 
+    pub(crate) fn in_style_transition(&self) -> bool {
+        let live = self.live.as_ref();
+        live.is_some_and(|l| l.style_target().is_some())
+    }
+
     /// Whether a new frame at rest, `to` after `from`, may move what is in
     /// sight of what it holds. A new size alone does where it clips, scrolls
     /// or has a transform: not in a column that grows with its last row.

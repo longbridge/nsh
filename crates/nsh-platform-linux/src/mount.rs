@@ -346,8 +346,17 @@ impl Mounter {
                     s.transform != old.transform || s.transform_origin != old.transform_origin
                 };
                 let placed = draw_extra || transformed;
+                // A transition that starts shows the old transform still.
+                let sets_out = || {
+                    view.state().in_style_transition()
+                        && (style.transform != old.transform
+                            || style.transform_origin != old.transform_origin)
+                };
                 if holds_scroll
-                    && (turns_back || transformed || style.overflow_hidden != old.overflow_hidden)
+                    && (turns_back
+                        || transformed
+                        || style.overflow_hidden != old.overflow_hidden
+                        || sets_out())
                 {
                     bars_moved(surface, view);
                 }
