@@ -887,6 +887,7 @@ pub(crate) fn draw(
             // pictures (a list scrolled) does not hold up the frame.
             let (cw, ch) = loader.cell_pixels;
             let (width, height) = capped(cols as u32 * cw, rows as u32 * ch);
+            let pixels = fit.unenlarged(&shown.picture.0, width, height);
             // The same box keeps its id, and so its Cells.
             let placed = image
                 .placed
@@ -898,7 +899,7 @@ pub(crate) fn draw(
                 id: placed.map_or_else(|| loader.next_id(), |p| p.id),
                 picture: shown.picture.clone(),
                 fit,
-                pixels: (width, height),
+                pixels,
                 cells: (cols as u32, rows as u32),
             };
             if loader.encode(job) {
@@ -1066,6 +1067,22 @@ struct Fit {
 }
 
 impl Fit {
+    /// The box of `width` × `height` pixels, smaller in the same proportion
+    /// where the picture would be enlarged into it: the terminal enlarges it
+    /// as well, from fewer bytes.
+    fn unenlarged(&self, picture: &Pixels, width: u32, height: u32) -> (u32, u32) {
+        let placed = self.mode.fit(self.natural, self.size, self.position).size;
+        let across = placed.width.0 / self.size.width.0 * width as f32;
+        let down = placed.height.0 / self.size.height.0 * height as f32;
+        let scale = (picture.width as f32 / across).max(picture.height as f32 / down);
+        // Also an empty picture, which has no scale.
+        if !(scale > 0.0 && scale < 1.0) {
+            return (width, height);
+        }
+        let side = |n: u32| ((n as f32 * scale).round() as u32).max(1);
+        (side(width), side(height))
+    }
+
     /// The box as `width` × `height` RGBA pixels: the picture placed as
     /// its resize mode and position place it, cropped to the box,
     /// transparent where it does not reach.
@@ -1329,6 +1346,25 @@ mod tests {
             .iter()
             .collect();
         assert_eq!(crate::grapheme_width(&symbol), 1);
+    }
+
+    #[test]
+    fn a_picture_is_not_enlarged_before_it_is_sent() {
+        let small = picture(320, 180, [1, 2, 3, 255]);
+        let sent =
+            |mode, natural| fit(mode, natural, (160.0, 100.0)).unenlarged(&small, 1600, 1000);
+        // Fitted across the box: its own 320 pixels, and the box's rows in
+        // proportion.
+        assert_eq!(sent(ResizeMode::Contain, (320.0, 180.0)), (320, 200));
+        assert_eq!(sent(ResizeMode::Cover, (320.0, 180.0)), (288, 180));
+        assert_eq!(sent(ResizeMode::Stretch, (320.0, 180.0)), (320, 200));
+        // At its own size, 32 × 18 of the box's 160 × 100 points at 10 pixels
+        // each, it is not enlarged.
+        assert_eq!(sent(ResizeMode::Center, (32.0, 18.0)), (1600, 1000));
+        // Larger than the box: sent at the box's size.
+        let large = picture(3200, 1800, [1, 2, 3, 255]);
+        let contain = fit(ResizeMode::Contain, (320.0, 180.0), (160.0, 100.0));
+        assert_eq!(contain.unenlarged(&large, 1600, 1000), (1600, 1000));
     }
 
     #[test]

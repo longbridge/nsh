@@ -529,7 +529,8 @@ depends on `TerminalCapabilities::graphics`:
   surface's color (the terminal's background on the page). Below 256 colors the box shows the image's label in
   brackets, dim (`render.rs` `stand_in`).
 - `Graphics::KittyPlaceholders` (24-bit color only): the fitted picture, `cols × cell width` by `rows × cell
-  height` pixels (`cell_pixels`, at most 2048 a side), is PNG-encoded and transmitted once as a virtual placement
+  height` pixels (`cell_pixels`, at most 2048 a side, and fewer where the picture would be enlarged:
+  the terminal enlarges it), is PNG-encoded and transmitted once as a virtual placement
   (`ESC _ G a=T,U=1,f=100,q=2,i=ID,c=…,r=…`, base64 in 4096-byte chunks). Each Cell of the box is U+10EEEE with its
   row and column as kitty's combining marks (`DIACRITICS`) and the 24-bit image id as its foreground, so clipping,
   scrolling, overlays and ratatui's diff work on plain Cells; a final pass (`Loader::finish`) restores the id color
