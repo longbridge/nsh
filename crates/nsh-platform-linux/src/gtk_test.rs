@@ -269,6 +269,17 @@ pub(crate) fn wait_until(mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
+/// [`wait_until`] while a paint is always due: a source at the frame clock's
+/// paint priority is ready at every turn of the loop, as the clock's own is
+/// while each frame takes longer than the refresh interval.
+pub(crate) fn wait_while_painting(done: impl FnMut() -> bool) -> bool {
+    let priority = glib::Priority::from(gtk::gdk::PRIORITY_REDRAW as i32);
+    let painting = glib::idle_add_local_full(priority, || glib::ControlFlow::Continue);
+    let done = wait_until(done);
+    painting.remove();
+    done
+}
+
 /// Flushes the engine again until it reports idle: a flush that ends while
 /// something is still due (a timer coming due as it ran) answers false once
 /// and nothing more.
