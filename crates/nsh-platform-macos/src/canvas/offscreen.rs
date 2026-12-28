@@ -15,9 +15,12 @@ use nsh_core::{
         render::{ImageFormat, RenderFailure},
     },
 };
-use nsh_platform_apple::canvas_image::{bitmap_context, encode};
+use nsh_platform_apple::{
+    canvas_depth::{offscreen_depth, rasterized},
+    canvas_image::encode,
+};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGBitmapContextCreateImage, CGContext, CGImage};
+use objc2_core_graphics::{CGContext, CGImage};
 use rustc_hash::FxHashMap;
 
 use super::CanvasState;
@@ -118,27 +121,29 @@ impl Job {
     fn paint(self) -> Result<CFRetained<CGImage>, RenderFailure> {
         let (pw, ph) = (self.width as usize, self.height as usize);
         let scale = CGFloat::from(self.scale);
+        // Off the main thread, as the tiles of a panned canvas.
+        let depth = offscreen_depth(&self.drawing.ops, pw, ph);
         let canvas = CanvasState {
             drawing: Some(self.drawing),
             images: self.images,
             ..CanvasState::default()
         };
-        let cx = bitmap_context(pw, ph)?;
-        // As a flipped view over a window's: y down, points.
-        CGContext::translate_ctm(Some(&cx), 0.0, ph as CGFloat);
-        CGContext::scale_ctm(Some(&cx), scale, -scale);
-        // The bitmap's base space (its pixels, y up) from the view's.
-        let base = CGContext::ctm(Some(&cx));
-        let size = CGSize::new(pw as CGFloat / scale, ph as CGFloat / scale);
-        canvas.paint(
-            &cx,
-            CGRect::new(CGPoint::ZERO, size),
-            size,
-            scale,
-            false,
-            base,
-        );
-        CGBitmapContextCreateImage(Some(&cx)).ok_or_else(|| "the canvas could not be drawn".into())
+        rasterized(depth, pw, ph, |cx| {
+            // As a flipped view over a window's: y down, points.
+            CGContext::translate_ctm(Some(cx), 0.0, ph as CGFloat);
+            CGContext::scale_ctm(Some(cx), scale, -scale);
+            // The bitmap's base space (its pixels, y up) from the view's.
+            let base = CGContext::ctm(Some(cx));
+            let size = CGSize::new(pw as CGFloat / scale, ph as CGFloat / scale);
+            canvas.paint(
+                cx,
+                CGRect::new(CGPoint::ZERO, size),
+                size,
+                scale,
+                false,
+                base,
+            );
+        })
     }
 }
 
@@ -148,6 +153,7 @@ mod tests {
         Color,
         canvas::{CanvasOp, Num, Paint},
     };
+    use nsh_platform_apple::canvas_image::bitmap_context;
 
     use super::*;
 
@@ -206,6 +212,38 @@ mod tests {
         assert_eq!(pixel(&image, 5, 5), [0, 0, 255, 255]);
         assert_eq!(pixel(&image, 59, 19), [0, 0, 255, 255]);
         assert_eq!(pixel(&image, 5, 25)[3], 0);
+    }
+
+    #[test]
+    fn renders_at_once_keep_their_colors() {
+        // Core Graphics mixes up translucent colors painted on several
+        // threads into 8 bits (`nsh_platform_apple::canvas_depth`).
+        let c = Num::Const;
+        let mut ops = Vec::new();
+        for i in 0..64u32 {
+            let color = Color((i * 0x3f_1d35 + 0x20_4060) << 8 | (i % 16 * 15 + 9));
+            ops.push(CanvasOp::FillStyle(Paint::Color(color)));
+            let (x, y) = ((i % 8) as f32 * 31.0 + 4.3, (i / 8) as f32 * 31.0 + 4.7);
+            ops.push(CanvasOp::FillRect([c(x), c(y), c(25.0), c(25.0)]));
+        }
+        let pixels = |image: &CGImage| {
+            objc2_core_graphics::CGDataProvider::data(
+                CGImage::data_provider(Some(image)).as_deref(),
+            )
+            .unwrap()
+            .to_vec()
+        };
+        let render = || pixels(&job(ops.clone(), (256, 256), 1.0).paint().unwrap());
+        let alone = render();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for i in 0..40 {
+                        assert!(render() == alone, "render {i} has other colors");
+                    }
+                });
+            }
+        });
     }
 
     #[test]

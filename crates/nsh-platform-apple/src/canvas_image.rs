@@ -40,7 +40,7 @@ pub fn bitmap_context(width: usize, height: usize) -> Result<CFRetained<CGContex
     .ok_or_else(|| too_large(width, height))
 }
 
-fn too_large(width: usize, height: usize) -> RenderFailure {
+pub(crate) fn too_large(width: usize, height: usize) -> RenderFailure {
     RenderFailure::TooLarge(format!(
         "the system could not allocate a {width}×{height} bitmap"
     ))
