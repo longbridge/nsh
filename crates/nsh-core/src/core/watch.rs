@@ -66,7 +66,8 @@ impl<M: TextEngine> Core<M> {
         let focused = self.sync_focus_watches();
         let measured = self.sync_measure_watches();
         let directed = self.sync_direction_watches();
-        self.sync_scroll_watches() || ordered || focused || measured || directed
+        let scaled = self.sync_scale_watches();
+        self.sync_scroll_watches() || ordered || focused || measured || directed || scaled
     }
 
     /// A changed signal requests another commit round, which applies the
@@ -94,6 +95,36 @@ impl<M: TextEngine> Core<M> {
         let changed = !updates.is_empty();
         for (signal, rtl) in updates {
             signal.try_set(rtl);
+        }
+        changed
+    }
+
+    /// As [`Self::sync_direction_watches`], for how large elements show. What
+    /// changes it (a zoom, a move into another scroll view) marks nothing, so
+    /// each round looks, at no cost while nothing is watched.
+    fn sync_scale_watches(&mut self) -> bool {
+        let watches = self.components.executor.watches.borrow();
+        if watches.scales.is_empty() {
+            return false;
+        }
+        let _entered = self.components.runtime.enter();
+        let updates: Vec<_> = watches
+            .scales
+            .iter()
+            .filter_map(|watch| {
+                let scale = watch
+                    .target
+                    .node()
+                    .and_then(|id| self.shown_scale(id))
+                    .unwrap_or(1.0);
+                let before = untracked(|| watch.scale.try_get())?;
+                (before != scale).then_some((watch.scale, scale))
+            })
+            .collect();
+        drop(watches);
+        let changed = !updates.is_empty();
+        for (signal, scale) in updates {
+            signal.try_set(scale);
         }
         changed
     }

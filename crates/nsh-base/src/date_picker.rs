@@ -870,7 +870,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
 
     let content = {
         let change = change.clone();
-        Rc::new(move |sheet: bool| -> Vec<AnyElement> {
+        Rc::new(move |sheet: bool, _| -> Vec<AnyElement> {
             let grid = Grid::new(config, move || date.get());
             if !sheet {
                 grid.focus_days();

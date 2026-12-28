@@ -3861,6 +3861,89 @@ fn direction_watch_follows_style_inheritance_retarget_and_detach() {
     }
 }
 
+/// `target` in two scroll views, then (stage 1) outside them, then (2) gone.
+/// Its scale is watched while the stage is not 3.
+#[component]
+fn ScaleProbe() -> impl IntoElement {
+    let stage = signal(0_u8);
+    DIRECTION_STAGE.set(Some(stage));
+    let target = element_ref();
+    let sized = || view().w(px(60.0)).h(px(20.0));
+    view()
+        .child(
+            scroll()
+                .w(px(200.0))
+                .h(px(200.0))
+                .child(scroll().w(px(200.0)).h(px(200.0)).child(when(
+                    move || matches!(stage.get(), 0 | 3),
+                    move || sized().element_ref(&target),
+                ))),
+        )
+        .child(when(
+            move || stage.get() == 1,
+            move || sized().element_ref(&target),
+        ))
+        .child(when(
+            move || stage.get() != 3,
+            move || {
+                let scale = target.shown_scale();
+                text(move || format!("scale {}", scale.get()))
+            },
+        ))
+}
+
+#[test]
+fn a_scale_watch_follows_zooms_retarget_and_detach_while_it_is_watched() {
+    let mut core = core();
+    core.mount_root(&crate::element::Root::new::<ScaleProbe>(|| ()));
+    let batch = core.commit().unwrap();
+    assert!(texts(&batch).iter().any(|s| s == "scale 1"));
+    let scrolls: Vec<_> = core
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.scroll.is_some())
+        .map(|(_, n)| n.id)
+        .collect();
+    let [outer, inner] = scrolls[..] else {
+        panic!("two scroll views: {scrolls:?}");
+    };
+    let watched = |c: &Core<FakeEngine>| c.components.executor.watches.borrow().scales.len();
+    let shows = |c: &mut Core<FakeEngine>, what: &str| {
+        let batch = c.commit().expect("the scale is told in the batch");
+        assert!(
+            texts(&batch).iter().any(|s| s == what),
+            "{what}: {:?}",
+            texts(&batch)
+        );
+        assert!(c.commit().is_none(), "settles in one batch");
+    };
+    core.set_zoom(outer, 2.0);
+    shows(&mut core, "scale 2");
+    core.set_zoom(inner, 1.5);
+    shows(&mut core, "scale 3");
+    core.set_zoom(outer, 0.5);
+    shows(&mut core, "scale 0.75");
+    let stage = |c: &Core<FakeEngine>, to: u8| {
+        let _entered = c.components.runtime.enter();
+        DIRECTION_STAGE.get().unwrap().set(to);
+    };
+    // Outside the scroll views, back in them by way of no element at all.
+    stage(&core, 1);
+    shows(&mut core, "scale 1");
+    stage(&core, 0);
+    shows(&mut core, "scale 0.75");
+    stage(&core, 2);
+    shows(&mut core, "scale 1");
+    assert_eq!(watched(&core), 1);
+    stage(&core, 3);
+    core.commit();
+    assert_eq!(
+        watched(&core),
+        0,
+        "nothing is looked at once no one watches"
+    );
+}
+
 /// A pane that keeps its width and moves when `MEASURED_OPEN` changes,
 /// holding a bar that pads its 40 x 20 title clear of the 78 points at
 /// the window's left, from where a measure watch says it is (as

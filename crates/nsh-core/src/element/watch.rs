@@ -131,6 +131,14 @@ pub(crate) struct DirectionWatch {
     pub(crate) rtl: Signal<Option<bool>>,
 }
 
+/// How large the node carrying an element ref shows, as a scale of its
+/// layout size.
+pub(crate) struct ScaleWatch {
+    pub(crate) id: u32,
+    pub(crate) target: RefTarget,
+    pub(crate) scale: Signal<f32>,
+}
+
 /// The views' watches, oldest first.
 #[derive(Default)]
 pub(crate) struct Watches {
@@ -145,6 +153,7 @@ pub(crate) struct Watches {
     pub(crate) measures: Vec<MeasureWatch>,
     pub(crate) directions: Vec<DirectionWatch>,
     pub(crate) directions_dirty: bool,
+    pub(crate) scales: Vec<ScaleWatch>,
 }
 
 impl Watches {
@@ -270,6 +279,13 @@ impl Watches {
         self.next += 1;
         self.directions.push(DirectionWatch { id, target, rtl });
         self.directions_dirty = true;
+        id
+    }
+
+    pub(crate) fn add_scale(&mut self, target: RefTarget, scale: Signal<f32>) -> u32 {
+        let id = self.next;
+        self.next += 1;
+        self.scales.push(ScaleWatch { id, target, scale });
         id
     }
 }

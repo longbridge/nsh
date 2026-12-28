@@ -83,6 +83,7 @@ mod toast;
 mod toggle;
 mod toolbar;
 mod tree;
+mod zoomed_popups;
 
 use std::time::Duration;
 

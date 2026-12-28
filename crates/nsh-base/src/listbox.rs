@@ -57,6 +57,7 @@
 //! combobox of several values toggles the item and stays open.
 
 use std::{
+    cell::Cell,
     cmp::Reverse,
     collections::BinaryHeap,
     hash::{Hash, Hasher},
@@ -75,7 +76,7 @@ use rustc_hash::FxHasher;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    popup::{self, DropdownFrame, OpenChangeReason, Presence},
+    popup::{self, DropdownFrame, OpenChangeReason, Presence, TriggerWidth},
     select::{SelectEntry, SelectGroup, SelectItem},
     terminal::{MENU_CHECK, MENU_UNCHECKED, is_terminal},
 };
@@ -1252,7 +1253,7 @@ pub(crate) fn present(
         parts.cover,
         frame,
         presence,
-        Rc::new(move |sheet| content(lb, width, sheet, parts, hooks.clone())),
+        Rc::new(move |sheet, width| content(lb, width, sheet, parts, hooks.clone())),
     )
 }
 
@@ -1261,7 +1262,7 @@ pub(crate) fn present(
 /// the trigger's.
 fn content(
     lb: Listbox,
-    width: Signal<Option<Points>>,
+    width: TriggerWidth,
     sheet: bool,
     parts: Parts,
     hooks: Hooks,
@@ -1351,7 +1352,7 @@ fn content(
     // back from what they ask of it.
     let fitted = !is_terminal() && !sheet;
     let inside = signal(None::<Points>);
-    let given = move || inside.get().or(width.get()).unwrap_or_default();
+    let given = move || inside.get().or_else(|| width.shown()).unwrap_or_default();
     // While a search is under way no item showing is no answer yet, not
     // no match.
     let empty = when(
@@ -1472,14 +1473,31 @@ fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
 /// It is at least as wide as the trigger (`width`) too. The popup has that
 /// as its minimum already, unless the app's style sets another (`min-w-32`,
 /// meant as one more floor): then this makes up for it, inside the popup's
-/// padding and border. `inside` is told how wide the popup's inside is.
+/// padding and border, and again for each zoom the trigger shows at. `inside`
+/// is told how wide the popup's inside is.
 fn sizer(
     lb: Listbox,
-    width: Signal<Option<Points>>,
+    width: TriggerWidth,
     inside: Signal<Option<Points>>,
     parts: Parts,
 ) -> AnyElement {
     let floor = signal(Points::ZERO);
+    let sides = Rc::new(Cell::new(None::<Points>));
+    effect({
+        let sides = sides.clone();
+        let last = Cell::new(1.0_f32);
+        move || {
+            let scale = width.scale.get();
+            if last.replace(scale) == scale {
+                return;
+            }
+            // Its frame may stay as it is, and then says nothing.
+            if let Some(sides) = sides.get() {
+                let trigger = untracked(|| width.shown()).unwrap_or_default();
+                floor.set((trigger - sides).max(Points::ZERO));
+            }
+        }
+    });
     let entry = computed(move || {
         lb.items.with(|items| {
             let at = widest(items.iter().map(|i| &*i.title).enumerate())?;
@@ -1509,10 +1527,11 @@ fn sizer(
         .self_stretch()
         .on_layout(move |frame: &Bounds<Points>| {
             inside.set(Some(frame.size.width));
-            let sides = frame.origin.x * 2.0;
-            let trigger = width.get_untracked().unwrap_or_default();
-            if frame.size.width + sides + px(0.5) < trigger {
-                floor.set(trigger - sides);
+            let around = frame.origin.x * 2.0;
+            sides.set(Some(around));
+            let trigger = untracked(|| width.shown()).unwrap_or_default();
+            if frame.size.width + around + px(0.5) < trigger {
+                floor.set(trigger - around);
             }
         })
         .child(view().w(move || Length::from(floor.get())))

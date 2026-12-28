@@ -955,14 +955,32 @@ fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
     }
 }
 
+/// How wide a dropdown's trigger is, for what goes at least as wide.
+#[derive(Clone, Copy)]
+pub(crate) struct TriggerWidth {
+    /// As it is laid out.
+    pub(crate) laid: Signal<Option<Points>>,
+    /// The zoom it shows at.
+    pub(crate) scale: ReadSignal<f32>,
+}
+
+impl TriggerWidth {
+    /// As it shows; `None` before it is laid out.
+    pub(crate) fn shown(self) -> Option<Points> {
+        let scale = self.scale.get();
+        self.laid.get().map(|width| width * scale)
+    }
+}
+
 /// A dropdown while it is open (`Select`'s and `Combobox`'s list,
 /// `DatePicker`'s calendar): a popup anchored to the trigger `anchor`
-/// names, at least `width` wide (the trigger's, once it is laid out) and as
-/// wide as its content needs up to the room on its side, unless the app's
-/// popup style sets its width; or a sheet at the bottom over a backdrop, as
-/// the frame's `presentation` has it ([`dropdown_is_sheet`]). It holds what
-/// `content` makes (`true` in a sheet). The popup comes in and goes with
-/// the app's transitions between its look and its states' looks
+/// names, at least as wide as the trigger shows (`width` is the one it is
+/// laid out at, once it is) and as wide as its content needs up to the room
+/// on its side, unless the app's popup style sets its width; or a sheet at
+/// the bottom over a backdrop, as the frame's `presentation` has it
+/// ([`dropdown_is_sheet`]). It holds what `content` makes (`true` in a
+/// sheet, and the trigger's width). The popup comes in and goes with the
+/// app's transitions between its look and its states' looks
 /// ([`PopupPresence`]), the sheet with its motion.
 ///
 /// A change of presentation applies at its next opening: while it is open
@@ -975,7 +993,7 @@ pub(crate) fn dropdown(
     cover: Option<Cover>,
     frame: DropdownFrame,
     presence: Presence,
-    content: Rc<dyn Fn(bool) -> Vec<AnyElement>>,
+    content: Rc<dyn Fn(bool, TriggerWidth) -> Vec<AnyElement>>,
 ) -> AnyElement {
     // Between `shown(true)` and `shown(false)`: on its way out it is still
     // there.
@@ -1034,7 +1052,7 @@ fn presented(
     cover: Option<Cover>,
     frame: DropdownFrame,
     presence: Presence,
-    content: Rc<dyn Fn(bool) -> Vec<AnyElement>>,
+    content: Rc<dyn Fn(bool, TriggerWidth) -> Vec<AnyElement>>,
 ) -> AnyElement {
     let open = presence.open.clone();
     let motion = SheetMotion::new(move || sheet && open(), || Placement::Bottom);
@@ -1111,7 +1129,12 @@ fn presented(
         if let Some(cover) = cover {
             cover.shown.set(false);
         }
-        let content = content(sheet);
+        // Followed only while it is there.
+        let width = TriggerWidth {
+            laid: width,
+            scale: anchor.shown_scale(),
+        };
+        let content = content(sheet, width);
         let cancel = {
             let dismiss = presence.dismiss.clone();
             move || dismiss(OpenChangeReason::Cancel)
@@ -1165,7 +1188,7 @@ fn presented(
         let room_w = move || room.get().map_or_else(|| window().width, |r| r.width);
         let room_h = move || room.get().map_or_else(|| window().height, |r| r.height);
         let least = move || {
-            let width = width.get().unwrap_or_default();
+            let width = width.shown().unwrap_or_default();
             let width = if width > ring {
                 width - ring
             } else {

@@ -423,6 +423,29 @@ impl ElementRef {
         rtl.read_only()
     }
 
+    /// How large the element carrying the ref shows, as a scale of the size
+    /// it is laid out at: the zoom of the scroll views around it. `on_layout`
+    /// and [`Self::measure`] give the layout size, which a zoom leaves as it
+    /// is; what is made as large as the element shows multiplies by this.
+    /// 1 without an element. Followed until the current owner is disposed.
+    #[doc(hidden)]
+    pub fn shown_scale(&self) -> ReadSignal<f32> {
+        let scale = signal(1.0);
+        if let Some(target) = self.target()
+            && let Some(executor) = target.0.executor.upgrade()
+        {
+            let watches = executor.watches.clone();
+            let id = watches.borrow_mut().add_scale(target, scale);
+            let weak = Rc::downgrade(&watches);
+            cleanup(move || {
+                if let Some(watches) = weak.upgrade() {
+                    watches.borrow_mut().scales.retain(|watch| watch.id != id);
+                }
+            });
+        }
+        scale.read_only()
+    }
+
     /// The mouse's moves over the element carrying the ref, as
     /// [`super::Interactive::on_mouse_move`], until the current owner is
     /// disposed: for a component that needs them only in a passing state,

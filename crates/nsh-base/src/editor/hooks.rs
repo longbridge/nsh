@@ -158,6 +158,9 @@ pub(crate) struct Hooks {
     /// The editor's outer view's top left in the root view, as the
     /// measure watch last saw it.
     outer_page: Rc<Cell<Option<Point<Points>>>>,
+    /// The zoom the editor shows at: the root view's coordinates are this
+    /// many times the editor's own.
+    scale: ReadSignal<f32>,
     /// Changes when `place` is measured again.
     placed: Signal<u64>,
     hover: Rc<RefCell<Hover>>,
@@ -165,8 +168,10 @@ pub(crate) struct Hooks {
 
 impl Hooks {
     pub(crate) fn new() -> Hooks {
+        let outer = element_ref();
         Hooks {
-            outer: element_ref(),
+            scale: outer.shown_scale(),
+            outer,
             rows: element_ref(),
             place: Rc::default(),
             outer_page: Rc::new(Cell::new(None)),
@@ -297,12 +302,13 @@ pub(crate) fn byte_offset(buffer: &Buffer, units: u32) -> usize {
     rope.char_to_byte(rope.utf16_cu_to_char(units))
 }
 
-/// The hover at `local` of the rows' box (`page` in the root view): the
-/// event and the range it holds for.
+/// The hover at `local` of the rows' box (`page` in the root view, where the
+/// rows show at `scale`): the event and the range it holds for.
 fn hover_at(
     st: &State,
     local: Point<Points>,
     page: Point<Points>,
+    scale: f32,
     modifiers: Modifiers,
 ) -> Option<(EditorHoverEvent, Range<usize>)> {
     let hit = hit(st, local);
@@ -320,13 +326,13 @@ fn hover_at(
             Bounds::new(at, Size::new(px(0.0), height))
         });
     // The pointer says exactly where the rows are now.
-    let rows_page = page - local;
+    let rows_page = page - local * scale;
     let event = EditorHoverEvent {
         position: st.position(hit.offset),
         offset: utf16_offset(&st.buffer, hit.offset),
         range: editor_range(st, &word),
         page_position: page,
-        page_bounds: Bounds::new(word_box.origin + rows_page, word_box.size),
+        page_bounds: Bounds::new(word_box.origin * scale + rows_page, word_box.size * scale),
         modifiers,
         diagnostics: diagnostics_at(st, hit.offset),
     };
@@ -387,6 +393,16 @@ impl Ed {
         // own hit layer may let pointer events through: keep the origin
         // from the watch, in the batch that moves it.
         let ed = self.clone();
+        let last = Cell::new(1.0_f32);
+        effect(move || {
+            let scale = ed.hooks.scale.get();
+            // A zoom lays nothing out, and one still being measured was
+            // taken at the zoom before.
+            if last.replace(scale) != scale {
+                untracked(|| ed.measure_place());
+            }
+        });
+        let ed = self.clone();
         watch_measure(
             move || ed.hooks.outer.node(),
             move |m: &Measurement, _: Size<Points>| {
@@ -425,10 +441,12 @@ impl Ed {
                     let Some(horizontal) = horizontal.await else {
                         return;
                     };
-                    horizontal.page.x - outer.page.x
+                    horizontal.page.x
                 }
-                None => px(0.0),
+                None => outer.page.x,
             };
+            // Page positions are zoomed with the editor; the rest here is not.
+            let scale = ed.hooks.scale.get_untracked();
             // The rows' place in the editor is where the scroll views really
             // have them, so the scroll is the one that put them there: the
             // rows' top left in the scroll content (laid out with them, in
@@ -437,8 +455,8 @@ impl Ed {
             // gutter, inside a border), less that place. The scroll signal
             // can run ahead of the view (`set_scroll_offset`), so it is not
             // read here.
-            let rows_in_editor = rows.page - outer.page;
-            let viewport = Point::new(viewport_x, vertical.page.y - outer.page.y);
+            let rows_in_editor = (rows.page - outer.page) * scale.recip();
+            let viewport = (Point::new(viewport_x, vertical.page.y) - outer.page) * scale.recip();
             let content = Point::new(ed.rows_left.get_untracked(), ed.rows_top.get_untracked());
             let mut scroll = viewport + content - rows_in_editor;
             if wrap {
@@ -474,8 +492,9 @@ impl Ed {
     /// around it.
     fn pointer_seen(&self, local: Point<Points>, page: Point<Points>) {
         let scroll = self.scroll_offset();
+        let scale = self.hooks.scale.get_untracked();
         if let Some(place) = self.hooks.place.borrow_mut().as_mut() {
-            place.page = page - local - place.rows_at(scroll);
+            place.page = page - (local + place.rows_at(scroll)) * scale;
         }
     }
 
@@ -483,9 +502,10 @@ impl Ed {
     fn place_bounds(&self, local: Bounds<Points>) -> Option<EditorBounds> {
         let place = (*self.hooks.place.borrow())?;
         let origin = local.origin + place.rows_at(self.scroll_offset());
+        let scale = self.hooks.scale.get_untracked();
         Some(EditorBounds {
             bounds: Bounds::new(origin, local.size),
-            page_bounds: Bounds::new(origin + place.page, local.size),
+            page_bounds: Bounds::new(origin * scale + place.page, local.size * scale),
         })
     }
 
@@ -577,6 +597,7 @@ impl Ed {
             &self.st.borrow(),
             pointer.local,
             pointer.page,
+            self.hooks.scale.get_untracked(),
             pointer.modifiers,
         );
         let Some((event, range)) = found else {
@@ -704,7 +725,8 @@ impl Ed {
 
     pub(crate) fn offset_at(&self, page: Point<Points>) -> Option<u32> {
         let place = (*self.hooks.place.borrow())?;
-        let local = page - place.page - place.rows_at(self.scroll_offset());
+        let scale = self.hooks.scale.get_untracked();
+        let local = (page - place.page) * scale.recip() - place.rows_at(self.scroll_offset());
         let st = self.st.borrow();
         Some(utf16_offset(&st.buffer, st.offset_at(local)))
     }
@@ -814,8 +836,14 @@ mod tests {
     #[test]
     fn a_hover_is_over_the_word_and_holds_inside_it() {
         let st = state("let foo = 1;");
-        let (event, range) = hover_at(&st, at(52.0, 5.0), at(152.0, 105.0), Modifiers::default())
-            .expect("over `foo`");
+        let (event, range) = hover_at(
+            &st,
+            at(52.0, 5.0),
+            at(152.0, 105.0),
+            1.0,
+            Modifiers::default(),
+        )
+        .expect("over `foo`");
         assert_eq!(range, 4..7);
         assert_eq!(event.position, EditorPosition::new(0, 5));
         assert_eq!(event.offset, 5);
@@ -828,12 +856,29 @@ mod tests {
             event.page_bounds,
             Bounds::new(at(140.0, 100.0), Size::new(px(30.0), px(20.0)))
         );
+        // Zoomed, the pointer at the same place of the rows.
+        for (zoom, word) in [
+            (
+                0.5,
+                Bounds::new(at(120.0, 100.0), Size::new(px(15.0), px(10.0))),
+            ),
+            (
+                2.0,
+                Bounds::new(at(180.0, 100.0), Size::new(px(60.0), px(40.0))),
+            ),
+        ] {
+            let page = at(100.0 + 52.0 * zoom, 100.0 + 5.0 * zoom);
+            let (event, _) =
+                hover_at(&st, at(52.0, 5.0), page, zoom, Modifiers::default()).unwrap();
+            assert_eq!(event.page_bounds, word, "at {zoom}");
+        }
         assert!(holds(&range, 6));
         assert!(!holds(&range, 7));
         // A blank is a run of its own.
-        let (_, blank) = hover_at(&st, at(32.0, 5.0), at(0.0, 0.0), Modifiers::default()).unwrap();
+        let (_, blank) =
+            hover_at(&st, at(32.0, 5.0), at(0.0, 0.0), 1.0, Modifiers::default()).unwrap();
         assert_eq!(blank, 3..4);
-        assert!(hover_at(&st, at(500.0, 5.0), at(0.0, 0.0), Modifiers::default()).is_none());
+        assert!(hover_at(&st, at(500.0, 5.0), at(0.0, 0.0), 1.0, Modifiers::default()).is_none());
     }
 
     #[test]
