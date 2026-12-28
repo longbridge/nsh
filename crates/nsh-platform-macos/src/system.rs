@@ -581,7 +581,7 @@ fn install(mtm: MainThreadMarker) {
 }
 
 /// This thread's surfaces.
-fn surfaces() -> Vec<Rc<Surface>> {
+pub(crate) fn surfaces() -> Vec<Rc<Surface>> {
     SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
         s.surfaces.retain(|w| w.strong_count() > 0);

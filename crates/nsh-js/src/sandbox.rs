@@ -32,6 +32,8 @@ use nsh_core::js::Limits;
 use nsh_core::time::Instant;
 use rquickjs::{Ctx, allocator::Allocator};
 
+use crate::standard::scheduler::VmThread;
+
 /// The VM's allocator: enforces the heap limit itself and records a refused
 /// allocation. QuickJS reports running out in several ways (an
 /// `InternalError`, a `null` exception when even that cannot be allocated,
@@ -309,12 +311,19 @@ impl Budget {
     pub(crate) fn interrupt_handler(
         &self,
         stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Box<dyn FnMut() -> bool> {
-        let deadline = self.deadline.clone();
-        let tripped = self.tripped.clone();
-        let phase = self.phase.clone();
-        let cut_off = self.cut_off.clone();
+    ) -> Box<dyn FnMut() -> bool + Send> {
+        // SAFETY: only the runtime it is set on calls and drops the handler, on
+        // the VM's thread (see `VmThread`).
+        let budget = unsafe {
+            VmThread::new((
+                self.deadline.clone(),
+                self.tripped.clone(),
+                self.phase.clone(),
+                self.cut_off.clone(),
+            ))
+        };
         Box::new(move || {
+            let (deadline, tripped, phase, cut_off) = budget.get();
             if stop
                 .as_ref()
                 .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))

@@ -178,7 +178,7 @@ impl ComponentContext {
 
     fn focus_move(&self, forward: bool) {
         let view = self.view.clone();
-        glib::MainContext::default().invoke(move || {
+        crate::surface::run_on_main(move || {
             if let Some(view) = view.upgrade() {
                 focus_from(&view, forward);
             }

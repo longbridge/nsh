@@ -754,7 +754,7 @@ fn should_set_ambient(category: &NSString) -> bool {
 /// CoreMedia's `CMTime`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-struct CMTime {
+pub(crate) struct CMTime {
     value: i64,
     timescale: i32,
     flags: u32,
@@ -780,7 +780,7 @@ impl CMTime {
     }
 
     /// The time, or `None` when invalid or indefinite (a live stream).
-    fn duration(&self) -> Option<Duration> {
+    pub(crate) fn duration(&self) -> Option<Duration> {
         if self.flags & 1 == 0 || self.flags & 0x10 != 0 || self.timescale <= 0 || self.value < 0 {
             None
         } else {
@@ -1213,7 +1213,7 @@ fn load(framework: &CStr) -> bool {
     loaded
 }
 
-fn av_foundation() -> bool {
+pub(crate) fn av_foundation() -> bool {
     static LOADED: OnceLock<bool> = OnceLock::new();
     *LOADED.get_or_init(|| load(c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation"))
 }

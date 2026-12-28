@@ -26,6 +26,10 @@ the drag of another app in split screen or a freeform window, or the app's own
 selected text, which `TextView` drags when held. It reads only the text the drag
 carries (an item's text, or its HTML as text), never a content URI.
 
+Android sends a drag's events to the window under it, and a modal is a window of its own, so the surface's
+view and each modal's content have a listener (`FileDrops`, `ModalHost.Container`). A drop's point is in the
+window it was let go in.
+
 On Android an app may read a dropped file from then on, so another app's drag, like the clipboard
 (`ClipboardReads.java`, `InputBox.pasted`), gives only that app's own content: `file:` paths and URIs of
 this app's own providers are left out (`ShareReceiver.foreign`), except for the image it copied with
@@ -57,8 +61,10 @@ the read files in `files` or classified web links in `links` at the drop, and
   backend sends one only when `nsh_core::input::file_drag_moved` says it is
   new, and nothing is read or converted for a destination that does not
   listen. The engine merges them as mouse moves: the latest per frame, and
-  always before the event after it (`State::mouse_moves`). iOS, Android and
-  the GPUI backend do not raise it.
+  always before the event after it (`State::mouse_moves`). Android tells a
+  drag's place only as it moves (`ACTION_DRAG_LOCATION`) and never the keys,
+  so `modifiers` is empty there (`FileDrops.over`). iOS and the GPUI backend
+  do not raise it.
 - `Interactive::on_file_drop(listener)` receives
   `FileDropEvent { uris, mime_types, page_position, files, links, modifiers }`.
   `modifiers` are the keys held at the release: OLE's `grfKeyState` of
