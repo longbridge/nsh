@@ -59,7 +59,7 @@ use nsh_core::{
     Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
     canvas::render::RenderFailure,
     geometry::{DevicePixels, point, px, size},
-    keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers},
+    keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers, OVERLAY_ESCAPE},
     notifications::NotificationCommand,
 };
 use nsh_engine::{
@@ -1082,6 +1082,7 @@ fn page() -> Environment {
 
 /// What the page knows about the user and the device, as JSON: `idiom`
 /// (`"phone"`, `"pad"`, `"desktop"`), `locale` (a BCP 47 tag), `rtl`,
+/// `explicitDirection` (`rtl` is the page's own, not the locale's),
 /// `reduceMotion`, `accentColor` (`{ light, dark }` hex colors, `null`
 /// without one), `fontScale`, `uiScale` (the page's interface zoom over
 /// the app: `Core::set_ui_scale`), `pixelRatio`, `safeArea` (`[top, right,
@@ -1168,6 +1169,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         env.locale_settings.time_zone = zone;
     }
     env.rtl = flag("rtl").unwrap_or(env.rtl);
+    env.explicit_direction = flag("explicitDirection").unwrap_or(env.explicit_direction);
     env.apple_keyboard = flag("appleKeyboard").unwrap_or(env.apple_keyboard);
     env.reduce_motion = flag("reduceMotion").unwrap_or(env.reduce_motion);
     if let Some(accent) = value.get("accentColor") {
@@ -1227,6 +1229,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.locale = env.locale;
         e.locale_settings = env.locale_settings;
         e.rtl = env.rtl;
+        e.explicit_direction = env.explicit_direction;
         e.apple_keyboard = env.apple_keyboard;
         e.reduce_motion = env.reduce_motion;
         e.accent_color = env.accent_color;
@@ -1755,7 +1758,12 @@ fn flush() {
                     // is matched too.
                     let used = !keymap.is_empty() || keymap.takes_typed();
                     let keymap = used.then(|| keymap.clone());
+                    let was = nsh_overlay_escape();
                     KEYMAP.with(|k| *k.borrow_mut() = keymap);
+                    let now = nsh_overlay_escape();
+                    if was != now {
+                        out.overlay_escape(now >= 0.0);
+                    }
                     continue;
                 }
                 match item {
@@ -2800,6 +2808,36 @@ pub extern "C" fn nsh_press_outside(x: f32, y: f32) -> f64 {
         app.control
             .press_beyond_root(nsh_core::geometry::point(Points(x), Points(y)))
     })
+}
+
+/// A press at `x`, `y` in the root view's coordinates that the page of web
+/// view `id` took: no event of the player's page tells the overlays.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_press_on_native(id: u32, x: f32, y: f32) -> f64 {
+    send(|app| {
+        app.control
+            .press_on_native(id, nsh_core::geometry::point(Points(x), Points(y)))
+    })
+}
+
+/// The binding a plain Escape fires when it cancels an open overlay or a
+/// drag and drop, else -1. An app's own `escape` binding does not count: a web view's page keeps
+/// the key unless something open closes on it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_overlay_escape() -> f64 {
+    let escape = Keystroke {
+        modifiers: Modifiers::default(),
+        key: Key::Escape,
+    };
+    let found = KEYMAP.with(|k| {
+        k.borrow().as_ref().map_or(KeyMatch::None, |k| {
+            k.find_at(nsh_core::ROOT_ID, escape, true, false, false)
+        })
+    });
+    match found {
+        KeyMatch::Fire(id @ OVERLAY_ESCAPE..) => id as f64,
+        _ => -1.0,
+    }
 }
 
 /// The platform presents root `id` (a screen or modal) at `width` ×

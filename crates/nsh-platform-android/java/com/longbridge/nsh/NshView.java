@@ -1133,6 +1133,14 @@ public class NshView extends FrameLayout {
      * otherwise.
      */
     private int activityLifecycle;
+    /** The videos, which hear when the activity stops and starts again ({@link VideoBox#stoppedChanged}). */
+    final java.util.ArrayList<VideoBox> videos = new java.util.ArrayList<>();
+
+    /** Whether the activity is stopped: the app is in the background, or another activity covers this one. */
+    boolean stopped() {
+        return activityLifecycle == 2;
+    }
+
     /** The app's windows gained or lost the focus. */
     private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
@@ -1269,9 +1277,10 @@ public class NshView extends FrameLayout {
         float[] previous = safe;
         safe = new float[] {top / density, right / density, bottom / density, left / density};
         java.util.Locale locale = hostLocale != null ? hostLocale : java.util.Locale.getDefault();
-        float fontScale = hostFontScale > 0 && !Float.isInfinite(hostFontScale) ? hostFontScale : c.fontScale;
+        boolean ownScale = hostFontScale > 0 && !Float.isInfinite(hostFontScale);
+        float fontScale = ownScale ? hostFontScale : c.fontScale;
         float reported = modalKeyboard > 0 ? modalKeyboard : ime;
-        Native.environment(handle, new float[] {
+        float[] values = {
             top / density, right / density, bottom / density, left / density, reported / density, (float) keyboardDuration, fontScale,
             android.text.TextUtils.getLayoutDirectionFromLocale(java.util.Locale.getDefault()) == LAYOUT_DIRECTION_RTL ? 1 : 0,
             // "Remove animations" sets the animator scale to 0.
@@ -1288,7 +1297,8 @@ public class NshView extends FrameLayout {
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
             hostUiScale,
-        }, dark, locale.toLanguageTag(), timeZone,
+        };
+        Native.environment(handle, withFontCurve(values, !ownScale), dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
                 // per-app language included), after the embedding app's own.
                 (hostLocale != null ? hostLocale.toLanguageTag() + "," : "") + c.getLocales().toLanguageTags(),
@@ -1308,6 +1318,25 @@ public class NshView extends FrameLayout {
         // Screens report their own insets only when their options change, so
         // a page already shown would keep the old safe area.
         if (!java.util.Arrays.equals(previous, safe)) mounter.reportAllScreenInsets();
+    }
+
+    /** The font sizes a curve is sampled at (`FONT_CURVE_SIZES` in `nsh-core`): the points of the system's own tables. */
+    private static final float[] CURVE_SIZES = {8, 10, 12, 14, 18, 20, 24, 30, 100};
+
+    /**
+     * {@code values} and the size the system draws text of each of {@link #CURVE_SIZES} at: from Android 14 on, a large
+     * font size setting grows large text less than small text. 0 where every text grows as much: at the default setting,
+     * without {@code system}, for the embedding app's own text size, and before Android 14.
+     */
+    private float[] withFontCurve(float[] values, boolean system) {
+        float[] all = java.util.Arrays.copyOf(values, values.length + CURVE_SIZES.length);
+        if (!system || Build.VERSION.SDK_INT < 34 || getResources().getConfiguration().fontScale == 1) return all;
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        for (int i = 0; i < CURVE_SIZES.length; i++) {
+            all[values.length + i] = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, CURVE_SIZES[i], metrics)
+                    / metrics.density;
+        }
+        return all;
     }
 
     /**
@@ -1376,7 +1405,11 @@ public class NshView extends FrameLayout {
     /** The view's activity reported `state` (`lifecycle()`'s values). */
     private void activityState(Activity activity, int state) {
         if (activity != activity(getContext())) return;
+        boolean wasStopped = stopped();
         activityLifecycle = state;
+        if (stopped() != wasStopped) {
+            for (VideoBox video : new java.util.ArrayList<>(videos)) video.stoppedChanged();
+        }
         if (state != 2 && jsFrameHeld) {
             jsFrameHeld = false;
             Choreographer.getInstance().postFrameCallback(jsFrame);

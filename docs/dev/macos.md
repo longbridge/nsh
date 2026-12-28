@@ -1071,7 +1071,10 @@ closes, if the focus fell to the root or the window meanwhile: Escape on a
 popover returns to its trigger. A field edits in the window's shared field
 editor, which leaves the tree when editing ends, so the input that owns the
 editor is what is remembered; it comes back through `focus()`, with the caret
-at the end and its text not selected. A view that can no longer take the focus
+at the end and its text not selected. A web view whose page has the keyboard
+is remembered too, though it is no Tab stop, and hands the keyboard to its page
+again (`native::focus_page`); a `focusable` one that had the focus itself, as
+Tab gives it, gets it back itself. A view that can no longer take the focus
 (disabled, no longer a stop, `pointerEvents` none, hidden, detached)
 is skipped, and so is one a newer modal still covers: nothing under the
 newest modal is focused. When a lower modal closes under a newer one, the

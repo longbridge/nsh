@@ -20,6 +20,8 @@
 //! controls in angle brackets.
 //! The writer escapes plain URLs and email addresses so they stay unlinked.
 //! When bold and italic start together, the longer run opens first.
+//! When marked punctuation touches a word, a character reference for the
+//! adjacent letter lets the delimiter open or close.
 //! Headings use character references for leading and trailing spaces and tabs.
 //! Multiline headings use setext underlines where possible. A hard break
 //! at the end or in levels three to six reads back as a text newline.
@@ -39,6 +41,7 @@ use std::{
     cell::Cell,
     collections::{BTreeSet, HashMap},
     fmt::Write as _,
+    ops::Range,
 };
 
 use markdown::mdast;
@@ -46,7 +49,7 @@ use serde_json::Value;
 
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
-    mdast_parse::html_end,
+    mdast_parse::{html_end, is_punctuation},
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
         model::{Attrs, Fragment, Mark, Node, Schema},
@@ -1138,24 +1141,32 @@ impl Writer<'_> {
 
     /// A textblock's inline content with its marks.
     fn inline(&self, block: &Fragment, heading_level: Option<u64>) -> String {
+        if block.child_count() == 0 {
+            return String::new();
+        }
         let n = self.names;
         let mut out = String::new();
         let mut open: Vec<Mark> = Vec::new();
+        let mut marks = Vec::new();
         let mut line_start = true;
         let mut pending_break = None;
+        let mut word_start = None;
         for i in 0..block.child_count() {
             let child = block.child(i);
-            let mut marks: Vec<Mark> = child
-                .marks()
-                .iter()
-                .filter(|m| {
-                    let name = m.ty.name();
-                    name != n.code && (n.mark_names().contains(&name) || name == n.strike)
-                })
-                .cloned()
-                .collect();
-            let code = child.marks().iter().any(|m| m.ty.name() == n.code);
-            let link = child.marks().iter().find(|m| m.ty.name() == n.link);
+            marks.clear();
+            let mut code = false;
+            let mut link = None;
+            for mark in child.marks() {
+                let name = mark.ty.name();
+                if name == n.link {
+                    link.get_or_insert(mark);
+                }
+                if name == n.code {
+                    code = true;
+                } else if n.mark_names().contains(&name) || name == n.strike {
+                    marks.push(mark.clone());
+                }
+            }
             // Move a whitespace-only link with its label. Only keep emphasis
             // already open that can close after the link or continues past it.
             if link.is_some() && !code && marks.len() > 1 && self.space_label(child) {
@@ -1174,8 +1185,10 @@ impl Writer<'_> {
                 .iter()
                 .take_while(|m| marks.iter().any(|x| x.eq(m)))
                 .count();
-            marks.retain(|m| !open[..keep].iter().any(|o| o.eq(m)));
-            marks.splice(0..0, open[..keep].iter().cloned());
+            if keep != 0 {
+                marks.retain(|m| !open[..keep].iter().any(|o| o.eq(m)));
+                marks.splice(0..0, open[..keep].iter().cloned());
+            }
             // Closing an enclosing link or strike can split a run of
             // nested emphasis even though the next node continues it.
             let reopen_emphasis = open
@@ -1205,15 +1218,21 @@ impl Writer<'_> {
             }
             // Close the open marks this child does not continue, from the
             // innermost, with trailing whitespace moved after them.
+            let mut before = out.len();
             if keep < open.len() {
-                self.close_marks(&mut out, &open[keep..], Some(child));
+                if self.close_marks(&mut out, &open[keep..], Some(child)) {
+                    // The moved space already separates the closing marks.
+                    before = out.len();
+                }
                 open.truncate(keep);
             }
+            let between = out.len();
             // A soft break belongs between the marks that just closed
             // and any that open here. Continuing marks stay open across it.
             if let Some((br, referenced)) = pending_break.take() {
                 line_start = write_soft_break(&mut out, br, referenced);
             }
+            let mut label_mark = false;
             let mut content = if let Some(mut text) = text {
                 if code {
                     code_span(text)
@@ -1271,18 +1290,20 @@ impl Writer<'_> {
                     } else {
                         (text, line_start)
                     };
-                    // A URL can swallow a line ending reference, or a
-                    // delimiter inside a label that starts after a break.
-                    let label_break = link.is_some_and(|link| {
-                        trailing_break
-                            || text.contains(['\r', '\n'])
-                            || next.is_some_and(|node| {
-                                ((i > 0 && line_start && marks.len() > 1)
-                                    || node.text().is_some_and(|s| s.starts_with(['\r', '\n'])))
-                                    && link.is_in_set(node.marks())
-                                    && !text.ends_with(char::is_whitespace)
-                            })
+                    // A bare URL can swallow a delimiter or a character
+                    // reference where the link label changes marks.
+                    let label_next = link.and_then(|link| {
+                        next.filter(|node| {
+                            link.is_in_set(node.marks()) && !text.ends_with(char::is_whitespace)
+                        })
                     });
+                    let label_break = link.is_some()
+                        && (trailing_break
+                            || text.contains(['\r', '\n'])
+                            || label_next.is_some_and(|node| {
+                                (i > 0 && line_start && marks.len() > 1)
+                                    || node.text().is_some_and(|s| s.starts_with(['\r', '\n']))
+                            }));
                     // A bare www. can become a link once the leading spaces
                     // move outside the opening delimiter. In a label they
                     // can rejoin the URL when the Markdown is read back.
@@ -1297,6 +1318,7 @@ impl Writer<'_> {
                     } else {
                         0
                     };
+                    label_mark = label_next.is_some_and(touches_mark);
                     escape(text, line_start, single_line, start, label_break)
                 }
             } else if child.ty().name() == n.hard_break {
@@ -1316,7 +1338,7 @@ impl Writer<'_> {
             if i > 0 && heading_level.is_none() && content.starts_with(['\r', '\n']) {
                 escape_trailing_space(&mut out);
             }
-            if keep < marks.len() {
+            let text = if keep < marks.len() {
                 // Keep an internal space inside the reopened run. Only
                 // the first character has to touch the delimiter.
                 if reopen_emphasis && content.starts_with([' ', '\t']) {
@@ -1351,13 +1373,38 @@ impl Writer<'_> {
                         if mark.ty.name() == n.link && out.ends_with('!') {
                             out.insert(out.len() - 1, '\\');
                         }
-                        out.push_str(&self.open(mark));
+                        out.push_str(self.open(mark));
                     }
-                    open.extend_from_slice(&marks[keep..]);
-                    out.push_str(trimmed);
+                    // The marks already start with the open ones we kept.
+                    std::mem::swap(&mut open, &mut marks);
                 }
+                trimmed
             } else {
-                out.push_str(&content);
+                &content
+            };
+            // A single plain run can become the output. Otherwise let it
+            // grow as we append, without retaining spare escape capacity.
+            if out.is_empty() && block.child_count() == 1 && content.capacity() == content.len() {
+                out = content;
+            } else {
+                let text = if before > 0
+                    && before < out.len()
+                    && !text.is_empty()
+                    // Only skip an outside space. A link's closing bracket
+                    // can sit between trailing whitespace and the delimiter.
+                    && (before != between || !out.as_bytes()[before - 1].is_ascii_whitespace())
+                    && (between != out.len() || !text.as_bytes()[0].is_ascii_whitespace())
+                {
+                    protect_mark_boundary(&mut out, before..between, text, &mut word_start)
+                } else {
+                    word_start = None;
+                    text
+                };
+                let start = out.len();
+                out.push_str(text);
+                if label_mark {
+                    escape_label_url(&mut out, start);
+                }
             }
             line_start = matches!(out.as_bytes().last(), Some(b'\r' | b'\n'));
         }
@@ -1502,23 +1549,23 @@ impl Writer<'_> {
         }
     }
 
-    fn open(&self, mark: &Mark) -> String {
+    fn open(&self, mark: &Mark) -> &'static str {
         let n = self.names;
         let name = mark.ty.name();
         if name == n.strong {
-            "**".into()
+            "**"
         } else if name == n.emphasis {
-            "*".into()
+            "*"
         } else if name == n.strike {
-            "~~".into()
+            "~~"
         } else if name == n.link {
-            "[".into()
+            "["
         } else {
-            String::new()
+            ""
         }
     }
 
-    fn close(&self, mark: &Mark) -> String {
+    fn close(&self, mark: &Mark) -> Cow<'static, str> {
         if mark.ty.name() == self.names.link {
             let attr = |k: &str| {
                 mark.attrs
@@ -1527,9 +1574,92 @@ impl Writer<'_> {
                     .unwrap_or("")
                     .to_string()
             };
-            format!("]({})", destination(&attr("href"), &attr("title")))
+            Cow::Owned(format!("]({})", destination(&attr("href"), &attr("title"))))
         } else {
-            self.open(mark)
+            Cow::Borrowed(self.open(mark))
+        }
+    }
+}
+
+/// CommonMark 0.31 counts Unicode symbols such as 😀 as punctuation.
+/// A delimiter cannot open between a word and punctuation, or close between
+/// punctuation and a word. Write the adjacent word character as a reference
+/// so the delimiter sees punctuation on both sides. Count closing and
+/// opening stars together, but stop at a link bracket or a moved space.
+fn protect_mark_boundary<'a>(
+    out: &mut String,
+    closing: Range<usize>,
+    mut text: &'a str,
+    word_start: &mut Option<usize>,
+) -> &'a str {
+    let (before, marks) = out.split_at(closing.start);
+    let (closed, opened) = marks.split_at(closing.len());
+    let previous = word_start.take();
+    // Numeric references for control characters decode to replacement characters.
+    let word = |c: char| !c.is_whitespace() && !c.is_control() && !is_punctuation(c);
+    let punctuation = |marker, inside| {
+        // markdown-rs also lets stars open or close beside other markers.
+        !(marker == '*' && matches!(inside, '*' | '_' | '~')) && is_punctuation(inside)
+    };
+    if let Some(marker @ ('*' | '~')) = opened.chars().next()
+        && closed.chars().all(|c| c == marker)
+        && let Some(left) = before.chars().next_back()
+        && word(left)
+    {
+        let start = previous.unwrap_or(before.len() - left.len_utf8());
+        let rest = opened.trim_start_matches(marker);
+        let inside = if rest.is_empty() { text } else { rest };
+        let c = inside.chars().next().unwrap();
+        if punctuation(marker, c) {
+            if previous.is_none() && rest.is_empty() {
+                // Only the delimiter follows the letter. Emit both in place.
+                let count = marks.len();
+                out.truncate(start);
+                let _ = write!(out, "&#{};", u32::from(left));
+                out.extend(std::iter::repeat_n(marker, count));
+                return text;
+            }
+            let mut escaped = String::new();
+            for c in before[start..].chars() {
+                if matches!(c, '*' | '~') {
+                    escaped.push(c);
+                } else {
+                    let _ = write!(escaped, "&#{};", u32::from(c));
+                }
+            }
+            out.replace_range(start..before.len(), &escaped);
+        } else if rest.is_empty() && text.len() == c.len_utf8() && word(c) {
+            // In A**B*,C***, encoding B makes it punctuation beside the
+            // opening ** too. Remember the whole chain for one replacement.
+            *word_start = Some(start);
+        }
+    } else if let Some(marker @ ('*' | '~')) = closed.chars().next_back()
+        && opened.chars().all(|c| c == marker)
+        && let Some(right) = text.chars().next()
+        && let Some(left) = before
+            .chars()
+            .chain(closed.trim_end_matches(marker).chars())
+            .next_back()
+        && punctuation(marker, left)
+        && word(right)
+    {
+        let _ = write!(out, "&#{};", u32::from(right));
+        text = &text[right.len_utf8()..];
+    }
+    text
+}
+
+/// A bare URL in the label can swallow the next delimiter or its reference.
+/// Check the emitted prefix too. In particular, a preceding reference can
+/// already prevent a leading `www.` from starting an autolink.
+fn escape_label_url(out: &mut String, start: usize) {
+    let last = out[start..].rsplit([' ', '\t']).next().unwrap();
+    let at = out.len() - last.len();
+    for (i, c) in last.char_indices() {
+        let pos = at + i;
+        if matches!(c, ':' | '.') && autolink_separator(&out[..pos], c, &out[pos + 1..]) {
+            out.insert(pos, '\\');
+            break;
         }
     }
 }
@@ -2454,6 +2584,79 @@ mod tests {
         assert_eq!(out, md);
         let para = doc.child(0);
         assert!(para.child(0).marks().iter().any(|m| m.ty.name() == "bold"));
+    }
+
+    #[test]
+    fn punctuation_at_mark_boundaries_keeps_its_formatting() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let plain = |text: &str| schema.text(text, Vec::new());
+        for name in ["bold", "italic", "strike"] {
+            let mark = schema.mark(name, None).unwrap();
+            let marked = |text: &str| schema.text(text, vec![mark.clone()]);
+            for runs in [
+                vec![marked("计划。"), plain("明天")],
+                vec![plain("Plan"), marked(",next")],
+                vec![plain("点击"), marked("“保存”"), plain("继续")],
+                vec![plain("open"), marked("(file)"), plain("now")],
+                vec![plain("x"), marked("★"), plain("y")],
+                vec![plain("a"), marked("*"), plain("b")],
+            ] {
+                let fragment = Fragment::from(runs);
+                let md = f.serialize_fragment(&fragment);
+                let doc = f.parse(&schema, &md).unwrap();
+                assert_eq!(doc.child(0).content(), &fragment, "{md:?}");
+                assert_eq!(f.serialize(&doc).unwrap(), format!("{md}\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn punctuation_only_needs_references_where_delimiters_cannot_open_or_close() {
+        for md in [
+            "## **计划。**&#26126;天",
+            "[pla&#110;*,next*](/doc)",
+            "> ~~end!~~&#78;ext",
+            "- ***Plan.***&#50;",
+            "&#65;**&#66;*,C***",
+            "**A.***&#66;*",
+            "*😀***&#120; y**",
+            "**a[b\u{c}](/u)**&#110;ext",
+            "计划**明天**。",
+            "a**word**b",
+            "a **(word)** b",
+            "a,**(word)**.b",
+            "a`(word)`b",
+            "a[(word)](/u)b",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, format!("{md}\n"));
+        }
+    }
+
+    #[test]
+    fn addresses_in_labels_leave_marked_punctuation_outside_the_url() {
+        for md in [
+            r"[https\://example.co&#109;**!**&#112;lan](/url)",
+            r"[www\.example.or&#103;~~(x)~~/next](/url)",
+            r"[www\.example.or&#103;**&#65;*,B***](/url)",
+            "[me@example.org**~~(x)~~**next](/url)",
+            r"[abc\@a.org&#13;***next***](/url)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, format!("{md}\n"));
+        }
+        // The break moves out of the inner marks and already separates www.
+        let f = MarkdownFormat::default();
+        let doc = f
+            .parse(
+                &starter::schema(),
+                r"[~~***!&#13;&#10;***&#119;ww.a.org~~***\_***](/u)",
+            )
+            .unwrap();
+        let out = f.serialize(&doc).unwrap();
+        assert_eq!(out, "[~~***!***&#13;&#10;www.a.org~~***\\_***](/u)\n");
+        assert_eq!(round_trip(&out).1, out);
     }
 
     #[test]

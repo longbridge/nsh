@@ -439,7 +439,8 @@ A package on trial is healthy once it has run 10 seconds past its first frame wi
 still responding, or when the user quits the app before then. It then becomes `current.nshpkg`, and its build is
 recorded as accepted. It fails when its code does not load (an exception at the top level of a module, for example) or
 its VM is stopped (a memory or time limit): it is deleted, and the next start runs what ran before. A crash or a forced
-quit during the trial leaves `trying.nshpkg` behind, which the next start deletes. So does a UI that stops
+quit during the trial leaves `trying.nshpkg` behind, which the next start deletes. So does code that blocks for more
+than 200 ms when the user quits, in a `quit` listener for example, and has to be cut off. So does a UI that stops
 responding: the package never proves healthy, and once the app is ended the next start runs what ran before. An error
 thrown later, in an event handler for example, is reported as usual and does not end the trial.
 
