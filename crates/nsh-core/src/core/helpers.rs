@@ -568,6 +568,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
         | M::Animation(_)
         | M::ComponentPropSlots { .. }
         | M::TrackStates { .. }
+        | M::Direction { .. }
         | M::InputContent { .. }
         | M::Remove { .. }
         | M::Delete { .. } => Shown::Nothing,
