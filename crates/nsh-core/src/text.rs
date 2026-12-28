@@ -2391,17 +2391,12 @@ impl TextEngine for ApproxTextEngine {
 
     /// The first line's baseline from the top of the box, below what inline
     /// views reach past its top.
+    #[inline]
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
-        if !prepared.grows {
-            return Some(prepared.baseline);
-        }
-        let mut above = Points::ZERO;
-        prepared.flow(Some(width), |a, row, _| {
-            if row == 0. {
-                above = above.max(prepared.past(a).0);
-            }
-        });
-        Some(prepared.baseline + above)
+        Some(match prepared.grows {
+            true => prepared.grown_baseline(width),
+            false => prepared.baseline,
+        })
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -2555,6 +2550,19 @@ impl ApproxPrepared {
             (a.ascent - self.baseline).max(Points::ZERO),
             (a.descent - below).max(Points::ZERO),
         )
+    }
+
+    /// The first line's baseline, below what views reach past its top. Out of
+    /// line, so that reading that of any other text saves no registers for it.
+    #[cold]
+    fn grown_baseline(&self, width: Points) -> Points {
+        let mut above = Points::ZERO;
+        self.flow(Some(width), |a, row, _| {
+            if row == 0. {
+                above = above.max(self.past(a).0);
+            }
+        });
+        self.baseline + above
     }
 
     /// Its lines, each as much taller as the views on it reach past it, and
