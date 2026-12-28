@@ -2256,6 +2256,7 @@ fn vsync_at(entry: Instant, clock: f64, now: f64, drawn: bool, ticked: Instant) 
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::Cell,
         rc::Rc,
         sync::{Mutex, MutexGuard},
         time::{Duration, Instant},
@@ -2987,6 +2988,199 @@ mod tests {
             surface.defers_batches(),
             "a disappear animation holds batches"
         );
+    }
+
+    /// A loop of value 1 with no end whose one step takes a second, at most
+    /// `frame_rate` frames per second.
+    fn endless(animation: u32, frame_rate: Option<f32>) -> MountItem {
+        let Driver::Timing {
+            to,
+            duration_ms,
+            easing,
+            delay_ms,
+            ..
+        } = timing(1_000.0)
+        else {
+            unreachable!()
+        };
+        MountItem::Animation(AnimationOp::StartComposite {
+            animation,
+            key: animation,
+            spec: Composite::Loop {
+                child: Box::new(Composite::Run {
+                    node: 1,
+                    driver: Driver::Timing {
+                        to,
+                        duration_ms,
+                        easing,
+                        delay_ms,
+                        frame_rate,
+                    },
+                }),
+                iterations: None,
+                reset: true,
+            },
+        })
+    }
+
+    /// A shown view whose opacity follows value 1, and `start`ed animations.
+    fn bound_view(start: Vec<MountItem>) -> Rc<Surface> {
+        let surface = detached_surface();
+        idle_view(&surface, 10, nsh_core::ROOT_ID);
+        let mut items = vec![
+            MountItem::Animation(AnimationOp::CreateValue {
+                node: 1,
+                value: 0.0,
+            }),
+            MountItem::AnimationBindings {
+                id: 10,
+                bindings: vec![(AnimationProp::Opacity, 1)],
+            },
+        ];
+        items.extend(start);
+        surface.apply(&MountBatch { items });
+        assert!(surface.anim_wants_frames());
+        surface
+    }
+
+    #[test]
+    fn a_batch_does_not_wait_for_the_frame_of_a_capped_endless_animation() {
+        let _guard = detached_views_lock();
+        let surface = bound_view(vec![endless(1, Some(30.0))]);
+        assert_eq!(surface.frame_rate(), Some(30.0));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        *surface.rx.borrow_mut() = Some(rx);
+        let send = |id| {
+            let batch = MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                ],
+            };
+            tx.send(super::Message::Batch(batch, None, Default::default()))
+                .unwrap();
+            surface.drain();
+        };
+        send(20);
+        assert!(
+            surface.mounter.borrow().views.contains_key(&20),
+            "the batch waited for the loop's next frame, 33 ms apart (#8693)"
+        );
+        // It did not raise the loop's rate.
+        assert_eq!(surface.frame_rate(), Some(30.0));
+
+        // With an animation that ends beside the loop, batches wait for the
+        // frame as before, and are applied on it.
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 2,
+                    value: 0.0,
+                }),
+                MountItem::AnimationBindings {
+                    id: 20,
+                    bindings: vec![(AnimationProp::Opacity, 2)],
+                },
+                MountItem::Animation(AnimationOp::Start {
+                    node: 2,
+                    animation: 2,
+                    driver: timing(100.0),
+                }),
+            ],
+        });
+        send(21);
+        assert!(!surface.mounter.borrow().views.contains_key(&21));
+        surface.frame(surface.now() + 1.0 / 60.0, 1.0 / 60.0, true);
+        assert!(surface.mounter.borrow().views.contains_key(&21));
+        *surface.rx.borrow_mut() = None;
+    }
+
+    #[test]
+    fn animations_that_end_or_run_at_the_full_rate_hold_batches() {
+        let _guard = detached_views_lock();
+        // Uncapped, the next frame is one refresh away.
+        assert!(bound_view(vec![endless(1, None)]).defers_batches());
+        // Capped, but it ends.
+        let mut driver = timing(1_000.0);
+        if let Driver::Timing { frame_rate, .. } = &mut driver {
+            *frame_rate = Some(30.0);
+        }
+        let ends = MountItem::Animation(AnimationOp::Start {
+            node: 1,
+            animation: 1,
+            driver,
+        });
+        let surface = bound_view(vec![ends]);
+        assert_eq!(surface.frame_rate(), Some(30.0));
+        assert!(surface.defers_batches());
+    }
+
+    #[test]
+    fn capped_endless_keyframes_do_not_hold_batches() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        idle_view(&surface, 10, nsh_core::ROOT_ID);
+        let start = surface.now();
+        let step = Cell::new(0);
+        let frame = || {
+            step.set(step.get() + 1);
+            surface.frame(start + f64::from(step.get()) / 30.0, 1.0 / 30.0, true);
+        };
+        // What `crate::transition` says of a view with keyframes: `looping`
+        // on its first frame that has only endless ones left, and the rate
+        // they ask for on each.
+        let keyframes = |looping: bool, hz: Option<f32>| {
+            let mut told = false;
+            surface.add_frame_callback(move |surface, _| {
+                if looping && !std::mem::replace(&mut told, true) {
+                    surface.cosmetic_frame(true);
+                }
+                if let Some(hz) = hz {
+                    surface.cap_frame(hz);
+                }
+                true.into()
+            });
+        };
+        keyframes(true, Some(30.0));
+        frame();
+        assert_eq!(surface.frame_rate(), Some(30.0));
+        assert!(
+            !surface.defers_batches(),
+            "the batch waits for a 30 Hz frame (#8693)"
+        );
+        // Nor while a deleted view waits to be freed beside them.
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 10 }],
+        });
+        assert!(!surface.defers_batches());
+        // A transition or a scroll glide holds them until it ends.
+        let left = Rc::new(Cell::new(2u32));
+        let steps = left.clone();
+        surface.add_frame_callback(move |_, _| {
+            steps.set(steps.get() - 1);
+            (steps.get() > 0).into()
+        });
+        while left.get() > 0 {
+            assert!(surface.defers_batches());
+            frame();
+        }
+        assert!(!surface.defers_batches());
+        // Keyframes that end, capped or not beside an uncapped cosmetic one
+        // (a scroll indicator's fade), hold them.
+        keyframes(false, Some(30.0));
+        frame();
+        assert!(surface.defers_batches());
+        keyframes(true, None);
+        frame();
+        assert!(surface.defers_batches());
+        surface.stop();
     }
 
     #[test]
