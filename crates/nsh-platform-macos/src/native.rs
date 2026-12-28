@@ -1123,7 +1123,7 @@ pub(crate) fn end_waiting_focus(
 
 /// `focus()` on a web view ([`crate::input::focus_page`]); without WebKit
 /// there is no page to take it.
-fn focus_page(surface: &Rc<Surface>, view: &NshView, reveal: bool) {
+pub(crate) fn focus_page(surface: &Rc<Surface>, view: &NshView, reveal: bool) {
     // The hosts are not borrowed while the first responder moves.
     let web = match surface.native.hosts.borrow().get(&view.id()) {
         Some(Host::Web(web)) => web.web.clone(),

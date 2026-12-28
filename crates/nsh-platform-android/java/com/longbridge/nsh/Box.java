@@ -348,7 +348,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * its frame is the outer box's, so every touch it would take is the
      * outer box's to take.
      */
-    private boolean contentWrapper;
+    boolean contentWrapper;
     private Path clipPath;
 
     private Path clipPath() {
@@ -2060,6 +2060,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         boolean handled = dispatchTouch(e);
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
             tookDown = handled ? e.getDownTime() : -1;
+        } else if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+            tookDown = -1;
         }
         // Interactive glass follows the touches this view or a view inside it took.
         if (decor.glass != null) decor.glass.touch(e, handled);
@@ -2068,7 +2070,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     /**
      * Whether this view, or a view inside it, took the DOWN of a touch: the views on the touch's path, which a
-     * scroll view around asks about to find the pan the touch went to.
+     * scroll view around asks about to find the pan the touch went to. Not once a view around took the touch over.
      *
      * @param downTime the down time of the touch
      * @return whether the touch's DOWN went to this view or into it
@@ -2388,7 +2390,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         return mounter.handlesPress(id);
     }
 
-    private boolean pannable() {
+    /** Whether it has a pan of its own (`pan` values, `onPanStart`, `onPanEnd`). */
+    boolean pannable() {
         return wants(Native.PAN_START) || wants(Native.PAN_END) || mounter.hasPan(id);
     }
 
@@ -2532,8 +2535,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * drag: the drag is its scroll, and the pan takes only what it cannot (a sheet's list scrolls; at its top, a drag
      * down moves the sheet). A scroll view under a button that took the touch does not count. iOS shares the touch
      * the same way, with the scroll views between the touched view and the pan (`pan_touch`, `pan_scroll_handoff`).
+     * {@link TouchTracker} asks it for a `panActivation` too, before the scroll view sees the move.
      */
-    private static boolean scrollTakes(View v, long downTime, float dx, float dy) {
+    static boolean scrollTakes(View v, long downTime, float dx, float dy) {
         if (!(v instanceof ViewGroup)) return false;
         ViewGroup g = (ViewGroup) v;
         for (int i = g.getChildCount() - 1; i >= 0; i--) {
@@ -2542,7 +2546,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             if (c instanceof ScrollBox) {
                 // A scroll view the touch did not go to: nor did it go to anything inside.
                 if (!((ScrollBox) c).took(downTime)) continue;
-                if (((ScrollBox) c).scrolls(dx, dy)) return true;
+                if (!((ScrollBox) c).jsBlocked && ((ScrollBox) c).scrolls(dx, dy)) return true;
             }
             if (scrollTakes(c, downTime, dx, dy)) return true;
         }
@@ -2564,7 +2568,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (pannable() && action == MotionEvent.ACTION_MOVE && !panning && !jsBlocked) {
             float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
             float dx = e.getRawX() - downRawX, dy = e.getRawY() - downRawY;
-            if (panStarts(dx, dy, slop) && !scrollTakes(this, e.getDownTime(), dx, dy)) {
+            // Where its `panActivation` activated, it has the drag: `TouchTracker` asked the scroll views inside.
+            if (panStarts(dx, dy, slop)
+                    && (mounter.activeGate() == this || !scrollTakes(this, e.getDownTime(), dx, dy))) {
                 panDx = dx;
                 panDy = dy;
                 // The DOWN went to the child: the pan starts with this move

@@ -1777,6 +1777,65 @@ fn a_view_in_a_text_stands_on_the_line_by_its_own_first_baseline() {
     assert_eq!(baseline(&mut c, 0).0, Some(Points(3.0 + 15.2)));
 }
 
+/// A view inside a text whose padding is a share of the text's width keeps
+/// its size in another width and moves the text in it, which it goes on
+/// standing on the line by.
+#[test]
+fn a_view_in_a_text_stands_on_the_line_where_its_padding_puts_its_text() {
+    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Text,
+        },
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(
+            4,
+            &[
+                ("width", StyleValue::Number(100.0)),
+                ("height", StyleValue::Number(80.0)),
+                ("paddingTop", StyleValue::Str("10%")),
+            ],
+        ),
+        Op::Create {
+            id: 6,
+            tag: Tag::Text,
+        },
+        style_op(6, &[("fontSize", StyleValue::Number(16.0))]),
+        Op::CreateText {
+            id: 7,
+            text: "NVDA".into(),
+        },
+        insert(6, 7),
+        insert(4, 6),
+        insert(2, 4),
+        insert(ROOT_ID, 2),
+    ];
+    for op in ops {
+        c.apply(op).unwrap();
+    }
+    let baseline = |c: &mut Core<BaselineEngine>| {
+        c.commit().unwrap();
+        let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
+        let cx = c.text_cx(layout);
+        let a = cx.text.attachments[0];
+        (cx.alignments.baseline(a.index), a.height)
+    };
+    // The label's baseline is 15.2 below its top (16 x 0.95), under a tenth
+    // of the text's width.
+    assert_eq!(baseline(&mut c), (Some(Points(32.0 + 15.2)), Points(80.0)));
+    c.set_viewport(size_pt(200.0, 480.0));
+    assert_eq!(baseline(&mut c), (Some(Points(20.0 + 15.2)), Points(80.0)));
+}
+
 /// Only text that takes part in a view's flow gives it its baseline: a
 /// `display: none` text before the label has no box, so the label's
 /// baseline stays the view's, and it is the shown text's once shown; an

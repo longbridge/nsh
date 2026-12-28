@@ -111,6 +111,8 @@ style id:linear-corner backgroundImage linear-gradient(to bottom right, #fffffff
 style id:radial backgroundImage radial-gradient(ellipse farthest-corner at 50% 50%, #ff0000ff, #0000ffff)
 style id:radial-circle backgroundImage radial-gradient(circle farthest-corner at 0% 0%, #ff0000ff, #0000ffff)
 style id:radial-size backgroundImage radial-gradient(ellipse closest-side at 50% 50%, #ff0000ff 20%, #0000ffff)
+style id:radial-length backgroundImage radial-gradient(circle 20 at 50% 50%, #ff0000ff, #0000ffff)
+style id:radial-radii backgroundImage radial-gradient(ellipse 25% 12 at 0% 50%, #ff0000ff, #0000ffff)
 style id:conic backgroundImage conic-gradient(from 0deg at 50% 50%, #ff0000ff, #0000ffff)
 style id:conic-from backgroundImage conic-gradient(from 90deg at 25% 75%, #ff0000ff, #0000ffff)
 style id:repeating backgroundImage repeating-linear-gradient(90deg, #ff0000ff 0%, #0000ffff 10%)

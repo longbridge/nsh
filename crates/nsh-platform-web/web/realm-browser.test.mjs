@@ -238,3 +238,53 @@ test('a web view shows the source given while its first page still loads', { ski
     await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+// A press in a page that reports none is heard as the focus moving into its frame; the player's own moves are no press.
+test('a web view whose loading page is replaced keeps the keyboard, which is no press on it', { skip: !chromium }, async () => {
+  const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+  const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+  const html = `<!doctype html><body><input id="field"><script type="module">
+    import { Player } from '${module}';
+    const check = (ok, message) => { if (!ok) throw Error(message); };
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    try {
+      const p = new Player(document.body.appendChild(document.createElement('div')), { history: false });
+      let presses = 0;
+      p.wasm = {};
+      p.event = () => {};
+      p.pressOnPage = () => presses++;
+      p.installInput();
+      p.op_c(['c', 6, 'web']);
+      const el = p.view(6);
+      p.root.append(el);
+      const give = (text) => p.op_web(['web', 6, null, text, null, null, null, true, false]);
+      field.focus();
+      await wait(50);
+      // Held back, for the pages to be loading still.
+      p.webLoaded = () => {};
+      give('first');
+      const first = el._frameEl;
+      p.focusPage(first);
+      // Two in one turn, then one in a turn of its own.
+      give('second');
+      give('third');
+      await wait(50);
+      check(el._frameEl !== first, 'the page had loaded already');
+      check(presses === 0, presses + ' presses as the page was replaced');
+      check(document.activeElement === el._frameEl, 'the replacing page lost the keyboard');
+      delete p.webLoaded;
+      give('fourth');
+      await wait(300);
+      check(document.activeElement === el._frameEl, 'the page lost the keyboard as it loaded');
+      check(el.children.length === 1, 'an old frame stayed');
+      check(presses === 0, presses + ' presses with none made');
+      field.focus();
+      await wait(50);
+      el._frameEl.focus();
+      await wait(50);
+      check(presses === 1, presses + ' presses after one');
+      document.body.dataset.result = 'passed';
+    } catch (e) { document.body.dataset.result = 'failed: ' + e.message.replaceAll('"', "'"); }
+    </script></body>`;
+  assert.equal(await inChromium('web-view-focus-', html), 'passed');
+});

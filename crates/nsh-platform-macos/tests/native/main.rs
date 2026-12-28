@@ -149,6 +149,8 @@ mod pan_input;
 #[cfg(target_os = "macos")]
 mod popover_input;
 #[cfg(target_os = "macos")]
+mod popover_key_window;
+#[cfg(target_os = "macos")]
 mod popup_key_appearance;
 #[cfg(target_os = "macos")]
 mod popup_menu_dispatch;
@@ -495,6 +497,8 @@ fn main() {
                 glass_overlays::run();
             } else if std::env::var_os("NSH_POPOVER_INPUT_CHECK_ONLY").is_some() {
                 popover_input::run();
+            } else if std::env::var_os("NSH_POPOVER_KEY_WINDOW_CHECK_ONLY").is_some() {
+                popover_key_window::run();
             } else if std::env::var_os("NSH_POPUP_KEY_APPEARANCE_CHECK_ONLY").is_some() {
                 popup_key_appearance::run();
             } else if std::env::var_os("NSH_OVERLAY_ABOVE_DOCK_CHECK_ONLY").is_some() {
@@ -734,6 +738,7 @@ fn main() {
                 shake_input::run();
                 pan_input::run();
                 popover_input::run();
+                popover_key_window::run();
                 popup_key_appearance::run();
                 overlay_above_dock::run();
                 overlay_menu_bar::run();

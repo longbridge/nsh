@@ -142,6 +142,19 @@ impl super::Node {
             || matches!(self.kind, Kind::Scroll | Kind::List | Kind::Stack)
     }
 
+    /// Whether nothing in the node is hit at `p` (its coordinates): `p` is
+    /// outside the bounds of a node that clips, or outside its `clipPath`,
+    /// which cuts the node itself too.
+    fn cuts_off(&self, p: Point<Points>) -> bool {
+        let size = self.frame.size;
+        let inside = p.x.0 >= 0.0 && p.y.0 >= 0.0 && p.x < size.width && p.y < size.height;
+        (!inside && self.clips_hits()) || self.clip_path_cuts(p)
+    }
+
+    fn clip_path_cuts(&self, p: Point<Points>) -> bool {
+        (self.view_style.clip_path()).is_some_and(|c| !c.contains(self.frame.size, p))
+    }
+
     fn hit_slop(&self) -> EdgeInsets {
         self.props
             .as_ref()
@@ -322,15 +335,7 @@ impl<M: TextEngine> Core<M> {
         }
         let size = node.frame.size;
         let inside = p.x.0 >= 0.0 && p.y.0 >= 0.0 && p.x < size.width && p.y < size.height;
-        if !inside && (node.clips_hits() || pointer == PointerEvents::BoxOnly) {
-            return None;
-        }
-        // Outside its `clipPath`, neither the view nor anything in it.
-        if node
-            .view_style
-            .clip_path()
-            .is_some_and(|c| !c.contains(size, p))
-        {
+        if node.cuts_off(p) || (!inside && pointer == PointerEvents::BoxOnly) {
             return None;
         }
         let inner = match node.scroll.as_deref() {
@@ -348,6 +353,114 @@ impl<M: TextEngine> Core<M> {
             children: pointer != PointerEvents::BoxOnly,
             inner,
         })
+    }
+
+    /// Whether a pointer at `page` (in the root view `key` is in) is where
+    /// view `key` shows, with the last layout: no view around it cuts it off
+    /// there ([`super::Node::cuts_off`]), nor its own `clipPath`. Whether
+    /// the pointer is in `key`'s frame is the caller's to check. What is
+    /// around a root view or an overlay does not clip it.
+    ///
+    /// A view clips where it is drawn: one whose place on screen the core
+    /// does not know ([`Self::drawn_shift`]) is taken to cut nothing off,
+    /// rather than to refuse a pointer over what the user sees.
+    pub(super) fn shows_at(&self, key: Key, page: Point<Points>) -> bool {
+        let mut k = key;
+        loop {
+            let node = &self.nodes[k as usize];
+            let clips = (k != key && node.clips_hits()) || node.view_style.clip_path().is_some();
+            if clips
+                && valid(&node.frame)
+                && let Some((dx, dy)) = self.drawn_shift(k)
+            {
+                let PageOrigin { scale, offset, .. } = self.page_origin(k);
+                let p = point(
+                    Points((page.x.0 - dx - offset.0) / scale),
+                    Points((page.y.0 - dy - offset.1) / scale),
+                );
+                if node.clip_path_cuts(p) || (k != key && node.cuts_off(p)) {
+                    return false;
+                }
+            }
+            if node.parent == NO_KEY || node.is_overlay() || self.own_root_view(k) {
+                return true;
+            }
+            k = node.parent;
+        }
+    }
+
+    /// How far from where [`Self::measure`] places view `key` it is drawn,
+    /// on its page: moved by its own and its ancestors' translations and by
+    /// the scroll views that pin them (`position: sticky`, a list's sticky
+    /// rows). `None` when that is no known translation: a scale, a rotation,
+    /// an animated value, a row of a mirrored list.
+    fn drawn_shift(&self, key: Key) -> Option<(f32, f32)> {
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut k = key;
+        loop {
+            let node = &self.nodes[k as usize];
+            let (dx, dy) = self.translation_of(node)?;
+            let (px, py) = self.pin_shift(k)?;
+            let scale = self.page_origin(k).scale;
+            x += (dx + px) * scale;
+            y += (dy + py) * scale;
+            if node.parent == NO_KEY || node.is_overlay() || self.own_root_view(k) {
+                return Some((x, y));
+            }
+            k = node.parent;
+            if (self.nodes[k as usize].list.as_ref()).is_some_and(|l| l.horizontal && l.mirrored) {
+                return None;
+            }
+        }
+    }
+
+    /// What `node`'s transform moves it by, when it only does that.
+    fn translation_of(&self, node: &super::Node) -> Option<(f32, f32)> {
+        use crate::{animation::AnimationProp, transform::TransformKind as T};
+        let ops = node.view_style.transform.ops();
+        let animated = |(prop, _): &(AnimationProp, _)| matches!(prop, AnimationProp::Transform(_));
+        if !ops.is_empty() && node.rare().animated.iter().any(animated) {
+            return None;
+        }
+        let size = node.frame.size;
+        let (mut x, mut y) = (0.0, 0.0);
+        for op in ops {
+            match op.kind {
+                T::TranslateX => x += op.value,
+                T::TranslateY => y += op.value,
+                T::TranslateXFraction => x += op.value * size.width.0,
+                T::TranslateYFraction => y += op.value * size.height.0,
+                kind if op.value == kind.identity() => {}
+                _ => return None,
+            }
+        }
+        Some((x, y))
+    }
+
+    /// How far the scroll view around sticky view or list row `key` holds it
+    /// from where it is laid out; `None` when an animated value has a say.
+    fn pin_shift(&self, key: Key) -> Option<(f32, f32)> {
+        let node = &self.nodes[key as usize];
+        if node.kind != Kind::Cell && node.rare().sticky.is_none() {
+            return Some((0.0, 0.0));
+        }
+        let Some((view, horizontal)) = self.sticky_scroller(key) else {
+            return Some((0.0, 0.0));
+        };
+        let view = &self.nodes[view as usize];
+        let pinned = view.scroll.as_deref().and_then(|scroll| {
+            let range = scroll.page_sticky.iter().find(|r| r.cell == node.id)?;
+            Some((range, self.content_offset(view, scroll)))
+        });
+        let Some((range, (x, y))) = pinned else {
+            return Some((0.0, 0.0));
+        };
+        if range.offset.is_some() {
+            return None;
+        }
+        let along = Points(if horizontal { x } else { y });
+        let by = crate::scroll::sticky_shift(along, Points(range.start), Points(range.end)).0;
+        Some(if horizontal { (by, 0.0) } else { (0.0, by) })
     }
 
     /// The first `Some` `f` gives for the children of `key` a pointer at

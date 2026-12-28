@@ -20,7 +20,7 @@
 use std::{cell::Cell, iter::successors, rc::Rc};
 
 use nsh_core::{
-    Color, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
+    Bounds, Color, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
     StickyCell, ViewKind,
     geometry::{Percentage, Radians, point},
     input::scroll_target,
@@ -853,13 +853,16 @@ fn key_move(event: &KeyEvent) -> Option<(bool, KeyMove)> {
     shared::vk_key_move(event.vk, m.shift, m.ctrl)
 }
 
-/// Scrolls the scroll views around `target` (animated) so that it shows,
-/// as iOS and Android do for the focused field: text inputs call it when
-/// they get the focus.
-pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
+/// Scrolls the scroll views around `target` (animated) so that `local_rect`
+/// (in `target`'s local coordinates) shows.
+pub(crate) fn reveal_rect(surface: &Rc<Surface>, target: &NshView, local_rect: Bounds<Points>) {
     let Some(bounds) = target.to_root().and_then(|m| {
-        let s = target.state();
-        m.bounds(0.0, 0.0, s.frame.size.width.0, s.frame.size.height.0)
+        m.bounds(
+            local_rect.origin.x.0,
+            local_rect.origin.y.0,
+            local_rect.size.width.0,
+            local_rect.size.height.0,
+        )
     }) else {
         return;
     };
@@ -892,6 +895,18 @@ pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
             moved_y += moved;
         }
     }
+}
+
+/// Scrolls the scroll views around `target` (animated) so that it shows,
+/// as iOS and Android do for the focused field: text inputs call it when
+/// they get the focus.
+pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
+    let size = target.state().frame.size;
+    reveal_rect(
+        surface,
+        target,
+        crate::geom::rect(0.0, 0.0, size.width.0, size.height.0),
+    );
 }
 
 /// Keyboard scrolling (arrows by a line, Page Up / Page Down and Space /
@@ -936,6 +951,13 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
         shared::desktop_key_scroll(host, m, horizontal);
     });
     true
+}
+
+#[cfg(test)]
+pub(crate) fn settle_key_scroll(surface: &Rc<Surface>, view: &NshView) -> Points {
+    let end = surface.clock() * 1000.0 + 10_000.0;
+    let _ = shared::frame(&Host::new(surface, view), end);
+    view.state().scroll.as_ref().unwrap().y
 }
 
 /// The scroll view a key moving towards `sign` along an axis moves, from
@@ -1343,12 +1365,6 @@ mod tests {
             crate::input::pick_view(&root, 10.0, 30.0),
             Some(cell.clone())
         );
-    }
-
-    fn settle_key_scroll(surface: &Rc<Surface>, view: &NshView) -> Points {
-        let end = surface.clock() * 1000.0 + 10_000.0;
-        let _ = shared::frame(&Host::new(surface, view), end);
-        view.state().scroll.as_ref().unwrap().y
     }
 
     #[test]

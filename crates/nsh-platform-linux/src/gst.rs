@@ -72,11 +72,11 @@ struct RawMessage {
 }
 
 macro_rules! api {
-    ($($lib:ident { $($name:ident: fn($($arg:ty),*) $(-> $ret:ty)?;)* })*) => {
+    ($($lib:ident { $($(#[$meta:meta])* $name:ident: fn($($arg:ty),*) $(-> $ret:ty)?;)* })*) => {
         /// GStreamer's functions used.
         #[allow(non_snake_case)]
         pub(crate) struct Api {
-            $($($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*)*
+            $($($(#[$meta])* $name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*)*
             _libraries: Vec<libloading::Library>,
         }
 
@@ -86,6 +86,7 @@ macro_rules! api {
                 $(
                     let handle = open($lib)?;
                     $(
+                        $(#[$meta])*
                         // SAFETY: the signature is the C declaration's.
                         let $name = unsafe {
                             *handle
@@ -96,7 +97,7 @@ macro_rules! api {
                     libraries.push(handle);
                 )*
                 Ok(Api {
-                    $($($name,)*)*
+                    $($($(#[$meta])* $name,)*)*
                     _libraries: libraries,
                 })
             }
@@ -117,7 +118,10 @@ api! {
         gst_bin_add: fn(Ptr, Ptr) -> c_int;
         gst_bin_remove: fn(Ptr, Ptr) -> c_int;
         gst_element_link: fn(Ptr, Ptr) -> c_int;
+        gst_element_set_locked_state: fn(Ptr, c_int) -> c_int;
         gst_element_set_state: fn(Ptr, c_int) -> c_int;
+        #[cfg(test)]
+        gst_element_get_state: fn(Ptr, *mut c_int, *mut c_int, u64) -> c_int;
         gst_element_get_static_pad: fn(Ptr, *const c_char) -> Ptr;
         gst_element_request_pad_simple: fn(Ptr, *const c_char) -> Ptr;
         gst_element_release_request_pad: fn(Ptr, Ptr);
@@ -291,6 +295,32 @@ impl Object {
             0 => Err(()),
             _ => Ok(()),
         }
+    }
+
+    /// The element's state, once the change it is in ended (or 30 seconds
+    /// passed).
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> c_int {
+        let mut state = 0;
+        // SAFETY: a live element, a place for its state, none for the
+        // pending one.
+        unsafe {
+            (loaded().gst_element_get_state)(
+                self.as_ptr(),
+                &mut state,
+                ptr::null_mut(),
+                30_000_000_000,
+            );
+        }
+        state
+    }
+
+    /// Keeps the element's state from following its bin's. A change of the
+    /// bin's that already reached the element still ends, and a
+    /// [`Object::set_state`] after this waits for it, so its state is last.
+    pub(crate) fn lock_state(&self) {
+        // SAFETY: a live element.
+        unsafe { (loaded().gst_element_set_locked_state)(self.as_ptr(), 1) };
     }
 
     pub(crate) fn sync_state_with_parent(&self) -> Result<(), String> {
