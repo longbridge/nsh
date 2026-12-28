@@ -46,7 +46,7 @@ use nsh_core::{
     ViewStyle,
     animation::AnimValues,
     desktop::MenuRole,
-    geometry::{Size, point},
+    geometry::{Point, Size, point},
 };
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -99,6 +99,8 @@ pub(crate) struct ScrollState {
     /// A horizontal list laid out right to left: children are placed
     /// mirrored (offsets stay left to right).
     pub(crate) mirrored: bool,
+    /// Where its built-in bar was last placed.
+    pub(crate) bar_shift: Point<Points>,
     /// Gestures, glides and the indicator ([`crate::scroll`]).
     pub(crate) live: crate::scroll::Live,
 }
@@ -117,6 +119,7 @@ impl Default for ScrollState {
             applied: 0,
             sticky: Default::default(),
             mirrored: false,
+            bar_shift: Point::default(),
             live: Default::default(),
         }
     }

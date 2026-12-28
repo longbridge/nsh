@@ -223,6 +223,9 @@ impl Mounter {
                 crate::file_drop::deleted(surface, *id);
                 crate::navigation::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
+                    if view.kind() == ViewKind::Scroll {
+                        surface.moved_bars.borrow_mut().deleted(*id);
+                    }
                     crate::selectable_view::touched(surface, &view);
                     crate::input::removed(surface, &view);
                     crate::keyboard::ime_view_removed(surface, &view);

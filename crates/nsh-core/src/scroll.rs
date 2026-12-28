@@ -262,6 +262,9 @@ pub struct ScrollState {
     /// A horizontal list laid out right to left: children are placed
     /// mirrored (offsets stay left to right).
     pub mirrored: bool,
+    /// Where its built-in bar was last placed ([`visible_bar_shift`]).
+    #[doc(hidden)]
+    pub bar_shift: Point<Points>,
     /// Gestures, glides and the indicator.
     pub live: Live,
 }
@@ -280,6 +283,7 @@ impl Default for ScrollState {
             applied: 0,
             sticky: Vec::new(),
             mirrored: false,
+            bar_shift: Point::default(),
             live: Live::default(),
         }
     }
@@ -612,9 +616,9 @@ pub fn visible_bar_shift(
 #[doc(hidden)]
 #[derive(Default)]
 pub struct MovedBars {
-    /// The surface has had a built-in bar.
-    bars: bool,
-    batch: FxHashSet<NodeId>,
+    /// The scroll views with a built-in bar.
+    bars: FxHashSet<NodeId>,
+    batch: Vec<NodeId>,
     /// Moved by a bound value, and whether since the timer last fired.
     bound: FxHashMap<NodeId, bool>,
     waiting: bool,
@@ -624,25 +628,40 @@ impl MovedBars {
     /// How often it is asked which bound values have stopped, ms.
     pub const SETTLE_MS: u64 = 100;
 
-    /// A scroll view gets `cells`, a built-in bar maybe among them.
-    pub fn cells(&mut self, cells: &[StickyCell]) {
-        self.bars |= cells.iter().any(|c| c.pinned);
+    /// Scroll view `id` gets `cells`, a built-in bar maybe among them.
+    pub fn cells(&mut self, id: NodeId, cells: &[StickyCell]) {
+        if cells.iter().any(|c| c.pinned) {
+            self.bars.insert(id);
+        } else {
+            self.bars.remove(&id);
+        }
+    }
+
+    /// Scroll view `id` is gone.
+    pub fn deleted(&mut self, id: NodeId) {
+        self.bars.remove(&id);
+    }
+
+    /// The scroll views with a built-in bar, when they are so few that
+    /// looking at each costs less than looking for them under `moved` views.
+    pub fn few(&self, moved: usize) -> Option<&FxHashSet<NodeId>> {
+        (self.bars.len() <= 2 * moved).then_some(&self.bars)
     }
 
     /// The batch being applied moves view `id`.
     pub fn moved(&mut self, id: NodeId) {
-        if self.bars {
-            self.batch.insert(id);
+        if !self.bars.is_empty() {
+            self.batch.push(id);
         }
     }
 
-    /// The views the batch moved.
-    pub fn take(&mut self) -> FxHashSet<NodeId> {
+    /// The views the batch moved, some maybe more than once.
+    pub fn take(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.batch)
     }
 
-    /// Those views' bars are placed: their set is kept for the next batch.
-    pub fn placed(&mut self, mut moved: FxHashSet<NodeId>) {
+    /// Those views' bars are placed: their list is kept for the next batch.
+    pub fn placed(&mut self, mut moved: Vec<NodeId>) {
         if self.batch.is_empty() {
             moved.clear();
             self.batch = moved;
@@ -651,7 +670,7 @@ impl MovedBars {
 
     /// A bound value, which every frame of a motion writes, moves view `id`.
     pub fn bound_moved(&mut self, id: NodeId) {
-        if self.bars {
+        if !self.bars.is_empty() {
             self.bound.insert(id, true);
         }
     }
@@ -664,13 +683,13 @@ impl MovedBars {
 
     /// The timer fired: the views bound values moved that have stood still
     /// since it last did. Those still moving need another.
-    pub fn settled(&mut self) -> FxHashSet<NodeId> {
+    pub fn settled(&mut self) -> Vec<NodeId> {
         self.waiting = false;
-        let mut still = FxHashSet::default();
+        let mut still = Vec::new();
         self.bound.retain(|id, moving| {
             let moved = std::mem::take(moving);
             if !moved {
-                still.insert(*id);
+                still.push(*id);
             }
             moved
         });
@@ -678,9 +697,9 @@ impl MovedBars {
     }
 
     /// Leaves in `views`, those with the ids `moved`, the ones that none of
-    /// the others is around: what is under these holds each bar once.
+    /// the others is around.
     pub fn outermost<V: PartialEq>(
-        moved: &FxHashSet<NodeId>,
+        moved: &[NodeId],
         views: &mut Vec<V>,
         id: impl Fn(&V) -> NodeId,
         parent: impl Fn(&V) -> Option<V>,
@@ -688,6 +707,7 @@ impl MovedBars {
         if moved.len() < 2 {
             return;
         }
+        let moved: FxHashSet<NodeId> = moved.iter().copied().collect();
         // The rows of a list have one parent, asked once.
         let mut last: Option<(V, bool)> = None;
         views.retain(|view| {
@@ -3622,8 +3642,7 @@ mod tests {
 
     #[test]
     fn moved_bars_wait_for_bound_values_to_stop() {
-        let sorted = |ids: FxHashSet<NodeId>| {
-            let mut ids: Vec<_> = ids.into_iter().collect();
+        let sorted = |mut ids: Vec<NodeId>| {
             ids.sort_unstable();
             ids
         };
@@ -3633,7 +3652,9 @@ mod tests {
         assert!(bars.take().is_empty() && !bars.starts_waiting(), "no bar");
         let mut bar = StickyCell::default();
         bar.pinned = true;
-        bars.cells(&[bar]);
+        bars.cells(8, &[bar]);
+        assert!(bars.few(0).is_none());
+        assert_eq!(bars.few(1).unwrap().len(), 1);
         bars.moved(1);
         bars.bound_moved(2);
         bars.bound_moved(4);
@@ -3652,6 +3673,9 @@ mod tests {
         assert!(!bars.starts_waiting());
         bars.bound_moved(3);
         assert!(bars.starts_waiting(), "a new motion");
+        bars.deleted(8);
+        bars.moved(1);
+        assert!(bars.take().is_empty(), "its only bar went");
     }
 
     #[test]
@@ -3665,8 +3689,7 @@ mod tests {
         };
         let left = |ids: &[NodeId]| {
             let mut views = ids.to_vec();
-            let moved = ids.iter().copied().collect();
-            MovedBars::outermost(&moved, &mut views, |v| *v, parent);
+            MovedBars::outermost(ids, &mut views, |v| *v, parent);
             views
         };
         assert_eq!(left(&[2]), [2]);
