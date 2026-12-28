@@ -1313,7 +1313,7 @@ pub(crate) fn announce(element: &NSView, text: &str, priority: NSAccessibilityPr
 /// Brings what AppKit knows of the view up to date, and announces a new
 /// label in a live region.
 fn update(view: &NshView) {
-    let (spec, old, live, previous) = {
+    let (asked, live, is_text, appeared, renamed) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let a = &s.props().accessibility;
@@ -1337,51 +1337,48 @@ fn update(view: &NshView) {
         if s.access().and_then(|acc| acc.spec.as_deref()) == Some(&spec) {
             return;
         }
-        let live_region = a.live_region;
-        let old = s.access.as_deref_mut().and_then(|acc| acc.spec.take());
-        let asked = ASKED.get();
+        if spec.role == Ax::Alert {
+            ANY_ALERT.set(true);
+        }
+        let live = a.live_region;
+        let is_text = s.text.is_some();
+        // A text without a label of its own is announced as it changes
+        // ([`text_changed`]).
+        let own_text = is_text && a.label.is_none();
         let access = s.access_mut();
-        let previous = asked.then(|| access.ax.clone());
+        let old = access.spec.as_deref();
+        let appeared = appears(old, &spec);
+        // Its name, not its label: a heading's level moves its text between
+        // the two attributes, with nothing new to read.
+        let renamed = !own_text
+            && (ANY_LIVE.get() || ANY_ALERT.get())
+            && old.is_some_and(|old| old.name() != spec.name());
+        let asked = ASKED.get().then(|| (spec.clone(), access.ax.clone()));
+        access.pending = asked.is_none();
         // Before AppKit's setters: a client they tell of the change reads
         // the new description ([`reached`], [`invalid`]).
-        access.spec = Some(Box::new(spec.clone()));
-        access.pending = !asked;
-        (spec, old, live_region, previous)
+        match &mut access.spec {
+            Some(old) => **old = spec,
+            none => *none = Some(Box::new(spec)),
+        }
+        (asked, live, is_text, appeared, renamed)
     };
     // Release `view`'s state borrow before mutating AppKit accessibility
     // properties: active accessibility clients can query `ViewObj` methods
     // synchronously from inside AppKit's setters and notifications.
-    if let Some(previous) = previous {
+    if let Some((spec, previous)) = asked {
         let written = apply(view.ns(), &spec, &previous);
         view.state_mut().access_mut().ax = written;
     } else {
         table::invalidate();
     }
-    let appeared = appears(old.as_deref(), &spec);
-    if spec.role == Ax::Alert {
-        ANY_ALERT.set(true);
-    }
     if appeared {
         read_when_applied(view.clone());
         return;
     }
-    if !ANY_LIVE.get() && !ANY_ALERT.get() {
+    if !renamed {
         return;
     }
-    // Its name, not its label: a heading's level moves its text between the
-    // two attributes, with nothing new to read.
-    if old.is_none_or(|old| old.name() == spec.name()) {
-        return;
-    }
-    let is_text = {
-        let s = view.state();
-        // A text without a label of its own is announced as it changes
-        // ([`text_changed`]).
-        if s.text.is_some() && s.props().accessibility.label.is_none() {
-            return;
-        }
-        s.text.is_some()
-    };
     // A label changed in an alert: the alert is read whole.
     if let Some(alert) = alert_around(view) {
         read_when_applied(alert);
@@ -1392,10 +1389,14 @@ fn update(view: &NshView) {
     } else {
         Some(live).filter(|&live| live != LiveRegion::None)
     };
-    if let Some(live) = live
-        && let Some(name) = spec.name()
-    {
-        announce(view.ns(), name, priority(live));
+    let Some(live) = live else { return };
+    let name = {
+        let s = view.state();
+        let spec = s.access().and_then(|a| a.spec.as_deref());
+        spec.and_then(Spec::name).map(str::to_owned)
+    };
+    if let Some(name) = name {
+        announce(view.ns(), &name, priority(live));
     }
 }
 
