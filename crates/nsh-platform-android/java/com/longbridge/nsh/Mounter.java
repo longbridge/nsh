@@ -1220,8 +1220,8 @@ final class Mounter {
 
     /**
      * The app stopped (the view was destroyed, or another app replaced it):
-     * its native components hear {@link NshComponent#destroy} now, since no
-     * {@code DELETE} follows for them. Those already deleted are not told
+     * its native components hear {@link NshComponent#destroy} now, and its
+     * web views and videos end, since no {@code DELETE} follows for them. Those already deleted are not told
      * again: one still shown in a page that leaves heard it as it was
      * deleted ({@link #delete}).
      */
@@ -1242,6 +1242,8 @@ final class Mounter {
             releaseImages(v);
             if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
             if (v instanceof WebBox) ((WebBox) v).destroy();
+            // Its player sounds on by itself, whatever becomes of the view.
+            if (v instanceof VideoBox) ((VideoBox) v).destroy();
             if (v instanceof ScrollBox) {
                 ((ScrollBox) v).unmounted = true;
                 unkeyScroll((ScrollBox) v);
@@ -2373,6 +2375,10 @@ final class Mounter {
 
     private void trackStates(int id, int states) {
         trackedStates.put(id, states);
+        // The core forgets the states it no longer tracks, and no hover listener tells the end of one: left set, the
+        // next enter would be no change and the next press would report it.
+        int current = currentStates.get(id);
+        if ((current & ~(states | STATE_FOCUSED)) != 0) currentStates.put(id, current & (states | STATE_FOCUSED));
         View v = views.get(id);
         if (v == null) return;
         updateHover(id, v);
@@ -5970,6 +5976,11 @@ final class Mounter {
         return panActivations.get(id);
     }
 
+    /** Whether any view has a `panActivation`. */
+    boolean hasPanActivations() {
+        return panActivations.size() > 0;
+    }
+
     /** The pan gate of {@code v} activated: the scroll views around it stop taking the touches. */
     void gateBlock(View v) {
         gateRelease();
@@ -5980,15 +5991,19 @@ final class Mounter {
                 gatedScrolls.add((ScrollBox) p);
             }
         }
-        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
         // And the scroll views inside it that the touch went through: the pan has the drag now, as on the other
         // platforms. In the move that activates it, the finger can pass their touch slop too (a mostly sideways
         // diagonal on a sideways pan around a vertical list): unblocked, the list scrolled along with the pan.
-        blockInside(v);
+        blockInside(v, v instanceof Box && ((Box) v).pannable());
+        // After them: letting go of the touch, they ask every view around for it, those around `v` included.
+        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
     }
 
-    /** {@link #gateBlock}'s scroll views under the touch inside {@code v}. */
-    private void blockInside(View v) {
+    /**
+     * {@link #gateBlock}'s scroll views under the touch inside {@code v}; with {@code pans}, the gated view has a pan
+     * of its own, which can start only once they let go of the touch.
+     */
+    private void blockInside(View v, boolean pans) {
         if (!(v instanceof ViewGroup)) return;
         ViewGroup group = (ViewGroup) v;
         for (int i = 0; i < group.getChildCount(); i++) {
@@ -5996,8 +6011,9 @@ final class Mounter {
             if (child instanceof ScrollBox && ((ScrollBox) child).touching) {
                 ((ScrollBox) child).gateBlocked = true;
                 gatedScrolls.add((ScrollBox) child);
+                if (pans) ((ScrollBox) child).letGo();
             }
-            blockInside(child);
+            blockInside(child, pans);
         }
     }
 

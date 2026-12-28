@@ -1141,7 +1141,7 @@ view().border_2().border_color(move || accent_color().unwrap_or(AdaptiveColor::r
 const fontScale: Accessor<number>;
 ```
 
-The user's preferred text size relative to the default (`1` is the default size; Dynamic Type on iOS, font size on Android), or the text size the embedding app sets in its place, or the app's own while it sets one ([`setFontScale`](#setfontscale)). Reactive. Rust: `font_scale() -> f32`. Text already scales with it unless `allowFontScaling={false}`; read it when other sizes should follow, such as icons next to text.
+The user's preferred text size relative to the default (`1` is the default size; Dynamic Type on iOS, font size on Android), or the text size the embedding app sets in its place, or the app's own while it sets one ([`setFontScale`](#setfontscale)). Reactive. Rust: `font_scale() -> f32`. Text already scales with it unless `allowFontScaling={false}`; read it when other sizes should follow, such as icons next to text. On Android 14 and later large text grows less than this number says: at 2, a title of 24 points is drawn at 36, and an icon beside it sized by `fontScale()` grows to 48 ([Text size](../docs/device-and-environment.md#text-size)).
 
 ### locale
 

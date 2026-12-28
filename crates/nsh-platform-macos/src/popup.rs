@@ -30,7 +30,8 @@
 //! shadow (`ignoresMouseEvents`, as the pointer moves), and a press
 //! elsewhere than the window's root view or its panels (its title bar,
 //! another window, another app) is a press beyond the root view, which
-//! closes the menus that watch presses.
+//! closes the menus that watch presses. So is another window or app that
+//! takes the keyboard without a press (Command-Tab, [`key_resigned`]).
 //!
 //! Ordering a panel out holds the main thread for about a frame, so a
 //! click-through overlay (a tooltip) leaves its panel in place, empty, for
@@ -45,6 +46,7 @@ use std::{
 };
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use nsh_core::{Bounds, NodeId, PointerEvents, Points, geometry::point};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
@@ -107,7 +109,16 @@ struct Popup {
     /// Whether its panel holds its window's keyboard focus
     /// ([`make_first_responder`]).
     focused: Cell<bool>,
+    /// When its overlay last heard of a press beyond its root view, and of
+    /// the keyboard going elsewhere, in seconds since the system started
+    /// ([`press_beyond`], [`key_resigned`]).
+    pressed: Cell<f64>,
+    left: Cell<f64>,
 }
+
+/// How long after a press what was pressed may still take the keyboard, in
+/// seconds.
+const PRESS_TAKES_KEY: f64 = 1.0;
 
 /// How long a [`Spare`] waits for the next overlay, in milliseconds: past
 /// the 300 ms in which the core shows the next tooltip at once.
@@ -342,6 +353,8 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         panel,
         host,
         focused: Cell::new(false),
+        pressed: Cell::new(0.0),
+        left: Cell::new(0.0),
     });
     // A view of the overlay that has the focus already (focused as it
     // opened) keeps it in the panel, which reports no focus again; a text
@@ -739,9 +752,9 @@ pub(crate) fn panel_owns_key(window: &NSWindow) -> bool {
     })
 }
 
-/// The panel `panel` became the key window or stopped being it: its
-/// window's state (`focused`) follows.
-fn key_changed(panel: &NSWindow) {
+/// The panel `panel` became the key window or stopped being it
+/// (`resigned`): its window's state (`focused`) follows.
+fn key_changed(panel: &NSWindow, resigned: bool) {
     let found = OPEN.with_borrow(|o| {
         o.iter()
             .find(|p| is_panel(&p.panel, panel))
@@ -752,6 +765,12 @@ fn key_changed(panel: &NSWindow) {
     {
         if !panel.isKeyWindow() {
             crate::input::cancel_press_on_blur(&surface, root);
+            // Not as the panel becomes the key window: pressed in an app
+            // that is not active, it is told so before the window server
+            // gives it the keyboard, and is not the key one yet.
+            if resigned {
+                key_resigned(&surface, root);
+            }
         }
         let target = if root == nsh_core::ROOT_ID {
             crate::window_state::Target::Main
@@ -869,7 +888,7 @@ fn follow_while_open() {
             | NSEventMask::LeftMouseUp
             | NSEventMask::RightMouseUp
             | NSEventMask::OtherMouseUp;
-        watch(m, takes, moves, |_| follow(), follow)
+        watch(m, takes, moves, |_| follow(), |_| follow())
     });
 }
 
@@ -882,7 +901,7 @@ fn watch(
     on: bool,
     mask: NSEventMask,
     local: fn(&NSEvent),
-    global: fn(),
+    global: fn(&NSEvent),
 ) {
     if !on {
         for monitor in monitors.drain(..) {
@@ -905,7 +924,10 @@ fn watch(
     if nsh_platform_apple::headless::is_enabled() {
         return;
     }
-    let global = RcBlock::new(move |_: NonNull<NSEvent>| global());
+    let global = RcBlock::new(move |event: NonNull<NSEvent>| {
+        // SAFETY: as above.
+        global(unsafe { event.as_ref() });
+    });
     monitors.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
         mask, &global,
     ));
@@ -1008,13 +1030,13 @@ fn pressed(window: Option<&NSWindow>, e: &NSEvent) {
             continue;
         }
         told.push((popup.surface, popup.root_id));
-        press_beyond(popup.surface, popup.root_id);
+        press_beyond(popup.surface, popup.root_id, e.timestamp());
     }
 }
 
 /// A press in another app: beyond every root view, but those of an app a
 /// test drives, where only the agent presses.
-fn press_beyond_all() {
+fn press_beyond_all(e: &NSEvent) {
     let mut told: Vec<(u64, NodeId)> =
         OPEN.with_borrow(|o| o.iter().map(|p| (p.surface, p.root_id)).collect());
     told.sort_unstable();
@@ -1023,14 +1045,77 @@ fn press_beyond_all() {
         if Surface::with_key(surface).is_some_and(|s| s.testing()) {
             continue;
         }
-        press_beyond(surface, root);
+        press_beyond(surface, root, e.timestamp());
     }
 }
 
-/// A press beyond root view `root` of surface `surface`: its overlays
-/// watching presses hear `onPressOutside`. Where is not known in its
-/// coordinates: a point past any overlay.
-fn press_beyond(surface: u64, root: NodeId) {
+/// The popups of the overlays in root view `root` of surface `surface`.
+fn popups_of(surface: u64, root: NodeId) -> Vec<Rc<Popup>> {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .filter(|p| p.surface == surface && p.root_id == root)
+            .cloned()
+            .collect()
+    })
+}
+
+/// `root`'s window or the panel of one of its overlays stopped being the key
+/// window. AppKit resigns one before it makes the other key, so the next
+/// turn tells who has the keyboard: another window or app closes the
+/// overlays as a press there does, whose press they heard already if there was
+/// one. An alert or a color panel over the window, which can never be the
+/// main window, leaves them open until it is pressed. So does the user of an
+/// app a test drives, who may leave it.
+pub(crate) fn key_resigned(surface: &Surface, root: NodeId) {
+    if surface.testing() || !any_open() {
+        return;
+    }
+    let key = surface.key();
+    DispatchQueue::main().exec_async(move || {
+        let popups = popups_of(key, root);
+        let Some(owner) = popups.first().map(|p| &p.owner) else {
+            return;
+        };
+        let over = |window: &NSWindow| {
+            !window.canBecomeMainWindow() && !crate::window::is_nsh_panel(window)
+        };
+        let window = crate::window::app_key_window(MainThreadMarker::from(&**owner));
+        if window.is_some_and(|window| window == *owner || over(&window)) {
+            return;
+        }
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        if popups
+            .iter()
+            .any(|p| now - p.pressed.get() < PRESS_TAKES_KEY)
+        {
+            return;
+        }
+        for popup in &popups {
+            popup.left.set(now);
+        }
+        press_outside(key, root);
+    });
+}
+
+/// A press beyond root view `root` of surface `surface` at `time`, an
+/// event's: its overlays watching presses hear of it, unless they heard of
+/// the keyboard going to what it pressed. Another app's presses may come
+/// after that.
+fn press_beyond(surface: u64, root: NodeId, time: f64) {
+    let popups = popups_of(surface, root);
+    if popups.iter().any(|p| p.left.get() > time) {
+        return;
+    }
+    for popup in &popups {
+        popup.pressed.set(time);
+    }
+    press_outside(surface, root);
+}
+
+/// The overlays of root view `root` of surface `surface` watching presses
+/// hear `onPressOutside`. Where is not known in its coordinates: a point past
+/// any overlay.
+fn press_outside(surface: u64, root: NodeId) {
     if let Some(surface) = Surface::with_key(surface) {
         let far = point(Points(-1.0e6), Points(-1.0e6));
         surface.control(|c| c.press_beyond_root_of(root, far));
@@ -1141,14 +1226,14 @@ define_class!(
         fn become_key_window(&self) {
             // SAFETY: NSWindow's own transition.
             let () = unsafe { msg_send![super(self), becomeKeyWindow] };
-            key_changed(self);
+            key_changed(self, false);
         }
 
         #[unsafe(method(resignKeyWindow))]
         fn resign_key_window(&self) {
             // SAFETY: NSWindow's own transition.
             let () = unsafe { msg_send![super(self), resignKeyWindow] };
-            key_changed(self);
+            key_changed(self, true);
         }
     }
 );

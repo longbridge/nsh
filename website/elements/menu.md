@@ -452,7 +452,8 @@ it in `onOpenChange({ open, reason })`: `"triggerPress"`, `"select"`, `"pressOut
 `"contextMenu"` or `"longPress"`.
 
 As a popup, a press outside closes the menu. On the desktops the press goes on to what is under the pointer, except a
-secondary click: outside an open menu it only closes it, as a click outside the platforms' own menus does.
+secondary click: outside an open menu it only closes it, as a click outside the platforms' own menus does. Switching to
+another window or app closes it there too.
 `closeOnPressOutside={false}` keeps the menu open instead: `onCancel` still hears the press, and a secondary click outside
 it also opens the menu it asks for (a row's `onContextMenu`, the platform's). A filter menu beside a list that closes
 itself in `onCancel` then lets a right click on a row close it and open the row's menu in one click:

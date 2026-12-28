@@ -3275,8 +3275,31 @@ impl Rv {
         self.sync_state();
     }
 
-    fn key_inner(&self, event: &KeyEvent) {
+    /// Join and lift commands need the caret at the textblock's edge.
+    /// Hidden delimiters between it and the edge take no space on screen.
+    fn state_for_key(&self, event: &KeyEvent) -> EditorState {
         let state = self.session.state();
+        let dir = match event.key.as_str() {
+            "Backspace" => -1,
+            "Delete" => 1,
+            _ => return state,
+        };
+        let Some(at) = state.selection().cursor() else {
+            return state;
+        };
+        let edge = if dir < 0 {
+            at.start(at.depth)
+        } else {
+            at.end(at.depth)
+        };
+        if at.pos == edge || self.past_concealed(at.pos, dir) != edge {
+            return state;
+        }
+        state.with_selection(TextSelection::create(state.doc(), edge, None))
+    }
+
+    fn key_inner(&self, event: &KeyEvent) {
+        let state = self.state_for_key(event);
         if let Some(node) = state.selection().as_node()
             && let Some(view) = self.node_view(node.node().ty().name())
             && view.handle_event(&NodeViewEvent::Key(event.clone()))
@@ -3371,7 +3394,7 @@ impl Rv {
     /// movement; what is left goes on to the app's bindings. A key a JS plugin captured and handed back comes here
     /// ([`Self::hand_back_later`]).
     fn key_default(&self, event: &KeyEvent) {
-        let state = self.session.state();
+        let state = self.state_for_key(event);
         let editable = self.editable();
         let plain = !(event.mod_key || event.ctrl || event.alt || event.meta || event.shift);
         if editable {
@@ -3447,6 +3470,21 @@ impl Rv {
         }
     }
 
+    /// Step from the far edge of any hidden text at the caret. For a
+    /// deletion this leaves the hidden text out of the deleted range.
+    fn past_concealed(&self, pos: usize, dir: i32) -> usize {
+        if self.decorations.borrow().is_empty() {
+            return pos;
+        }
+        self.geo.borrow().past_concealed(pos, dir)
+    }
+
+    fn visible_start(&self, sel: &Selection, dir: i32) -> Option<Selection> {
+        sel.as_text()?;
+        let pos = self.past_concealed(sel.head(), dir);
+        (pos != sel.head()).then(|| TextSelection::create(sel.resolved_head().doc(), pos, None))
+    }
+
     /// Backspace and Delete in a textblock's text, which the keymaps leave
     /// to the platform's editing (ProseMirror leaves them to the
     /// browser's): the grapheme before or after the caret, the word with
@@ -3465,6 +3503,8 @@ impl Rv {
         if !sel.empty() || sel.as_node().is_some() {
             return false;
         }
+        let visible = self.visible_start(sel, dir);
+        let sel = visible.as_ref().unwrap_or(sel);
         let doc = state.doc().clone();
         let head = sel.head();
         let Ok(at) = doc.resolve(head) else {
@@ -3565,7 +3605,7 @@ impl Rv {
         if !vertical {
             self.goal_x.set(None);
         }
-        let (sel, m) = match self.visual_move(&doc, &sel, m) {
+        let (mut sel, m) = match self.visual_move(&doc, &sel, m) {
             None => (sel, m),
             Some(VisualMove::Step { from, dir }) => (from, Move { dir, ..m }),
             Some(VisualMove::Select(next)) => return self.set_selection(next, true),
@@ -3581,6 +3621,12 @@ impl Rv {
                 return self.set_selection(next, true);
             }
         };
+        if matches!(m.unit, Unit::Char | Unit::Word)
+            && (sel.empty() || m.extend)
+            && let Some(visible) = self.visible_start(&sel, m.dir)
+        {
+            sel = visible;
+        }
         if !m.extend
             && matches!(m.unit, Unit::Char | Unit::Line)
             && let Some(gap) = self.gap_step(&doc, &sel, m)
@@ -3718,17 +3764,28 @@ impl Rv {
         let visual = if sel.as_node().is_some() && !m.extend {
             VisualStart::Chip(sel.from())
         } else if sel.as_text().is_some() && (m.extend || sel.empty()) {
-            VisualStart::Caret(head.pos, sel.affinity())
+            VisualStart::Caret(self.past_concealed(head.pos, 1), sel.affinity())
         } else {
             // Without Shift a range collapses to its start or end, as in
             // `GtkTextView`.
             return None;
         };
         let start = head.start(head.depth);
-        let stops: Vec<usize> = boundaries(&inline_text(head.parent()))
+        let mut stops: Vec<usize> = boundaries(&inline_text(head.parent()))
             .into_iter()
             .map(|b| start + b)
             .collect();
+        if !self.decorations.borrow().is_empty() {
+            // As in InlineMap::to_doc, keep just the last position at a
+            // concealed run. Equal x coordinates can also be a ligature.
+            let mut hidden = geo.concealed(head.pos).peekable();
+            stops.retain(|pos| {
+                while hidden.peek().is_some_and(|r| r.end <= *pos) {
+                    hidden.next();
+                }
+                !hidden.peek().is_some_and(|r| r.contains(pos))
+            });
+        }
         // What Left and Right select on their way, as `inline_node_beside`
         // does in the stored order.
         let mut chips = Vec::new();
@@ -3855,7 +3912,7 @@ impl Rv {
                 prev_boundary(&text, off)
             };
             if let Some(next) = next {
-                let at = doc.resolve(start + next).ok()?;
+                let at = doc.resolve(self.past_concealed(start + next, -dir)).ok()?;
                 return Some(TextSelection::new(at.clone(), at).into());
             }
             if p.depth == 0 {
@@ -3888,7 +3945,7 @@ impl Rv {
             words.iter().rev().map(|w| w.0).find(|s| *s < off)
         };
         match found {
-            Some(o) => Some(start + o),
+            Some(o) => Some(self.past_concealed(start + o, -dir)),
             None => self
                 .char_step(doc, &TextSelection::new(p.clone(), p).into(), dir)
                 .map(|s| s.head()),

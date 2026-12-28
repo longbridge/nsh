@@ -46,7 +46,7 @@ use std::{
         Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use super::{DiskCache, ImageData};
@@ -273,7 +273,7 @@ impl Context {
     }
 
     /// Whether `location` is a file outside [`Self::asset_base`], whose size
-    /// and modification time must be checked off the UI thread.
+    /// and times must be checked off the UI thread.
     pub(crate) fn unbundled_file(&self, location: &Location) -> bool {
         matches!(location, Location::File(path) if !self.bundled(path))
     }
@@ -449,7 +449,7 @@ pub type Progress = Arc<dyn Fn(u64, u64) + Send + Sync>;
 pub type BytesDone = Box<dyn FnOnce(Result<ImageData, String>) + Send>;
 
 /// Delivers a loader read together with its resolved source key (stamped
-/// with size and modification time for files outside [`AssetBase`]).
+/// with size, modification and change time for files outside [`AssetBase`]).
 pub(crate) trait ReadHandler: Send {
     /// Whether [`Self::cached`] can answer from L4 once an unbundled file's
     /// stamped key is known, before reading its bytes.
@@ -899,7 +899,7 @@ impl Loader {
             return;
         }
         let opened = open_file(path, &context.media_files).and_then(|file| {
-            let info = file.metadata().map_err(|e| e.to_string())?;
+            let info = file_info(&file).map_err(|e| e.to_string())?;
             Ok((file, info))
         });
         let (file, info) = match opened {
@@ -1321,7 +1321,7 @@ impl Loader {
                 continue;
             }
             let opened = open_file(&check.path, &check.context.media_files).and_then(|file| {
-                let info = file.metadata().map_err(|e| e.to_string())?;
+                let info = file_info(&file).map_err(|e| e.to_string())?;
                 Ok((file, info))
             });
             let (file, info) = match opened {
@@ -1418,7 +1418,7 @@ impl Loader {
         files: &crate::access::MediaFiles,
     ) -> Result<ImageData, String> {
         let opened = open_file(path, files).and_then(|file| {
-            let info = file.metadata().map_err(|e| e.to_string())?;
+            let info = file_info(&file).map_err(|e| e.to_string())?;
             Ok((file, info))
         });
         let (file, info) = match opened {
@@ -1544,21 +1544,96 @@ pub fn read_now(location: &Location, context: &Context) -> Result<ImageData, Str
     read(location, context, &AtomicBool::new(false), &mut |_, _| {})
 }
 
-/// A deterministic source key for an unbundled file from its path, byte
-/// length and modification time.
-fn stamped_file_key(path: &Path, info: &std::fs::Metadata) -> String {
+/// What tells whether a file is still the one read before. The times are in
+/// the system's own unit and epoch, `None` where it gives none.
+struct FileInfo {
+    len: u64,
+    modified: Option<i128>,
+    /// When the system last changed the file or what it keeps about it:
+    /// writing it, setting its modification time and renaming it all move
+    /// this on, and a program cannot set it back. Tells a file put in the
+    /// place of one with the same length and modification time (a copy that
+    /// keeps its timestamp).
+    changed: Option<i128>,
+}
+
+#[cfg(unix)]
+fn file_info(file: &std::fs::File) -> std::io::Result<FileInfo> {
+    use std::os::unix::fs::MetadataExt;
+    let info = file.metadata()?;
+    let nanos = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+    Ok(FileInfo {
+        len: info.len(),
+        modified: Some(nanos(info.mtime(), info.mtime_nsec())),
+        changed: Some(nanos(info.ctime(), info.ctime_nsec())),
+    })
+}
+
+/// `std`'s metadata leaves the change time out. These two queries take half
+/// the time of its one, which asks for the volume and the file's id too.
+#[cfg(windows)]
+fn file_info(file: &std::fs::File) -> std::io::Result<FileInfo> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_STANDARD_INFO, FileBasicInfo, FileStandardInfo,
+        GetFileInformationByHandleEx,
+    };
+    let handle = file.as_raw_handle();
+    let mut basic = FILE_BASIC_INFO::default();
+    let mut standard = FILE_STANDARD_INFO::default();
+    // SAFETY: `file` is open, and each struct is the one its class fills, of
+    // the size given.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        ) != 0
+            && GetFileInformationByHandleEx(
+                handle,
+                FileStandardInfo,
+                (&raw mut standard).cast(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            ) != 0
+    };
+    if !read {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileInfo {
+        len: standard.EndOfFile as u64,
+        modified: Some(basic.LastWriteTime.into()),
+        changed: Some(basic.ChangeTime.into()),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_info(file: &std::fs::File) -> std::io::Result<FileInfo> {
+    let info = file.metadata()?;
+    let modified = info.modified().ok().map(|time| {
+        time.duration_since(std::time::UNIX_EPOCH).map_or_else(
+            |before| -(before.duration().as_nanos() as i128),
+            |after| after.as_nanos() as i128,
+        )
+    });
+    Ok(FileInfo {
+        len: info.len(),
+        modified,
+        changed: None,
+    })
+}
+
+/// A deterministic source key for an unbundled file from its path and
+/// [`FileInfo`].
+fn stamped_file_key(path: &Path, info: &FileInfo) -> String {
     use std::fmt::Write;
-    let mut key = format!("file://{}#{}:", path.display(), info.len());
-    match info.modified() {
-        Ok(time) => match time.duration_since(UNIX_EPOCH) {
-            Ok(d) => {
-                let _ = write!(key, "+{}", d.as_nanos());
-            }
-            Err(e) => {
-                let _ = write!(key, "-{}", e.duration().as_nanos());
-            }
-        },
-        Err(_) => key.push_str("none"),
+    let mut key = format!("file://{}#{}", path.display(), info.len);
+    for time in [info.modified, info.changed] {
+        let _ = match time {
+            Some(time) => write!(key, ":{time:+}"),
+            None => write!(key, ":none"),
+        };
     }
     key
 }
@@ -1567,15 +1642,18 @@ fn stamped_file_key(path: &Path, info: &std::fs::Metadata) -> String {
 fn stamped_file_path(source: &str) -> Option<&Path> {
     let (prefix, stamp) = source.rsplit_once('#')?;
     let path = prefix.strip_prefix("file://")?;
-    let (len, time) = stamp.split_once(':')?;
+    let (len, times) = stamp.split_once(':')?;
+    let (modified, changed) = times.split_once(':')?;
     if len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let valid_time = time == "none"
-        || time
-            .strip_prefix(['+', '-'])
-            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
-    valid_time.then(|| Path::new(path))
+    let valid_time = |time: &str| {
+        time == "none"
+            || time.strip_prefix(['+', '-']).is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    (valid_time(modified) && valid_time(changed)).then(|| Path::new(path))
 }
 
 fn open_file(path: &Path, files: &crate::access::MediaFiles) -> Result<std::fs::File, String> {
@@ -1586,14 +1664,11 @@ fn open_file(path: &Path, files: &crate::access::MediaFiles) -> Result<std::fs::
     .map_err(|e| e.to_string())
 }
 
-fn read_opened_file(
-    file: std::fs::File,
-    info: Option<&std::fs::Metadata>,
-) -> Result<ImageData, String> {
+fn read_opened_file(file: std::fs::File, info: Option<&FileInfo>) -> Result<ImageData, String> {
     use std::io::Read;
     // Avoid allocating up to the limit for a known oversized file. The
     // bounded read still covers growing files and streams of unknown size.
-    if info.is_some_and(|info| info.len() > MAX_BYTES) {
+    if info.is_some_and(|info| info.len > MAX_BYTES) {
         return Err(format!("larger than {MAX_BYTES} bytes"));
     }
     let mut bytes = Vec::new();
@@ -1611,7 +1686,7 @@ fn read_opened_file(
 /// of it ([`crate::access::MediaFiles::open`]).
 pub fn read_file(path: &Path, files: &crate::access::MediaFiles) -> Result<ImageData, String> {
     let file = open_file(path, files)?;
-    let info = file.metadata().ok();
+    let info = file_info(&file).ok();
     read_opened_file(file, info.as_ref())
 }
 
@@ -1758,7 +1833,15 @@ mod http {
         let mut url = url.to_owned();
         let mut redirects = Vec::new();
         for _ in 0..=MAX_REDIRECTS {
-            let mut request = agent(&url).get(&url);
+            let agent = agent(&url);
+            let mut request = agent.get(&url);
+            #[cfg(windows)]
+            if agent.config().proxy().is_none()
+                && let Some(proxy) = crate::system_proxy::for_url(&url)
+                && let Ok(proxy) = ureq::Proxy::new(&proxy)
+            {
+                request = request.config().proxy(Some(proxy)).build();
+            }
             for (name, value) in headers {
                 request = request.header(*name, value);
             }

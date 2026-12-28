@@ -280,12 +280,14 @@ define_class!(
 );
 
 /// A new window of NSH's class for `kind`, of content size `size`.
+/// `keep_size`: see [`crate::AppOptions::keep_size`].
 fn make_window(
     mtm: MainThreadMarker,
     kind: WindowKind,
     style: NSWindowStyleMask,
     size: NSSize,
     focusable: bool,
+    keep_size: bool,
 ) -> Retained<NSWindow> {
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), size);
     let window: Retained<NSWindow> = if is_panel(kind) {
@@ -307,7 +309,7 @@ fn make_window(
             rect,
             style,
             focusable,
-            false,
+            keep_size,
             in_background(mtm),
             false,
         )
@@ -1976,7 +1978,14 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         activate: held.activate.get(),
     });
     let content = options.default_size.map_or(DEFAULT_SIZE, ns_size);
-    let window = make_window(mtm, kind, style, content, a.focusable.unwrap_or(true));
+    let window = make_window(
+        mtm,
+        kind,
+        style,
+        content,
+        a.focusable.unwrap_or(true),
+        surface.keep_size.get(),
+    );
     if let Some(panel) = window.downcast_ref::<NSPanel>() {
         // A panel stays when the app is not in front: a test's app never
         // is, and an inspector next to another app's window is common.
@@ -2630,6 +2639,11 @@ pub(crate) fn set_activation_policy(policy: objc2_app_kit::NSApplicationActivati
     RUN_IN_BACKGROUND.set(background);
 }
 
+/// Whether `window` is a `panel`, `popup` or `overlay` window of the app's.
+pub(crate) fn is_nsh_panel(window: &NSWindow) -> bool {
+    window.downcast_ref::<NshPanel>().is_some()
+}
+
 /// Whether `window` takes the keyboard when it is shown, focused or pressed
 /// (`focusable`); in an app run in the background, whether it would.
 fn takes_keyboard(window: &NSWindow) -> bool {
@@ -2645,7 +2659,7 @@ fn background_key() -> Option<Retained<NSWindow>> {
 
 /// The app's window that has the keyboard: AppKit's key window, or the one
 /// that would be in a background app.
-fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+pub(crate) fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
     NSApplication::sharedApplication(mtm)
         .keyWindow()
         // An overlay's panel holds the keyboard for its window.

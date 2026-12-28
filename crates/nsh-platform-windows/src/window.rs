@@ -841,9 +841,10 @@ thread_local! {
 /// ([`crate::AppOptions::background`], `nsh test`'s apps): its windows show
 /// without activating and nothing activates them (no `SetForegroundWindow`,
 /// no `SetFocus`, which activates the window it focuses), so the keyboard
-/// stays with the app the user works in. The window that would have the
-/// keyboard is kept here: the app sees it as focused (its state, its
-/// focused field's caret), and the test agent's keys go to it.
+/// stays with the app the user works in. Windows still activates a window the
+/// app maximizes or restores. The window that would have the keyboard is
+/// kept here: the app sees it as focused (its state, its focused field's
+/// caret), and the test agent's keys go to it.
 pub(crate) fn run_in_background() {
     BACKGROUND.set(true);
 }
@@ -4178,13 +4179,19 @@ mod tests {
     fn pump_for(ms: u64) {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         let mut msg = MSG::default();
-        while std::time::Instant::now() < until {
+        loop {
+            // Read before the queue: on a busy machine the sleep below can
+            // take the whole wait, and a timer due by then still has to run.
+            let last = std::time::Instant::now() >= until;
             // SAFETY: the test thread's own queue.
             unsafe {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+            }
+            if last {
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }

@@ -386,7 +386,7 @@ blocks can fade in with the app's animations.
 Links are [pressable spans](./text.md#links). A press on one calls `onLinkPress` with `{ url }`; the app decides what it opens (a page of its own, a
 [`WebView`](./web-view.md), a scroll to a heading). Headings have anchors (GitHub's: `## Getting started` is
 `#getting-started`), so a link to `#getting-started` arrives as that string, and a footnote reference arrives as
-`#footnote-<label>`. On Android, in a terminal and in a browser Tab reaches each link and footnote reference in
+`#footnote-<label>`. On Windows, Android, in a terminal and in a browser Tab reaches each link and footnote reference in
 turn, and Return presses the focused one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
 (`modifiers`, as a press's), so an app can open a Command-click (Control off macOS) in the browser and route a plain
 one itself; a press from the keyboard or an assistive technology holds none.
@@ -603,7 +603,9 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 An image that stands on its own (a paragraph or a table cell of images) is laid out in a box as wide as the text:
 `w-full` fills that width, `max-w-full` keeps a wider image inside it, and an image of a fixed width keeps it, at the
-start of the line. An image in a line of text keeps the size it asks for.
+start of the line. An image in a line of text keeps the size it asks for and counts as
+[a view in the text](./text.md#inline-views-and-images): a percentage width is of the text's width, and its
+`verticalAlign` places it in the line (`align-middle` centers an icon on the letters).
 
 Screen readers announce a plain image from `renderImage` as a button named by its alt text. Activating it calls
 `onImagePress`. If you add controls to the image, screen readers reach those controls instead. An image in a link
