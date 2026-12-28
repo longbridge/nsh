@@ -321,7 +321,9 @@
   `Decor.Gradient.place` does the same; Core Animation draws a gradient layer from 256 colors, however long the
   gradient's line is, so on macOS and iOS a linear one that changes only at one hard edge has them all around it, and
   one with more edges or a band too narrow for them is a picture of its line, stretched over the box
-  (`nsh_platform_apple::gradient_layer`), while radial and conic ones have the 256;
+  (`nsh_platform_apple::gradient_layer`; gradients with the same stops and as many pixels share one, because Core
+  Animation copies each new picture at its commit, and it is made in the color space of the screen, on iOS in sRGB, so
+  that the commit need not convert it), while radial and conic ones have the 256;
   stops at percentages, at lengths along linear and radial gradients
   (a `DefiniteLength::Absolute` position: `Gradient::resolve_stops` places them against `Gradient::line_length` of the box when it is
   drawn, so every native backend passes the view's size; Android's `Decor.Gradient.place` does the same for the

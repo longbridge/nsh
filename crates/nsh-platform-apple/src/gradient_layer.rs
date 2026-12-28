@@ -1,16 +1,21 @@
 //! The colors of the gradient layers that draw `backgroundImage` and
 //! `maskImage` in the macOS and iOS backends.
 
+use std::cell::RefCell;
+
 use nsh_core::{
     Color, Gradient, Points, Size,
     geometry::{Percentage, Radians},
 };
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGColor, CGColorRenderingIntent, CGColorSpace, CGImage, kCGColorSpaceSRGB,
+};
 use objc2_foundation::{NSArray, NSNumber};
 use objc2_quartz_core::{CAGradientLayer, CALayer};
 
-use crate::{canvas_colors::srgb, rgba};
+use crate::{canvas_colors::srgb, generations::Generations, rgba};
 
 /// Core Animation draws a gradient layer from this many colors, spread
 /// evenly over the gradient's line however long it is.
@@ -36,8 +41,7 @@ pub fn set_colors(
     reach: CGFloat,
     scale: CGFloat,
 ) {
-    let size = CGSize::new(size.width.max(1.0), size.height.max(1.0));
-    let box_size = Size::new(Points(size.width as f32), Points(size.height as f32));
+    let box_size = Size::new(size.width, size.height).map(|side| Points(side.max(1.0) as f32));
     let stops = gradient.unrolled_stops(box_size, Percentage(reach as f32));
     // SAFETY: a getter; the layer is retained.
     let picture = unsafe { g.sublayers() }.and_then(|l| l.firstObject());
@@ -97,6 +101,13 @@ fn color(c: Color, neighbors: impl IntoIterator<Item = Color>) -> Retained<AnyOb
     unsafe { Retained::from_raw(CFRetained::into_raw(srgb(c)).as_ptr().cast()).expect("color") }
 }
 
+thread_local! {
+    /// The locations of a single change of color, made once. No stop has them:
+    /// those are `f32`s.
+    static EDGE: Retained<NSArray<NSNumber>> =
+        NSArray::from_retained_slice(&[1.0 / 3.0, 2.0 / 3.0].map(NSNumber::new_f64));
+}
+
 /// Draws the change from one color to another in the middle third of `g`,
 /// whose ends move there from those of `line`. A gradient layer goes on past
 /// its ends in the colors it has there.
@@ -114,17 +125,16 @@ fn draw_edge(g: &CAGradientLayer, [from, to]: [Stop; 2], line: &Line) {
     };
     g.setStartPoint(at(middle - 1.5 * width));
     g.setEndPoint(at(middle + 1.5 * width));
-    let (from, to) = (color(from.0, [to.0]), color(to.0, [from.0]));
-    // Without locations they are a third apart.
-    g.setLocations(None);
+    let colors = [color(from.0, [to.0]), color(to.0, [from.0])];
     // SAFETY: an array of CGColors, as `colors` documents.
-    unsafe { g.setColors(Some(&NSArray::from_slice(&[&*from, &*from, &*to, &*to]))) };
+    unsafe { g.setColors(Some(&NSArray::from_retained_slice(&colors))) };
+    EDGE.with(|edge| g.setLocations(Some(edge)));
 }
 
 /// Whether [`set_colors`] drew the only change of color in `g`, whose ends are
 /// then around it.
 pub fn is_edge(g: &CAGradientLayer) -> bool {
-    g.locations().is_none() && g.colors().is_some()
+    EDGE.with(|edge| g.locations().is_some_and(|l| l == *edge))
 }
 
 /// The line of a linear gradient over a box of `size`.
@@ -182,13 +192,86 @@ fn draw_picture(
         }
         layer
     });
-    let pixels = colors_along(stops, line.pixels as usize);
-    let image = rgba::premultiplied(line.pixels as u32, 1, pixels);
+    let image = PICTURES.with_borrow_mut(|p| p.get(stops, line.pixels as u32));
     // SAFETY: a CGImage is valid layer contents.
     unsafe { layer.setContents(image.as_ref().map(|i| i.as_ref())) };
     let (bounds, position) = placed(line.direction, line.size);
     layer.setBounds(bounds);
     layer.setPosition(position);
+}
+
+thread_local! {
+    static PICTURES: RefCell<Pictures> = RefCell::new(Pictures {
+        last: Generations::default(),
+        colors: Generations::default(),
+        space: screen_space(),
+    });
+}
+
+/// The stops of a picture, by color and place, and its pixels.
+type PictureKey = (Vec<(u32, u32)>, u32);
+
+/// The last pictures of lines. Core Animation copies each one as it commits
+/// it, at a higher cost than that of a gradient layer, so layers with the same
+/// gradient share one, as the rows of a list have it.
+struct Pictures {
+    last: Generations<PictureKey, Option<CFRetained<CGImage>>, 8>,
+    /// The colors of stops as [`premultiplied`] in `space`.
+    colors: Generations<u32, [f32; 4], 256>,
+    /// That of every picture.
+    space: CFRetained<CGColorSpace>,
+}
+
+impl Pictures {
+    /// The picture of `stops` along a line of `pixels` pixels.
+    fn get(&mut self, stops: &[Stop], pixels: u32) -> Option<CFRetained<CGImage>> {
+        let Pictures {
+            last,
+            colors,
+            space,
+        } = self;
+        let key = stops.iter().map(|(c, at)| (c.0, at.0.to_bits())).collect();
+        last.get_or_insert_with((key, pixels), || {
+            let mut color = |c: Color| colors.get_or_insert_with(c.0, || premultiplied(c, space));
+            let stops: Vec<_> = stops.iter().map(|&(c, at)| (color(c), at)).collect();
+            rgba::premultiplied(pixels, 1, colors_along(&stops, pixels as usize), space)
+        })
+    }
+}
+
+/// The color space Core Animation converts a picture to as it commits it,
+/// which is most of its cost: the screen's on macOS, sRGB on iOS. A picture for
+/// another screen is converted as any other image is. Tests have sRGB on every
+/// screen.
+fn screen_space() -> CFRetained<CGColorSpace> {
+    #[cfg(all(target_os = "macos", not(test)))]
+    if let Some(space) = objc2::MainThreadMarker::new()
+        .and_then(objc2_app_kit::NSScreen::mainScreen)
+        .and_then(|screen| screen.colorSpace()?.CGColorSpace())
+        .filter(|space| {
+            let model = CGColorSpace::model(Some(space));
+            model == objc2_core_graphics::CGColorSpaceModel::RGB
+        })
+    {
+        return space.into();
+    }
+    // SAFETY: a constant of Core Graphics.
+    CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).expect("sRGB")
+}
+
+/// `color` in the RGB color space `space`, premultiplied, up to 255.
+fn premultiplied(color: Color, space: &CGColorSpace) -> [f32; 4] {
+    let intent = CGColorRenderingIntent::RenderingIntentDefault;
+    let color = srgb(color);
+    // SAFETY: there are no options.
+    let color = unsafe {
+        CGColor::new_copy_by_matching_to_color_space(Some(space), intent, Some(&color), None)
+    }
+    .expect("a color in an RGB space");
+    // SAFETY: a color in an RGB space has three components and its opacity,
+    // which live as long as it does.
+    let [r, g, b, a] = unsafe { *CGColor::components(Some(&color)).cast::<[CGFloat; 4]>() };
+    [r * a, g * a, b * a, a].map(|v| (v * 255.0) as f32)
 }
 
 /// The layer in `g` with the picture of its line, if [`set_colors`] made one,
@@ -215,19 +298,15 @@ fn placed(direction: CGPoint, size: CGSize) -> (CGRect, CGPoint) {
     )
 }
 
-/// The premultiplied RGBA of `pixels` pixels along the line of a gradient of
-/// `stops`, each the mean of the colors over it.
-fn colors_along(stops: &[Stop], pixels: usize) -> Vec<u8> {
-    let color = |c: Color| {
-        let (r, g, b, a) = c.to_f64();
-        [r * a, g * a, b * a, a].map(|v| (v * 255.0) as f32)
-    };
+/// The bytes of `pixels` pixels along the line of a gradient of `stops`, whose
+/// colors are [`premultiplied`], each the mean of the colors over it.
+fn colors_along(stops: &[([f32; 4], Percentage)], pixels: usize) -> Vec<u8> {
     let bytes = |c: [f32; 4]| c.map(|v| (v + 0.5) as u8);
     // The first color goes on to the start, the last one to the end.
     let first = stops.first().map(|s| (s.0, Percentage(0.0)));
     let last = stops.last().map(|s| (s.0, Percentage(1.0)));
     let mut stops =
-        (first.iter().chain(stops).chain(&last)).map(|&(c, at)| (color(c), at.0 * pixels as f32));
+        (first.iter().chain(stops).chain(&last)).map(|&(c, at)| (c, at.0 * pixels as f32));
     let mut line = vec![[0; 4]; pixels];
     let Some(mut from) = stops.next() else {
         return line.into_flattened();
@@ -283,8 +362,8 @@ mod tests {
         geometry::{deg, percentage, px, size},
     };
     use objc2_core_graphics::{
-        CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace, CGImageAlphaInfo,
-        CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        CGBitmapContextCreate, CGBitmapContextGetData, CGImageAlphaInfo, CGImageByteOrderInfo,
+        kCGColorSpaceDisplayP3,
     };
 
     use super::*;
@@ -305,6 +384,13 @@ mod tests {
                 .collect(),
             repeating: false,
         }
+    }
+
+    /// The bytes of the line of `stops` in sRGB.
+    fn line(stops: &[Stop], pixels: usize) -> Vec<u8> {
+        let space = screen_space();
+        let stops: Vec<_> = (stops.iter().map(|&(c, at)| (premultiplied(c, &space), at))).collect();
+        colors_along(&stops, pixels)
     }
 
     /// Whether `g` has colors, and how many layers in it.
@@ -348,12 +434,7 @@ mod tests {
             repeating: true,
         };
         let stops = lines.unrolled_stops(size(px(1300.0), px(10.0)), percentage(1.0));
-        for (x, pixel) in colors_along(&stops, 2600)
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .enumerate()
-        {
+        for (x, pixel) in line(&stops, 2600).as_chunks::<4>().0.iter().enumerate() {
             let expected = if x % 48 < 2 { [255, 0, 0, 255] } else { [0; 4] };
             assert_eq!(*pixel, expected, "pixel {x}");
         }
@@ -363,9 +444,48 @@ mod tests {
     fn a_pixel_of_a_line_is_the_mean_of_its_colors() {
         // The first and the last color go on to the ends.
         let stops = [(RED, percentage(0.25)), (CLEAR, percentage(0.25))];
-        assert_eq!(colors_along(&stops, 2), [128, 0, 0, 128, 0, 0, 0, 0]);
+        assert_eq!(line(&stops, 2), [128, 0, 0, 128, 0, 0, 0, 0]);
         let stops = [(RED, percentage(0.0)), (BLUE, percentage(1.0))];
-        assert_eq!(colors_along(&stops, 2), [191, 0, 64, 255, 64, 0, 191, 255]);
+        assert_eq!(line(&stops, 2), [191, 0, 64, 255, 64, 0, 191, 255]);
+    }
+
+    #[test]
+    fn a_color_is_matched_to_the_space_of_a_picture() {
+        // SAFETY: a constant of Core Graphics.
+        let p3 = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceDisplayP3 })).unwrap();
+        let red = Color(0xff00_0080);
+        let bytes = |space: &CGColorSpace| premultiplied(red, space).map(f32::round);
+        assert_eq!(bytes(&screen_space()), [128.0, 0.0, 0.0, 128.0]);
+        // Red is 234, 51, 35 there.
+        assert_eq!(bytes(&p3), [117.0, 26.0, 18.0, 128.0]);
+    }
+
+    /// Core Animation copies it once then.
+    #[test]
+    fn layers_with_the_same_gradient_share_its_picture() {
+        let bands = linear(90.0, &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)]);
+        let shown = |g: &CAGradientLayer, width, height| {
+            let size = CGSize::new(width, height);
+            set_colors(g, &bands, size, 1.0, 2.0);
+            // SAFETY: a getter.
+            let image = unsafe { picture(g, size).unwrap().0.contents() };
+            Retained::as_ptr(&image.unwrap())
+        };
+        let [first, second] = [CAGradientLayer::new(), CAGradientLayer::new()];
+        let image = shown(&first, 240.0, 40.0);
+        assert_eq!(shown(&second, 240.0, 40.0), image);
+        assert_eq!(shown(&second, 240.0, 60.0), image, "across the line");
+        assert_ne!(shown(&second, 250.0, 60.0), image, "along the line");
+    }
+
+    #[test]
+    fn a_picture_is_as_small_as_its_box() {
+        let bands = linear(90.0, &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)]);
+        let g = CAGradientLayer::new();
+        let half_a_point = CGSize::new(0.5, 40.0);
+        set_colors(&g, &bands, half_a_point, 1.0, 2.0);
+        let (layer, bounds, position) = picture(&g, half_a_point).unwrap();
+        assert_eq!((layer.bounds(), layer.position()), (bounds, position));
     }
 
     /// Red to blue, then red to nothing, with an edge between them.
@@ -451,6 +571,7 @@ mod tests {
             g.setEndPoint(CGPoint::new(0.5 + s / 2.0, 0.5 - c / 2.0));
             set_colors(&g, &linear(angle, &[(RED, at), (BLUE, at)]), size, 1.0, 1.0);
             assert_eq!(made_of(&g), (true, 0));
+            assert!(is_edge(&g));
             let length = (size.width * s).abs() + (size.height * c).abs();
             for (i, [r, _, b, _]) in drawn(&g, width, height).into_iter().enumerate() {
                 let x = (i % width) as f64 + 0.5 - size.width / 2.0;
@@ -472,6 +593,7 @@ mod tests {
         let g = CAGradientLayer::new();
         set_colors(&g, &smooth, size, 1.0, 2.0);
         assert_eq!(made_of(&g), (true, 0));
+        assert!(!is_edge(&g));
         for _ in 0..2 {
             set_colors(&g, &band, size, 1.0, 2.0);
             assert_eq!(made_of(&g), (false, 1));
