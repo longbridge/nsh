@@ -2914,6 +2914,7 @@ fn settle(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window) {
         return;
     }
     let normal_mode = in_normal_mode(window);
+    let mut dragged = false;
     let start = with_place(surface, id, |normal, settling| {
         if !normal.due || !normal_mode {
             settling.away = normal.due;
@@ -2924,6 +2925,7 @@ fn settle(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window) {
             // Dragged out of the maximized mode: it is where the user has it.
             if is_dragged(window) {
                 normal.due = false;
+                dragged = true;
                 return false;
             }
         }
@@ -2935,6 +2937,9 @@ fn settle(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window) {
         settling.frames = 0;
         true
     });
+    if dragged {
+        wait_for_rest(surface, id);
+    }
     if start != Some(true) {
         return;
     }
@@ -3054,8 +3059,12 @@ fn rested(surface: &Rc<Surface>, id: NodeId) {
     let Some(window) = gtk_window(surface, id) else {
         return;
     };
-    if window.is_mapped() && in_normal_mode(&window) && !is_minimized(&window) {
-        let origin = crate::x11::window_origin(&window);
+    if window.is_mapped() && in_normal_mode(&window) {
+        // A minimized window comes back where it was.
+        let origin = match is_minimized(&window) {
+            true => None,
+            false => crate::x11::window_origin(&window),
+        };
         with_place(surface, id, |normal, _| {
             normal.place = origin.or(normal.place);
             normal.due = false;
@@ -3071,8 +3080,11 @@ fn rested(surface: &Rc<Surface>, id: NodeId) {
 /// Window `id` is about to hide: where it was moved to last is its place.
 fn leaving(surface: &Surface, id: NodeId) {
     let moving = with_place(surface, id, |normal, settling| {
+        // One still due keeps its timer: a close may be refused.
         let moving = settling.rest.is_some() && !normal.due;
-        settling.stop_rest();
+        if moving {
+            settling.stop_rest();
+        }
         moving
     });
     if moving == Some(true)
@@ -5928,11 +5940,25 @@ mod tests {
                         }
                         _ => {}
                     }
+                    let state = || match is_main {
+                        true => surface.main_window.borrow().seen,
+                        false => surface.windows.borrow()[&id].tracker.last,
+                    };
+                    let width = if got_there.contains("resized") {
+                        360.0
+                    } else {
+                        300.0
+                    };
                     wait(gap);
                     if maximized {
                         ask(&WindowRequest::SetMode(WindowMode::Maximized));
                         assert!(crate::gtk_test::wait_until(|| window.is_maximized()));
                         wait(100);
+                        // openbox gives a hidden title bar's window ten less.
+                        let kept = state().map(|state| state.placement.bounds.size.width.0);
+                        if !kept.is_some_and(|kept| (kept - width).abs() <= 10.0) {
+                            failed.push(format!("{case}: kept width {kept:?}, not {width}"));
+                        }
                         ask(&WindowRequest::SetMode(WindowMode::Normal));
                         assert!(crate::gtk_test::wait_until(|| !window.is_maximized()));
                     } else {
@@ -5943,11 +5969,7 @@ mod tests {
                     wait(50);
                     crate::gtk_test::wait_until(rests);
                     let now = crate::x11::window_origin(&window);
-                    let state = match is_main {
-                        true => surface.main_window.borrow().seen,
-                        false => surface.windows.borrow()[&id].tracker.last,
-                    };
-                    let kept = state.map(|state| state.placement.bounds.origin);
+                    let kept = state().map(|state| state.placement.bounds.origin);
                     if ![now, kept].iter().all(|o| o.is_some_and(|o| near(o, at))) {
                         failed.push(format!("{case}: at {now:?}, kept {kept:?}, not {at:?}"));
                     }
@@ -5961,6 +5983,62 @@ mod tests {
                 }
             }
             assert!(failed.is_empty(), "{}", failed.join("\n"));
+        });
+    }
+
+    /// A window still on its way to its place whose close is refused, or that
+    /// is minimized, is the user's to move afterwards.
+    #[test]
+    fn a_window_kept_open_or_minimized_lets_go_of_its_place() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let near = |a: Point<Points>, b: Point<Points>| {
+                (a.x.0 - b.x.0).abs() <= 1.0 && (a.y.0 - b.y.0).abs() <= 1.0
+            };
+            let wait = |ms: u64| {
+                let until = Instant::now() + Duration::from_millis(ms);
+                crate::gtk_test::wait_until(|| Instant::now() >= until);
+            };
+            let normal = || surface.main_window.borrow().normal;
+            let first = point(Points(200.0), Points(150.0));
+            let second = point(Points(330.0), Points(170.0));
+            for minimized in [false, true] {
+                let window = gtk::Window::new();
+                window.set_default_size(300, 200);
+                window.set_child(Some(&surface.root));
+                watch_main(&surface, &window);
+                launch_place(&surface, Some(first));
+                window.present();
+                // There, but it has not rested yet.
+                let waits = || {
+                    let main = surface.main_window.borrow();
+                    main.normal.due && main.settling.rest.is_some()
+                };
+                assert!(crate::gtk_test::wait_until(waits));
+                if minimized {
+                    main_request(&surface, &WindowRequest::Minimize);
+                    wait(400);
+                    main_request(&surface, &WindowRequest::Restore);
+                    wait(100);
+                } else {
+                    surface.main_window.borrow_mut().attributes.close_on_press = Some(false);
+                    assert_eq!(main_close_request(&surface), glib::Propagation::Stop);
+                    wait(400);
+                }
+                assert!(!normal().due, "minimized={minimized}: still due");
+                assert!(normal().place.is_some_and(|place| near(place, first)));
+
+                crate::x11::external_move_for_test(&window, second);
+                wait(600);
+                let now = crate::x11::window_origin(&window);
+                assert!(
+                    now.is_some_and(|now| near(now, second)),
+                    "minimized={minimized}: at {now:?}, not {second:?}"
+                );
+                clear(&surface);
+                window.set_child(gtk::Widget::NONE);
+                window.destroy();
+            }
         });
     }
 
