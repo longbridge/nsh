@@ -8384,93 +8384,335 @@ fn a_calendars_keys_unbind_after_moves_made_in_one_update() {
     );
 }
 
-/// The app turns the months while a key waits for the function: the key was
-/// pressed on days no longer shown, and is dropped.
+/// A calendar on December 31, 2026 whose function answers only as the test
+/// says so, and disables the days `disabled` is true for; its props are
+/// `props`. The platform reports each focus it is asked for.
+struct LateCalendar {
+    engine: Engine,
+    rx: Receiver<MountBatch>,
+    all: Vec<MountBatch>,
+    keymap: Option<Arc<Keymap>>,
+    focused: nsh_core::NodeId,
+    /// The cell of December 31 (of January 28 once January is shown).
+    day: nsh_core::NodeId,
+}
+
+impl LateCalendar {
+    fn new(disabled: &str, props: &str) -> Self {
+        let source = r##"import { mount, signal, Text, View } from "nsh";
+import { Calendar } from "nsh/base";
+
+const picked = signal("none");
+const value = signal<any>(START);
+const waiting: (() => void)[] = [];
+const matcher = ((date: string) =>
+  new Promise((answer) => waiting.push(() => answer(DISABLED)))) as any;
+const change = (next: any) => {
+  value.set(next);
+  picked.set([next].flat().join(" to "));
+};
+mount(() => (
+  <View>
+    <Text>{`picked ${picked()}`}</Text>
+    <View role="button" accessibilityLabel="Set" onPress={() => value.set("2026-12-10")} />
+    <View
+      role="button"
+      accessibilityLabel="Answer"
+      onPress={() => waiting.splice(0).forEach((answer) => answer())}
+    />
+    <View
+      role="button"
+      accessibilityLabel="Answer January"
+      onPress={() => waiting.splice(0, 35).forEach((answer) => answer())}
+    />
+    <Calendar
+      value={value()}
+      disabledMatcher={matcher}
+      nextAccessibilityLabel="Next month"
+      onChange={(e: any) => change(e.value)}
+      PROPS
+    />
+  </View>
+));
+"##;
+        let start = match props.contains("range") {
+            true => "[null, null]",
+            false => r#""2026-12-31""#,
+        };
+        let source = source
+            .replace("DISABLED", disabled)
+            .replace("PROPS", props)
+            .replace("START", start);
+        let (engine, rx) = start_in(
+            &source,
+            Environment {
+                os: nsh_engine::Os::MacOs,
+                idiom: nsh_engine::Idiom::Desktop,
+                ..Environment::default()
+            },
+        );
+        let all = until(&rx, |b| shows(b, "picked none"));
+        let mut calendar = Self {
+            engine,
+            rx,
+            all,
+            keymap: None,
+            focused: ROOT_ID,
+            day: ROOT_ID,
+        };
+        calendar.hear();
+        calendar.act("answer");
+        calendar.day = calendar.button("2026-12-31");
+        calendar.focus(calendar.day);
+        calendar.hear();
+        calendar
+    }
+
+    fn event(&self, id: nsh_core::NodeId, kind: EventKind) {
+        self.engine
+            .control()
+            .dispatch_event(id, kind, EventPayload::None);
+    }
+
+    fn button(&self, label: &str) -> nsh_core::NodeId {
+        self.all
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.label.as_deref() == Some(label) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {label}"))
+    }
+
+    fn focus(&mut self, id: nsh_core::NodeId) {
+        if self.focused != ROOT_ID {
+            self.event(self.focused, EventKind::Blur);
+        }
+        self.focused = id;
+        self.event(id, EventKind::Focus);
+    }
+
+    /// The batches until the engine has nothing left to run.
+    fn settled(&self) -> Vec<MountBatch> {
+        loop {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.engine.control().flush(move |idle| {
+                let _ = tx.send(idle);
+            });
+            if rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                return self.rx.try_iter().collect();
+            }
+        }
+    }
+
+    /// Takes the batches until none comes, and reports their focus.
+    fn hear(&mut self) {
+        loop {
+            let batches = self.settled();
+            let mut asked = None;
+            for b in &batches {
+                if let Some(k) = last_keymap(b) {
+                    self.keymap = Some(k);
+                }
+                asked = focuses(b).pop().or(asked);
+            }
+            self.all.extend(batches);
+            match asked.filter(|id| *id != self.focused) {
+                Some(id) => self.focus(id),
+                None => return,
+            }
+        }
+    }
+
+    /// A step of the user, the app or the function, `+` between those that
+    /// one turn takes, as the app is busy when they come.
+    fn act(&mut self, steps: &str) {
+        let (sent, busy) = std::sync::mpsc::channel::<()>();
+        self.engine.control().flush(move |_| {
+            let _ = busy.recv();
+        });
+        for step in steps.split('+') {
+            match step {
+                "answer" => self.event(self.button("Answer"), EventKind::Press),
+                "answer january" => self.event(self.button("Answer January"), EventKind::Press),
+                "set" => self.event(self.button("Set"), EventKind::Press),
+                "next" => self.event(self.button("Next month"), EventKind::Press),
+                "leave" => {
+                    self.event(self.focused, EventKind::Blur);
+                    self.focused = ROOT_ID;
+                }
+                "press" => self.event(self.day, EventKind::Press),
+                key => press_bound(&self.engine, self.keymap.as_ref().unwrap(), key),
+            }
+        }
+        drop(sent);
+        self.hear();
+    }
+
+    fn picked(&self) -> String {
+        self.all
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter_map(|i| match i {
+                MountItem::Text { text, .. } => text.text.strip_prefix("picked "),
+                _ => None,
+            })
+            .next_back()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+/// What `steps` pick, the function disabling the days `disabled` is true
+/// for.
+fn late_calendar_picks(disabled: &str, props: &str, steps: &[&str]) -> String {
+    let mut calendar = LateCalendar::new(disabled, props);
+    for step in steps {
+        calendar.act(step);
+    }
+    calendar.picked()
+}
+
+/// A key moves at once to a day the function did not answer about. Once it
+/// disables that day the keyboard goes on to the next one left, else back,
+/// and the keys stay bound: the last Return picks where it is.
 #[test]
-fn a_calendars_waiting_keys_are_dropped_once_its_months_turn() {
-    let (engine, rx, [_, next, _], keymap) = slow_matcher_calendar();
-    press_bound(&engine, &keymap, "pagedown");
-    press_bound(&engine, &keymap, "enter");
-    engine
-        .control()
-        .dispatch_event(next, EventKind::Press, EventPayload::None);
-    let after = settle(&rx);
-    assert!(after.iter().any(|b| shows(b, "2027")));
-    assert!(
-        !after.iter().flat_map(|b| &b.items).any(
-            |i| matches!(i, MountItem::Text { text, .. } if text.text.starts_with("picked 2"))
+fn a_calendars_keyboard_goes_on_from_a_day_its_matcher_disables() {
+    for (disabled, keys, day) in [
+        ("false", "pagedown", "2027-01-31"),
+        // On in the direction of the move.
+        (r#"date === "2027-01-31""#, "pagedown", "2027-02-01"),
+        (r#"date === "2026-11-30""#, "pageup", "2026-11-29"),
+        // None left after it that is known: back, at last to where the
+        // keyboard was.
+        (r#"date > "2027-01-20""#, "pagedown", "2027-01-20"),
+        (r#"date > "2026-12-31""#, "pagedown", "2026-12-31"),
+        (
+            r#"date > "2026-12-31""#,
+            "pagedown+pagedown+right",
+            "2026-12-31",
         ),
-        "a day was picked"
+    ] {
+        let picked = late_calendar_picks(disabled, "", &[keys, "answer", "enter", "answer"]);
+        assert_eq!(picked, day, "{keys} with {disabled}");
+    }
+}
+
+/// Return on a day the function did not answer about picks that day once it
+/// did, whatever happened to the focus and the months meanwhile, and none
+/// if it disables the day.
+#[test]
+fn a_calendars_return_waits_for_its_matcher() {
+    let january = "2027-01-31";
+    for (disabled, steps, day) in [
+        ("false", &["pagedown+enter", "answer"][..], january),
+        ("false", &["pagedown", "enter", "answer"], january),
+        ("false", &["pagedown+enter", "leave", "answer"], january),
+        ("false", &["pagedown+enter", "next", "answer"], january),
+        ("false", &["pagedown+enter+next", "answer"], january),
+        ("false", &["pagedown+enter+pagedown", "answer"], january),
+        (
+            r#"date === "2027-01-31""#,
+            &["pagedown+enter", "answer"],
+            "none",
+        ),
+        // A later pick replaces it.
+        (
+            "false",
+            &["pagedown+enter", "pagedown+enter", "answer"],
+            "2027-02-28",
+        ),
+        (
+            "false",
+            &["pagedown+enter", "press", "answer"],
+            "2027-01-28",
+        ),
+        // A value the app sets counts if it came later, not if the keys
+        // came after it.
+        ("false", &["pagedown+enter", "set", "answer"], "none"),
+        (
+            "false",
+            &["enter", "pagedown+enter", "set", "answer"],
+            "2026-12-31",
+        ),
+        ("false", &["set+pagedown+enter", "answer"], january),
+        (
+            "false",
+            &["set", "press", "pagedown+enter", "answer"],
+            january,
+        ),
+    ] {
+        assert_eq!(late_calendar_picks(disabled, "", steps), day, "{steps:?}");
+    }
+}
+
+/// The answers do not turn the months back to where the keyboard was.
+#[test]
+fn a_calendars_answers_leave_the_months_the_app_turned() {
+    let mut calendar = LateCalendar::new(r#"date === "2027-01-31""#, "");
+    calendar.act("pagedown");
+    calendar.act("set");
+    let before = calendar.all.len();
+    calendar.act("answer");
+    assert!(calendar.all[before..].iter().all(|b| focuses(b).is_empty()));
+}
+
+/// A rule in place of the function that disables every later day leaves the
+/// keyboard on the last day before, without looking through all of them.
+#[test]
+fn a_calendars_keyboard_goes_on_from_a_day_a_new_rule_disables() {
+    let rule = r#"disabledMatcher={picked() === "none" ? matcher : { after: "2026-12-15" }}"#;
+    assert_eq!(
+        late_calendar_picks("false", rule, &["enter", "enter"]),
+        "2026-12-15"
     );
 }
 
-/// The focus leaves the days while Return still waits for the function: it
-/// was pressed on them, so it picks, and the focus is not taken back.
+/// An app that changes the picked date in `onChange` does not take the keys
+/// typed after that pick away.
 #[test]
-fn a_calendars_waiting_keys_pick_once_the_focus_left() {
-    let (engine, rx, [day, ..], keymap) = slow_matcher_calendar();
-    press_bound(&engine, &keymap, "pagedown");
-    press_bound(&engine, &keymap, "enter");
-    engine
-        .control()
-        .dispatch_event(day, EventKind::Blur, EventPayload::None);
-    let mut after = until(&rx, |b| shows(b, "picked 2027-01-31"));
-    after.extend(settle(&rx));
-    assert!(after.iter().all(|b| focuses(b).is_empty()));
-}
-
-/// The text of the day picked last in `batches`.
-fn last_picked(batches: &[MountBatch]) -> Option<String> {
-    batches
-        .iter()
-        .flat_map(|b| &b.items)
-        .filter_map(|i| match i {
-            MountItem::Text { text, .. } if text.text.starts_with("picked ") => {
-                Some(text.text.to_string())
-            }
-            _ => None,
-        })
-        .next_back()
-}
-
-/// The keys still waiting as the focus leaves go on from the day the
-/// keyboard was on, not from the selected one.
-#[test]
-fn a_calendars_waiting_keys_go_on_from_the_keyboards_day() {
-    let (engine, rx, [day, ..], keymap) = slow_matcher_calendar();
-    // The keyboard is not on the selected day.
-    press_bound(&engine, &keymap, "left");
-    let moved = settle(&rx);
-    let to = moved.iter().flat_map(focuses).last().unwrap();
-    let control = engine.control();
-    control.dispatch_event(day, EventKind::Blur, EventPayload::None);
-    control.dispatch_event(to, EventKind::Focus, EventPayload::None);
-    settle(&rx);
-    press_bound(&engine, &keymap, "pagedown");
-    press_bound(&engine, &keymap, "enter");
-    control.dispatch_event(to, EventKind::Blur, EventPayload::None);
-    let after = settle(&rx);
-    assert_eq!(last_picked(&after).as_deref(), Some("picked 2027-01-30"));
-    assert!(after.iter().all(|b| focuses(b).is_empty()));
-}
-
-/// What the user does with the pointer after leaving the days comes after
-/// the keys that wait: they do not undo it.
-#[test]
-fn a_calendars_waiting_keys_do_not_undo_a_later_press() {
-    for (pressed, shown) in ["picked 2026-12-31", "picked none", "picked none"]
-        .into_iter()
-        .enumerate()
-    {
-        let (engine, rx, views, keymap) = slow_matcher_calendar();
-        press_bound(&engine, &keymap, "pagedown");
-        press_bound(&engine, &keymap, "enter");
-        let control = engine.control();
-        control.dispatch_event(views[0], EventKind::Blur, EventPayload::None);
-        control.dispatch_event(views[pressed], EventKind::Press, EventPayload::None);
-        let picked = last_picked(&settle(&rx));
-        assert_eq!(picked.as_deref().unwrap_or("picked none"), shown);
+fn a_calendars_return_counts_after_the_app_changed_the_last_pick() {
+    let change =
+        r#"onChange={(e: any) => { change(e.value); value.set(e.value.replace(/..$/, "01")); }}"#;
+    for steps in [
+        &["left+enter+pagedown+enter", "answer"][..],
+        &["left+enter", "right", "pagedown+enter", "answer"],
+    ] {
+        let picked = late_calendar_picks("false", change, steps);
+        assert!(picked.starts_with("2027-01-"), "{steps:?} picked {picked}");
     }
+}
+
+/// Both ends of a range picked before the function answered count, in
+/// order.
+#[test]
+fn a_calendars_range_waits_for_its_matcher() {
+    let keys = ["pagedown+enter", "pagedown+enter", "answer"];
+    assert_eq!(
+        late_calendar_picks("false", "range", &keys),
+        "2027-01-31 to 2027-02-28"
+    );
+    // The start is answered first, and the app changes it: the end counts.
+    let change = r#"range onChangeStart={() => value.set(["2027-01-15", null])}"#;
+    let keys = [
+        "pagedown+enter",
+        "pagedown+enter",
+        "answer january",
+        "answer",
+    ];
+    assert_eq!(
+        late_calendar_picks("false", change, &keys),
+        "2027-01-15 to 2027-02-28"
+    );
+    // A value the app sets later takes the place of both.
+    let keys = ["enter", "pagedown+enter", "set", "answer"];
+    let picked = late_calendar_picks("false", "range", &keys);
+    assert!(!picked.contains("2027"), "{picked}");
 }
 
 /// A date picker's popup on a desktop, opened on a day the app's function
@@ -8529,7 +8771,7 @@ mount(() => (
         })
         .map(|(_, label)| label)
         .collect();
-    assert_eq!(focused, ["2026-10-15"]);
+    assert_eq!(focused.last().map(String::as_str), Some("2026-10-15"));
 }
 
 const BASE_EDITOR_LINE_NUMBERS: &str = r##"import { computed, mount, signal, Text, View } from "nsh";
