@@ -87,7 +87,8 @@ jobs:
       # application's queue, so it needs no accessibility permission.
       - name: Unit tests
         if: ${{ !cancelled() }}
-        run: cargo test -p nsh-platform-macos --lib --locked access:: -- --test-threads=1
+        run: |
+          cargo test -p nsh-platform-macos --lib --locked access:: -- --test-threads=1
       - name: Accessibility test
         if: ${{ !cancelled() }}
         run: cargo test -p nsh-platform-macos --test accessibility --locked
