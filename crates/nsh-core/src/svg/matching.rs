@@ -510,6 +510,8 @@ fn is_small<'a>(
     if !has_styles && !has_inherit() {
         return Ok(true);
     }
+    // The most copies, which often tells without a look for what they are of.
+    let most = is_icon.then(|| sheets.most_copies(&mut named)).flatten();
     let mut counted = None;
     let mut count = || {
         *counted.get_or_insert_with(|| {
@@ -518,8 +520,6 @@ fn is_small<'a>(
         })
     };
     let told = |(all, nested): (Option<u64>, u32)| all.map(|all| (all, nested));
-    // The most copies, which often tells without a look for what they are of.
-    let most = is_icon.then(|| sheets.most_copies()).flatten();
     let mut copied = match most {
         None if is_icon => told(count()),
         most => most,
@@ -539,13 +539,13 @@ fn is_small<'a>(
         })
     };
     // Most have so little that it takes no look at what the rules say.
-    if is_icon && has_styles {
+    if is_icon {
         let mut any = Rules::of_any(sheets);
         if is_tiny_icon(&mut any, copied) {
             return Ok(true);
         }
         if !sheets.uses.is_empty() && most.is_some() {
-            copied = told(count());
+            copied = told(count()).or(most);
             if is_tiny_icon(&mut any, copied) {
                 return Ok(true);
             }
@@ -1383,17 +1383,11 @@ impl<'a, F: FnMut(&str) -> Option<Node<'a, 'a>>> Copies<F> {
         let mut count = 0u64;
         for node in uses {
             self.left = self.left.checked_sub(1)?;
-            count = count.saturating_add(self.linked(*node, 0)?);
+            if let Some(link) = href(*node, "use").and_then(&mut self.named) {
+                count = count.saturating_add(self.of(link, 1)?);
+            }
         }
         Some(count)
-    }
-
-    /// The elements that a `<use>` adds. `inside` uses lead to it.
-    fn linked(&mut self, node: Node<'a, '_>, inside: u32) -> Option<u64> {
-        match href(node, "use").and_then(&mut self.named) {
-            Some(link) => self.of(link, inside + 1),
-            None => Some(0),
-        }
     }
 
     /// The elements of a copy of `node`, with those that the uses in it add; none
@@ -1418,7 +1412,17 @@ impl<'a, F: FnMut(&str) -> Option<Node<'a, 'a>>> Copies<F> {
             self.left = self.left.checked_sub(1)?;
             count = count.saturating_add(1);
             if inner.tag_name().name() == "use" {
-                count = count.saturating_add(self.linked(inner, inside)?);
+                let link = href(inner, "use").and_then(&mut self.named);
+                // usvg skips a use of what holds another one of it.
+                let is_svg = || inner.has_tag_name((SVG_NS, "use"));
+                if link == Some(node) && inner != node && is_svg() {
+                    count = 0;
+                    self.nested = inside;
+                    break;
+                }
+                if let Some(link) = link {
+                    count = count.saturating_add(self.of(link, inside + 1)?);
+                }
             }
         }
         let known = (count, self.nested - inside);
@@ -1590,48 +1594,103 @@ impl<'a, 'input> Sheets<'a, 'input> {
     pub(super) fn add(&mut self, node: Node<'a, 'input>) {
         self.elements += 1;
         match node.tag_name().name() {
-            "use" => self.uses.push(node),
+            "use" => {
+                if self.uses.is_empty() {
+                    self.uses.reserve(8);
+                }
+                self.uses.push(node);
+            }
             "style" => self.styles.push(node),
             _ => {}
         }
     }
 
     /// The most elements that the uses add, and how often one may be in a copy
-    /// for another; none where one may be, as what they add is not told then.
+    /// for another; none where that takes to go through the copies.
     // In `check` it would cost every icon some 700 instructions, also without a use.
     #[inline(never)]
-    fn most_copies(&self) -> Option<(u64, u32)> {
-        /// The ids to look for among what the uses copy; more take longer than
-        /// to go through the copies.
-        const MOST: u32 = 4;
+    fn most_copies<'n>(
+        &self,
+        named: impl FnMut(&str) -> Option<Node<'n, 'n>>,
+    ) -> Option<(u64, u32)> {
+        /// So few links take less to follow than to look around the uses.
+        const FEW: usize = 4;
 
-        let is_copied = |id| self.uses.iter().any(|it| href(*it, "use") == Some(id));
-        let (mut looked, mut before) = (0, None);
-        for node in &self.uses {
-            let is_svg = node.has_tag_name((SVG_NS, "use"));
-            // Those beside one another have the same around them.
-            let place = Some((node.parent(), is_svg));
-            if place == before && !node.has_attribute("id") {
-                continue;
-            }
-            before = place;
-            for around in node.ancestors() {
-                let Some(id) = around.attribute("id") else {
-                    continue;
-                };
-                // The root holds the use itself, which usvg skips then, but it
-                // finds only one with the namespace there.
-                if is_svg && around.parent_element().is_none() {
-                    continue;
-                }
-                looked += 1;
-                if looked > MOST || is_copied(id) {
-                    return None;
-                }
-            }
+        if self.uses.is_empty() {
+            return Some((0, 0));
         }
-        let uses = self.uses.len() as u64;
-        Some((uses.saturating_mul(self.elements), uses.min(1) as u32))
+        if self.uses.len() > FEW && self.are_apart() {
+            let uses = self.uses.len() as u64;
+            return Some((uses.saturating_mul(self.elements), 1));
+        }
+        self.copies_before(named)
+    }
+
+    /// Whether no use is in what another one copies, if that is quick to tell:
+    /// all are beside one another, with one id around them at most.
+    fn are_apart(&self) -> bool {
+        let Some(parent) = self.uses[0].parent() else {
+            return false;
+        };
+        let mut ids = parent.ancestors().filter_map(|it| it.attribute("id"));
+        let (id, others) = (ids.next(), ids.next());
+        others.is_none()
+            && self.uses.iter().all(|it| {
+                let is_beside = it.parent().is_some_and(|it| it.id() == parent.id());
+                is_beside && !it.has_attribute("id") && (id.is_none() || href(*it, "use") != id)
+            })
+    }
+
+    /// The same, if what each use copies holds no use, or only ones before it, so
+    /// that none leads back.
+    fn copies_before<'n>(
+        &self,
+        mut named: impl FnMut(&str) -> Option<Node<'n, 'n>>,
+    ) -> Option<(u64, u32)> {
+        const MOST: usize = 64;
+
+        if self.uses.len() > MOST {
+            return None;
+        }
+        // For each use: where it starts, what it adds, and how deep it nests.
+        let mut told = [(0, 0u64, 0u32); MOST];
+        let (mut all, mut most) = (0u64, 0);
+        // Many copy the same as one shortly before, which adds as much then.
+        let mut recent = [(None, 0, 0); 4];
+        let mut oldest = 0;
+        for (at, node) in self.uses.iter().enumerate() {
+            let start = node.range().start;
+            let id = href(*node, "use");
+            let known = recent.iter().find(|(of, ..)| *of == id);
+            let (mut copies, mut nested) = known.map_or((0, 0), |known| (known.1, known.2));
+            if known.is_none() {
+                if let Some(link) = id.and_then(&mut named) {
+                    let link = link.range();
+                    if link.end > start {
+                        // It may still hold none.
+                        let start = |node: &Node<'_, '_>| node.range().start;
+                        let next = (self.uses).partition_point(|it| start(it) < link.start);
+                        if (self.uses.get(next)).is_some_and(|it| start(it) < link.end) {
+                            return None;
+                        }
+                    }
+                    copies = self.elements;
+                    let from = told[..at].partition_point(|it| it.0 < link.start);
+                    for (_, inner, deeper) in told[from..at].iter().take_while(|it| it.0 < link.end)
+                    {
+                        copies = copies.saturating_add(*inner);
+                        nested = nested.max(*deeper);
+                    }
+                    nested += 1;
+                }
+                recent[oldest] = (id, copies, nested);
+                oldest = (oldest + 1) % recent.len();
+            }
+            told[at] = (start, copies, nested);
+            all = all.saturating_add(copies);
+            most = most.max(nested);
+        }
+        Some((all, most))
     }
 
     /// Those usvg reads.
@@ -1645,4 +1704,80 @@ impl<'a, 'input> Sheets<'a, 'input> {
 pub(super) fn is_read(style: Node<'_, '_>) -> bool {
     let kind = style.attribute("type").unwrap_or_default();
     kind.is_empty() || kind.eq_ignore_ascii_case("text/css")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::svg::{references::References, xml};
+
+    /// What the uses of a document really add, and the quick number for it.
+    fn copies(body: &str) -> (u64, Option<u64>) {
+        let text = format!(
+            "<svg xmlns='{SVG_NS}' xmlns:xlink='http://www.w3.org/1999/xlink' xmlns:x='urn:x'>\
+             {body}</svg>"
+        );
+        let doc = xml(&text).unwrap();
+        let mut real = 0;
+        let added = each_element(&doc, |_, is_copy, _| {
+            real += u64::from(is_copy);
+            Ok(0)
+        });
+        added.unwrap();
+        let mut sheets = Sheets::default();
+        let mut references = References::of(&doc, &mut sheets);
+        let all = Copies::new(&sheets, |id: &str| references.first(id)).all(&sheets.uses);
+        assert!(all.is_none_or(|all| all >= real), "{all:?} {real} {body}");
+        let most = sheets.most_copies(|id| references.first(id));
+        (real, most.map(|(most, _)| most))
+    }
+
+    #[test]
+    fn the_quick_number_of_copies_is_never_too_low() {
+        let double = |i: usize| {
+            let uses = format!("<use href='#l{i}'/>").repeat(2);
+            format!("<g id='l{}'>{uses}</g>", i + 1)
+        };
+        let doubled: String = (0..10).map(double).collect();
+        let beside = "<use href='#a'/><use xlink:href='#b'/>".repeat(4);
+        for (body, is_told) in [
+            (format!("<path id='l0'/>{doubled}"), true),
+            (format!("<g id='a'/><g id='b'/>{beside}"), true),
+            (format!("<g id='c'>{beside}</g><g id='a'/>"), true),
+            // The uses are around the ones that are copied.
+            (format!("<g id='a'>{beside}</g><g id='b'/>"), false),
+            (
+                format!("<g id='b'/><use href='#c'/><g id='c'>{beside}</g>"),
+                false,
+            ),
+            ("<use href='#a'/><g id='a'><path/></g>".into(), true),
+            ("<use href='#a'><g id='a'/></use>".into(), true),
+            (
+                "<g id='a'/><use id='u' href='#a'/><use href='#u'/>".into(),
+                true,
+            ),
+            ("<use id='u' href='#u'/><use href='#u'/>".into(), false),
+            (
+                "<g id='a'><use href='#a'/></g><use href='#a'/>".into(),
+                false,
+            ),
+            ("<use href='#none'/>".into(), true),
+            (
+                "<g xml:id='a' id='b'/><use href='#a'/><use href='#b'/>".into(),
+                true,
+            ),
+        ] {
+            let (real, most) = copies(&body);
+            assert!(
+                most.is_none_or(|most| most >= real),
+                "{most:?} {real} {body}"
+            );
+            assert_eq!(most.is_some(), is_told, "{body}");
+        }
+        // usvg copies nothing that holds a use of itself.
+        assert_eq!(
+            copies("<g id='a'><use href='#a'/></g><use href='#a'/>").0,
+            0
+        );
+    }
 }

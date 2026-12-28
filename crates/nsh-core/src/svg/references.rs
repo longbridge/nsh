@@ -456,8 +456,11 @@ impl<'a, 'input> References<'a, 'input> {
 
     /// The element that a `<use>` of `id` copies.
     pub(super) fn first(&mut self, id: &str) -> Option<Node<'a, 'input>> {
-        let first = self.named(id).first.checked_sub(1)?;
-        self.target(first)
+        let missed = self.missed;
+        let first = self.named(id).first;
+        // Few ids take less to go through again than to make the table.
+        self.missed = missed;
+        self.target(first.checked_sub(1)?)
     }
 
     /// The element a [`Target::Id`] is.
