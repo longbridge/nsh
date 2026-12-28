@@ -1461,6 +1461,11 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   came first, and when a new source or `reload` replaces the page that had the keyboard. The frame has
   `allowfullscreen` and `allow="clipboard-write *"`, without which the browser refuses a page's full-screen control and
   "Copy" button (`click-browser.test.mjs`). Both need the user's press in the page; reading the clipboard is not given.
+  A page (or a `<video>`) that has the whole screen gives it up when a dialog or an alert opens outside it
+  (`leaveFullScreen`, also on a `fullscreenchange` that comes after): the browser draws the full-screen element over
+  the root and makes everything around it inert, a layer raised over it with `dialogs: "viewport"` included, which
+  shows and takes no press. The focus asked for meanwhile, and covering the page around the app (`coverHost`), wait
+  until the screen is left.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source

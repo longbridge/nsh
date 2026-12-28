@@ -4053,6 +4053,7 @@ class Player {
     this.viewportPageRelease?.(); this.viewportPageRelease = null;
     for (const layer of this.frameLayers ?? []) layer.remove();
     this.frameLayers?.clear();
+    if (this.leavingFull) this.leavingFull.focus = null;
     // The next app starts with no alert of the replaced one's, inside the
     // container or over the window: the engine that asked is gone, so none
     // gets `onDialog`.
@@ -4629,13 +4630,18 @@ class Player {
     if (this.inlining?.size) this.placeInline();
     if (this.relating?.size) this.linkRelations();
     if (this.viewportOverlays) this.syncFloats();
+    if (!this.leavingFull) this.focusPending();
+    if (this.woken) this.endOldTransitions(batch);
+  }
+
+  /** The focus asked for by views that were not in the page yet. */
+  focusPending() {
     if (this.focusing?.size) {
       const focusing = this.focusing;
       this.focusing = null;
       for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
     }
     if (this.autoFocusing?.size) this.focusAppeared();
-    if (this.woken) this.endOldTransitions(batch);
   }
 
   /** The `autoFocus` inputs the batch put in the page take the focus now,
@@ -12818,6 +12824,7 @@ class Player {
     el._restoreFocus?.blur();
     el.setAttribute("aria-modal", "true");
     this.root.append(el);
+    this.leaveFullScreen(el);
     if (this.viewportDialogs) {
       this.raise(el);
       // Alerts stay above the dialogs, as over the container.
@@ -12933,7 +12940,13 @@ class Player {
     const layers = this.frameLayers ??= new Set();
     if (layers.has(el)) return;
     layers.add(el);
-    if (layers.size > 1) return;
+    // A frame that has the whole screen cannot be lifted: once it is left (`leaveFullScreen`).
+    if (layers.size === 1 && !this.leavingFull) this.coverHost();
+  }
+
+  /** The page around the app is out of reach, and the app's iframe over it, for the layers held (`holdFrame`). */
+  coverHost() {
+    const layers = this.frameLayers;
     this.viewportPageRelease = lockViewportPage(this.root);
     if (window.parent === window) return;
     const root = this.root, box = root.getBoundingClientRect();
@@ -13192,6 +13205,26 @@ class Player {
       if (child === this.live || child === this.values || child.classList.contains("nsh-error")) continue;
       child.inert = (child._kind === "modal" && !!child._leaving) || (!!top && child !== top);
     }
+  }
+
+  /** A web view's page or a video that has the whole screen gives it up for
+   * `top`, the newest modal or alert, unless it is inside it: the browser
+   * draws the full-screen element over the root, and gives nothing around
+   * it the focus or a press, a layer over the window included. What the
+   * modal or alert could not have meanwhile it gets once the screen is
+   * left: the focus, and the page around the app (`coverHost`). */
+  leaveFullScreen(top) {
+    const full = document.fullscreenElement;
+    if (this.leavingFull || !top || !full || full === this.root || !this.root.contains(full) || top.contains(full)) return;
+    const leaving = this.leavingFull = { focus: null };
+    const left = () => {
+      this.leavingFull = null;
+      if (this.frameLayers?.size && !this.viewportPageRelease) this.coverHost();
+      if (leaving.focus !== null) this.op_cmd(["cmd", leaving.focus, "focus"]);
+      this.focusPending();
+      this.dialogs?.[this.dialogs.length - 1]?._focus?.focus({ preventScroll: true });
+    };
+    document.exitFullscreen().then(left, left);
   }
 
   // Web views and videos
@@ -13486,6 +13519,10 @@ class Player {
     const el = this.view(id);
     switch (name) {
       case "focus":
+        if (this.leavingFull) {
+          this.leavingFull.focus = id;
+          break;
+        }
         if (el?._field) {
           if (this.keysOff(el)) break;
           el._field.focus();
@@ -13498,6 +13535,7 @@ class Player {
         // A view that is not a field lets go of the focus it holds only: a
         // field focused elsewhere keeps it. The root (`dismiss_keyboard`)
         // blurs whatever has the focus.
+        if (this.leavingFull && (id === ROOT_ID || id === this.leavingFull.focus)) this.leavingFull.focus = null;
         const active = document.activeElement;
         if (el?._field) el._field.blur();
         else if (id === ROOT_ID || (el && el.contains(active)) || active?._link?.node === id) active?.blur?.();
@@ -15026,7 +15064,9 @@ class Player {
     const desktop = this.desktopUI;
     const backdrop = document.createElement("div");
     backdrop.className = sheet ? "nsh-dialog-backdrop nsh-sheet-backdrop" : "nsh-dialog-backdrop";
-    const focused = document.activeElement;
+    // Until the screen is left (`leaveFullScreen`) the alert under this one has yet to get its focus.
+    const under = this.leavingFull && this.dialogs?.[this.dialogs.length - 1];
+    const focused = under?._focus ?? document.activeElement;
     const restore = focused !== document.body && this.root.contains(focused) ? focused : null;
     let answered = false;
     // A tap's compatibility click lands after the press that opened the
@@ -15164,7 +15204,9 @@ class Player {
     }
     backdrop.addEventListener("click", (e) => e.target === backdrop && down === backdrop && cancelable && close(-1));
     backdrop.append(box);
+    backdrop._focus = focus;
     this.root.append(backdrop);
+    this.leaveFullScreen(backdrop);
     if (this.viewportDialogs) this.raise(backdrop);
     (this.dialogs ??= []).push(backdrop);
     this.scopeFocus();
@@ -15641,6 +15683,9 @@ class Player {
     window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
     window.addEventListener("pointercancel", (e) => this.textDragPointer(e), true);
     window.addEventListener("mousemove", (e) => this.textDragMove(e), true);
+    // A page that asked for the whole screen before a modal or alert opened gets it after.
+    document.addEventListener("fullscreenchange", () =>
+      this.leaveFullScreen(this.dialogs?.[this.dialogs.length - 1] ?? this.topModal()));
     // A selectable view's `onSelectionChange`: what a copy would give.
     document.addEventListener("selectionchange", () => {
       this.mendTextSelection();
