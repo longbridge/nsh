@@ -5341,7 +5341,7 @@ fn MobileFilteredMenu() -> impl IntoElement {
         .child(
             text_view()
                 .markdown(
-                    "Check [web link](https://example.com/a), [mail link](mailto:a@b.com), and [blank](<>).",
+                    "Not [ftp link](ftp://b.com), check [web link](https://example.com/a), [mail link](mailto:a@b.com), and [blank](<>).",
                 )
                 .selectable(true)
                 .context_menu(menu)
@@ -5460,11 +5460,13 @@ fn mobile_link_menu_custom_items_schemes_empty_and_selection_boundaries() {
         shown,
         [("copyLink", "Copy Web URL"), ("openWeb", "Open Web")]
     );
-    assert_eq!(
-        ios.text_link_menu("mail link"),
-        None,
-        "non-matching scheme link must carry no link menu on iOS"
-    );
+    for link in ["ftp link", "mail link"] {
+        assert_eq!(
+            ios.text_link_menu(link),
+            None,
+            "a non-matching link before or after one with a menu must carry none on iOS: {link}"
+        );
+    }
     assert_eq!(
         ios.text_link_menu("blank"),
         None,
