@@ -58,7 +58,7 @@ use crate::{surface::Surface, view::NshView};
 #[derive(Clone)]
 enum Editor {
     /// Single line.
-    Line(gtk::Text),
+    Line(gtk::Text, Option<Masked>),
     /// Several lines; GTK's text view does not scroll by itself.
     Area {
         scroller: gtk::ScrolledWindow,
@@ -66,11 +66,21 @@ enum Editor {
     },
 }
 
+/// A line for a password before GTK 4.20. Those versions tell assistive
+/// technologies what a line holds, so a screen reader would speak the
+/// password: GTK gets a bullet for each character instead.
+#[derive(Clone)]
+struct Masked {
+    /// Has the line in it: they report no other widget as a password's.
+    entry: gtk::PasswordEntry,
+    text: Rc<RefCell<String>>,
+}
+
 impl Editor {
     /// The widget that takes focus.
     fn widget(&self) -> gtk::Widget {
         match self {
-            Editor::Line(t) => t.clone().upcast(),
+            Editor::Line(t, _) => t.clone().upcast(),
             Editor::Area { view, .. } => view.clone().upcast(),
         }
     }
@@ -78,14 +88,24 @@ impl Editor {
     /// The widget hosted in the view.
     fn host(&self) -> gtk::Widget {
         match self {
-            Editor::Line(t) => t.clone().upcast(),
+            Editor::Line(_, Some(masked)) => masked.entry.clone().upcast(),
+            Editor::Line(t, None) => t.clone().upcast(),
             Editor::Area { scroller, .. } => scroller.clone().upcast(),
+        }
+    }
+
+    /// The widget assistive technologies know as the text box.
+    fn text_box(&self) -> gtk::Widget {
+        match self {
+            Editor::Line(..) => self.host(),
+            Editor::Area { .. } => self.widget(),
         }
     }
 
     fn text(&self) -> String {
         match self {
-            Editor::Line(t) => t.text().into(),
+            Editor::Line(_, Some(masked)) => masked.text.borrow().clone(),
+            Editor::Line(t, None) => t.text().into(),
             Editor::Area { view, .. } => {
                 let b = view.buffer();
                 b.text(&b.start_iter(), &b.end_iter(), false).into()
@@ -96,7 +116,7 @@ impl Editor {
     /// The selection in characters (`start <= end`).
     fn selection(&self) -> (i32, i32) {
         match self {
-            Editor::Line(t) => t.selection_bounds().unwrap_or_else(|| {
+            Editor::Line(t, _) => t.selection_bounds().unwrap_or_else(|| {
                 let p = t.position();
                 (p, p)
             }),
@@ -113,7 +133,7 @@ impl Editor {
     /// `bounds`): where the editor draws it, its scrolling applied.
     fn caret_bounds(&self, target: &gtk::Widget) -> Option<Bounds<Points>> {
         let (widget, x, y, width, height): (gtk::Widget, f32, f32, f32, f32) = match self {
-            Editor::Line(t) => {
+            Editor::Line(t, _) => {
                 let (strong, _) = t.compute_cursor_extents(t.position().max(0) as usize);
                 let w = t.clone().upcast();
                 (w, strong.x(), strong.y(), strong.width(), strong.height())
@@ -147,7 +167,7 @@ impl Editor {
     /// The caret in characters.
     fn caret(&self) -> i32 {
         match self {
-            Editor::Line(t) => t.position(),
+            Editor::Line(t, _) => t.position(),
             Editor::Area { view, .. } => {
                 let b = view.buffer();
                 b.iter_at_mark(&b.get_insert()).offset()
@@ -157,7 +177,7 @@ impl Editor {
 
     fn select(&self, start: i32, end: i32) {
         match self {
-            Editor::Line(t) => t.select_region(start, end),
+            Editor::Line(t, _) => t.select_region(start, end),
             Editor::Area { view, .. } => {
                 let b = view.buffer();
                 b.select_range(&b.iter_at_offset(end), &b.iter_at_offset(start));
@@ -171,7 +191,7 @@ impl Editor {
         match self {
             // GTK keeps its own answer to itself, but not where it draws
             // each caret.
-            Editor::Line(t) => nearest_caret(&t.text(), x, |at| {
+            Editor::Line(t, _) => nearest_caret(&t.text(), x, |at| {
                 t.compute_cursor_extents(at as usize).0.x()
             }),
             Editor::Area { view, .. } => {
@@ -200,7 +220,7 @@ impl Editor {
 
     fn set_text(&self, text: &str) {
         match self {
-            Editor::Line(t) => t.set_text(text),
+            Editor::Line(t, _) => t.set_text(text),
             Editor::Area { view, .. } => view.buffer().set_text(text),
         }
     }
@@ -212,14 +232,14 @@ impl Editor {
     fn release_input_method(&self) {
         let none = Some("gtk-im-context-none");
         match self {
-            Editor::Line(t) => t.set_im_module(none),
+            Editor::Line(t, _) => t.set_im_module(none),
             Editor::Area { view, .. } => view.set_im_module(none),
         }
     }
 
     fn is_empty(&self) -> bool {
         match self {
-            Editor::Line(t) => t.text_length() == 0,
+            Editor::Line(t, _) => t.text_length() == 0,
             Editor::Area { view, .. } => view.buffer().char_count() == 0,
         }
     }
@@ -229,7 +249,7 @@ impl Editor {
         match self {
             // Selecting everything on focus is GtkEntry's habit, not an
             // app's.
-            Editor::Line(t) => {
+            Editor::Line(t, _) => {
                 t.grab_focus_without_selecting();
             }
             Editor::Area { view, .. } => {
@@ -264,8 +284,9 @@ pub(crate) struct InputState {
     applying: Cell<bool>,
     /// The app's value while GTK displays a replacement for a NUL, until the first edit.
     original: RefCell<Option<String>>,
-    /// A clipped insertion (`maxLength`) is being applied.
-    clipping: Cell<bool>,
+    /// What stands for an insertion is being inserted: what fits of it
+    /// (`maxLength`), or its bullets ([`Masked`]).
+    replacing: Cell<bool>,
     /// The key press being handled, until the main loop is idle again.
     key: Cell<Option<(gtk::gdk::Key, gtk::gdk::ModifierType)>>,
     /// A user edit's `onChangeText` (and the selection after it) waits for
@@ -329,7 +350,7 @@ impl Ctx {
     fn user_edit(&self) -> Option<Rc<InputState>> {
         self.input
             .upgrade()
-            .filter(|input| !input.applying.get() && !input.clipping.get())
+            .filter(|input| !input.applying.get() && !input.replacing.get())
     }
 
     /// Sends `kind` if JS listens to it.
@@ -930,7 +951,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     placeholder.set_visible(false);
     placeholder.add_css_class("nsh-placeholder");
     let input = Rc::new(InputState {
-        editor: RefCell::new(new_editor(false)),
+        editor: RefCell::new(new_editor(&InputConfig::default())),
         placeholder,
         provider: gtk::CssProvider::new(),
         color_provider: gtk::CssProvider::new(),
@@ -942,7 +963,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         count: Cell::new(0),
         applying: Cell::new(false),
         original: RefCell::new(None),
-        clipping: Cell::new(false),
+        replacing: Cell::new(false),
         key: Cell::new(None),
         pasting: Cell::new(false),
         pending: Cell::new(false),
@@ -1012,26 +1033,50 @@ fn add_providers(widget: &impl IsA<gtk::Widget>, input: &InputState) {
 fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
     let widget = editor.widget();
     match editor {
-        Editor::Line(t) => {
+        Editor::Line(t, masked) => {
             add_providers(t, input);
+            if let Some(masked) = masked {
+                add_provider(&masked.entry, &input.provider);
+            }
+            let secret = masked.as_ref().map(|masked| masked.text.clone());
             let c = cx.clone();
             t.connect_insert_text(move |t, text, pos| {
-                let Some(input) = c.user_edit() else { return };
-                let fit = c.allowed(|| usize::from(t.text_length()), text);
-                if !fit.is_empty() {
-                    c.inserted(&input, fit);
-                }
-                if fit.len() < text.len() {
-                    t.stop_signal_emission_by_name("insert-text");
+                let Some(input) = c.input.upgrade().filter(|i| !i.replacing.get()) else {
+                    return;
+                };
+                let mut fit = text;
+                if let Some(input) = c.user_edit() {
+                    fit = c.allowed(|| usize::from(t.text_length()), text);
                     if !fit.is_empty() {
-                        input.clipping.set(true);
-                        t.insert_text(fit, pos);
-                        input.clipping.set(false);
+                        c.inserted(&input, fit);
                     }
                 }
+                if fit.len() == text.len() && secret.is_none() {
+                    return;
+                }
+                t.stop_signal_emission_by_name("insert-text");
+                if fit.is_empty() {
+                    return;
+                }
+                input.replacing.set(true);
+                if let Some(secret) = &secret {
+                    let at = byte_at(&secret.borrow(), *pos);
+                    secret.borrow_mut().insert_str(at, fit);
+                    let bullets: String = fit.chars().map(|_| BULLET).collect();
+                    t.insert_text(&bullets, pos);
+                } else {
+                    t.insert_text(fit, pos);
+                }
+                input.replacing.set(false);
             });
+            let secret = masked.as_ref().map(|masked| masked.text.clone());
             let c = cx.clone();
             t.connect_delete_text(move |_, start, end| {
+                if let Some(secret) = &secret {
+                    let mut secret = secret.borrow_mut();
+                    let range = byte_at(&secret, start)..byte_at(&secret, end);
+                    secret.replace_range(range, "");
+                }
                 if start != end
                     && let Some(input) = c.user_edit()
                 {
@@ -1077,10 +1122,10 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
                 if fit.len() < text.len() {
                     b.stop_signal_emission_by_name("insert-text");
                     if !fit.is_empty() {
-                        input.clipping.set(true);
+                        input.replacing.set(true);
                         // Inserting revalidates `iter` for the caller.
                         b.insert(iter, fit);
-                        input.clipping.set(false);
+                        input.replacing.set(false);
                     }
                 }
             });
@@ -1167,7 +1212,7 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
     let c = cx.clone();
     let area = match editor {
         Editor::Area { view, .. } => Some(view.downgrade()),
-        Editor::Line(_) => None,
+        Editor::Line(..) => None,
     };
     keys.connect_key_pressed(move |keys, key, _, modifiers| {
         let Some(input) = c.input.upgrade() else {
@@ -1234,8 +1279,18 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
     widget.add_controller(keys);
 }
 
-fn new_editor(multiline: bool) -> Editor {
-    if multiline {
+/// What a password shows for each character. UIKit's and Android's: GTK's
+/// default (●) is twice as large.
+const BULLET: char = '•';
+
+/// Whether the editor of `config` is [`Masked`]. Since 4.20 GTK knows a
+/// password by the input's purpose, and tells the bullets it shows.
+fn masks(config: &InputConfig) -> bool {
+    config.secure && !config.multiline && gtk::minor_version() < 20
+}
+
+fn new_editor(config: &InputConfig) -> Editor {
+    if config.multiline {
         let view = gtk::TextView::new();
         view.set_wrap_mode(gtk::WrapMode::WordChar);
         view.set_accepts_tab(false);
@@ -1244,21 +1299,43 @@ fn new_editor(multiline: bool) -> Editor {
         scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         scroller.set_child(Some(&view));
         Editor::Area { scroller, view }
+    } else if masks(config) {
+        let entry = gtk::PasswordEntry::new();
+        let line = entry
+            .delegate()
+            .and_downcast::<gtk::Text>()
+            .expect("a password entry edits a text");
+        // What else the entry has is the app's to offer: "Show Text" in the
+        // context menu, which would show the bullets, and an icon beside the
+        // text while Caps Lock is on.
+        line.set_extra_menu(None::<&gtk::gio::MenuModel>);
+        entry.reset_property(gtk::AccessibleProperty::HasPopup);
+        if let Some(icon) = line.next_sibling() {
+            icon.set_visible(false);
+            icon.connect_visible_notify(|icon| icon.set_visible(false));
+        }
+        let text = Rc::default();
+        Editor::Line(line, Some(Masked { entry, text }))
     } else {
         // GTK gives a bare `GtkText` no role (its entries speak for it),
         // so assistive technologies would skip it.
-        Editor::Line(
-            gtk::glib::Object::builder::<gtk::Text>()
-                .property("accessible-role", gtk::AccessibleRole::TextBox)
-                .build(),
-        )
+        let text = gtk::glib::Object::builder::<gtk::Text>()
+            .property("accessible-role", gtk::AccessibleRole::TextBox)
+            .build();
+        Editor::Line(text, None)
     }
 }
 
-/// The widget assistive technologies know as the input's text box.
+/// The widget that edits an input's text and has its focus.
 pub(crate) fn editor(view: &NshView) -> Option<gtk::Widget> {
     let input = view.state().input.clone()?;
     Some(input.editor.borrow().widget())
+}
+
+/// The widget assistive technologies know as the input's text box.
+pub(crate) fn text_box(view: &NshView) -> Option<gtk::Widget> {
+    let input = view.state().input.clone()?;
+    Some(input.editor.borrow().text_box())
 }
 
 /// `Input`.
@@ -1266,29 +1343,35 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let Some(input) = view.state().input.clone() else {
         return;
     };
-    let multiline = matches!(&*input.editor.borrow(), Editor::Area { .. });
-    if config.multiline != multiline {
-        let old = input.editor.borrow().clone();
-        let text = input.app_text();
-        let focused = input.focused.get();
-        view.remove_native(&old.host());
-        let editor = new_editor(config.multiline);
+    let old = input.editor.borrow().clone();
+    let fits = match &old {
+        Editor::Area { .. } => config.multiline,
+        Editor::Line(_, masked) => !config.multiline && masked.is_some() == masks(config),
+    };
+    if !fits {
+        let (text, (start, end)) = (old.text(), old.selection());
+        let editor = new_editor(config);
         if let Some(cx) = input.cx.get() {
             attach(cx, &editor, &input);
         }
         *input.editor.borrow_mut() = editor.clone();
-        // A line reports this as a change of its text, which is no edit.
-        input.applying.set(true);
-        old.release_input_method();
-        input.applying.set(false);
         // The tags are the old editor's.
         input.lines.take();
-        crate::access::editor_replaced(surface, view, &editor.widget());
-        input.replace_text(&text);
-        place(view, &input);
-        if focused {
+        crate::access::editor_replaced(surface, view, &editor.text_box());
+        // None of this is an edit; a line reports the first as one.
+        input.applying.set(true);
+        old.release_input_method();
+        editor.set_text(&text);
+        editor.select(start, end);
+        input.applying.set(false);
+        // The focus moves while the old one has it: the input does not lose
+        // it. Any other is placed once it has its style, below: GTK would
+        // keep the height it has in the theme's.
+        if input.focused.get() {
+            place(view, &input);
             editor.focus();
         }
+        view.remove_native(&old.host());
     }
 
     let editor = input.editor.borrow().clone();
@@ -1303,10 +1386,9 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         .map(|locale| gtk::pango::Language::from_string(locale.as_str()));
     let (purpose, hints) = purpose(config);
     match &editor {
-        Editor::Line(t) => {
+        Editor::Line(t, _) => {
             t.set_visibility(!config.secure);
-            // UIKit's and Android's bullet: GTK's default (●) is twice as large.
-            t.set_invisible_char('•');
+            t.set_invisible_char(BULLET);
             t.set_editable(config.editable);
             t.set_alignment(xalign);
             t.set_input_purpose(purpose);
@@ -1455,7 +1537,8 @@ fn place(view: &NshView, input: &InputState) {
     let label = &input.placeholder;
     // The placeholder goes first: hosted widgets are drawn in order.
     match &*input.editor.borrow() {
-        Editor::Line(t) => {
+        editor @ Editor::Line(..) => {
+            let host = editor.host();
             // GTK centers one line in the field's height, as UIKit does;
             // a box shorter than the line grows around its center.
             let min = |w: &gtk::Widget| w.measure(gtk::Orientation::Vertical, -1).0 as f32;
@@ -1463,7 +1546,7 @@ fn place(view: &NshView, input: &InputState) {
                 .size
                 .height
                 .0
-                .max(min(t.upcast_ref()))
+                .max(min(&host))
                 .max(min(label.upcast_ref()));
             let rect = Bounds {
                 origin: Point::new(
@@ -1473,7 +1556,7 @@ fn place(view: &NshView, input: &InputState) {
                 size: Size::new(content.size.width, Points(height)),
             };
             view.set_native(label, rect);
-            view.set_native(t, rect);
+            view.set_native(&host, rect);
         }
         Editor::Area {
             scroller,
@@ -2074,7 +2157,8 @@ fn css(config: &InputConfig) -> String {
         .placeholder_color
         .map_or_else(|| format!("alpha({color}, 0.5)"), css_color);
     let mut css = format!(
-        "text, textview, textview > text, scrolledwindow, label.nsh-placeholder {{ \
+        "entry {{ all: unset; }}\n\
+         text, textview, textview > text, scrolledwindow, label.nsh-placeholder {{ \
          background: none; border: none; box-shadow: none; outline: none; padding: 0; \
          margin: 0; min-height: 0; min-width: 0; color: {color}; caret-color: {caret}; \
          -gtk-secondary-caret-color: {caret}; {font} }}\n\
@@ -2224,7 +2308,7 @@ pub(crate) fn cancel_composition_in(host: &NshView) -> bool {
 fn reset_im_context(editor: &Editor) {
     match editor {
         Editor::Area { view, .. } => view.reset_im_context(),
-        Editor::Line(text) => {
+        Editor::Line(text, _) => {
             for item in text.observe_controllers().into_iter().flatten() {
                 if let Ok(controller) = item.downcast::<gtk::EventControllerKey>()
                     && let Some(im) = controller.im_context()
@@ -2402,7 +2486,7 @@ pub(crate) fn commit_composition(view: &NshView) {
     // Not borrowed while GTK resets: the input method's signals come back here.
     let editor = input.editor.borrow().clone();
     let widget: &gtk::Widget = match &editor {
-        Editor::Line(t) => t.upcast_ref(),
+        Editor::Line(t, _) => t.upcast_ref(),
         Editor::Area { view, .. } => view.upcast_ref(),
     };
     if let Some(im) = im_context(widget) {
@@ -2595,7 +2679,7 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
     // Neither the deletion nor the insertion types a key.
     input.pasting.set(true);
     match &editor {
-        Editor::Line(t) => {
+        Editor::Line(t, _) => {
             if t.selection_bounds().is_some() {
                 t.emit_by_name::<()>("delete-from-cursor", &[&gtk::DeleteType::Chars, &1i32]);
             }
@@ -2703,6 +2787,14 @@ fn nearest_caret(text: &str, x: f32, caret_x: impl Fn(i32) -> f32) -> i32 {
 /// The key an insertion reports (`onKeyPress`).
 fn key_of(text: &str) -> &str {
     if text == "\n" { "Enter" } else { text }
+}
+
+/// The byte offset of character `at` of `s`. As in GTK, one past the end or
+/// below 0 is the end.
+fn byte_at(s: &str, at: i32) -> usize {
+    let at = usize::try_from(at).ok();
+    at.and_then(|at| s.char_indices().nth(at))
+        .map_or(s.len(), |(byte, _)| byte)
 }
 
 /// The UTF-16 offset of character `chars` of `s` (clamped to its end).
@@ -3524,7 +3616,7 @@ mod tests {
         use crate::gtk_test::{UserTheme, apply, frame, pixels, run, show, surface, view};
 
         run(|| {
-            for multiline in [false, true] {
+            for (multiline, secure) in [(false, false), (false, true), (true, false)] {
                 let drawn = |color| {
                     let surface = surface();
                     let mut style = ResolvedTextStyle {
@@ -3552,6 +3644,7 @@ mod tests {
                                 id: 2,
                                 config: Box::new(InputConfig {
                                     multiline,
+                                    secure,
                                     style,
                                     ..Default::default()
                                 }),
@@ -3567,7 +3660,7 @@ mod tests {
                     let input = field.state().input.clone().expect("input state");
                     let editor = input.editor.borrow().clone();
                     editor.set_text("words");
-                    let widget = editor.widget();
+                    let widget = editor.host();
                     assert!(crate::gtk_test::wait_until(|| {
                         widget.is_mapped() && widget.width() > 0
                     }));
@@ -3581,11 +3674,117 @@ mod tests {
                 assert_eq!(plain, drawn(ink), "drawn the same each time");
                 let _theme = UserTheme::new(
                     "text, .view, textview > text { background-color: #ff0000; color: #00ff00; \
-                     padding: 7px; font-size: 30px; }",
+                     padding: 7px; font-size: 30px; } \
+                     entry { background-color: #0000ff; border: 2px solid; padding: 7px; }",
                 );
                 let themed = drawn(ink);
-                assert!(plain == themed, "themed (multiline={multiline})");
+                assert!(
+                    plain == themed,
+                    "themed (multiline={multiline}, secure={secure})"
+                );
             }
+        });
+    }
+
+    /// GTK before 4.20 tells assistive technologies what a line holds, so it
+    /// is not given a password. An input that becomes secure, or is no longer,
+    /// goes on as it was.
+    #[test]
+    fn a_password_is_kept_from_a_gtk_that_tells_it() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let config = |secure| InputConfig {
+                secure,
+                ..Default::default()
+            };
+            let input = |secure| MountItem::Input {
+                id: 2,
+                config: Box::new(config(secure)),
+            };
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 160.0, 40.0),
+                    },
+                    input(false),
+                ],
+            );
+            let field = view(&surface, 2);
+            let state = field.state().input.clone().expect("input state");
+            let window = show(&surface);
+            assert!(wait_until(|| field.is_mapped() && field.width() > 0));
+            focus(&field);
+            assert!(wait_until(|| state.focused.get()));
+            state.editor.borrow().set_text("s€cret");
+            state.editor.borrow().select(1, 3);
+            assert!(wait_until(|| !state.pending.get()));
+
+            let left = Rc::new(Cell::new(false));
+            let (seen, watched) = (left.clone(), state.clone());
+            window.connect_focus_widget_notify(move |_| {
+                seen.set(seen.get() || !watched.focused.get());
+            });
+            let switch = |secure| {
+                let count = state.count.get();
+                apply(&surface, &[input(secure)]);
+                assert_eq!(state.count.get(), count, "the switch is no edit");
+                assert_eq!(GtkWindowExt::focus(&window), editor(&field));
+                let Editor::Line(line, _) = state.editor.borrow().clone() else {
+                    panic!("a line");
+                };
+                line
+            };
+            let holds = || {
+                let editor = state.editor.borrow();
+                (editor.text(), editor.selection())
+            };
+            let line = switch(true);
+            assert_eq!(holds(), ("s€cret".into(), (1, 3)));
+            assert!(!line.property::<bool>("visibility"));
+            // As the user does.
+            insert_text(&field, "ü");
+            assert_eq!(holds(), ("süret".into(), (2, 2)));
+            line.emit_by_name::<()>("backspace", &[]);
+            line.emit_by_name::<()>("insert-at-cursor", &[&"é€"]);
+            assert_eq!(holds(), ("sé€ret".into(), (3, 3)));
+            // As an assistive technology does.
+            line.delete_text(4, -1);
+            assert_eq!(holds(), ("sé€r".into(), (3, 3)));
+            line.insert_text("x", &mut 9);
+            assert_eq!(holds(), ("sé€rx".into(), (3, 3)));
+            state.replace_text("sé€t");
+            assert_eq!(holds(), ("sé€t".into(), (3, 3)));
+            if masks(&config(true)) {
+                assert_eq!(line.text(), "••••");
+                let entry = text_box(&field).and_downcast::<gtk::PasswordEntry>();
+                assert_eq!(entry.expect("GTK's entry").text(), "••••");
+                assert!(line.extra_menu().is_none(), "nothing else shows it");
+                let icon = line.next_sibling().expect("GTK's icon for Caps Lock");
+                icon.set_visible(true);
+                assert!(!icon.is_visible());
+            }
+            // The app shows it.
+            let line = switch(false);
+            assert_eq!(holds(), ("sé€t".into(), (3, 3)));
+            assert_eq!(line.text(), "sé€t");
+            assert!(line.property::<bool>("visibility"));
+            assert!(!left.get(), "the input keeps the focus");
+            window.destroy();
         });
     }
 
@@ -4136,7 +4335,7 @@ mod tests {
             );
             let field = view(&surface, 2);
             let input = field.state().input.clone().expect("input state");
-            let Editor::Line(text) = input.editor.borrow().clone() else {
+            let Editor::Line(text, _) = input.editor.borrow().clone() else {
                 panic!("expected single-line GtkText");
             };
             assert_eq!(
