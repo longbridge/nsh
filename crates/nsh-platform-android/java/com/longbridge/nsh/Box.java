@@ -760,8 +760,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (child != shaderTexture && child != gpuTexture && child != content) {
             Box owner = scaling();
             if (owner == null) {
-                if (BACKDROPS && Backdrop.flattening && Backdrop.drawWithoutNode(canvas, this, child)) return false;
-                if (BACKDROPS && Backdrop.recording && Backdrop.drawKept(canvas, this, child)) return false;
+                if (BACKDROPS && Backdrop.recording
+                        && (Backdrop.flattening && Backdrop.drawWithoutNode(canvas, this, child)
+                                || Backdrop.drawKept(canvas, this, child))) {
+                    return false;
+                }
                 return super.drawChild(canvas, child, drawingTime);
             }
             // A shared element's move scales the children it laid out at their size to its current one,
@@ -1518,7 +1521,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private void drawChildren(Canvas canvas) {
         // Into a backdrop, the children are drawn once, not in pieces: each piece would hold their blurs again
         // ({@link Backdrop#bound}). What its own display list left out, it still does.
-        boolean once = BACKDROPS && Backdrop.recording && (!canvas.isHardwareAccelerated() || Backdrop.drawsFlat(this));
+        boolean once = BACKDROPS && Backdrop.recording
+                && (Backdrop.flattening && Backdrop.drawsFlat(this) || !canvas.isHardwareAccelerated());
         if (!once) clearSkipped();
         recheckAll();
         // The outline clips at the border's outer edge, so children would cover

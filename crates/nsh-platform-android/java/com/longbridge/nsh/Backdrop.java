@@ -393,6 +393,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                     beyond.clear();
                     blurring.clear();
                     kept = null;
+                    unblurred = null;
                 }
             }
         }
@@ -649,12 +650,14 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private static final int R_PICTURE = 0x7f0e7f05;
     /** Tag of a child of a box: its picture without the blur of the backdrops in it ({@link Plain}). */
     private static final int R_PLAIN = 0x7f0e7f06;
+    /** Whether any view may have one: until then {@link #forget}, which runs for every change, looks for none. */
+    private static boolean plains;
     /** Counts the recordings, of every backdrop: the last one that left a box out ({@link Box#outOfReach}). */
     private static int recordings;
     /** The views that have a picture. */
     private static final java.util.Set<View> KEPT = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
     /** A box is being drawn into the picture kept of it: those in it are drawn as they are. */
-    private static boolean keeping;
+    static boolean keeping;
 
     /** A box as it draws, from {@code pad} px left of it and above it. */
     private static final class Kept {
@@ -733,6 +736,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             ((Box) box.getParent()).keepsPictures = true;
             // Its drawing may invalidate it (a fade's next frame): it is then not kept.
             box.setTag(R_PLAIN, plain);
+            plains = true;
             keeping = true;
             try {
                 Canvas own = plain.picture.beginRecording(plain.bounds.width(), plain.bounds.height());
@@ -774,7 +778,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
 
     /** Something in {@code child} changed, or it left its box: its pictures go. */
     static void forget(View child) {
-        if (child.getTag(R_PICTURE) == null && child.getTag(R_PLAIN) == null) return;
+        if (child.getTag(R_PICTURE) == null && (!plains || child.getTag(R_PLAIN) == null)) return;
         child.setTag(R_PICTURE, null);
         child.setTag(R_PLAIN, null);
         KEPT.remove(child);
@@ -887,7 +891,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                 return false;
             }
         }
-        if (surface(v)) return true;
+        if (v instanceof WebBox || v instanceof VideoBox || v instanceof android.view.TextureView
+                || v instanceof android.view.SurfaceView) {
+            return true;
+        }
         if (Effects.layered(v) && overlapsRecorded(v)) return true;
         if (v != view && Decor.under(v) instanceof Decor && Decor.of(v).backdrop != null
                 && overlapsRecorded(v)) {
@@ -956,12 +963,11 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                     || bounds.height() != group.getHeight()) {
                 background.setBounds(0, 0, group.getWidth(), group.getHeight());
             }
-            if (capture != null && capture.flat && (kept == null || kept.view != group)) unblurred = group;
-            try {
-                background.draw(canvas);
-            } finally {
-                unblurred = null;
+            if (flattening && capture != null && capture.flat && (kept == null || kept.view != group)) {
+                unblurred = group;
             }
+            background.draw(canvas);
+            unblurred = null;
         }
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
@@ -986,14 +992,27 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                 continue;
             }
             if (capture != null) capture.sampleWebViews(child);
-            drawContent(canvas, child);
+            if (flattening) {
+                drawContent(canvas, child);
+            } else {
+                // `View.draw` leaves out the child's render node and with it its outline clip (`Decor.drawClipped`).
+                Decor.drawnWithoutNode = child;
+                try {
+                    child.draw(canvas);
+                } finally {
+                    Decor.drawnWithoutNode = null;
+                }
+            }
             canvas.restoreToCount(save);
         }
     }
 
-    /** Draws `v` at the origin of `canvas` into a backdrop, with its display list but not its render node. */
+    /**
+     * While {@link #flattening}: draws `v` at the origin of `canvas` into a backdrop, with its display list but not
+     * its render node, and without the blurs in {@link #blurring}.
+     */
     private static void drawContent(Canvas canvas, View v) {
-        if (flattening && blurring.contains(v) && (kept == null || kept.view != v)) {
+        if (blurring.contains(v) && (kept == null || kept.view != v)) {
             if ((kept == null || !kept.chain.contains(v)) && drawPlain(canvas, v)) return;
             // Only a box draws its children itself ({@link #drawWithoutNode}), and a background the platform
             // draws has a render node, which the view on screen draws too. A filter in it is lost rather than all
@@ -1005,7 +1024,6 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             if (v.getBackground() == null) unblurred = v;
         }
         View around = Decor.drawnWithoutNode;
-        // `View.draw` leaves out the view's render node and with it its outline clip (`Decor.drawClipped`).
         Decor.drawnWithoutNode = v;
         try {
             v.draw(canvas);
@@ -1020,7 +1038,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * or stop what moves there.
      */
     private static boolean needsNode(View v, boolean filters) {
-        if (surface(v) || v instanceof ScrollBox && ((ScrollBox) v).stretching() || Ripple.animatingIn(v)
+        if (v instanceof WebBox || v instanceof VideoBox || v instanceof android.view.TextureView
+                || v instanceof android.view.SurfaceView || v instanceof ScrollBox && ((ScrollBox) v).stretching() || Ripple.animatingIn(v)
                 || v instanceof ImageBox && ((ImageBox) v).playsAnimation()) {
             return true;
         }
@@ -1031,12 +1050,6 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             if (child.getVisibility() == View.VISIBLE && (filters && Effects.layered(child) || needsNode(child, filters))) return true;
         }
         return false;
-    }
-
-    /** Whether the RenderThread or a surface draws `v`, which a picture leaves out. */
-    private static boolean surface(View v) {
-        return v instanceof WebBox || v instanceof VideoBox || v instanceof android.view.TextureView
-                || v instanceof android.view.SurfaceView;
     }
 
     /** Draws what shows of `v` on `canvas` through a picture, which refers to none of its render nodes. */
@@ -1156,14 +1169,14 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                 && !box.hasShader() && view.getForeground() == null;
     }
 
-    /** Whether {@code box} is being drawn into a {@link #flat} backdrop without its node, a blur in it. */
+    /** While {@link #flattening}: whether {@code box} is being drawn without its node, a blur in it. */
     static boolean drawsFlat(Box box) {
-        return flattening && Decor.drawnWithoutNode == box && blurring.contains(box);
+        return Decor.drawnWithoutNode == box && blurring.contains(box);
     }
 
     /** Whether its view is being drawn into another backdrop that leaves this blur out ({@link #flat}). */
     boolean leftOut(Canvas canvas) {
-        return flattening && unblurred == view || (flattening || keeping) && !canvas.isHardwareAccelerated();
+        return unblurred == view || (flattening || keeping) && !canvas.isHardwareAccelerated();
     }
 
     /** Draws the blurred backdrop (the caller clips to the view's shape). */

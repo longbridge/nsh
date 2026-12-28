@@ -819,7 +819,7 @@ final class Decor extends Drawable {
     public void draw(Canvas canvas) {
         Rect b = getBounds();
         drawOuterShadows(canvas, b);
-        boolean leftOut = backdrop != null && backdrop.leftOut(canvas);
+        boolean leftOut = backdrop != null && (Backdrop.flattening || Backdrop.keeping) && backdrop.leftOut(canvas);
         if (backdrop != null && (!leftOut || glass != null)) {
             canvas.save();
             if (rounded()) canvas.clipPath(shape(b, 0, path()));
