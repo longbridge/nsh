@@ -269,6 +269,21 @@ const EASE_OUT_CUBIC = "cubic-bezier(0.333,1,0.667,1)";
 // Browsers that order Tab and screen readers by `reading-order`
 // (`orderReading`); the others keep the DOM's order.
 const READING_ORDER = typeof CSS !== "undefined" && !!CSS.supports?.("reading-flow", "source-order");
+/** Orders two views read from the right by their right edges `a` and `b`
+ * (negated), then by their tops. The edges are each a rounded left plus a
+ * rounded width: one above the other, they can be a hair apart. */
+const fromRight = (a, b, topA, topB) => (Math.abs(a - b) < 0.01 ? topA - topB : a - b);
+/** The children of `host`, the content of a horizontal scroll view laid out
+ * right to left, in the order they are read, each with its frame. Apart from
+ * the loops for the other scroll views, which it would slow down. */
+const kidsFromRight = (host) => {
+  const kids = [];
+  for (const child of host.children) {
+    const f = (child._list ? child.lastElementChild : child)?._frame;
+    if (f && (child._id !== undefined || child._list)) kids.push([child, f]);
+  }
+  return kids.sort(([, a], [, b]) => fromRight(-(a[0] + a[2]), -(b[0] + b[2]), a[1], b[1]));
+};
 /** How far back a pointer's velocity is measured (ms). */
 const VELOCITY_WINDOW = 100;
 /** How long a tap's press on a field waits for the focus the mouse events
@@ -4958,7 +4973,11 @@ class Player {
       }
       if (kids.length < 2) continue;
       const after = kids[kids.length - 1][4].nextSibling;
-      kids.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
+      if (scroll?._rightToLeft) {
+        // The start is the right edge.
+        for (const k of kids) [k[0], k[1]] = [-k[1], -k[0]];
+        kids.sort((a, b) => fromRight(a[0], b[0], a[2], b[2]));
+      } else kids.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
       if (kids.every((k, i) => k[5] === i)) continue;
       // Sorted along the axis, a child overlaps only those that start
       // before it ends.
@@ -5027,8 +5046,9 @@ class Player {
   }
 
   /** Tab and screen readers go through a scroll view's content in the
-   * order it is on screen, along the scroll axis, then across it, as on
-   * the other platforms. A list's recycled cells stay where they were
+   * order it is on screen, along the scroll axis (from the right when it is
+   * laid out right to left; a list's frames count from its start), then
+   * across it. A list's recycled cells stay where they were
    * made in the DOM, which is also the order they paint in, so the DOM is
    * not in their rows' order: `reading-order` gives the rows' order
    * without moving them (a move would blur a focused field, restart
@@ -5037,6 +5057,16 @@ class Player {
   orderReading() {
     for (const host of this.readingHosts) {
       const scroll = host._kind === "scroll" || host._screenOrder ? host : host.parentNode;
+      if (scroll?._rightToLeft) {
+        // Never a list, whose cells come and go: the rank is enough.
+        host.classList.add("nsh-reading");
+        kidsFromRight(host).forEach(([child], i) => {
+          if (child._readingOrder === i) return;
+          child._readingOrder = i;
+          child.style.readingOrder = String(i);
+        });
+        continue;
+      }
       const horizontal = scroll?._screenOrder ? scroll._screenOrder === "horizontal" : !!scroll?._horizontal;
       const kids = [];
       for (const child of host.children) {
@@ -6336,6 +6366,10 @@ class Player {
       // Found by its class as a selection starts (`orderSelecting`).
       el.classList.toggle("nsh-screen-order", !!props.screenOrder);
       this.readingChanged(el);
+    }
+    if (!!el._rightToLeft !== !!props.rightToLeft) {
+      el._rightToLeft = props.rightToLeft;
+      this.readingChanged(el._layer ?? el);
     }
     if (props.testID) el.dataset.testid = props.testID;
     else delete el.dataset.testid;

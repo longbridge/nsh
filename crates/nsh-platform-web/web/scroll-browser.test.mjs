@@ -187,6 +187,60 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
+test('the reading order of a right-to-left horizontal scroll view starts at its right', { skip: !chromium }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-rtl-reading-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        if (!CSS.supports('reading-flow', 'source-order')) throw Error('unsupported');
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        const root=document.createElement('div'); root.className='nsh-root'; root._id=1; document.body.append(root);
+        const list=document.createElement('div'); list.className='nsh-v nsh-scroll nsh-ox'; list._id=2; list._kind='scroll';
+        list._horizontal=true; list._events=new Set(); list._content=[1000,40]; list.style.cssText='left:0;top:0;width:300px;height:80px;';
+        root.append(list);
+        const player=Object.create(Player.prototype); player.root=root; player.views=new Map([[1,root],[2,list]]);
+        player.changedStacks=new Set(); player.removals=[]; player.appearing=[]; player.disappearing=[];
+        const cells=[3,4,5,6].map((id)=>{ const el=document.createElement('div'); el.className='nsh-v'; el._id=id; el._kind='view'; el.tabIndex=0; player.views.set(id,el); return el; });
+        const props=(rightToLeft)=>['vp',2,{ pointerEvents:'auto', hitSlop:[0,0,0,0], role:'none', ...(rightToLeft && { rightToLeft }) }];
+        // What Tab goes to: the browser's order (tabStops reads it so).
+        const order=()=>player.tabStops(root,false).map((el)=>el._id).join();
+        const expect=(what,want)=>{ if (order()!==want) throw Error(what+': '+order()+' for '+want); };
+        // The first at the right end, the last two one above the other and of other widths than it.
+        player.apply([props(true),...cells.map((el)=>['i',2,el._id,null]),
+          ['f',3,900,0,100,40],['f',4,860,0,40,40],['f',5,700,0,160,40],['f',6,800,40,60,40]]);
+        expect('from the right','3,4,5,6');
+        player.apply([['sticky',2,[[4,0,400]]]]);
+        expect('one sticks','3,4,5,6');
+        // A selection copies them in that order too.
+        list.append(cells[0]);
+        player.orderSelecting(root);
+        const dom=()=>[...list.querySelectorAll('[tabindex]')].map((el)=>el._id).join();
+        if (dom()!=='3,4,5,6') throw Error('selected: '+dom());
+        player.apply([props(false)]);
+        expect('left to right','5,6,4,3');
+        player.apply([props(true)]);
+        expect('from the right again','3,4,5,6');
+        // One above the other at a pixel ratio of 1.5: rounded, their right edges are 0.001 apart.
+        player.apply([['sticky',2,[]],['f',5,772,0,37.333,40],['f',6,712.667,40,96.667,40]]);
+        expect('from the right, in a column','3,4,5,6');
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    const result = html.match(/data-result="([^"]*)"/)?.[1];
+    // A browser without `reading-flow` keeps the DOM's order.
+    if (result === 'failed: unsupported') t.skip('no reading-flow in this browser');
+    else assert.equal(result, 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
 test('the drawn scroll bar\'s thumb has no fade transition under reduced motion', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-bar-browser-'));
   try {
