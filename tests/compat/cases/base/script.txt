@@ -4985,6 +4985,14 @@ tap text:mapType
 # The next choice has no closing delimiter and stays literal.
 expect Completed: use io; println.private(value,Map<K, V> | null ${2|a,b)
 expect Accepted: mapType
+expect Accepted count: 3
+# Picking a snippet choice replaces the stop without re-emitting onCompletionAccept.
+expect string
+tap text:string
+expect Completed: use io; println.private(value,string ${2|a,b)
+expect Accepted: mapType
+expect Accepted count: 3
+absent Map<K, V> | null
 # The fifth editor's diagnostics: the unnecessary code in its part's
 # style, the deprecated code (also a warning) struck through and underlined.
 style span:unused color #00ff00ff
