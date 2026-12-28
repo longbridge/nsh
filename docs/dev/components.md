@@ -595,7 +595,7 @@ statics, and `async fn`s (`this: Instance<Self>` first, for a method) members re
   so posts run in program order. `call_async` settles a
   promise the function returns; once the VM stops, queued and later calls are dropped and their replies say so.
   `nsh-js` keeps the functions in a table of the context (freed with it, so callbacks Rust keeps longer do
-  nothing). `#[class]` on the struct implements the `unsafe trait Trace` from every field whose type implements it
+  nothing). One given in a view's prop is reported to the collector by the view and goes with it. `#[class]` on the struct implements the `unsafe trait Trace` from every field whose type implements it
   (chosen by type, so aliases count); the object's mark hook reports them when it is the instance's only owner, so
   a listener that captures its own object is collected; callbacks held elsewhere are roots. Before a collected
   object's value drops, its callbacks are released: its `Drop` calling one finds it gone.

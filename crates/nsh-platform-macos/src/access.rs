@@ -14,6 +14,10 @@
 //!   its value (`accessibilityValue`: a range for range roles, the text
 //!   otherwise; the checked state of checkable roles) and its states
 //!   (`accessibilityState`);
+//! - a heading with an `accessibilityLevel` has the level as its value and
+//!   its text as its label (a number is where WebKit and Chromium give the
+//!   level too); one without reads its text as its value, as static text
+//!   does;
 //! - buttons, links, tabs, checkboxes, radios, switches, menu items,
 //!   options and tree items fold their content into their name, and so
 //!   does `accessible={true}`: VoiceOver reaches only the controls inside
@@ -458,9 +462,15 @@ fn is_plain(s: &ViewState) -> bool {
 /// The name of a view that folds its content and has no label of its own,
 /// as its label: the texts and labels inside it ([`gather_name`]). Static
 /// text (an option, a tree item) reads it as its value instead
-/// ([`content_value`]).
+/// ([`content_value`]). The text of a heading with a level is given here
+/// too: [`apply`] writes only its level, so that it costs no more than one
+/// without.
 pub(crate) fn content_label(view: &NshView) -> Option<String> {
-    folded_name(view, false)
+    let heading = view.try_state().and_then(|s| {
+        let spec = s.access()?.spec.as_deref()?;
+        spec.label.clone().filter(|_| spec.leveled())
+    });
+    heading.or_else(|| folded_name(view, false))
 }
 
 /// [`content_label`] for the elements that read their name as their value
@@ -480,14 +490,18 @@ fn folded_name(view: &NshView, as_value: bool) -> Option<String> {
         if reached(&s) != Reached::Controls || s.props().accessibility.label.is_some() {
             return None;
         }
-        if s.access()?.spec.as_deref()?.role.reads_value() != as_value {
+        let spec = s.access()?.spec.as_deref()?;
+        let static_text = spec.role.reads_value();
+        if (static_text && !spec.leveled()) != as_value {
             return None;
         }
+        // The value of any other element is an attribute of its own.
         s.props()
             .accessibility
             .value
             .as_ref()
             .and_then(|v| v.text.as_deref())
+            .filter(|_| static_text)
             .map(str::to_owned)
     };
     let mut name = String::new();
@@ -495,7 +509,7 @@ fn folded_name(view: &NshView, as_value: bool) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    Some(match value_text.filter(|_| as_value) {
+    Some(match value_text {
         Some(v) => format!("{name}, {v}"),
         None => name,
     })
@@ -666,7 +680,8 @@ impl Ax {
     }
 
     /// Elements that are static text for AppKit, which VoiceOver reads by
-    /// their value: their label is given as their value ([`spec_for`]).
+    /// their value: their label is given as their value ([`spec_for`]),
+    /// but for a heading's with a level ([`Value::Level`]).
     fn reads_value(self) -> bool {
         matches!(self, Ax::Text | Ax::Heading | Ax::Option | Ax::TreeItem)
     }
@@ -689,6 +704,8 @@ enum Value {
     Text(String),
     /// A checked state (0, 1, 2: mixed).
     Checked(i32),
+    /// A heading's level (1 the top).
+    Level(u32),
     /// A range.
     Range {
         min: Option<f32>,
@@ -710,12 +727,19 @@ struct Spec {
     expanded: Option<bool>,
     /// The content does not pass the app's checks (ARIA's `aria-invalid`).
     invalid: bool,
-    /// A tree item's level (1 at the top).
+    /// A tree item's level (1 at the top); a heading's is its value.
     level: Option<u32>,
     /// Hidden with its subtree.
     hidden: bool,
     /// One element: its children are not exposed.
     grouped: bool,
+}
+
+impl Spec {
+    /// A heading with a level: the level is its value, its text its label.
+    fn leveled(&self) -> bool {
+        matches!(self.value, Value::Level(_))
+    }
 }
 
 /// The alerts to read once the batch being applied is in, what was
@@ -1310,7 +1334,10 @@ fn update(view: &NshView) -> bool {
     if spec.role == Ax::Alert {
         ANY_ALERT.set(true);
     }
-    let label_changed = old.is_some_and(|o| o.label != spec.label);
+    // A heading's level moves its text between its value and its label: no
+    // change to announce.
+    let label_changed =
+        old.is_some_and(|o| o.label != spec.label && !o.leveled() && !spec.leveled());
     let is_text = view.state().text.is_some();
     let label = spec.label;
     if appeared {
@@ -1342,7 +1369,12 @@ fn is_pressable(events: EventMask) -> bool {
 /// 182 µs of main-thread time in a 40-row table, half the frame's mount cost.
 fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
     let element = spec.role != Ax::Generic && !spec.hidden;
-    let label: Option<String> = spec.label.as_deref().map(str::to_owned);
+    // A heading with a level answers its label itself ([`content_label`]).
+    let label: Option<String> = spec
+        .label
+        .as_deref()
+        .filter(|_| !spec.leveled())
+        .map(str::to_owned);
     let help: Option<String> = spec.help.as_deref().map(str::to_owned);
 
     // The value and its description, as `accessibilityValue` and
@@ -1351,6 +1383,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         Value::None => (None, None),
         Value::Text(t) => (Some(NSString::from_str(t).into()), None),
         Value::Checked(c) => (Some(NSNumber::new_i32(*c).into()), None),
+        Value::Level(l) => (Some(NSNumber::new_u32(*l).into()), None),
         Value::Range { now, text, .. } => (
             now.map(|v| NSNumber::new_f64(v as f64)).map(Into::into),
             text.as_deref().map(str::to_owned),
@@ -1622,6 +1655,7 @@ enum ValueKind {
     None,
     Text(String),
     Checked(i32),
+    Level(u32),
     Range(Option<u64>),
 }
 
@@ -1630,6 +1664,7 @@ fn value_kind(v: &Value) -> ValueKind {
         Value::None => ValueKind::None,
         Value::Text(t) => ValueKind::Text(t.clone()),
         Value::Checked(c) => ValueKind::Checked(*c),
+        Value::Level(l) => ValueKind::Level(*l),
         // The bits, so NaN compares equal to itself.
         Value::Range { now, .. } => ValueKind::Range(now.map(|n| n.to_bits() as u64)),
     }
@@ -1791,14 +1826,19 @@ fn spec_for(
                 Checked::Mixed => 2,
             }),
         ),
-        // VoiceOver reads static text's value, not its label.
-        (r, _, _) if r.reads_value() => (
-            None,
-            label.map_or(Value::None, |l| match value_text {
-                Some(v) => Value::Text(format!("{l}, {v}")),
-                None => Value::Text(l),
-            }),
-        ),
+        // VoiceOver reads static text's value, not its label. A heading's
+        // level is its value, a number, as WebKit's and Chromium's are, and
+        // its text then its label.
+        (r, _, _) if r.reads_value() => {
+            let name = label.map(|l| match value_text {
+                Some(v) => format!("{l}, {v}"),
+                None => l,
+            });
+            match a.level.filter(|_| r == Ax::Heading) {
+                Some(level) => (name, Value::Level(level)),
+                None => (None, name.map_or(Value::None, Value::Text)),
+            }
+        }
         (_, _, _) => (
             label,
             value_text.map_or(Value::None, |v| Value::Text(v.to_owned())),
@@ -2237,6 +2277,65 @@ mod tests {
         let s = spec_for(&item, ViewKind::View, true, None, false);
         assert_eq!(s.level, Some(2));
         assert_eq!(s.value, Value::Text("src".into()));
+    }
+
+    /// A heading's level is its value, a number, and its text its label;
+    /// without a level, and for any other static text, the text is the value.
+    #[test]
+    fn a_heading_with_a_level_has_it_as_its_value() {
+        let spec = |role, level, value: Option<&str>| {
+            let a = Accessibility {
+                role,
+                level,
+                value: value.map(|v| AccessibilityValue {
+                    text: Some(v.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let s = spec_for(&a, ViewKind::Text, false, Some("Title"), false);
+            (s.label, s.value)
+        };
+        let text = |t: &str| Value::Text(t.into());
+        assert_eq!(
+            spec(Role::Header, Some(3), None),
+            (Some("Title".into()), Value::Level(3))
+        );
+        assert_eq!(spec(Role::Header, None, None), (None, text("Title")));
+        assert_eq!(spec(Role::Text, Some(3), None), (None, text("Title")));
+        // The app's own value stays with the text.
+        assert_eq!(
+            spec(Role::Header, Some(3), Some("new")),
+            (Some("Title, new".into()), Value::Level(3))
+        );
+        assert_eq!(
+            spec(Role::Header, None, Some("new")),
+            (None, text("Title, new"))
+        );
+        // A level and a checked state of the same number are not one value.
+        assert_ne!(value_kind(&Value::Level(1)), value_kind(&Value::Checked(1)));
+    }
+
+    /// A level moves a heading's label between two attributes: a live region
+    /// has nothing new to read.
+    #[test]
+    fn a_heading_changing_level_is_not_announced() {
+        // SAFETY: a detached view, on this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let heading = NshView::mounted(mtm, 1, ViewKind::View);
+        for level in [None, Some(2), Some(4), None] {
+            {
+                let mut s = heading.state_mut();
+                let a = &mut s.props_mut().accessibility;
+                a.role = Role::Header;
+                a.label = Some("Orders".into());
+                a.live_region = LiveRegion::Polite;
+                a.level = level;
+            }
+            props_changed(&heading);
+            let said = PENDING.with_borrow_mut(|p| std::mem::take(&mut p.said));
+            assert!(said.is_empty(), "{level:?}: {said:?}");
+        }
     }
 
     /// The reviewer's case: `accessibilityValue={{ text: "1" }}` on a view

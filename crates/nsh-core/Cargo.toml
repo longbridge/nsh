@@ -65,6 +65,9 @@ loader = ["dep:ureq"]
 # The shader compiler (`Shader::compile`, on naga). Without it every shader
 # source is refused, and the views and transitions asking for one draw none.
 shader = ["dep:naga"]
+# Route native `compile_source` through `shader::install_compile` so Link Kits
+# can dead-strip naga when `nsh_feature_shader` is aliased to a no-op.
+shader-gate = []
 # Shaders as GLSL ES 3.00 (`Shader::glsl_es`), for the web runtime's WebGL 2.
 glsl = ["shader", "naga/glsl-out"]
 # What only the toolchain reads of a UI set. The text of declarations
@@ -84,6 +87,10 @@ websocket = [
   "dep:rustls",
   "dep:rustls-platform-verifier",
 ]
+# Route native `websocket` transport through `runtime::install_native_websocket`
+# so Link Kits can dead-strip tokio-tungstenite and rustls when
+# `nsh_feature_websocket` is aliased to a no-op.
+websocket-gate = []
 # The WOFF and WOFF2 decoder from a gate (`text::woff`): the runtime starts
 # without it and gets it from `woff::set_decoder`, asking for it the first
 # time a font needs it, so that a web runtime can leave `wuff` and brotli's

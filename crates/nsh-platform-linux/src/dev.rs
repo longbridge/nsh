@@ -3,9 +3,9 @@
 //! and runtime errors on screen.
 //!
 //! The dev client runs on its own thread; each of its events hops to the
-//! GTK main thread with `MainContext::invoke`, which needs `Send` closures,
-//! so the session's state lives in a thread-local map and events find it
-//! by key (as the engine's batches find their surface).
+//! GTK main thread with [`crate::surface::run_on_main`], which needs `Send`
+//! closures, so the session's state lives in a thread-local map and events
+//! find it by key (as the engine's batches find their surface).
 //!
 //! A build after the first does not interrupt the app: the client keeps it
 //! and the host shows a small "Update ready · Reload" button at the top
@@ -137,7 +137,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
     // (`Surface::testing`).
     let key_of_surface = surface.key();
     let keep_model = move |model, testing| {
-        glib::MainContext::default().invoke(move || {
+        crate::surface::run_on_main(move || {
             if let Some(surface) = crate::surface::Surface::by_key(key_of_surface) {
                 surface.set_test_model(Some(model), testing);
             }
@@ -157,7 +157,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         };
         // Idle sources of one priority run in the order they were added,
         // so events keep theirs.
-        glib::MainContext::default().invoke(move || {
+        crate::surface::run_on_main(move || {
             if let Some(ui) = session(key) {
                 handle(&ui, event);
             }

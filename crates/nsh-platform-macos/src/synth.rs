@@ -902,7 +902,7 @@ fn drawn_content(
     // effects (shown through their shader's frames) stay out of it.
     let hidden = crate::shader::hide_masked(window);
     view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
-    hidden.iter().for_each(|c| c.setHidden(false));
+    hidden.iter().for_each(|c| c.setAlphaValue(1.0));
     Ok((view, rep))
 }
 

@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh.keyboardchecks">
+  <!-- 34: from 35 on Android 15 draws every window under the navigation bar. -->
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+  <uses-permission android:name="android.permission.INTERNET" />
+  <application android:debuggable="true" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <activity android:name="com.longbridge.nsh.KeyboardAboveBarRegression$HostActivity" android:exported="true" android:windowSoftInputMode="adjustResize" />
+  </application>
+  <instrumentation android:name="com.longbridge.nsh.KeyboardAboveBarRegression" android:targetPackage="com.longbridge.nsh.keyboardchecks" />
+</manifest>
