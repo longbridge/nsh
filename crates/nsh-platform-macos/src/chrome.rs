@@ -1602,6 +1602,7 @@ fn catch_up_with_pointer(
     window.setFrameOrigin(origin);
     Some(LateDrag {
         pointer: at,
+        from: frame.origin,
         origin,
     })
 }
@@ -1610,16 +1611,23 @@ fn catch_up_with_pointer(
 #[derive(Clone, Copy)]
 pub(crate) struct LateDrag {
     pointer: NSPoint,
+    /// Where the press found the window, and where it was moved to.
+    from: NSPoint,
     origin: NSPoint,
 }
 
 impl LateDrag {
     /// The button went up. A pointer that did not move during the native drag leaves the
     /// window where the press found it: the window server puts it back there. It goes to
-    /// its place again, by way of another one, since AppKit still has it there and would
-    /// not send the same place.
+    /// its place again, by way of another one, since AppKit may still have it there and would
+    /// not send the same place. A window the app moved meanwhile stays where it is.
     pub(crate) fn released(self, window: &NSWindow) {
-        if NSEvent::mouseLocation() != self.pointer || full_screen(window) {
+        // AppKit may have heard of the way back by now, or not yet.
+        let at = window.frame().origin;
+        if NSEvent::mouseLocation() != self.pointer
+            || (at != self.origin && at != self.from)
+            || full_screen(window)
+        {
             return;
         }
         window.setFrameOrigin(NSPoint::new(self.origin.x + 1.0, self.origin.y));
