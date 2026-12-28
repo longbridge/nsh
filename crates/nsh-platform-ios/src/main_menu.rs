@@ -193,7 +193,7 @@ pub(crate) fn build(builder: &ProtocolObject<dyn UIMenuBuilder>) {
                 MenuItem::Separator => return None,
             };
             let elements = commands.elements(nested, enabled);
-            (!elements.is_empty()).then(|| (label, nested, elements))
+            (!elements.is_empty()).then_some((label, nested, elements))
         })
         .collect();
     // SAFETY: UIKit's constants.
