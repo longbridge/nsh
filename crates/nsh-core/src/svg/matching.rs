@@ -595,10 +595,10 @@ fn is_small<'a>(
         if is_tiny_icon(&mut quick) {
             return Ok(true);
         }
-        if (is_few || is_close)
-            && let Some(is_small) = fit(&mut quick, is_few)
-        {
-            return Ok(is_small);
+        // Where it is not small, sorting the rules of so many stylesheets may
+        // be too much by itself, which is known once they are read.
+        if (is_few || is_close) && fit(&mut quick, is_few) == Some(true) {
+            return Ok(true);
         }
     }
     let read;
@@ -1528,9 +1528,17 @@ impl simplecss::Element for Counted<'_, '_> {
                 time += NAME + own.len() as u64 / 8;
                 own == class
             }),
-            Matches(other) | StartsWith(other) => {
+            // As `operator.matches` does. A call of that from here would keep it
+            // from being inlined in usvg, which then takes longer to match.
+            Matches(other) => {
                 time += value.len().min(other.len()) as u64 / 16;
-                operator.matches(value)
+                value == other
+            }
+            // The value itself, or followed by a `-`.
+            StartsWith(other) => {
+                time += value.len().min(other.len()) as u64 / 16;
+                let rest = value.strip_prefix(other);
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
             }
         });
         self.spend(time) && matches

@@ -483,6 +483,10 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
             "very many stylesheets",
             "<style>a{x:y}</style>".repeat(60_000),
         ),
+        (
+            "very many stylesheets beside a copy of itself",
+            "<style>a{x:y}</style>".repeat(60_000) + "<use id='x' href='#x'/><g fill='inherit'/>",
+        ),
         ("many namespaces", {
             let declared: String = (0..4_000).map(|i| format!("xmlns:n{i}='{i}' ")).collect();
             format!("<g {declared}>{}</g>", "<g xmlns:z=''/>".repeat(50_000))
