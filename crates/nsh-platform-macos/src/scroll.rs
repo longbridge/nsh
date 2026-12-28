@@ -2724,9 +2724,9 @@ pub(crate) fn settle_bars(surface: &Rc<Surface>) {
 }
 
 fn wait_for_bars(surface: &Rc<Surface>) {
-    let key = surface.key;
+    let key = surface.key();
     crate::surface::after(MovedBars::SETTLE_MS, move || {
-        let Some(surface) = crate::surface::find(key) else {
+        let Some(surface) = crate::surface::Surface::with_key(key) else {
             return;
         };
         let moved = surface.moved_bars.borrow_mut().settled();

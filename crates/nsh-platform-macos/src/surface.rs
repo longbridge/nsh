@@ -140,7 +140,7 @@ thread_local! {
 static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The surface with `key`, if it still exists.
-pub(crate) fn find(key: u64) -> Option<Rc<Surface>> {
+fn find(key: u64) -> Option<Rc<Surface>> {
     SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
 }
 
