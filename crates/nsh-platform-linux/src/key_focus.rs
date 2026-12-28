@@ -35,7 +35,7 @@ use std::{
 
 use gtk4::{self as gtk, gdk, glib, graphene, prelude::*};
 use nsh_core::{
-    EventKind, EventPayload, ROOT_ID, ViewKind,
+    EventKind, EventPayload, ViewKind,
     geometry::{Points, point},
     input as core_input,
     keymap::Key,
@@ -203,24 +203,34 @@ fn any_directed() -> bool {
     } else {
         right
     };
-    if !told && !Surface::any(|surface| surface.root.direction() != desktop) {
-        return false;
+    told || Surface::any(|surface| {
+        let app = surface.root.state().right_to_left;
+        app.is_some_and(|rtl| text_direction(rtl) != desktop)
+    })
+}
+
+fn text_direction(rtl: bool) -> gtk::TextDirection {
+    if rtl {
+        gtk::TextDirection::Rtl
+    } else {
+        gtk::TextDirection::Ltr
     }
-    // From now on, as views keep the direction a Tab gives them.
-    TOLD.set((true, true));
-    true
 }
 
 /// Runs `focus`, GTK's own traversal of `view`. A Tab may stop at the view
 /// itself ([`offer`]).
 #[inline]
-pub(crate) fn traverse(view: &NshView, focus: impl Fn() -> bool) -> bool {
+pub(crate) fn traverse(
+    view: &NshView,
+    direction: gtk::DirectionType,
+    focus: impl Fn() -> bool,
+) -> bool {
     if !TABBING.get() {
         return focus();
     }
     view.set_focusable(is_stop(view) && has_area(view));
     let moved = if DIRECTED.get() {
-        directed(view, &focus)
+        directed(view, direction, &focus)
     } else {
         focus()
     };
@@ -230,14 +240,19 @@ pub(crate) fn traverse(view: &NshView, focus: impl Fn() -> bool) -> bool {
     moved
 }
 
-/// Runs `focus`, GTK's Tab through `view`. It goes through the children in a
-/// row in the direction of the widget they are in, the desktop language's
-/// unless it has its own: a view Tab goes into gets the one its children are
-/// placed in. Done as Tab arrives, not as the view mounts: few views ever
-/// hear of a Tab. The direction is handed down as GTK goes through the views,
-/// and while all of them have the desktop's nothing is looked at.
+/// Runs `focus`, GTK's Tab through `view`, or [`tab_through`] in its place.
+/// GTK goes through the children in a row in the direction of the widget they
+/// are in, the desktop language's; where they are placed in the other one,
+/// the same way through them is gone here. Giving the widget that direction
+/// would leave the way to GTK, but has it resolve its style and lay it out
+/// again. The direction is handed down as GTK goes through the views, and
+/// while all of them have the desktop's nothing is looked at.
 #[inline(never)]
-pub(crate) fn directed(view: &NshView, focus: &dyn Fn() -> bool) -> bool {
+pub(crate) fn directed(
+    view: &NshView,
+    direction: gtk::DirectionType,
+    focus: &dyn Fn() -> bool,
+) -> bool {
     if !DIRECTED.get() {
         return focus();
     }
@@ -249,33 +264,112 @@ pub(crate) fn directed(view: &NshView, focus: &dyn Fn() -> bool) -> bool {
     }
     let around = AROUND.get();
     let (own, from_left) = own_direction(view);
-    let direction = own.or(around).unwrap_or_else(|| laid_out(view));
-    let placed = placed(direction, from_left);
-    if view.direction() != placed
+    let laid_out = own.or(around).unwrap_or_else(|| laid_out(view));
+    let placed = placed(laid_out, from_left);
+    AROUND.set(Some(laid_out));
+    let moved = if view.direction() != placed
         // SAFETY: `first` is a child of the live `view`.
         && !unsafe { gtk::ffi::gtk_widget_get_next_sibling(first) }.is_null()
     {
-        view.set_direction(placed);
-    }
-    AROUND.set(Some(direction));
-    let moved = focus();
+        match direction {
+            gtk::DirectionType::TabForward => tab_through(view, direction, false, placed),
+            gtk::DirectionType::TabBackward => tab_through(view, direction, true, placed),
+            _ => focus(),
+        }
+    } else {
+        focus()
+    };
     AROUND.set(around);
     moved
 }
 
+/// Tab into `view`, or on from what has the focus in it, as GTK's own
+/// `GtkWidget::focus` does it, but through its children as `placed`: the view
+/// itself comes before them.
+fn tab_through(
+    view: &NshView,
+    direction: gtk::DirectionType,
+    backward: bool,
+    placed: gtk::TextDirection,
+) -> bool {
+    let widget = view.upcast_ref::<gtk::Widget>();
+    if view.is_focus() {
+        return !backward && tab_through_children(widget, direction, backward, placed);
+    }
+    let within = view
+        .root()
+        .and_then(|window| window.focus())
+        .is_some_and(|focus| focus.is_ancestor(widget));
+    if backward {
+        tab_through_children(widget, direction, backward, placed) || view.grab_focus()
+    } else {
+        (!within && view.grab_focus()) || tab_through_children(widget, direction, backward, placed)
+    }
+}
+
+/// Moves the focus in the children of `widget`, from the one that has it.
+fn tab_through_children(
+    widget: &gtk::Widget,
+    direction: gtk::DirectionType,
+    backward: bool,
+    placed: gtk::TextDirection,
+) -> bool {
+    let mut children = Vec::new();
+    let mut child = widget.first_child();
+    while let Some(at) = child {
+        child = at.next_sibling();
+        if at.is_mapped() && at.get_sensitive() {
+            let (y, x) = middle(&at, widget);
+            children.push((y, x, at));
+        }
+    }
+    sort_for_tab(&mut children, placed);
+    if backward {
+        children.reverse();
+    }
+    let mut from = widget.focus_child();
+    children.iter().any(|(_, _, child)| {
+        match &from {
+            // A stop may have changed the tree as the focus left it.
+            None => {
+                if !child.is_mapped() || !child.is_ancestor(widget) {
+                    return false;
+                }
+            }
+            Some(focus) if focus == child => from = None,
+            Some(_) => return false,
+        }
+        child.child_focus(direction)
+    })
+}
+
+/// The middle of `child` in `parent`, down and across: what GTK sorts the
+/// children of a widget by for Tab.
+fn middle(child: &impl IsA<gtk::Widget>, parent: &impl IsA<gtk::Widget>) -> (f32, f32) {
+    let middle = child
+        .compute_bounds(parent)
+        .map_or(graphene::Point::zero(), |bounds| bounds.center());
+    (middle.y(), middle.x())
+}
+
+/// Sorts children by their [`middle`] as GTK does for Tab: down, then along
+/// the text, which goes in `direction`.
+fn sort_for_tab<W>(children: &mut [(f32, f32, W)], direction: gtk::TextDirection) {
+    let rtl = direction == gtk::TextDirection::Rtl;
+    children.sort_by(|a, b| {
+        let along = a.1.total_cmp(&b.1);
+        a.0.total_cmp(&b.0)
+            .then(if rtl { along.reverse() } else { along })
+    });
+}
+
 /// The direction `view` says it is laid out in (`MountItem::Directions`), or
-/// that of its surface, which its root view has
-/// (`MountItem::LayoutDirection`); `None` is as the view around it. And
-/// whether its children go from the left all the same: the cells of a list
-/// that is not mirrored.
+/// that of its surface for its root view (`MountItem::LayoutDirection`);
+/// `None` is as the view around it. And whether its children go from the left
+/// all the same: the cells of a list that is not mirrored.
 fn own_direction(view: &NshView) -> (Option<gtk::TextDirection>, bool) {
     let state = view.state();
-    let own = match state.right_to_left {
-        Some(true) => Some(gtk::TextDirection::Rtl),
-        Some(false) => Some(gtk::TextDirection::Ltr),
-        None => (state.id == ROOT_ID).then(|| view.direction()),
-    };
-    (own, state.from_left)
+    (state.right_to_left.map(text_direction), state.from_left)
 }
 
 /// The direction the children of a view laid out in `direction` are placed
@@ -357,7 +451,8 @@ fn laid_out(view: &NshView) -> gtk::TextDirection {
                 .iter()
                 .any(|(_, root)| *root == at)
         })
-        .map_or_else(|| at.direction(), |surface| surface.root.direction())
+        .and_then(|surface| own_direction(&surface.root).0)
+        .unwrap_or_else(gtk::Widget::default_direction)
 }
 
 /// Whether a view right under `view` is an overlay with a place of its own
@@ -406,21 +501,14 @@ fn children_on_screen(view: &NshView, directions: &mut Directions) -> Vec<NshVie
         .into_iter()
         .filter(|child| child.is_mapped())
         .map(|child| {
-            let middle = child
-                .compute_bounds(view)
-                .map_or(graphene::Point::zero(), |bounds| bounds.center());
-            (middle.y(), middle.x(), child)
+            let (y, x) = middle(&child, view);
+            (y, x, child)
         })
         .collect();
     if children.is_empty() {
         return Vec::new();
     }
-    let rtl = directions.of_children(view) == gtk::TextDirection::Rtl;
-    children.sort_by(|a, b| {
-        let along = a.1.total_cmp(&b.1);
-        a.0.total_cmp(&b.0)
-            .then(if rtl { along.reverse() } else { along })
-    });
+    sort_for_tab(&mut children, directions.of_children(view));
     children.into_iter().map(|(_, _, child)| child).collect()
 }
 
@@ -3520,6 +3608,79 @@ mod tests {
             }
             gtk::Widget::set_default_direction(default);
             assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// Rows against the desktop's language are gone through here, those along
+    /// it by GTK ([`super::directed`]): the same page has the same order both
+    /// ways, with stops in stops, more than one line of them, some hidden or
+    /// covered by one another.
+    #[test]
+    fn tab_goes_through_a_page_alike_on_either_desktop() {
+        run(|| {
+            use gtk::DirectionType::{TabBackward, TabForward};
+            let default = gtk::Widget::default_direction();
+            let orders = [gtk::TextDirection::Rtl, gtk::TextDirection::Ltr].map(|desktop| {
+                gtk::Widget::set_default_direction(desktop);
+                let surface = surface();
+                apply(&surface, &[MountItem::LayoutDirection { rtl: true }]);
+                let mut items = Vec::new();
+                for (id, parent, rect, stop) in [
+                    (2, ROOT_ID, frame(200.0, 0.0, 200.0, 60.0), true),
+                    (3, 2, frame(100.0, 0.0, 100.0, 30.0), true),
+                    (4, 2, frame(0.0, 0.0, 100.0, 30.0), false),
+                    (5, 4, frame(50.0, 0.0, 50.0, 30.0), true),
+                    (6, 4, frame(0.0, 0.0, 50.0, 30.0), true),
+                    (7, 2, frame(100.0, 30.0, 100.0, 30.0), true),
+                    (8, ROOT_ID, frame(0.0, 0.0, 200.0, 60.0), true),
+                    (9, 8, frame(100.0, 0.0, 50.0, 30.0), true),
+                    (10, 8, frame(100.0, 0.0, 50.0, 30.0), true),
+                    (11, 8, frame(0.0, 0.0, 50.0, 30.0), true),
+                    (12, ROOT_ID, frame(0.0, 60.0, 400.0, 30.0), false),
+                    (13, 12, frame(300.0, 0.0, 100.0, 30.0), true),
+                    (14, 12, frame(0.0, 0.0, 100.0, 30.0), true),
+                ] {
+                    items.extend([
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::View,
+                        },
+                        MountItem::Insert {
+                            parent,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame { id, frame: rect },
+                    ]);
+                    if stop {
+                        let mut events = EventMask::default();
+                        events.set(EventKind::Press, true);
+                        items.push(MountItem::Events { id, events });
+                    }
+                }
+                items.push(MountItem::ViewStyle {
+                    id: 11,
+                    style: Box::new(ViewStyle {
+                        hidden: true,
+                        ..Default::default()
+                    }),
+                });
+                apply(&surface, &items);
+                let window = show(&surface);
+                let last = view(&surface, 14);
+                assert!(wait_until(|| last.is_mapped() && last.width() > 0));
+                let order = [TabForward, TabBackward].map(|direction| {
+                    (0..12)
+                        .map(|_| tab_to(&window, direction))
+                        .collect::<Vec<_>>()
+                });
+                window.destroy();
+                order
+            });
+            gtk::Widget::set_default_direction(default);
+            let forward = [2, 3, 5, 6, 7, 8, 9, 10, 13, 14, 2, 3].map(Some);
+            let backward = [2, 14, 13, 10, 9, 8, 7, 6, 5, 3, 2, 14].map(Some);
+            assert_eq!(orders, [[forward, backward], [forward, backward]]);
         });
     }
 

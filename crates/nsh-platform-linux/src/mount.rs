@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use gtk4::{self as gtk, prelude::*};
+use gtk4::prelude::*;
 use nsh_core::{Command, LayoutAnimation, MountItem, NodeId, PointerEvents, ROOT_ID, ViewKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -399,11 +399,7 @@ impl Mounter {
             MountItem::LayoutDirection { rtl } => {
                 self.rtl = *rtl;
                 // What Tab goes by in it (`key_focus::directed`).
-                self.root.set_direction(if *rtl {
-                    gtk::TextDirection::Rtl
-                } else {
-                    gtk::TextDirection::Ltr
-                });
+                self.root.state_mut().right_to_left = Some(*rtl);
             }
             MountItem::Overflow { id, extent } => {
                 if let Some(view) = self.get(*id) {

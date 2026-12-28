@@ -148,7 +148,8 @@ pub(crate) struct ViewState {
     pub(crate) id: NodeId,
     /// What it is.
     pub(crate) kind: ViewKind,
-    /// Which way it is laid out, where it says so (`MountItem::Directions`):
+    /// Which way it is laid out, where it says so (`MountItem::Directions`;
+    /// the root view: `MountItem::LayoutDirection`):
     /// Tab goes by it ([`crate::key_focus::directed`]).
     pub(crate) right_to_left: Option<bool>,
     /// Its children go from the left all the same (`MountItem::Directions`).
@@ -1059,11 +1060,13 @@ mod imp {
             match crate::native::traverse(&view, direction) {
                 crate::native::Traversal::Default => {}
                 crate::native::Traversal::Within => {
-                    return crate::key_focus::directed(&view, &|| self.parent_focus(direction));
+                    return crate::key_focus::directed(&view, direction, &|| {
+                        self.parent_focus(direction)
+                    });
                 }
                 crate::native::Traversal::Done(moved) => return moved,
             }
-            crate::key_focus::traverse(&view, || self.parent_focus(direction))
+            crate::key_focus::traverse(&view, direction, || self.parent_focus(direction))
         }
 
         fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {

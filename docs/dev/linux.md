@@ -239,11 +239,12 @@ bubble back up. What NSH adds:
   GDK does not mark auto-repeats: a binding without `repeat` fires once until the window's capture-phase key
   controller sees a release.
 - **Focus**: Tab / Shift+Tab is GTK's, in screen order (GTK sorts a container's children by position; along a
-  row in the direction of the widget they are in, which `key_focus::directed` sets to the one the view's children are
-  placed in, as Tab comes to it: the app's, or that of the nearest view that says its own, `MountItem::Directions`
-  (one with a `direction`, and what shows apart from the view it is in: a dialog, an overlay); the cells of a list that is not mirrored, one of several columns, go from the left
-  whichever it is. The direction is handed down as GTK goes through the views, and none is looked at while no view said
-  so and the app's is the desktop language's).
+  row in the desktop language's direction). Where a view's children are placed in the other one, `key_focus::directed` goes
+  through them itself (`tab_through`), by the same steps; no widget is given a direction, as GTK would resolve its style and
+  lay it out again. Children are placed in the app's direction, or that of the nearest view that says its own,
+  `MountItem::Directions` (one with a `direction`, and what shows apart from the view it is in: a dialog, an overlay); the
+  cells of a list that is not mirrored, one of several columns, go from the left whichever it is. The direction is handed
+  down as Tab goes through the views, and none is looked at while no view said so and the app's is the desktop language's.
   While an overlay with a place in the Tab order shows (`ViewProps::tab_after`: a popover's content follows its trigger; a tooltip has one too),
   `key_focus::tab_through_overlays` walks the views itself, in the same screen order but for the overlay. Hidden screens
   are not child visible, and the views under the newest dialog cannot take the focus. Closing or releasing a dialog
