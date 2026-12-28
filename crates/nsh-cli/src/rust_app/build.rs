@@ -320,26 +320,19 @@ impl RustApp {
         if let Some(message) = linked_twice(workspace, triple) {
             bail!("{message}");
         }
-        let target = self.target_dir()?;
-        // A cargo that keeps its own target directory (a wrapper ignoring
-        // CARGO_TARGET_DIR) built it elsewhere: Cargo says where, or it is
-        // the generated workspace's own `target` (a cargo that always uses
-        // `./target`, whatever its metadata reports).
-        let root = if place(target.clone()).exists() {
-            target
-        } else {
-            cargo_target_directory(workspace)
-                .into_iter()
-                .chain([workspace.join("target")])
-                .find(|root| place(root.clone()).exists())
-                .with_context(|| {
-                    format!(
-                        "Cargo built {package} but {} is missing (another build \
-                         in the same target directory may have replaced it)",
-                        place(target).display()
-                    )
-                })?
-        };
+        let root = built_root(
+            self.target_dir()?,
+            workspace.join("target"),
+            |root| place(root.to_path_buf()).exists(),
+            |target| cargo_target_directory_with(workspace, Some(target)),
+        )
+        .map_err(|target| {
+            anyhow::anyhow!(
+                "Cargo built {package} but {} is missing (another build \
+                 in the same target directory may have replaced it)",
+                place(target).display()
+            )
+        })?;
         let path = place(root.clone());
         if let Some(once) = once {
             // A cross build runs build scripts and builds proc-macros for
@@ -1043,20 +1036,61 @@ pub(super) fn put_back(aside: &[(PathBuf, PathBuf)]) {
     }
 }
 
+/// The target directory a build asked to write to `asked` wrote to, of those
+/// that hold its artifact (`holds`); `asked` as the error when none does.
+///
+/// A cargo that keeps its own target directory (a wrapper ignoring
+/// `CARGO_TARGET_DIR`) builds elsewhere: where it says (`reported`), or in
+/// the generated workspace's `own` target. An artifact in `asked` can then
+/// be one another cargo left there, of an older nsh or an older app, so with
+/// one in both places Cargo says which is this build's. With one in `asked`
+/// alone, the usual case, Cargo is not asked.
+pub(super) fn built_root(
+    asked: PathBuf,
+    own: PathBuf,
+    holds: impl Fn(&Path) -> bool,
+    reported: impl Fn(&Path) -> Option<PathBuf>,
+) -> Result<PathBuf, PathBuf> {
+    let in_asked = holds(&asked);
+    if in_asked && (own == asked || !holds(&own)) {
+        return Ok(asked);
+    }
+    if let Some(root) = reported(&asked).filter(|root| holds(root)) {
+        return Ok(root);
+    }
+    if in_asked {
+        Ok(asked)
+    } else if holds(&own) {
+        Ok(own)
+    } else {
+        Err(asked)
+    }
+}
+
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
-    cargo_metadata_dir(workspace, "target_directory")
+    cargo_target_directory_with(workspace, None)
+}
+
+/// [`cargo_target_directory`] of a build whose `CARGO_TARGET_DIR` is `asked`
+/// (`None`: this process's).
+fn cargo_target_directory_with(workspace: &Path, asked: Option<&Path>) -> Option<PathBuf> {
+    cargo_metadata_dir(workspace, "target_directory", asked)
 }
 
 /// The build directory Cargo reports for the workspace at `workspace`
 /// (`build_directory` in `cargo metadata`, used when `build.build-dir` or a
 /// custom Cargo wrapper stores intermediate units outside `target_directory`).
 pub(crate) fn cargo_build_directory(workspace: &Path) -> Option<PathBuf> {
-    cargo_metadata_dir(workspace, "build_directory")
+    cargo_metadata_dir(workspace, "build_directory", None)
 }
 
-fn cargo_metadata_dir(workspace: &Path, key: &str) -> Option<PathBuf> {
-    let out = cargo_command()
+fn cargo_metadata_dir(workspace: &Path, key: &str, target: Option<&Path>) -> Option<PathBuf> {
+    let mut cargo = cargo_command();
+    if let Some(target) = target {
+        cargo.env("CARGO_TARGET_DIR", target);
+    }
+    let out = cargo
         .args([
             "metadata",
             "--format-version",
