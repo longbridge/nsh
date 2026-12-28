@@ -43,6 +43,11 @@ impl PageMap {
         (at - self.shift) * self.scale
     }
 
+    /// How far `by` in the content goes in the root view.
+    pub(crate) fn way_to_page(self, by: Point<Points>) -> Point<Points> {
+        by * self.scale
+    }
+
     pub(crate) fn box_to_page(self, b: Bounds<Points>) -> Bounds<Points> {
         Bounds::new(self.to_page(b.origin), b.size * self.scale)
     }

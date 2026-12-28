@@ -65,16 +65,32 @@ impl<M: TextEngine> Core<M> {
         let ordered = self.sync_orders();
         let focused = self.sync_focus_watches();
         let measured = self.sync_measure_watches();
+        let shown = self.sync_shown_watches();
+        self.sync_scroll_watches() || ordered || focused || measured || shown
+    }
+
+    /// Tells the watches of how elements show, their direction and their
+    /// scale, when one may have changed.
+    fn sync_shown_watches(&mut self) -> bool {
+        {
+            let mut watches = self.components.executor.watches.borrow_mut();
+            if !std::mem::take(&mut watches.shown_dirty) {
+                return false;
+            }
+            // A move into another scroll view changes a scale and marks
+            // nothing, so once anything was zoomed each round looks. Until
+            // then each scale is the 1 its watch starts at.
+            watches.shown_dirty = watches.zoomed;
+        }
         let directed = self.sync_direction_watches();
-        let scaled = self.sync_scale_watches();
-        self.sync_scroll_watches() || ordered || focused || measured || directed || scaled
+        self.sync_scale_watches() || directed
     }
 
     /// A changed signal requests another commit round, which applies the
     /// dependent component bindings before this mount batch is sent.
     fn sync_direction_watches(&mut self) -> bool {
-        let mut watches = self.components.executor.watches.borrow_mut();
-        if !std::mem::take(&mut watches.directions_dirty) || watches.directions.is_empty() {
+        let watches = self.components.executor.watches.borrow();
+        if watches.directions.is_empty() {
             return false;
         }
         let _entered = self.components.runtime.enter();
@@ -99,12 +115,10 @@ impl<M: TextEngine> Core<M> {
         changed
     }
 
-    /// As [`Self::sync_direction_watches`], for how large elements show. What
-    /// changes it (a zoom, a move into another scroll view) marks nothing, so
-    /// each round looks, at no cost while nothing is watched.
+    /// As [`Self::sync_direction_watches`], for how large elements show.
     fn sync_scale_watches(&mut self) -> bool {
         let watches = self.components.executor.watches.borrow();
-        if watches.scales.is_empty() {
+        if !watches.zoomed || watches.scales.is_empty() {
             return false;
         }
         let _entered = self.components.runtime.enter();

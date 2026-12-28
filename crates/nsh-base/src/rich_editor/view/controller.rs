@@ -190,6 +190,24 @@ pub(crate) struct SelRects {
 /// noted at.
 pub(super) type PageOffset = (PageMap, Points);
 
+/// How the content shows in the root view.
+struct Placing {
+    /// A [`Rv::place`] measurement is in flight.
+    measuring: Cell<bool>,
+    /// The zoom, kept here from the ref's watch: what each pointer event and
+    /// measurement reads.
+    scale: Cell<f32>,
+}
+
+impl Default for Placing {
+    fn default() -> Self {
+        Self {
+            measuring: Cell::new(false),
+            scale: Cell::new(1.0),
+        }
+    }
+}
+
 /// A drag keeps the whole word or textblock it started on, even in reverse.
 #[derive(Debug, Clone, Copy)]
 enum DragOrigin {
@@ -580,8 +598,9 @@ pub(crate) struct Rv {
     /// showed the content, and the scroll offset then: how a drag the app starts
     /// from a page point (a drag handle's) maps into the content.
     pointer: Rc<Cell<Option<PageOffset>>>,
-    /// A [`Rv::place`] measurement is in flight.
-    placing: Rc<Cell<bool>>,
+    /// How the content shows in the root view, and whether that is being
+    /// measured.
+    placing: Rc<Placing>,
     /// Where a drag that moves the selection would drop it (the drop
     /// cursor).
     pub(crate) drop_at: Signal<Option<usize>>,
@@ -594,9 +613,6 @@ pub(crate) struct Rv {
     pub(crate) input: ElementRef,
     pub(crate) scroll: ElementRef,
     pub(crate) content: ElementRef,
-    /// The zoom the editor shows at: a distance in the root view is this
-    /// many times the one in the content.
-    pub(crate) scale: ReadSignal<f32>,
     /// The box the selection reveal brings into view, in the content box:
     /// what the core reveals in the editor's scroll view and the scroll
     /// views around it (`Rv::scroll_into_view`).
@@ -733,7 +749,6 @@ impl Rv {
             selected: Rc::default(),
             input: element_ref(),
             scroll: element_ref(),
-            scale: content.shown_scale(),
             content,
             reveal_target: element_ref(),
             reveal_rect: signal(Bounds::default()),
@@ -926,11 +941,12 @@ impl Rv {
         });
         // A zoom moves the content on the page without a layout.
         let rv = self.clone();
-        let last_scale = Cell::new(1.0_f32);
+        let scale = self.content.shown_scale();
         effect(move || {
-            let scale = rv.scale.get();
-            if last_scale.replace(scale) != scale {
-                untracked(|| rv.place());
+            let scale = scale.get();
+            if rv.placing.scale.replace(scale) != scale {
+                // Not this effect's: running again would end the measurement.
+                untracked(|| rv.scroll_owner.run(|| rv.place()));
             }
         });
         // The viewport getting shorter (the software keyboard lifted over
@@ -3648,10 +3664,16 @@ impl Rv {
             .set(Some((self.map_at(at, page), self.scroll_y.get_untracked())));
     }
 
+    /// The zoom the editor shows at: a distance in the root view is this
+    /// many times the one in the content.
+    pub(super) fn scale(&self) -> f32 {
+        self.placing.scale.get()
+    }
+
     /// The map a pointer at `at` in the content and `page` in the root view
     /// shows.
     pub(super) fn map_at(&self, at: Point<Points>, page: Point<Points>) -> PageMap {
-        PageMap::new(at, page, self.scale.get_untracked())
+        PageMap::new(at, page, self.scale())
     }
 
     /// The root view to the content now: what the pointer (or the last
@@ -3669,31 +3691,34 @@ impl Rv {
     /// layout of its own, so each page query measures again; one
     /// measurement is in flight at a time.
     pub(crate) fn place(&self) {
-        if self.placing.replace(true) {
+        if self.placing.measuring.replace(true) {
             return;
         }
-        let rv = self.clone();
-        let asked = self.scale.get_untracked();
-        // An effect that asks and runs again does not end the measurement.
-        self.scroll_owner.run(|| {
-            spawn(async move {
-                let measured = rv.content.measure().await;
-                rv.placing.set(false);
-                if let Some(m) = measured {
-                    let at = rv.scroll_y.get_untracked();
-                    let map = rv.map_at(Point::default(), m.page);
-                    rv.pointer.set(Some((map, at)));
-                    // A drag begun on an older offset (the content moved on the
-                    // page without a layout of its own) maps by the new one.
-                    if let Some(drag) = rv.drag.borrow_mut().as_mut() {
-                        drag.map = map.scrolled(drag.scroll - at);
-                    }
-                    // Zoomed on the way, it may be of the zoom before.
-                    if rv.scale.get_untracked() != asked {
-                        rv.place();
-                    }
+        let content = self.content;
+        let pointer = self.pointer.clone();
+        let scroll = self.scroll_y;
+        let drag = self.drag.clone();
+        let placing = self.placing.clone();
+        spawn(async move {
+            let (measured, scale) = loop {
+                let asked = placing.scale.get();
+                let measured = content.measure().await;
+                // Zoomed on the way, it may be of the zoom before.
+                if placing.scale.get() == asked {
+                    break (measured, asked);
                 }
-            });
+            };
+            placing.measuring.set(false);
+            if let Some(m) = measured {
+                let at = scroll.get_untracked();
+                let map = PageMap::new(Point::default(), m.page, scale);
+                pointer.set(Some((map, at)));
+                // A drag begun on an older offset (the content moved on the
+                // page without a layout of its own) maps by the new one.
+                if let Some(drag) = drag.borrow_mut().as_mut() {
+                    drag.map = map.scrolled(drag.scroll - at);
+                }
+            }
         });
     }
 

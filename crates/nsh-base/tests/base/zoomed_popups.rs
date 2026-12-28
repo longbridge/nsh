@@ -5,15 +5,15 @@
 //! where its text shows, and a drag or a finger on a handle selects what it
 //! goes over.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use nsh_base::{
     Editor, EditorApi, EditorContextMenuEvent, EditorHoverEvent, EditorPosition, EditorRange,
     EditorSelection, SelectItem, combobox, date_picker, editor, select,
 };
 use nsh_core::{
-    EventKind, EventPayload, MouseEvent, NodeId,
-    element::StyleRefinement,
+    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, MouseEvent, NodeId,
+    element::{Environment, JsEvent, StyleRefinement},
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -512,6 +512,9 @@ fn a_touch_selection_in_a_zoomed_editor_follows_the_finger() {
         for (step, (chars, rows)) in [(2.0, 0.0), (0.0, 8.0)].into_iter().enumerate() {
             let (id, b) = end_handle(&app);
             let down = point(b.size.width * 0.5, b.size.height * 0.5);
+            let rest = || TouchAction::Pause {
+                duration: Some(Duration::from_millis(200)),
+            };
             let to = |part: f32| {
                 let by = point(px(advance * chars), px(row * rows)) * (part * scale);
                 TouchAction::Move {
@@ -526,7 +529,11 @@ fn a_touch_selection_in_a_zoomed_editor_follows_the_finger() {
                         position: Some(down),
                     },
                     to(0.5),
+                    // What it scrolls is told before the next move, and
+                    // before the menu opens.
+                    rest(),
                     to(1.0),
+                    rest(),
                     TouchAction::Up,
                 ],
             )])
@@ -562,4 +569,174 @@ fn end_handle(app: &Headless) -> (NodeId, Bounds<Points>) {
         .expect("the end's knob");
     let handle = parent(parent(knob.parent).parent);
     (handle.id, handle.bounds)
+}
+
+/// An app zoomed while it measures: in the engine's turns, a zoom comes right
+/// before the tasks run, or a commit follows it before they do (a message of
+/// the same turn that commits).
+pub(crate) struct LateTurns {
+    core: Core<ApproxTextEngine>,
+    /// The scroll view 600 points tall.
+    page: Option<NodeId>,
+    /// The buttons, 20 x 20 points, in order.
+    buttons: BTreeSet<NodeId>,
+    said: Option<String>,
+    /// The zooms still to come, one a turn.
+    zooms: Vec<f32>,
+    /// Whether a commit follows each before the tasks run.
+    committed: bool,
+}
+
+impl LateTurns {
+    pub(crate) fn start(root: &nsh_core::element::Root) -> Self {
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(1000.0), px(900.0)));
+        core.set_environment(Environment {
+            os: Os::Linux,
+            idiom: Idiom::Desktop,
+            ..Default::default()
+        });
+        core.mount_root(root);
+        let mut turns = Self {
+            core,
+            page: None,
+            buttons: BTreeSet::new(),
+            said: None,
+            zooms: Vec::new(),
+            committed: false,
+        };
+        turns.settle();
+        turns
+    }
+
+    pub(crate) fn zoom(&mut self, scale: f32) {
+        self.core.set_zoom(self.page.expect("the page"), scale);
+        self.settle();
+    }
+
+    /// Presses the button numbered `button`, and zooms to `scale` `turns`
+    /// turns later.
+    pub(crate) fn press_and_zoom(
+        &mut self,
+        button: usize,
+        turns: usize,
+        scale: f32,
+        committed: bool,
+    ) {
+        let mut zooms = vec![1.0; turns];
+        zooms.push(scale);
+        self.committed = committed;
+        self.press(button, &zooms);
+    }
+
+    fn press(&mut self, button: usize, zooms: &[f32]) {
+        self.zooms = zooms.iter().rev().copied().collect();
+        let id = *self.buttons.iter().nth(button).expect("the button");
+        self.core
+            .component_event(id, EventKind::Press, &EventPayload::None);
+        self.settle();
+        assert!(self.zooms.is_empty(), "every zoom came: {:?}", self.zooms);
+    }
+
+    /// Shows or takes away what the button numbered `button` does, at 1.
+    pub(crate) fn toggle(&mut self, button: usize) {
+        self.press(button, &[]);
+        self.zoom(1.0);
+    }
+
+    pub(crate) fn read<const N: usize>(&mut self, button: usize) -> [f32; N] {
+        self.press(button, &[]);
+        let said = self.said.as_deref().expect("what was read");
+        let said: Vec<f32> = said.split(' ').map(|n| n.parse().unwrap()).collect();
+        said.try_into().unwrap()
+    }
+
+    fn settle(&mut self) {
+        let mut quiet = 0;
+        for _ in 0..400 {
+            let zoom = self.zooms.pop();
+            if let Some(scale) = zoom {
+                self.core.set_zoom(self.page.expect("the page"), scale);
+                if self.committed {
+                    self.deliver();
+                    self.commit();
+                }
+            }
+            self.core.run_component_tasks();
+            let mut busy = self.deliver() || zoom.is_some();
+            busy |= self.commit();
+            quiet = if busy { 0 } else { quiet + 1 };
+            if quiet == 2 {
+                return;
+            }
+        }
+        panic!("the app does not settle");
+    }
+
+    fn deliver(&mut self) -> bool {
+        let mut events = Vec::new();
+        self.core.take_events(&mut events);
+        let any = !events.is_empty();
+        for event in events {
+            match event {
+                JsEvent::Event(id, kind, payload) => {
+                    self.core.component_event(id, kind, &payload);
+                }
+                JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } => self.core.component_layout(host, id, &listener, frame),
+                _ => {}
+            }
+        }
+        any
+    }
+
+    fn commit(&mut self) -> bool {
+        let Some(batch) = self.core.commit() else {
+            return false;
+        };
+        for item in &batch.items {
+            match item {
+                MountItem::Frame { id, frame } => {
+                    if frame.size.height == px(600.0) {
+                        self.page.get_or_insert(*id);
+                    }
+                    if frame.size == Size::new(px(20.0), px(20.0)) {
+                        self.buttons.insert(*id);
+                    }
+                }
+                MountItem::Text { text, .. } => {
+                    if let Some(said) = text.text.strip_prefix("Said ") {
+                        self.said = Some(said.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+#[test]
+fn an_editor_zoomed_while_it_is_measured_has_its_boxes_where_its_text_shows() {
+    const READ: usize = 1;
+    const TOGGLE: usize = 2;
+    let mut app = LateTurns::start(&nsh_core::element::Root::of::<ZoomedEditor>());
+    let plain: [f32; 9] = app.read(READ);
+    assert_near(&plain, &at_zoom(plain, 1.0), "plain");
+    // However many turns after it is made the last zoom comes.
+    for turns in 0..8 {
+        for (scale, committed) in [(2.0, true), (0.5, true), (2.0, false), (0.5, false)] {
+            app.toggle(TOGGLE);
+            app.press_and_zoom(TOGGLE, turns, scale, committed);
+            let now: [f32; 9] = app.read(READ);
+            assert_near(
+                &now,
+                &at_zoom(plain, scale),
+                &format!("at {scale}, {turns} turns after, committed {committed}"),
+            );
+        }
+    }
 }

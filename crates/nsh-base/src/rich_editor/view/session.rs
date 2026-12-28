@@ -113,8 +113,10 @@ pub trait ViewGeometry: Send + Sync {
         None
     }
 
-    /// A content point less the same point in the root view, now (its
-    /// scrolling included, a zoom of what is around it left out), once the pointer has been over the content.
+    /// What added to a point of the root view gives the content point there,
+    /// the content's scrolling included, once the pointer has been over the
+    /// content. In a zoomed scroll view the root view's point is first
+    /// divided by the zoom.
     fn page_shift(&self) -> Option<Point<Points>> {
         None
     }

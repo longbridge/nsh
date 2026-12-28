@@ -1244,11 +1244,13 @@ impl Rv {
         };
         let scrolled = self.scroll_y.get_untracked() - gesture.scroll;
         let at = gesture.map.scrolled(scrolled).to_content(page);
-        // Past the slop in any direction, a grip's press is a drag.
+        // The slop is the hand's: as far in the root view at every zoom.
+        let moved = |press: Point<Points>| gesture.map.way_to_page(at - press);
+        // Past it in any direction, a grip's press is a drag.
         if gesture.grip_press
             && let TableDrag::MoveCol { press, .. } | TableDrag::MoveRow { press, .. } =
                 gesture.drag
-            && (at.x - press.x).0.hypot((at.y - press.y).0) >= DRAG_SLOP
+            && moved(press).x.0.hypot(moved(press).y.0) >= DRAG_SLOP
         {
             // Both: the stored gesture too, since the moves below may return
             // before `gesture` is written back.
@@ -1283,7 +1285,7 @@ impl Rv {
                 press,
                 to,
             } => {
-                if to.is_none() && (at.x - press.x).0.abs() < DRAG_SLOP {
+                if to.is_none() && moved(*press).x.0.abs() < DRAG_SLOP {
                     return;
                 }
                 let layout = self.table_layouts().into_iter().find(|t| t.pos == *table);
@@ -1307,7 +1309,7 @@ impl Rv {
                 press,
                 to,
             } => {
-                if to.is_none() && (at.y - press.y).0.abs() < DRAG_SLOP {
+                if to.is_none() && moved(*press).y.0.abs() < DRAG_SLOP {
                     return;
                 }
                 let layout = self.table_layouts().into_iter().find(|t| t.pos == *table);

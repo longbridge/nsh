@@ -1484,14 +1484,24 @@ impl<M: TextEngine> Core<M> {
     /// Where `bounds` in view `id` show in its root view, and how large: moved
     /// by where the view is, and zoomed with it.
     fn page_bounds(&self, id: NodeId, bounds: Bounds<Points>) -> Bounds<Points> {
-        let Some(page) = self.measure(id).map(|m| m.page) else {
+        let Ok(key) = self.key(id) else {
             return bounds;
         };
-        let scale = self.shown_scale(id).unwrap_or(1.0);
+        let node = &self.nodes[key as usize];
+        let page = self.page_origin(key);
+        // As `measure` finds it, less what only a measurement needs.
+        if !(node.created || node.culled)
+            || node.layout.is_none()
+            || !valid(&node.frame)
+            || !page.in_tree
+        {
+            return bounds;
+        }
+        let scale = page.scale;
         Bounds {
             origin: point(
-                page.x + bounds.origin.x * scale,
-                page.y + bounds.origin.y * scale,
+                Points(page.offset.0) + bounds.origin.x * scale,
+                Points(page.offset.1) + bounds.origin.y * scale,
             ),
             size: bounds.size * scale,
         }

@@ -155,26 +155,39 @@ pub(crate) struct Hooks {
     /// The rows' box.
     pub(crate) rows: ElementRef,
     place: Rc<RefCell<Option<Place>>>,
-    /// The editor's outer view's top left in the root view, as the
-    /// measure watch last saw it.
-    outer_page: Rc<Cell<Option<Point<Points>>>>,
-    /// The zoom the editor shows at: the root view's coordinates are this
-    /// many times the editor's own.
-    scale: ReadSignal<f32>,
+    /// How the editor's outer view shows in the root view.
+    shown: Rc<Shown>,
     /// Changes when `place` is measured again.
     placed: Signal<u64>,
     hover: Rc<RefCell<Hover>>,
 }
 
+/// How the editor's outer view shows in the root view, kept here from the
+/// ref's watches: what each pointer event and measurement reads.
+struct Shown {
+    /// Its top left.
+    page: Cell<Option<Point<Points>>>,
+    /// The zoom: the root view's coordinates are this many times the
+    /// editor's own.
+    scale: Cell<f32>,
+}
+
+impl Default for Shown {
+    fn default() -> Self {
+        Self {
+            page: Cell::new(None),
+            scale: Cell::new(1.0),
+        }
+    }
+}
+
 impl Hooks {
     pub(crate) fn new() -> Hooks {
-        let outer = element_ref();
         Hooks {
-            scale: outer.shown_scale(),
-            outer,
+            outer: element_ref(),
             rows: element_ref(),
             place: Rc::default(),
-            outer_page: Rc::new(Cell::new(None)),
+            shown: Rc::default(),
             placed: signal(0),
             hover: Rc::default(),
         }
@@ -370,7 +383,7 @@ pub(crate) fn rows_in_view(
 impl Ed {
     /// The zoom the editor shows at now.
     pub(crate) fn shown_scale(&self) -> f32 {
-        self.hooks.scale.get_untracked()
+        self.hooks.shown.scale.get()
     }
 
     /// Follows what ends a hover: an edit or a new layout of the text, and
@@ -397,19 +410,9 @@ impl Ed {
         // (an ancestor scroll view or an animated view around it), and its
         // own hit layer may let pointer events through: keep the origin
         // from the watch, in the batch that moves it.
-        let ed = self.clone();
-        let last = Cell::new(1.0_f32);
-        effect(move || {
-            let scale = ed.hooks.scale.get();
-            // A zoom lays nothing out, and a place needs no new measurement
-            // for it. But a measurement on its way when the zoom changes was
-            // taken at the zoom before and would be read at this one, which
-            // leaves the rows misplaced in the editor until its next layout:
-            // measured again after it, the last answer is of one zoom.
-            if last.replace(scale) != scale {
-                untracked(|| ed.measure_place());
-            }
-        });
+        let shown = self.hooks.shown.clone();
+        let scale = self.hooks.outer.shown_scale();
+        effect(move || shown.scale.set(scale.get()));
         let ed = self.clone();
         watch_measure(
             move || ed.hooks.outer.node(),
@@ -423,7 +426,7 @@ impl Ed {
     /// `place` written keeps this origin, and one measured earlier does
     /// not overwrite it when it answers after a later layout.
     fn outer_measured(&self, page: Point<Points>) {
-        self.hooks.outer_page.set(Some(page));
+        self.hooks.shown.page.set(Some(page));
         if let Some(place) = self.hooks.place.borrow_mut().as_mut() {
             place.page = page;
         }
@@ -434,27 +437,33 @@ impl Ed {
         let ed = self.clone();
         self.spawn(async move {
             let wrap = ed.props.soft_wrap.get_untracked();
-            let outer = ed.hooks.outer.measure();
-            let rows = ed.hooks.rows.measure();
-            let vertical = ed.vscroll.measure();
-            // Wrapped text has no horizontal scroll view.
-            let horizontal = (!wrap).then(|| ed.hscroll.measure());
-            let (Some(outer), Some(rows), Some(vertical)) =
-                (outer.await, rows.await, vertical.await)
-            else {
-                return;
-            };
-            let viewport_x = match horizontal {
-                Some(horizontal) => {
-                    let Some(horizontal) = horizontal.await else {
-                        return;
-                    };
-                    horizontal.page.x
-                }
-                None => outer.page.x,
-            };
             // Page positions are zoomed with the editor; the rest here is not.
-            let scale = ed.hooks.scale.get_untracked();
+            let (outer, rows, vertical, viewport_x, scale) = loop {
+                let scale = ed.shown_scale();
+                let outer = ed.hooks.outer.measure();
+                let rows = ed.hooks.rows.measure();
+                let vertical = ed.vscroll.measure();
+                // Wrapped text has no horizontal scroll view.
+                let horizontal = (!wrap).then(|| ed.hscroll.measure());
+                let (Some(outer), Some(rows), Some(vertical)) =
+                    (outer.await, rows.await, vertical.await)
+                else {
+                    return;
+                };
+                let viewport_x = match horizontal {
+                    Some(horizontal) => {
+                        let Some(horizontal) = horizontal.await else {
+                            return;
+                        };
+                        horizontal.page.x
+                    }
+                    None => outer.page.x,
+                };
+                // Zoomed on the way, they may be of the zoom before.
+                if ed.shown_scale() == scale {
+                    break (outer, rows, vertical, viewport_x, scale);
+                }
+            };
             // The rows' place in the editor is where the scroll views really
             // have them, so the scroll is the one that put them there: the
             // rows' top left in the scroll content (laid out with them, in
@@ -473,7 +482,7 @@ impl Ed {
             }
             // A measurement can answer after a later layout moved the
             // editor in its root view: the watch has the newest origin.
-            let page = ed.hooks.outer_page.get().unwrap_or(outer.page);
+            let page = ed.hooks.shown.page.get().unwrap_or(outer.page);
             *ed.hooks.place.borrow_mut() = Some(Place {
                 page,
                 rows: rows_in_editor,
@@ -500,7 +509,7 @@ impl Ed {
     /// around it.
     fn pointer_seen(&self, local: Point<Points>, page: Point<Points>) {
         let scroll = self.scroll_offset();
-        let scale = self.hooks.scale.get_untracked();
+        let scale = self.shown_scale();
         if let Some(place) = self.hooks.place.borrow_mut().as_mut() {
             place.page = page - (local + place.rows_at(scroll)) * scale;
         }
@@ -510,7 +519,7 @@ impl Ed {
     fn place_bounds(&self, local: Bounds<Points>) -> Option<EditorBounds> {
         let place = (*self.hooks.place.borrow())?;
         let origin = local.origin + place.rows_at(self.scroll_offset());
-        let scale = self.hooks.scale.get_untracked();
+        let scale = self.shown_scale();
         Some(EditorBounds {
             bounds: Bounds::new(origin, local.size),
             page_bounds: Bounds::new(origin * scale + place.page, local.size * scale),
@@ -605,7 +614,7 @@ impl Ed {
             &self.st.borrow(),
             pointer.local,
             pointer.page,
-            self.hooks.scale.get_untracked(),
+            self.shown_scale(),
             pointer.modifiers,
         );
         let Some((event, range)) = found else {
@@ -733,7 +742,7 @@ impl Ed {
 
     pub(crate) fn offset_at(&self, page: Point<Points>) -> Option<u32> {
         let place = (*self.hooks.place.borrow())?;
-        let scale = self.hooks.scale.get_untracked();
+        let scale = self.shown_scale();
         let local = (page - place.page) * scale.recip() - place.rows_at(self.scroll_offset());
         let st = self.st.borrow();
         Some(utf16_offset(&st.buffer, st.offset_at(local)))

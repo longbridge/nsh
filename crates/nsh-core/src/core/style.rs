@@ -752,11 +752,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     pub(super) fn direction_changed(&mut self, key: Key) {
-        self.components
-            .executor
-            .watches
-            .borrow_mut()
-            .directions_dirty = true;
+        self.components.executor.watches.borrow_mut().shown_dirty = true;
         let children = self.nodes[key as usize].children.clone();
         for child in children {
             // Not one released, still listed after a deferred detach.

@@ -590,7 +590,7 @@ fn a_finger_drag_on_a_phone_selects_nothing() {
 
 /// The insertion handle's knob on screen (Android), with the view a finger
 /// takes it by: the hit area holding the knob's slot.
-fn caret_handle(app: &Headless) -> Option<(Bounds<Points>, nsh_testing::LayoutNode)> {
+pub(super) fn caret_handle(app: &Headless) -> Option<(Bounds<Points>, nsh_testing::LayoutNode)> {
     let nodes = app.screen().layout_nodes();
     let knob = knobs(app).into_iter().next()?.0;
     let knob = nodes.iter().find(|n| n.bounds == knob)?;

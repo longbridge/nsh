@@ -3917,6 +3917,15 @@ fn a_scale_watch_follows_zooms_retarget_and_detach_while_it_is_watched() {
         );
         assert!(c.commit().is_none(), "settles in one batch");
     };
+    // Nothing is looked at before the first zoom.
+    assert!(!core.components.executor.watches.borrow().zoomed);
+    core.set_zoom(outer, 1.0);
+    assert!(!core.components.executor.watches.borrow().zoomed);
+    core.set_zoom(outer, 2.0);
+    shows(&mut core, "scale 2");
+    // Back at 1 is told too, and so is a zoom after it.
+    core.set_zoom(outer, 1.0);
+    shows(&mut core, "scale 1");
     core.set_zoom(outer, 2.0);
     shows(&mut core, "scale 2");
     core.set_zoom(inner, 1.5);
@@ -3932,6 +3941,13 @@ fn a_scale_watch_follows_zooms_retarget_and_detach_while_it_is_watched() {
     shows(&mut core, "scale 1");
     stage(&core, 0);
     shows(&mut core, "scale 0.75");
+    // Out and zoomed in one commit, and back in at another zoom.
+    stage(&core, 1);
+    core.set_zoom(inner, 4.0);
+    shows(&mut core, "scale 1");
+    stage(&core, 0);
+    core.set_zoom(outer, 1.0);
+    shows(&mut core, "scale 4");
     stage(&core, 2);
     shows(&mut core, "scale 1");
     assert_eq!(watched(&core), 1);

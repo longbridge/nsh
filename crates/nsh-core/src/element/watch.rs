@@ -152,8 +152,11 @@ pub(crate) struct Watches {
     pub(crate) focus: Vec<FocusWatch>,
     pub(crate) measures: Vec<MeasureWatch>,
     pub(crate) directions: Vec<DirectionWatch>,
-    pub(crate) directions_dirty: bool,
     pub(crate) scales: Vec<ScaleWatch>,
+    /// Whether a direction or a scale may have changed.
+    pub(crate) shown_dirty: bool,
+    /// Whether anything was ever zoomed: until then every scale is 1.
+    pub(crate) zoomed: bool,
 }
 
 impl Watches {
@@ -278,7 +281,7 @@ impl Watches {
         let id = self.next;
         self.next += 1;
         self.directions.push(DirectionWatch { id, target, rtl });
-        self.directions_dirty = true;
+        self.shown_dirty = true;
         id
     }
 

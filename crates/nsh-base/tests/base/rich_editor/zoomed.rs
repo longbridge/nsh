@@ -372,3 +372,152 @@ fn column_width(node: &Value) -> Option<i64> {
         _ => None,
     }
 }
+
+/// Both measurements of a paragraph's slot are of one zoom, and so is the
+/// editor's place.
+#[test]
+fn an_editor_zoomed_while_it_is_measured_has_its_boxes_where_its_text_shows() {
+    use crate::zoomed_popups::LateTurns;
+    const READ: usize = 0;
+    const TOGGLE: usize = 1;
+
+    let session = lines();
+    let mut app = LateTurns::start(&nsh_core::element::Root::new::<Zoomed>(move || {
+        HarnessProps {
+            session: Some(session.clone()),
+        }
+    }));
+    let plain: [f32; 9] = app.read(READ);
+    assert_near(&plain, &at_zoom(plain, 1.0), "plain");
+    // However many turns after it is made the last zoom comes.
+    for turns in 0..8 {
+        for (scale, committed) in [(2.0, true), (0.5, true), (2.0, false), (0.5, false)] {
+            app.toggle(TOGGLE);
+            app.press_and_zoom(TOGGLE, turns, scale, committed);
+            let now: [f32; 9] = app.read(READ);
+            assert_near(
+                &now,
+                &at_zoom(plain, scale),
+                &format!("at {scale}, {turns} turns after, committed {committed}"),
+            );
+        }
+    }
+}
+
+/// How far a hand shakes does not depend on the zoom: a grip moved less than
+/// 4 points in the root view opens its menu, and moves nothing.
+#[test]
+fn a_tables_grip_tells_a_press_from_a_drag_by_the_way_in_the_root_view() {
+    use super::tables::{activate_first_cell, grip, table_session};
+
+    let pull = |scale: f32, column: bool, along: f32, across: f32| {
+        let session = table_session();
+        let mut app = start_zoomed(session.clone(), Os::Linux, Idiom::Desktop);
+        activate_first_cell(&mut app);
+        zoom(&mut app, scale);
+        let before = session.state().doc().to_json();
+        let (id, _) = grip(app.screen(), column).unwrap();
+        let by = match column {
+            true => Point::new(px(along), px(across)),
+            false => Point::new(px(across), px(along)),
+        };
+        app.drag(&format!("view:{id}"), by, DragOptions::default())
+            .unwrap();
+        app.idle(Duration::from_millis(100)).unwrap();
+        let texts = app.screen().texts();
+        (
+            texts.iter().any(|t| t.trim().starts_with("Menu ")),
+            session.state().doc().to_json() != before,
+        )
+    };
+    for column in [true, false] {
+        for scale in [1.0, 2.0, 0.5] {
+            for (by, menu) in [(3.0, true), (5.0, false)] {
+                assert_eq!(
+                    pull(scale, column, by, 0.0),
+                    (menu, false),
+                    "column {column}, {by} at {scale}"
+                );
+            }
+        }
+        // So small that 3 points are past the next column or row: a drag, by
+        // its way across, but not along yet. A little more moves it.
+        let moved = |along| pull(0.01, column, along, 5.0);
+        assert_eq!(moved(3.0), (false, false), "column {column}");
+        assert_eq!(moved(5.0), (false, true), "column {column}");
+    }
+}
+
+/// Android's insertion handle: the caret follows the finger.
+#[test]
+fn an_insertion_handle_follows_the_finger_at_every_zoom() {
+    let mut plain = None;
+    for scale in [1.0, 2.0, 0.5] {
+        let mut app = start_zoomed(session(paragraphs(&[LINE])), Os::Android, Idiom::Phone);
+        zoom(&mut app, scale);
+        let at = char_point(&app, LINE, 2);
+        app.press_at(&format!("text:{LINE}"), at).unwrap();
+        let (knob, handle) = super::touch::caret_handle(&app).expect("the handle");
+        let [caret, _] = numbers::<2>(&app, "Sel ");
+        let down = knob.origin - handle.bounds.origin
+            + Point::new(knob.size.width * 0.5, knob.size.height * 0.5);
+        let advance = char_point(&app, LINE, 1).x - char_point(&app, LINE, 0).x;
+        let to = |chars: f32| TouchAction::Move {
+            position: Point::new(down.x + advance * (chars * scale), down.y),
+        };
+        app.touch(&[TouchPointer::new(
+            1,
+            vec![
+                TouchAction::Down {
+                    target: format!("view:{}", handle.id),
+                    position: Some(down),
+                },
+                to(3.0),
+                to(6.0),
+                TouchAction::Up,
+            ],
+        )])
+        .unwrap();
+        app.idle(Duration::from_millis(100)).unwrap();
+        let moved = numbers::<2>(&app, "Sel ");
+        assert_eq!(moved, [caret + 6.0; 2], "at {scale}");
+        assert_eq!(moved, *plain.get_or_insert(moved), "at {scale}");
+    }
+}
+
+/// A block an app's handle moves drops where the pointer is.
+#[test]
+fn a_moved_block_drops_where_the_pointer_is_at_every_zoom() {
+    let texts = ["one", "two", "three", "four", "five"];
+    for scale in [1.0, 2.0, 0.5] {
+        let session = session(paragraphs(&texts));
+        let mut app = start_zoomed(session.clone(), Os::Linux, Idiom::Desktop);
+        let [.., last_y, _, height, _] = read(&mut app);
+        let pitch = (last_y - 70.0) / 4.0;
+        zoom(&mut app, scale);
+        // A point `y` below the editor's top, as laid out.
+        let at = |y: f32| {
+            Point::new(
+                px(30.0 + (20.0 + 5.0) * scale),
+                px(50.0 + (20.0 + y) * scale),
+            )
+        };
+        session.drag_block(0, at(height * 0.5));
+        app.idle(Duration::from_millis(50)).unwrap();
+        // Over the lower half of the second block, then of the third.
+        for block in [1.0, 2.0] {
+            session.drag_to(at(pitch * block + height * 0.8));
+            app.idle(Duration::from_millis(50)).unwrap();
+        }
+        session.end_drag();
+        app.idle(Duration::from_millis(100)).unwrap();
+        let doc = session.state().doc().to_json();
+        let now: Vec<&str> = doc["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(now, ["two", "three", "one", "four", "five"], "at {scale}");
+    }
+}

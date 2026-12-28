@@ -407,6 +407,11 @@ impl<M: TextEngine> Core<M> {
         let Ok(key) = self.key(id) else { return };
         if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
             scroll.zoom = scale;
+            if scale != 1.0 {
+                let mut watches = self.components.executor.watches.borrow_mut();
+                watches.zoomed = true;
+                watches.shown_dirty = true;
+            }
         }
     }
 

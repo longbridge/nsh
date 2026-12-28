@@ -78,7 +78,7 @@ impl RefTarget {
         if self.0.watches_direction.get()
             && let Some(executor) = self.0.executor.upgrade()
         {
-            executor.watches.borrow_mut().directions_dirty = true;
+            executor.watches.borrow_mut().shown_dirty = true;
         }
     }
 }

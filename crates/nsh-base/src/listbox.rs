@@ -57,6 +57,7 @@
 //! combobox of several values toggles the item and stays open.
 
 use std::{
+    cell::Cell,
     cmp::Reverse,
     collections::BinaryHeap,
     hash::{Hash, Hasher},
@@ -1463,6 +1464,35 @@ fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
         .map(|(_, Reverse(at))| at)
 }
 
+/// How a [`sizer`] makes up for a popup narrower than its trigger.
+#[derive(Default)]
+struct Fill {
+    /// At the last layout: the popup's padding and border around the sizer,
+    /// and the sizer's width between them.
+    laid: Cell<Option<(Points, Points)>>,
+    /// It was short once: from then on it is as wide because of the floor,
+    /// so its own width no longer tells.
+    on: Cell<bool>,
+}
+
+impl Fill {
+    /// The width that makes the popup as wide as `trigger`; 0 while it is
+    /// that wide by itself, or not laid out yet.
+    fn floor(&self, trigger: Points) -> Points {
+        let Some((around, own)) = self.laid.get() else {
+            return Points::ZERO;
+        };
+        if own + around + px(0.5) < trigger {
+            self.on.set(true);
+        }
+        if self.on.get() {
+            (trigger - around).max(Points::ZERO)
+        } else {
+            Points::ZERO
+        }
+    }
+}
+
 /// What gives a popup its width: its rows are made as they come into view,
 /// so they tell none. Rows of no height, unseen and unheard, drawn as the
 /// item with the widest title and the header with the widest are. Of all
@@ -1480,19 +1510,10 @@ fn sizer(
     inside: Signal<Option<Points>>,
     parts: Parts,
 ) -> AnyElement {
-    // The popup's padding and border around it, its width between them, and
-    // whether it was short of the trigger's: made up for once, it is as wide
-    // because of that.
-    let laid = signal(None::<(Points, Points, bool)>);
-    let floor = computed(move || {
-        let trigger = width.shown().unwrap_or_default();
-        match laid.get() {
-            Some((around, own, short)) if short || own + around + px(0.5) < trigger => {
-                (trigger - around).max(Points::ZERO)
-            }
-            _ => Points::ZERO,
-        }
-    });
+    let fill = Rc::new(Fill::default());
+    let filled = fill.clone();
+    // The floor a layout asks for. Most ask for none, which changes nothing.
+    let floor = signal(Points::ZERO);
     let entry = computed(move || {
         lb.items.with(|items| {
             let at = widest(items.iter().map(|i| &*i.title).enumerate())?;
@@ -1523,10 +1544,17 @@ fn sizer(
         .on_layout(move |frame: &Bounds<Points>| {
             inside.set(Some(frame.size.width));
             let around = frame.origin.x * 2.0;
-            let short = floor.get_untracked() > Points::ZERO;
-            laid.set(Some((around, frame.size.width, short)));
+            filled.laid.set(Some((around, frame.size.width)));
+            let trigger = untracked(|| width.shown()).unwrap_or_default();
+            let asked = filled.floor(trigger);
+            if asked != floor.get_untracked() {
+                floor.set(asked);
+            }
         })
-        .child(view().w(move || Length::from(floor.get())))
+        .child(view().w(move || {
+            floor.get();
+            Length::from(fill.floor(width.shown().unwrap_or_default()))
+        }))
         .child(
             view()
                 .flex_shrink(0.0)

@@ -2999,13 +2999,21 @@ fn slot(
                 spawn(async move {
                     let _guard = guard;
                     pending.set(false);
-                    // Both asked before either is awaited: one commit's layout.
-                    let (slot, block) = (r.measure(), block.measure());
-                    let (Some(slot), Some(block)) = (slot.await, block.await) else {
-                        return;
+                    let (slot, block, scale) = loop {
+                        let scale = rv.scale();
+                        // Both asked before either is awaited: one commit's
+                        // layout.
+                        let (slot, block) = (r.measure(), block.measure());
+                        let (Some(slot), Some(block)) = (slot.await, block.await) else {
+                            return;
+                        };
+                        // Zoomed on the way, they may be of the zoom before.
+                        if rv.scale() == scale {
+                            break (slot, block, scale);
+                        }
                     };
                     // Page positions are zoomed with the editor, frames are not.
-                    let origin = (slot.page - block.page) * rv.scale.get_untracked().recip();
+                    let origin = (slot.page - block.page) * scale.recip();
                     rv.set_frame(sid, Some(id), Bounds::new(origin, slot.frame.size));
                 })
             });

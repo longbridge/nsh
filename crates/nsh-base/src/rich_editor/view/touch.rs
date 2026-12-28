@@ -526,7 +526,7 @@ impl Rv {
             self.close_edit_menu();
         }
         let scrolled = self.scroll_y.get_untracked() - drag.scroll;
-        let moved = (page - drag.origin) * self.scale.get_untracked().recip();
+        let moved = (page - drag.origin) * self.scale().recip();
         let at = drag.anchor + moved + Point::new(px(0.0), scrolled);
         let Some(Hit::Text(pos, side)) = self.hit(at) else {
             return;
@@ -823,7 +823,7 @@ impl Rv {
             return;
         };
         let scrolled = self.scroll_y.get_untracked() - drag.scroll;
-        let moved = (page - drag.origin) * self.scale.get_untracked().recip();
+        let moved = (page - drag.origin) * self.scale().recip();
         let at = drag.anchor + moved + Point::new(px(0.0), scrolled);
         let Some(Hit::Text(pos, _)) = self.hit(at) else {
             return;
