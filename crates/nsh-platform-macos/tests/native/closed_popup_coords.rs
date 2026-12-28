@@ -23,7 +23,9 @@ use nsh_platform_macos::{
         NSEventMask, NSEventModifierFlags, NSEventType, NSTrackingAreaOptions, NSView, NSWindow,
         NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize},
+    objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize,
+    },
 };
 
 const SIZE: (f64, f64) = (600.0, 500.0);
@@ -53,30 +55,26 @@ fn Scene() -> impl IntoElement {
                 .child(text("Archived")),
         )
         .child(
-            view()
-                .absolute()
-                .left(px(420.0))
-                .top(px(40.0))
-                .child(
-                    popover()
-                        .open(move || Some(open.get()))
-                        .placement(Placement::Bottom)
-                        .trigger(
-                            view()
-                                .test_id("popover-trigger")
-                                .w(px(120.0))
-                                .h(px(32.0))
-                                .child(text("Trigger")),
-                        )
-                        .child(
-                            view()
-                                .p(px(8.0))
-                                .w(px(120.0))
-                                .h(px(64.0))
-                                .bg(rgb(0xffffff))
-                                .child(text("Popup body")),
-                        ),
-                ),
+            view().absolute().left(px(420.0)).top(px(40.0)).child(
+                popover()
+                    .open(move || Some(open.get()))
+                    .placement(Placement::Bottom)
+                    .trigger(
+                        view()
+                            .test_id("popover-trigger")
+                            .w(px(120.0))
+                            .h(px(32.0))
+                            .child(text("Trigger")),
+                    )
+                    .child(
+                        view()
+                            .p(px(8.0))
+                            .w(px(120.0))
+                            .h(px(64.0))
+                            .bg(rgb(0xffffff))
+                            .child(text("Popup body")),
+                    ),
+            ),
         )
 }
 
@@ -236,7 +234,11 @@ pub(super) fn run() {
     };
     // SAFETY: retained window lives until closed below.
     unsafe { foreign.setReleasedWhenClosed(false) };
-    let foreign_down = left_event(&foreign, NSEventType::LeftMouseDown, NSPoint::new(20.0, 20.0));
+    let foreign_down = left_event(
+        &foreign,
+        NSEventType::LeftMouseDown,
+        NSPoint::new(20.0, 20.0),
+    );
     let foreign_up = left_event(&foreign, NSEventType::LeftMouseUp, NSPoint::new(20.0, 20.0));
     root.mouseDown(&foreign_down);
     root.mouseUp(&foreign_up);
@@ -249,7 +251,11 @@ pub(super) fn run() {
 
     // 3. Sanity check: a genuine click at `(20, 20)` in `window`'s own
     //    coordinates DOES press the `bottom-left` button.
-    let real_down = left_event(&window, NSEventType::LeftMouseDown, NSPoint::new(20.0, 20.0));
+    let real_down = left_event(
+        &window,
+        NSEventType::LeftMouseDown,
+        NSPoint::new(20.0, 20.0),
+    );
     let real_up = left_event(&window, NSEventType::LeftMouseUp, NSPoint::new(20.0, 20.0));
     root.mouseDown(&real_down);
     root.mouseUp(&real_up);

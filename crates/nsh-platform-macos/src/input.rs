@@ -1391,8 +1391,22 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
     let ty = event.r#type();
     pen_sample(event, ty);
     let root = event_root(surface);
-    let Some(p) = crate::popup::event_point(&root, event) else {
-        return;
+    let p = match crate::popup::event_point(&root, event) {
+        Some(p) => p,
+        // Over another window. What ends a press or a hover still does, or
+        // the view would stay pressed until the next press.
+        None if matches!(
+            ty,
+            NSEventType::LeftMouseUp
+                | NSEventType::RightMouseUp
+                | NSEventType::OtherMouseUp
+                | NSEventType::MouseExited
+        ) =>
+        {
+            root.ns()
+                .convertPoint_fromView(event.locationInWindow(), None)
+        }
+        None => return,
     };
     let (x, y) = (p.x as f32, p.y as f32);
     let position = PointerPosition {

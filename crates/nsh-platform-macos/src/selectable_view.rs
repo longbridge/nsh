@@ -586,23 +586,14 @@ pub(crate) fn down(
     let active = selection_slot.get_or_insert_with(|| Active::new(area));
     let clicks = clicks.max(1) as u32;
     active.over_press = over_press;
-    // Rapid clicks, double-clicks, or Shift-clicks over a press target must
-    // still deliver `onPress` unless the pointer actually drags past
-    // `SLOP_PRESS`.
+    // A word or an extended selection over a press target still lets the
+    // press through: only a drag past the slop takes it.
     active.dragging.set(!over_press && (clicks > 1 || shift));
     // Content may have changed since the last batch looked.
     active.model.texts_changed(&texts);
-    let (press_clicks, press_shift) = if over_press {
-        (1, false)
-    } else {
-        (clicks, shift)
-    };
-    active.model.press(
-        &texts,
-        point(Points(lx), Points(ly)),
-        press_clicks,
-        press_shift,
-    );
+    active
+        .model
+        .press(&texts, point(Points(lx), Points(ly)), clicks, shift);
     active.show(surface, &texts);
     active.cached_texts = Some(texts);
     drop(selection_slot);
@@ -1262,14 +1253,12 @@ mod tests {
         }
     }
 
-    /// Rapid clicks (`clicks >= 2`) and Shift-clicks over a press target
-    /// (`over_press = true`) inside a `<View selectable>` or selectable
-    /// `<Text>` must not mark a selecting drag on `mouseDown`, or `finish`
-    /// cancels `onPress` with zero movement. Dragging past `SLOP_PRESS` still
-    /// enters selection, and non-press clicks (`over_press = false`) still
-    /// word/paragraph-select and Shift-extend.
+    /// A double, triple or Shift click over a press target, in a
+    /// `<View selectable>` or a selectable `<Text>`, selects as elsewhere
+    /// and still lets `onPress` through: only a drag past the slop takes the
+    /// press, and goes on by what the click selected.
     #[test]
-    fn over_press_multi_clicks_and_shift_do_not_cancel_press() {
+    fn clicks_over_a_press_target_select_and_let_the_press_through() {
         let _lock = lock_detached();
         let engine = crate::text::CoreTextEngine::default();
         const AREA: u32 = 300;
@@ -1314,9 +1303,14 @@ mod tests {
             let area = surface.mounter.borrow().views[&AREA].clone();
             let text = surface.mounter.borrow().views[&TEXT].clone();
 
-            for (clicks, shift) in [(1, false), (2, false), (3, false), (1, true), (2, true)] {
+            for (x, clicks, shift, selected) in [
+                (12.0, 1, false, None),
+                (12.0, 2, false, Some("click")),
+                (12.0, 3, false, Some("click button label")),
+                (290.0, 1, true, Some("click button label")),
+            ] {
                 if in_area {
-                    down(&surface, &area, 12.0, 10.0, clicks, shift, true);
+                    down(&surface, &area, x, 10.0, clicks, shift, true);
                     assert!(
                         !up(&surface),
                         "area over_press clicks={clicks} shift={shift} must not cancel press"
@@ -1325,7 +1319,7 @@ mod tests {
                     crate::text::selection_down(
                         &surface,
                         Some(&text),
-                        12.0,
+                        x,
                         10.0,
                         clicks,
                         shift,
@@ -1337,9 +1331,9 @@ mod tests {
                     );
                 }
                 assert_eq!(
-                    crate::text::selection_text(&surface),
-                    None,
-                    "in_area={in_area} over_press clicks={clicks} shift={shift} should not select without drag"
+                    crate::text::selection_text(&surface).as_deref(),
+                    selected,
+                    "in_area={in_area} over_press clicks={clicks} shift={shift}"
                 );
             }
 

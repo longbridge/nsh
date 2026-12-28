@@ -870,15 +870,9 @@ pub(crate) fn event_point(root: &NshView, event: &NSEvent) -> Option<NSPoint> {
                     .map(|p| p.host.convertPoint_fromView(at, None))
             })
             .or_else(|| closed_panel_point(root, &w, own.as_deref(), at)),
-        // An event of no window (a monitor or synthetic event): AppKit stores
-        // screen coordinates in `locationInWindow` when `windowNumber == 0`,
-        // so convert through `own` when `root` is attached to a window.
-        None => Some(match own {
-            Some(own) => root
-                .ns()
-                .convertPoint_fromView(own.convertPointFromScreen(at), None),
-            None => root.ns().convertPoint_fromView(at, None),
-        }),
+        // An event of no window (a monitor's, or a wheel the tests make):
+        // where the window is.
+        None => Some(root.ns().convertPoint_fromView(at, None)),
     }
 }
 
