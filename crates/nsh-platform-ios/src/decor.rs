@@ -2156,7 +2156,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gradient_s_ends_move_with_a_resize_unless_only_one_size_has_an_edge() {
+    fn a_gradient_s_ends_move_with_a_resize_unless_its_edge_changes() {
         // SAFETY: the views and their layers live on this test thread alone,
         // in no window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
@@ -2166,21 +2166,30 @@ mod tests {
         let back = [sizes[2], sizes[1]];
         let (soft, edge) = ("red, blue", "red 50%, blue 50%");
         let point = "red 0px, blue 1px";
-        for (stops, sizes, moves) in [
-            (soft, &sizes[..], true),
-            (edge, &sizes, true),
-            (point, &sizes[..2], true),
-            (point, &sizes[1..], false),
+        for (stops, sizes, restyled, moves) in [
+            (soft, &sizes[..], None, true),
+            (edge, &sizes, None, true),
+            (point, &sizes[..2], None, true),
+            (point, &sizes[1..], None, false),
             // In the middle of a resize that moves them.
-            (point, &sizes, false),
-            (point, &back, false),
+            (point, &sizes, None, false),
+            (point, &back, None, false),
+            (soft, &sizes, Some("red, green"), true),
+            (soft, &sizes, Some(edge), false),
+            (edge, &sizes, Some(soft), false),
+            (edge, &sizes, Some("red 20%, blue 20%"), false),
         ] {
-            let gradient = format!("linear-gradient(45deg, {stops})");
-            let layer = gradient_resized_along(&gradient, sizes, None, &tree, mtm);
+            let gradient = |stops: &str| format!("linear-gradient(45deg, {stops})");
+            let (first, second) = (gradient(stops), restyled.map(gradient));
+            let layer = gradient_resized_along(&first, sizes, second.as_deref(), &tree, mtm);
             for key in [ns_string!("startPoint"), ns_string!("endPoint")] {
                 // SAFETY: a plain getter.
                 let animation = unsafe { layer.animationForKey(key) };
-                assert_eq!(animation.is_some(), moves, "{stops} {sizes:?}: {key}");
+                assert_eq!(
+                    animation.is_some(),
+                    moves,
+                    "{stops}, {restyled:?} {sizes:?}: {key}"
+                );
             }
         }
     }

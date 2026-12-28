@@ -100,22 +100,31 @@ pub(crate) fn value(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObjec
 
 /// A press and its release can arrive before the first frame. Even if
 /// the layer already shows the new value, an earlier transition may still
-/// be headed elsewhere. Additive animations have relative destinations.
+/// be headed elsewhere.
 fn needs_change(layer: &CALayer, key: &NSString, from: &AnyObject, to: &AnyObject) -> bool {
-    // SAFETY: NSObject's equality test on values of the same property.
-    let at_target = |value: &AnyObject| -> bool { unsafe { msg_send![value, isEqual: to] } };
-    if !at_target(from) {
+    if !is_equal(from, to) {
         return true;
     }
-    // SAFETY: only reads the animation installed for this property.
-    let pending = unsafe { layer.animationForKey(key) }
-        .and_then(|a| a.downcast::<CABasicAnimation>().ok())
-        .filter(|a| !a.isAdditive())
-        .and_then(|a| a.toValue());
-    if pending.is_some_and(|end| !at_target(&end)) {
+    if is_headed_elsewhere(layer, key, to) {
         layer.removeAnimationForKey(key);
     }
     false
+}
+
+/// Whether an animation of `layer`'s `key` ends at another value than `to`.
+/// Additive animations have relative destinations.
+pub(crate) fn is_headed_elsewhere(layer: &CALayer, key: &NSString, to: &AnyObject) -> bool {
+    // SAFETY: only reads the animation installed for this property.
+    let end = unsafe { layer.animationForKey(key) }
+        .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+        .filter(|a| !a.isAdditive())
+        .and_then(|a| a.toValue());
+    end.is_some_and(|end| !is_equal(&end, to))
+}
+
+fn is_equal(a: &AnyObject, b: &AnyObject) -> bool {
+    // SAFETY: NSObject's equality test on values of the same property.
+    unsafe { msg_send![a, isEqual: b] }
 }
 
 /// One property's change as an animation from `from` to `to`.

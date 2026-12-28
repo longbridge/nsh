@@ -1234,11 +1234,24 @@ fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
     // to the farthest corner (Core Animation repeats nothing).
     let reach = shape_gradient_geometry(g, gradient, w, h);
     set_colors(g, gradient, size, reach, PICTURE_SCALE);
-    // In the middle of an animated resize the picture may be new.
+    // In the middle of an animated resize the picture may be new, and the
+    // ends headed to those of the gradient before. Where the size is new too,
+    // `Decor::apply_along` moves them on.
     // SAFETY: a plain getter.
     let resize = unsafe { g.animationForKey(ns_string!("bounds")) };
     if let Some(Ok(resize)) = resize.map(|a| a.downcast::<CABasicAnimation>()) {
         crate::decor::move_picture(g, &resize);
+        let is_headed_elsewhere = |key| {
+            crate::interaction::value(g, key)
+                .is_some_and(|now| crate::interaction::is_headed_elsewhere(g, key, &now))
+        };
+        if !is_headed_elsewhere(ns_string!("bounds")) {
+            for key in [ns_string!("startPoint"), ns_string!("endPoint")] {
+                if is_headed_elsewhere(key) {
+                    g.removeAnimationForKey(key);
+                }
+            }
+        }
     }
 }
 
