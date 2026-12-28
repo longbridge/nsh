@@ -68,6 +68,16 @@ fn each_takes_much(selector: &str, element: &str) -> String {
     )
 }
 
+/// Little text whose uses make 4^8 copies of a shape. The sheet is so short that
+/// only the number of copies tells that it takes much.
+fn nested_icon(group: impl Fn(usize, &str) -> String) -> String {
+    let groups: String = (0..8)
+        .map(|i| group(i, &format!("<use href='#l{}'/>", i + 1).repeat(4)))
+        .collect();
+    let rule = format!("*{{{}}}", "font:9px a;".repeat(3));
+    format!("<style>{rule}</style><defs>{groups}<path id='l8'/></defs><use href='#l0'/>")
+}
+
 /// The result of reading `doc` and the most it held meanwhile.
 fn read(doc: &str) -> (Result<(), Error>, usize) {
     let before = HELD.load(Relaxed);
@@ -350,6 +360,14 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
                 "<path/>".repeat(260)
             )
         }),
+        (
+            "an icon with uses in one another",
+            nested_icon(|i, uses| format!("<g id='l{i}'>{uses}</g>")),
+        ),
+        (
+            "an icon with uses in one another by an id with a namespace",
+            nested_icon(|i, uses| format!("<g xml:id='l{i}'>{uses}</g>")),
+        ),
         (
             "an element in many, after others like it in none",
             format!(

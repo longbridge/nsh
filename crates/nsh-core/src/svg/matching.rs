@@ -1584,25 +1584,39 @@ impl<'a, 'input> Sheets<'a, 'input> {
         }
     }
 
-    /// The most elements that a few uses add, and how often one may be in a copy
+    /// The most elements that the uses add, and how often one may be in a copy
     /// for another; none where one may be, as what they add is not told then.
     // In `check` it would cost every icon some 700 instructions, also without a use.
     #[inline(never)]
     fn most_copies(&self) -> Option<(u64, u32)> {
-        /// So many are quicker to go through than the ids of an icon.
-        const FEW: usize = 8;
+        /// The ids to look for among what the uses copy; more take longer than
+        /// to go through the copies.
+        const MOST: u32 = 4;
 
-        // What is copied has an id, so a copy holds no use that is in nothing
-        // with one. The root holds the use itself, which usvg skips then, but
-        // it finds only one with the namespace there.
-        let may_nest = |node: &Node<'_, '_>| {
-            node.ancestors().any(|around| {
-                around.has_attribute("id")
-                    && !(around.parent_element().is_none() && node.has_tag_name((SVG_NS, "use")))
-            })
-        };
-        if self.uses.len() > FEW || self.uses.iter().any(may_nest) {
-            return None;
+        let is_copied = |id| self.uses.iter().any(|it| href(*it, "use") == Some(id));
+        let (mut looked, mut before) = (0, None);
+        for node in &self.uses {
+            let is_svg = node.has_tag_name((SVG_NS, "use"));
+            // Those beside one another have the same around them.
+            let place = Some((node.parent(), is_svg));
+            if place == before && !node.has_attribute("id") {
+                continue;
+            }
+            before = place;
+            for around in node.ancestors() {
+                let Some(id) = around.attribute("id") else {
+                    continue;
+                };
+                // The root holds the use itself, which usvg skips then, but it
+                // finds only one with the namespace there.
+                if is_svg && around.parent_element().is_none() {
+                    continue;
+                }
+                looked += 1;
+                if looked > MOST || is_copied(id) {
+                    return None;
+                }
+            }
         }
         let uses = self.uses.len() as u64;
         Some((uses.saturating_mul(self.elements), uses.min(1) as u32))
