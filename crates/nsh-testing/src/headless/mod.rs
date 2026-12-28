@@ -3370,16 +3370,7 @@ impl Headless {
         if self.screen.input(id).is_some_and(|i| !i.config.editable) {
             return Err(format!("the input `{selector}` is not editable"));
         }
-        if self.screen.focused() != Some(id) {
-            if let Some(old) = self.screen.focused() {
-                self.set_focused_state(old, false);
-                self.send(old, EventKind::Blur, EventPayload::None);
-            }
-            self.screen.set_focused(Some(id));
-            self.set_focused_state(id, true);
-            self.send(id, EventKind::Focus, EventPayload::None);
-            self.select_on_focus(id);
-        }
+        self.move_focus(Some(id));
         Ok(id)
     }
 

@@ -787,6 +787,19 @@ fn an_input_that_selects_on_focus_selects_its_text_as_it_takes_the_focus() {
 }
 
 #[test]
+fn a_step_on_a_field_takes_the_focus_from_a_view_as_tab_does() {
+    let run = TestRun {
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/focus-events");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 5);
+}
+
+#[test]
 fn typing_replaces_the_range_an_app_selected() {
     let run = TestRun {
         compile: compiler(vec![nsh_base::registry()]),
