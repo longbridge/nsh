@@ -1037,6 +1037,20 @@ impl<T: 'static> Signal<T> {
         }
     }
 
+    /// Changes the value in place and writes it; returns `false` (and does
+    /// not call `f`) once the signal's owner was disposed.
+    #[track_caller]
+    pub fn try_update(&self, f: impl FnOnce(&mut T)) -> bool
+    where
+        T: Clone,
+    {
+        if !self.handle.live() {
+            return false;
+        }
+        self.update(f);
+        true
+    }
+
     /// Its node.
     pub(crate) fn node(&self) -> Node {
         Node(self.handle)

@@ -156,10 +156,18 @@ fn what_an_owner_made_goes_with_it() {
         count
     });
     assert_eq!(count.try_get(), Some(0));
+    assert!(count.try_update(|n| *n += 2));
+    assert_eq!(count.try_get(), Some(2));
     owner.dispose();
     assert!(*cleaned.borrow());
     assert_eq!(count.try_get(), None, "the signal went with its owner");
     assert!(!count.try_set(1));
+    let mut called = false;
+    assert!(!count.try_update(|n| {
+        called = true;
+        *n += 1;
+    }));
+    assert!(!called, "disposed try_update must not run its closure");
 }
 
 #[test]
