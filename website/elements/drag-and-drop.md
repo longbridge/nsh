@@ -120,6 +120,10 @@ at again on every move from the current layout: whether the view is still a dest
 now. A destination that moved, scrolled or was removed during the drag is never hit at its old place, and a release
 drops on what is under the pointer then. Without `canDrop` a destination takes every value.
 
+A destination cut off by a scroll view, a `List`, `overflow-hidden` or a `clipPath` takes a drag only on the part that
+shows; where the pointer is in it is still measured on its whole box. A view that is scaled, rotated or moved by an
+animated `transform`, and the views in it, cut nothing off for a drag.
+
 ## Where the pointer is
 
 `onDragOver` and `onDrop` give `x` and `y`: the pointer in the destination, in logical points from the top left corner

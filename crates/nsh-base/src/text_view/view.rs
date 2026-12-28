@@ -2876,6 +2876,7 @@ impl Cx {
                             display: false,
                         },
                     )
+                    .__pass_position(true)
                     .into_element(),
                 // A terminal reads the formula as text (`16.7 ms`), not
                 // its source.
@@ -3009,7 +3010,9 @@ impl Cx {
             AccessibilityRole::ImageButton
         };
         if let Some(render) = &self.render_image {
-            let el = render.render(format!("image:{key}"), InContext(image.clone(), context));
+            let el = render
+                .render(format!("image:{key}"), InContext(image.clone(), context))
+                .__pass_position(true);
             let wrapper = if is_link {
                 view()
                     .role(role)
@@ -3024,10 +3027,12 @@ impl Cx {
                     // fills the column and a `max_w(relative(1.0))` holds
                     // it to the column, as the document's own images are
                     // held (one of a fixed width keeps it, at the start).
-                    // Inline, shrink to fit up to the text's width.
+                    // Inline, shrink to fit up to the text's width: the
+                    // app's image is the one in the line, so its own
+                    // alignment and percentages count there.
                     let wrapper = match flow {
                         ImageFlow::Block => wrapper.w_full(),
-                        ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)),
+                        ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)).__pass_position(true),
                     };
                     wrapper
                         .on_press(press)

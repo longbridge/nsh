@@ -1112,7 +1112,7 @@ NSH 应用运行在手机、平板、桌面和 Web 上，也经常运行在宿�
 - **宿主的主题。** 嵌入的应用可以拿到宿主的主题；读取 token 的类名和 Rust 绑定会以原生方式跟随它（[主题 token](./tailwind.md#主题-token)）。
 - **安全区域与键盘。** 内容留在安全区域内（`env(safe-area-inset-*)`、`safeAreaInsets()`），输入框留在软键盘上方（`env(keyboard-inset-height)`）（[设备与环境](./device-and-environment.md)）。
 - **外观、文字大小与动效。** 每个界面都在浅色和深色（`dark:`、`colorScheme()`）、用户的文字大小和减少动态效果（`motion-reduce:`、`reduceMotion()`）下可用。
-- **从右到左。** 布局方向跟随语言区域，`direction` 样式可以为一个视图及其子树单独设置；start 与 end 属性随之镜像（[从右到左](./layout.md#从右到左)）。
+- **从右到左。** 布局方向跟随应用显示的语言，`direction` 样式可以为一个视图及其子树单独设置；start 与 end 属性随之镜像（[从右到左](./layout.md#从右到左)）。
 - **触摸与指针。** 触摸目标至少 44 × 44 点；悬停和工具提示只在有指针时出现。
 
 ```tsx tabs

@@ -14,8 +14,8 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class StoppedAppRegression extends Instrumentation {
     private static final int ROUNDS = 5;
     private HostActivity host;
+    private File clip;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -45,15 +46,17 @@ public final class StoppedAppRegression extends Instrumentation {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             host = (HostActivity) startActivitySync(intent);
             File bundle = new File(getTargetContext().getFilesDir(), "bundle.js");
-            try (InputStream asset = getTargetContext().getAssets().open("bundle.js")) {
-                Files.copy(asset, bundle.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            }
+            copy("bundle.js", bundle);
+            clip = new File(getTargetContext().getFilesDir(), "tone.mp4");
+            copy("tone.mp4", clip);
             check("views", () -> views(bundle));
             check("page", () -> page(bundle));
             check("glide", () -> glide(bundle));
             check("back", () -> back(bundle));
             check("dialog", () -> dialog(bundle));
             check("focus", () -> focus(bundle));
+            check("video", () -> video(bundle));
+            check("destroyed", () -> destroyed(bundle));
             require(failures.length() == 0, failures.toString());
             result.putString("stream", "StoppedAppRegression: PASS\n");
         } catch (Throwable error) {
@@ -156,6 +159,42 @@ public final class StoppedAppRegression extends Instrumentation {
         onMain(() -> require(!host.app.mounter().root.hasFocus(), "the old field keeps the focus"));
     }
 
+    /** A video of the old app stops, sound and all. */
+    private void video(File bundle) {
+        VideoBox video = playing(bundle);
+        run(bundle, "still");
+        onMain(() -> require(!video.isPlaying(), "the video of the replaced app plays on"));
+    }
+
+    /** So does one of a view that is destroyed. The last check: the view runs nothing after it. */
+    private void destroyed(File bundle) {
+        VideoBox video = playing(bundle);
+        onMain(host.app::destroy);
+        SystemClock.sleep(300);
+        onMain(() -> require(!video.isPlaying(), "the video of the destroyed view plays on"));
+    }
+
+    /** The video of the app's page, once it plays. */
+    private VideoBox playing(File bundle) {
+        run(bundle, "video");
+        AtomicReference<VideoBox> video = new AtomicReference<>();
+        onMain(() -> video.set((VideoBox) ((ViewGroup) page()).getChildAt(0)));
+        long end = SystemClock.uptimeMillis() + 5_000;
+        boolean[] plays = {false};
+        while (!plays[0]) {
+            require(SystemClock.uptimeMillis() < end, "the video plays");
+            SystemClock.sleep(50);
+            onMain(() -> plays[0] = video.get().isPlaying());
+        }
+        return video.get();
+    }
+
+    private void copy(String asset, File to) throws java.io.IOException {
+        try (InputStream in = getTargetContext().getAssets().open(asset)) {
+            Files.copy(in, to.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
     /** Starts {@code page} in place of the app that runs: the blurs sent meanwhile. */
     private List<String> blursOver(File bundle, String page) {
         List<String> sent = new ArrayList<>();
@@ -181,7 +220,7 @@ public final class StoppedAppRegression extends Instrumentation {
         AtomicReference<View> before = new AtomicReference<>();
         onMain(() -> {
             before.set(page());
-            host.app.setParams(Collections.singletonMap("page", page));
+            host.app.setParams(Map.of("page", page, "clip", clip.getPath()));
             require(host.app.loadBundleFile(bundle), "the bundle loads");
         });
         long end = SystemClock.uptimeMillis() + 10_000;

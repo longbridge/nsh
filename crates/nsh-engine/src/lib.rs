@@ -419,6 +419,9 @@ pub struct Bundle {
     /// What launches the app again ([`Bundle::launcher`]).
     #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
     pub(crate) launcher: Option<Arc<updates::Launcher>>,
+    /// Counts the app a launch picked until its engine starts.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    pub(crate) picked: updates::Picked,
     /// What runs the app's launcher in this bundle's place
     /// ([`Bundle::with_relaunch`]).
     relaunch: Option<Relaunch>,
@@ -678,6 +681,8 @@ impl Bundle {
             requirements: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
             launcher: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            picked: updates::Picked::default(),
             relaunch: None,
         }
     }
@@ -711,6 +716,8 @@ impl Bundle {
             requirements: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
             launcher: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            picked: updates::Picked::default(),
             relaunch: None,
         }
     }
@@ -805,9 +812,9 @@ impl Bundle {
     /// for a platform whose apps cannot start themselves again (iOS,
     /// Android): called on the main thread for `restartToPackage`, it stops
     /// this app's engine first and then picks what runs, as the updates of a
-    /// running app are its engine's. Not called while another engine of this
-    /// process runs from the same updates. Without it a downloaded package
-    /// runs from the app's next start.
+    /// running app are its engine's. Not called while another app of this
+    /// process runs from the same updates, or is about to. Without it a
+    /// downloaded package runs from the app's next start.
     #[doc(hidden)]
     pub fn with_relaunch(mut self, relaunch: impl Fn() + Send + Sync + 'static) -> Self {
         self.relaunch = Some(Relaunch(Arc::new(move || {
@@ -2094,6 +2101,7 @@ impl EnvironmentPins {
         }
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             environment.font_scale = scale;
+            environment.font_curve = None;
         }
         if let Some(safe_area) = self.safe_area {
             environment.safe_area = safe_area;
@@ -2250,9 +2258,10 @@ fn data_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
     })
 }
 
-/// Counts the engine of `config` among those that run from its app's
-/// updates, and has the app launched again in its place only while it is the
-/// one ([`Bundle::with_relaunch`]).
+/// Counts the engine of `config` among the apps that run from the same
+/// updates (from its launch on, when one picked it), and has the app
+/// launched again in its place only while it is the one
+/// ([`Bundle::with_relaunch`]).
 #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
 fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
     let updates = data_dir(config)?.join(updates::DIR);
@@ -2265,7 +2274,7 @@ fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
             !updates::shared(&updates) && relaunch()
         })));
     }
-    Some(updates::Running::from(updates))
+    Some(bundle.picked.start(updates))
 }
 
 /// The context for Rust code, with the app's native directories resolved
@@ -4058,7 +4067,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
-        core.set_font_scale(app_env.font_scale);
+        core.set_font_scaling(font_scaling(&app_env));
         core.set_class_environment(class_environment(&app_env));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
         if let Some(source) = sink.header_heights_source() {
@@ -6771,6 +6780,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         dark: env.color_scheme == ColorScheme::Dark,
         accent_color: env.accent_color,
         font_scale: env.font_scale,
+        font_curve: env.font_curve,
         reduce_motion: env.reduce_motion,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
@@ -6813,6 +6823,11 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
 /// found no GPU (`unavailable`: [`EngineControl::shaders_unavailable`]).
 fn drawn_shaders(env: &mut Environment, unavailable: bool) {
     env.shaders &= env.cell.is_none() && !unavailable && !shader::no_gpu();
+}
+
+/// How the environment's text size grows text of each size.
+fn font_scaling(env: &Environment) -> nsh_core::platform::FontScaling {
+    nsh_core::platform::FontScaling::new(env.font_scale, env.font_curve)
 }
 
 /// What class variants read from the environment.
@@ -6925,16 +6940,17 @@ fn apply_environment<M: TextEngine>(
     // The app's language and text size (`set_locale`, `set_font_scale`)
     // over the platform's, an embedding app's included.
     state.app_environment.apply(&mut env);
-    // The language the app picked lays it out in its direction, as the
-    // user's own would. An embedding app's language does not: the direction
-    // stays the system's there.
-    if let Some(locale) = state.app_environment.locale {
-        env.rtl = locale.right_to_left();
-    }
+    // The language the app picked lays it out in its direction, else the
+    // one of the user's its text shows in. An embedding app's language does
+    // not: the direction stays the system's there.
+    env.rtl = match state.app_environment.locale {
+        Some(locale) => locale.right_to_left(),
+        None => state.core.lays_out_rtl(&env),
+    };
     // The app's points: the platform's divided by the UI scale.
     let env = env.at_ui_scale();
     let scaled = set_ui_scale(state, env.ui_scale);
-    state.core.set_font_scale(env.font_scale);
+    state.core.set_font_scaling(font_scaling(&env));
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
     let window = env.window;
