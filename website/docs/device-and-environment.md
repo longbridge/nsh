@@ -236,6 +236,8 @@ Read `font_scale()` to adapt layout that does not follow text automatically, suc
 
 The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text. To grow the whole interface, an embedding app sets its [interface zoom](#interface-zoom).
 
+On Android 14 and later large text grows less than small text, as in the system's own apps: at a setting of 2, text of 14 points is drawn at 26 and a title of 24 at 36, not 48. `font_scale()` still reads 2, so size a box by its text, not by a length times `font_scale()`. A text size the app or an embedding app sets grows all text as much.
+
 `set_font_scale(Some(1.3))` (TSX: `setFontScale(1.3)` from `nsh`) shows the app's text at a size of its own, for a text size setting in the app. It is how a desktop app offers one: on macOS, `fontScale()` is otherwise always 1. `font_scale()` reads it at once and every text that allows font scaling is laid out again, as when the user changes the system's setting. It holds when the system's setting changes and over an [embedding app's](#in-an-embedding-app) text size; `None` (`"system"`) follows them again. A scale that is not a finite number above 0 throws a `TypeError` in TSX. The app sets it while it runs: to keep the user's choice, store it and set it again at launch.
 
 ```tsx tabs

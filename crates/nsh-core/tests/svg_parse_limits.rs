@@ -491,6 +491,34 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
             "a long namespace",
             format!("<g xmlns:a='{}'/>", "a".repeat(100_000)),
         ),
+        (
+            "values taken through copies in copies, beside a long one",
+            {
+                // The rule is for nothing here, but too long to hold for each.
+                let names = "stroke stroke-width opacity color stroke-linecap stroke-linejoin \
+                         stroke-miterlimit fill-opacity stroke-opacity fill-rule clip-rule \
+                         font-size font-weight font-style visibility display overflow \
+                         letter-spacing word-spacing text-anchor writing-mode direction \
+                         stop-color stop-opacity flood-color flood-opacity lighting-color \
+                         color-interpolation shape-rendering image-rendering text-rendering \
+                         baseline-shift dominant-baseline alignment-baseline font-family \
+                         font-stretch font-variant stroke-dashoffset";
+                let style: String = names.split(' ').map(|name| format!("{name}:1;")).collect();
+                let layers: String = (0..80)
+                    .map(|i| {
+                        let inside = match i {
+                            79 => "<g fill='inherit'/>".repeat(12_000),
+                            _ => format!("<use href='#l{}'/>", i + 1),
+                        };
+                        let groups = format!("<g style='{style}'>").repeat(9);
+                        let end = "</g>".repeat(10);
+                        format!("<g id='l{i}' style='{style}'>{groups}{inside}{end}")
+                    })
+                    .collect();
+                let long = "a".repeat(8_000);
+                format!("<style>.z{{font-family:{long}}}</style><defs>{layers}</defs>{shape}")
+            },
+        ),
         ("many attributes", {
             let attributes: String = (0..60_000).map(|i| format!("a{i}='' ")).collect();
             format!("<g {attributes}/>")
@@ -683,13 +711,37 @@ fn large_drawings_are_read() {
             ),
         ),
         (
+            // Looking for the element before each one goes past no other.
+            "many rules for many elements in one",
+            format!(
+                "<style>{}</style><g>{}</g>",
+                "*{fill:#abc;stroke-width:1}".repeat(20),
+                "<path d='M0 0h9v9z'/>".repeat(100_000)
+            ),
+        ),
+        (
+            "names for the element before",
+            format!(
+                "<style>{}</style><g>{}</g>",
+                (0..200)
+                    .map(|i| format!("#p{i} + path{{fill:#abc}}"))
+                    .collect::<String>(),
+                (0..30_000)
+                    .map(|i| format!("<path id='p{i}' d='M0 0h9v9z'/>"))
+                    .collect::<String>()
+            ),
+        ),
+        (
             "escaped names",
             "<rect width='9' height='9' id='a&amp;b'/>".repeat(20_000),
         ),
     ];
     for (name, content) in documents {
+        let start = Instant::now();
         let (result, peak) = read(&document(&content));
+        let took = start.elapsed();
         assert_eq!(result, Ok(()), "{name}");
+        assert!(took < LONGEST, "{name} took {took:?}");
         assert!(peak < LIMIT, "{name} held {peak} bytes");
     }
 

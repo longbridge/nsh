@@ -758,7 +758,7 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><rect id="g0" width="1" height="1"/>{groups}</defs><use href="#g8"/></svg>"##
     );
     let tree = xml(&doc).unwrap();
-    assert_eq!(check_text(&tree), Err(Error::TooManyNodes));
+    assert_eq!(check_text(&tree, None), Err(Error::TooManyNodes));
     assert_eq!(size(doc.as_bytes()), Err(Error::TooManyNodes));
 }
 
@@ -777,6 +777,7 @@ fn svg_safety_text_reference_spelling_matches_usvg() {
     for uses in [
         r##"<use href=" #t"/>"##.repeat(100),
         r##"<use href="#t "/>"##.repeat(100),
+        r##"<use href="#t" xlink:href="#e"/>"##.repeat(100),
         r##"<use xlink:href="#e" href="#t"/>"##.repeat(100),
         r##"<text><tref href="#e" xlink:href="#t"/></text>"##.repeat(100),
         r##"<text><tref x:href="#t"/></text>"##.repeat(100),
@@ -800,6 +801,110 @@ fn svg_safety_text_tref_does_not_stop_at_a_cycle() {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><g id="A">{text}<text x="0" y="9"><tref href="#A"/></text></g></defs>{uses}</svg>"##
     );
     assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+}
+
+#[test]
+fn svg_safety_text_in_a_cycle_is_bounded() {
+    // `a` leads to `b` and `b` back to `a`. What is counted for `b` inside `a`
+    // stops at `a`; that is not what `b` lays out where it is used itself.
+    let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(1000));
+    let b = r##"<g id="b"><use href="#a"/></g>"##;
+    for a in [
+        format!(
+            r##"<filter id="f"><feImage href="#b"/></filter><g id="a">{text}<rect filter="url(#f)"/></g>"##
+        ),
+        format!(
+            r##"<mask id="m"><use href="#b"/></mask><g id="a">{text}<rect mask="url(#m)"/></g>"##
+        ),
+        format!(
+            r##"<clipPath id="c"><use href="#b"/></clipPath><g id="a">{text}<rect clip-path="url(#c)"/></g>"##
+        ),
+    ] {
+        let doc = format!(
+            r##"{OPEN}<defs>{a}{b}</defs><use href="#a"/>{}</svg>"##,
+            r##"<use href="#b"/>"##.repeat(100)
+        );
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{a}");
+    }
+}
+
+#[test]
+fn svg_safety_long_resource_links_in_a_cycle_are_bounded() {
+    // Seven groups lead to each other, so each is counted in every order of the
+    // others, and `f0` to `f3` with it: their `href`s lead back to the filter
+    // that all of it is in, so a count of them is kept for one order only. Each
+    // link is a step, or a small document takes minutes.
+    let count = 7;
+    let doc = |links: usize| {
+        let links: String = (0..links)
+            .map(|i| format!(r##"<filter id="f{i}" href="#f{}"/>"##, i + 1))
+            .chain([format!(r#"<filter id="f{links}" filter="url(#R)"/>"#)])
+            .collect();
+        let groups: String = (0..count)
+            .map(|i| {
+                let images: String = (0..count)
+                    .filter(|other| *other != i)
+                    .map(|other| format!(r##"<feImage href="#g{other}"/>"##))
+                    .collect();
+                format!(r#"<g id="g{i}" filter="url(#f0) url(#f1) url(#f2) url(#f3)">{images}</g>"#)
+            })
+            .collect();
+        format!(r#"{OPEN}{links}<filter id="R">{groups}</filter><g filter="url(#R)"/></svg>"#)
+    };
+    assert_eq!(check(&doc(10)), Ok(false));
+    assert_eq!(check(&doc(240)), Err(Error::TooManyNodes));
+}
+
+#[test]
+fn svg_safety_siblings_in_a_cycle_are_counted_once() {
+    // What `b` expands to inside `a` is counted for the first of its uses there.
+    // Counting it for each takes the product of the uses and of what is in `b`,
+    // over the limit though little of it is drawn.
+    let blank = "<desc/>".repeat(8000);
+    let uses = |ids: &[&str], count| -> String {
+        let uses = ids.iter().map(|id| format!(r##"<use href="#{id}"/>"##));
+        uses.collect::<String>().repeat(count)
+    };
+    let rects = |id, count| format!(r#"<rect mask="url(#{id})"/>"#).repeat(count);
+    for body in [
+        format!(
+            r#"<defs><g id="a"><g id="b">{blank}{}</g>{}</g></defs>{}"#,
+            uses(&["a", "b"], 1),
+            uses(&["b"], 1000),
+            uses(&["a"], 1)
+        ),
+        // Counting `c` inside `b` must not replace what it is in `a`.
+        format!(
+            r#"<defs><g id="a">{blank}{}</g><g id="b">{blank}{}</g><g id="c">{blank}{}</g></defs>{}"#,
+            uses(&["b", "c"], 40),
+            uses(&["c", "a"], 40),
+            uses(&["a", "b"], 40),
+            uses(&["a"], 1)
+        ),
+        format!(
+            r#"<mask id="a">{}</mask><mask id="b">{blank}{}</mask>{}"#,
+            rects("b", 1000),
+            rects("a", 1),
+            rects("a", 1)
+        ),
+    ] {
+        assert_eq!(
+            check(&format!("{OPEN}{body}</svg>")),
+            Ok(false),
+            "{}",
+            &body[..40]
+        );
+    }
+}
+
+#[test]
+fn svg_a_clip_path_in_a_cycle_is_counted_once() {
+    // usvg converts the clip path once, for the first of the uses of `b`.
+    let text = "a".repeat(super::MAX_TEXT_CHARS / 2 + 1);
+    let doc = format!(
+        r##"{OPEN}<clipPath id="c"><text>{text}</text></clipPath><defs><g id="a"><use href="#b"/><use href="#b"/></g><g id="b" clip-path="url(#c)"><use href="#a"/></g></defs><use href="#a"/></svg>"##
+    );
+    assert_eq!(check(&doc), Ok(true));
 }
 
 #[test]
@@ -947,7 +1052,7 @@ fn svg_safety_text_only_in_a_clip_path_asks_for_fonts() {
     // load the font database; otherwise the clip path comes out empty.
     let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><clipPath id="c"><text x="0" y="9">SALE</text></clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/></svg>"#;
     let tree = xml(doc).unwrap();
-    assert_eq!(check_text(&tree), Ok(true));
+    assert_eq!(check_text(&tree, None), Ok(true));
 }
 
 #[test]
@@ -1458,7 +1563,8 @@ fn the_colons_of_a_long_text_are_counted() {
     }
 }
 
-/// `check_text` ignores the case of a property, where usvg does not.
+/// The bound ignores the case of a property, where usvg does not: it may only
+/// count too much.
 #[test]
 fn svg_safety_inherit_in_capitals_is_followed() {
     let doc = |name: &str| {
@@ -1837,7 +1943,7 @@ fn svg_safety_whitespace_is_not_a_visited_node() {
     let doc =
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{paths}</svg>"#);
     let tree = xml(&doc).unwrap();
-    assert_eq!(check_text(&tree), Ok(false));
+    assert_eq!(check_text(&tree, None), Ok(false));
 }
 
 const OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">"#;
@@ -1849,7 +1955,7 @@ fn obb_clip(text: &str) -> String {
 }
 
 fn check(doc: &str) -> Result<bool, Error> {
-    check_text(&xml(doc).unwrap())
+    check_text(&xml(doc).unwrap(), None)
 }
 
 #[test]

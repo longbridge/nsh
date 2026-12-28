@@ -4,6 +4,7 @@
 
 use std::{
     borrow::Cow,
+    cell::LazyCell,
     collections::{HashMap, HashSet},
 };
 
@@ -16,7 +17,7 @@ use super::{Error, MAX_BYTES, MAX_DEPTH, SVG_NS, href, layers, matching};
 const MAX_ATTRIBUTES: usize = 1024;
 
 /// The bytes of a document too short for [`MAX_ATTRIBUTES`], as one takes five.
-pub(super) const SHORT: usize = 5 * MAX_ATTRIBUTES;
+const SHORT: usize = 5 * MAX_ATTRIBUTES;
 
 /// The namespace prefixes of a document.
 const MAX_PREFIXES: usize = 64;
@@ -60,7 +61,9 @@ const MAX_STEPS: u32 = 8 * layers::MAX_VISITS;
 /// only an entity or a `<use>` makes the parsers take much for so little. The
 /// rules of so short a stylesheet take 40 MB at most.
 pub(super) fn is_short(text: &str) -> bool {
-    text.len() <= SHORT && !text.contains("<!ENTITY") && !text.contains("use")
+    // Entities are declared before the root, which many start with.
+    let has_entities = || !text.starts_with("<svg") && text.contains("<!ENTITY");
+    text.len() <= SHORT && !has_entities() && !text.contains("use")
 }
 
 /// Whether `text` holds `word`, in any case. The word is in lower case, of
@@ -138,8 +141,13 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
 fn check_namespaces(text: &str, repeated: usize, entity: usize) -> Result<(), Error> {
     let mut prefixes = HashSet::new();
     let mut count = 0usize;
-    for (at, name) in text.match_indices("xmlns") {
-        let rest = &text[at + name.len()..];
+    let mut next = 0;
+    // Whether there is one more takes less to tell than where it is.
+    while text[next..].contains("xmlns")
+        && let Some(at) = text[next..].find("xmlns")
+    {
+        next += at + "xmlns".len();
+        let rest = &text[next..];
         // Text may hold the word too.
         if !rest.starts_with(|c: char| c == ':' || c == '=' || c.is_ascii_whitespace()) {
             continue;
@@ -275,14 +283,15 @@ pub(super) fn levels<'a>(doc: &'a Document<'_>) -> impl Iterator<Item = (Node<'a
 }
 
 /// Refuses the styles of a document that the CSS parser takes too much for.
-pub(super) fn check_css(doc: &Document<'_>) -> Result<(), Error> {
+/// Returns what it read of the stylesheets, if it had to.
+pub(super) fn check_css(doc: &Document<'_>) -> Result<Option<CssRead>, Error> {
     let (mut again, mut longest) = (0u64, 0u64);
     let (mut uses, mut sheets) = (false, Vec::new());
     for node in doc.descendants().filter(Node::is_element) {
         match node.tag_name().name() {
             "use" => uses = true,
             // usvg puts the texts of one together so.
-            "style" => sheets.push(style_text(node)),
+            "style" => sheets.push((node, style_text(node))),
             _ => {}
         }
         if let Some(style) = node.attribute("style") {
@@ -302,43 +311,30 @@ pub(super) fn check_css(doc: &Document<'_>) -> Result<(), Error> {
         }
     }
     // Reading them takes longer than to tell what they take at most.
-    if sheets_cost(&sheets, most_cost, again).is_err() {
-        sheets_cost(&sheets, sheet_cost, again)?;
-    }
+    let read = match is_small(&sheets, again) {
+        true => None,
+        false => Some(CssRead::of(&sheets, again)?),
+    };
     // usvg makes no more elements than this.
     if uses && longest.saturating_mul(u64::from(layers::MAX_VISITS)) > MAX_REREAD {
         check_copies(doc)?;
     }
-    Ok(())
+    Ok(read)
 }
 
-/// Refuses stylesheets whose rules take too many bytes, or that are read again
-/// too much with `again`, by the `cost` of each.
-fn sheets_cost(
-    sheets: &[Cow<'_, str>],
-    cost: impl Fn(&str) -> (u64, u64),
-    mut again: u64,
-) -> Result<(), Error> {
+/// Whether the rules of stylesheets take few enough bytes, and are read again
+/// little enough with `again`, by the most that each may take.
+fn is_small(sheets: &[(Node<'_, '_>, Cow<'_, str>)], mut again: u64) -> bool {
     let mut rules = 0u64;
-    for sheet in sheets {
-        let (bytes, reread) = cost(sheet);
+    for (_, sheet) in sheets {
+        let (bytes, reread) = most_cost(sheet);
         rules = rules.saturating_add(bytes);
         again = again.saturating_add(reread);
-        if rules > MAX_RULES || again > MAX_REREAD {
-            return Err(Error::TooManyNodes);
-        }
     }
-    Ok(())
+    rules <= MAX_RULES && again <= MAX_REREAD
 }
 
-/// The bytes that the rules of a stylesheet take, and those read again.
-fn sheet_cost(sheet: &str) -> (u64, u64) {
-    let mut css = Css::new(sheet);
-    css.stylesheet();
-    (css.rules, css.reread)
-}
-
-/// The most that [`sheet_cost`] may be.
+/// The most bytes that the rules of a stylesheet take, and those read again.
 fn most_cost(sheet: &str) -> (u64, u64) {
     let length = sheet.len() as u64;
     // No byte makes more than one error.
@@ -352,6 +348,58 @@ fn most_cost(sheet: &str) -> (u64, u64) {
         .saturating_add(BYTE * length)
         .saturating_add((DECLARATION * colons(sheet)).saturating_mul(selectors + 2));
     (rules, reread)
+}
+
+/// What was read of the stylesheets that usvg reads, for [`matching`].
+pub(super) struct CssRead {
+    /// All but the text and the sets.
+    pub(super) css: Css<'static>,
+    /// Those of [`Css::sets`], and the two texts of the [`Name`] of each.
+    sets: Vec<Set>,
+    names: Vec<Option<[Box<str>; 2]>>,
+}
+
+impl CssRead {
+    /// Refuses stylesheets whose rules take too many bytes, or that are read
+    /// again too much with `again`.
+    fn of(sheets: &[(Node<'_, '_>, Cow<'_, str>)], mut again: u64) -> Result<Self, Error> {
+        let mut css = Css::new("");
+        css.sets = Some(Vec::new());
+        // Those usvg does not read are only read for a document that nests deeply.
+        let mut others = 0u64;
+        for (style, sheet) in sheets {
+            if matching::is_read(*style) {
+                css = css.then(sheet);
+                css.stylesheet();
+            } else {
+                let mut other = Css::new(sheet);
+                other.stylesheet();
+                others = others.saturating_add(other.rules);
+                again = again.saturating_add(other.reread);
+            }
+            if css.rules.saturating_add(others) > MAX_RULES
+                || css.reread.saturating_add(again) > MAX_REREAD
+            {
+                return Err(Error::TooManyNodes);
+            }
+        }
+        let sets = css.sets.take().unwrap_or_default();
+        let owned = |(attribute, value): Name<'_>| [attribute.into(), value.into()];
+        Ok(Self {
+            names: sets.iter().map(|(name, _)| name.map(owned)).collect(),
+            sets: sets.iter().map(|(_, set)| *set).collect(),
+            css: css.without_text(),
+        })
+    }
+
+    /// [`Css::sets`] as they were.
+    pub(super) fn sets(&self) -> Vec<(Option<Name<'_>>, Set)> {
+        let names = self.names.iter().map(|name| {
+            let [attribute, value] = name.as_ref()?;
+            Some((&**attribute, &**value))
+        });
+        names.zip(self.sets.iter().copied()).collect()
+    }
 }
 
 /// The colons of a stylesheet. It has no more declarations.
@@ -425,18 +473,21 @@ pub(super) fn each_element<'a>(
     mut read: impl FnMut(Node<'a, 'a>, bool, u64) -> Result<u64, Error>,
 ) -> Result<(), Error> {
     // A `<use>` copies the first element with the id.
-    let mut ids: HashMap<&str, Node<'a, '_>> = HashMap::new();
-    for node in doc.descendants().filter(Node::is_element) {
-        if let Some(id) = node.attribute("id") {
-            ids.entry(id).or_insert(node);
+    let ids = LazyCell::new(|| {
+        let mut ids: HashMap<&str, Node<'a, '_>> = HashMap::new();
+        for node in doc.descendants().filter(Node::is_element) {
+            if let Some(id) = node.attribute("id") {
+                ids.entry(id).or_insert(node);
+            }
         }
-    }
+        ids
+    });
     // Each is read once: an element may have many attributes, and long ones.
     let mut targets = HashMap::new();
     let mut target = |node: Node<'a, 'a>| {
-        *targets
-            .entry(node.id())
-            .or_insert_with(|| href(node).and_then(|id| ids.get(id).copied()))
+        *targets.entry(node.id()).or_insert_with(|| {
+            href(node, node.tag_name().name()).and_then(|id| ids.get(id).copied())
+        })
     };
     let mut steps = 0;
     let mut step = || {
@@ -504,6 +555,7 @@ pub(super) fn each_element<'a>(
                     }
                 }
             }
+            _ if !node.has_children() => {}
             _ => levels.push((node.first_child(), false, origin, depth + 1, inside)),
         }
     }
@@ -596,12 +648,16 @@ pub(super) struct Css<'a> {
     pub(super) ancestors: u32,
     /// Whether a selector asks for an attribute that is no class or id.
     pub(super) attributes: bool,
+    /// Whether one looks for a word in an attribute.
+    pub(super) words: bool,
     /// Whether one asks for the element before.
     pub(super) before: bool,
     /// What the element for a selector has to have.
     name: Option<Name<'a>>,
     /// The properties its declarations set.
     properties: u64,
+    /// What sorting the rules takes, which is done after each stylesheet.
+    pub(super) sorting: u64,
     /// For each selector, what an element has to have for it, and what its rule
     /// takes. It is left out where none is given.
     pub(super) sets: Option<Vec<(Option<Name<'a>>, Set)>>,
@@ -645,9 +701,11 @@ impl<'a> Css<'a> {
             first: 0,
             ancestors: 0,
             attributes: false,
+            words: false,
             before: false,
             name: None,
             properties: 0,
+            sorting: 0,
             sets: None,
         }
     }
@@ -658,6 +716,27 @@ impl<'a> Css<'a> {
             text,
             at: 0,
             ..self
+        }
+    }
+
+    /// What was counted.
+    fn without_text(self) -> Css<'static> {
+        Css {
+            text: "",
+            at: 0,
+            name: None,
+            sets: None,
+            rules: self.rules,
+            reread: self.reread,
+            selectors: self.selectors,
+            parts: self.parts,
+            first: self.first,
+            ancestors: self.ancestors,
+            attributes: self.attributes,
+            words: self.words,
+            before: self.before,
+            properties: self.properties,
+            sorting: self.sorting,
         }
     }
 
@@ -878,6 +957,8 @@ impl<'a> Css<'a> {
                 }
             }
         }
+        let time = matching::SORT * self.selectors + self.parts;
+        self.sorting = self.sorting.saturating_add(time);
     }
 
     /// Reads a selector as far as the parser does, which is to the first thing
@@ -974,6 +1055,7 @@ impl<'a> Css<'a> {
         if self.next_is(b']') {
             return true;
         }
+        self.words |= self.peek() == Some(b'~');
         let _ = self.next_is(b'~') || self.next_is(b'|');
         if !self.next_is(b'=') {
             return false;
@@ -1023,8 +1105,11 @@ impl<'a> Css<'a> {
             self.first += selector.first;
             self.ancestors = self.ancestors.max(selector.ancestors);
             self.attributes |= selector.attributes;
+            self.words |= selector.words;
             self.before |= selector.before;
-            if let Some(sets) = &mut self.sets {
+            // Rules with more are refused.
+            let is_kept = |sets: &&mut Vec<_>| (sets.len() as u64) < MAX_RULES / SELECTOR;
+            if let Some(sets) = self.sets.as_mut().filter(is_kept) {
                 let parts = selector.parts;
                 let set = Set {
                     parts,

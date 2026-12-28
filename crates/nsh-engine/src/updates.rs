@@ -3107,6 +3107,34 @@ mod tests {
         assert!(!dir.join(CURRENT).exists());
     }
 
+    /// An app build with another root takes updates again, whatever build a
+    /// key of the root before reached.
+    #[test]
+    fn an_app_with_a_new_root_starts_from_its_own_build() {
+        let (old, new, dir) = (Keys::new(), Keys::new(), temp("new-root"));
+        put(&dir, NEXT, &old.package(ID, u64::MAX));
+        let chosen = choose(&dir, &old.shipped(1), &any_host()).unwrap();
+        chosen.trial.unwrap().healthy();
+        assert_eq!(accepted(&dir, &old, ID), Some(u64::MAX));
+        // The app build that trusts the new root runs its own code.
+        assert!(choose(&dir, &new.shipped(5), &any_host()).is_none());
+        assert!(!dir.join(CURRENT).exists());
+        // Its next package is taken, runs and is accepted.
+        put(&dir, NEXT, &new.package(ID, 7));
+        let roots = [new.root.public().to_base64()];
+        verify_download(&dir.join(NEXT), &dir, ID, &roots, 5, &any_host()).unwrap();
+        let chosen = choose(&dir, &new.shipped(5), &any_host()).unwrap();
+        assert_eq!(chosen.loaded.app.build, 7);
+        chosen.trial.unwrap().healthy();
+        assert_eq!(accepted(&dir, &new, ID), Some(7));
+        let again = choose(&dir, &new.shipped(5), &any_host()).unwrap();
+        assert_eq!((again.loaded.app.build, again.trial.is_none()), (7, true));
+        // Older builds are refused, as before.
+        put(&dir, NEXT, &new.package(ID, 6));
+        let err = verify_download(&dir.join(NEXT), &dir, ID, &roots, 5, &any_host()).unwrap_err();
+        assert!(err.contains("build 6 is older than build 7"), "{err}");
+    }
+
     #[test]
     fn an_older_download_than_the_installed_package_is_refused() {
         let (keys, dir) = (Keys::new(), temp("older"));
@@ -3760,9 +3788,10 @@ mod tests {
         );
     }
 
-    /// The build `trust` in `updates` accepted for `id`.
-    fn accepted(updates: &Path, id: &str) -> Option<u64> {
-        TrustStore::open(updates.join(TRUST))
+    /// The build `trust` in `updates` accepted for `id`, for an app that
+    /// trusts the root of `keys`.
+    fn accepted(updates: &Path, keys: &Keys, id: &str) -> Option<u64> {
+        open_trust(updates, &[keys.root.public()])
             .unwrap()
             .accepted_build(id)
     }
@@ -3788,11 +3817,11 @@ mod tests {
         // too.
         chosen.trial.unwrap().healthy();
         assert!(dir.join(CURRENT).exists() && !dir.join(TRYING).exists());
-        assert_eq!(accepted(&dir, ID), Some(2));
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
         // It runs, off trial, for as long as the record cannot be written.
         let again = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
         assert_eq!((again.loaded.app.build, again.trial.is_none()), (3, true));
-        assert_eq!(accepted(&dir, ID), Some(2));
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
         // Nor does an older download replace it meanwhile.
         put(&dir, NEXT, &keys.package(ID, 2));
         let again = choose(&dir, &keys.shipped(1), &any_host());
@@ -3801,7 +3830,7 @@ mod tests {
         // Then the launch records it: older builds are refused again.
         std::fs::remove_dir(blocked).unwrap();
         choose(&dir, &keys.shipped(1), &any_host()).unwrap();
-        assert_eq!(accepted(&dir, ID), Some(3));
+        assert_eq!(accepted(&dir, &keys, ID), Some(3));
     }
 
     #[test]
@@ -3816,7 +3845,7 @@ mod tests {
         std::fs::rename(dir.join(CURRENT), dir.join("aside")).unwrap();
         std::fs::create_dir_all(dir.join(CURRENT).join("x")).unwrap();
         chosen.trial.unwrap().healthy();
-        assert_eq!(accepted(&dir, ID), Some(2));
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
         std::fs::remove_dir_all(dir.join(CURRENT)).unwrap();
         std::fs::rename(dir.join("aside"), dir.join(CURRENT)).unwrap();
         let back = choose(&dir, &keys.shipped(1), &any_host());
@@ -3909,7 +3938,7 @@ mod tests {
         chosen.trial.unwrap().healthy();
         let back = choose(&dir, &keys.shipped(1), &any_host());
         assert_eq!(chosen_build(&back), Some(2));
-        assert_eq!(accepted(&dir, ID), Some(2));
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
     }
 
     #[test]
@@ -3923,11 +3952,11 @@ mod tests {
         let blocked = block_trust(&updates);
         launched.trial.unwrap().healthy();
         assert!(dir.join(CURRENT).exists() && !dir.join(TRYING).exists());
-        assert_eq!(accepted(&updates, EXT), None);
+        assert_eq!(accepted(&updates, &keys, EXT), None);
         std::fs::remove_dir(blocked).unwrap();
         let again = choose_ext(&keys, &updates).unwrap().unwrap();
         assert_eq!((again.build, again.trial.is_none()), (2, true));
-        assert_eq!(accepted(&updates, EXT), Some(2));
+        assert_eq!(accepted(&updates, &keys, EXT), Some(2));
     }
 
     #[test]

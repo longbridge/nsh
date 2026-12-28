@@ -2055,6 +2055,13 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   hardware layers take the slowest back frame's UI thread from 22–36 ms to 2–5 ms and missed frames from 23–32 to
   7–14 per page (p90 frame 35–58 → 14–32 ms). What remains is the RenderThread drawing both screens into their layers
   in the slide's first frames (14–29 ms). Pushes are unchanged (no push frame over 25 ms on the UI thread).
+- Android, a page's new texts on several threads (Pixel 10 Pro, Android 17, packaged release, arm64; pages mounted
+  outside a scroll view, from the signal's write to the end of its turn, median of 10 a run, both ways in one binary):
+  each of the four threads taking the next text when it is done with one, rather than a quarter each
+  (`AndroidTextEngine::prepare_batch`), takes 60 short texts from 12.9–15.3 to 11.2–12.1 ms, 600 from 56–62 to
+  51–55 ms, 20 rows of three texts from 19–22 to 15–18 ms and 100 rows from 76–83 to 72–75 ms (seven to eight runs
+  before, six after). The batch itself, against one thread: 600 short texts 61 → 33–37 ms, but 300 texts of which a
+  third wrap 43 → 42 ms: more threads do not make those faster, and that page is quickest (64–66 ms) with no batch.
 - Android, clipping to continuous corners (Pixel 10 Pro, Android 17, 120 Hz, packaged release; the gallery's index,
   whose banner of ~330 canvas dots and cards clip to continuous corners): a scrolled frame uploaded ~440 textures,
   one clip mask per draw inside those boxes, and took 7–8 ms of RenderThread; drawing their children clipped to

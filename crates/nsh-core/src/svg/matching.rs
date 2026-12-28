@@ -15,8 +15,8 @@
 
 use std::{
     borrow::Cow,
-    cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    cell::{Cell, OnceCell, RefCell, RefMut},
+    collections::HashMap,
     hash::{BuildHasher, Hash, Hasher, RandomState},
 };
 
@@ -25,7 +25,7 @@ use resvg::usvg::roxmltree::{Document, Node, NodeId};
 use super::{
     Error, href,
     layers::MAX_VISITS,
-    limits::{self, Css, Name, SHORT, Set, each_element, levels, style_properties, style_text},
+    limits::{self, Css, CssRead, Name, Set, each_element, levels, style_properties, style_text},
 };
 
 /// The most time usvg may take to match a document's rules and to apply them,
@@ -41,6 +41,11 @@ const MAX_SELECTOR: u64 = 1 << 26;
 /// their values for each element. It may hold twice as much for a moment, when
 /// the list of them grows.
 const MAX_HELD: u64 = 256 << 20;
+
+/// The text of a document without rules or copies that stays within the limits:
+/// a third of it at most asks for values, each through twice of it and what
+/// [`NAME`] adds for an element.
+const WITHOUT_RULES: usize = 32 << 10;
 
 /// The time to try one of `rules` on an element, beside what its selector takes.
 /// So many are no longer in the cache of a core.
@@ -82,7 +87,7 @@ const INHERIT: &str = "inherit";
 
 /// The time to go through one rule to sort them, beside one for each part of its
 /// selector. simplecss does it with all it has after each stylesheet.
-const SORT: u64 = 8;
+pub(super) const SORT: u64 = 8;
 
 /// The properties usvg may make of a declaration.
 pub(super) fn properties(name: &str) -> u64 {
@@ -96,13 +101,19 @@ pub(super) fn properties(name: &str) -> u64 {
 /// Refuses stylesheets that take usvg too long to match with the elements, or
 /// too much memory to apply. simplecss recurses along a selector's combinators,
 /// so this needs the stack of [`super::guarded`]. `named` finds what a `<use>`
-/// copies.
+/// copies, and `css` is what was read of the stylesheets before.
 pub(super) fn check<'a>(
     doc: &'a Document<'_>,
-    sheets: &Sheets<'_, '_>,
-    named: impl Fn(&str) -> Option<Node<'a, 'a>>,
+    sheets: &Sheets<'a, '_>,
+    css: Option<&CssRead>,
+    named: impl FnMut(&str) -> Option<Node<'a, 'a>>,
 ) -> Result<(), Error> {
-    if is_small(doc, sheets, named)? {
+    // So little cannot ask for many values through many elements.
+    let is_bare = sheets.styles.is_empty() && sheets.uses.is_empty();
+    if is_bare && doc.input_text().len() <= WITHOUT_RULES && !has_entities(doc) {
+        return Ok(());
+    }
+    if is_small(doc, sheets, css, named)? {
         return Ok(());
     }
     let mut sheet = simplecss::StyleSheet::new();
@@ -129,7 +140,7 @@ pub(super) fn check<'a>(
     }
     // Without copies this reads each element once at most, so it may be too much
     // only where that is.
-    if least > 0 && (sheets.uses || least.saturating_mul(sheets.elements) > MAX_TIME) {
+    if least > 0 && (!sheets.uses.is_empty() || least.saturating_mul(sheets.elements) > MAX_TIME) {
         each_element(doc, |_, _, _| spend(least).map(|()| 0))?;
     }
 
@@ -168,9 +179,13 @@ pub(super) fn check<'a>(
         all.held = all.held.saturating_add(set * PROPERTY);
         // Attributes may take a value from the elements around too, and what
         // the rules set there makes that take longer.
-        let own = node.attributes().filter(|it| it.value() == INHERIT);
-        all.inherited = all.inherited.saturating_add(own.count() as u64);
-        if let Some(style) = node.attribute("style") {
+        let mut has_style = false;
+        for attribute in node.attributes() {
+            let is_inherit = attribute.value() == INHERIT;
+            all.inherited = all.inherited.saturating_add(is_inherit.into());
+            has_style |= attribute.name() == "style";
+        }
+        if has_style && let Some(style) = node.attribute("style") {
             let own = style.matches(INHERIT).count() as u64;
             if own > 0 {
                 // One for a `marker` is three.
@@ -186,7 +201,7 @@ pub(super) fn check<'a>(
     let (mut spent, mut held) = (0u64, 0u64);
     each_element(doc, |node, _, above| {
         // Copies match the rules that the element does.
-        let applied = if sheets.uses {
+        let applied = if !sheets.uses.is_empty() {
             *read.entry(node.id()).or_insert_with(|| apply(node, spent))
         } else {
             apply(node, spent)
@@ -206,10 +221,14 @@ pub(super) fn check<'a>(
 ///
 /// simplecss asks an element for its name, for attributes, and for the element
 /// around it or before it. So those alike in what the rules ask for, up to the
-/// root, match the same ones, and take as long.
+/// root, match the same ones, and take as long. What they ask the one before
+/// for is not what they ask the element itself for: with `.a + path` all
+/// elements of a name are alike, but for the one before.
 struct Same {
-    /// A hash of that for each node, with a random key.
+    /// A hash of that for each node, with a random key: [`Self::places`] for
+    /// each, the first for the element itself.
     keys: Vec<u64>,
+    places: usize,
 }
 
 impl Same {
@@ -217,54 +236,69 @@ impl Same {
         doc: &Document<'_>,
         selectors: impl Iterator<Item = &'s simplecss::Selector<'i>>,
     ) -> Self {
-        let asked = RefCell::new(Asked::default());
+        let asked = RefCell::new(vec![Asked::default()]);
         for selector in selectors {
-            selector.matches(&Recorder(&asked));
+            selector.matches(&Recorder {
+                asked: &asked,
+                place: 0,
+            });
         }
         let asked = asked.into_inner();
+        let places = asked.len();
+        let looks_before = asked.iter().any(|asked| asked.first || asked.before);
         let random = Random::default();
         let mut keys = Vec::new();
         for node in doc.descendants() {
-            let at = node.id().get_usize();
-            keys.resize(at + 1, 0);
+            let at = node.id().get_usize() * places;
+            keys.resize(at + places, 0);
             if !node.is_element() {
                 continue;
             }
-            let mut key = random.build_hasher();
-            let parent = node.parent().filter(|_| asked.around);
-            let parent = parent.map(|parent| keys[parent.id().get_usize()]);
-            (parent, node.tag_name().name()).hash(&mut key);
-            for attribute in node.attributes().filter(|_| !asked.values.is_empty()) {
-                let name = attribute.name();
-                let values = asked.values.get(name);
-                // Of others, only the length matters, to compare the name.
-                (name.len(), values.map(|_| name)).hash(&mut key);
-                if let Some(values) = values {
-                    values.hash(attribute.value(), &mut key);
-                }
-            }
-            if asked.first || asked.before {
-                // What is between them takes time too.
-                let mut between = 0u32;
-                let mut nodes = node.prev_siblings().skip(1);
-                let last = nodes.find(|node| {
+            let parent = node.parent().map(|it| it.id().get_usize() * places);
+            // What is between them takes time too.
+            let mut between = 0u32;
+            let mut nodes = node.prev_siblings().skip(1);
+            let mut look = || {
+                nodes.find(|node| {
                     between += 1;
                     node.is_element()
-                });
-                let last = last.map(|last| asked.before.then(|| keys[last.id().get_usize()]));
-                (between, last).hash(&mut key);
+                })
+            };
+            let last = if looks_before { look() } else { None };
+            let last = last.map(|it| it.id().get_usize() * places);
+            for (place, asked) in asked.iter().enumerate() {
+                let mut key = random.build_hasher();
+                let parent = parent.filter(|_| asked.around);
+                let parent = parent.map(|parent| keys[parent + place]);
+                (parent, node.tag_name().name()).hash(&mut key);
+                for attribute in node.attributes().filter(|_| !asked.values.is_empty()) {
+                    let name = attribute.name();
+                    let values = asked.values.get(name);
+                    // Of others, only the length matters, to compare the name.
+                    (name.len(), values.map(|values| values.number)).hash(&mut key);
+                    if let Some(values) = values {
+                        values.hash(attribute.value(), &mut key);
+                    }
+                }
+                if asked.first || asked.before {
+                    let next = Asked::before(place);
+                    let last = last.map(|last| asked.before.then(|| keys[last + next]));
+                    (between, last).hash(&mut key);
+                }
+                keys[at + place] = key.finish();
             }
-            keys[at] = key.finish();
         }
-        Self { keys }
+        Self { keys, places }
     }
 
     fn key(&self, node: Node<'_, '_>) -> u64 {
-        self.keys[node.id().get_usize()]
+        self.keys[node.id().get_usize() * self.places]
     }
 }
 
-/// What selectors ask an element for.
+/// What selectors ask an element for, in one place: the element itself with
+/// those around it, the one before any of these with those around that, and so
+/// on.
 #[derive(Default)]
 struct Asked {
     /// The attributes, with the values they are compared with.
@@ -276,10 +310,24 @@ struct Asked {
     before: bool,
 }
 
+impl Asked {
+    /// The places that are told apart. The last one is for all further before,
+    /// as few selectors go there.
+    const PLACES: usize = 4;
+
+    /// The place of the element before one in `place`.
+    fn before(place: usize) -> usize {
+        (place + 1).min(Self::PLACES - 1)
+    }
+}
+
 /// The values an attribute is compared with.
 #[derive(Default)]
 struct Values {
-    all: HashSet<String, Random>,
+    /// The attribute, among those that are asked for in one place.
+    number: usize,
+    /// Each with a number of its own.
+    all: HashMap<String, usize, Random>,
     /// Whether one is looked for in a list, or at the start.
     lists: bool,
     starts: bool,
@@ -293,7 +341,7 @@ impl Values {
             return value.hash(key);
         }
         let mut add = |value: &str| {
-            let known = self.all.contains(value).then_some(value);
+            let known = self.all.get(value);
             (value.len(), known).hash(key);
         };
         add(value);
@@ -304,17 +352,31 @@ impl Values {
 }
 
 /// An element that has all a selector asks for, and notes it.
-struct Recorder<'a>(&'a RefCell<Asked>);
+struct Recorder<'a> {
+    asked: &'a RefCell<Vec<Asked>>,
+    place: usize,
+}
+
+impl Recorder<'_> {
+    fn asked(&self) -> RefMut<'_, Asked> {
+        RefMut::map(self.asked.borrow_mut(), |asked| &mut asked[self.place])
+    }
+}
 
 impl simplecss::Element for Recorder<'_> {
     fn parent_element(&self) -> Option<Self> {
-        self.0.borrow_mut().around = true;
-        Some(Self(self.0))
+        self.asked().around = true;
+        Some(Self { ..*self })
     }
 
     fn prev_sibling_element(&self) -> Option<Self> {
-        self.0.borrow_mut().before = true;
-        Some(Self(self.0))
+        self.asked().before = true;
+        let place = Asked::before(self.place);
+        let mut asked = self.asked.borrow_mut();
+        if asked.len() == place {
+            asked.push(Asked::default());
+        }
+        Some(Self { place, ..*self })
     }
 
     fn has_local_name(&self, _: &str) -> bool {
@@ -324,23 +386,28 @@ impl simplecss::Element for Recorder<'_> {
     fn attribute_matches(&self, name: &str, operator: simplecss::AttributeOperator<'_>) -> bool {
         use simplecss::AttributeOperator::{Contains, Matches, StartsWith};
 
-        let mut asked = self.0.borrow_mut();
+        let mut asked = self.asked();
         if !asked.values.contains_key(name) {
-            asked.values.insert(name.to_owned(), Values::default());
+            let values = Values {
+                number: asked.values.len(),
+                ..Values::default()
+            };
+            asked.values.insert(name.to_owned(), values);
         }
         let values = asked.values.get_mut(name).expect("it was added");
         values.lists |= matches!(operator, Contains(_));
         values.starts |= matches!(operator, StartsWith(_));
         if let Contains(value) | Matches(value) | StartsWith(value) = operator
-            && !values.all.contains(value)
+            && !values.all.contains_key(value)
         {
-            values.all.insert(value.to_owned());
+            let number = values.all.len();
+            values.all.insert(value.to_owned(), number);
         }
         true
     }
 
     fn pseudo_class_matches(&self, class: simplecss::PseudoClass<'_>) -> bool {
-        self.0.borrow_mut().first |= matches!(class, simplecss::PseudoClass::FirstChild);
+        self.asked().first |= matches!(class, simplecss::PseudoClass::FirstChild);
         true
     }
 }
@@ -416,10 +483,11 @@ impl Hasher for Mix {
 /// not where that takes more than counting elements and selectors.
 fn is_small<'a>(
     doc: &'a Document<'_>,
-    sheets: &Sheets<'_, '_>,
-    named: impl Fn(&str) -> Option<Node<'a, 'a>>,
+    sheets: &Sheets<'a, '_>,
+    css: Option<&CssRead>,
+    mut named: impl FnMut(&str) -> Option<Node<'a, 'a>>,
 ) -> Result<bool, Error> {
-    /// The most text of a document that [`Rules::are_tiny_copied`] may be true
+    /// The most text of a document that [`Rules::are_tiny_in`] may be true
     /// for, about, so that it is not asked in vain.
     const LITTLE: usize = 8 << 10;
     /// The elements that take less to go through than most stylesheets, and the
@@ -428,118 +496,302 @@ fn is_small<'a>(
     const ELEMENT: u64 = 8;
 
     let has_entities = has_entities(doc);
-    let is_plain = !sheets.uses && !has_entities;
-    // So little cannot ask for many values through many elements.
-    if is_plain && sheets.styles.is_empty() && doc.input_text().len() <= SHORT {
-        return Ok(true);
-    }
-    let quick = Rules::of_simple(sheets);
-    if is_plain
-        && !sheets.styles.is_empty()
-        && (quick.as_ref()).is_some_and(|rules| rules.are_tiny(doc, sheets))
-    {
-        return Ok(true);
-    }
+    let is_plain = sheets.uses.is_empty() && !has_entities;
+    let has_styles = !sheets.styles.is_empty();
     // Icons have little text, and often copy a few elements.
     let is_icon = doc.input_text().len() <= LITTLE && !has_entities;
-    let (mut counted, mut found) = (None, None);
-    if is_icon
-        && sheets.uses
-        && (!sheets.styles.is_empty() || *found.insert(has_inherit(doc, sheets)))
-    {
-        let mut copies = Copies::new(doc, sheets, &named);
-        counted = Some((copies.of(doc.root(), 0), copies.nested));
+    let (mut counted, found) = (None, Cell::new(None));
+    // Whether a value may be taken from the elements around.
+    let has_inherit = || {
+        let has = found.get().unwrap_or_else(|| has_inherit(doc, sheets));
+        found.set(Some(has));
+        has
+    };
+    if is_icon && !sheets.uses.is_empty() && (has_styles || has_inherit()) {
+        let mut copies = Copies::new(sheets, &mut named);
+        counted = Some((copies.all(&sheets.uses), copies.nested));
+    }
+    if !has_styles && !has_inherit() {
+        return Ok(true);
     }
     let copied = match counted {
         Some((all, nested)) => all.map(|all| (all, nested)),
-        None => (!sheets.uses).then_some((0, 0)),
+        None => sheets.uses.is_empty().then_some((0, 0)),
     };
-    let mut is_tiny_icon = |rules: &mut Rules<'_>| {
+    // Whether any rules of so little take no more, without a look at what each
+    // element has.
+    let glance = OnceCell::new();
+    let glance = || glance.get_or_init(|| Glance::of(doc));
+    let are_tiny = |rules: &Rules<'_>| {
+        rules.are_tiny_in(doc, sheets, &Glance::most(doc, sheets), has_inherit)
+            || rules.are_tiny_in(doc, sheets, glance(), has_inherit)
+    };
+    let is_tiny_icon = |rules: &mut Rules<'_>| {
         copied.filter(|_| is_icon).is_some_and(|copied| {
             (rules.copies, rules.nested) = copied;
-            rules.are_tiny_copied(doc, sheets, &mut found)
+            are_tiny(rules)
         })
     };
-    let mut quick = quick.unwrap_or_else(|| Rules::of_any(sheets));
-    // Reading the stylesheets takes longer than to look at few elements.
-    let bytes = sheets.texts().map(|text| text.len() as u64).sum::<u64>();
-    let is_few = is_plain && bytes > 0 && sheets.elements <= FEW.max(bytes / ELEMENT);
-    if is_tiny_icon(&mut quick) || is_few && quick.fit(doc, sheets, true) {
+    // Most have so little that it takes no look at what the rules say.
+    if is_icon && has_styles {
+        let mut any = Rules::of_any(sheets);
+        if is_tiny_icon(&mut any) || any.limit_parts(sheets) && is_tiny_icon(&mut any) {
+            return Ok(true);
+        }
+    }
+    // What was read already tells more.
+    let quick = match css {
+        Some(_) => None,
+        None => Rules::of_simple(sheets),
+    };
+    let is_tiny = |rules: &Rules<'_>| rules.are_tiny(doc, sheets);
+    if is_plain && has_styles && quick.as_ref().is_some_and(is_tiny) {
         return Ok(true);
     }
     let texts: Vec<_> = sheets.texts().collect();
-    let mut css = Css::new("");
-    css.sets = Some(Vec::with_capacity(32));
-    let mut sorted = 0u64;
-    for text in &texts {
-        css = css.then(text);
-        css.stylesheet();
-        sorted = sorted.saturating_add(SORT * css.selectors + css.parts);
-    }
-    if sorted > MAX_TIME {
-        return Err(Error::TooManyNodes);
-    }
-    let mut rules = Rules::of(&css);
-    rules.is_plain = is_plain;
-    if is_plain && rules.are_tiny(doc, sheets) || is_tiny_icon(&mut Rules::of(&css)) {
-        return Ok(true);
-    }
-    let inherits = texts.iter().any(|text| text.contains(INHERIT));
-    let mut any_inherits = || inherits || *found.get_or_insert_with(|| has_inherit(doc, sheets));
-    if texts.is_empty() && !any_inherits() {
-        return Ok(true);
-    }
-    if sheets.uses {
-        // Many plots have hundreds of uses and one small rule, which is enough
-        // to tell for the most copies there may be.
-        let may_fit = rules.all.held().saturating_mul(rules.copies) <= MAX_HELD;
-        if may_fit && counted.is_none() && !any_inherits() && rules.fit(doc, sheets, inherits) {
+    let mut inherits = None;
+    let mut inherits =
+        || *inherits.get_or_insert_with(|| texts.iter().any(|it| it.contains(INHERIT)));
+    let look = OnceCell::new();
+    // Whether the rules stay within the limits without the names they are for.
+    // `do_look` is for what each element has, which takes longer than a glance.
+    let mut fit = |rules: &mut Rules<'_>, do_look: bool| {
+        if !sheets.uses.is_empty() {
+            let (all, nested) = *counted.get_or_insert_with(|| {
+                let mut copies = Copies::new(sheets, &mut named);
+                (copies.all(&sheets.uses), copies.nested)
+            });
+            match all {
+                Some(all) => (rules.copies, rules.nested) = (all, nested),
+                None if has_inherit() => return Some(false),
+                None => {}
+            }
+        } else {
+            rules.copies = 0;
+        }
+        // No need to look at the elements for what they cannot hold. This comes
+        // after the copies, which are kept for the names.
+        if rules.all.held().saturating_mul(sheets.elements) > MAX_HELD {
+            return None;
+        }
+        if rules.names.is_empty() && !has_entities && are_tiny(rules) {
+            return Some(true);
+        }
+        if !do_look {
+            return None;
+        }
+        let look = look.get_or_init(|| Look::of(doc));
+        rules.fit(look, sheets, inherits()).then_some(true)
+    };
+    if css.is_none() {
+        let is_simple = quick.is_some();
+        let mut quick = quick.unwrap_or_else(|| Rules::of_any(sheets));
+        quick.is_plain = is_plain;
+        // Reading the stylesheets takes longer than to look at few elements.
+        // For more it is left out only where it would not spare the look.
+        let bytes = texts.iter().map(|text| text.len() as u64).sum::<u64>();
+        let is_few = is_plain && bytes > 0 && sheets.elements <= FEW.max(bytes / ELEMENT);
+        let is_close = is_simple && !(is_plain && quick.is_flat());
+        if is_tiny_icon(&mut quick) {
             return Ok(true);
         }
-        let (all, nested) = counted.unwrap_or_else(|| {
-            let mut copies = Copies::new(doc, sheets, named);
-            (copies.of(doc.root(), 0), copies.nested)
-        });
-        match all {
-            Some(all) => (rules.copies, rules.nested) = (all, nested),
-            None if any_inherits() => return Ok(false),
-            None => {}
+        if (is_few || is_close)
+            && let Some(is_small) = fit(&mut quick, is_few)
+        {
+            return Ok(is_small);
         }
     }
-    // Not where so many rules are more likely to be for names.
-    let held = (rules.all.properties.saturating_mul(PROPERTY)).saturating_mul(sheets.elements);
-    if held <= MAX_HELD && rules.fit(doc, sheets, inherits) {
+    let read;
+    let (css, sets) = match css {
+        Some(read) => (&read.css, read.sets()),
+        None => {
+            let mut css = Css::new("");
+            css.sets = Some(Vec::with_capacity(32));
+            for text in &texts {
+                css = css.then(text);
+                css.stylesheet();
+            }
+            let sets = css.sets.take().unwrap_or_default();
+            read = css;
+            (&read, sets)
+        }
+    };
+    if css.sorting > MAX_TIME {
+        return Err(Error::TooManyNodes);
+    }
+    let mut rules = Rules::of(css, &sets);
+    if is_plain && rules.are_tiny(doc, sheets) || is_tiny_icon(&mut rules) {
         return Ok(true);
+    }
+    rules.is_plain = is_plain;
+    if let Some(is_small) = fit(&mut rules, true) {
+        return Ok(is_small);
     }
     // Most are for a class, an id or a name.
     rules.all = Set::default();
     rules.names = HashMap::default();
-    for (name, set) in css.sets.unwrap_or_default() {
+    for (name, set) in sets {
         match name.filter(|(attribute, _)| rules.asks(attribute)) {
             Some(name) => rules.names.entry(name).or_default().add(set),
             None => rules.all.add(set),
         }
     }
     if rules.names.is_empty() {
-        return Ok(held > MAX_HELD && rules.fit(doc, sheets, inherits));
+        return Ok(false);
     }
-    // A look that does not tell the names apart is quicker, and enough where
-    // each has little. It tells nothing about only one.
+    // That may be enough where each has little, and tells nothing about only
+    // one.
     let mut any = Set::default();
     for set in rules.names.values() {
-        any.parts = any.parts.max(set.parts);
-        any.properties = any.properties.max(set.properties);
-        any.bytes = any.bytes.max(set.bytes);
+        any = any.most(*set);
     }
-    let held = (rules.all.held().saturating_add(any.held())).saturating_mul(sheets.elements);
-    if held <= MAX_HELD && rules.names.len() > 1 {
-        rules.any_name = Some(any);
-        if rules.fit(doc, sheets, inherits) {
-            return Ok(true);
+    // An id may be several names for a selector that looks for a word.
+    if rules.names.len() > 1 && !rules.words {
+        rules.any_name = any;
+        if let Some(is_small) = fit(&mut rules, true) {
+            return Ok(is_small);
         }
-        rules.any_name = None;
     }
-    Ok(rules.fit(doc, sheets, inherits))
+    // Some may be for any element.
+    if rules.all.held().saturating_mul(sheets.elements) > MAX_HELD {
+        return Ok(false);
+    }
+    let look = look.get_or_init(|| Look::of(doc));
+    Ok(rules.fit_names(doc, look, sheets, inherits()))
+}
+
+/// The most that an element of a document may have, which is quicker to tell
+/// than what each has. Only for one that declares no entities.
+struct Glance {
+    /// The bytes of the longest tag.
+    longest: u64,
+    /// The nodes between two elements.
+    between: u64,
+    /// How deep the deepest is.
+    deepest: u32,
+}
+
+impl Glance {
+    /// What is so for any document of that length.
+    fn most(doc: &Document<'_>, sheets: &Sheets<'_, '_>) -> Self {
+        let longest = doc.input_text().len() as u64;
+        Self {
+            longest,
+            // Each takes three bytes, but for one.
+            between: longest / 3 + 1,
+            deepest: sheets.elements as u32,
+        }
+    }
+
+    fn of(doc: &Document<'_>) -> Self {
+        let (mut longest, mut between, mut deepest) = (0, 0, 1);
+        // Where the last element starts, and the other nodes after it.
+        let (mut last, mut others) = (None, 0);
+        for (node, level) in levels(doc) {
+            let start = node.range().start;
+            if let Some(last) = last.take() {
+                longest = longest.max(start - last);
+            }
+            if node.is_element() {
+                last = Some(start);
+                between = between.max(std::mem::take(&mut others));
+                deepest = deepest.max(level);
+            } else {
+                others += 1;
+            }
+        }
+        if let Some(last) = last {
+            longest = longest.max(doc.input_text().len() - last);
+        }
+        Self {
+            longest: longest as u64,
+            between,
+            deepest,
+        }
+    }
+}
+
+/// What the elements of a document have, as far as it matters for the time
+/// that matching takes.
+struct Look<'a, 'input> {
+    doc: &'a Document<'input>,
+    elements: u64,
+    /// The most attributes of one, and the most bytes of these.
+    attributes: u64,
+    bytes: u64,
+    /// The most time to compare its name, its classes and its id.
+    lists: u64,
+    /// The classes and ids of all, and the most of one.
+    words: u64,
+    most_words: u64,
+    /// The most nodes between two.
+    between: u64,
+    /// The values taken from the elements around, and the most for one.
+    inherited: u64,
+    most_inherited: u64,
+    /// How deep the deepest is, once that matters.
+    deepest: OnceCell<u32>,
+}
+
+impl<'a, 'input> Look<'a, 'input> {
+    fn of(doc: &'a Document<'input>) -> Self {
+        let (mut elements, mut attributes, mut bytes) = (0, 0, 0);
+        let (mut lists, mut words, mut most_words) = (0, 0, 0);
+        let (mut between, mut others) = (0, 0);
+        let (mut inherited, mut most_inherited) = (0, 0);
+        for node in doc.descendants() {
+            if !node.is_element() {
+                others += 1;
+                continue;
+            }
+            elements += 1;
+            // Those between two elements come right before the second.
+            between = between.max(std::mem::take(&mut others));
+            let (mut own, mut length, mut own_words, mut own_inherited) = (0, 0, 0, 0);
+            let mut list = node.tag_name().name().len();
+            for attribute in node.attributes() {
+                let (name, value) = (attribute.name(), attribute.value());
+                own += 1;
+                length += name.len() + value.len();
+                if name == "class" {
+                    let spaces = value.bytes().filter(|byte| *byte == b' ').count();
+                    list += value.len() + 8 * NAME as usize * (spaces + 1);
+                    own_words += spaces + 1;
+                } else if name == "id" {
+                    list += value.len() + 8 * NAME as usize;
+                    own_words += 1;
+                }
+                if is_inherit(name, value) {
+                    // As many as `check` counts, or more for a `style`.
+                    own_inherited += 1 + usize::from(name == "style") * value.len() / 3;
+                }
+            }
+            attributes = attributes.max(own);
+            bytes = bytes.max(length);
+            lists = lists.max(list);
+            words += own_words;
+            most_words = most_words.max(own_words);
+            inherited += own_inherited;
+            most_inherited = most_inherited.max(own_inherited);
+        }
+        Self {
+            doc,
+            elements,
+            attributes,
+            bytes: bytes as u64,
+            lists: lists as u64 / 8,
+            words: words as u64,
+            most_words: most_words as u64,
+            between,
+            inherited: inherited as u64,
+            most_inherited: most_inherited as u64,
+            deepest: OnceCell::new(),
+        }
+    }
+
+    fn deepest(&self) -> u32 {
+        *(self.deepest).get_or_init(|| levels(self.doc).map(|(_, level)| level).max().unwrap_or(1))
+    }
 }
 
 /// What the rules of the stylesheets take, or more.
@@ -550,6 +802,8 @@ struct Rules<'a> {
     /// The most descendant combinators of a selector.
     ancestors: u32,
     attributes: bool,
+    /// Whether one looks for a word in an attribute.
+    words: bool,
     before: bool,
     /// The rules for any element.
     all: Set,
@@ -558,7 +812,7 @@ struct Rules<'a> {
     /// The attributes of these, beside `class` and `id`.
     asked: Vec<&'a str>,
     /// The most that one name takes, for a look that does not tell them apart.
-    any_name: Option<Set>,
+    any_name: Set,
     /// The most elements that `<use>` adds, and how often one may be in a copy
     /// for another.
     copies: u64,
@@ -568,9 +822,9 @@ struct Rules<'a> {
 }
 
 impl<'a> Rules<'a> {
-    fn of(css: &Css<'a>) -> Self {
+    fn of(css: &Css<'_>, sets: &[(Option<Name<'a>>, Set)]) -> Self {
         let mut all = Set::default();
-        for (_, set) in css.sets.iter().flatten() {
+        for (_, set) in sets {
             all.add(*set);
         }
         Self {
@@ -578,11 +832,12 @@ impl<'a> Rules<'a> {
             first: css.first,
             ancestors: css.ancestors,
             attributes: css.attributes,
+            words: css.words,
             before: css.before,
             all,
             names: HashMap::with_hasher(Random::NONE),
             asked: Vec::new(),
-            any_name: None,
+            any_name: Set::default(),
             copies: u64::from(MAX_VISITS),
             nested: 0,
             is_plain: true,
@@ -694,16 +949,37 @@ impl<'a> Rules<'a> {
             declarations += limits::colons(&text);
         }
         let mut rules = Self::of_bytes(bytes, selectors, longest);
-        // Of all properties `font` sets the most.
-        let set = declarations.saturating_mul(properties("font") * longest);
-        rules.all.properties = rules.all.properties.min(set);
+        rules.set_at_most(declarations, longest);
         // Beside a name each selector may have spaces around it.
         rules.all.parts = 3 * selectors + parts;
         // A `>` is no part for the element itself. `are_tiny` has to see that,
         // as the element around is read again for each one in it.
         rules.first = rules.all.parts - u64::from(children);
-        (rules.ancestors, rules.attributes, rules.before) = (ancestors, attributes, before);
+        (rules.ancestors, rules.before) = (ancestors, before);
+        (rules.attributes, rules.words) = (attributes, attributes);
         Some(rules)
+    }
+
+    /// Limits the parts of the selectors to what their punctuation tells.
+    fn limit_parts(&mut self, sheets: &Sheets<'_, '_>) -> bool {
+        let is_part = |byte| {
+            matches!(byte, b'*' | b'#' | b'.' | b'[' | b':' | b'>' | b'+' | b'/')
+                || matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')
+        };
+        // A name comes after one of these, or first.
+        let parts = sheets.texts().map(|text| limits::count(&text, is_part));
+        let parts = 2 * parts.sum::<u64>() + self.selectors;
+        self.first = self.first.min(parts);
+        self.all.parts = self.all.parts.min(parts);
+        true
+    }
+
+    /// Limits the properties to those of so many declarations, for so many
+    /// selectors each.
+    fn set_at_most(&mut self, declarations: u64, list: u64) {
+        // Of all properties `font` sets the most.
+        let set = declarations.saturating_mul(properties("font") * list);
+        self.all.properties = self.all.properties.min(set);
     }
 
     /// The most that rules in so many bytes may take, with so many selectors
@@ -717,6 +993,7 @@ impl<'a> Rules<'a> {
             first: bytes,
             ancestors: 0,
             attributes: false,
+            words: false,
             before: false,
             all: Set {
                 parts: bytes,
@@ -725,7 +1002,7 @@ impl<'a> Rules<'a> {
             },
             names: HashMap::with_hasher(Random::NONE),
             asked: Vec::new(),
-            any_name: None,
+            any_name: Set::default(),
             copies: u64::from(MAX_VISITS),
             nested: 0,
             is_plain: true,
@@ -734,19 +1011,22 @@ impl<'a> Rules<'a> {
 
     /// The most that rules in so many bytes may take.
     fn of_any(sheets: &Sheets<'_, '_>) -> Self {
-        let (mut bytes, mut list, mut attributes) = (0, 1, false);
+        let (mut bytes, mut selectors, mut declarations) = (0, 0, 0);
         for text in sheets.texts() {
             bytes += text.len() as u64;
-            list += text.bytes().filter(|byte| *byte == b',').count() as u64;
-            attributes |= text.contains('[');
+            // Each but the last ends with one of these.
+            selectors += limits::count(&text, |byte| matches!(byte, b',' | b'{')) + 1;
+            declarations += limits::colons(&text);
         }
-        Self {
+        let mut rules = Self {
             ancestors: u32::MAX,
-            attributes,
+            attributes: true,
+            words: true,
             before: true,
-            // The last may have none.
-            ..Self::of_bytes(bytes, bytes + 1, list)
-        }
+            ..Self::of_bytes(bytes, selectors, selectors)
+        };
+        rules.set_at_most(declarations, selectors);
+        rules
     }
 
     /// Whether [`Self::fit`] is to look for the names of an attribute; not for
@@ -762,151 +1042,146 @@ impl<'a> Rules<'a> {
         few
     }
 
+    /// Whether they stay within the limits even if all matched every element,
+    /// and [`Self::any_name`] once more for each name that it has. `do_inherit`
+    /// tells that they may take values from the elements around.
+    fn fit(&self, look: &Look<'_, '_>, sheets: &Sheets<'_, '_>, do_inherit: bool) -> bool {
+        // Beside its classes and ids.
+        let others = self.asked.len() as u64;
+        let mut set = Set::default();
+        set.add_times(self.all, look.elements);
+        set.add_times(self.any_name, look.words + others * look.elements);
+        let mut most = self.all;
+        most.add_times(self.any_name, look.most_words + others);
+        let held = (most.held().saturating_mul(look.elements)).min(
+            (self.all.held().saturating_mul(look.elements)).saturating_add(
+                self.any_name
+                    .held()
+                    .saturating_mul(look.words + others * look.elements),
+            ),
+        );
+        self.stay_within(look, sheets, do_inherit, (set, most, held))
+    }
+
     /// Whether they stay within the limits even if all matched every element
-    /// that has the name they are for. `do_inherit` tells that they may take
-    /// values from the elements around.
-    fn fit(&self, doc: &Document<'_>, sheets: &Sheets<'_, '_>, do_inherit: bool) -> bool {
-        // No need to look at the elements for what they cannot hold.
-        let copies = if sheets.uses { self.copies } else { 0 };
-        let all = sheets.elements.saturating_add(copies);
-        if self.all.held().saturating_mul(all) > MAX_HELD {
-            return false;
-        }
-        let mut inherits = do_inherit;
-        let (mut elements, mut attributes, mut longest, mut between) = (0u64, 0, 0, 0);
-        let (mut set, mut most, mut held) = (Set::default(), Set::default(), 0u64);
-        let (mut deepest, mut others) = (1, 0);
-        let (mut named, mut names) = (0u64, 0u64);
-        let (mut inherited, mut most_own) = (0u64, 0u64);
-        // Where there are many elements, a look at a few may tell enough.
-        let is_large = self.names.is_empty() && sheets.elements > 1_000;
-        let is_too_much = |deepest| {
-            let parts = self
-                .all
-                .parts
-                .saturating_mul(tries(deepest - 1, self.ancestors));
-            let time = parts.saturating_mul((STEP + NAME) * sheets.elements);
-            time > MAX_TIME
-        };
-        let by_name = !self.names.is_empty() && self.any_name.is_none();
-        let of = |name: Name<'_>| self.names.get(&name).copied().unwrap_or_default();
+    /// that has the name they are for.
+    fn fit_names(
+        &self,
+        doc: &Document<'_>,
+        look: &Look<'_, '_>,
+        sheets: &Sheets<'_, '_>,
+        do_inherit: bool,
+    ) -> bool {
+        /// The elements that tell what the rest is like.
+        const SOME: usize = 512;
+
         let has_tags = self.asked.contains(&"");
-        let has_levels = self.ancestors > 0 || inherits;
-        let mut look = |node: Node<'_, '_>, level: u32| {
-            if level > deepest {
-                deepest = level;
-                if is_large && is_too_much(deepest) {
+        let (mut set, mut most, mut held) = (Set::default(), Set::default(), 0u64);
+        for (at, node) in doc.descendants().filter(Node::is_element).enumerate() {
+            // Where the rest is as the first ones were and that is far too
+            // much, there is no need to go on: it is counted then.
+            if at == SOME && look.elements > 4 * SOME as u64 {
+                let times = look.elements / SOME as u64 / 2;
+                let mut all = Set::default();
+                all.add_times(set, times);
+                let taken = (all, most, held.saturating_mul(times));
+                if !self.stay_within(look, sheets, do_inherit, taken) {
                     return false;
                 }
             }
-            if !node.is_element() {
-                others += 1;
-                return true;
-            }
-            // Those between two elements come right before the second.
-            between = between.max(std::mem::take(&mut others));
-            elements += 1;
-            attributes = attributes.max(node.attributes().len() as u64);
-            let mut value = node.tag_name().name().len() as u64 / 8;
             let mut own = self.all;
-            let mut own_names = u64::from(has_tags);
-            if by_name && has_tags {
-                own.add(of(("", node.tag_name().name())));
+            let mut add = |name: Name<'_>| {
+                if let Some(set) = self.names.get(&name) {
+                    own.add(*set);
+                }
+            };
+            if has_tags {
+                add(("", node.tag_name().name()));
             }
             for attribute in node.attributes() {
-                let text = attribute.value();
-                let name = attribute.name();
-                // Selectors may ask for others too.
-                let is_list = name == "id" || name == "class";
-                if self.attributes || is_list {
-                    let words = text.bytes().filter(|byte| *byte == b' ').count() + 1;
-                    value += (name.len() / 16 + text.len() / 8) as u64 + NAME * words as u64;
-                    if is_list {
-                        own_names += words as u64;
-                    }
-                }
-                inherits = inherits || is_inherit(name, text);
-                if inherits && !self.is_plain && is_inherit(name, text) {
-                    // As many as `check` counts, or more for a `style`.
-                    let more = u64::from(name == "style") * text.len() as u64 / 3;
-                    inherited += 1 + more;
-                }
-                if is_list {
-                    for value in text.split(' ').filter(|value| by_name && !value.is_empty()) {
-                        own.add(of((name, value)));
+                let (name, value) = (attribute.name(), attribute.value());
+                if matches!(name, "id" | "class") {
+                    for value in value.split(' ').filter(|value| !value.is_empty()) {
+                        add((name, value));
                     }
                 } else if self.asked.contains(&name) {
-                    own_names += 1;
-                    if by_name {
-                        own.add(of((name, text)));
-                    }
+                    add((name, value));
                 }
             }
-            longest = longest.max(value);
-            named += own_names;
-            names = names.max(own_names);
-            most_own = most_own.max(std::mem::take(&mut inherited));
-            if by_name {
-                set.add(own);
-                held = held.saturating_add(own.held());
-                most.parts = own.parts.max(most.parts);
-                most.properties = own.properties.max(most.properties);
-                most.bytes = own.bytes.max(most.bytes);
-            }
-            true
-        };
-        let looked = if has_levels {
-            levels(doc).all(|(node, level)| look(node, level))
-        } else {
-            doc.descendants().all(|node| look(node, 1))
-        };
-        if !looked {
-            return false;
+            set.add(own);
+            most = most.most(own);
+            held = held.saturating_add(own.held());
         }
-        if !by_name {
-            let any = self.any_name.unwrap_or_default();
-            set.add_times(self.all, elements);
-            set.add_times(any, named);
-            held = (self.all.held().saturating_mul(elements))
-                .saturating_add(any.held().saturating_mul(named));
-            most = self.all;
-            most.add_times(any, names);
-        }
-        if inherits && !has_levels {
-            deepest = levels(doc).map(|(_, level)| level).max().unwrap_or(1);
-        }
-        if sheets.uses {
+        self.stay_within(look, sheets, do_inherit, (set, most, held))
+    }
+
+    /// Whether they stay within the limits if those that match take so much:
+    /// for all elements, for the one with the most, and the memory for all.
+    fn stay_within(
+        &self,
+        look: &Look<'_, '_>,
+        sheets: &Sheets<'_, '_>,
+        do_inherit: bool,
+        (mut set, most, mut held): (Set, Set, u64),
+    ) -> bool {
+        let mut elements = look.elements;
+        if !sheets.uses.is_empty() {
             // Any of them may be what is copied.
             elements = elements.saturating_add(self.copies);
             set.add_times(most, self.copies);
             held = held.saturating_add(most.held().saturating_mul(self.copies));
         }
         // An element without the name takes no more than the part for itself.
-        let mut part = NAME + attributes + longest;
+        let attributes = look.attributes;
+        let mut part = NAME + attributes;
+        part += match self.attributes {
+            // The parts of a value may have one byte each, or none.
+            true => {
+                let words = u64::from(self.words) * NAME * look.bytes;
+                NAME * (attributes + 1) + look.bytes / 8 + look.lists + words
+            }
+            false => look.lists,
+        };
         if self.before {
-            part += BEFORE + STEP * (between + 1);
+            part += BEFORE + STEP * (look.between + 1);
         }
         let first = rule_time(self.selectors) * self.selectors + self.first.saturating_mul(part);
-        let parts = set.parts.saturating_mul(tries(deepest - 1, self.ancestors));
-        let time = elements
+        let parts = (set.parts).saturating_mul(match self.ancestors {
+            0 => 1,
+            ancestors => tries(look.deepest() - 1, ancestors),
+        });
+        let mut time = elements
             .saturating_mul(first)
             .saturating_add(parts.saturating_mul(STEP + part))
             .saturating_add(set.properties.saturating_mul(APPLY + attributes))
-            .saturating_add(set.bytes)
-            .saturating_add(if inherits {
-                let levels = u64::from(deepest) * u64::from(self.nested + 1);
-                let inherited = if self.is_plain {
-                    most_inherited(doc, set.bytes)
-                } else {
-                    // The text of the document does not tell.
-                    let rules = u64::from(do_inherit) * set.properties.saturating_add(set.bytes);
-                    elements.saturating_mul(most_own).saturating_add(rules)
-                };
-                inherited.saturating_mul(levels * (PROPERTIES + part))
+            .saturating_add(set.bytes);
+        if time > MAX_TIME || held > MAX_HELD {
+            return false;
+        }
+        if do_inherit || look.inherited > 0 {
+            let (own, rules) = if self.is_plain {
+                (look.inherited, most_in_rules(set.bytes))
             } else {
-                0
-            });
-        time <= MAX_TIME && held <= MAX_HELD
+                let rules = set.properties.saturating_add(set.bytes);
+                (elements.saturating_mul(look.most_inherited), rules)
+            };
+            let inherited = (own.saturating_add(u64::from(do_inherit) * rules))
+                .saturating_mul(u64::from(self.nested + 1) * (PROPERTIES + part));
+            // They are no deeper than there are elements, which often tells.
+            let mut taken = inherited.saturating_mul(look.elements);
+            if time.saturating_add(taken) > MAX_TIME {
+                taken = inherited.saturating_mul(look.deepest().into());
+            }
+            time = time.saturating_add(taken);
+        }
+        time <= MAX_TIME
+    }
+
+    /// Whether each selector asks no more than a class, an id or a name of the
+    /// element itself. What is in many elements is tried for each of them.
+    fn is_flat(&self) -> bool {
+        let looks_around = self.before || self.ancestors > 0 || self.all.parts != self.first;
+        !self.attributes && !looks_around
     }
 
     /// Whether they stay within the limits even if all matched every element,
@@ -914,8 +1189,7 @@ impl<'a> Rules<'a> {
     /// of the document, if nothing is copied. Most are so small.
     fn are_tiny(&self, doc: &Document<'_>, sheets: &Sheets<'_, '_>) -> bool {
         let set = &self.all;
-        // What is in many elements is tried for each of them.
-        if self.attributes || self.before || self.ancestors > 0 || set.parts != self.first {
+        if !self.is_flat() {
             return false;
         }
         // The sum of `part` in `fit`.
@@ -946,52 +1220,71 @@ impl Rules<'_> {
     }
 
     /// Whether they stay within the limits even if all matched every element
-    /// and copy, and each of these held the whole text of the document, and all
-    /// elements. Only for a document that declares no entities.
-    fn are_tiny_copied(
+    /// and copy, and each of these had the most that one may. Only for a
+    /// document that declares no entities.
+    fn are_tiny_in(
         &self,
         doc: &Document<'_>,
         sheets: &Sheets<'_, '_>,
-        found: &mut Option<bool>,
+        glance: &Glance,
+        has_inherit: impl FnOnce() -> bool,
     ) -> bool {
         let set = &self.all;
         let text = doc.input_text().len() as u64;
         let elements = sheets.elements.saturating_add(self.copies);
-        // The most that `part` and `attributes` in `fit` may be. Nodes between
-        // two elements take three bytes each, but for one.
-        let mut part = NAME + (NAME + 1) * text;
-        if self.before {
-            part += BEFORE + STEP * (text / 3 + 1);
-        }
-        // How deep they are matters much for a selector of three.
-        let ancestors = if self.ancestors > 1 {
-            levels(doc).map(|(_, level)| level).max().unwrap_or(1) - 1
-        } else {
-            sheets.elements as u32
+        // The most that `part` in `fit` may be.
+        let part = |length: u64| {
+            let before = BEFORE + STEP * (glance.between + 1);
+            2 * NAME + (NAME + 1) * length + u64::from(self.before) * before
         };
+        let ancestors = glance.deepest.saturating_sub(1);
         let parts = (set.parts).saturating_mul(tries(ancestors, self.ancestors));
+        // What is in several elements is counted for each of them, but if no
+        // selector looks around, all but the copies hold the text once.
+        let mut all_parts = part(glance.longest).saturating_mul(elements);
+        if self.ancestors == 0 && !self.before && set.parts == self.first {
+            let copies = part(glance.longest).saturating_mul(self.copies);
+            let once = part(text) + 2 * NAME * sheets.elements;
+            all_parts = all_parts.min(once.saturating_add(copies));
+        }
+        // Each has four bytes at least.
+        let copied = (glance.longest / 4).saturating_mul(self.copies);
+        let attributes = (text / 4).saturating_add(copied);
         let time = (rule_time(self.selectors) * self.selectors)
-            .saturating_add(self.first.saturating_mul(part))
-            .saturating_add(parts.saturating_mul(STEP + part))
-            .saturating_add(set.properties.saturating_mul(APPLY + text))
+            .saturating_add(parts.saturating_mul(STEP))
+            .saturating_add(set.properties.saturating_mul(APPLY))
             .saturating_add(set.bytes)
-            .saturating_mul(elements);
+            .saturating_mul(elements)
+            .saturating_add((self.first.saturating_add(parts)).saturating_mul(all_parts))
+            .saturating_add(set.properties.saturating_mul(attributes));
         if time > MAX_TIME || set.held().saturating_mul(elements) > MAX_HELD {
             return false;
         }
-        // An attribute that takes a value has more than three bytes. From a copy
-        // the look goes on around the `<use>`.
-        let inherited = (text / 3 + set.properties)
-            .saturating_add(set.bytes)
-            .saturating_mul(elements)
-            .saturating_mul(u64::from(self.nested + 1))
-            .saturating_mul(self.most_around(doc, sheets));
-        time.saturating_add(inherited) <= MAX_TIME
-            || !*found.get_or_insert_with(|| has_inherit(doc, sheets))
+        // Looking for one value goes through what all around have; from a copy
+        // on around the `<use>`.
+        let one = self.all.properties.min(PROPERTIES) + NAME + 2 * glance.longest;
+        let around = (one.saturating_mul(glance.deepest.into()))
+            .min(self.most_around(doc, sheets))
+            .saturating_mul(u64::from(self.nested + 1));
+        let fit = |values: u64| time.saturating_add(values.saturating_mul(around)) <= MAX_TIME;
+        // An attribute that takes a value has more than three bytes.
+        let own = (text / 3).saturating_add((glance.longest / 3).saturating_mul(self.copies));
+        let rules = (set.properties.saturating_add(set.bytes)).saturating_mul(elements);
+        let do_rules = || sheets.texts().any(|text| text.contains(INHERIT));
+        fit(own.saturating_add(rules)) || fit(own) && !do_rules() || !has_inherit()
     }
 }
 
 impl Set {
+    /// The most of each.
+    fn most(self, other: Self) -> Self {
+        Self {
+            parts: self.parts.max(other.parts),
+            properties: self.properties.max(other.properties),
+            bytes: self.bytes.max(other.bytes),
+        }
+    }
+
     /// The memory it takes in one element, which has each property once.
     fn held(&self) -> u64 {
         (self.properties.min(PROPERTIES) * PROPERTY).saturating_add(self.bytes)
@@ -1020,8 +1313,13 @@ fn tries(ancestors: u32, combinators: u32) -> u64 {
 /// The most values that elements take from those around them, if nothing is
 /// copied and rules of `bytes`, three times as in [`Set`], apply.
 fn most_inherited(doc: &Document<'_>, bytes: u64) -> u64 {
+    doc.input_text().len() as u64 / 3 + most_in_rules(bytes)
+}
+
+/// Those of them for what the rules set.
+fn most_in_rules(bytes: u64) -> u64 {
     // `check` counts two more for the six bytes of `marker`.
-    (doc.input_text().len() as u64 + bytes / 3) / 3
+    bytes / 9 + 1
 }
 
 /// The bytes of a name in a selector.
@@ -1037,7 +1335,7 @@ static PLAIN: [bool; 256] = {
 };
 
 /// Counts the elements that `<use>` adds to a document.
-struct Copies<'a, F> {
+struct Copies<F> {
     named: F,
     /// What was counted for a node, and how deep the uses in it nest.
     counted: HashMap<NodeId, (u64, u32)>,
@@ -1046,26 +1344,43 @@ struct Copies<'a, F> {
     left: u64,
     /// The most uses that are in a copy for another.
     nested: u32,
-    root: Node<'a, 'a>,
 }
 
-impl<'a, F: Fn(&str) -> Option<Node<'a, 'a>>> Copies<'a, F> {
+impl<'a, F: FnMut(&str) -> Option<Node<'a, 'a>>> Copies<F> {
     /// The uses that are followed into one another. usvg goes deeper, but few
     /// documents do, and those that lead back have no end.
     const MAX_NESTED: u32 = 8;
 
-    fn new(doc: &'a Document<'_>, sheets: &Sheets<'_, '_>, named: F) -> Self {
+    fn new(sheets: &Sheets<'_, '_>, named: F) -> Self {
         Self {
             named,
             counted: HashMap::new(),
             left: 4 * sheets.elements,
             nested: 0,
-            root: doc.root(),
         }
     }
 
-    /// The elements that the uses in `node` add, and `node` itself for a copy of
-    /// it; none where that is too much to tell. `inside` uses lead to it.
+    /// The elements that all `uses` of the document add; none where that is too
+    /// much to tell.
+    fn all(&mut self, uses: &[Node<'a, '_>]) -> Option<u64> {
+        let mut count = 0u64;
+        for node in uses {
+            self.left = self.left.checked_sub(1)?;
+            count = count.saturating_add(self.linked(*node, 0)?);
+        }
+        Some(count)
+    }
+
+    /// The elements that a `<use>` adds. `inside` uses lead to it.
+    fn linked(&mut self, node: Node<'a, '_>, inside: u32) -> Option<u64> {
+        match href(node, "use").and_then(&mut self.named) {
+            Some(link) => self.of(link, inside + 1),
+            None => Some(0),
+        }
+    }
+
+    /// The elements of a copy of `node`, with those that the uses in it add; none
+    /// where that is too much to tell. `inside` uses lead to it.
     fn of(&mut self, node: Node<'a, 'a>, inside: u32) -> Option<u64> {
         if !node.has_children() && node.tag_name().name() != "use" {
             self.nested = self.nested.max(inside);
@@ -1082,11 +1397,9 @@ impl<'a, F: Fn(&str) -> Option<Node<'a, 'a>>> Copies<'a, F> {
         let mut count = 0u64;
         for inner in node.descendants().filter(Node::is_element) {
             self.left = self.left.checked_sub(1)?;
-            count = count.saturating_add(u64::from(node != self.root));
-            if inner.tag_name().name() == "use"
-                && let Some(link) = href(inner).and_then(&self.named)
-            {
-                count = count.saturating_add(self.of(link, inside + 1)?);
+            count = count.saturating_add(1);
+            if inner.tag_name().name() == "use" {
+                count = count.saturating_add(self.linked(inner, inside)?);
             }
         }
         (self.counted).insert(node.id(), (count, self.nested - inside));
@@ -1099,7 +1412,8 @@ impl<'a, F: Fn(&str) -> Option<Node<'a, 'a>>> Copies<'a, F> {
 /// text.
 fn has_entities(doc: &Document<'_>) -> bool {
     // They are declared before the root.
-    doc.input_text()[..doc.root_element().range().start].contains("<!ENTITY")
+    let before = &doc.input_text()[..doc.root_element().range().start];
+    !before.is_empty() && before.contains("<!ENTITY")
 }
 
 /// Whether a value may be taken from the elements around: one that [`check`]
@@ -1235,8 +1549,8 @@ pub(super) struct Sheets<'a, 'input> {
     /// Every `<style>`, also of a kind that usvg does not read.
     pub(super) styles: Vec<Node<'a, 'input>>,
     elements: u64,
-    /// Whether some of the elements may be copied.
-    uses: bool,
+    /// Every `<use>`, which copies some of the elements.
+    uses: Vec<Node<'a, 'input>>,
 }
 
 impl<'a, 'input> Sheets<'a, 'input> {
@@ -1244,7 +1558,7 @@ impl<'a, 'input> Sheets<'a, 'input> {
     pub(super) fn add(&mut self, node: Node<'a, 'input>) {
         self.elements += 1;
         match node.tag_name().name() {
-            "use" => self.uses = true,
+            "use" => self.uses.push(node),
             "style" => self.styles.push(node),
             _ => {}
         }
@@ -1252,10 +1566,13 @@ impl<'a, 'input> Sheets<'a, 'input> {
 
     /// Those usvg reads.
     fn texts(&self) -> impl Iterator<Item = Cow<'a, str>> {
-        let read = self.styles.iter().filter(|style| {
-            let kind = style.attribute("type").unwrap_or_default();
-            kind.is_empty() || kind.eq_ignore_ascii_case("text/css")
-        });
+        let read = self.styles.iter().filter(|style| is_read(**style));
         read.map(|style| style_text(*style))
     }
+}
+
+/// Whether usvg reads a `<style>`.
+pub(super) fn is_read(style: Node<'_, '_>) -> bool {
+    let kind = style.attribute("type").unwrap_or_default();
+    kind.is_empty() || kind.eq_ignore_ascii_case("text/css")
 }

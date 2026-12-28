@@ -371,7 +371,10 @@
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
-  while parsing, before the layer estimate runs. usvg and resvg recurse into nested elements and references, and a
+  while parsing, before the layer estimate runs. The count visits an element at each place it is drawn, so what an
+  element refers to is read from its attributes at the first visits only and then kept (`svg/references.rs`), and the
+  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit.
+  usvg and resvg recurse into nested elements and references, and a
   stack overflow ends the process, so `svg/nesting.rs` first bounds how deep: over 48 levels a document is drawn on a
   thread with a stack for them (GCD workers have 512 KiB), over 32 Ki it is refused. The bound may count too much but
   must never count too little: anything that could be a reference is one. The system font database is scanned only
