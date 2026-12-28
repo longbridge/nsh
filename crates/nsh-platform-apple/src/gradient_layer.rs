@@ -19,11 +19,6 @@ const COLORS: CGFloat = 256.0;
 /// The most pixels of a line's picture: a texture's longest side.
 const MAX_PIXELS: CGFloat = 16_384.0;
 
-/// How far a line's picture goes on past either end in the color there, in
-/// lengths of the line: a box that changes its shape in an animation can be
-/// longer along the line than the picture is at that time.
-const PAST_ENDS: CGFloat = 1.0;
-
 type Stop = (Color, Percentage);
 
 /// Gives `g`, whose type and start and end points are `gradient`'s over a
@@ -41,8 +36,8 @@ pub fn set_colors(
     reach: CGFloat,
     scale: CGFloat,
 ) {
-    let side = |v: CGFloat| Points(v.max(1.0) as f32);
-    let box_size = Size::new(side(size.width), side(size.height));
+    let size = CGSize::new(size.width.max(1.0), size.height.max(1.0));
+    let box_size = Size::new(Points(size.width as f32), Points(size.height as f32));
     let stops = gradient.unrolled_stops(box_size, Percentage(reach as f32));
     // SAFETY: a getter; the layer is retained.
     let picture = unsafe { g.sublayers() }.and_then(|l| l.firstObject());
@@ -160,11 +155,6 @@ fn draw_picture(
 ) {
     let layer = picture.unwrap_or_else(|| {
         let layer = CALayer::new();
-        // Beside its contents a layer shows the pixels at their edge.
-        layer.setContentsRect(CGRect::new(
-            CGPoint::new(-PAST_ENDS, 0.0),
-            CGSize::new(1.0 + 2.0 * PAST_ENDS, 1.0),
-        ));
         g.addSublayer(&layer);
         g.setMasksToBounds(true);
         g.setLocations(None);
@@ -177,15 +167,17 @@ fn draw_picture(
     // SAFETY: a CGImage is valid layer contents.
     unsafe { layer.setContents(image.as_ref().map(|i| i.as_ref())) };
     let (CGPoint { x, y }, size) = (line.direction, line.size);
-    layer.setBounds(CGRect::new(
-        CGPoint::ZERO,
-        CGSize::new(
-            line.length * (1.0 + 2.0 * PAST_ENDS),
-            // Past the box's corners.
-            (size.width * y).abs() + (size.height * x).abs() + 2.0,
-        ),
-    ));
+    // With the box's diagonal as its sides a square covers the box at every
+    // angle, and in an animated resize at every shape between the two.
+    let side = size.width.hypot(size.height) + 2.0;
+    layer.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(side, side)));
     layer.setPosition(CGPoint::new(size.width / 2.0, size.height / 2.0));
+    // Past the ends of the line a layer goes on in the picture's last pixels.
+    let lines = side / line.length;
+    layer.setContentsRect(CGRect::new(
+        CGPoint::new((1.0 - lines) / 2.0, 0.0),
+        CGSize::new(lines, 1.0),
+    ));
     layer.setAffineTransform(CGAffineTransform {
         a: x,
         b: y,
@@ -382,6 +374,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// UIKit animates both sizes evenly from the one shape to the other, and
+    /// the line toward a corner is longer between the two than at either.
+    #[test]
+    fn a_picture_covers_its_box_halfway_to_another_shape() {
+        let stripes = Gradient {
+            kind: GradientKind::LinearCorner {
+                right: true,
+                bottom: true,
+            },
+            repeating: true,
+            ..linear(0.0, &[(RED, 0.0), (RED, 0.2), (BLUE, 0.2), (BLUE, 0.4)])
+        };
+        let side = |width, height| {
+            let g = CAGradientLayer::new();
+            set_colors(&g, &stripes, CGSize::new(width, height), 1.0, 1.0);
+            // SAFETY: a getter.
+            let picture = unsafe { g.sublayers() }.unwrap().firstObject().unwrap();
+            let size = picture.bounds().size;
+            size.width.min(size.height)
+        };
+        let halfway = (side(600.0, 40.0) + side(40.0, 600.0)) / 2.0;
+        assert!(halfway >= 320.0f64.hypot(320.0), "{halfway}");
     }
 
     /// A pixel wide, however long the line is.

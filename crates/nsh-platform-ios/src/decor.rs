@@ -1114,9 +1114,9 @@ pub(crate) fn quiet_frame(layer: &CALayer, frame: CGRect) {
 
 /// What a resize changes in the layers drawn at a view's size: their
 /// frames, the shapes they draw, a radius clamped to the size, and a
-/// gradient's ends or the turn of its line's picture (both depend on the
-/// aspect ratio).
-fn sized_keys() -> [&'static NSString; 8] {
+/// gradient's ends or the turn and the part of its line's picture (all
+/// depend on the aspect ratio).
+fn sized_keys() -> [&'static NSString; 9] {
     [
         ns_string!("bounds"),
         ns_string!("position"),
@@ -1126,6 +1126,7 @@ fn sized_keys() -> [&'static NSString; 8] {
         ns_string!("startPoint"),
         ns_string!("endPoint"),
         ns_string!("transform"),
+        ns_string!("contentsRect"),
     ]
 }
 
@@ -2047,7 +2048,7 @@ mod tests {
         let first = |l: &CALayer| unsafe { l.sublayers() }.and_then(|l| l.firstObject());
         let gradient = first(&view.layer()).expect("a gradient layer");
         let picture = first(&gradient).expect("its picture");
-        for key in ["bounds", "position", "transform"] {
+        for key in ["bounds", "position", "transform", "contentsRect"] {
             // SAFETY: a plain getter.
             let moves = unsafe { picture.animationForKey(&NSString::from_str(key)) }.is_some();
             assert!(moves, "{key}");
