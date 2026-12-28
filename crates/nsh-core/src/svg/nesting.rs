@@ -109,8 +109,15 @@ impl Nesting {
 /// an id, so equal ids have equal keys, though an id holds such characters.
 /// Ending at a `#` too keeps the time linear in a text of many.
 fn key(id: &str) -> &str {
-    let end = id.find(|c: char| matches!(c, '\'' | '"' | ')' | '#') || c.is_whitespace());
-    &id[..end.unwrap_or(id.len())]
+    let is_end = |c: char| matches!(c, '\'' | '"' | ')' | '#') || c.is_whitespace();
+    // Most are of ASCII, which takes less to look through as bytes.
+    let is_other = |&byte: &u8| !byte.is_ascii() || is_end(byte.into());
+    let end = id.as_bytes().iter().position(is_other);
+    match end {
+        Some(end) if id.as_bytes()[end].is_ascii() => &id[..end],
+        Some(_) => &id[..id.find(is_end).unwrap_or(id.len())],
+        None => id,
+    }
 }
 
 /// The keys of what `text` may refer to.
@@ -174,7 +181,7 @@ fn is_plain_gradient(node: Node<'_, '_>) -> bool {
 /// What the document's stylesheets hold.
 #[derive(Default)]
 pub(super) struct Sheets {
-    /// Their texts. A comment splits an element's text; usvg joins it.
+    /// Their texts.
     texts: Vec<String>,
     /// The levels of the longest selector, which simplecss reads and matches
     /// recursively.
@@ -185,19 +192,48 @@ impl Sheets {
     pub(super) fn of(doc: &Document<'_>) -> Self {
         let mut sheets = Self::default();
         for style in doc.descendants() {
-            if !style.is_element() || style.tag_name().name() != "style" {
+            if style.tag_name().name() != "style" {
                 continue;
             }
-            let text: String = style
-                .children()
-                .filter(Node::is_text)
-                .filter_map(|text| text.text())
-                .collect();
+            let text = style_text(style);
             sheets.levels = sheets.levels.max(selector_levels(&text));
-            sheets.texts.push(text);
+            sheets.texts.push(text.into_owned());
         }
         sheets
     }
+}
+
+/// The text of a `<style>` as usvg reads it. A comment splits it into several
+/// nodes, and what an element in it holds is left out.
+pub(super) fn style_text<'a>(style: Node<'a, '_>) -> Cow<'a, str> {
+    let mut texts = style.children().filter(Node::is_text);
+    let first = texts.next().and_then(|text| text.text());
+    let mut text = Cow::Borrowed(first.unwrap_or_default());
+    for more in texts.filter_map(|text| text.text()) {
+        text.to_mut().push_str(more);
+    }
+    text
+}
+
+/// The first place from `at` that is not in a chunk of bytes without any that
+/// `is_sought`.
+#[inline(always)]
+pub(super) fn skip<const N: usize>(
+    bytes: &[u8],
+    mut at: usize,
+    is_sought: impl Fn(u8) -> bool,
+) -> usize {
+    while let Some(chunk) = bytes.get(at..).and_then(<[u8]>::first_chunk::<N>) {
+        // All of them, not the first: that is several at a time.
+        let found = chunk
+            .iter()
+            .fold(0, |found, &byte| found | u8::from(is_sought(byte)));
+        if found != 0 {
+            break;
+        }
+        at += N;
+    }
+    at
 }
 
 /// An upper bound on the levels of the longest selector in `sheet`: a comment
@@ -207,19 +243,34 @@ fn selector_levels(sheet: &str) -> u64 {
     let (mut comments, mut gaps, mut combinators) = (0u64, 0, 0);
     let (mut longest, mut selector) = (0u64, 0);
     let bytes = sheet.as_bytes();
-    for (at, byte) in bytes.iter().enumerate() {
+    // The text of a font in a sheet has none of what is counted but a `+`.
+    let is_counted = |byte: u8| {
+        let is_letter = (byte | 0x20).wrapping_sub(b'a') < 26;
+        !(is_letter | (byte.wrapping_sub(b'/') < 11))
+    };
+    let mut at = 0;
+    while let Some(byte) = bytes.get(at) {
         match byte {
             b',' | b'{' | b'}' => selector = 0,
             b'>' | b'+' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' => {
                 combinators += 1;
                 selector += 1;
                 longest = selector.max(longest);
+                if *byte == b'+' {
+                    at = skip::<16>(bytes, at + 1, is_counted);
+                    continue;
+                }
             }
             b'*' if bytes[..at].ends_with(b"/") => comments += 1,
             b'[' => gaps += 1,
-            b'(' if bytes[..at].ends_with(b"lang") => gaps += 1,
+            b'(' => {
+                gaps += u64::from(bytes[..at].ends_with(b"lang"));
+                at = skip::<16>(bytes, at + 1, is_counted);
+                continue;
+            }
             _ => {}
         }
+        at += 1;
     }
     // A selector ends at a `,` or a `{`, but for those in a comment, in the
     // string of an attribute selector or in a `:lang()`.
@@ -261,6 +312,10 @@ struct Class {
 struct Graph<'a> {
     /// The first one is the root.
     vertices: Vec<Vertex>,
+    /// What was last in `keys` and in `copied`: many references are to one
+    /// element.
+    last_key: (&'a str, usize),
+    last_copied: (&'a str, usize),
     /// The vertex of each key that something refers to.
     keys: HashMap<&'a str, usize>,
     /// The vertex of each id a `<use>` copies the first element of. It is the
@@ -299,21 +354,30 @@ impl<'a> Graph<'a> {
     }
 
     fn key(&mut self, key: &'a str) -> Option<usize> {
+        // The vertex 0 is the root.
+        if self.last_key.0 == key && self.last_key.1 != 0 {
+            return Some(self.last_key.1);
+        }
         let next = self.vertices.len();
         let vertex = *self.keys.entry(key).or_insert(next);
         if vertex == next {
             self.add_vertex(Vertex::default())?;
         }
+        self.last_key = (key, vertex);
         Some(vertex)
     }
 
     /// The vertex of what a `<use>` copies, whose `href` is to `id`.
     fn copy(&mut self, id: &'a str) -> Option<usize> {
+        if self.last_copied.0 == id && self.last_copied.1 != 0 {
+            return Some(self.last_copied.1);
+        }
         let next = self.vertices.len();
         let vertex = *self.copied.entry(id).or_insert(next);
         if vertex == next {
             self.add_vertex(Vertex::default())?;
         }
+        self.last_copied = (id, vertex);
         Some(vertex)
     }
 
@@ -390,8 +454,12 @@ impl<'a> Graph<'a> {
             let is_container =
                 LazyCell::new(|| is_use || node.children().any(|child| child.is_element()));
             let mut refer = |graph: &mut Self, name: &str, value: &'a str| -> Option<()> {
-                inherit |= is_own(name) && value.trim().eq_ignore_ascii_case("inherit");
-                if !value.contains('#') || (name != "href" && !has_url(value)) {
+                inherit |= value.len() >= "inherit".len()
+                    && is_own(name)
+                    && value.trim().eq_ignore_ascii_case("inherit");
+                // Most with a `#` are a color. A `url` has a parenthesis in any syntax.
+                let is_url = || value.contains('(') && has_url(value);
+                if !value.contains('#') || (name != "href" && !is_url()) {
                     return Some(());
                 }
                 if is_use && name == "href" {
@@ -426,6 +494,10 @@ impl<'a> Graph<'a> {
             };
             for attribute in node.attributes() {
                 let value = attribute.value();
+                // A digit, or a list of numbers that may be long.
+                if value.len() < 2 || matches!(attribute.name(), "d" | "points") {
+                    continue;
+                }
                 if attribute.name() == "style" {
                     self.context |= is_context(value);
                     if has_url(value) || has_word(value, "inherit") {
@@ -435,8 +507,9 @@ impl<'a> Graph<'a> {
                         }
                     }
                 } else {
-                    self.context |=
-                        matches!(attribute.name(), "fill" | "stroke") && is_context(value);
+                    self.context |= !value.starts_with('#')
+                        && matches!(attribute.name(), "fill" | "stroke")
+                        && is_context(value);
                     refer(self, attribute.name(), value)?;
                 }
             }

@@ -1489,8 +1489,8 @@ fn svg_safety_references_in_a_document_are_limited() {
     let hashes = "#".repeat(many);
     let distinct: String = (0..many).map(|i| format!("#{i:x}")).collect();
     let docs = [
-        format!(r#"{OPEN}<g id="a" a="url{hashes}"/></svg>"#),
-        format!(r#"{OPEN}<g id="a" a="url{distinct}"/></svg>"#),
+        format!(r#"{OPEN}<g id="a" a="url({hashes}"/></svg>"#),
+        format!(r#"{OPEN}<g id="a" a="url({distinct}"/></svg>"#),
         format!("{OPEN}<style>a{{b:url{distinct}}}</style></svg>"),
         format!(r##"{OPEN}{}</svg>"##, r##"<use href="#a"/>"##.repeat(many)),
         format!(
@@ -2400,4 +2400,339 @@ mod as_drawing {
             .sum();
         assert!(stored > 1 << 20, "{stored}");
     }
+}
+
+#[test]
+fn svg_safety_text_counts_what_a_copy_inherits() {
+    // A copy inherits from its `<use>`, not from where it is written.
+    let mask = format!(
+        r#"<mask id="m"><text y="9">{}</text></mask>"#,
+        "a".repeat(1000)
+    );
+    let rects = r#"<rect width="5" height="5" mask="inherit"/>"#.repeat(100);
+    let target = format!(r#"<defs><g id="x" mask="inherit">{rects}</g></defs>"#);
+    let doc = |body: String| format!("{OPEN}{mask}{body}</svg>");
+    for body in [
+        format!(r##"{target}<use href="#x" mask="url(#m)"/>"##),
+        format!(r##"{target}<use href="#x" style="mask:url(#m)"/>"##),
+        format!(
+            r##"{target}<use id="u" href="#x" mask="inherit"/><g mask="url(#m)"><use href="#u" mask="inherit"/></g>"##
+        ),
+        // The first use of the same target inherits nothing.
+        format!(r##"{target}<use href="#x"/><use href="#x" mask="url(#m)"/>"##),
+        format!(
+            r##"<rect id="x" width="5" height="5" mask="inherit"/>{}"##,
+            r##"<use href="#x" mask="url(#m)"/>"##.repeat(100)
+        ),
+    ] {
+        assert_eq!(check(&doc(body)), Err(Error::TooMuchText));
+    }
+    // What the parent in the source has is not what the copy gets.
+    assert_eq!(
+        check(&doc(format!(
+            r##"<defs mask="url(#m)">{target}</defs><use href="#x"/><text>a</text>"##
+        ))),
+        Ok(true)
+    );
+}
+
+#[test]
+fn svg_safety_text_counts_every_spelling_of_an_id() {
+    let text = "a".repeat(1000);
+    for (id, reference) in [
+        ("m x", "url('#m x')"),
+        ("m)", "url('#m)')"),
+        ("m&#9;x", "url(#m&#9;x)"),
+        ("m&#160;x", "url( ' #m&#160;x ' )"),
+    ] {
+        let rects = format!(r#"<rect width="5" height="5" mask="{reference}"/>"#).repeat(100);
+        let doc = format!(r#"{OPEN}<mask id="{id}"><text y="9">{text}</text></mask>{rects}</svg>"#);
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{reference}");
+    }
+    // A filter list has its own syntax.
+    for (id, reference) in [("m'", "url(#m')"), ("m", "blur(1) url ( #m )")] {
+        let rects = format!(r#"<rect width="5" height="5" filter="{reference}"/>"#).repeat(100);
+        let doc = format!(
+            r##"{OPEN}<text id="t" y="9">{text}</text><filter id="{id}"><feImage href="#t"/></filter>{rects}</svg>"##
+        );
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{reference}");
+    }
+}
+
+#[test]
+fn svg_safety_text_counts_the_resource_usvg_finds() {
+    // An element usvg skips has no id to it, so the mask before it is used.
+    let text = "a".repeat(1000);
+    let rects = r#"<rect width="5" height="5" mask="url(#m)"/>"#.repeat(100);
+    for skipped in [
+        r#"<style id="m"/>"#,
+        r#"<foo id="m"/>"#,
+        r#"<foo><mask id="m"/></foo>"#,
+        r#"<g xmlns="other" id="m"/>"#,
+        r##"<use href="#m"><mask id="m"/></use>"##,
+        r#"<text><mask id="m"/></text>"#,
+    ] {
+        let doc =
+            format!(r#"{OPEN}<mask id="m"><text y="9">{text}</text></mask>{rects}{skipped}</svg>"#);
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{skipped}");
+    }
+}
+
+#[test]
+fn svg_safety_text_counts_the_image_a_filter_finds() {
+    // As for other references, one that usvg skips is not the image.
+    let text = "a".repeat(1000);
+    let rects = r#"<rect width="5" height="5" filter="url(#f)"/>"#.repeat(100);
+    let filter = r##"<filter id="f"><feImage href="#t"/></filter>"##;
+    for skipped in [r#"<foo id="t"/>"#, r#"<foo><g id="t"/></foo>"#] {
+        let doc = format!(
+            r#"{OPEN}<defs><text id="t" y="9">{text}</text></defs>{filter}{rects}{skipped}</svg>"#
+        );
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{skipped}");
+    }
+    let doc = format!(
+        r#"{OPEN}<defs><text id="t" y="9">{text}</text><g id="t"/></defs>{filter}{rects}</svg>"#
+    );
+    assert_eq!(check(&doc), Ok(false));
+}
+
+#[test]
+fn svg_safety_many_references_of_an_element_add_up() {
+    // Each of them leads to as much as a number holds.
+    let masks: String = (0..40)
+        .map(|n| {
+            let rect = format!(r#"<rect width="5" height="5" filter="url(#m{})"/>"#, n + 1);
+            format!(r#"<filter id="m{n}"/><g id="g{n}">{rect}{rect}</g>"#)
+        })
+        .collect();
+    let doc = format!(r#"{OPEN}{masks}</svg>"#);
+    assert_eq!(check(&doc), Ok(false));
+    let mut total = Expansion {
+        again: u64::MAX - 1,
+        ..Expansion::default()
+    };
+    total.add(total).unwrap();
+    assert_eq!(total.again, u64::MAX);
+}
+
+#[test]
+fn svg_safety_text_counts_what_stylesheets_name() {
+    let mask = format!(
+        r#"<mask id="m"><text y="9">{}</text></mask>"#,
+        "a".repeat(1000)
+    );
+    let rects = r#"<rect width="5" height="5"/>"#.repeat(100);
+    for body in [
+        format!("<style>/*c*/<!-- -->rect{{mask:url(#m)}}</style>{rects}"),
+        format!("<style>rect{{mask:<!-- -->url(#m)}}</style>{rects}"),
+        format!(r#"<style>rect{{mask:inherit}}</style><g mask="url(#m)">{rects}</g>"#),
+        format!(
+            r##"<style>g,rect{{mask:inherit}}</style><defs><g id="x">{rects}</g></defs><use href="#x" mask="url(#m)"/>"##
+        ),
+        // Shapes that only a resource holds, which itself only a rule names.
+        format!(
+            r#"<style>g{{clip-path:url(#c)}}rect{{clip-path:url(#t)}}</style><clipPath id="t" clipPathUnits="objectBoundingBox"><text y="9">{}</text></clipPath><clipPath id="c">{rects}</clipPath><g><path d="M0 0L9 9L9 0"/></g>"#,
+            "a".repeat(1000)
+        ),
+    ] {
+        let doc = format!("{OPEN}{mask}{body}</svg>");
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{}", &body[..60]);
+    }
+    // simplecss reads a parenthesis past the end of the rule, which makes the
+    // selector and the mask of another one of what is in it.
+    let doc = format!(
+        "{OPEN}{mask}<style>.k{{fill:x(}}.l{{a:b)}}rect{{mask:url(#m)}}</style>{rects}</svg>"
+    );
+    assert_eq!(check(&doc), Err(Error::TooMuchText));
+    // So it does a quote in one, and it leaves out spaces that are not of ASCII.
+    let doc = format!(
+        "{OPEN}{mask}<style>rect{{a:url(')')}}.k{{b:'x(' ();mask:url(#m)}}</style>{rects}</svg>"
+    );
+    assert_eq!(check(&doc), Err(Error::TooMuchText));
+    let doc = format!(
+        r#"{OPEN}{mask}<style>rect{{mask:&#x3000;inherit}}</style><g mask="url(#m)">{rects}</g></svg>"#
+    );
+    assert_eq!(check(&doc), Err(Error::TooMuchText));
+    // simplecss skips an at-rule with what is in it.
+    let doc = format!(
+        "{OPEN}{mask}<style>@media print{{rect{{mask:url(#m)}}}}.k{{mask:url(#m)}}</style>{rects}</svg>"
+    );
+    assert_eq!(check(&doc), Ok(false));
+    // A rule is charged for the elements it matches, not for all.
+    let doc = format!(
+        r#"{OPEN}{mask}<style>.k{{mask:url(#m)}}</style>{rects}<rect class="k" width="5" height="5"/></svg>"#
+    );
+    assert_eq!(check(&doc), Ok(true));
+}
+
+#[test]
+fn svg_safety_what_is_converted_in_vain_is_bounded() {
+    // usvg converts a pattern again for each fill if nothing of it is drawn,
+    // here for a clip path that is empty.
+    let empty = r#"clip-path="url(#e)""#;
+    let doc = |attributes: &str, chars: usize, body: &str| {
+        format!(
+            r#"{OPEN}<clipPath id="e"/><pattern id="p" width="9" height="9"><text y="9" {attributes}>{}</text></pattern>{body}</svg>"#,
+            "a".repeat(chars),
+        )
+    };
+    let rects = r#"<rect width="5" height="5" fill="url(#p)"/>"#.repeat(1000);
+    assert_eq!(check(&doc(empty, 10_000, &rects)), Err(Error::TooManyNodes));
+    assert_eq!(check(&doc("", 1000, &rects)), Ok(true));
+    // Each piece of a text fills itself, and so do its decorations.
+    for text in [
+        format!(r#"<text fill="url(#p)">{}</text>"#, "a<!---->".repeat(1000)),
+        format!(
+            r#"<text fill="url(#p)" text-decoration="underline">{}</text>"#,
+            r#"<tspan fill="red">a</tspan>"#.repeat(1000)
+        ),
+    ] {
+        assert_eq!(check(&doc(empty, 10_000, &text)), Err(Error::TooManyNodes));
+        assert_eq!(check(&doc(empty, 100, &text)), Ok(true));
+    }
+    // Masks that name the next one twice double that each time.
+    let masks: String = (0..40)
+        .map(|n| {
+            let rect = format!(r#"<rect width="5" height="5" mask="url(#m{})"/>"#, n + 1);
+            format!(r#"<mask id="m{n}" maskUnits="userSpaceOnUse">{rect}{rect}</mask>"#)
+        })
+        .collect();
+    let doc = format!(
+        r#"{OPEN}{masks}<mask id="m40" maskUnits="userSpaceOnUse"/><rect width="5" height="5" mask="url(#m0)"/></svg>"#
+    );
+    assert_eq!(check(&doc), Err(Error::TooManyNodes));
+    let rules: String = (0..=40)
+        .map(|n| format!(".c{n}{{mask:url(#m{n})}}"))
+        .collect();
+    let doc = doc
+        .replace("mask=\"url(#m", "class=\"c")
+        .replace(")\"/>", "\"/>");
+    let doc = doc.replace(OPEN, &format!("{OPEN}<style>{rules}</style>"));
+    assert!(!doc.contains("mask=") && doc.contains(r#"class="c40"/>"#));
+    assert_eq!(check(&doc), Err(Error::TooManyNodes));
+    // A long line of precise numbers with a marker at each point is fine.
+    let points = "123.456789012345,-98.765432109876 ".repeat(100_000);
+    let shapes = r#"<path d="M0 0L9 9"/>"#.repeat(5);
+    let doc = format!(
+        r#"{OPEN}<marker id="k">{shapes}</marker><polyline marker-mid="url(#k)" points="{points}"/></svg>"#
+    );
+    assert_eq!(check(&doc), Ok(false));
+}
+
+#[test]
+fn svg_safety_copies_have_few_contexts() {
+    // Uses in uses, each with one of ten patterns or markers.
+    let resources: String = (0..10)
+        .map(|n| format!(r#"<marker id="k{n}"/><pattern id="p{n}"/>"#))
+        .collect();
+    let groups: String = [
+        ("fill", 'p'),
+        ("stroke", 'p'),
+        ("marker-start", 'k'),
+        ("marker-mid", 'k'),
+        ("marker-end", 'k'),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(level, (property, id))| {
+        let uses: String = (0..10)
+            .map(|n| format!(r##"<use href="#g{level}" {property}="url(#{id}{n})"/>"##))
+            .collect();
+        format!(r#"<g id="g{}">{uses}</g>"#, level + 1)
+    })
+    .collect();
+    let doc = format!(
+        r##"{OPEN}{resources}<defs><rect id="g0"/>{groups}</defs><use href="#g5"/></svg>"##
+    );
+    // The walk that does not look at what a copy inherits takes no contexts.
+    assert_eq!(check(&doc), Ok(false));
+    assert_eq!(
+        exact::check_text(&xml(&doc).unwrap()),
+        Err(Error::TooManyNodes)
+    );
+}
+
+#[test]
+fn svg_safety_text_counts_what_a_resource_inherits() {
+    // The content of a resource inherits from where the resource is written.
+    let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(1000));
+    let paths = r#"<path d="M0 0L9 9" stroke="red"/>"#.repeat(100);
+    for (outer, kind) in [
+        ("g marker-end='url(#k)'", "mask"),
+        ("defs marker-start='url(#k)'", "mask"),
+        ("symbol style='marker:url(#k)'", "pattern"),
+    ] {
+        let close = outer.split(' ').next().unwrap();
+        let user = if kind == "mask" { "mask" } else { "fill" };
+        let doc = format!(
+            r#"{OPEN}<marker id="k">{text}</marker><{outer}><{kind} id="m" width="9" height="9">{paths}</{kind}></{close}><rect width="9" height="9" {user}="url(#m)"/></svg>"#
+        );
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{outer}");
+    }
+    let long = "a".repeat(super::MAX_TEXT_CHARS + 1);
+    let doc = format!(
+        r#"{OPEN}<pattern id="p" width="9" height="9"><text y="9">{long}</text></pattern><defs fill="url(#p)"><mask id="m"><rect width="9" height="9"/></mask></defs><rect width="9" height="9" mask="url(#m)"/></svg>"#
+    );
+    assert_eq!(check(&doc), Err(Error::TooMuchText));
+}
+
+#[test]
+fn svg_safety_copies_in_a_resource_of_the_same_group_are_counted() {
+    // Each shape of the group converts the resource, which holds a copy of the
+    // group: the cycle ends at the shapes of that copy, not at the copy.
+    let doc = |property: &str, resource: &str, shapes: usize| {
+        let shapes = format!(r#"<path d="M1 1L9 9" {property}="url(#r)"/>"#).repeat(shapes);
+        format!(r##"{OPEN}<defs><g id="a">{shapes}</g>{resource}</defs><use href="#a"/></svg>"##)
+    };
+    for (property, resource) in [
+        ("mask", r##"<mask id="r"><use href="#a"/></mask>"##),
+        (
+            "marker-end",
+            r##"<marker id="r"><use href="#a"/></marker>"##,
+        ),
+        (
+            "filter",
+            r##"<filter id="r"><feImage href="#a"/></filter>"##,
+        ),
+    ] {
+        assert_eq!(
+            check(&doc(property, resource, 100)),
+            Ok(false),
+            "{property}"
+        );
+        assert_eq!(
+            check(&doc(property, resource, 1100)),
+            Err(Error::TooManyNodes),
+            "{property}"
+        );
+    }
+    // usvg converts this one once.
+    let shared = r##"<mask id="r" maskUnits="userSpaceOnUse"><use href="#a"/></mask>"##;
+    assert_eq!(check(&doc("mask", shared, 1100)), Ok(false));
+}
+
+#[test]
+fn svg_safety_what_each_shape_keeps_is_bounded() {
+    // usvg keeps what a marker draws at each vertex, and a copy of a pattern
+    // for each shape unless it is in the units of the user.
+    let shapes = r#"<path d="M0 0L9 9"/>"#.repeat(100);
+    let marker = |points: usize| {
+        format!(
+            r#"{OPEN}<marker id="k">{shapes}</marker><path marker-mid="url(#k)" d="M0 0{}"/></svg>"#,
+            "c1.25 1.25 2.25 2.25 3.25 3.25".repeat(points)
+        )
+    };
+    assert_eq!(check(&marker(9000)), Ok(false));
+    assert_eq!(check(&marker(11_000)), Err(Error::TooManyNodes));
+    let pattern = |units: &str| {
+        format!(
+            r#"{OPEN}<pattern id="p" {units} width="9" height="9">{shapes}</pattern>{}</svg>"#,
+            r#"<rect width="5" height="5" fill="url(#p)"/>"#.repeat(11_000)
+        )
+    };
+    assert_eq!(check(&pattern("")), Err(Error::TooManyNodes));
+    assert_eq!(
+        check(&pattern(r#"patternUnits="userSpaceOnUse""#)),
+        Ok(false)
+    );
 }

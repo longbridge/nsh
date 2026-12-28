@@ -375,7 +375,7 @@ fn check_copies<'a>(doc: &'a Document<'_>) -> Result<(), Error> {
 }
 
 /// Whether usvg reads an element: it skips others with all they hold.
-fn is_known(node: &Node<'_, '_>) -> bool {
+pub(super) fn is_known(node: &Node<'_, '_>) -> bool {
     let tag = node.tag_name();
     matches!(tag.namespace(), None | Some(SVG_NS))
         && match tag.name().strip_prefix("fe") {

@@ -37,7 +37,7 @@
 //! else its `viewBox`) is one point. Icons and logos carry a `viewBox`; one
 //! without a size and a `viewBox` reaches as far as what it draws.
 
-use std::{borrow::Cow, collections::HashSet, fmt, io::Read, panic};
+use std::{borrow::Cow, fmt, io::Read, panic};
 
 use resvg::{tiny_skia, usvg};
 
@@ -46,6 +46,7 @@ use crate::geometry::{DevicePixels, Points, Size};
 mod drawing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod drawings;
+mod exact;
 mod fonts;
 mod layers;
 mod limits;
@@ -59,8 +60,8 @@ pub use self::drawing::drawing;
 use self::{
     nesting::Nesting,
     references::{
-        Cut, Element, Expanded, Link, References, Resource, ResourceKind, Target, attribute,
-        func_iris,
+        Cut, Element, Expanded, Link, References, Resource, ResourceKind, Styled, Target,
+        layout_cost,
     },
     sniff::sniff_text,
 };
@@ -482,21 +483,32 @@ fn parse_tree(
 /// What an element refers to is read from its attributes a few times at most
 /// ([`References`]), not at each visit, and every step of the walk counts
 /// against [`MAX_STEPS`], so its time is bounded whatever the document says.
+///
+/// The walk adds up more than usvg may lay out, but does not look for what only
+/// the place an element is drawn at, or a stylesheet, tells. With resources, a
+/// document that has such, or for which it adds up too much, is counted once
+/// more by [`exact`].
 fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
-    let mut scan = TextScan {
-        references: References::of(doc),
-        visiting: Vec::new(),
-        cut: usize::MAX,
-        counted: 0,
-        visits: 0,
-        steps: 0,
-    };
-    let mut total = Expansion::default();
-    for child in doc.root().children() {
-        total.add(scan.expand(child, false, false, 0)?)?;
+    let mut scan = TextScan::of(References::of(doc));
+    let references = &mut scan.references;
+    if references.is_plain() {
+        return Ok(false);
     }
-    scan.stylesheet_references(doc, &mut total)?;
-    Ok(total.has_text)
+    if references.resources.is_empty() {
+        return Ok(scan.document(doc)?.has_text);
+    }
+    let styled = if references.styles.is_empty() {
+        Styled::Nothing
+    } else {
+        references.styled()
+    };
+    if !matches!(styled, Styled::Unknown)
+        && let Some(has_text) = scan.bound(doc, &styled)
+    {
+        return Ok(has_text);
+    }
+    drop(scan);
+    exact::check_text(doc)
 }
 
 /// The most steps [`check_text`] takes: nodes of any kind (comments and text
@@ -508,13 +520,16 @@ const MAX_STEPS: u32 = 8 * layers::MAX_VISITS;
 /// creates for it (a `<use>` copies its target).
 #[derive(Clone, Copy, Default)]
 struct Expansion {
-    chars: usize,
-    nodes: u64,
+    chars: u32,
+    nodes: u32,
+    has_text: bool,
+    /// What it takes if usvg caches no resource, which it does not if one draws
+    /// nothing: the elements, and the text of resources as so many.
+    again: u64,
     /// Path-like shapes and their vertex bound, expanded through `<use>`:
     /// what a marker inherited by this subtree is drawn on.
-    shapes: u64,
+    shapes: u32,
     vertices: u64,
-    has_text: bool,
 }
 
 /// The shapes of a subtree a marker property applies to.
@@ -522,56 +537,65 @@ struct Expansion {
 struct MarkerTarget {
     shapes: u64,
     vertices: u64,
+    /// The most often a paint is converted: for each element, and for each
+    /// piece of text four times, as three decorations may have that of an
+    /// element around it.
+    paints: u64,
 }
 
 impl Expansion {
     fn marker_target(&self) -> MarkerTarget {
         MarkerTarget {
-            shapes: self.shapes,
+            shapes: self.shapes.into(),
             vertices: self.vertices,
+            paints: u64::from(self.nodes) + 4 * u64::from(self.chars),
         }
     }
 
     fn add(&mut self, other: Expansion) -> Result<(), Error> {
         self.chars = self.chars.saturating_add(other.chars);
-        if self.chars > MAX_TEXT_CHARS {
+        if self.chars as usize > MAX_TEXT_CHARS {
             return Err(Error::TooMuchText);
         }
         self.nodes = self.nodes.saturating_add(other.nodes);
-        if self.nodes > u64::from(layers::MAX_VISITS) {
+        if self.nodes > layers::MAX_VISITS {
             return Err(Error::TooManyNodes);
         }
-        self.shapes = self.shapes.saturating_add(other.shapes);
-        self.vertices = self.vertices.saturating_add(other.vertices);
+        self.again = self.again.saturating_add(other.again);
+        // These cannot overflow: each of the nodes adds what a `u32` holds.
+        self.shapes += other.shapes;
+        self.vertices += other.vertices;
         self.has_text |= other.has_text;
         Ok(())
     }
 
-    /// The expansion repeated `multiplier` times: a marker is laid out once
-    /// per vertex of the shape that uses it.
+    /// What the content of a resource adds where it is converted `multiplier`
+    /// times: a marker is once per vertex of the shape that uses it.
     fn scaled(self, multiplier: u64) -> Result<Self, Error> {
-        if multiplier <= 1 {
-            return Ok(self);
-        }
+        // Its shapes are drawn where it is used, not as marker targets of the
+        // element that names it.
+        let again = Expansion {
+            again: self.again.saturating_mul(multiplier).min(u32::MAX.into()),
+            ..Expansion::default()
+        };
         // No text, no text-layout cost to bound. A text-free arrow marker on
         // many paths must not be refused as if its paths were glyphs.
-        if self.chars == 0 {
-            return Ok(Expansion::default());
+        if self.chars == 0 && multiplier > 1 {
+            return Ok(again);
         }
-        let chars = (self.chars as u64).saturating_mul(multiplier);
+        let chars = u64::from(self.chars).saturating_mul(multiplier);
         if chars > MAX_TEXT_CHARS as u64 {
             return Err(Error::TooMuchText);
         }
-        let nodes = self.nodes.saturating_mul(multiplier);
+        let nodes = u64::from(self.nodes).saturating_mul(multiplier);
         if nodes > u64::from(layers::MAX_VISITS) {
             return Err(Error::TooManyNodes);
         }
         Ok(Self {
-            chars: chars as usize,
-            nodes,
-            shapes: self.shapes.saturating_mul(multiplier),
-            vertices: self.vertices.saturating_mul(multiplier),
+            chars: chars as u32,
+            nodes: nodes as u32,
             has_text: self.has_text,
+            ..again
         })
     }
 }
@@ -590,6 +614,52 @@ struct TextScan<'a, 'input> {
 }
 
 impl<'a, 'input> TextScan<'a, 'input> {
+    fn of(references: References<'a, 'input>) -> Self {
+        Self {
+            references,
+            visiting: Vec::new(),
+            cut: usize::MAX,
+            counted: 0,
+            visits: 0,
+            steps: 0,
+        }
+    }
+
+    /// Whether `doc` lays out text, if all that it may lay out is little
+    /// enough. The stylesheets add a clip path and a mask to each element drawn
+    /// at most, and markers to each shape.
+    fn bound(&mut self, doc: &'a roxmltree::Document<'input>, styled: &Styled) -> Option<bool> {
+        let total = self.document(doc).ok()?;
+        let (mut most, mut most_marker) = (0, 0);
+        if let Styled::Drawn(resources) = styled {
+            for &resource in resources {
+                let body = self.resource_body(resource as usize, 0).ok()?;
+                if body.has_text {
+                    return None;
+                }
+                let most = match self.references.resources[resource as usize].kind {
+                    ResourceKind::Marker => &mut most_marker,
+                    _ => &mut most,
+                };
+                *most = body.again.max(*most);
+            }
+        }
+        let markers = total.vertices + 2 * u64::from(total.shapes);
+        let again = most.saturating_mul(2).saturating_add(1);
+        let again = total.again.saturating_mul(again);
+        // What a marker holds has no class, so no clip path or mask of a rule.
+        let again = again.saturating_add(markers.saturating_mul(most_marker));
+        (self.references.is_sure() && again <= layers::MAX_VISITS.into()).then_some(total.has_text)
+    }
+
+    fn document(&mut self, doc: &'a roxmltree::Document<'input>) -> Result<Expansion, Error> {
+        let mut total = Expansion::default();
+        for child in doc.root().children() {
+            total.add(self.expand(child, false, false, 0)?)?;
+        }
+        Ok(total)
+    }
+
     fn step(&mut self) -> Result<(), Error> {
         self.steps += 1;
         if self.steps > MAX_STEPS {
@@ -634,6 +704,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // can be hundreds long.
         let (expansion, cut) = if self.visiting.contains(&target) {
             let first = self.visiting.iter().position(|&of| of == target);
+            // usvg ends a cycle elsewhere: it draws the copy in a mask of an
+            // element that has the mask.
+            self.references.unsure = true;
             (Expansion::default(), first.unwrap_or_default())
         } else {
             let cuts = self.references.cuts();
@@ -718,21 +791,21 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return Err(Error::TooManyNodes);
         }
         let tag = node.tag_name().name();
-        match tag {
+        // As bytes, a tag is found by its length and not compared with each.
+        match tag.as_bytes() {
             // Definitions are not drawn where they are written; `<use>`
             // reaches them from its own position, and a presentation
             // attribute reaches a resource from the element that names it.
-            "defs" | "clipPath" | "mask" | "pattern" | "marker" | "linearGradient"
-            | "radialGradient" | "filter" | "style" | "title" | "desc" | "metadata" | "script" => {
-                Ok(Expansion::default())
-            }
-            "symbol" if !expanded => Ok(Expansion::default()),
+            b"defs" | b"clipPath" | b"mask" | b"pattern" | b"marker" | b"linearGradient"
+            | b"radialGradient" | b"filter" | b"style" | b"title" | b"desc" | b"metadata"
+            | b"script" => Ok(Expansion::default()),
+            b"symbol" if !expanded => Ok(Expansion::default()),
             // The branches are separate functions so the recursive walk
             // keeps its frames small: a document at the depth limit must not
             // overflow the stack of the thread parsing it.
-            "text" => self.expand_text(node, depth),
-            "tref" => self.expand_tref(node, depth),
-            "use" => self.expand_use(node, in_text, depth),
+            b"text" => self.expand_text(node, depth),
+            b"tref" => self.expand_tref(node, depth),
+            b"use" => self.expand_use(node, in_text, depth),
             _ => self.expand_children(node, tag, in_text, depth),
         }
     }
@@ -747,7 +820,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         let mut out = Expansion::default();
         out.add(Expansion {
-            chars: node.text().unwrap_or_default().chars().count(),
+            chars: count_chars(node),
             nodes: 0,
             has_text: true,
             ..Expansion::default()
@@ -762,6 +835,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
     ) -> Result<Expansion, Error> {
         let mut out = Expansion {
             nodes: 1,
+            again: 1,
             has_text: true,
             ..Expansion::default()
         };
@@ -769,7 +843,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             out.add(self.expand(child, true, false, depth + 1)?)?;
         }
         let element = self.element(node, "text");
-        self.add_references(&mut out, element, MarkerTarget::default(), depth)?;
+        self.add_references(&mut out, element, None, depth)?;
         Ok(out)
     }
 
@@ -788,10 +862,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let mut out = Expansion {
             chars,
             nodes: 1,
+            again: 1,
             has_text: chars > 0,
             ..Expansion::default()
         };
-        self.add_references(&mut out, element, MarkerTarget::default(), depth)?;
+        self.add_references(&mut out, element, None, depth)?;
         Ok(out)
     }
 
@@ -810,8 +885,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let mut out = self.expand_ref(element.target, in_text, depth + 2)?;
         // What it is added to checks the limit.
         out.nodes += 1;
-        let target = out.marker_target();
-        self.add_references(&mut out, element, target, depth)?;
+        out.again += 1;
+        self.add_references(&mut out, element, None, depth)?;
         Ok(out)
     }
 
@@ -826,16 +901,23 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let vertices = u64::from(element.vertices);
         let mut out = Expansion {
             nodes: 1,
-            shapes: u64::from(vertices > 0),
+            again: 1,
+            shapes: u32::from(vertices > 0),
             vertices,
             ..Expansion::default()
         };
         for child in node.children() {
             out.add(self.expand(child, in_text, false, depth + 1)?)?;
         }
-        let target = out.marker_target();
+        let mut target = None;
         // Only an `<feImage>` has a target here.
         if !matches!(element.target, Target::None) {
+            target = Some(out.marker_target());
+            if let Target::Id(target) = element.target
+                && let Some(embedded) = self.references.target(target)
+            {
+                self.references.unsure |= self.references.is_painted_around(embedded);
+            }
             let mut image = self.expand_ref(element.target, false, depth + 2)?;
             // What `feImage` draws is not part of the marker inheritance of
             // the element that embeds it.
@@ -848,18 +930,20 @@ impl<'a, 'input> TextScan<'a, 'input> {
     }
 
     /// Adds the text an element draws through its own attributes: a clip path,
-    /// mask, filter, pattern or marker it names. Most name none.
+    /// mask, filter, pattern or marker it names. Most name none. They are drawn
+    /// on the `target`, or on all of `out`.
     #[inline]
     fn add_references(
         &mut self,
         out: &mut Expansion,
         element: Element,
-        target: MarkerTarget,
+        target: Option<MarkerTarget>,
         depth: u32,
     ) -> Result<(), Error> {
         if element.values.range().is_empty() {
             return Ok(());
         }
+        let target = target.unwrap_or_else(|| out.marker_target());
         self.add_values(out, element, target, depth)
     }
 
@@ -875,6 +959,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
             for link in self.references.value_links[value].range() {
                 self.step()?;
                 out.add(self.resource_use(link, target, depth)?)?;
+                if self.references.unsure {
+                    return Err(Error::TooManyNodes);
+                }
             }
         }
         Ok(())
@@ -889,28 +976,35 @@ impl<'a, 'input> TextScan<'a, 'input> {
     ) -> Result<Expansion, Error> {
         let Link { resource, middle } = self.references.links[link];
         let index = resource as usize;
-        if self.references.resources[index].counted {
-            return Ok(Expansion::default());
+        let of = &self.references.resources[index];
+        // A marker is laid out once at each end, and once per vertex for
+        // middle markers. The counts are the subtree's expanded ones, so
+        // `<use>` copies count.
+        let multiplier = match of.kind {
+            ResourceKind::Marker if middle => target.vertices.max(1),
+            ResourceKind::Marker => target.shapes.max(1),
+            _ => 1,
+        };
+        let conversions = match of.kind {
+            ResourceKind::Pattern => target.paints.max(1),
+            _ => 1,
+        };
+        if of.counted {
+            return Ok(Expansion {
+                again: of.again.saturating_mul(conversions).min(u32::MAX.into()),
+                ..Expansion::default()
+            });
         }
         let mut body = self.resource_body(index, depth + 4)?;
+        body.again += layout_cost(body.chars as usize);
         // Not when a cycle ended in it: see `expand_unknown`.
         let cached = self.references.is_cached(index);
         let whole = self.references.is_whole(index);
         let resource = &mut self.references.resources[index];
         resource.counted = cached && whole;
+        resource.again = body.again;
         self.counted += u32::from(resource.counted);
-        // A resource's shapes are drawn where it is used, not as marker
-        // targets of the element that references it.
-        body.shapes = 0;
-        body.vertices = 0;
-        // A marker is laid out once at each end, and once per vertex for
-        // middle markers. The counts are the subtree's expanded ones, so
-        // `<use>` copies count.
-        let multiplier = match resource.kind {
-            ResourceKind::Marker if middle => target.vertices.max(1),
-            ResourceKind::Marker => target.shapes.max(1),
-            _ => 1,
-        };
+        body.again = body.again.saturating_mul(conversions);
         body.scaled(multiplier)
     }
 
@@ -921,6 +1015,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             if depth > MAX_DEPTH {
                 return Err(Error::TooManyNodes);
             }
+            scan.references.unsure |= scan.references.is_painted_around(node);
             let mut body = Expansion::default();
             if let Some(linked) = scan.references.linked(index) {
                 body.add(scan.resource_body(linked, depth + 4)?)?;
@@ -931,85 +1026,26 @@ impl<'a, 'input> TextScan<'a, 'input> {
             // A clip path can name another clip path in `clip-path`, and a
             // mask another mask in `mask`; usvg converts the linked resource
             // too.
-            let target = body.marker_target();
             let element = scan.element(node, node.tag_name().name());
-            scan.add_references(&mut body, element, target, depth)?;
+            scan.add_references(&mut body, element, None, depth)?;
             Ok(body)
         })
-    }
-
-    /// Text in a resource named by a `<style>` element can be laid out for
-    /// every element the rule matches; charge it as if it matched every
-    /// element, and a marker once per vertex of every shape.
-    fn stylesheet_references(
-        &mut self,
-        doc: &'a roxmltree::Document<'input>,
-        total: &mut Expansion,
-    ) -> Result<(), Error> {
-        if self.references.resources.is_empty() || !self.references.has_styles {
-            return Ok(());
-        }
-        let mut mentioned: HashSet<&str> = HashSet::new();
-        for style in doc
-            .descendants()
-            .filter(|node| node.is_element() && node.tag_name().name() == "style")
-        {
-            let Some(text) = style.text() else {
-                continue;
-            };
-            mentioned.extend(func_iris(text));
-        }
-        if mentioned.is_empty() {
-            return Ok(());
-        }
-        // A stylesheet can apply to every expanded element, including the
-        // copies a `<use>` makes; the walk's node and vertex counts bound it.
-        let expanded = total.nodes.max(1);
-        let vertices = total.vertices.max(1);
-        for index in 0..self.references.resources.len() {
-            let Resource {
-                kind,
-                node,
-                counted,
-                ..
-            } = self.references.resources[index];
-            if counted
-                || !attribute(node, "id").is_some_and(|id| mentioned.contains(id))
-                || !self.references.is_named(index)
-            {
-                continue;
-            }
-            let body = self.resource_body(index, 0)?;
-            let cached = self.references.is_cached(index);
-            let multiplier = match kind {
-                // A marker is laid out once per end and vertex of every
-                // element the rule matches.
-                ResourceKind::Marker => vertices,
-                // A cached resource is converted once however many rules
-                // name it; an objectBoundingBox clip path or mask is
-                // converted per element.
-                _ if cached => 1,
-                _ => expanded,
-            };
-            total.add(body.scaled(multiplier)?)?;
-        }
-        Ok(())
     }
 
     /// The characters a `<tref>` to `target` lays out: every text node under
     /// the referenced element. Unlike a `<use>`, a `tref` reads the target's
     /// text without expanding it, so it cannot cycle.
-    fn text_chars(&mut self, target: u32) -> Result<usize, Error> {
+    fn text_chars(&mut self, target: u32) -> Result<u32, Error> {
         if let Some((text, _)) = self.references.known(target, Expanded::Text, 0) {
             return Ok(text.chars);
         }
-        let mut chars = 0usize;
+        let mut chars = 0u32;
         let element = self.references.target(target);
         for node in element.iter().flat_map(roxmltree::Node::descendants) {
             self.step()?;
             if node.is_text() {
-                chars = chars.saturating_add(node.text().unwrap_or_default().chars().count());
-                if chars > MAX_TEXT_CHARS {
+                chars = chars.saturating_add(count_chars(node));
+                if chars as usize > MAX_TEXT_CHARS {
                     return Err(Error::TooMuchText);
                 }
             }
@@ -1021,6 +1057,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
         self.references.set_known(target, Expanded::Text, text);
         Ok(chars)
     }
+}
+
+/// The characters of a text node. A document has fewer than a `u32` counts.
+fn count_chars(node: roxmltree::Node<'_, '_>) -> u32 {
+    node.text().unwrap_or_default().chars().count() as u32
 }
 
 /// The id a `<use>`, `<tref>` or resource `href` refers to, when it is in
