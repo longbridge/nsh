@@ -29,7 +29,8 @@ on `nsh-base` must also say `default-features = false`, or Cargo turns its defau
 A project building its own executable with Cargo (an embedder, or its own `main` on `nsh_*_app`) chooses them itself.
 The prebuilt runners have everything, and on macOS (arm64), iOS (arm64 device & simulator), Linux (x86_64) and Windows
 (x86_64) `xtask dist` builds a link kit (`runner_link.rs`, `link-gates`) that relinks the prebuilt runner with only the
-`nsh/base` parts and standard JS modules (`zlib`, `crypto` via `nsh_std_zlib` / `nsh_std_crypto`) the app imports (or
+`nsh/base` parts, standard JS modules (`zlib`, `crypto` via `nsh_std_zlib` / `nsh_std_crypto`), and optional engine
+features (`shader` via `nsh_feature_shader`, dropping `wgpu` and `naga`) the app imports (or
 explicitly keeps in `nsh.json` `"features"`) in under a second. `nsh-ios-app` gates them via Mach-O aliases in
 `crates/nsh-ios-app/build.rs`, and `nsh package --target ios` / `ios-simulator` relinks via `runner_link::Os::Ios`
 (reusing `macos-linker`) whenever an iOS link kit (`nsh-ios-app.link/`) sits beside the prebuilt runner. `nsh package`

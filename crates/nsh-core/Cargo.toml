@@ -65,6 +65,9 @@ loader = ["dep:ureq"]
 # The shader compiler (`Shader::compile`, on naga). Without it every shader
 # source is refused, and the views and transitions asking for one draw none.
 shader = ["dep:naga"]
+# Route native `compile_source` through `shader::install_compile` so Link Kits
+# can dead-strip naga when `nsh_feature_shader` is aliased to a no-op.
+shader-gate = []
 # Shaders as GLSL ES 3.00 (`Shader::glsl_es`), for the web runtime's WebGL 2.
 glsl = ["shader", "naga/glsl-out"]
 # What only the toolchain reads of a UI set. The text of declarations

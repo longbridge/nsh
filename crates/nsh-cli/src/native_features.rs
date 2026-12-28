@@ -302,9 +302,10 @@ pub(crate) fn imported_parts(uses: &nsh_bundler::NativeUse) -> Vec<&'static str>
     parts
 }
 
-/// The features that have Link Kit gates of their own: a runner linked for an
-/// app ([`crate::runner_link`]) keeps each part or standard module when
-/// [`choose`] keeps its feature (including explicit `nsh.json` `"features"`).
+/// The features that have Link Kit gates of their own and are reported in
+/// `nsh_engine::HOST_PARTS`: a runner linked for an app ([`crate::runner_link`])
+/// keeps each part or standard module when [`choose`] keeps its feature
+/// (including explicit `nsh.json` `"features"`).
 const PART_FEATURES: &[&str] = &[
     "editor",
     "rich-editor",
@@ -314,6 +315,10 @@ const PART_FEATURES: &[&str] = &[
     "zlib",
     "crypto",
 ];
+
+/// Degrading optional features that also have Link Kit gates of their own
+/// (`nsh_feature_*`) without being load-failing `HOST_PARTS`.
+const FEATURE_GATES: &[&str] = &["shader"];
 
 /// The part of `nsh/base` whose setup installs the window of `promptForUpdate`
 /// (`nsh/updater`), which shows the notes in a `TextView`
@@ -349,7 +354,10 @@ pub(crate) fn part_gates(
         gates.push(UPDATE_PROMPT_GATE.to_owned());
     }
     for choice in choose(uses, keep, rust) {
-        if !choice.keep || !PART_FEATURES.contains(&choice.feature) {
+        if !choice.keep
+            || (!PART_FEATURES.contains(&choice.feature)
+                && !FEATURE_GATES.contains(&choice.feature))
+        {
             continue;
         }
         let need = BY_GATE

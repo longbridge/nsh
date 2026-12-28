@@ -155,8 +155,9 @@ fn args(template: &str, kit: &str, gates: &[String], out: &str) -> (Vec<String>,
             }
             continue;
         }
-        // macOS / iOS: `-alias _nsh_have_<part> _nsh_part_<part>` or
-        // `-alias _nsh_have_std_<name> _nsh_std_<name>`.
+        // macOS / iOS: `-alias _nsh_have_<part> _nsh_part_<part>`,
+        // `-alias _nsh_have_std_<name> _nsh_std_<name>`, or
+        // `-alias _nsh_have_feature_<name> _nsh_feature_<name>`.
         if args[i] == "-alias"
             && let Some(target) = args.get(i + 2).cloned()
             && let Some(source) = args.get(i + 1)
@@ -173,6 +174,12 @@ fn args(template: &str, kit: &str, gates: &[String], out: &str) -> (Vec<String>,
             {
                 args[i + 1] = "_nsh_std_none".to_owned();
                 left_out.push(std_mod.to_owned());
+            } else if let Some(feature) = target.strip_prefix("_nsh_feature_")
+                && source == &format!("_nsh_have_feature_{feature}")
+                && !kept(&format!("nsh_feature_{feature}"))
+            {
+                args[i + 1] = "_nsh_feature_none".to_owned();
+                left_out.push(feature.to_owned());
             }
         }
     }
@@ -219,6 +226,14 @@ fn gate_of_arg(arg: &str) -> Option<(&str, &str, &str, &'static str)> {
             std_mod,
             have,
             "nsh_std_none",
+        ));
+    }
+    if let Some(feature) = gate.strip_prefix("nsh_feature_") {
+        return (have == format!("nsh_have_feature_{feature}")).then_some((
+            gate,
+            feature,
+            have,
+            "nsh_feature_none",
         ));
     }
     None
@@ -468,5 +483,52 @@ mod tests {
             ]
         );
         assert_eq!(left, ["crypto"]);
+    }
+
+    #[test]
+    fn feature_gates_resolve_to_none_across_all_linkers() {
+        let none: [String; 0] = [];
+        let keep_shader = ["nsh_feature_shader".to_owned()];
+
+        let darwin = "\"-alias\"\n\"_nsh_have_feature_shader\"\n\"_nsh_feature_shader\"\n";
+        let (a, left) = args(darwin, "/kit", &none, "/out/App");
+        assert_eq!(
+            a,
+            [
+                "-alias",
+                "_nsh_feature_none",
+                "_nsh_feature_shader",
+                "-o",
+                "/out/App",
+            ]
+        );
+        assert_eq!(left, ["shader"]);
+        let (a, left) = args(darwin, "/kit", &keep_shader, "/out/App");
+        assert_eq!(a[1], "_nsh_have_feature_shader");
+        assert!(left.is_empty());
+
+        let linux = "\"--defsym=nsh_feature_shader=nsh_have_feature_shader\"\n";
+        let (a, left) = args(linux, "/kit", &none, "/out/app");
+        assert_eq!(
+            a,
+            [
+                "--defsym=nsh_feature_shader=nsh_feature_none",
+                "-o",
+                "/out/app"
+            ]
+        );
+        assert_eq!(left, ["shader"]);
+
+        let win = "\"-Xlink=-alternatename:nsh_feature_shader=nsh_have_feature_shader\"\n";
+        let (a, left) = args(win, "C:/kit", &none, "C:/out/App.exe");
+        assert_eq!(
+            a,
+            [
+                "-Xlink=-alternatename:nsh_feature_shader=nsh_feature_none",
+                "-o",
+                "C:/out/App.exe",
+            ]
+        );
+        assert_eq!(left, ["shader"]);
     }
 }

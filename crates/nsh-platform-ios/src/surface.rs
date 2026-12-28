@@ -805,7 +805,7 @@ impl RootView {
             // (`nsh_platform_apple::web_download`).
             webview_requests: true,
             // wgpu on Metal, in builds with it, until it finds no GPU.
-            shaders: nsh_engine::shader::LINKED,
+            shaders: nsh_engine::shader::linked(),
             // No file dialogs, file manager or trash (Catalyst included):
             // the default, so the core answers those requests.
             ..Environment::default()

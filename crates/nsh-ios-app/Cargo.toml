@@ -40,9 +40,9 @@ websocket = ["nsh-platform-ios/websocket"]
 updater = ["nsh-platform-ios/updater"]
 # SVG images and (Linux, Windows) HTTP for `fetch` and remote images.
 svg = ["nsh-platform-ios/svg"]
-# Route `zlib` and `crypto` through Link Kit aliases so `runner_link` can
-# dead-strip unused standard modules without recompiling.
-link-gates = ["dep:nsh-js", "nsh-js/link-gates"]
+# Route `zlib`, `crypto`, and `shader` through Link Kit aliases so `runner_link`
+# can dead-strip unused standard modules and wgpu/naga without recompiling.
+link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-engine/link-gates"]
 
 [dependencies]
 log.workspace = true

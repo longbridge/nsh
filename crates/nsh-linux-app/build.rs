@@ -48,5 +48,10 @@ fn main() {
                 );
             }
         }
+        if std::env::var_os("CARGO_FEATURE_SHADER").is_some() {
+            println!(
+                "cargo:rustc-link-arg-bins=-Wl,--defsym=nsh_feature_shader=nsh_have_feature_shader"
+            );
+        }
     }
 }

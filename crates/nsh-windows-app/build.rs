@@ -57,5 +57,13 @@ fn main() {
                 }
             }
         }
+        if std::env::var_os("CARGO_FEATURE_SHADER").is_some() {
+            let alias = "nsh_feature_shader=nsh_have_feature_shader";
+            if msvc {
+                println!("cargo:rustc-link-arg-bins=/ALTERNATENAME:{alias}");
+            } else {
+                println!("cargo:rustc-link-arg-bins=-Wl,-Xlink=-alternatename:{alias}");
+            }
+        }
     }
 }

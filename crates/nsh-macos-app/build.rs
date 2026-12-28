@@ -48,6 +48,11 @@ fn main() {
                 );
             }
         }
+        if std::env::var_os("CARGO_FEATURE_SHADER").is_some() {
+            println!(
+                "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_feature_shader,_nsh_feature_shader"
+            );
+        }
     }
     // Not exported, as an executable's symbols are by default: a part whose
     // gate points elsewhere then has nothing that keeps it, and
@@ -57,6 +62,8 @@ fn main() {
         "_nsh_part_*",
         "_nsh_have_std_*",
         "_nsh_std_*",
+        "_nsh_have_feature_*",
+        "_nsh_feature_*",
     ] {
         println!("cargo:rustc-link-arg-bins=-Wl,-unexported_symbol,{symbol}");
     }

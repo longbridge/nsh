@@ -9,7 +9,10 @@
 
 fn main() -> std::process::ExitCode {
     #[cfg(all(target_os = "macos", feature = "link-gates"))]
-    std_gates::install();
+    {
+        std_gates::install();
+        feature_gates::install();
+    }
     // Runs any app's JS: every part of `nsh/base` it may import.
     #[cfg(target_os = "macos")]
     {
@@ -17,6 +20,32 @@ fn main() -> std::process::ExitCode {
         nsh_platform_macos::set_ui_sets(sets);
     }
     nsh_macos_app::main()
+}
+
+#[cfg(all(target_os = "macos", feature = "link-gates"))]
+mod feature_gates {
+    #[unsafe(no_mangle)]
+    fn nsh_feature_none() {}
+
+    unsafe extern "Rust" {
+        #[cfg(feature = "shader")]
+        fn nsh_feature_shader();
+    }
+
+    #[cfg(feature = "shader")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_feature_shader() {
+        nsh_engine::shader_gates::enable_shader();
+    }
+
+    pub(crate) fn install() {
+        // SAFETY: the linker resolves the gate to `nsh_have_feature_shader` or
+        // `nsh_feature_none`, both `fn()`.
+        #[cfg(feature = "shader")]
+        unsafe {
+            nsh_feature_shader();
+        }
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "link-gates"))]
