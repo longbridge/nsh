@@ -1082,11 +1082,13 @@ pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
 }
 
 /// A window resigned key status (`windowDidResignKey`): cancels tracked
-/// non-primary presses and clears retained pointer/hover state unless key
-/// focus stayed inside one of the window's own overlay panels.
+/// non-primary presses, closes the menus open in it and clears retained
+/// pointer/hover state unless key focus stayed inside one of the window's
+/// own overlay panels.
 pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
     window_deactivated(surface, root);
     cancel_press_on_blur(surface, root);
+    crate::popup::key_resigned(surface, root);
     let Some(view) = crate::window::root_view(surface, root) else {
         return;
     };

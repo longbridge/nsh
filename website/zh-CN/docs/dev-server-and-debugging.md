@@ -271,8 +271,9 @@ if let Some(file) = log_file() {
 }
 ```
 
-默认情况下，打包应用记录它的警告、错误和 `js` 日志（`nsh run` 下记录 info 及以上的所有日志）。环境变量 `RUST_LOG`
-可以改为指定级别，语法与 `env_logger` 相同，对日志文件和平台日志同样生效：
+默认情况下，打包应用记录它的警告、错误和 `js` 日志，HTML 解析器的警告除外，它们说的是应用所显示文档的写法。
+`nsh run` 下记录 info 及以上的所有日志。环境变量 `RUST_LOG` 可以改为指定级别，语法与 `env_logger` 相同，
+对日志文件和平台日志同样生效：
 
 ```sh
 RUST_LOG=info ./notes                                  # info 及以上的所有日志

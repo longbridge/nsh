@@ -603,7 +603,9 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 An image that stands on its own (a paragraph or a table cell of images) is laid out in a box as wide as the text:
 `w-full` fills that width, `max-w-full` keeps a wider image inside it, and an image of a fixed width keeps it, at the
-start of the line. An image in a line of text keeps the size it asks for.
+start of the line. An image in a line of text keeps the size it asks for and counts as
+[a view in the text](./text.md#inline-views-and-images): a percentage width is of the text's width, and its
+`verticalAlign` places it in the line (`align-middle` centers an icon on the letters).
 
 Screen readers announce a plain image from `renderImage` as a button named by its alt text. Activating it calls
 `onImagePress`. If you add controls to the image, screen readers reach those controls instead. An image in a link

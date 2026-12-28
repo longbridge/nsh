@@ -2470,6 +2470,13 @@ covers [props] accessibilityLabel
 covers [events] onChange
 covers [events] Combobox.onConfirm
 covers [events] Combobox.onQueryChange
+# base-combobox-over-title
+tap id:case-base-combobox-over-title
+# The title is selected as a platform reports it, then pasted over.
+event id:currency onSelectionChange start=0 end=2
+type id:currency D
+expect Query: USD
+covers [events] Combobox.onQueryChange
 # base-combobox-parts
 tap id:case-base-combobox-parts
 # Open at first (`defaultOpen`); Escape or back closes it.
@@ -4970,7 +4977,8 @@ expect .name
 type label:Complete ,ma
 absent .name
 tap text:mapType
-expect Completed: use io; println.private(value,Map<K, V> | null)
+# The next choice has no closing delimiter and stays literal.
+expect Completed: use io; println.private(value,Map<K, V> | null ${2|a,b)
 expect Accepted: mapType
 # The fifth editor's diagnostics: the unnecessary code in its part's
 # style, the deprecated code (also a warning) struck through and underlined.
@@ -5612,6 +5620,7 @@ expect References: [Guide](/guide)
 expect Nested emphasis: Note[bold,italic]: save[bold]
 expect Unicode spaces: true Plan bold
 expect Soft break: true bold true
+expect Marked punctuation: 点击[]“保存”[bold]继续[]
 expect Link label: https://example.org /guide Guide
 expect URL labels: true /doc true /map.png
 expect Destinations: docs\#intro My Docs\#1.png
@@ -5847,6 +5856,7 @@ covers [nsh/base] StarterKit
 tap id:case-base-rich-editor-kit
 tap text:RunKit
 expect Kit: true true true
+expect Past the end: true true Hello!
 expect Configure: false true unknown
 expect Block image: true false
 expect Inline image saved: true <p>a</p><img src="a.png"><p>b</p>
@@ -6003,6 +6013,30 @@ absent Shown later
 tap text:CommitHeld
 expect Shown later
 covers [nsh/base] RichDecorationViewProps
+
+# base-rich-editor-conceal
+tap id:case-base-rich-editor-conceal
+expect See 🌙 tonight
+absent See **🌙** tonight
+# Insert before the decorated text. From there the fifth Right crosses
+# the opening ** and the emoji, so the next letter stays visible.
+type label:Syntax
+key ctrl+home
+type label:Syntax >
+expect >See 🌙 tonight
+key right
+key right
+key right
+key right
+key right
+type label:Syntax !
+expect >See 🌙! tonight
+tap text:RevealSyntax
+expect >See **🌙!** tonight
+tap text:UndoInsert
+expect >See **🌙** tonight
+absent >See **🌙!** tonight
+covers [nsh/base] RichEditorPlugin
 
 # base-rich-editor-paste-hooks
 tap id:case-base-rich-editor-paste-hooks

@@ -2055,6 +2055,13 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   hardware layers take the slowest back frame's UI thread from 22–36 ms to 2–5 ms and missed frames from 23–32 to
   7–14 per page (p90 frame 35–58 → 14–32 ms). What remains is the RenderThread drawing both screens into their layers
   in the slide's first frames (14–29 ms). Pushes are unchanged (no push frame over 25 ms on the UI thread).
+- Android, a page's new texts on several threads (Pixel 10 Pro, Android 17, packaged release, arm64; pages mounted
+  outside a scroll view, from the signal's write to the end of its turn, median of 10 a run, both ways in one binary):
+  each of the four threads taking the next text when it is done with one, rather than a quarter each
+  (`AndroidTextEngine::prepare_batch`), takes 60 short texts from 12.9–15.3 to 11.2–12.1 ms, 600 from 56–62 to
+  51–55 ms, 20 rows of three texts from 19–22 to 15–18 ms and 100 rows from 76–83 to 72–75 ms (seven to eight runs
+  before, six after). The batch itself, against one thread: 600 short texts 61 → 33–37 ms, but 300 texts of which a
+  third wrap 43 → 42 ms: more threads do not make those faster, and that page is quickest (64–66 ms) with no batch.
 - Android, clipping to continuous corners (Pixel 10 Pro, Android 17, 120 Hz, packaged release; the gallery's index,
   whose banner of ~330 canvas dots and cards clip to continuous corners): a scrolled frame uploaded ~440 textures,
   one clip mask per draw inside those boxes, and took 7–8 ms of RenderThread; drawing their children clipped to
@@ -2419,7 +2426,10 @@ Before, a page of sections that fade and slide in (the gallery's `Appear`, every
 section in one frame.
 
 A deleted subtree leaves its window with its root at once; on macOS the views are freed over the next frames, at most
-1 ms a frame (`nsh-platform-macos` `mount.rs`, `release_later`), not in the frame that shows what replaced them.
+1 ms a frame (`nsh-platform-macos` `mount.rs`, `release_later`), not in the frame that shows what replaced them. If
+what waits does not get fewer from one 4 s (`RELEASE_WITHIN`) to the next, as in a hidden app the system slows down, a
+frame frees more: the share of what waits that the time since the last frame is of those 4 s (a display frame a sixtieth
+at most). What waits then stays at about what the app deletes in 4 s.
 
 Reproduce: `cargo test -p nsh-core --release --lib -- --ignored big_rows_bench --nocapture` (a 480 pt list of rows of
 420 views each, 5 rows bound). Linux x64, release:
@@ -2685,6 +2695,41 @@ cache. The native typesetting time saved is not measured here.
 ```sh
 cargo test -p nsh-core --release bench_ticking_labels -- --ignored --nocapture
 ```
+
+## Plain lines of text (Android)
+
+A text in one style that is limited to one line with an ellipsis at its end is a `TextLayouts.PlainLine`, whether it
+fits or is cut: drawn with one `Canvas.drawText`, without spans, `PrecomputedText` or `StaticLayout`
+(`TextLayouts.cuts` and `plain` say which texts exactly). Only Java changes: the ops and mount items of a commit are
+the same.
+
+Against `e6082ad2b`, 2026-12-26 and 27, release runtime, in an app that is not debuggable and is compiled ahead of time
+(`cmd package compile`, `speed`, and `everything` on the Huawei), in turn with two packages of `main`: ms from an update
+to Android's frame commit callback, with 95% intervals, 20 runs of four openings without the first, each page opened
+from a native one in a new `NshView`. The first four pages have plain lines. The others have none and are laid out as
+on `main`. The holdings, the watchlist, the cards and the narrow prices are from 7166b9d05, the others from 89fcf3a08:
+
+| Page | Honor BKQ-AN00, Android 17: before | Change | 95% | Redmi 26020RN1AC, Android 16: before | Change | 95% | Huawei WLZ-AL10, Android 12: before | Change | 95% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 holdings rows | 47.2 | −4.1 (−9%) | −5.5 to −2.8 | 146.9 | −19.0 (−13%) | −20.7 to −17.3 | 176.7 | −10.9 (−6%) | −14.9 to −7.0 |
+| 16 rows of a watchlist | 21.7 | −0.6 (−3%) | −1.9 to 0.7 | 34.9 | −2.7 (−8%) | −4.1 to −1.4 | 64.0 | −2.2 (−3%) | −4.2 to −0.2 |
+| 240 names of 14 characters, cut off | 34.2 | −6.9 (−20%) | −8.4 to −5.4 | 98.1 | −44.2 (−45%) | −45.8 to −42.7 | 136.8 | −34.3 (−25%) | −37.6 to −31.1 |
+| 240 names of 20 characters, cut off | 34.7 | −7.9 (−23%) | −9.2 to −6.6 | 101.2 | −46.6 (−46%) | −48.9 to −44.2 | 138.5 | −36.0 (−26%) | −38.7 to −33.3 |
+| 40 cards | 26.1 | −0.5 (−2%) | −2.0 to 1.0 | 46.6 | +1.0 (+2%) | −0.5 to 2.5 | 76.2 | 0.0 (0%) | −2.5 to 2.5 |
+| 240 prices in a box narrower than they are | 42.0 | −0.5 (−1%) | −1.4 to 0.3 | 146.8 | +0.2 (+0.1%) | −2.8 to 3.2 | 167.0 | −0.4 (−0.3%) | −4.8 to 4.0 |
+| 240 names of 14 characters, on two lines | 35.0 | +0.4 (+1%) | −0.7 to 1.5 | 135.4 | −0.8 (−0.6%) | −3.7 to 2.2 | 142.9 | +0.2 (+0.2%) | −4.9 to 5.4 |
+| 240 texts of about 45 characters, on two lines | 49.0 | 0.0 (0%) | −1.3 to 1.3 | 166.8 | −0.8 (−0.5%) | −4.2 to 2.5 | 172.8 | +0.3 (+0.2%) | −4.3 to 4.9 |
+
+A short text without a limit of one line is no plain line, though it often fits on one: its box is not known when texts
+are prepared, on up to four threads. As a plain line that does not fit it would be prepared again on the engine thread
+alone. Tried that way, the prices in a narrow box took 6.1 ms (4%) longer on the Redmi (2.5 to 9.7). In an
+earlier revision, which tried texts that can wrap too, the names of 14 characters on two lines took 5.2 ms (4%) longer
+there and 2.9 ms (8%) on the Honor.
+
+Measure a page opened on its own as well as pages in turn in one view. In turn, after pages of plain lines, the page of
+texts of 45 characters took 8.4 ms (5%) longer on the Huawei, though it runs the same code (an earlier revision). A
+trace of another page that was slower in the same way there shows as many CPU cycles: the text workers had had less to
+do on the page before, and ran at 17 to 19% lower frequencies.
 
 ## The engine's turn under a stream of messages
 

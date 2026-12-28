@@ -147,6 +147,9 @@ jobs:
       - name: Test springs that interrupt springs in a browser
         run: node --test crates/nsh-platform-web/web/spring-browser.test.mjs
 
+      - name: Test the selection a field reports before an edit in a browser
+        run: node --test crates/nsh-platform-web/web/input-selection-browser.test.mjs
+
       - name: Test Tab wrapping inside a modal in a browser
         run: node --test crates/nsh-platform-web/web/modal-tab-browser.test.mjs
 
