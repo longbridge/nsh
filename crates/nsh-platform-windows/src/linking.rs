@@ -787,7 +787,7 @@ mod tests {
             class(&format!(".{note}")),
             folder_verb_key(&id),
         ];
-        let left: Vec<_> = gone.iter().filter(|key| exists(key)).collect();
+        let left: Vec<_> = gone.iter().filter(|key| exists(key)).cloned().collect();
         let kept = read_value(&command);
         let listed = exists(&list);
         for key in gone

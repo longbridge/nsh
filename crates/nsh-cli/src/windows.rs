@@ -1720,8 +1720,16 @@ mod tests {
         .join("\n");
         let at = step.find(&removes).unwrap_or_else(|| panic!("{step}"));
         // Without a login item the step ends early: after the links.
-        assert!(at < step.find("  if not RegQueryStringValue(").expect("the login item"));
-        assert!(at > step.find("  Exe := ExpandConstant").expect("the executable"));
+        assert!(
+            at < step
+                .find("  if not RegQueryStringValue(")
+                .expect("the login item")
+        );
+        assert!(
+            at > step
+                .find("  Exe := ExpandConstant")
+                .expect("the executable")
+        );
         // Only what starts this installation's executable.
         assert!(script.contains("and (CompareText(NshProgram(Command), Exe) = 0);\n  if Result then\n    RegDeleteKeyIncludingSubkeys("));
         assert!(script.contains("RegDeleteKeyIfEmpty(HKEY_CURRENT_USER, Key);"));
@@ -1758,11 +1766,21 @@ mod tests {
         let close = step
             .find("  while not NshClose(Exe) and NshRuns(Exe) do\n")
             .expect("closes the app");
-        assert!(close > step.find("<> usUninstall then\n    Exit;").expect("the step"));
+        assert!(
+            close
+                > step
+                    .find("<> usUninstall then\n    Exit;")
+                    .expect("the step")
+        );
         assert!(close < step.find("RegDelete").expect("removes keys"));
         assert!(step.contains("msgUninstallAppRunningError), ['O''Hare']), mbError, MB_OKCANCEL, IDCANCEL) <> IDOK then\n      Abort;\n"));
         // The Restart Manager's functions are the uninstaller's only.
-        assert_eq!(script.matches("@rstrtmgr.dll stdcall uninstallonly';").count(), 4);
+        assert_eq!(
+            script
+                .matches("@rstrtmgr.dll stdcall uninstallonly';")
+                .count(),
+            4
+        );
     }
 
     #[test]
