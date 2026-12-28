@@ -47,7 +47,11 @@ test("the first message builds a timer that runs beside the conversation", async
   await finish(app);
   expect(app.shows("What should we build?")).toBe(false);
   expect(app.shows("label:Version 1: First version")).toBe(true);
-  expect(app.texts().some((t) => /^\d+ lines of code and \d+ words in \d+ s$/.test(t))).toBe(true);
+  // The step, the footer and the source agree on how long it is.
+  await app.press("label:Copy the source");
+  const lines = (await app.clipboard())!.split("\n").length;
+  expect(app.shows(`text:${lines} lines`)).toBe(true);
+  expect(app.texts().some((t) => new RegExp(`^${lines} lines of code and \\d+ words in \\d+ s$`).test(t))).toBe(true);
   expect(app.shows("25:00")).toBe(true);
   await app.press("role:button[Start]");
   await app.clock!.runFor(10_000);
@@ -96,7 +100,14 @@ test("the source copied is the version on screen", async () => {
   await app.press("label:Add a 5-minute break");
   await finish(app);
   await app.press("label:Copy the source");
-  expect(await app.clipboard()).toContain("const BREAK = 5;");
+  const second = (await app.clipboard())!;
+  expect(second).toContain("const BREAK = 5;");
+  const had = first!.split("\n");
+  const added = second.split("\n").filter((line) => !had.includes(line)).length;
+  const said = Number(app.texts().find((t) => /^\d+ lines changed$/.test(t))!.split(" ")[0]);
+  // A line that was there before, like a closing brace, can be added again.
+  expect(said).toBeGreaterThanOrEqual(added);
+  expect(app.texts().some((t) => t.startsWith(`${said} lines of code and `))).toBe(true);
 });
 
 test("a conversation keeps its messages and its draft, and goes on writing out of sight", async () => {
@@ -298,4 +309,35 @@ test("pressing the mascot sends nothing and keeps the draft", async () => {
   await app.press("label:Send");
   await finish(app);
   expect(app.shows("Hello")).toBe(true);
+});
+
+/** Presses the mascot `times` times, `gap` ms from one to the next, and lets it come to rest. */
+const poke = async (times: number, gap: number) => {
+  const app = await open("./fixtures/mascot.tsx", { platform: "macos", width: 300, height: 300, clock: {} });
+  app.clock!.pause();
+  for (let i = 0; i < times; i++) {
+    await app.press("id:mascot");
+    await app.clock!.runFor(gap);
+  }
+  await app.clock!.runFor(3000);
+  return app;
+};
+
+test("four quick presses make the mascot dizzy, slower or fewer ones do not", async () => {
+  expect((await poke(4, 200)).shows("text:Circles 4")).toBe(true);
+  expect((await poke(4, 600)).shows("text:Circles 4")).toBe(true);
+  expect((await poke(4, 800)).shows("text:Circles 0")).toBe(true);
+  expect((await poke(3, 200)).shows("text:Circles 0")).toBe(true);
+});
+
+test("the mascot has no timer waiting in the background, and goes on when the app is back", async () => {
+  const app = await open("./fixtures/mascot.tsx", { platform: "macos", width: 300, height: 300, clock: {} });
+  // The next blink and the next small move, at least.
+  expect(app.shows("text:Timers 0")).toBe(false);
+  await app.setLifecycle("background");
+  await app.clock!.runFor(20_000);
+  expect(app.shows("text:Timers 0")).toBe(true);
+  await app.setLifecycle("active");
+  await app.clock!.runFor(20_000);
+  expect(app.shows("text:Timers 0")).toBe(false);
 });

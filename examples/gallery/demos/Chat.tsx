@@ -16,6 +16,9 @@ const WITH_SIDEBAR = 640;
 const WITH_PANEL = 840;
 const WITH_BOTH = 1040;
 
+/** The strip over the conversation where no sidebar shows: its buttons, and nothing of the messages. */
+const BAR = terminal ? 0 : 54;
+
 /** What the empty state offers; `/` lists the rest. */
 const IDEAS = ["timer", "list", "motion"].map((id) => scenario(id).prompt);
 
@@ -208,7 +211,7 @@ export function Chat() {
     const come = createMotion(untracked(c.messages).length > 2 ? { enter: { duration: 180, easing: Easing.out(Easing.quad), keyframes: { opacity: [0, 1] } } } : {});
     return (
       // One selection across messages, over the rows that are mounted.
-      <View selectable style={{ flex: 1, ...come.style }}>
+      <View selectable style={{ flex: 1, marginTop: sidebar() ? 0 : BAR, ...come.style }}>
         <List
           ref={(r: ListRef) => {
             list = own = r;
@@ -222,8 +225,7 @@ export function Chat() {
           initialScrollAtEnd={start === null}
           maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40, animated: true }}
           keyboardDismissMode="interactive"
-          // Out from under the buttons that float over the top.
-          fadingEdgeLength={terminal ? 0 : { start: sidebar() ? 12 : 56, end: 0 }}
+          fadingEdgeLength={terminal ? 0 : { start: 12, end: 0 }}
           scrollbarInset={{ bottom: composer() }}
           scrollEventThrottle={100}
           // A card that grows with a layout animation leaves the end behind;
@@ -239,7 +241,7 @@ export function Chat() {
           onMomentumEnd={settled}
           onScrollEnd={settled}
           style={{ flex: 1 }}
-          contentStyle={{ paddingTop: terminal ? 0 : sidebar() ? 28 : 64, paddingBottom: composer() + (terminal ? 0 : 8) }}
+          contentStyle={{ paddingTop: terminal ? 0 : sidebar() ? 28 : 12, paddingBottom: composer() + (terminal ? 0 : 8) }}
         >
           {(item) => <MessageRow store={store} c={c} item={item} beside={beside()} onOpen={openApp} onMark={(at) => landing?.(at)} />}
         </List>
@@ -249,7 +251,7 @@ export function Chat() {
 
   const jump = follow(() => (following() || empty() ? 0 : 1), motion.settle);
 
-  /** Over the conversation where no sidebar shows: the conversations and a new one. */
+  /** Where no sidebar shows: the conversations and a new one. */
   const bar = (
     <View style={{ position: "absolute", top: terminal ? 0 : 10, left: gutter(), right: gutter(), flexDirection: "row", justifyContent: "space-between", pointerEvents: "box-none" }}>
       <If when={!terminal} else={<Button label="Conversations" variant="secondary" onPress={() => drawer.set(true)} />}>
@@ -338,7 +340,7 @@ export function Chat() {
   );
 }
 
-/** A round button on glass, over content that scrolls. */
+/** A round button of the strip over the conversation. */
 function GlassButton(props: { icon: "panel-left" | "pencil"; label: string; onPress: () => void }) {
   return (
     <View

@@ -273,7 +273,8 @@ export function createStore() {
       const latest = before?.versions().at(-1);
       const features = feature && latest ? [...latest.features, feature] : [];
       const ops = changes(latest?.code ?? "", timerCode(features));
-      const count = ops.filter((op) => op.kind === "add").length;
+      /** The lines this version adds, or the whole source of the first one. */
+      const count = feature ? ops.filter((op) => op.kind === "add").length : timerCode(features).split("\n").length;
       run.steps.set([
         { id: "plan", state: "running", title: feature ? "Plan the change" : "Plan the timer", note: feature ? followUps[feature].plan : "Seconds in a signal, a native ring" },
         { id: "write", state: "waiting", title: feature ? "Edit FocusTimer.tsx" : "Write FocusTimer.tsx", note: "" },
@@ -321,7 +322,7 @@ export function createStore() {
         });
       }
       batch(() => {
-        step("write", { state: "done", note: feature ? `${count} ${count === 1 ? "line" : "lines"} changed` : `${ops.length - 1} lines` });
+        step("write", { state: "done", note: `${count} ${count === 1 ? "line" : "lines"}${feature ? " changed" : ""}` });
         step("run", { state: "running" });
         run.doing.set("Running it");
         // The version before is in view when the change reaches it.
@@ -329,7 +330,7 @@ export function createStore() {
       });
       await wait(700);
       const done = applied(ops, ops.length);
-      lines = feature ? count : ops.length - 1;
+      lines = count;
       version = (latest?.number ?? 0) + 1;
       batch(() => {
         artifact.versions.update((list) => [...list, { number: version!, name: feature ? followUps[feature].version : "First version", features, code: done.code, added: feature ? done.added : [] }]);
