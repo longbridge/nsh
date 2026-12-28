@@ -129,6 +129,7 @@ impl<M: TextEngine> Core<M> {
             pending,
             perspective,
         } = style;
+        view.normalize_overflow(self.nodes[key as usize].kind == Kind::Native);
         if animated
             .iter()
             .any(|(p, _)| matches!(p, AnimationProp::BackgroundColor))
@@ -179,11 +180,20 @@ impl<M: TextEngine> Core<M> {
         resolved: &classes::ResolvedClassStyle,
     ) {
         self.set_class_props_shared(key, resolved.props.as_ref());
+        let native = self.nodes[key as usize].kind == Kind::Native;
+        let view = match &resolved.view {
+            Some(v) if !native && v.overflow_visible => {
+                let mut plain = (**v).clone();
+                plain.normalize_overflow(false);
+                (plain != ViewStyle::DEFAULT).then(|| Rc::new(plain))
+            }
+            _ => resolved.view.clone(),
+        };
         self.install_style(
             key,
             StyleRecord {
                 layout: resolved.layout.clone(),
-                view: resolved.view.clone(),
+                view,
                 text: resolved.text.clone(),
                 paint: resolved.paint.clone(),
                 animated: Vec::new(),

@@ -1050,7 +1050,7 @@ impl Default for Borders {
 }
 
 /// Visual (non-layout) properties of a native view.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ViewStyle {
     /// Background fill.
     pub background_color: Color,
@@ -1066,6 +1066,10 @@ pub struct ViewStyle {
     pub opacity: f32,
     /// Clip children to the (rounded) bounds.
     pub overflow_hidden: bool,
+    /// `overflow: "visible"` was set explicitly rather than left unset: native
+    /// components read it on Android, and the core clears it on every other kind.
+    #[doc(hidden)]
+    pub overflow_visible: bool,
     /// Static transform, around the view's center.
     pub transform: Transform,
     /// `tintColor`: recolors an image's opaque pixels.
@@ -1128,6 +1132,45 @@ pub struct ViewStyle {
     /// Not a style: the core sets it at mount time, always `false` off a
     /// terminal.
     pub label_arrow_only: bool,
+}
+
+/// The explicit-visible marker is bookkeeping, not what the style shows:
+/// styles that look the same print the same (as `Pending`).
+impl std::fmt::Debug for ViewStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewStyle")
+            .field("background_color", &self.background_color)
+            .field("border_radius", &self.border_radius)
+            .field("corner_radius", &self.corner_radius)
+            .field("continuous_corners", &self.continuous_corners)
+            .field("borders", &self.borders)
+            .field("opacity", &self.opacity)
+            .field("overflow_hidden", &self.overflow_hidden)
+            .field("transform", &self.transform)
+            .field("tint_color", &self.tint_color)
+            .field("accent_color", &self.accent_color)
+            .field("elevation", &self.elevation)
+            .field("transform_origin", &self.transform_origin)
+            .field("object_position", &self.object_position)
+            .field("image_rendering", &self.image_rendering)
+            .field("backface_hidden", &self.backface_hidden)
+            .field("effects", &self.effects)
+            .field("blend_mode", &self.blend_mode)
+            .field("backdrop_material", &self.backdrop_material)
+            .field("glass_effect", &self.glass_effect)
+            .field("glass_tint_color", &self.glass_tint_color)
+            .field("glass_interactive", &self.glass_interactive)
+            .field("macos_backdrop", &self.macos_backdrop)
+            .field("windows_backdrop", &self.windows_backdrop)
+            .field("outline", &self.outline)
+            .field("hidden", &self.hidden)
+            .field("cursor", &self.cursor)
+            .field("transition", &self.transition)
+            .field("animation", &self.animation)
+            .field("shows_label", &self.shows_label)
+            .field("label_arrow_only", &self.label_arrow_only)
+            .finish()
+    }
 }
 
 /// `transformOrigin`: the point transforms rotate and scale around.
@@ -1753,6 +1796,14 @@ impl ViewStyle {
             ..CornerRadii::circular(radii)
         }
     }
+
+    /// Drops the explicit `overflow: "visible"` marker on anything but a
+    /// native component, where it equals unset.
+    pub(crate) fn normalize_overflow(&mut self, native: bool) {
+        if !native {
+            self.overflow_visible = false;
+        }
+    }
 }
 
 impl Default for ViewStyle {
@@ -1776,6 +1827,7 @@ impl ViewStyle {
         borders: Borders::NONE,
         opacity: 1.0,
         overflow_hidden: false,
+        overflow_visible: false,
         transform: Transform::IDENTITY,
         tint_color: None,
         accent_color: None,
@@ -4936,7 +4988,14 @@ impl Style {
                 .retain(|(k, _)| *k != key && !longhands.contains(k));
         }
         match value {
-            V::Default => return self.apply_value(key, &key.default_value()),
+            V::Default => {
+                if key == K::Overflow {
+                    self.view.overflow_hidden = false;
+                    self.view.overflow_visible = false;
+                    return Ok(());
+                }
+                return self.apply_value(key, &key.default_value());
+            }
             V::Deferred(text, probe) => {
                 self.apply_value(key, probe)?;
                 self.pending.current_values.push((key, text.clone()));
@@ -5214,7 +5273,10 @@ impl Style {
             }
             (K::TransformOrigin, V::TransformOrigin(v)) => self.view.transform_origin = *v,
             (K::Opacity, V::Number(n)) => self.view.opacity = n.0.clamp(0.0, 1.0),
-            (K::Overflow, V::Bool(v)) => self.view.overflow_hidden = *v,
+            (K::Overflow, V::Bool(v)) => {
+                self.view.overflow_hidden = *v;
+                self.view.overflow_visible = !*v;
+            }
 
             // Text
             (K::Color, V::Color(c)) => self.text.color = *c,
@@ -6527,6 +6589,44 @@ mod tests {
             patch.apply(&mut replayed);
             check(&replayed);
         }
+    }
+
+    #[test]
+    fn overflow_tracks_explicit_visible_hidden_and_unset() {
+        use StyleValue::{Null, Str};
+        assert_eq!(
+            StyleKey::Overflow.parse_value(Str("visible")).unwrap(),
+            PropertyValue::Bool(false)
+        );
+        let mut style = Style::default();
+        assert!(!style.view.overflow_hidden && !style.view.overflow_visible);
+        style.set("overflow", Str("visible")).unwrap();
+        assert!(!style.view.overflow_hidden && style.view.overflow_visible);
+        style.set("overflow", Str("hidden")).unwrap();
+        assert!(style.view.overflow_hidden && !style.view.overflow_visible);
+        style.set("overflow", Str("visible")).unwrap();
+        style.set("overflow", Null).unwrap();
+        assert!(!style.view.overflow_hidden && !style.view.overflow_visible);
+
+        let mut patch = StylePatch::default();
+        let mut s = Style::default();
+        patch.set(&mut s, "overflow", Str("visible")).unwrap();
+        assert!(s.view.overflow_visible);
+        let mut replay = Style::default();
+        replay.view.overflow_hidden = true;
+        patch.apply(&mut replay);
+        assert!(!replay.view.overflow_hidden && replay.view.overflow_visible);
+
+        let mut s = Style::default();
+        s.apply_value(StyleKey::Overflow, &PropertyValue::Bool(true))
+            .unwrap();
+        assert!(s.view.overflow_hidden && !s.view.overflow_visible);
+        s.apply_value(StyleKey::Overflow, &PropertyValue::Bool(false))
+            .unwrap();
+        assert!(!s.view.overflow_hidden && s.view.overflow_visible);
+        s.apply_value(StyleKey::Overflow, &PropertyValue::Default)
+            .unwrap();
+        assert!(!s.view.overflow_hidden && !s.view.overflow_visible);
     }
 
     #[test]
