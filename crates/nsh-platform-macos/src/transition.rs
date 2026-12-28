@@ -33,7 +33,7 @@ use nsh_core::{
     AttributedText, Bounds, LayoutAnimation, Matrix, Points, SharedResize, Size, TransformKind,
     ViewKind, ViewStyle,
     canvas::Damage,
-    transition::{self, Extra},
+    transition::{self, CarriedFrame, Extra},
 };
 
 use crate::{
@@ -225,6 +225,29 @@ pub(crate) fn frame_changed(
         }
     });
     view.moved();
+}
+
+/// `view` goes on with a move it took over ([`resume_frame`]), a shared
+/// element's: its children follow the frame as [`frame_changed`] says.
+/// Nothing when its frame does not animate.
+pub(crate) fn follow_content(view: &NshView, resize: SharedResize, size: Size<Points>) {
+    if let Some(live) = view.state_mut().live.as_deref_mut() {
+        live.follow_content(resize, size);
+    }
+    view.moved();
+}
+
+/// `view` goes on with the move `carried` of the view whose place it takes at
+/// `start` (`MountItem::FrameFrom`), which its frame already shows.
+pub(crate) fn resume_frame(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    carried: CarriedFrame,
+    start: Bounds<Points>,
+) {
+    if !reduce_motion(surface) && !navigated(view) {
+        animate(surface, view, |live| live.resume_frame(carried, start));
+    }
 }
 
 /// Properties macOS currently animates per frame. Foreground `filter: blur()`

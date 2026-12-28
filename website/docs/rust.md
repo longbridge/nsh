@@ -143,6 +143,10 @@ the open page loads the new runtime by itself. `cargo run` starts the same root 
 (`src/main.rs`), and native apps that embed NSH mount a Rust root with `AppSource::Rust` on the `AppView` of macOS,
 Windows, Linux, GPUI and iOS.
 
+You can also build and ship your own Windows executable from `src/main.rs` instead of using `nsh package`. See
+[Using your own Rust executable](./windows.md#using-your-own-rust-executable) for the Windows manifest and resources,
+`run_app` exit cleanup, and `--nsh-unregister`.
+
 Code for every platform, the web included, uses NSH's services: `fetch` for HTTP
 ([Networking](./networking.md#from-rust-components)), `timer`, `set_timeout` and `set_interval` for waiting,
 `nsh_core::time::Instant` and `nsh_core::time::unix_ms()` for the clock. `background` and `blocking` run work on the
@@ -209,8 +213,9 @@ Both paths are scoped to the loaded NSH app. The data path matches `process.data
 root. On Android the defaults are `filesDir/nsh/<app id>` and `cacheDir/nsh/<app id>`.
 
 Handle `None` when a path is unavailable, such as on the web, in headless tests without configured paths,
-or for the cache path when disk caching is off. Create the directory before writing. To use a path in background
-work, read it on the engine thread and pass the returned `PathBuf` to the worker.
+or for the cache path when disk caching is off. Create the directory before writing. `nsh_core::data_dir()`
+and `nsh_core::cache_dir()` also work inside `blocking`. In `background`, or on a thread you start yourself, they return
+`None`: read the path first and move the returned `PathBuf` there.
 
 ```rust
 let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));

@@ -321,6 +321,7 @@ impl<M: TextEngine> Core<M> {
         // Swap the slot in place in both logical and layout child vectors.
         self.cull_epoch += 1;
         self.invalidate_column(parent);
+        self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
         self.nodes[new_key as usize].parent = parent;
         // The placeholder's key is freed below: what the parent settled of
@@ -335,7 +336,7 @@ impl<M: TextEngine> Core<M> {
         self.slots.remove(old_id as usize);
         self.layout.remove(old_layout);
         self.components.owners.remove(&old_id);
-        self.forget_node_extras(old_id);
+        self.forget_node_extras(old_id, true);
 
         // Apply the new child's attachment bookkeeping (mirroring `insert_with_mode`).
         self.set_hidden_in_text(new_key, false);
@@ -352,6 +353,7 @@ impl<M: TextEngine> Core<M> {
             self.focus_moved = true;
         }
         self.ch_changed(new_key);
+        self.font_sized_changed(new_key);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(new_key);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
@@ -365,8 +367,8 @@ impl<M: TextEngine> Core<M> {
         }
         self.take_from(new_key, parent);
         self.groups_changed(new_key, parent);
-        if !self.containers.is_empty() {
-            self.container_moved(new_key);
+        if !self.containers.is_empty() || self.left_containers > 0 {
+            self.container_moved(new_key, NO_KEY);
         }
         let child_node = &self.nodes[new_key as usize];
         if child_node
@@ -465,6 +467,7 @@ impl<M: TextEngine> Core<M> {
         {
             before = Some(bar);
         }
+        self.selected_texts_changed(parent);
         let Some(depth) = self
             .depth_outside(child, parent)
             .filter(|_| child != self.root)
@@ -517,6 +520,7 @@ impl<M: TextEngine> Core<M> {
                 .root
                 .as_ref()
                 .is_some_and(|r| r.held);
+        self.list_motion.taken_from = None;
         if old_parent != NO_KEY {
             self.unlink_inner(
                 child,
@@ -645,6 +649,7 @@ impl<M: TextEngine> Core<M> {
             self.focus_moved = true;
         }
         self.ch_changed(child);
+        self.font_sized_changed(child);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(child);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
@@ -660,8 +665,8 @@ impl<M: TextEngine> Core<M> {
         // it is: what differs from what it took where it was is made again.
         self.take_from(child, parent);
         self.groups_changed(child, parent);
-        if !self.containers.is_empty() {
-            self.container_moved(child);
+        if !self.containers.is_empty() || self.left_containers > 0 {
+            self.container_moved(child, old_parent);
         }
         let child_node = &self.nodes[child as usize];
         if child_node
@@ -775,8 +780,18 @@ impl<M: TextEngine> Core<M> {
 
     /// Detaches `key` from its parent (Remove op).
     pub(super) fn detach(&mut self, key: Key) {
+        self.detach_from_view(key, true);
+    }
+
+    /// [`Self::detach`], out of the native view it is in too when
+    /// `emit_remove`.
+    pub(super) fn detach_from_view(&mut self, key: Key, emit_remove: bool) {
+        let old_parent = self.nodes[key as usize].parent;
         self.input_bar_moves(key);
-        self.unlink(key, true);
+        self.unlink(key, emit_remove);
+        if (!self.containers.is_empty() || self.left_containers > 0) && old_parent != NO_KEY {
+            self.container_detached(key, old_parent);
+        }
         let mut keys = self.components.executor.keys.borrow_mut();
         if keys.has_tracked_hosts()
             && (!self.nodes[key as usize].children.is_empty()
@@ -809,6 +824,9 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
         self.note_departure(key);
+        if !self.lists.is_empty() {
+            self.note_taken_out(key);
+        }
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -834,6 +852,7 @@ impl<M: TextEngine> Core<M> {
             self.restoring_modal_focus = true;
         }
         let parent = self.nodes[key as usize].parent;
+        self.selected_texts_changed(parent);
         let kind = self.nodes[key as usize].kind;
         let ranked = self.nodes[key as usize].stack_rank() != (0, false);
         let defer = !in_reorder_batch && can_defer && {
@@ -1007,6 +1026,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.detached_children = false;
+        self.forget_child_order(parent);
+        let node = &mut self.nodes[parent as usize];
         let layout = node.layout;
         let mut children = std::mem::take(&mut node.children);
         let mut kept = 0u32;
@@ -1197,8 +1218,11 @@ impl<M: TextEngine> Core<M> {
         }
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
+        self.forget_child_order(key);
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
+        self.font_sized_readers -= usize::from(node.rare().canvas_font_size.is_some());
+        self.left_containers -= usize::from(node.left_container());
         self.slots.remove(id as usize);
         if node.rare().parent_corners {
             self.parent_cornered.remove(&id);
@@ -1274,6 +1298,10 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(layout) = node.layout {
             self.layout.remove(layout);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if node.kind == Kind::Video {
+            self.release_video(node.id);
         }
         if node.created {
             self.mount.push(MountItem::Delete { id });

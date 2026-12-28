@@ -125,23 +125,29 @@
   the content of those that changed size). The platforms know nothing of the scope: before handing out the batch,
   the core leads each run of frames with the layout animation it takes, an empty one for the rest
   (`core/layout_scope.rs`), as the platforms animate a frame with the last `MountItem::LayoutAnimation` before it.
+  With reduced motion the core plays neither kind, except on `LayoutCurve::Keyboard`: the system still slides its
+  keyboard in, and what makes room for it moves along (`Core::layout_animates`). A commit's animation then goes out
+  without its phases, as the browser runtime ends `configureNext` (`onEnd`) with the batch it comes in.
   Insertions and removals are not scoped (their animations are decided per batch on iOS, Android and the web).
   A list's rows under a turn's layout animation (`core/list_motion.rs`): the core's `ScrollBy` that keeps what shows
   in place (an inverted list's distance from the end, the visible rows) applies at once on the platforms, and a
   recycled cell's frame was another row's. So each list's commit leads a run of frames without animation (the rows
   that stay where they showed when the turn began, moved by what the core scrolled the list since; the cells placed
   for another row, with their content, at their new place) and, after the scroll, the turn's animation with the
-  rows' new frames, which they slide to. The engine keeps frames of one view apart in different runs
-  (`keep_last_sets`).
+  rows' new frames, which they slide to. The engine keeps a view's last frame under each animation
+  (`keep_last_sets`). What a recycled cell showed before was never at its new place, so what is taken out of it goes
+  at once as well (`Core::drop_left_rows`), where the animation's `delete` would fade it out there. That is settled
+  before the shared elements pair: an old `sharedBounds` view on its way out of the cell crossfades as any other.
 - **A physical layout spring** (`LayoutCurve::Spring(Spring)`, `LayoutTransition::spring`): gpui-base's spring,
   `Spring::new(response_ms)` (critically damped, the undamped period `response_ms`) or `Spring::from_stiffness(k)`
   (a mass of 1, as Material 3 Expressive gives its springs), shaped by `.damping_ratio(ζ)`. It is the same `Spring`
   the animation graph's spring driver takes (stiffness, a damping coefficient, mass); the constructors give the
   coefficient from a ratio. `Spring::progress` is the closed form (underdamped, critically damped, overdamped) from
-  rest to the target, and `settle_ms` the time it stays within a thousandth of the target after: the curve times
-  itself, so `LayoutTransition::run_ms` (what the platforms time the animation by) is `settle_ms` for it and the
+  rest to the target, and `settle_ms` the time it stays within a thousandth of the target after (two for one that
+  overshoots visibly; the default 170 / 26 / 1 settles in 701 ms): the curve times itself, so
+  `LayoutTransition::run_ms` (what the platforms time the animation by) is `settle_ms` for it and the
   transition's `duration_ms` otherwise. The core's `transition.rs` (the desktops) and the web (a `linear()` easing of
-  its samples) follow `progress`; Android draws its samples piecewise linear (curve 6 of `Mounter.Transition`); iOS
+  its samples) follow `progress`; Android runs its closed form (`Spring.java`, curve 6 of `Mounter.Transition`); iOS
   gives the physics to `UISpringTimingParameters` in a `UIViewPropertyAnimator`, which settles by its own threshold,
   a few milliseconds from `settle_ms`. JS names one by its physics: a `type: "spring"` phase with `stiffness`,
   `damping` (the coefficient) or `mass`, the others `Animated.spring`'s defaults (170, 26, 1), decodes to
@@ -165,6 +171,13 @@
   draws the whole text in over its runs (`Live::text_color`, `transition::recolor`: when the text is one color before
   and after), the way it draws an animated `color`, so no frame typesets the text again; `nsh_core::animation::Animator` holds the graph with its bindings to views, gestures and scroll views
   and hands each bound view its `AnimValues`.
+- **Transform lists of different steps** (desktops, `mix_transform` in `transition.rs`): a list that lacks some of the
+  other's steps stands at their identity, so a class with a `translate-*` or a `scale-*` moves a view that also has
+  steps bound to animated values (`Toast`'s swipe, `bind_translate_x`). A step the new style lacks is lent to the list
+  until the transition ends (`Transform::push_lent`). `AnimationProp::Transform(i)` counts the style's own steps only:
+  a backend that goes through the list reads it with `Transform::animated_ops` or `Transform::matrix`, never the
+  animated value at a step's position in `ops()`. Lists that swap steps only `transform` has (a skew, a 3D rotation)
+  change at once.
 - **Style transitions on a spring** (`Transition::spring`: `transitionTimingFunction: "spring(k, c, m)"`, the class
   `ease-spring-[k,c,m]`, `Styled::ease_spring`): the same `Spring` a layout spring takes, released at rest (but see
   the next item), lasting
@@ -172,18 +185,30 @@
   `ElementRef::transition_time` and the platforms time by; `transitionDuration` is not used). The desktops step
   `Spring::progress` (`Curve::Physical`); iOS gives the physics to a `CASpringAnimation` per layer property (sublayer
   paths through `animate_geometry` too; implicit sublayer animations take a curve, `SPRING_CURVE`, without the
-  overshoot); Android interpolates the closed form in `Effects.transitionInterpolator` over the settle time it is
-  sent; the web a CSS `linear()` of its samples. Keyframes take no spring. A `cubic-bezier()` whose `y` leaves 0..1
+  overshoot); Android runs the closed form (`Spring.java`) over the settle time it is sent; the web a CSS `linear()` of its samples. Keyframes take no spring. A `cubic-bezier()` whose `y` leaves 0..1
   overshoots everywhere (nothing clamps `y`; colors and opacity clamp their values, as CSS does).
-- **A spring that interrupts a spring** keeps the speed on the desktops: `Timing::take_over` in `transition.rs`, for
+- **A spring that interrupts a spring** keeps the speed. On the desktops: `Timing::take_over` in `transition.rs`, for
   layout animations, style transitions, a text's color and a view removed while it appears. Each number goes on from
   the last frame at the speed it had there (`Mix` interpolates the numbers of a change in a fixed order, and notes
   their speeds when it is replaced), so a target set again changes nothing and one set back turns smoothly. A curve,
-  or a spring with a delay, starts from rest. The other platforms' springs start from rest each time (iOS's style
-  transitions but for a text's color, Android, the web). `transition/motion_tests.rs` films such motions and checks them frame by frame.
+  or a spring with a delay, starts from rest. `transition/motion_tests.rs` films such motions and checks them frame by
+  frame. Layout moves, style transitions and a text's color do so on Android and the web too, not a view removed
+  while it appears. Android's `Tween.java` (`takeOver`; `TweenTest`) holds the numbers of a move or a transition for its
+  `ValueAnimator`. The web's player goes on from the spring's damping ratio and frequency that `encode.rs` sends: a
+  layout move gets keyframes with a speed per number (`springFrames`), a CSS transition, which follows one curve, an
+  easing with one speed (`goOnSpringing`). That is exact while a change goes back and forth between two values; sent
+  to a third one, its numbers go on at the speed they have along their new way together, or from rest when the values
+  are of different kinds (a shadow and `none`). `web/spring-browser.test.mjs` checks both. On iOS, UIKit's layout
+  springs add up, so an interrupted one keeps its speed by itself; the springs NSH gives a layer (style transitions,
+  and what is drawn at a view's size in `Decor::apply_along`) replace each other, and take the speed over in
+  `spring.rs` as `initialVelocity`: one number per property, as in a CSS transition. A press can end before the first
+  frame. When the layer already shows the requested value, `interaction.rs` cancels a transition on that property
+  headed to a different value so the pressed style cannot appear after release.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
-  iOS waits for a view it has styled before, Android for one with a style to transition from). A text's color follows the same rules as on the desktops and is drawn the same way,
+  iOS waits for a view it has styled before, Android for one with a style to transition from). `Mounter.style` sets the
+  new style before the animator starts, so a transition with a delay puts the whole old look back first
+  (`tests/transition-delay/run.py`). A text's color follows the same rules as on the desktops and is drawn the same way,
   over the laid-out lines in an in-between color, as an animated `color` is: iOS steps a `transition::TextColor` per
   text (`transition::recolor` decides) on a display link that runs only while one moves (`interaction.rs`
   `TextColors`); on Android the `TEXT` item carries the text's one color (`uniform_color`) and `TextBox.recolor`
@@ -244,6 +269,16 @@ the core sends `MountItem::FrameContent` before the frame it applies to, and eac
 in step with the frame animation it already runs (the shared stepper `transition::Live` on the desktops), giving the view
 its own `overflow` back when the move ends or another frame replaces it. The view's own paint (background, border,
 corners, shadow) follows the frame unscaled.
+
+A move interrupted on its way (the pair changes places again, or its end is made anew) goes on from where it shows. The
+core has no animated values: it starts the new view where the old one was going, and puts a `MountItem::FrameFrom` at
+the head of the batch, while the old view is still there. The platform keeps how far that one shows from where it goes
+and how fast it moves, and adds both to the new view's start; the next frame then takes over as from an interrupted
+move of its own (`transition::CarriedFrames` on the desktops, `Tween.carried` on Android, `op_ff` on the web; iOS
+gives the new view what UIKit's additive animations of the old one's frame still have to run, `Carried` in `mount.rs`,
+and starts a size at rest). `FrameCarry` turns the old view's numbers into the new one's: by the zoom each is in,
+and for a view in the content by how far the old bounds' width or height is from its end. `core/tests/shared_motion.rs`
+films it. Corners start from the old view's own, not from those it shows.
 
 How a `sharedBounds` pair crossfades is decided in the core as well (`core/shared.rs`): which end fades, and where the
 old view is drawn relative to the new one, so that two ends with opaque backgrounds never let the back show through

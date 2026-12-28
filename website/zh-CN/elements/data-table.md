@@ -130,7 +130,7 @@ const page = signal({ start: 0, rows: load(0) });
 />
 ```
 
-对于在末尾不断增长的列表，设置 `hasMore`：当视野中的行进入最后一行的 `loadMoreThreshold`（默认 `20`）范围内时，`onLoadMore` 会针对每个行数触发一次。`loading` 为 true 时它会等待，`loadingView` 插槽显示在行的上方，行仍可滚动，插槽没有绘制内容的地方行仍可点按。没有行时显示 `empty` 插槽。
+对于在末尾不断增长的列表，设置 `hasMore`：当视野中的行进入最后一行的 `loadMoreThreshold`（默认 `20`）范围内时，`onLoadMore` 会触发一次，行数变化后才会再次触发：加载失败不会自动重试，换成行数恰好相同的另一批数据也不会再次触发。`loading` 为 true 时它会等待，`loadingView` 插槽显示在行的上方，行仍可滚动，插槽没有绘制内容的地方行仍可点按。没有行时显示 `empty` 插槽。
 
 内容超过几百万点后，滚动条跨越的是缩放后的范围，所以一百万行仍然可以滚动到每一行。
 
@@ -288,7 +288,9 @@ Rust 中，在外层视图的 `ElementRef` 上注册 `on_focus_in` / `on_focus_o
 
 ## 调整和移动列
 
-拖动列的尾部边缘会在 `minWidth` 和 `maxWidth` 之内调整宽度，`onColumnResize({ key, width })` 报告每一步。连续按两次边缘会把该列适配到最宽的文本和标题。拖动标题会移动列，并用一条线显示将放下的位置；`onColumnMove` 报告 `{ key, from, to, order }`，其中 `order` 按当前顺序包含所有列的 `key`，包括隐藏列。固定列只能在同一侧的固定列之间移动。`resizableColumns` 和 `movableColumns` 对整个表格开关这两项，列自己的 `resizable` 和 `movable` 优先。
+拖动列的尾部边缘会在 `minWidth` 和 `maxWidth` 之内调整宽度，`onColumnResize({ key, width })` 报告每一步。连续按两次边缘会把该列适配到最宽的文本和标题。
+
+拖动标题即可移动列，指示线标出放下的位置。如果目标列还没露出来，把指针停在滚动区的左边缘或右边缘，表格就会自动横向滚动。移开指针或松手即可停止。列移动后，`onColumnMove` 报告 `{ key, from, to, order }`，其中 `order` 按当前顺序包含所有列的 `key`，包括隐藏列。固定列只能在同一侧的固定列之间移动。`resizableColumns` 和 `movableColumns` 对整个表格开关这两项，列自己的 `resizable` 和 `movable` 优先。
 
 改变 `columns` 中 `key` 的顺序，表格会在各分区内按新顺序排列，列宽、标题、排序按钮和调整列宽的手柄都跟随 `key`。如果键的顺序不变，只改标题或显隐状态会保留用户拖动后的顺序。若要在拖动后重置或恢复列顺序，请在 `onColumnMove` 中按 `event.order` 同步调整 `columns` 中的列定义；重复传入上一次的键顺序不会重置表格。
 
@@ -296,7 +298,7 @@ Rust 中，在外层视图的 `ElementRef` 上注册 `on_focus_in` / `on_focus_o
 
 ## 铺满宽度
 
-应用事先不知道内容的列（查询结果、文件的字段）从内容和表格取得宽度。带 `autoFit` 的列在表格第一次有它的文字时，像 `fitColumn` 那样适配到最宽的文字和标题；在此之前用它的 `width`。每个 `key` 只适配一次：之后的数据不改变宽度，实时数据不会让列跳动；新 `key` 的列在它的行到来时适配。
+应用事先不知道内容的列（查询结果、文件的字段）从内容和表格取得宽度。`autoFit` 和 `fitColumn` 一样，测量视野中的行和前后各最多 500 行。若这些行里该列没有文字，列宽保持为 `width`。当你滚动到能看到该列文字的位置，或新数据在这个范围内补上文字时，表格会按标题和整个范围内最宽的文字适配列宽。每个 `key` 只适配一次，之后滚动或实时更新数据都不会改变适配出的宽度。新 `key` 的列在它的行到来时适配。
 
 各列比表格窄时，它们留出的宽度按 `grow` 的比例分给带 `grow` 的列，如同 CSS 的 `flex-grow`：加在它们的宽度（或适配出的宽度）上，各自不超过 `maxWidth`。份额随表格宽度变化；各列比表格宽时都不再伸长，表格横向滚动。用户调整过宽度、或应用设过宽度（`setColumnWidth`、`fitColumn`）的列保持那个宽度，不再伸长。伸长和自动适配本身不报告 `onColumnResize`；`columnWidths()` 给出显示的宽度。
 

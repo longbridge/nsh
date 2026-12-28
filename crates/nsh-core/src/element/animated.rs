@@ -780,8 +780,8 @@ impl Spring {
     }
 
     /// How long it takes, in milliseconds, released at rest, to stay within
-    /// a thousandth of its travel: how long a layout animation on it lasts.
-    /// 0 for a spring that never settles.
+    /// a thousandth of its travel (two while it overshoots): how long a
+    /// layout animation on it lasts. 0 for a spring that never settles.
     pub fn settle_ms(self) -> f32 {
         let Some((zeta, omega)) = self.oscillator() else {
             return 0.0;
@@ -790,7 +790,11 @@ impl Spring {
             // (1 + ω t) e^(-ω t) falls to 1/1000 at ω t = 9.233.
             9.233 / omega
         } else if zeta < 1.0 {
-            SETTLE / (zeta * omega)
+            // The decay e^(-ζ ω t) times a swing of up to 1 / √(1 - ζ²),
+            // which close to 1 is long: there it comes within 1/1000 later,
+            // before an overshoot smaller than that. This line follows that
+            // time to 0.1% from ζ = 0.98 up, and is at most 3% late below.
+            (SETTLE / zeta).max(9.233 - 30.0 * (1.0 - zeta)) / omega
         } else {
             // The slow root's term, whose weight is above 1, outlasts the fast one's.
             let root = (zeta * zeta - 1.0).sqrt();

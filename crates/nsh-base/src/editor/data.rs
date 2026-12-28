@@ -387,7 +387,7 @@ pub enum EditorOverviewRulerLane {
 pub enum EditorToken {
     /// Comments (italic).
     Comment,
-    /// Keywords, and operators that are words (`as`, `typeof`).
+    /// Keywords, storage modifiers and headings.
     Keyword,
     /// Strings, regular expressions, escapes.
     String,
@@ -401,6 +401,14 @@ pub enum EditorToken {
     Built,
     /// Removed lines.
     Deletion,
+    /// Bold markup text (no color of its own).
+    Bold,
+    /// Italic markup text (no color of its own).
+    Italic,
+    /// Operators colored by the theme's `syntax.operator` key (or as
+    /// `Keyword` when unset); the built-in highlighter emits this for
+    /// word operators (`as`, `typeof`, `in`) and leaves symbols plain.
+    Operator,
 }
 
 impl EditorToken {
@@ -416,6 +424,9 @@ impl EditorToken {
             Self::Attr => Token::Attr,
             Self::Built => Token::Built,
             Self::Deletion => Token::Deletion,
+            Self::Bold => Token::Bold,
+            Self::Italic => Token::Italic,
+            Self::Operator => Token::Operator,
         }
     }
 }
@@ -534,4 +545,19 @@ impl EditorEdit {
             text: text.into(),
         }
     }
+}
+
+/// A change of an editor's text (`onChange`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct EditorChange {
+    /// The whole new text.
+    pub value: SharedString,
+    /// The edits that turn the text before into `value`, the last in the
+    /// text first: applied one after another, each range is still where it
+    /// was. The text before is the last one reported, or the `value` the
+    /// app set since. Every caret and every match replaced has an edit of
+    /// its own (those that touch are one), undo and redo are edits too, and
+    /// an input method's text is one once it is committed.
+    pub edits: Vec<EditorEdit>,
 }

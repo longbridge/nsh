@@ -133,17 +133,22 @@ final class ShareReceiver {
     }
 
     /**
-     * Whether {@code uri}, handed over by another app, names a content it granted: never the app's own provider,
-     * whose files that app could not otherwise reach, nor a {@code file:} path.
+     * Whether {@code uri}, handed over by another app, names another app's content: never the app's own provider,
+     * whose files that app could not otherwise reach, nor a {@code file:} path. Null {@code ownAuthorities}: no.
      */
-    static boolean canRead(Context context, Uri uri, Set<String> ownAuthorities) {
-        if (!"content".equals(uri.getScheme())) return false;
+    static boolean foreign(Uri uri, Set<String> ownAuthorities) {
+        if (ownAuthorities == null || !"content".equals(uri.getScheme())) return false;
         String authority = uri.getAuthority();
         if (authority == null) return false;
         // A content URI may be qualified by a profile/user id.
         authority = authority.substring(authority.lastIndexOf('@') + 1);
         // Other providers may be hidden by Android package visibility.
-        if (ownAuthorities.contains(authority)) return false;
+        return !ownAuthorities.contains(authority);
+    }
+
+    /** Whether {@code uri} is {@link #foreign} content the app was granted explicitly. */
+    static boolean canRead(Context context, Uri uri, Set<String> ownAuthorities) {
+        if (!foreign(uri, ownAuthorities)) return false;
         try {
             int uid = android.os.Process.myUid();
             return context.checkUriPermission(uri, android.os.Process.myPid(), uid,
@@ -183,8 +188,9 @@ final class ShareReceiver {
             CharSequence title = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT);
             text = extra == null ? null : extra.toString();
             subject = title == null ? null : title.toString();
-        } catch (RuntimeException e) {
-            // Another type under the extra, or one the sender's classes made: nothing to take.
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            // Another type under the extra, one the sender's classes made, or extras made to exhaust the reader
+            // (Notifications.stringExtra): nothing to take.
             return null;
         }
         String clean = ShareText.text(text);
@@ -220,8 +226,8 @@ final class ShareReceiver {
                     }
                 }
             }
-        } catch (RuntimeException e) {
-            // A stream of another type, or one the sender's classes made: nothing to take.
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            // A stream of another type, or extras `sharedText` could not read either: nothing to take.
             uris.clear();
         }
         if (uris.isEmpty()) {

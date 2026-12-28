@@ -35,7 +35,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustCreate(
             packages: dir.join("packages"),
         })) as jlong,
         Err(err) => {
-            log::error!("cannot open the trust store in {}: {err}", dir.display());
+            crate::logger::early_error!("cannot open the trust store in {}: {err}", dir.display());
             0
         }
     }
@@ -67,7 +67,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustAddRoot(
             1
         }
         Err(err) => {
-            log::error!("invalid root key: {err}");
+            crate::logger::early_error!("invalid root key: {err}");
             0
         }
     }
@@ -90,7 +90,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_trustUpdateRevocations(
     match result {
         Ok(_) => 1,
         Err(err) => {
-            log::error!("revocation list refused: {err}");
+            crate::logger::early_error!("revocation list refused: {err}");
             0
         }
     }

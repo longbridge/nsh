@@ -637,10 +637,10 @@ struct ModalNav {
     /// gets it back when the modal closes, as a desktop dialog gives it
     /// back.
     restore: Option<NshView>,
-    /// A custom view of the window with the keyboard focus when it was
-    /// presented: it gets it back when the modal closes, if it is still a
-    /// shown, enabled stop of that window.
-    restore_focus: Option<NshView>,
+    /// A custom view or inline link of the window with the keyboard focus when
+    /// it was presented: it gets it back when the modal closes, if it is still
+    /// a shown, enabled stop of that window.
+    restore_focus: Option<crate::keyboard::FocusedStop>,
     /// The root view of the window of the app's own it is presented in
     /// (`ModalConfig::window`); `None`: the main window's.
     host: Option<NshView>,
@@ -1398,18 +1398,21 @@ impl Nav {
             crate::text_input::focus(&field);
             restored = true;
         }
-        // A custom view that had the focus gets it back too, if it is
-        // still a shown, enabled stop of a window no modal covers; a
-        // removed, disabled, hidden or replaced view restores nothing.
+        // A custom view or inline link that had the focus gets it back too, if
+        // it is still a shown, enabled stop of a window no modal covers; a
+        // removed, disabled, hidden or replaced stop restores nothing.
         if !restored
             && let Some(focus) = restore_focus
-            && focus.attached()
-            && crate::keyboard::is_stop(&focus)
-            && crate::text_input::focused_in(surface, crate::app_window::window_of(surface, &focus))
-                .is_none()
-            && is_ancestor(&scope, &focus)
+            && focus.view.attached()
+            && crate::keyboard::is_valid_stop(&focus)
+            && crate::text_input::focused_in(
+                surface,
+                crate::app_window::window_of(surface, &focus.view),
+            )
+            .is_none()
+            && is_ancestor(&scope, &focus.view)
         {
-            crate::keyboard::restore_control(surface, &focus);
+            crate::keyboard::restore_stop(surface, &focus);
         }
         match image {
             Some(picture) => {
@@ -1485,16 +1488,21 @@ impl Nav {
     /// first when it listens (it sends `Command::Back` when no listener
     /// takes it), else the innermost stack pops. Whether something took it.
     fn go_back(&mut self, surface: &Rc<Surface>) -> bool {
-        self.go_back_to(
+        self.go_back_in(
             surface,
             surface.root.state().events.contains(EventKind::BackPress),
+            Self::input_window(surface).as_ref(),
         )
     }
 
     /// Goes back to what [`Nav::back_target_in`] names.
-    fn go_back_to(&mut self, surface: &Rc<Surface>, back_press: bool) -> bool {
-        let window = Self::input_window(surface);
-        match self.back_target_in(back_press, window.as_ref()) {
+    fn go_back_in(
+        &mut self,
+        surface: &Rc<Surface>,
+        back_press: bool,
+        window: Option<&NshView>,
+    ) -> bool {
+        match self.back_target_in(back_press, window) {
             Some(Back::Stack(stack)) => self.back(surface, stack),
             Some(Back::Modal(id)) => self.request_close(surface, id),
             Some(Back::App) => surface.event(ROOT_ID, EventKind::BackPress, EventPayload::None),
@@ -1623,15 +1631,22 @@ impl Nav {
     }
 }
 
-/// `Command::Back`: goes back as without the app's listeners, once the
-/// batch being applied is in.
-pub(crate) fn default_back(surface: &Rc<Surface>) {
+/// `Command::Back`: goes back as without the app's listeners in window
+/// `window` (its root), if it is still open, once the batch being applied
+/// is in.
+pub(crate) fn default_back(surface: &Rc<Surface>, window: NodeId) {
     let key = surface.key();
     surface.ui_thread().invoke(move || {
-        if let Some(surface) = Surface::by_key(key)
-            && let Ok(mut nav) = surface.nav.try_borrow_mut()
-        {
-            nav.go_back_to(&surface, false);
+        let Some(surface) = Surface::by_key(key) else {
+            return;
+        };
+        let own = (window != ROOT_ID).then(|| crate::app_window::root_view(&surface, window));
+        // It closed meanwhile.
+        if matches!(own, Some(None)) {
+            return;
+        }
+        if let Ok(mut nav) = surface.nav.try_borrow_mut() {
+            nav.go_back_in(&surface, false, own.flatten().as_ref());
         }
     });
 }
@@ -1851,7 +1866,7 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     // (the modal's own stops take the focus as Tab reaches them). It gets
     // the focus back when the modal closes, as the field does; another
     // window keeps its own focus throughout.
-    let focus = crate::keyboard::focused_in(surface, window);
+    let focus = crate::keyboard::focused_stop_in(surface, window);
     crate::keyboard::blur_window(surface, window);
     m.restore = field;
     m.restore_focus = focus;
@@ -1967,15 +1982,18 @@ pub(crate) fn release(surface: &Rc<Surface>, view: &NshView) {
     {
         crate::text_input::focus(&field);
     }
-    // As the field: a custom view of the window gets the keyboard focus
-    // back when the modal leaves for its own window.
+    // As the field: a custom view or inline link of the window gets the
+    // keyboard focus back when the modal leaves for its own window.
     if let Some(focus) = restore_focus
-        && focus.attached()
-        && crate::keyboard::is_stop(&focus)
-        && crate::text_input::focused_in(surface, crate::app_window::window_of(surface, &focus))
-            .is_none()
+        && focus.view.attached()
+        && crate::keyboard::is_valid_stop(&focus)
+        && crate::text_input::focused_in(
+            surface,
+            crate::app_window::window_of(surface, &focus.view),
+        )
+        .is_none()
     {
-        crate::keyboard::restore_control(surface, &focus);
+        crate::keyboard::restore_stop(surface, &focus);
     }
 }
 

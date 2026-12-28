@@ -359,6 +359,9 @@ fn svg_size(text: &str) -> Result<(f64, f64), String> {
 /// holds). It reads the formats `nsh_core::font_data` does, which this
 /// crate cannot call (nsh-core depends on it): a format one reads, both do.
 fn font_family(data: &[u8]) -> Result<String, String> {
+    if data.is_empty() {
+        return Err("font is empty (0 bytes)".to_owned());
+    }
     let unwrapped = match data.get(..4) {
         Some(b"wOFF") => wuff::decompress_woff1(data),
         Some(b"wOF2") => wuff::decompress_woff2(data),
@@ -1103,5 +1106,11 @@ mod tests {
             assert_eq!(font_family(data).as_deref(), Ok("Pacifico"));
         }
         assert!(matches!(kind(Path::new("fonts/Inter.woff2")), Kind::Font));
+    }
+
+    #[test]
+    fn empty_font_reports_zero_bytes() {
+        let err = font_family(&[]).expect_err("empty font must fail");
+        assert!(err.contains("empty") && err.contains("0 bytes"), "{err}");
     }
 }

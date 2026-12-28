@@ -29,7 +29,8 @@ permissions:
 
 concurrency:
   group: gpui-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Main's runs finish: with hours of queue, each would cancel the last.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 defaults:
   run:
@@ -106,8 +107,9 @@ jobs:
 
       - name: Setup Rust
         if: runner.environment == 'github-hosted'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
 
       # The self-hosted runners are shared: install the toolchain without
@@ -122,15 +124,10 @@ jobs:
           rustup toolchain install stable --profile minimal -c clippy
           echo "$bin" >> "$GITHUB_PATH"
 
-      # huacnlee/cargo, and the dependencies' builds: main's runs save
-      # them, pull requests restore them.
+      # huacnlee/cargo; no cache, as few pull requests run this workflow
+      # (the action's `cache`).
       - name: Cargo
         uses: ./.github/actions/cargo
-        with:
-          cache: gpui
-          # The GPUI workspace's and the GPUI Kit example's, besides the
-          # main workspace's.
-          lockfiles: "**/Cargo.lock"
 
       # A workspace of its own: huacnlee/cargo builds the dependencies it
       # shares with the main workspace once (`shared-deps`). `--locked`: a
@@ -202,13 +199,12 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Cargo
         uses: ./.github/actions/cargo
-        with:
-          cache: gpui
-          lockfiles: "**/Cargo.lock"
 
       - name: Run tests in GPUI windows off the screen
         run: |

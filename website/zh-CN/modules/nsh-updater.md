@@ -21,8 +21,8 @@ import { checkForPackage, downloadPackage, restartToPackage, runningPackage, she
 | 平台 | `checkForUpdate` | `downloadUpdate`、`installAndRestart`、`installOnQuit` | 包 |
 | --- | --- | --- | --- |
 | macOS、Windows、Linux（打包后） | 检查来源 | 下载并替换应用 | 检查、下载，`restartToPackage` 重启进入新包 |
-| Android（直发 `.apk`） | 检查来源（`android-<arch>`，无精确匹配时回退到 `android`） | `downloadUpdate` 和 `installAndRestart` 下载、校验并拉起系统 APK 安装器（`installOnQuit` 拒绝） | 检查并下载；包在下次启动时运行 |
-| iOS、Android（`.aab` / `--link`） | 检查来源；`url` 是应用商店链接（`nsh update-manifest --link`） | 拒绝：引导用户打开 `url` | 检查并下载；包在下次启动时运行 |
+| Android（直发 `.apk`） | 检查来源（`android-<arch>`，无精确匹配时回退到 `android`） | `downloadUpdate` 和 `installAndRestart` 下载、校验并拉起系统 APK 安装器（`installOnQuit` 拒绝） | 检查、下载，`restartToPackage` 让新包就地接替应用运行 |
+| iOS、Android（`.aab` / `--link`） | 检查来源；`url` 是应用商店链接（`nsh update-manifest --link`） | 拒绝：引导用户打开 `url` | 检查、下载，`restartToPackage` 让新包就地接替应用运行 |
 | Web、开发运行、没有 `"updater"` 的应用 | 返回 `null` | 拒绝 | `checkForPackage` 返回 `null`，`runningPackage()` 为 `null`，`shellInfo()` 没有 `version` |
 
 它不需要任何能力声明，`capabilities.network` 对它不生效，因为应用代码无法决定这些请求发往哪里。请求走平台自己的网络栈，和 `fetch` 一样。
@@ -42,6 +42,8 @@ interface UpdatePromptOptions {
 像 [`checkForUpdate`](#checkforupdate) 一样检查新版本（`channel` 和 `locale` 与它的选项相同），然后用 NSH 内置的提示询问用户，就像 macOS 应用的 Sparkle：新版本、更新说明、「Skip This Version」「Remind Me Later」和「Install Update」，接着是下载进度和「Install and Relaunch」或「Install on Quit」。桌面上它是一个独立的小窗口；iOS 和 Android 上 `canInstall` 为 false，用系统提示框，「Update」打开更新的 `url`。样式固定。这个窗口属于 NSH，不属于应用：不需要 `nsh.json` 声明 `capabilities.windows`，也不计入它的 `max`。
 
 提示把用户选择的「跳过这个版本」和「以后自动下载并安装更新」保存在应用的数据目录。传 `quiet: true`（启动时或后台检查）时，已是最新版本、检查失败或用户跳过了这个版本都不显示任何东西；用户选择自动更新后，更新会在后台下载，并在应用退出时安装，不再询问。不传时（「检查更新…」菜单项），用户也会看到已是最新版本或检查失败的提示。提示显示后或没有需要显示的内容时 resolve，从不 reject。
+
+这个菜单项随时可用。另一个检查还在进行时（例如网络慢时的启动检查），提示会等它结束再检查；期间重复点击只给出一次结果，多余的调用立即 resolve。更新正在下载或安装时，提示窗口会回到最前，没有窗口时用提示框说明更新正在进行。已打开的提示始终安装它显示的版本，即使之后的检查又找到了更新的版本。
 
 ```tsx
 promptForUpdate({ quiet: true }); // 启动时
@@ -97,7 +99,7 @@ interface AppUpdate {
 const update = await checkForUpdate(wantsBeta() ? { channel: "beta" } : undefined);
 ```
 
-每个频道和默认来源按同样的规则检查：同一个 `publicKey`，只给更新的版本。所以离开频道不会降级：装着 `1.3.0-beta.2` 的应用改查默认来源后，拿到的是 `1.3.0`，不是 `1.2.0`。每个频道的清单照常用 `nsh update-manifest` 生成；频道里压缩包的相对 URL 按它自己的清单所在位置解析。
+每个频道和默认来源按同样的规则检查：同一个 `publicKey`，只给更新的版本。所以离开频道不会降级：装着 `1.3.0-beta.2` 的应用改查默认来源后，拿到的是 `1.3.0`，不是 `1.2.0`。频道的清单用 `nsh update-manifest --channel <名字>` 生成，应用就只从那个频道接受它。没加 `--channel` 的清单在任何来源都会被接受，所以面向所有人的版本可以在每个频道放同一个文件。频道里压缩包的相对 URL 按它自己的清单所在位置解析。
 
 ## downloadUpdate
 
@@ -152,7 +154,7 @@ Android 上，NSH 会在应用私有缓存目录中重新校验摘要并写出�
 | `ERR_NSH_UPDATE_PERMISSION_REQUIRED` | 仅 Android：用户从系统设置返回但未开启「安装未知应用」。已下载的 APK 会保留，可再次调用 `installAndRestart()` 重试。 |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | 确认 `checkForUpdate()` 找到了更新，且 `canInstall` 为 `true`（`installOnQuit` 仅支持桌面端）。 |
 
-Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起的名字；Windows 上逐个文件替换，有一个失败就全部恢复。
+Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起的名字；Windows 上逐个文件替换，有一个失败就全部恢复。在 Windows 上，如果当前应用自身以不允许删除共享的方式打开了安装目录内的文件（例如正在播放的本地视频或音频），`installAndRestart` 会等到应用退出并关闭窗口后再完成替换并启动新版本；如果退出时替换仍然失败，已安装的应用保持不变，保留已下载的更新包，失败写入日志，并重新启动旧版本。如果文件被其他程序占用，`installAndRestart` 会立即 reject 并保持应用打开，同时在系统报告占用进程时写出其名称。
 
 ## installOnQuit
 
@@ -208,9 +210,9 @@ function downloadPackage(onProgress?: ((progress: UpdateProgress) => void) | nul
 function restartToPackage(): Promise<void>;
 ```
 
-在 macOS、Windows 和 Linux 上，应用会像调用 `Application.restart()` 一样重启，随后运行下载好的包。Promise 仅在失败时结束。
-启用更新功能后，若还没有下载好的包，调用会以 `ERR_NSH_UPDATE_NOT_DOWNLOADED` 拒绝。请先调用 `downloadPackage()`。
-在 iOS 和 Android 上，下载好的包会在下次启动时运行，此时调用会以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
+重启应用并进入下载好的包。本次运行像用户退出应用时那样结束，所以 Promise 仅在失败时结束。在 macOS、Windows 和 Linux 上，应用会像调用 `Application.restart()` 一样重新启动。iOS 和 Android 上的应用无法自己重新启动，新包会在同一个进程和视图中接替本次运行：应用从第一个页面开始，已保存的数据都在，只存在于内存中的内容会丢失。两种情况下，新包的第一次运行都是[试运行](#下次启动时)。
+在 iOS 和 Android 上，如果同一进程中还有另一个视图在运行该应用（或已加载、尚未显示），调用会以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，新包会在应用下次启动时运行。
+启用更新功能后，若还没有下载好的包，调用会以 `ERR_NSH_UPDATE_NOT_DOWNLOADED` 拒绝：请先调用 `downloadPackage()`。
 
 ### runningPackage
 
@@ -246,7 +248,7 @@ interface ShellInfo {
 
 ### 下次启动时
 
-应用运行通过验证、且比自带构建号更新的最新包。新包第一次运行是试运行：从第一帧起运行 10 秒，或用户退出应用后，它成为已安装的包。如果它启动失败、VM 被停止，或在此之前应用崩溃，应用会回到之前运行的包（或自带的代码），并删除新包。包以已安装应用的身份运行：使用它的 id、URL scheme 和更新来源，能力最多为已安装应用声明的能力。构建号更新的应用更新会替换旧构建的包。
+应用运行通过验证、且比自带构建号更新的最新包。新包第一次运行是试运行：从第一帧起运行 10 秒，或用户退出应用后，它成为已安装的包。如果它启动失败、VM 被停止，或在此之前应用崩溃，应用会回到之前运行的包（或自带的代码），并删除新包。用户退出时，如果应用代码（例如 `quit` listener）阻塞超过 200 毫秒而被强行中止，也按失败处理；只是在等待 promise 则不算。包以已安装应用的身份运行：使用它的 id、URL scheme 和更新来源，能力最多为已安装应用声明的能力。构建号更新的应用更新会替换旧构建的包。
 
 ```tsx
 import { checkForPackage, downloadPackage, restartToPackage } from "nsh/updater";
@@ -254,8 +256,8 @@ import { checkForPackage, downloadPackage, restartToPackage } from "nsh/updater"
 const found = await checkForPackage();
 if (found) {
   await downloadPackage();
-  // 桌面端：立即重启。iOS 和 Android：下次启动时运行。
-  await restartToPackage().catch(() => {});
+  // 包会在下次启动时运行。用户同意后，也可以立即重启进入它：
+  await restartToPackage();
 }
 ```
 
@@ -319,7 +321,7 @@ interface InstalledExtension {
 
 ## 进行中的调用
 
-同一时间只运行一个检查、下载或安装：其中一个进行时再调用任何一个都会 reject。进行期间请禁用按钮。
+同一时间只运行一个检查、下载或安装。检查进行时的调用会等它结束，所以启动时的检查不会妨碍用户自己发起的检查。下载或安装进行时的调用会 reject：进行期间请禁用按钮。
 
 ```tsx
 import { openUrl, signal } from "nsh";
@@ -369,6 +371,7 @@ export const install = () =>
 | `allowHttp` | boolean | 配合 `source: "runtime"`，允许使用明文 HTTP 运行时更新源 |
 | `channels` | object | 频道名（字母、数字、`-`、`_`、`.`）到它的清单 HTTPS URL，供 `checkForUpdate({ channel })` 使用。需要 `publicKey` |
 | `publicKey` | string | 给清单签名（`latest.json.sig`）的 Ed25519 公钥。使用 `url` 或 `channels` 时必填 |
+| `replaces` | string[] | 应用以前用过的 id：用这些 id 安装的应用会接受这个应用的清单，其他应用会拒绝 |
 | `packages.roots` | string[] | 根公钥（`nsh keygen` 的 `root.pub`），由它们认证的发布密钥为应用的 [OTA 包](#ota-更新)签名。没有它时应用不运行任何包 |
 | `packages.source` | `"runtime"` | 应用代码在每次检查时指定包清单：`checkForPackage({ url })`。需要 `publicKey`；`github` 和 `url` 可以不写 |
 | `packages.allowHttp` | boolean | 配合 `source: "runtime"`：更新源可以是明文 HTTP。通过明文 HTTP 提供的签名、说明和包必须与清单同源 |

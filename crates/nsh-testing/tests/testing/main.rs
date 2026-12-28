@@ -538,7 +538,7 @@ fn a_press_fails_on_a_view_another_covers() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 11);
+    assert_eq!(results.len(), 13);
 }
 
 #[test]
@@ -547,7 +547,7 @@ fn a_press_finds_views_where_their_transforms_draw_them() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 6);
+    assert_eq!(results.len(), 8);
 }
 
 #[test]
@@ -754,7 +754,7 @@ fn a_selection_across_a_lists_rows_names_the_items_of_its_ends() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 14);
+    assert_eq!(results.len(), 15);
 }
 
 #[test]
@@ -1282,10 +1282,12 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
 
 mod controlled_input;
 mod drag;
+mod drag_escape;
 mod list_reclaim;
 mod region_twice;
 mod scroll_ownership;
 mod scrollbar;
+mod select_all;
 
 /// #5306: a child JS moves into a new view inside a `Button` leaves the
 /// button's own children.
@@ -1440,6 +1442,20 @@ fn a_rust_components_event_handler_runs_in_one_batch() {
         ..test_run(None)
     };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/handler-batch");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn an_editors_line_number_texts_stand_beside_the_lines_in_view() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/editor-line-numbers");
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
@@ -1739,7 +1755,7 @@ fn desktop_back_dismisses_overlays_before_stacks_and_dialogs() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 21);
+    assert_eq!(results.len(), 24);
 }
 
 #[test]

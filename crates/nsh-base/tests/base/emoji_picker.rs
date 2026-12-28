@@ -319,6 +319,22 @@ fn the_apps_recent_emoji_lead_and_its_annotations_name_them() {
 }
 
 #[test]
+fn turkish_names_match_whatever_the_case_of_their_i() {
+    let mut app = start(HarnessProps {
+        annotations: vec![EmojiAnnotation::new("😀", "İLHAM").keywords(["IŞIK"])],
+        ..props()
+    });
+    for query in ["ilham", "İlham", "ışık"] {
+        type_in(&mut app, query);
+        app.wait_for_gone("role:option[thumbs up]", Duration::from_secs(5))
+            .unwrap();
+        see(&mut app, "highlighted:😀");
+        clear_query(&mut app);
+        app.wait_for("role:option[thumbs up]").unwrap();
+    }
+}
+
+#[test]
 fn groups_and_the_newest_version_choose_what_shows() {
     let mut app = start(HarnessProps {
         emoji_version: Some("15".into()),

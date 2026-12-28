@@ -1,7 +1,12 @@
 //! Typed native events: what the `on_*` methods of elements hand their
 //! listeners, decoded from the platform's [`EventPayload`].
 
-use std::{borrow::Cow, cell::RefCell, rc::Weak, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    rc::Weak,
+    sync::Arc,
+};
 
 use super::{builder::Listener, task::Executor};
 use crate::{
@@ -37,6 +42,9 @@ pub struct FileDropEvent {
     /// An item the drag offers as a file too (a promised file, picture
     /// data) arrives as that file only.
     pub links: Vec<String>,
+    /// The modifier keys held as the files were let go: on AppKit, GTK,
+    /// Win32 and the Web; none elsewhere.
+    pub modifiers: crate::keymap::Modifiers,
 }
 
 /// Local files or directories, or web links, a drag offers to an element
@@ -230,6 +238,14 @@ pub struct WebNavigation {
     pub can_go_forward: bool,
 }
 
+/// A GPU view could not draw ([`super::GpuView::on_error`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GpuViewErrorEvent {
+    /// What failed, without driver diagnostics or panic details.
+    pub message: String,
+}
+
 /// A device refused a shader fill's pipeline ([`super::ShaderView::on_error`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -336,6 +352,34 @@ impl Drop for DownloadTarget {
             *target.borrow_mut() = self.previous.take();
         });
     }
+}
+
+crate::pooled_thread_local! {
+    /// What [`scroll_landed`] answers while an `on_scroll_end` runs.
+    static SCROLL_LANDED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Restores what [`scroll_landed`] answered before when it drops.
+pub(crate) struct ScrollLanded(Option<bool>);
+
+impl Drop for ScrollLanded {
+    fn drop(&mut self) {
+        SCROLL_LANDED.with(|landed| landed.set(self.0));
+    }
+}
+
+/// Has [`scroll_landed`] answer `landed` to the event dispatched now.
+pub(crate) fn with_scroll_landed(landed: Option<bool>) -> ScrollLanded {
+    ScrollLanded(SCROLL_LANDED.with(|l| l.replace(landed)))
+}
+
+/// In a scroll view's `on_scroll_end`: whether it rests where the last
+/// `scroll_to` sent it, moved along with the content where the core kept
+/// that in place, rather than where the user took it. `None` when nothing
+/// sent it anywhere, or the end can be that of a scroll before that one.
+#[doc(hidden)]
+pub fn scroll_landed() -> Option<bool> {
+    SCROLL_LANDED.with(Cell::get)
 }
 
 /// Sets the web view a download event dispatched now belongs to.
@@ -600,6 +644,12 @@ pub(crate) fn message(p: &EventPayload) -> Option<Cow<'_, str>> {
         EventPayload::Error { message } => Some(Cow::Borrowed(message)),
         _ => string(p, "message").map(Cow::Borrowed),
     }
+}
+
+pub(crate) fn gpu_view_error(p: &EventPayload) -> Option<Cow<'_, GpuViewErrorEvent>> {
+    Some(Cow::Owned(GpuViewErrorEvent {
+        message: message(p)?.into_owned(),
+    }))
 }
 
 pub(crate) fn shader_error(p: &EventPayload) -> Option<Cow<'_, ShaderErrorEvent>> {
@@ -898,19 +948,18 @@ pub(crate) fn file_drop(p: &EventPayload) -> Option<Cow<'_, FileDropEvent>> {
         EventPayload::FileDrop(uris) => Some(Cow::Owned(FileDropEvent {
             uris: uris.clone(),
             mime_types: mime_types(uris),
-            page_position: None,
-            files: Vec::new(),
-            links: Vec::new(),
+            ..FileDropEvent::default()
         })),
         EventPayload::FileDropAt {
             uris,
             page_position,
+            modifiers,
         } => Some(Cow::Owned(FileDropEvent {
             uris: uris.clone(),
             mime_types: mime_types(uris),
             page_position: Some(*page_position),
-            files: Vec::new(),
-            links: Vec::new(),
+            modifiers: *modifiers,
+            ..FileDropEvent::default()
         })),
         EventPayload::FileContents(c) => Some(Cow::Owned(FileDropEvent {
             uris: c.uris.clone(),
@@ -918,6 +967,7 @@ pub(crate) fn file_drop(p: &EventPayload) -> Option<Cow<'_, FileDropEvent>> {
             page_position: c.page_position,
             files: c.files.clone(),
             links: c.links.clone(),
+            modifiers: c.modifiers,
         })),
         _ => None,
     }
@@ -990,8 +1040,13 @@ mod tests {
         let at = EventPayload::FileDropAt {
             uris: uris.clone(),
             page_position: point(Points(3.0), Points(4.0)),
+            modifiers: crate::keymap::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
         };
         let drop = super::file_drop(&at).unwrap();
+        assert!(drop.modifiers.shift);
         assert_eq!(drop.mime_types, types);
         assert_eq!(drop.page_position, Some(point(Points(3.0), Points(4.0))));
         assert!(super::file_drag(&EventPayload::None).is_none());

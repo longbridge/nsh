@@ -15,20 +15,23 @@ use nsh_core::{
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::web_download;
+use nsh_platform_apple::{web_download, web_frame};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, Bool},
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{
+    NSObject, NSObjectProtocol, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
+};
 use objc2_ui_kit::{UIView, UIViewAutoresizing};
 use rustc_hash::FxHashSet;
 
 use crate::native_view::NshView;
 
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`.
+/// Lets pages talk to the app: `window.nsh.postMessage(data)`. Only the page
+/// itself, not its frames ([`web_frame::posted_by_page`]).
 const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.webkit.messageHandlers.nsh.postMessage(String(data)); } };";
 
 fn webkit() -> bool {
@@ -60,10 +63,8 @@ pub(crate) struct WebIvars {
     events_downloads: Cell<bool>,
     /// The core asked the view to hold downloads (`defer_downloads`).
     defer_downloads: Cell<bool>,
-    /// The web view's `allowOrigin`, from its latest props.
-    allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
-    /// The web view's `allowNavigation`, from its latest props.
-    allow_navigation: RefCell<Option<nsh_core::access::WebHosts>>,
+    /// The web view's `allowOrigin` and `allowNavigation`.
+    limits: Rc<web_download::WebLimits>,
     /// The page of a URL scheme the web view serves that the app itself
     /// opened last, if it did: its pages may link to each other.
     app_page: RefCell<AppPage>,
@@ -85,6 +86,9 @@ define_class!(
     impl WebHandler {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn did_receive_message(&self, _controller: &AnyObject, message: &AnyObject) {
+            if !web_frame::posted_by_page(message) {
+                return;
+            }
             // SAFETY: `body` of a WKScriptMessage.
             let body: Option<Retained<AnyObject>> = unsafe { msg_send![message, body] };
             let data = body.map(|b| describe(&b)).unwrap_or_default();
@@ -121,8 +125,8 @@ define_class!(
                     .access
                     .allows_webview_in(
                         &url,
-                        self.ivars().allow_origin.borrow().as_ref(),
-                        self.ivars().allow_navigation.borrow().as_ref(),
+                        self.ivars().limits.origin.borrow().as_ref(),
+                        self.ivars().limits.navigation.borrow().as_ref(),
                     );
             if !allowed {
                 log::warn!(target: "js", "web view navigation to {url} is not granted");
@@ -178,13 +182,15 @@ define_class!(
         }
 
         /// The page's `getUserMedia` gets what the app's `webview.media`
-        /// capability grants; the system still asks the user.
+        /// capability grants, and so do its frames the web view may show;
+        /// the system still asks the user. WebKit's origin is the page's,
+        /// also when a frame asks.
         #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
         fn media_capture(
             &self,
             _web: &AnyObject,
-            _origin: &AnyObject,
-            _frame: &AnyObject,
+            page: &AnyObject,
+            frame: &AnyObject,
             kind: isize,
             decide: &block2::Block<dyn Fn(isize)>,
         ) {
@@ -199,6 +205,15 @@ define_class!(
             if !granted {
                 log::warn!(target: "js", "web view media capture is not granted: add it to capabilities.webview.media");
             }
+            let limits = &self.ivars().limits;
+            let granted = granted
+                && web_frame::may_capture(page, frame, |origin| {
+                    self.ivars().access.allows_webview_in(
+                        origin,
+                        limits.origin.borrow().as_ref(),
+                        limits.navigation.borrow().as_ref(),
+                    )
+                });
             // WKPermissionDecisionGrant = 1, Deny = 2.
             decide.call((if granted { 1 } else { 2 },));
         }
@@ -259,6 +274,7 @@ impl WebHandler {
         id: NodeId,
         control: EngineControl,
         access: std::sync::Arc<nsh_engine::Access>,
+        limits: Rc<web_download::WebLimits>,
         download: Rc<web_download::Transport>,
         evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
     ) -> Retained<Self> {
@@ -269,8 +285,7 @@ impl WebHandler {
             download,
             events_downloads: Cell::new(false),
             defer_downloads: Cell::new(false),
-            allow_origin: RefCell::default(),
-            allow_navigation: RefCell::default(),
+            limits,
             app_page: RefCell::default(),
             navigation: Cell::default(),
             downloading: RefCell::default(),
@@ -308,13 +323,13 @@ impl WebHandler {
 
     /// The web view's `allowOrigin`: its next navigations are checked with it.
     pub(crate) fn set_allow_origin(&self, origin: Option<nsh_core::access::WebOrigin>) {
-        *self.ivars().allow_origin.borrow_mut() = origin;
+        *self.ivars().limits.origin.borrow_mut() = origin;
     }
 
     /// The web view's `allowNavigation`: its next navigations are checked
     /// with it.
     pub(crate) fn set_allow_navigation(&self, hosts: Option<nsh_core::access::WebHosts>) {
-        *self.ivars().allow_navigation.borrow_mut() = hosts;
+        *self.ivars().limits.navigation.borrow_mut() = hosts;
     }
 
     /// The app itself opens `page`: its next navigations are checked with it.
@@ -384,7 +399,7 @@ impl WebHandler {
         // SAFETY: NSError's documented domain and code, as on macOS.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![error, domain], msg_send![error, code]) };
-        if downloading && domain.to_string() == "WebKitErrorDomain" && code == 102 {
+        if ignore_navigation_error(&domain, code, downloading) {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -401,6 +416,14 @@ fn navigation_key(navigation: &AnyObject) -> usize {
 }
 
 /// `{ url, title, loading, canGoBack, canGoForward }` of a WKWebView.
+/// Whether a WebKit navigation error is a benign cancellation or download
+/// handoff that should not surface as `onError`.
+fn ignore_navigation_error(domain: &NSString, code: isize, downloading: bool) -> bool {
+    // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+    (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+        || (downloading && code == 102 && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
+}
+
 fn navigation_state(web: &AnyObject, loading: bool) -> EventPayload {
     // SAFETY: WKWebView getters.
     let (url, title, back, forward) = unsafe {
@@ -491,12 +514,27 @@ impl WebHost {
         let emit: web_download::Emit = Rc::new(move |kind, payload| {
             emit_control.dispatch_event(id, kind, payload);
         });
-        // A download's redirects take the grant its navigations do.
-        let grant = access.clone();
-        let allows: web_download::Allows =
-            Rc::new(move |url: &str| url.is_empty() || grant.allows_webview(url));
+        // A download's redirects are held to what its navigations are.
+        let limits = Rc::new(web_download::WebLimits::default());
+        let (grant, own) = (access.clone(), limits.clone());
+        let allows: web_download::Allows = Rc::new(move |url: &str| {
+            url.is_empty()
+                || grant.allows_webview_in(
+                    url,
+                    own.origin.borrow().as_ref(),
+                    own.navigation.borrow().as_ref(),
+                )
+        });
         let download = web_download::Transport::new(mtm, emit, allows);
-        let handler = WebHandler::new(mtm, id, control, access, download, evaluations.clone());
+        let handler = WebHandler::new(
+            mtm,
+            id,
+            control,
+            access,
+            limits,
+            download,
+            evaluations.clone(),
+        );
         Self {
             view,
             web: None,
@@ -757,6 +795,14 @@ impl WebHost {
     /// core while it listens for either download event.
     pub(crate) fn set_events(&self, events: EventMask) {
         self.handler.set_events(events);
+    }
+
+    /// Pauses what the page plays; it still shows.
+    pub(crate) fn silence(&self) {
+        let Some(web) = &self.web else { return };
+        let done: Option<&block2::Block<dyn Fn()>> = None;
+        // SAFETY: WKWebView's documented API (iOS 15); the handler is nullable.
+        let _: () = unsafe { msg_send![web, pauseAllMediaPlaybackWithCompletionHandler: done] };
     }
 
     /// Carries out a web view request the core asked this view for.

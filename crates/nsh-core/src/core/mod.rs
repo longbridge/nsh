@@ -1,4 +1,6 @@
 mod apply;
+#[cfg(not(target_arch = "wasm32"))]
+mod audio_source;
 mod canvas_render;
 mod classes;
 mod commit;
@@ -14,6 +16,7 @@ mod follow;
 mod fonts;
 mod frames;
 mod helpers;
+mod hot_focus;
 mod input;
 mod layout;
 mod layout_cache;
@@ -43,6 +46,8 @@ mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
+#[cfg(not(target_arch = "wasm32"))]
+mod temp_media;
 mod terminal_layout;
 #[cfg(test)]
 mod tests;
@@ -51,11 +56,18 @@ mod text_measure;
 mod touch;
 mod tree;
 mod ui_scale;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_source;
 mod viewport;
 mod views;
 mod watch;
 mod web_evaluation;
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use audio_source::AudioWritten;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use video_source::VideoWritten;
+
 use self::{helpers::*, text_measure::*};
 
 /// The most network image checks [`Core`] remembers for its canvases; past
@@ -66,7 +78,12 @@ const CANVAS_IMAGES: usize = 1024;
 /// capability that would grant it follows (`network`, `fs`).
 pub(crate) const SOURCE_NOT_GRANTED: &str = "the source is not granted by capabilities.";
 
-use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    rc::Rc,
+    sync::{Arc, LazyLock},
+};
 
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
@@ -212,6 +229,19 @@ mod dirty {
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
 }
 
+/// What a node's props say in a bit each (`Node::prop_bits`).
+mod prop_bit {
+    /// `panEnabled={false}`: its pan listeners and values are kept while
+    /// their native gesture is disabled.
+    pub(super) const PAN_DISABLED: u8 = 1;
+    /// A scroll view sets its own `smoothWheel`, which its behavior has;
+    /// without the bit the behavior has its window's
+    /// ([`super::Core::follow_smooth_wheel`]). Kept in the node, which
+    /// setting any prop writes: in [`super::ScrollState`] it would be one
+    /// more cache line.
+    pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
+}
+
 /// A layout root other than the surface's: screens, modals and header
 /// items are laid out on their own, at a size their container gives them.
 #[derive(Debug, Default)]
@@ -294,15 +324,16 @@ impl Default for Paragraph {
 }
 
 impl Paragraph {
-    /// The factor applied to font sizes for the user's text size setting.
-    fn font_multiplier(&self, font_scale: f32) -> f32 {
+    /// The factor applied to text of `size` for the user's text size setting.
+    fn font_multiplier(&self, scaling: &crate::platform::FontScaling, size: Points) -> f32 {
         if !self.allow_font_scaling {
             return 1.0;
         }
+        let multiplier = scaling.multiplier(size);
         if self.max_font_multiplier >= 1.0 {
-            font_scale.min(self.max_font_multiplier)
+            multiplier.min(self.max_font_multiplier)
         } else {
-            font_scale
+            multiplier
         }
     }
 }
@@ -452,6 +483,10 @@ struct ComponentState {
     /// A GPU view's renderer ([`crate::gpu`]); a native component's is
     /// its `name`.
     source: Option<crate::gpu::GpuSource>,
+    /// A named GPU renderer the registry could not resolve. Keep its name
+    /// so setting the same name again does not repeat the error.
+    missing_renderer: Option<Arc<str>>,
+    missing_reported: std::cell::Cell<bool>,
 }
 
 impl ComponentState {
@@ -502,6 +537,9 @@ struct ScrollState {
     /// `issued` (moved by the `ScrollBy`s after it), until a report shows
     /// it applied: `reveal` starts from there.
     target: Option<(u32, (f32, f32))>,
+    /// Where the last `ScrollTo` lands, kept for a view that listens to
+    /// `onScrollEnd` ([`Core::scroll_landed`]).
+    landing: Option<Box<parent_viewport::Landing>>,
     /// The lists virtualized against this scroll view (`viewport="parent"`;
     /// empty for nearly every scroll view).
     dependents: Vec<Key>,
@@ -545,6 +583,7 @@ impl Default for ScrollState {
             step: (0.0, 0.0),
             issued: 0,
             target: None,
+            landing: None,
             dependents: Vec::new(),
             pending: Vec::new(),
             asked: None,
@@ -642,6 +681,10 @@ struct InputState {
     /// `watch_scroll`): its platform reports its scrolling as for a
     /// built-in bar ([`Core::sync_watched_inputs`]).
     watched: bool,
+    /// Its selection is reported to the core whether or not the app listens
+    /// (`hot_focus.rs`), and the last one it reported (UTF-16 units).
+    reports_selection: bool,
+    selection: Option<(u32, u32)>,
     /// How far the platform scrolled its text, while it has a built-in
     /// bar or a watch ([`Core::set_input_scroll`]).
     scroll: Option<InputScroll>,
@@ -797,8 +840,8 @@ impl<T: SharedDefault> PartialEq<T> for Sparse<T> {
 }
 
 /// A node's flags about its children's positions among them (`first:`,
-/// `odd:`…) and its own spacing among its siblings, kept in a byte: the
-/// core keeps one record per node.
+/// `odd:`…), its own spacing among its siblings and whether it only wraps
+/// its content, kept in a byte: the core keeps one record per node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Positional(u8);
 
@@ -817,6 +860,15 @@ impl Positional {
     const SPACING: Self = Self(8);
     /// It is styled with the margin its parent's `space-*` gives it.
     const SPACED: Self = Self(16);
+    /// Detached from an `@container` subtree (`Core::detach`): its classes
+    /// and those under it are resolved again on the next insert
+    /// (`Core::container_moved`), not on detach.
+    const LEFT_CONTAINER: Self = Self(32);
+    /// It is a render's placeholder (`renders.rs`).
+    const RENDER_PLACE: Self = Self(64);
+    /// It only wraps its content: a view that passes its position on, or a
+    /// render's placeholder.
+    const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -946,8 +998,8 @@ struct Node {
     root: Option<Box<RootState>>,
     /// Recycling slot (or role) of a list cell.
     slot: Option<CellSlot>,
-    /// Keeps pan listeners and values while their native gesture is disabled.
-    pan_enabled: bool,
+    /// What its props say in a bit each ([`prop_bit`]).
+    prop_bits: u8,
     /// A drag source (`dragValue`): it listens to touches (`drag.rs`).
     drag_source: bool,
     /// The native view exists.
@@ -1028,6 +1080,8 @@ struct Node {
 
 /// The parts of a [`Node`] that few nodes set, kept apart so that the
 /// others take no room for them: a long list holds many thousands of nodes.
+/// Engines on other threads read the same defaults ([`NoRare`]): a default
+/// must not hold an `Rc`, a `Cell` or a pointer.
 struct Rare {
     /// The `style` prop as written, applied over the class styles.
     inline_style: StylePatch,
@@ -1045,6 +1099,9 @@ struct Rare {
     animated: Vec<(AnimationProp, crate::animation::NodeId)>,
     /// What a canvas draws.
     drawing: Option<Arc<crate::canvas::Drawing>>,
+    /// Reference font size a fitted [`Self::drawing`]'s natural size scales
+    /// from ([`Prop::CanvasFontSize`]).
+    canvas_font_size: Option<Points>,
     /// A shader's program, uniforms and layer.
     shader: Option<Box<ShaderNode>>,
     /// The `data-*` attributes it shows as a part of a component
@@ -1088,7 +1145,7 @@ struct Rare {
     /// native parent it is inserted into differs (`sync_key_parents`).
     key_parent: Option<NodeId>,
     /// `copyText`: what a copy of its text gives in its place as an
-    /// attachment (or as the content of a render placed there).
+    /// attachment (or as what is shown in one, `Core::attachment_content`).
     copy_text: Option<Arc<str>>,
     /// It stands clear of the software keyboard: `env(keyboard-inset-height)`
     /// reads 0 in it and in its subtree (`Prop::ClearsKeyboard`).
@@ -1111,6 +1168,9 @@ struct Rare {
     /// A text block: its attachments (inline views and images, in text
     /// order) whose native views are inside its own.
     attached: Vec<NodeId>,
+    /// Resolved horizontal auto margins `(left, right)` for a text node's
+    /// selection hit box ([`ViewProps::selection_margins`]).
+    selection_margins: (Points, Points),
     /// Paragraph settings of a text block or input; most leave them all
     /// as they are by default.
     paragraph: Paragraph,
@@ -1162,6 +1222,7 @@ impl Default for Rare {
             data: Box::default(),
             paint: None,
             drawing: None,
+            canvas_font_size: None,
             shader: None,
             insets: None,
             env: None,
@@ -1184,6 +1245,7 @@ impl Default for Rare {
             macos_backdrop: None,
             windows_backdrop: None,
             attached: Vec::new(),
+            selection_margins: (Points::ZERO, Points::ZERO),
             paragraph: Paragraph::default(),
             base_layout: None,
             ranked_children: Vec::new(),
@@ -1192,10 +1254,19 @@ impl Default for Rare {
     }
 }
 
-crate::pooled_thread_local! {
-    /// What a node without its [`Rare`] parts reads of them.
-    static NO_RARE: &'static Rare = Box::leak(Box::default());
-}
+/// What a node without its [`Rare`] parts reads of them: one for the
+/// process, as each engine has a thread of its own.
+static NO_RARE: LazyLock<NoRare> = LazyLock::new(|| NoRare(Rare::default()));
+
+/// The defaults of [`Rare`].
+struct NoRare(Rare);
+
+// SAFETY: `Rare` is neither for the `Rc`s, `Cell`s and pointers a node's own
+// may hold. Its defaults hold none (each is `None` or in an empty `Vec`), and
+// they are only read, through the shared reference `Node::rare` gives.
+unsafe impl Send for NoRare {}
+// SAFETY: as above.
+unsafe impl Sync for NoRare {}
 
 impl Node {
     /// It is styled with the margin its parent's `space-*` gives it.
@@ -1203,11 +1274,16 @@ impl Node {
         self.positional.has(Positional::SPACED)
     }
 
+    /// Detached from an `@container` subtree (`Core::detach`).
+    fn left_container(&self) -> bool {
+        self.positional.has(Positional::LEFT_CONTAINER)
+    }
+
     /// Its rare parts, the defaults while it has set none.
     fn rare(&self) -> &Rare {
         match &self.rare {
             Some(rare) => rare,
-            None => NO_RARE.with(|r| *r),
+            None => &NO_RARE.0,
         }
     }
 
@@ -1231,8 +1307,22 @@ impl Node {
         self.kind == Kind::Overlay || self.fixed_view
     }
 
+    /// It shows in a root view or a window of its own, so what moves its
+    /// parent does not move it.
+    fn shows_apart(&self) -> bool {
+        self.is_overlay() || self.kind == Kind::Modal
+    }
+
     fn is_layout_root(&self) -> bool {
         self.kind.is_root() || self.fixed_view || self.decoration
+    }
+
+    /// Whether it only wraps its content: a view of a component's that says
+    /// so ([`Prop::PassPosition`]), or the placeholder of a render.
+    ///
+    /// [`Prop::PassPosition`]: crate::ops::Prop::PassPosition
+    fn wraps_content(&self) -> bool {
+        self.positional.has(Positional::WRAPS)
     }
 
     pub(super) fn has_ranked_children(&self) -> bool {
@@ -1284,7 +1374,7 @@ impl Node {
     /// on it goes on to the nearest enabled listener around it.
     fn mounted_events(&self) -> EventMask {
         let mut events = self.events;
-        if !self.pan_enabled {
+        if self.prop_bits & prop_bit::PAN_DISABLED != 0 {
             events.set(EventKind::PanStart, false);
             events.set(EventKind::PanEnd, false);
         }
@@ -1299,6 +1389,9 @@ impl Node {
         // A text that can be cut only hears the pointer.
         if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
             events.set(EventKind::Touch, true);
+        }
+        if self.input.as_ref().is_some_and(|i| i.reports_selection) {
+            events.set(EventKind::SelectionChange, true);
         }
         // The core raises a drag's events itself (`drag.rs`).
         for e in drag::DRAG_EVENTS {
@@ -1411,6 +1504,14 @@ impl Node {
             .is_some_and(|overlay| overlay.native_anchor.is_some() || overlay.tab_after.is_some())
     }
 
+    /// Whether it is a horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`).
+    fn content_from_right(&self) -> bool {
+        self.rtl
+            && self.kind == Kind::Scroll
+            && self.scroll.as_ref().is_some_and(|scroll| scroll.horizontal)
+    }
+
     /// The touch, accessibility and test properties as platforms take
     /// them: the `pointer-events-*` classes around it apply unless a prop
     /// says otherwise, a `disabled` view is so for screen readers too (as a
@@ -1434,10 +1535,12 @@ impl Node {
             .and_then(|root| root.overlay.as_ref())
             .and_then(|overlay| overlay.tab_after);
         props.key_parent = self.rare().key_parent;
+        props.selection_margins = self.rare().selection_margins;
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
         }
-        if self.states & crate::tailwind::state::DISABLED != 0 {
+        props.disabled = self.states & crate::tailwind::state::DISABLED != 0;
+        if props.disabled {
             props.accessibility.state.disabled = true;
         }
         if self.spare || self.hidden_in_text || self.left_behind {
@@ -1450,6 +1553,7 @@ impl Node {
                 crate::geometry::Axis::Vertical
             });
         }
+        props.right_to_left = self.content_from_right();
         props
     }
 
@@ -1505,7 +1609,7 @@ impl Node {
             input: matches!(kind, Kind::Input).then(Box::default),
             root: kind.is_root().then(Box::default),
             slot: None,
-            pan_enabled: true,
+            prop_bits: 0,
             drag_source: false,
             created: false,
             culled: false,
@@ -1731,9 +1835,14 @@ struct LaidText {
 }
 
 impl<P> TextContext<P> {
+    #[cfg(test)]
     fn new(text: Arc<AttributedText>) -> Self {
+        Self::new_for(text, false)
+    }
+
+    fn new_for(text: Arc<AttributedText>, merge_paint_spans: bool) -> Self {
         Self {
-            layout_hash: text.layout_hash(),
+            layout_hash: text.layout_hash_for(merge_paint_spans),
             alignments: Default::default(),
             options: Default::default(),
             spacers: Vec::new(),
@@ -2137,6 +2246,12 @@ pub struct Core<M: TextEngine> {
     /// op, a layout, a frame set, a view made elsewhere. The columns
     /// culling found are kept while it stays (`cull.rs`).
     cull_epoch: u64,
+    /// What a view with everything selected last reported
+    /// (`selection_ends.rs`).
+    whole_selection: Option<selection_ends::WholeSelection>,
+    /// How the children of long parents a selection reached are listed
+    /// (`selection_ends.rs`).
+    child_orders: std::cell::RefCell<selection_ends::ChildOrders>,
     /// Raised when any node's intrinsic reclaimability changes without a
     /// `cull_epoch` bump (hover/press/focus state or overlay creation).
     reclaim_epoch: u64,
@@ -2198,6 +2313,9 @@ pub struct Core<M: TextEngine> {
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).
     containers: Vec<classes::Container>,
+    /// Detached nodes with `Node::left_container` set, so apps without
+    /// containers skip the container check on insert and detach.
+    left_containers: usize,
     /// The scroll views such lists asked to scroll in this commit.
     outer_asked: Vec<Key>,
     /// The scroll views pinned to an edge (`edge_pin.rs`).
@@ -2231,6 +2349,12 @@ pub struct Core<M: TextEngine> {
     /// ([`crate::canvas::ViewPaint::Fit`]) to send once this round's
     /// layout gave them their size ([`Core::send_fitted`]).
     fitted_pending: Vec<Key>,
+    /// Font-sized canvases ([`Prop::CanvasFontSize`]) whose resolved font
+    /// size or enclosing text multiplier may have changed since the last
+    /// commit round ([`Core::sync_font_sized_canvases`]).
+    font_sized_pending: Vec<Key>,
+    /// Live canvases with [`Rare::canvas_font_size`] set.
+    font_sized_readers: usize,
     /// Scroll views and lists that show a built-in bar.
     decorated: Vec<Key>,
     /// Sticky views came, went or moved: their ranges are worked out
@@ -2349,6 +2473,12 @@ pub struct Core<M: TextEngine> {
     /// the shown overlays' `key_parent` overrides are found again
     /// ([`Core::sync_key_parents`]).
     key_ancestry_dirty: bool,
+    /// A window has had `smoothWheel` on: until one has, no scroll view
+    /// looks for its window's.
+    smooth_windows: bool,
+    /// Scroll views may have another window's `smoothWheel`, or their
+    /// window's from before it changed ([`Core::sync_smooth_wheel`]).
+    smooth_stale: bool,
     /// Mount the states nodes show as parts of a control
     /// ([`MountItem::ProjectStates`]).
     mount_projected: bool,
@@ -2374,6 +2504,12 @@ pub struct Core<M: TextEngine> {
     /// ([`crate::element::ElementRef::focus_back_origin`]): one per
     /// trigger, its latest opening.
     focus_origins: Vec<(NodeId, Option<(Key, NodeId)>)>,
+    /// The app takes hot updates: its inputs report their selections
+    /// (`hot_focus.rs`).
+    hot_updates: bool,
+    /// The input that had the focus as this turn's hot update started, until
+    /// the one made in its place takes it (`hot_focus.rs`).
+    hot_focus: Option<Box<hot_focus::HotFocus>>,
     /// The trigger a popup a pointer opened gave the focus back to, off
     /// macOS and iOS, until the focus is reported: the pointer's focus,
     /// however the popup closed (`focus_by_pointer`).
@@ -2439,6 +2575,10 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// A view was disabled, or the focus or a view around it moved, since
+    /// the last commit round: the focus may be on a disabled input
+    /// (`focus::blur_disabled_input`).
+    disabled_focus: bool,
     /// The view the core blurred as it left the window, until it takes the
     /// focus again (`classes::blur_detached_focus`).
     blur_told: Option<NodeId>,
@@ -2519,7 +2659,7 @@ pub struct Core<M: TextEngine> {
     /// with it (`currentColor`; [`Core::sync_colors`]).
     color_changed: Vec<(Key, NodeId)>,
     /// The user's preferred text size (1.0 is the default).
-    font_scale: f32,
+    font_scaling: crate::platform::FontScaling,
     /// How much larger than the platform's points the surface is drawn
     /// ([`Core::set_ui_scale`]; 1.0 is the default).
     ui_scale: f32,
@@ -2657,11 +2797,22 @@ pub struct Core<M: TextEngine> {
     overlay_state: overlay::Overlays,
     /// Drag sources, drop destinations and the drag going on (`drag.rs`).
     drag: drag::DragState,
+    /// The files of the videos given a `blob:` URL or a `data:` URI.
+    #[cfg(not(target_arch = "wasm32"))]
+    videos: video_source::Videos,
+    /// The `AudioPlayer`s given a `blob:` URL or a `data:` URI.
+    #[cfg(not(target_arch = "wasm32"))]
+    audio_players: audio_source::Players,
+    /// Where both write their files, made at the first write.
+    #[cfg(not(target_arch = "wasm32"))]
+    temp_session: Option<std::sync::Arc<temp_media::Session>>,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
     /// Creates a core whose root view (id [`ROOT_ID`]) fills `viewport`.
     pub fn new(text_engine: M, viewport: Size<Points>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        temp_media::sweep_at_start();
         let mut core = Self::with_engine(text_engine, viewport);
         core.geometry_engine = Some(core.text_engine.clone());
         // Components that run once measure text with it.

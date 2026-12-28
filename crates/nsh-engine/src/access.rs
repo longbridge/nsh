@@ -1,6 +1,7 @@
 //! `fetch` within the app's capabilities: requests the app may not make
 //! fail without reaching the network, and redirects are followed by the
-//! engine (not by the platform's stack) so that every hop is checked again.
+//! engine (not by the platform's stack) so that every hop is checked again
+//! and follows the same rules on every platform.
 //! Hops are issued on the engine thread, like the first request.
 
 use nsh_core::{
@@ -109,6 +110,10 @@ pub(crate) fn next(access: &Access, followed: &mut Followed, mut response: HttpH
         request.headers.retain(|(k, _)| !is_credential(k));
     }
     if !access.allows_http(&request.method, &url) {
+        if access.is_unrestricted() {
+            // No grant is missing: `fetch` cannot follow the URL.
+            return Next::Fail(format!("cannot follow a redirect to {url}"));
+        }
         return Next::Refused(refused(&request.method, &url));
     }
     request.url = url;
@@ -243,6 +248,21 @@ mod tests {
         let r = next(&access, &mut followed, redirect(307, "/again"));
         assert!(
             matches!(&r, Next::Fail(e) if e.contains("streamed")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn an_unrestricted_app_is_not_told_to_add_a_grant() {
+        let (_, mut followed) = credentialed("https://a.com/x");
+        let head = HttpHead {
+            status: 302,
+            headers: vec![("Location".into(), "myapp://callback".into())],
+            ..HttpHead::default()
+        };
+        let r = next(&Access::all(), &mut followed, head);
+        assert!(
+            matches!(&r, Next::Fail(e) if e.contains("myapp://callback")),
             "{r:?}"
         );
     }

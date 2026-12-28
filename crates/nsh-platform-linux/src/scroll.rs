@@ -20,14 +20,18 @@
 //! horizontal lists keep their offsets left to right: `size_allocate`
 //! places each child at the mirror image of its frame.
 
-use std::rc::Rc;
+use std::{iter::successors, rc::Rc};
 
 use gtk4::{self as gtk, gdk, glib, graphene, gsk, prelude::*};
 use nsh_core::{
     Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size, StickyCell,
     ViewKind,
     geometry::{Percentage, Radians, point},
-    scroll::{self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
+    input::scroll_target,
+    scroll::{
+        self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState,
+        wheel_glide::Notches,
+    },
 };
 use rustc_hash::FxHashSet;
 
@@ -171,7 +175,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn dark(&self) -> bool {
-        self.surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark
+        crate::system::dark(self.surface)
     }
 }
 
@@ -238,7 +242,7 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
     let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
     let origin = s.origin();
     for c in &s.sticky {
-        let extra = c.offset.map_or(0.0, &value);
+        let extra = c.offset.map_or(0.0, value);
         let mut shift = c.shift(origin, s.horizontal, Points(extra));
         if c.pinned {
             shift.x += bar_shift.x;
@@ -695,6 +699,12 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     shared::wheel_begin(&Host::new(surface, view));
 }
 
+/// Fingers came to rest on the touchpad: a glide of `view` stops where it
+/// is. Whether it glided.
+pub(crate) fn catch(surface: &Rc<Surface>, view: &NshView) -> bool {
+    shared::catch(&Host::new(surface, view))
+}
+
 /// A wheel or touchpad scroll by `(dx, dy)` points (positive: content
 /// moves up / left, as GTK reports wheel deltas). Without [`wheel_begin`]
 /// it is a mouse wheel, which settles when idle.
@@ -702,10 +712,11 @@ pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
-/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
-/// each axis: in the view's own lines (`wheelLineHeight`), gliding on a
-/// `smoothWheel` view or on discrete whole-notch steps unless the system
-/// reduces motion (while fractional high-resolution deltas stay direct).
+/// A mouse wheel's notch of `(dx, dy)` points (`notches` of them, or a part
+/// of one), `line` points a line along each axis: in the view's own lines
+/// (`wheelLineHeight`), gliding on a `smoothWheel` or `wheelMomentum` view
+/// or on discrete whole-notch steps unless the system reduces motion (while
+/// fractional high-resolution deltas stay direct).
 /// `None` once it glides, else the notch for the platform's own wheel to
 /// take.
 pub(crate) fn wheel_notch(
@@ -714,6 +725,7 @@ pub(crate) fn wheel_notch(
     dx: f32,
     dy: f32,
     line: Point<Points>,
+    notches: Notches,
 ) -> Option<(f32, f32)> {
     let host = Host::new(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
@@ -725,7 +737,7 @@ pub(crate) fn wheel_notch(
     if !surface.environment.get().reduce_motion
         && (shared::smooth_wheel(&host) || (discrete && can_glide))
     {
-        shared::wheel_smooth(&host, d);
+        shared::wheel_smooth(&host, d, notches);
         return None;
     }
     Some((d.x.0, d.y.0))
@@ -899,7 +911,7 @@ fn key_pressed(
         .filter(|f| f.is_ancestor(root) || f == root.upcast_ref::<gtk::Widget>())
         .and_then(|f| nearest_view(&f));
     let target = from_focus
-        .and_then(|v| key_scroll_view(&v, horizontal, dx, dy))
+        .and_then(|v| key_scroll_view(&v, dx, dy))
         .or_else(|| {
             // Under a test, the agent's pointer, not the user's.
             let at = if surface.testing() {
@@ -910,12 +922,12 @@ fn key_pressed(
             let (x, y) =
                 at.unwrap_or_else(|| (root.width() as f32 / 2.0, root.height() as f32 / 2.0));
             let widget = root.pick(x as f64, y as f64, gtk::PickFlags::DEFAULT)?;
-            key_scroll_view(&nearest_view(&widget)?, horizontal, dx, dy)
+            key_scroll_view(&nearest_view(&widget)?, dx, dy)
         });
     let Some(view) = target else {
         return false;
     };
-    shared::desktop_key_scroll(&Host::new(surface, &view), m, false);
+    shared::desktop_key_scroll(&Host::new(surface, &view), m, horizontal);
     true
 }
 
@@ -933,21 +945,20 @@ fn nearest_view(widget: &gtk::Widget) -> Option<NshView> {
         .or_else(|| widget.ancestor(NshView::static_type()).and_downcast())
 }
 
-/// The innermost scroll view from `view` outwards that a key moving by
-/// `(dx, dy)` can move; for vertical keys one along that axis first, then
-/// a horizontal one (as vertical wheels move those).
-fn key_scroll_view(view: &NshView, horizontal: bool, dx: f32, dy: f32) -> Option<NshView> {
-    let mut chain = Vec::new();
-    let mut current = Some(view.clone());
-    while let Some(v) = current {
-        current = v.parent_view();
-        if v.kind() == ViewKind::Scroll && can_scroll(&v, dx, dy) {
-            chain.push(v);
-        }
-    }
-    let along = |v: &NshView| v.state().scroll.as_ref().is_some_and(|s| s.horizontal) == horizontal;
-    let first = chain.iter().position(along).unwrap_or(0);
-    chain.into_iter().nth(first)
+/// The scroll view a key moving by `(dx, dy)` moves, from `view` outwards:
+/// the one a wheel there would ([`scroll_target`]).
+fn key_scroll_view(view: &NshView, dx: f32, dy: f32) -> Option<NshView> {
+    // Zoomed content scrolls along both axes.
+    let axis = |s: &ScrollState| {
+        if s.zooms() { dx != 0.0 } else { s.horizontal }
+    };
+    scroll_target(
+        successors(Some(view.clone()), NshView::parent_view).collect(),
+        Points(dx),
+        Points(dy),
+        |v| v.state().scroll.as_deref().map(axis),
+        |v| v.kind() == ViewKind::Scroll && can_scroll(v, dx, dy),
+    )
 }
 
 /// The pointer in `root`'s coordinates, if it is over its window.
@@ -1096,6 +1107,75 @@ mod tests {
         assert_eq!(key_move(Key::a, M::empty()), None);
     }
 
+    /// A scroll view (node 2) and one in it (node 4), 300 points wide, each
+    /// of the height and with content of the size in `views`.
+    fn nested(surface: &Rc<Surface>, views: [(f32, (f32, f32)); 2]) -> (NshView, NshView) {
+        use nsh_core::{MountItem, ROOT_ID, geometry::size};
+
+        use crate::gtk_test::{apply, frame, view};
+
+        for ((id, parent), (height, content)) in [(2, ROOT_ID), (4, 2)].into_iter().zip(views) {
+            apply(
+                surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, 0.0, 300.0, height),
+                    },
+                    MountItem::ScrollContent {
+                        id,
+                        size: size(Points(content.0), Points(content.1)),
+                    },
+                ],
+            );
+        }
+        (view(surface, 2), view(surface, 4))
+    }
+
+    #[test]
+    fn vertical_keys_leave_a_row_to_its_page() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let views = [(400.0, (300.0, 1000.0)), (100.0, (1000.0, 100.0))];
+            let (page, row) = nested(&surface, views);
+            row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+            assert_eq!(key_scroll_view(&row, 0.0, 1.0), Some(page.clone()));
+            // Not when the page is at its end either.
+            page.state_mut().scroll.as_mut().unwrap().y = Points(600.0);
+            assert_eq!(key_scroll_view(&row, 0.0, 1.0), None);
+            assert_eq!(key_scroll_view(&row, 1.0, 0.0), Some(row));
+        });
+    }
+
+    #[test]
+    fn horizontal_keys_move_a_zoomed_photo_in_a_pager_at_its_end() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let (pager, photo) = nested(&surface, [(400.0, (300.0, 400.0)); 2]);
+            pager.state_mut().scroll.as_mut().unwrap().horizontal = true;
+            {
+                let state = &mut *photo.state_mut();
+                let s = state.scroll.as_mut().unwrap();
+                s.behavior.max_zoom = 3.0;
+                s.zoom = 3.0;
+            }
+            assert_eq!(key_scroll_view(&photo, 1.0, 0.0), Some(photo.clone()));
+            assert_eq!(key_scroll_view(&photo, 0.0, 1.0), Some(photo.clone()));
+            // At its right edge there is nothing left for Right to move.
+            photo.state_mut().scroll.as_mut().unwrap().x = Points(600.0);
+            assert_eq!(key_scroll_view(&photo, 1.0, 0.0), None);
+        });
+    }
+
     #[test]
     fn discrete_wheel_notches_glide_by_default_while_hi_res_fractions_stay_direct() {
         use nsh_core::{MountItem, ROOT_ID, geometry::size};
@@ -1130,11 +1210,14 @@ mod tests {
             let line = point(Points(40.0), Points(50.0));
 
             // Whole discrete notch glides by default when reduce_motion is off.
-            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 50.0, line), None);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
+                None
+            );
 
             // Fractional hi-res wheel step (1/8 notch) stays direct unless smoothWheel is set.
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 6.25, line),
+                wheel_notch(&surface, &scroll, 0.0, 6.25, line, Notches::new(0.125, 0.0)),
                 Some((0.0, 6.25))
             );
 
@@ -1144,7 +1227,10 @@ mod tests {
                 ..Default::default()
             };
             behavior(&surface, &scroll, &smooth);
-            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 6.25, line), None);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 6.25, line, Notches::new(0.125, 0.0)),
+                None
+            );
 
             // Paging disables smooth gliding so notches snap directly.
             let paging = ScrollBehavior {
@@ -1153,7 +1239,7 @@ mod tests {
             };
             behavior(&surface, &scroll, &paging);
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
                 Some((0.0, 50.0))
             );
 
@@ -1163,7 +1249,7 @@ mod tests {
             env.reduce_motion = true;
             surface.environment.set(env);
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
                 Some((0.0, 50.0))
             );
         });

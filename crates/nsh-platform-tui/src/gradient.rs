@@ -5,8 +5,8 @@
 //! terminal's depth (`palette::convert`), not a step of the surfaces ramp.
 
 use nsh_core::{
-    Color, Gradient, GradientKind, GradientSize,
-    geometry::{Points, Size, deg},
+    Color, Gradient, GradientKind,
+    geometry::{Points, Size, deg, point},
 };
 
 use crate::palette::Rgb;
@@ -90,10 +90,10 @@ impl Sampler {
                 x,
                 y,
             } => {
-                let c = (x.0 * w, y.0 * h);
+                let r = shape.radii(circle, point(x, y), size);
                 Geometry::Radial {
-                    c,
-                    r: radial_radii(circle, shape, c.0, c.1, w, h),
+                    c: (x.0 * w, y.0 * h),
+                    r: (r.width.0, r.height.0),
                 }
             }
             GradientKind::Conic { from, x, y } => Geometry::Conic {
@@ -170,30 +170,6 @@ fn sample(stops: &[([f32; 4], f32)], t: f32) -> [f32; 4] {
         }
     }
     stops[stops.len() - 1].0
-}
-
-/// The radii of a radial gradient's ending shape centered at `(cx, cy)` in
-/// a `w` × `h` box (CSS Images 3, as the core's `line_length` takes them).
-fn radial_radii(circle: bool, size: GradientSize, cx: f32, cy: f32, w: f32, h: f32) -> (f32, f32) {
-    let near = (cx.min(w - cx).abs(), cy.min(h - cy).abs());
-    let far = (cx.max(w - cx).abs(), cy.max(h - cy).abs());
-    if circle {
-        let r = match size {
-            GradientSize::ClosestSide => near.0.min(near.1),
-            GradientSize::FarthestSide => far.0.max(far.1),
-            GradientSize::ClosestCorner => near.0.hypot(near.1),
-            GradientSize::FarthestCorner => far.0.hypot(far.1),
-        };
-        return (r, r);
-    }
-    // An ellipse to a corner keeps the side ellipse's aspect ratio.
-    let s = std::f32::consts::SQRT_2;
-    match size {
-        GradientSize::ClosestSide => near,
-        GradientSize::FarthestSide => far,
-        GradientSize::ClosestCorner => (near.0 * s, near.1 * s),
-        GradientSize::FarthestCorner => (far.0 * s, far.1 * s),
-    }
 }
 
 #[cfg(test)]

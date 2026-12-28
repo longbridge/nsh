@@ -8,6 +8,7 @@
 use crate::{
     canvas::FillRule,
     effects::{ClipInset, ClipPath},
+    element::MAX_EXPR_DEPTH,
     geometry::{Points, REM_SIZE, point},
     style::Color,
 };
@@ -211,6 +212,12 @@ pub(crate) fn with_current_color(s: &str, color: Color) -> String {
 
 /// Parses a CSS color.
 pub(crate) fn color(s: &str) -> Option<Color> {
+    color_in(s, 0)
+}
+
+/// Parses a CSS color inside `outer` color functions: one nested past
+/// [`MAX_EXPR_DEPTH`] is no color, which bounds the recursion.
+fn color_in(s: &str, outer: usize) -> Option<Color> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix('#') {
         return parse_hex(hex.as_bytes());
@@ -218,12 +225,15 @@ pub(crate) fn color(s: &str) -> Option<Color> {
     if let Some(open) = s.find('(') {
         let name = s[..open].trim().to_ascii_lowercase();
         let args = s[open + 1..].strip_suffix(')')?;
+        if outer >= MAX_EXPR_DEPTH {
+            return None;
+        }
         return match name.as_str() {
             "rgb" | "rgba" => rgb(args),
             "hsl" | "hsla" => hsl(args),
             "oklch" => oklab(args, true),
             "oklab" => oklab(args, false),
-            "color-mix" => color_mix(args),
+            "color-mix" => color_mix(args, outer + 1),
             _ => None,
         };
     }
@@ -409,14 +419,12 @@ const ACHROMATIC: f32 = 1e-4;
 /// omitted 50 / 50, one omitted the rest of 100%, a sum other than 100%
 /// scaled to it and a sum below 100% kept as an alpha factor), channels
 /// interpolated with premultiplied alpha, a powerless hue taking the other
-/// color's.
-fn color_mix(args: &str) -> Option<Color> {
-    let [method, first, second] = split_top(args, ',')[..] else {
-        return None;
-    };
+/// color's. `depth` is the color functions nested here, this one included.
+fn color_mix(args: &str, depth: usize) -> Option<Color> {
+    let [method, first, second] = mix_args(args, depth)?;
     let (space, hue) = mix_method(method)?;
-    let (c1, p1) = mix_color(first)?;
-    let (c2, p2) = mix_color(second)?;
+    let (c1, p1) = mix_color(first, depth)?;
+    let (c2, p2) = mix_color(second, depth)?;
     let (p1, p2) = match (p1, p2) {
         (None, None) => (0.5, 0.5),
         (Some(p1), None) => (p1, 1.0 - p1),
@@ -473,6 +481,43 @@ fn mix_coords(
     (out, alpha)
 }
 
+/// The three arguments of a `color-mix()` at nesting `depth`, split at the
+/// commas outside parentheses and brackets; `None` for another count. Also
+/// `None` once the parentheses open show functions past [`MAX_EXPR_DEPTH`],
+/// which spares scanning a deep value once per level. This is only a
+/// shortcut: unmatched closing ones lower the count, so [`color_in`] checks
+/// the nesting itself.
+fn mix_args(args: &str, depth: usize) -> Option<[&str; 3]> {
+    let most = (MAX_EXPR_DEPTH - depth) as i32;
+    let mut parts = [""; 3];
+    let mut count = 0;
+    let mut open = 0i32;
+    let mut start = 0;
+    for (i, b) in args.bytes().enumerate() {
+        match b {
+            b'(' | b'[' => {
+                open += 1;
+                if open > most {
+                    return None;
+                }
+            }
+            b')' | b']' => open -= 1,
+            b',' if open == 0 => {
+                // The last part is what follows the second comma.
+                if count == 2 {
+                    return None;
+                }
+                parts[count] = args[start..i].trim();
+                count += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts[2] = args[start..].trim();
+    (count == 2).then_some(parts)
+}
+
 /// `in <space> [<hue-method> hue]?`; a hue method only for polar spaces.
 fn mix_method(s: &str) -> Option<(MixSpace, Option<HueMethod>)> {
     let lower = s.to_ascii_lowercase();
@@ -506,16 +551,16 @@ fn mix_method(s: &str) -> Option<(MixSpace, Option<HueMethod>)> {
 }
 
 /// `<color> <percentage>?` in either order; the percentage as a fraction,
-/// only within `0%..=100%`.
-fn mix_color(s: &str) -> Option<(Color, Option<f32>)> {
+/// only within `0%..=100%`. `depth` is the color functions around it.
+fn mix_color(s: &str, depth: usize) -> Option<(Color, Option<f32>)> {
     let percent = |w: &str| -> Option<f32> {
         let p = number(w.strip_suffix('%')?)?;
         (0.0..=100.0).contains(&p).then_some(p / 100.0)
     };
     match words(s).as_slice() {
-        [c] => Some((color(c)?, None)),
-        [a, b] if a.ends_with('%') => Some((color(b)?, Some(percent(a)?))),
-        [a, b] => Some((color(a)?, Some(percent(b)?))),
+        [c] => Some((color_in(c, depth)?, None)),
+        [a, b] if a.ends_with('%') => Some((color_in(b, depth)?, Some(percent(a)?))),
+        [a, b] => Some((color_in(a, depth)?, Some(percent(b)?))),
         _ => None,
     }
 }
@@ -1097,6 +1142,28 @@ fn stop_position(s: &str, conic: bool) -> Option<DefiniteLength> {
     }
 }
 
+/// Whether a word can only be a length or a percentage, told by its first
+/// byte: a gradient's first argument is most often a color.
+fn starts_number(s: &str) -> bool {
+    matches!(s.as_bytes().first(), Some(b'0'..=b'9' | b'.' | b'+' | b'-'))
+}
+
+/// Explicit radii of a radial gradient: one length for a circle, two
+/// lengths or percentages for an ellipse.
+fn radial_radii(x: &str, y: Option<&str>) -> Option<GradientSize> {
+    let radius = |s: &str| {
+        length_or_percent(s).filter(|r| r.to_points(px(1.0).into(), REM_SIZE) >= Points::ZERO)
+    };
+    let (x, y) = match y {
+        Some(y) => (radius(x)?, radius(y)?),
+        None => {
+            let r = px(length(x).filter(|&r| r >= 0.0)?).into();
+            (r, r)
+        }
+    };
+    Some(GradientSize::Radii { x, y })
+}
+
 /// Reads a gradient's geometry argument (without its interpolation
 /// method) into `kind`; false when the argument is a color stop or invalid.
 fn configure(kind: &mut GradientKind, arg: &str) -> bool {
@@ -1141,7 +1208,11 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
         }
         GradientKind::Radial { circle, size, x, y } => {
             let (mut next_circle, mut next_size, mut next_pos) = (None, None, None);
-            for (i, &word) in w.iter().enumerate() {
+            // What explicit radii say of the shape: a circle for one length.
+            let mut radii_circle = None;
+            let mut i = 0;
+            while let Some(&word) = w.get(i) {
+                i += 1;
                 match word {
                     "circle" if next_circle.is_none() => next_circle = Some(true),
                     "ellipse" if next_circle.is_none() => next_circle = Some(false),
@@ -1158,14 +1229,29 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
                         next_size = Some(GradientSize::FarthestCorner);
                     }
                     "at" => {
-                        let Some(pos) = position(&w[i + 1..]) else {
+                        let Some(pos) = position(&w[i..]) else {
                             return false;
                         };
                         next_pos = Some(pos);
                         break;
                     }
+                    _ if next_size.is_none() && starts_number(word) => {
+                        let second = w.get(i).copied().filter(|s| starts_number(s));
+                        next_size = radial_radii(word, second);
+                        if next_size.is_none() {
+                            return false;
+                        }
+                        radii_circle = Some(second.is_none());
+                        i += usize::from(second.is_some());
+                    }
                     _ => return false,
                 }
+            }
+            if let Some(c) = radii_circle {
+                if next_circle == Some(!c) {
+                    return false;
+                }
+                next_circle = Some(c);
             }
             if let Some(c) = next_circle {
                 *circle = c;
@@ -1903,6 +1989,49 @@ mod tests {
         }
     }
 
+    /// Color functions nested past [`MAX_EXPR_DEPTH`] are no color,
+    /// whichever color of a mix they are, instead of overflowing the stack.
+    #[test]
+    fn color_mix_nesting_is_limited() {
+        let nest = |open: &str, leaf: &str, close: &str, mixes: usize| {
+            format!("{}{leaf}{}", open.repeat(mixes), close.repeat(mixes))
+        };
+        // A small stack, as threads other than the main one may have.
+        let check = move || {
+            for (open, close) in [
+                ("color-mix(in srgb, ", ", red)"),
+                ("color-mix(in srgb, ", " 40%, red)"),
+                ("color-mix(in srgb, red, ", ")"),
+                ("color-mix(in srgb, red, 40% ", ")"),
+                // Unmatched closing ones hide the nesting from a count of
+                // the parentheses.
+                ("color-mix(in srgb, red, ))", ")"),
+                ("color-mix(in srgb, red, ]]", ")"),
+                ("color-mix(in srgb, red, ])", ")"),
+                ("color-mix(in srgb, red, )))", ")"),
+            ] {
+                let max = MAX_EXPR_DEPTH;
+                assert_eq!(color(&nest(open, "red", close, max)), color("red"));
+                assert_eq!(color(&nest(open, "red", close, max + 1)), None);
+                // The innermost function counts too.
+                let leaf = "rgb(255 0 0)";
+                assert_eq!(color(&nest(open, leaf, close, max - 1)), color("red"));
+                assert_eq!(color(&nest(open, leaf, close, max)), None);
+
+                assert_eq!(color(&nest(open, "red", close, 10_000)), None);
+            }
+            let deep = nest("color-mix(in srgb, ", "red", ", red)", 10_000);
+            assert_eq!(box_shadows(&format!("0 1px 2px {deep}")), None);
+            assert_eq!(gradient(&format!("linear-gradient({deep}, blue)")), None);
+        };
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn shadows() {
         let s = box_shadows("0 1px 3px 0 rgb(0 0 0 / 0.1), inset 0 1px 2px -1px #f00").unwrap();
@@ -2261,6 +2390,44 @@ mod tests {
     }
 
     #[test]
+    fn radial_gradient_radii() {
+        use crate::geometry::size;
+
+        let bounds = size(px(200.0), px(100.0));
+        for shape in ["circle 50px", "50px circle", "50px"] {
+            let g = gradient(&format!("radial-gradient({shape}, red, blue)")).unwrap();
+            assert!(matches!(g.kind, GradientKind::Radial { circle: true, .. }));
+            assert_eq!(g.line_length(bounds), px(50.0));
+        }
+        let g = gradient("radial-gradient(66% 76% at 25% 75%, red, blue)").unwrap();
+        let GradientKind::Radial {
+            circle,
+            size: extent,
+            x,
+            y,
+        } = g.kind
+        else {
+            panic!();
+        };
+        assert!(!circle);
+        assert_eq!(point(x, y), point(percentage(0.25), percentage(0.75)));
+        assert_eq!(
+            extent.radii(circle, point(x, y), bounds),
+            size(px(132.0), px(76.0))
+        );
+
+        let g = gradient("repeating-radial-gradient(25% 2rem ellipse, red 10px, blue)").unwrap();
+        assert!(g.repeating);
+        assert_eq!(g.line_length(bounds), px(50.0));
+        assert_eq!(g.resolved_stops(bounds)[0].1, percentage(0.2));
+        assert_eq!(g.line_length(size(px(400.0), px(100.0))), px(100.0));
+
+        let g = gradient("radial-gradient(ellipse 0 12px, red, blue 10px)").unwrap();
+        assert_eq!(g.line_length(bounds), Points::ZERO);
+        assert!(g.resolved_stops(bounds)[1].1.0.is_finite());
+    }
+
+    #[test]
     fn rejects_invalid_gradient_geometry_tokens() {
         for bad in [
             // Linear: empty, duplicate, contradictory, trailing, or unknown tokens.
@@ -2277,9 +2444,19 @@ mod tests {
             "linear-gradient(0 garbage, red, blue)",
             "linear-gradient(45deg garbage in oklab, red, blue)",
             "linear-gradient(to top bottom in oklch, red, blue)",
-            // Radial: trailing, unsupported lengths, duplicate shape/size, empty/bad `at`.
+            // Radial: trailing, invalid radii, duplicate shape/size, empty/bad `at`.
             "radial-gradient(circle garbage, red, blue)",
-            "radial-gradient(circle 50px, red, blue)",
+            "radial-gradient(circle 50%, red, blue)",
+            "radial-gradient(50%, red, blue)",
+            "radial-gradient(ellipse 50px, red, blue)",
+            "radial-gradient(circle 10px 20px, red, blue)",
+            "radial-gradient(10px 20px circle, red, blue)",
+            "radial-gradient(10px ellipse 20px, red, blue)",
+            "radial-gradient(10px 20px 30px, red, blue)",
+            "radial-gradient(-10px, red, blue)",
+            "radial-gradient(-10% 20px, red, blue)",
+            "radial-gradient(30% -20px, red, blue)",
+            "radial-gradient(closest-side 20px, red, blue)",
             "radial-gradient(circle ellipse, red, blue)",
             "radial-gradient(circle circle, red, blue)",
             "radial-gradient(closest-side farthest-corner, red, blue)",

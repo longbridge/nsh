@@ -15,10 +15,11 @@ use nsh_core::{
     BorderStyle, ClipPath, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
     GradientKind, GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition,
     MountItem, NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior,
-    Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
+    TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
     canvas::FillRule,
-    element::PropEnum,
+    element::{PropEnum, Spring},
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
+    platform::Os,
     shader::ShaderLayer,
 };
 use rustc_hash::FxHashMap;
@@ -26,6 +27,9 @@ use rustc_hash::FxHashMap;
 use crate::text::{WebLayout, css_font, font_variant_numeric};
 
 mod input;
+mod transform;
+
+pub(crate) use transform::{css_transform, inline_transform};
 
 /// JSON output.
 pub(crate) struct Out {
@@ -111,6 +115,12 @@ impl Out {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.first
+    }
+
+    /// Whether a plain Escape cancels an open overlay or a drag, as that
+    /// changes: `["oe", closes]`.
+    pub(crate) fn overlay_escape(&mut self, closes: bool) {
+        self.item("oe").bool(closes).end();
     }
 
     /// An animation output: `["a", id, prop, value]`.
@@ -538,31 +548,6 @@ fn enum_name(v: &impl PropEnum) -> &'static str {
     v.js_name()
 }
 
-/// The CSS transform functions of a transform list (`value(i)` overrides
-/// entry `i`).
-pub(crate) fn css_transform(t: &Transform, value: impl Fn(usize) -> Option<f32>) -> String {
-    let mut out = String::new();
-    for (i, op) in t.ops().iter().enumerate() {
-        let v = value(i).unwrap_or(op.value);
-        let _ = match op.kind {
-            TransformKind::TranslateX => write!(out, "translateX({v}px) "),
-            TransformKind::TranslateY => write!(out, "translateY({v}px) "),
-            TransformKind::TranslateXFraction => write!(out, "translateX({}%) ", v * 100.0),
-            TransformKind::TranslateYFraction => write!(out, "translateY({}%) ", v * 100.0),
-            TransformKind::Scale => write!(out, "scale({v}) "),
-            TransformKind::ScaleX => write!(out, "scaleX({v}) "),
-            TransformKind::ScaleY => write!(out, "scaleY({v}) "),
-            TransformKind::Rotate => write!(out, "rotate({v}deg) "),
-            TransformKind::RotateX => write!(out, "rotateX({v}deg) "),
-            TransformKind::RotateY => write!(out, "rotateY({v}deg) "),
-            TransformKind::SkewX => write!(out, "skewX({v}deg) "),
-            TransformKind::SkewY => write!(out, "skewY({v}deg) "),
-            TransformKind::Perspective => write!(out, "perspective({v}px) "),
-        };
-    }
-    out
-}
-
 fn origin(o: DefiniteLength) -> String {
     match o {
         DefiniteLength::Absolute(v) => format!("{}px", v.to_points(REM_SIZE).0),
@@ -606,11 +591,20 @@ fn gradient(g: &Gradient) -> String {
             if right { "right" } else { "left" }
         ),
         GradientKind::Radial { circle, size, x, y } => {
+            let explicit;
             let size = match size {
                 GradientSize::ClosestSide => "closest-side",
                 GradientSize::ClosestCorner => "closest-corner",
                 GradientSize::FarthestSide => "farthest-side",
                 GradientSize::FarthestCorner => "farthest-corner",
+                GradientSize::Radii { x, y } => {
+                    explicit = if circle {
+                        origin(x)
+                    } else {
+                        format!("{} {}", origin(x), origin(y))
+                    };
+                    &explicit
+                }
             };
             format!(
                 "{repeating}radial-gradient({} {size} at {}% {}%, {stops})",
@@ -828,6 +822,10 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
             t.delay,
         );
         let _ = write!(css, "transition-property:{};{timing}", props.join(","));
+        // The browser drops a comment; the player reads it from the rule it was sent (`springOf`).
+        if let Some([zeta, omega]) = t.spring.and_then(oscillator) {
+            let _ = write!(css, "/*spring {zeta} {omega} {} {}*/", t.run_ms(), t.delay);
+        }
         // The overlay draws the border.
         let mut border = Vec::new();
         if p.has(TransitionProps::COLORS) {
@@ -1228,6 +1226,10 @@ fn props_json(p: &ViewProps) -> String {
         Some(nsh_core::geometry::Axis::Horizontal) => s.push_str(",\"screenOrder\":\"horizontal\""),
         None => {}
     }
+    // A horizontal scroll view read from its right (`orderReading`).
+    if p.right_to_left {
+        s.push_str(",\"rightToLeft\":true");
+    }
     s.push('}');
     s
 }
@@ -1236,7 +1238,7 @@ fn input_json(c: &InputConfig) -> String {
     let mut s = String::from("{");
     let _ = write!(
         s,
-        "\"placeholder\":{},\"secure\":{},\"keyboard\":{},\"returnKey\":{},\"multiline\":{},\"editable\":{},\"submit\":{},\"autoFocus\":{},\"autoCapitalize\":{},\"autoCorrect\":{},\"placeholderColor\":{}",
+        "\"placeholder\":{},\"secure\":{},\"keyboard\":{},\"returnKey\":{},\"multiline\":{},\"editable\":{},\"submit\":{},\"autoFocus\":{},\"autoCapitalize\":{},\"autoCorrect\":{},\"spellCheck\":{},\"placeholderColor\":{}",
         json_str(&c.placeholder),
         c.secure,
         json_str(enum_name(&c.keyboard)),
@@ -1247,6 +1249,7 @@ fn input_json(c: &InputConfig) -> String {
         c.auto_focus,
         json_str(enum_name(&c.auto_capitalize)),
         c.auto_correct,
+        c.checks_spelling(Os::Web),
         c.placeholder_color.is_some(),
     );
     if let Some(m) = c.max_length {
@@ -1365,6 +1368,18 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
     match t {
         None => "null".to_owned(),
         Some(t) => {
+            // What the player goes on from when it interrupts one
+            // (`nsh.js` `op_f`).
+            let spring = match t.curve {
+                LayoutCurve::Spring(spring) => oscillator(spring),
+                LayoutCurve::FittedSpring { damping_ratio } if t.duration_ms > 0.0 => {
+                    let spring = fitted_spring(damping_ratio);
+                    // It settles in the duration instead of in its own time.
+                    let faster = spring.settle_ms() / t.duration_ms;
+                    oscillator(spring).map(|[zeta, omega]| [zeta, omega * faster])
+                }
+                _ => None,
+            };
             // UIKit's curves, which CSS's keywords are.
             let easing = match t.curve {
                 LayoutCurve::Linear => "linear".to_owned(),
@@ -1386,49 +1401,54 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
                 }),
             };
             format!(
-                "{{\"duration\":{},\"delay\":{},\"easing\":{},\"property\":{}}}",
+                "{{\"duration\":{},\"delay\":{},\"easing\":{},\"property\":{},\"spring\":{}}}",
                 t.run_ms(),
                 t.delay_ms,
                 json_str(&easing),
-                json_str(&kebab(&format!("{:?}", t.property)))
+                json_str(&kebab(&format!("{:?}", t.property))),
+                spring.map_or("null".to_owned(), |[zeta, omega]| format!(
+                    "[{zeta},{omega}]"
+                ))
             )
         }
     }
 }
 
-/// A damped spring from 0 to 1 at `x` (the fraction of the duration), its
-/// stiffness chosen so that it settles by the end, as UIKit's
+/// A spring of the damping ratio `damping` as a CSS easing, its stiffness
+/// chosen so that it settles by the end, as UIKit's
 /// `usingSpringWithDamping` fits a spring into the given duration (the
-/// Linux backend's curve).
-fn spring(damping: f32, x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    // The envelope falls to 1/1000 by the end.
-    const SETTLE: f32 = 6.907_755; // ln(1000)
-    let zeta = damping.clamp(0.05, 1.0);
-    if zeta > 0.999 {
-        // Critically damped: (1 + w x) e^(-w x) reaches 1/1000 at w = 9.23.
-        let w = 9.233;
-        return 1.0 - (1.0 + w * x) * (-w * x).exp();
-    }
-    let w = SETTLE / zeta;
-    let wd = w * (1.0 - zeta * zeta).sqrt();
-    let envelope = (-zeta * w * x).exp();
-    1.0 - envelope * ((wd * x).cos() + zeta * w / wd * (wd * x).sin())
-}
-
-/// Samples of the spring as a CSS `linear()` easing (piecewise linear,
-/// enough points that the overshoot keeps its shape).
+/// desktops' curve).
 fn spring_easing(damping: f32) -> String {
-    sampled_easing(|x| spring(damping, x))
+    let spring = fitted_spring(damping);
+    sampled_easing(|x| {
+        if x >= 1.0 {
+            1.0
+        } else {
+            spring.progress(x * spring.settle_ms())
+        }
+    })
 }
 
-/// Samples of `curve` (progress at a fraction of the duration, from 0 to
-/// 1) as a CSS `linear()` easing.
+/// The spring whose curve, over the time it settles in, is fitted into a
+/// duration ([`spring_easing`]).
+fn fitted_spring(damping: f32) -> Spring {
+    Spring::from_stiffness(1.0).damping_ratio(damping.clamp(0.05, 1.0))
+}
+
+/// A physical spring's damping ratio and natural angular frequency (radians
+/// per ms); `None` for one that never settles.
+fn oscillator(spring: Spring) -> Option<[f32; 2]> {
+    (spring.settle_ms() > 0.0).then(|| {
+        [
+            spring.damping / (2.0 * (spring.stiffness * spring.mass).sqrt()),
+            (spring.stiffness / spring.mass).sqrt() / 1000.0,
+        ]
+    })
+}
+
+/// Samples of `curve` (progress, from 0 to 1, at a fraction of the
+/// duration) as a CSS `linear()` easing: piecewise linear, with enough
+/// points that an overshoot keeps its shape.
 fn sampled_easing(curve: impl Fn(f32) -> f32) -> String {
     const SAMPLES: usize = 48;
     let mut out = String::from("linear(0");
@@ -1526,6 +1546,17 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(frame.size.width.0)
                 .num(frame.size.height.0)
                 .end();
+        }
+        MountItem::FrameFrom { id, from, by } => {
+            out.item("ff").num(*id).num(*from).num(match by.side {
+                None => 0,
+                Some(nsh_core::geometry::Axis::Horizontal) => 1,
+                Some(nsh_core::geometry::Axis::Vertical) => 2,
+            });
+            for rate in by.rates {
+                out.num(rate);
+            }
+            out.end();
         }
         MountItem::FrameContent { id, resize, size } => {
             out.item("fc")
@@ -1648,31 +1679,34 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     out.s.push(']');
                 }
+                let spread = run.word_spacing > 0.0;
+                let joined = run.join != 0;
                 if !run.after.is_empty() {
                     out.s.push(',');
                     push_str(&mut out.s, &run.after);
-                } else if run.line_height.is_some() {
+                } else if run.line_height.is_some() || run.rtl || spread || joined {
                     out.s.push_str(",null");
                 }
                 // Its line's height, when not its own.
                 if let Some(height) = run.line_height {
                     let _ = write!(out.s, ",{height}");
+                } else if run.rtl || spread || joined {
+                    out.s.push_str(",null");
                 }
                 // An odd resolved level shapes the whole run right to left,
                 // including strong LTR characters under an override.
-                let spread = run.word_spacing > 0.0;
-                if run.rtl || spread {
-                    if run.after.is_empty() && run.line_height.is_none() {
-                        out.s.push_str(",null");
-                    }
-                    if run.line_height.is_none() {
-                        out.s.push_str(",null");
-                    }
+                if run.rtl || spread || joined {
                     let _ = write!(out.s, ",{}", run.rtl);
                 }
                 // What a justified line adds to each of its spaces.
                 if spread {
                     let _ = write!(out.s, ",{}", run.word_spacing);
+                } else if joined {
+                    out.s.push_str(",null");
+                }
+                // Synthetic U+200D at run edges that join cursively across styles.
+                if joined {
+                    let _ = write!(out.s, ",{}", run.join);
                 }
                 out.s.push(']');
             }
@@ -1706,7 +1740,10 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             // A text a line limit cut is named by all of it, as iOS and
             // macOS name theirs, not by the lines left (`op_t`).
             let label = layout.spoken_label(text);
-            let label_sent = label.is_some();
+            // One with inline views is named by the words around them, which
+            // the page joins with theirs, and has them where they are read.
+            let views = layout.inline_views(text);
+            let label_sent = label.is_some() || !views.is_empty();
             if !layout.backgrounds.is_empty() || !text.links.is_empty() || copies_sent || label_sent
             {
                 // Span backgrounds: `[x, y, width, height, radius, color]`.
@@ -1747,9 +1784,11 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 out.s.push(']');
             }
             if copies_sent || label_sent {
-                // `[offset, text, run, before]`: the copy text goes after
-                // that run's characters (before its line's break), or
-                // before them (`before` 1).
+                // `[offset, text, run, before]` (plus attachment `slot` when
+                // the text holds no runs, so multi-line attachment-only text
+                // maps selected child elements back to UTF-16 offsets): the
+                // copy text goes after that run's characters (before its
+                // line's break), or before them (`before` 1).
                 out.s.push_str(",[");
                 for (i, (copy, (run, before))) in copies.iter().enumerate() {
                     if i > 0 {
@@ -1757,11 +1796,51 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     let _ = write!(out.s, "[{},", copy.index);
                     push_str(&mut out.s, &copy.text);
-                    let _ = write!(out.s, ",{run},{}]", u8::from(*before));
+                    let _ = write!(out.s, ",{run},{}", u8::from(*before));
+                    if layout.runs.is_empty()
+                        && let Some(slot) =
+                            text.attachments.iter().position(|a| a.index == copy.index)
+                    {
+                        let _ = write!(out.s, ",{slot}");
+                    }
+                    out.s.push(']');
                 }
                 out.s.push(']');
             }
-            if let Some(label) = &label {
+            if !views.is_empty() {
+                // The text before, between and after its inline views, then
+                // the views: `[x, y, run, side]`, where each is in the text's
+                // view (as its frame is) and among the runs (`RunSide`), or
+                // null for one cut off.
+                out.s.push_str(",[");
+                let spoken = text.visible_text();
+                let words = spoken.trim_end().split(nsh_core::ATTACHMENT_CHAR);
+                for (i, words) in words.enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    push_str(&mut out.s, words);
+                }
+                out.s.push_str("],[");
+                for (i, view) in views.iter().enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    let Some(v) = view else {
+                        out.s.push_str("null");
+                        continue;
+                    };
+                    let _ = write!(
+                        out.s,
+                        "[{},{},{},{}]",
+                        content.origin.x.0 + v.x,
+                        content.origin.y.0 + v.y,
+                        v.run,
+                        v.side as u8
+                    );
+                }
+                out.s.push(']');
+            } else if let Some(label) = &label {
                 out.s.push(',');
                 push_str(&mut out.s, label);
             }
@@ -2075,6 +2154,14 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .num(*end)
                 .end();
         }
+        Command::SetSelectionAt(at) => {
+            out.item("cmd")
+                .num(id)
+                .str("setSelectionAt")
+                .num(at.x.0)
+                .num(at.y.0)
+                .end();
+        }
         Command::InsertText(text) => {
             out.item("cmd").num(id).str("insertText").str(text).end();
         }
@@ -2188,6 +2275,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                     .str(&notification.title)
                     .str(&notification.body)
                     .bool(notification.silent)
+                    .opt_str(image_uri(&notification.icon))
                     .end(),
                 N::Close(name) => out
                     .item("cmd")
@@ -2571,9 +2659,49 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::desktop::{DesktopCommand, WindowAttributes, WindowRequest};
+    use nsh_core::{
+        TransformKind, Transition,
+        desktop::{DesktopCommand, WindowAttributes, WindowRequest},
+    };
 
     use super::*;
+
+    /// The player goes on at a spring's speed from these numbers
+    /// (`nsh.js` `springAt`), so they must give the curve it is sent.
+    #[test]
+    fn a_spring_says_its_damping_ratio_and_frequency() {
+        let physical = Spring::from_stiffness(400.0).damping_ratio(0.5);
+        let layout = |curve| transition_json(&Some(LayoutTransition::new(curve, 300.0)));
+        assert!(layout(LayoutCurve::Spring(physical)).ends_with(",\"spring\":[0.5,0.02]}"));
+        assert!(layout(LayoutCurve::EaseIn).ends_with(",\"spring\":null}"));
+        // Fitted into 300 ms, the curve is the spring's own over the time it
+        // settles in, also just under critical damping, where that is longer.
+        for damping_ratio in [0.5, 0.98, 1.0] {
+            let fitted = layout(LayoutCurve::FittedSpring { damping_ratio });
+            let omega: f32 = fitted
+                .strip_suffix("]}")
+                .and_then(|json| json.rsplit(',').next()?.parse().ok())
+                .unwrap_or_else(|| panic!("{fitted}"));
+            let own = Spring::from_stiffness(1.0).damping_ratio(damping_ratio);
+            let settles = own.settle_ms() / 1000.0;
+            assert!((omega * 300.0 - settles).abs() < 1e-4 * settles, "{fitted}");
+        }
+
+        let mut transition = Transition::default();
+        transition.spring = Some(physical);
+        let mut style = ViewStyle {
+            transition: Some(transition),
+            ..ViewStyle::default()
+        };
+        let ms = physical.settle_ms();
+        assert!(
+            view_css(&style)
+                .0
+                .contains(&format!("/*spring 0.5 0.02 {ms} 0*/"))
+        );
+        style.transition = Some(Transition::default());
+        assert!(!view_css(&style).0.contains("spring"));
+    }
 
     #[test]
     fn gestures_name_the_axes_with_a_value() {
@@ -2654,6 +2782,28 @@ mod tests {
     }
 
     #[test]
+    fn radial_gradient_radii_keep_their_units() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "backgroundImage",
+                nsh_core::StyleValue::Str(
+                    "radial-gradient(2rem, red, blue), repeating-radial-gradient(25% 20px at left, red, blue)",
+                ),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("radial-gradient(circle 32px at 50% 50%,"),
+            "{css}"
+        );
+        assert!(
+            css.contains("repeating-radial-gradient(ellipse 25% 20px at 0% 50%,"),
+            "{css}"
+        );
+    }
+
+    #[test]
     fn background_clip_text_clips_to_glyphs() {
         let mut style = nsh_core::Style::default();
         style
@@ -2720,6 +2870,21 @@ mod tests {
         config.style.color = Color(0);
         let css = field_css(&config);
         assert!(css.contains("opacity:0;overflow:hidden;"), "{css}");
+    }
+
+    #[test]
+    fn input_spelling_is_resolved_for_the_dom() {
+        let mut config = InputConfig::default();
+        config.auto_correct = false;
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
+        config.spell_check = Some(true);
+        assert!(input_json(&config).contains("\"spellCheck\":true"));
+        config.auto_correct = true;
+        config.spell_check = Some(false);
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
+        config.spell_check = Some(true);
+        config.auto_fill = nsh_core::AutoFill::Password;
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
     }
 
     /// A field's `selectionColor` is its `::selection`'s background, by
@@ -2882,6 +3047,14 @@ mod tests {
         assert!(!props_json(&props).contains("tabAfter"));
         props.tab_after = Some(6);
         assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_scroll_view_read_from_the_right_tells_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("rightToLeft"));
+        props.right_to_left = true;
+        assert!(props_json(&props).contains(r#","rightToLeft":true"#));
     }
 
     #[test]

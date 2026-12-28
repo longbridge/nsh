@@ -13,6 +13,7 @@ use std::{
 use nsh_core::{
     element::FontWeight,
     geometry::{Bounds, Point as Pt, Points, Size, px},
+    platform::FontScaling,
 };
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
@@ -24,6 +25,7 @@ use super::{
     commands::{EditOptions, Editing},
     diagnostics::{self, Mark},
     display::{DisplayMap, FontRun, Label},
+    edit_log::EditLog,
     fold::{self, FoldRange},
     fold_set,
     highlight::{Highlighter, LineEdit, Syntax},
@@ -68,17 +70,17 @@ pub(crate) type MeasureFont = Rc<dyn Fn(&Font) -> Rc<dyn Fn(&str) -> Points>>;
 
 /// The font of a decoration's text (`family`, `size` and / or `weight`
 /// set, the editor's `base` otherwise), as drawn: its size grown by the
-/// user's text size (`scale`) as the editor's is. A row with larger text
+/// user's text size (`scaling`) as the editor's is. A row with larger text
 /// is taller in proportion: the editor's row height times the sizes'
 /// ratio, in whole points, never less than the editor's.
 pub(crate) fn face_font(
     base: &Font,
-    scale: f32,
+    scaling: &FontScaling,
     family: Option<&nsh_core::element::SharedString>,
     size: Option<Points>,
     weight: Option<FontWeight>,
 ) -> Font {
-    let size = size.map_or(base.size, |size| size * scale);
+    let size = size.map_or(base.size, |size| scaling.drawn(size));
     let line_height = if size > base.size && base.size.0 > 0.0 {
         Points((base.line_height.0 * size.0 / base.size.0).ceil())
     } else {
@@ -199,6 +201,9 @@ impl SpanTags {
 pub(crate) struct RowContent {
     pub(crate) spans: Vec<Span>,
     pub(crate) folded: bool,
+    /// Text of the row follows that is not drawn
+    /// ([`DRAWN_CHARS`](super::display::DRAWN_CHARS)).
+    pub(crate) cut: bool,
     /// The decorations whose line styles cover the row's line.
     pub(crate) line_decorations: Vec<usize>,
     /// The row's height as the app's values are (the core grows it by the
@@ -304,9 +309,9 @@ pub(crate) struct State {
     pub(crate) language: &'static LanguageConfig,
     pub(crate) options: EditOptions,
     pub(crate) font: Font,
-    /// How much the user's text size grows the app's font sizes
-    /// (`fontScale`; 1 in a terminal).
-    pub(crate) font_scale: f32,
+    /// How the user's text size grows the app's font sizes (`fontScale`;
+    /// not at all in a terminal).
+    pub(crate) font_scaling: FontScaling,
     /// The measures of the decorations' fonts.
     measure_font: MeasureFont,
     /// A decoration sets a font.
@@ -376,6 +381,8 @@ pub(crate) struct State {
     /// the buffer's version then: an unchanged version is an unchanged
     /// text, with no need to make or compare the whole text.
     pub(crate) reported: Option<(u64, nsh_core::element::SharedString)>,
+    /// The edits made since (`onChange`'s `edits`).
+    pub(crate) edit_log: EditLog,
     /// The texts reported before `reported` that the app has not passed
     /// back as `value` yet, oldest first: `onChange` round trips through
     /// the app, so a busy app passes back a text the user has typed past.
@@ -385,7 +392,9 @@ pub(crate) struct State {
     /// copies of the document.
     pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
     /// The app has passed a reported text back as `value` (it is
-    /// controlled): only then is a `value` in `unechoed` read as an echo.
+    /// controlled): until then, `unechoed` matches only its oldest pending
+    /// report (`front`), so a non-echoing app can still set an earlier
+    /// text.
     pub(crate) echoes: bool,
     /// `reported` is a text `onChange` reported (not the app's `value`)
     /// that the app has not passed back yet.
@@ -418,6 +427,7 @@ impl State {
         let mut display = DisplayMap::new(measure, options.tab_size);
         display.set_line_height(font.line_height);
         display.rebuild(&buffer);
+        let edit_log = EditLog::new(&buffer);
         State {
             buffer,
             selections: Selections::default(),
@@ -434,7 +444,7 @@ impl State {
             language,
             options,
             font,
-            font_scale: 1.0,
+            font_scaling: FontScaling::NONE,
             measure_font,
             has_fonts: false,
             diagnostics: Vec::new(),
@@ -463,6 +473,7 @@ impl State {
             reported_folds: Vec::new(),
             composition: None,
             reported: None,
+            edit_log,
             unechoed: std::collections::VecDeque::new(),
             echoes: false,
             reported_pending: false,
@@ -540,7 +551,7 @@ impl State {
                 .and_then(|d| valid_size(d.font_size));
             let weight = innermost(&|d| valid_weight(d.font_weight).is_some())
                 .and_then(|d| valid_weight(d.font_weight));
-            let font = face_font(&self.font, self.font_scale, family, size, weight);
+            let font = face_font(&self.font, &self.font_scaling, family, size, weight);
             if font == self.font {
                 continue;
             }
@@ -606,6 +617,7 @@ impl State {
         if changes.is_empty() {
             return;
         }
+        self.edit_log.push(changes);
         self.decoration_reach.adjust(&mut self.decorations, changes);
         // The fonts' runs move with the text as the decorations do; the
         // lines the edit touched are laid out again with them.
@@ -625,7 +637,7 @@ impl State {
         }
         match self.buffer.last_line_span() {
             Some(span) => {
-                self.display.edited(&self.buffer, span);
+                self.display.edited(&self.buffer, span, changes);
                 if let Some(h) = &mut self.highlighter {
                     let edit = match changes {
                         [change] => {
@@ -711,8 +723,16 @@ impl State {
 
     // Search.
 
-    /// Finds the search's matches again: after an edit only on the lines it
-    /// changed when no match can hold a line break (`search::find_all`).
+    fn search_scope_ranges(&self) -> Option<Vec<Range<usize>>> {
+        self.search_scope
+            .as_ref()
+            .map(|scope| scope.iter().map(|m| m.range.clone()).collect())
+    }
+
+    /// Finds the search's matches again: within the selection scope when
+    /// `in_selection` is active (so the limit applies inside it), else over
+    /// the whole buffer (only on changed lines after an edit when no match can
+    /// hold a line break, `search::find_all`).
     pub(crate) fn find(&mut self) {
         self.matches.clear();
         self.search_error = None;
@@ -720,35 +740,44 @@ impl State {
         if search.query.is_empty() {
             return;
         }
-        match search::find_all(&self.buffer, search, &mut self.compiled, MATCH_LIMIT) {
-            Ok(found) => match &self.search_scope {
-                Some(scope) => {
-                    self.matches = search::within(found, scope.iter().map(|m| &m.range));
-                }
-                None => self.matches.extend_from_slice(found),
-            },
+        let scope = self.search_scope_ranges();
+        match search::find_all(
+            &self.buffer,
+            search,
+            &mut self.compiled,
+            scope.as_deref(),
+            MATCH_LIMIT,
+        ) {
+            Ok(found) => self.matches.extend_from_slice(found),
             Err(error) => self.search_error = Some(error),
         }
     }
 
     /// Every match replace all changes: the matches found, or, when the
-    /// limit cut the search off, all of them in the buffer (and the search
-    /// scope) found again without the limit.
+    /// limit cut the search off, all of them in the search scope (or the
+    /// buffer) found again without the limit.
     pub(crate) fn matches_to_replace(&mut self) -> Vec<Range<usize>> {
         let Some(search) = &self.search else {
             return Vec::new();
         };
+        if search.query.is_empty() || self.search_error.is_some() {
+            return Vec::new();
+        }
         if self.compiled.complete() {
             return self.matches.clone();
         }
+        let scope = self.search_scope_ranges();
         let mut compiled = search::Compiled::default();
-        let Ok(found) = search::find_all(&self.buffer, search, &mut compiled, usize::MAX) else {
+        let Ok(found) = search::find_all(
+            &self.buffer,
+            search,
+            &mut compiled,
+            scope.as_deref(),
+            usize::MAX,
+        ) else {
             return Vec::new();
         };
-        match &self.search_scope {
-            Some(scope) => search::within(found, scope.iter().map(|m| &m.range)),
-            None => found.to_vec(),
-        }
+        found.to_vec()
     }
 
     /// The match the primary selection is on. The matches are sorted and
@@ -1174,8 +1203,11 @@ impl State {
         if row >= self.display.row_count() {
             return RowContent::default();
         }
-        let info = self.display.row(row).clone();
+        let mut info = self.display.row(row).clone();
         let row_text = self.display.row_text(&self.buffer, row);
+        // What the row draws: a very long one, its start.
+        let cut = row_text.range.end < info.range.end;
+        info.range = row_text.range.clone();
         let line_start = self.buffer.line_start(info.line);
         // Boundaries where the style changes, in buffer offsets.
         let mut cuts: Vec<usize> = vec![info.range.start, info.range.end];
@@ -1237,7 +1269,6 @@ impl State {
         }
         // The decorations' fonts, as the display map measures them (the
         // app's sizes: the core grows them as it grows the editor's).
-        let scale = self.font_scale.max(f32::EPSILON);
         let fonts: Vec<(Range<usize>, SpanFont)> = self
             .display
             .row_fonts(row)
@@ -1245,7 +1276,7 @@ impl State {
             .map(|(r, font)| {
                 let font = SpanFont {
                     family: font.family.clone(),
-                    size: font.size / scale,
+                    size: self.font_scaling.undrawn(font.size),
                     weight: font.weight,
                 };
                 (r, font)
@@ -1447,8 +1478,13 @@ impl State {
         RowContent {
             spans,
             folded,
+            cut,
             line_decorations,
-            line_height: (height != self.line_height()).then(|| height / scale),
+            // The core grows it as it grows the editor's font.
+            line_height: (height != self.line_height()).then(|| {
+                let size = self.font_scaling.undrawn(self.font.size);
+                height / self.font_scaling.multiplier(size)
+            }),
         }
     }
 
@@ -1767,10 +1803,9 @@ impl State {
     /// The font of a label at byte `at`: the decorations' font around it
     /// (the app's size, as spans take it); `None`: the editor's.
     pub(crate) fn label_font(&self, at: usize) -> Option<SpanFont> {
-        let scale = self.font_scale.max(f32::EPSILON);
         self.display.font_at(at).map(|font| SpanFont {
             family: font.family.clone(),
-            size: font.size / scale,
+            size: self.font_scaling.undrawn(font.size),
             weight: font.weight,
         })
     }
@@ -2072,15 +2107,20 @@ impl State {
     pub(crate) fn match_rects(&self, rows: Range<usize>) -> Vec<(Rect, bool)> {
         let current = self.current_match();
         let (start, end) = self.rows_offsets(rows.clone());
-        let first = self.matches.partition_point(|m| m.end < start);
+        let mut i = self.matches.partition_point(|m| m.end < start);
         let mut out = Vec::new();
-        for (i, m) in self.matches[first..].iter().enumerate() {
-            if m.start > end {
-                break;
+        while let Some(m) = self.matches.get(i).filter(|m| m.start <= end) {
+            // Those past a very long row's cut show nowhere.
+            let row = self.display.row_of(&self.buffer, m.start);
+            let shown = self.display.row(row).range.end;
+            if m.start >= self.display.drawn(&self.buffer, row).end && m.end <= shown {
+                i += self.matches[i..].partition_point(|m| m.end <= shown).max(1);
+                continue;
             }
             for r in self.range_rects(m.clone(), rows.clone(), false) {
-                out.push((r, current == Some(first + i)));
+                out.push((r, current == Some(i)));
             }
+            i += 1;
         }
         out
     }
@@ -2253,19 +2293,15 @@ impl State {
         usize::MAX
     }
 
-    /// The text offsets rows `rows` cover.
+    /// The text offsets rows `rows` draw.
     fn rows_offsets(&self, rows: Range<usize>) -> (usize, usize) {
         let count = self.display.row_count();
         if count == 0 {
             return (0, 0);
         }
         let first = self.display.row(rows.start.min(count - 1)).range.start;
-        let last = self
-            .display
-            .row(rows.end.saturating_sub(1).min(count - 1))
-            .range
-            .end;
-        (first, last)
+        let last = rows.end.saturating_sub(1).min(count - 1);
+        (first, self.display.drawn(&self.buffer, last).end)
     }
 
     /// The size of the rows' box: the widest row (without soft wrap) and
@@ -2499,7 +2535,11 @@ fn label_key(decoration: &EditorDecoration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::{buffer::EditKind, commands::Outcome, display::units};
+    use crate::editor::{
+        buffer::EditKind,
+        commands::Outcome,
+        display::{DRAWN_CHARS, units},
+    };
 
     /// Folds by indentation: lines 0..=4 under line 0, 1..=2 under line 1.
     const TEXT: &str = "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n";
@@ -2555,17 +2595,45 @@ mod tests {
         let mut st = state(&text);
         st.set_search(Some(EditorSearch::new("x".to_owned())));
         assert_eq!(st.matches.len(), MATCH_LIMIT);
+        assert_eq!(st.search_result().count, MATCH_LIMIT as u32);
         assert_eq!(st.matches_to_replace().len(), lines);
 
-        // A search in a selection past the limit finds every match in it.
+        // A search in a selection past the limit counts, highlights, finds,
+        // and replaces every match in that selection.
         let from = (MATCH_LIMIT + 1_000) * 2;
         st.selections = Selections::single(Selection::new(from, text.len()));
         let mut scoped = EditorSearch::new("x".to_owned());
         scoped.in_selection = true;
-        st.set_search(Some(scoped));
+        st.set_search(Some(scoped.clone()));
+        assert_eq!(st.matches.len(), 1_000);
+        assert!(st.matches.iter().all(|r| r.start >= from));
+        assert_eq!(
+            st.search_result(),
+            EditorSearchResult {
+                count: 1_000,
+                current: None,
+                error: None,
+            }
+        );
+        assert!(st.compiled.complete());
+        assert!(st.match_rects(0..lines - 1_000).is_empty());
+        assert_eq!(st.match_rects(lines - 1_000..lines).len(), 1_000);
         let ranges = st.matches_to_replace();
         assert_eq!(ranges.len(), 1_000);
         assert!(ranges.iter().all(|r| r.start >= from));
+
+        // A selection larger than the limit still caps display matches while
+        // replace all covers the whole selection.
+        let wide_from = 1_000 * 2;
+        st.search_scope = None;
+        st.selections = Selections::single(Selection::new(wide_from, text.len()));
+        st.set_search(Some(scoped));
+        assert_eq!(st.matches.len(), MATCH_LIMIT);
+        assert_eq!(st.search_result().count, MATCH_LIMIT as u32);
+        assert!(!st.compiled.complete());
+        let wide_ranges = st.matches_to_replace();
+        assert_eq!(wide_ranges.len(), lines - 1_000);
+        assert!(wide_ranges.iter().all(|r| r.start >= wide_from));
     }
 
     fn pairs(folds: &[FoldRange]) -> Vec<(usize, usize)> {
@@ -3890,7 +3958,7 @@ mod tests {
             weight: FontWeight::NORMAL,
             line_height: px(40.0),
         };
-        st.font_scale = 2.0;
+        st.font_scaling = FontScaling::new(2.0, None);
         st.relayout();
         decorate(
             &mut st,
@@ -3911,6 +3979,43 @@ mod tests {
                 size: px(26.0),
                 weight: FontWeight::NORMAL,
             })
+        );
+    }
+
+    #[test]
+    fn a_decorations_size_grows_by_the_font_curve() {
+        let mut st = state("ab\n");
+        // The editor's 14 points as drawn at 26, its rows of 28 at 52.
+        st.font = Font {
+            family: "monospace".into(),
+            size: px(26.0),
+            weight: FontWeight::NORMAL,
+            line_height: px(52.0),
+        };
+        st.font_scaling = FontScaling::new(
+            2.0,
+            Some([16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(Points)),
+        );
+        st.relayout();
+        decorate(
+            &mut st,
+            vec![EditorDecoration {
+                font_size: Some(px(24.0)),
+                ..decoration(0, 0, 2)
+            }],
+        );
+        // Drawn at 36 points in a 72 point row, which the core grows with
+        // the editor's font: 26 for its 14 points.
+        assert_eq!(st.display.row_height(0), px(72.0));
+        let content = st.row_content(0, None);
+        let line_height = content.line_height.expect("a taller row").0;
+        assert!(
+            (line_height * 26.0 / 14.0 - 72.0).abs() < 0.01,
+            "{line_height}"
+        );
+        assert_eq!(
+            content.spans[0].font.as_ref().map(|f| f.size),
+            Some(px(24.0))
         );
     }
 
@@ -4726,6 +4831,54 @@ mod tests {
                 ("da".to_owned(), Some(Token::Keyword), true),
                 ("一b".to_owned(), Some(Token::Keyword), false),
             ]
+        );
+    }
+
+    #[test]
+    fn a_very_long_line_draws_its_start_and_keeps_its_text() {
+        let line = "const value = compute(1, 2);".repeat(48_571);
+        let mut st = state(&format!("{line}\nlast"));
+        let drawn = |st: &State| {
+            let content = st.row_content(0, None);
+            assert!(content.cut);
+            content.spans.iter().map(|s| s.text.len()).sum::<usize>()
+        };
+        assert_eq!(drawn(&st), DRAWN_CHARS);
+        assert!(!st.row_content(1, None).cut);
+        // Typing at the line's end edits the text; the caret is at the cut.
+        let cut = st.caret_point(DRAWN_CHARS);
+        st.selections = Selections::single(Selection::caret(line.len()));
+        assert_eq!(st.caret_point(line.len()), cut);
+        if let Outcome::Edited(changes) = st.editing(10, |e| e.insert("x")) {
+            st.changed(&changes);
+        }
+        assert_eq!(st.buffer.text(), format!("{line}x\nlast"));
+        assert_eq!(drawn(&st), DRAWN_CHARS);
+        // The whole line is selected, its rectangle up to the cut.
+        st.selections = Selections::single(Selection::new(0, line.len() + 1));
+        assert_eq!(
+            st.buffer.slice(st.selections.primary().range()),
+            format!("{line}x")
+        );
+        let rects = st.selection_rects(0..2);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].size.width, cut.x);
+        // Every match is found; those past the cut show nowhere.
+        st.search = Some(EditorSearch {
+            query: "last".into(),
+            ..Default::default()
+        });
+        st.find();
+        assert_eq!(st.match_rects(0..2).len(), 1);
+        st.search = Some(EditorSearch {
+            query: "value".into(),
+            ..Default::default()
+        });
+        st.find();
+        assert_eq!(st.matches.len(), MATCH_LIMIT);
+        assert_eq!(
+            st.match_rects(0..2).len(),
+            DRAWN_CHARS / "const value = compute(1, 2);".len()
         );
     }
 }

@@ -522,6 +522,12 @@ final class TestAgent {
         });
     }
 
+    /** Whether choosing the open menu's row labelled {@code label} leaves the menu open. */
+    static boolean menuKeepsOpen(String label) {
+        Boolean keeps = onMain(() -> SystemMenus.open != null && SystemMenus.open.keepsOpen(label));
+        return keeps != null && keeps;
+    }
+
     /** The labels of the open menu's rows; empty when none is open. */
     static String[] menuLabels() {
         String[] labels = onMain(() -> {

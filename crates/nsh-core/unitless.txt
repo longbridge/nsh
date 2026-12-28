@@ -192,6 +192,9 @@ input::zoom_factor(notches)                                      # a count of wh
 js::host::Clamped::clamped(max)                                  # a generic number (a JS value, a recorded slot)
 js::host::Clamped::clamped(min)                                  # a generic number (a JS value, a recorded slot)
 js::host::HostInput::as_number ->                                # a generic number (a JS value, a recorded slot)
+mount::FrameCarry.rates                                          # ratios of two lengths
+mount::FrameCarry::carry ->                                      # lengths, or lengths per ms
+mount::FrameCarry::carry(by)                                     # lengths, or lengths per ms
 mount::ImageOptions.fade_ms                                      # time
 mount::ScrollBehavior.deceleration                               # a rate or a physical constant of an animation
 mount::ScrollBehavior.max_zoom                                   # a zoom scale factor
@@ -255,6 +258,8 @@ ops::TouchPoint::push_coalesced(timestamp)                       # time
 platform::Environment.font_scale                                 # a font scale factor
 platform::Environment.keyboard_duration                          # time
 platform::Environment.pixel_ratio                                # device pixels per point
+platform::FontScaling::new(scale)                                # a font scale factor
+platform::FontScaling::multiplier ->                             # a font scale factor
 platform::HostEnvironment.font_scale                             # a font scale factor
 platform::PerfStats.fps                                          # a frame rate (frames per second)
 platform::PerfStats.refresh_rate                                 # a refresh rate (Hz)
@@ -310,8 +315,13 @@ scroll::wheel_end(vx)                                            # a velocity, p
 scroll::wheel_end(vy)                                            # a velocity, points per second
 scroll::wheel_glide::Glide::end ->                               # time
 scroll::wheel_glide::Glide::new(now)                             # time
+scroll::wheel_glide::Glide::notch(now)                           # time
 scroll::wheel_glide::Glide::retargeted(now)                      # time
 scroll::wheel_glide::Glide::value(now)                           # time
+scroll::wheel_glide::Notches.count                               # a number of notches
+scroll::wheel_glide::Notches.time                                # time (milliseconds)
+scroll::wheel_glide::Notches::new(count)                         # a number of notches
+scroll::wheel_glide::Notches::new(time)                          # time (milliseconds)
 selection::ListedText.zoom                                       # a zoom scale factor
 selection::TextTree::content_offset ->                           # a zoom scale factor (the offset it gives is typed)
 shader::UniformValue::Number.0                                  # a uniform's value, whatever the app's program makes of it
@@ -384,6 +394,7 @@ time::unix_ms ->                                                 # time
 transform::Decomposed.scale                                      # a scale factor
 transform::Matrix.0                                              # a transform operand (any of its kinds' units)
 transform::Matrix::of(v)                                         # a transform operand (any of its kinds' units)
+transform::Transform::animated_ops(animated)                     # transform operands (any of their kinds' units)
 transform::Transform::matrix(value)                              # a transform operand (any of its kinds' units)
 transform::Transform::push(value)                                # a transform operand (any of its kinds' units)
 transform::TransformKind::identity ->                            # a transform operand (any of its kinds' units)

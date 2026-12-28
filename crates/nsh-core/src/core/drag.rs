@@ -30,9 +30,11 @@
 //! nothing. That answer is a snapshot for the drag; everything else is
 //! looked at again on every move and every tick, from the last layout:
 //! whether it still listens to `onDrop`, is enabled, is in the drag's root
-//! view and where it is. So a destination that moved, scrolled or went
-//! away is never hit at a stale place, and the release drops on what is
-//! under the pointer then. The innermost destination under the pointer that
+//! view, where it is and whether the views around it clip it under the
+//! pointer ([`Core::shows_at`]). So a destination that moved, scrolled or
+//! went away is never hit at a stale place, one partly clipped takes a drag
+//! only where it shows, and the release drops on what is under the pointer
+//! then. The innermost destination under the pointer that
 //! takes the value gets the drag (of two unrelated ones, the smaller).
 //!
 //! The destination's `onDragOver` and `onDrop` give the pointer in it
@@ -41,7 +43,7 @@
 //!
 //! The drag ends on release (a drop when a destination is under the
 //! pointer: its `onDrop`), on Escape (a
-//! binding of the drag's window, as an overlay's `onCancel`), when the
+//! binding of the drag's window, whatever modifiers are held), when the
 //! system cancels the touch, or when the source goes away or stops being
 //! one.
 //!
@@ -51,9 +53,10 @@
 //! or list of the drag's root view under the pointer that can move toward
 //! the edge the pointer is near takes a step
 //! ([`crate::scroll::edge_speed`]), and the destination under the pointer
-//! is looked at again. The scroll views are listed once per drag and again
-//! only when nodes come or go, so a tick costs the scroll views and the
-//! destinations, not the tree ([`Core::drag_tick`]). An inverted list is
+//! is looked at again. A scroll view clipped under the pointer by the views
+//! around it is not under it. The scroll views are listed once per drag and
+//! again only when nodes come or go, so a tick costs the scroll views and
+//! the destinations, not the tree ([`Core::drag_tick`]). An inverted list is
 //! left alone.
 //!
 //! # The preview
@@ -442,15 +445,19 @@ impl<M: TextEngine> Core<M> {
             let Some((key, bounds)) = self.drop_hit(id, root, at) else {
                 continue;
             };
-            best = match best {
+            let wins = match best {
                 // The innermost wins: one inside the best so far, else the
                 // best so far when this one is around it.
-                Some(b) if self.is_ancestor(b.0, key) => Some((key, id, bounds)),
-                Some(b) if self.is_ancestor(key, b.0) => Some(b),
-                Some(b) if (area(&bounds), id) < (area(&b.2), b.1) => Some((key, id, bounds)),
-                Some(b) => Some(b),
-                None => Some((key, id, bounds)),
+                Some(b) if self.is_ancestor(b.0, key) => true,
+                Some(b) if self.is_ancestor(key, b.0) => false,
+                Some(b) => (area(&bounds), id) < (area(&b.2), b.1),
+                None => true,
             };
+            // Asked last, as it walks up the tree: the best so far always
+            // shows, so one that loses to it need not be asked.
+            if wins && self.shows_at(key, at) {
+                best = Some((key, id, bounds));
+            }
         }
         let now = best.map(|(_, id, bounds)| {
             (
@@ -493,7 +500,8 @@ impl<M: TextEngine> Core<M> {
 
     /// Destination `id`'s frame in root view `root`, when `at` is in it and
     /// it still is a destination: it listens to `onDrop`, is enabled and
-    /// laid out in that root view.
+    /// laid out in that root view. Whether it shows there is not looked at
+    /// ([`Self::shows_at`]).
     fn drop_hit(&self, id: NodeId, root: Key, at: Point<Points>) -> Option<(Key, Bounds<Points>)> {
         let key = self.enabled_view(id)?;
         if !self.nodes[key as usize].events.contains(EventKind::Drop) {
@@ -649,7 +657,7 @@ impl<M: TextEngine> Core<M> {
     /// view under the pointer that can move toward the edge the pointer is
     /// near: a `ScrollTo` from where it is headed. None away from the
     /// edges.
-    fn auto_scroll(&mut self) -> Option<(NodeId, Command)> {
+    pub(super) fn auto_scroll(&mut self) -> Option<(NodeId, Command)> {
         use crate::scroll::{AUTOSCROLL_INNER_ZONE, edge_speed};
         let count = self.nodes.len();
         let drag = self.drag.active.as_deref()?;
@@ -721,7 +729,7 @@ impl<M: TextEngine> Core<M> {
             };
             let step = edge_speed(along, length, AUTOSCROLL_INNER_ZONE).0;
             let to = (now + step).clamp(0.0, most.max(0.0));
-            if step == 0.0 || (to - now).abs() < 0.5 {
+            if step == 0.0 || (to - now).abs() < 0.5 || !self.shows_at(key, at) {
                 continue;
             }
             let (x, y) = if scroll.horizontal {

@@ -14,7 +14,7 @@
 use crate::{
     AuxClickButton, Bounds, EdgeInsets, EventKind, EventMask, GestureValues, NodeId, PanActivation,
     Point, Points, ROOT_ID, Size, ViewKind,
-    geometry::Radians,
+    geometry::{Radians, point},
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
 };
 
@@ -31,8 +31,10 @@ pub const PRESS_RETENTION: Points = Points(8.0);
 #[doc(hidden)]
 pub const TAP_SLOP: Points = Points(24.0);
 /// Mouse wheel notches this close together (ms) are one scroll: they stay
-/// on the scroll view the first one moved.
+/// on the scroll view the first one moved while the pointer stays near it.
 pub const WHEEL_LATCH: f64 = 200.0;
+/// How far the pointer can drift before the next notch picks a new view.
+const WHEEL_SLOP: Points = Points(10.0);
 /// A precise (touchpad) scroll without phases ends once its deltas stop
 /// for this long (ms).
 pub const TOUCHPAD_IDLE: f64 = 150.0;
@@ -997,6 +999,20 @@ pub fn hover_changes<'a, V: PartialEq>(
     )
 }
 
+/// Whether a file drag at `now` says anything after `last`, where its
+/// destination last heard it is, and keeps it as the last: systems repeat a
+/// drag's updates while it rests, and `onFileDragOver` tells moves and
+/// modifier key changes only. The button let go is the drop's to tell.
+pub fn file_drag_moved(
+    last: &std::cell::Cell<Option<crate::MouseEvent>>,
+    now: crate::MouseEvent,
+) -> bool {
+    last.replace(Some(now)).is_none_or(|last| {
+        (last.position, last.page_position, last.modifiers)
+            != (now.position, now.page_position, now.modifiers)
+    })
+}
+
 // --- Hit testing --------------------------------------------------------------------
 
 /// Whether the core lays out the children of a view of `kind`, so that
@@ -1158,6 +1174,314 @@ pub fn scroll_target<V>(
         .find(|v| (!any_along || along(v)) && takes(v))
 }
 
+/// What a scroll view takes of a touchpad scroll over it and a view that
+/// scrolls across it ([`touchpad_target`]). Plumbing of the backends, not an
+/// API for apps.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollShare {
+    /// Its axis; the other view takes its own.
+    Axis,
+    /// The whole scroll or nothing: it snaps or pages, and a list scrolled
+    /// at an angle would turn the page it is on.
+    Alone,
+    /// Both axes: its content zooms.
+    Both,
+}
+
+/// Where a touchpad scroll that begins by `delta` over `views` (innermost
+/// first) goes: `target`, the view the backend's own rule picked
+/// ([`scroll_target`]), and the scroll views around the pointer that take the
+/// scroll's other axis ([`CrossScroll`]). A one-axis scroll view in another
+/// across it (a table's columns in its rows, a code block in a page) then
+/// moves along both, each by the view that scrolls that way. Without a
+/// `target` (nothing can move along the scroll's larger axis), a view across
+/// it takes the smaller one, if the fingers mean it too ([`CROSS_JOIN`],
+/// past [`CROSS_SLOP`]), and rests while they no longer do.
+/// `share`: what a view takes ([`crate::ScrollBehavior::scroll_share`]).
+/// Plumbing of the backends, not an API for apps.
+#[doc(hidden)]
+pub fn touchpad_target<V: Clone>(
+    views: Vec<V>,
+    target: Option<V>,
+    delta: Point<Points>,
+    axis: impl Fn(&V) -> Option<bool>,
+    takes: impl Fn(&V, Point<Points>) -> bool,
+    share: impl Fn(&V) -> ScrollShare,
+) -> Option<(V, CrossScroll<V>)> {
+    let gated = target.is_none();
+    let target = target.or_else(|| {
+        let (dx, dy) = (delta.x.0.abs(), delta.y.0.abs());
+        let horizontal = dx <= dy;
+        let (larger, smaller, by) = if horizontal {
+            (dy, dx, point(delta.x, Points::ZERO))
+        } else {
+            (dx, dy, point(Points::ZERO, delta.y))
+        };
+        if dx + dy < CROSS_SLOP || smaller < larger * CROSS_JOIN {
+            return None;
+        }
+        views
+            .iter()
+            .find(|v| axis(v) == Some(horizontal) && share(v) == ScrollShare::Axis && takes(v, by))
+            .cloned()
+    })?;
+    let mut cross = CrossScroll::around(&target, views, axis, share);
+    cross.gated = gated;
+    Some((target, cross))
+}
+
+/// The share of a touchpad scroll's movement along one axis from which the
+/// other joins it: fingers scrolling a page drift sideways by less.
+const CROSS_JOIN: f32 = 0.5;
+/// The share below which an axis that joined rests: lower than
+/// [`CROSS_JOIN`], so a scroll near that angle does not stutter.
+const CROSS_KEEP: f32 = 0.25;
+/// What is left of the recent movement [`CrossScroll`] weighs after each
+/// event: about five events count, so a scroll that turns is followed soon
+/// and a single slanted event decides nothing.
+const CROSS_DECAY: f32 = 0.8;
+/// Points a touchpad scroll moves before its direction counts: the first
+/// events are too small to have one. What its other axis moved until then
+/// is kept and goes to the view that joins, or takes over.
+const CROSS_SLOP: f32 = 4.0;
+
+/// The other axis of a touchpad scroll that `view` has: which of the scroll
+/// views across that view's axis moves by it, and how far. The scroll views
+/// scroll natively along one axis each, so one of them alone loses half of a
+/// diagonal scroll. The view across is one under the pointer when the scroll
+/// began (what comes under it later stays still) and joins when the fingers
+/// move its way on purpose, so a vertical scroll of a page that drifts
+/// sideways leaves a strip under the pointer alone. Once it joined it keeps
+/// that axis to the end of the scroll, as the first view keeps its own, and
+/// glides on by itself. Where one of the two shares no scroll
+/// ([`ScrollShare::Alone`]) it goes to one of them, by the direction of its
+/// first points ([`CROSS_SLOP`]): those of a vertical scroll may well be
+/// sideways. Plumbing of the backends, not an API for apps.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct CrossScroll<V> {
+    /// The axis of the view the scroll began on. `None`: nothing is across
+    /// it, and it takes everything, as it does alone (or its content zooms).
+    horizontal: Option<bool>,
+    /// That view shares no scroll: it rests until the direction counts, and
+    /// nothing joins it.
+    alone: bool,
+    /// The scroll began mostly across that axis, where nothing could move:
+    /// the view rests while the fingers hardly move along it.
+    gated: bool,
+    /// The scroll views across it where the scroll began, innermost first,
+    /// and what each takes of a scroll (once the direction counts, those
+    /// that share one), without those [`Self::leave`] forgot.
+    across: Vec<(V, ScrollShare)>,
+    /// The one that joined.
+    joined: Option<V>,
+    /// It was removed: its axis rests for the rest of the scroll.
+    left: bool,
+    /// Whether that axis moves now, or rests ([`CROSS_KEEP`]).
+    moving: bool,
+    /// Recent movement along the first view's axis and across it.
+    recent: (f32, f32),
+    /// How far the fingers moved until the direction counts
+    /// ([`CROSS_SLOP`]), and where that got them.
+    slop: f32,
+    moved: Point<Points>,
+}
+
+impl<V> Default for CrossScroll<V> {
+    fn default() -> Self {
+        Self {
+            horizontal: None,
+            alone: false,
+            gated: false,
+            across: Vec::new(),
+            joined: None,
+            left: false,
+            moving: false,
+            recent: (0.0, 0.0),
+            slop: 0.0,
+            moved: Point::default(),
+        }
+    }
+}
+
+/// One event of a touchpad scroll, shared out by [`CrossScroll::step`].
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrossStep<V> {
+    /// What moves the view the scroll began on (zero: nothing does).
+    pub own: Point<Points>,
+    /// The view across it that moves, and by how much.
+    pub across: Option<(V, Point<Points>)>,
+    /// That view joins with this event: its scroll begins.
+    pub joins: bool,
+    /// The scroll is not the first view's after all, but this one's from now
+    /// on: the first one's ends here, and `own` moves this one, by all the
+    /// fingers moved its way so far and the first one did not.
+    pub turned: Option<V>,
+}
+
+impl<V> CrossStep<V> {
+    /// `own` moves the first view, and nothing the one across it.
+    fn own(own: Point<Points>) -> Self {
+        Self {
+            own,
+            across: None,
+            joins: false,
+            turned: None,
+        }
+    }
+}
+
+impl<V: Clone> CrossScroll<V> {
+    /// The scroll views of `views` (innermost first) across `target`'s
+    /// axis, for a scroll that begins on `target` (`share`, as
+    /// [`touchpad_target`]'s).
+    fn around(
+        target: &V,
+        views: Vec<V>,
+        axis: impl Fn(&V) -> Option<bool>,
+        share: impl Fn(&V) -> ScrollShare,
+    ) -> Self {
+        let first = share(target);
+        let Some(horizontal) = axis(target).filter(|_| first != ScrollShare::Both) else {
+            return Self::default();
+        };
+        let across: Vec<(V, ScrollShare)> = views
+            .into_iter()
+            .filter(|v| axis(v) == Some(!horizontal))
+            .map(|v| {
+                let share = share(&v);
+                (v, share)
+            })
+            .collect();
+        Self {
+            horizontal: (!across.is_empty()).then_some(horizontal),
+            alone: first == ScrollShare::Alone,
+            across,
+            ..Self::default()
+        }
+    }
+
+    /// Shares an event by `delta` out; `takes`: whether a view can move by
+    /// a delta.
+    pub fn step(
+        &mut self,
+        delta: Point<Points>,
+        takes: impl Fn(&V, Point<Points>) -> bool,
+    ) -> CrossStep<V> {
+        let Some(horizontal) = self.horizontal else {
+            return CrossStep::own(delta);
+        };
+        let (mut own, mut across) = self.split(delta);
+        if self.left {
+            return CrossStep::own(own);
+        }
+        let (along, by) = if horizontal {
+            (delta.x.0, delta.y.0)
+        } else {
+            (delta.y.0, delta.x.0)
+        };
+        self.recent.0 = self.recent.0 * CROSS_DECAY + along.abs();
+        self.recent.1 = self.recent.1 * CROSS_DECAY + by.abs();
+        if self.slop < CROSS_SLOP {
+            self.slop += along.abs() + by.abs();
+            self.moved += delta;
+            if self.slop < CROSS_SLOP {
+                let rests = self.alone || self.rests();
+                return CrossStep::own(if rests { Point::default() } else { own });
+            }
+            // The event that ends the slop brings what came before it too,
+            // less what the first view moved by meanwhile.
+            let (first, other) = self.split(self.moved);
+            let alone = self.alone;
+            if alone {
+                own = first;
+            }
+            let length = |p: Point<Points>| p.x.0.abs() + p.y.0.abs();
+            let turns = length(other) > length(first);
+            if turns && let Some(view) = self.turn(other, &takes) {
+                return CrossStep {
+                    turned: Some(view),
+                    ..CrossStep::own(self.split(own + other).0)
+                };
+            }
+            if alone {
+                self.gated = turns;
+            }
+            let shares = |share| share == ScrollShare::Axis && !alone;
+            self.across.retain(|&(_, share)| shares(share));
+            across = other;
+        }
+        if self.rests() {
+            own = Point::default();
+        }
+        let share = if self.moving { CROSS_KEEP } else { CROSS_JOIN };
+        self.moving = self.recent.1 >= self.recent.0 * share;
+        if !self.moving || across == Point::default() {
+            return CrossStep::own(own);
+        }
+        let joins = self.joined.is_none();
+        if joins {
+            let next = self.across.iter().find(|(v, _)| takes(v, across));
+            self.joined = next.map(|(v, _)| v.clone());
+        }
+        CrossStep {
+            own,
+            joins: joins && self.joined.is_some(),
+            across: self.joined.clone().map(|view| (view, across)),
+            turned: None,
+        }
+    }
+
+    /// Whether the first view rests, as the fingers hardly move along it.
+    fn rests(&self) -> bool {
+        self.gated && self.recent.0 < self.recent.1 * CROSS_KEEP
+    }
+
+    /// The view that has a scroll that went `by` across the first one, if
+    /// one of the two shares none: it alone, from now on, and along both
+    /// axes if its content zooms.
+    fn turn(&mut self, by: Point<Points>, takes: impl Fn(&V, Point<Points>) -> bool) -> Option<V> {
+        let next = self.across.iter().find(|(v, _)| takes(v, by));
+        let (view, share) = next.filter(|(_, s)| self.alone || *s != ScrollShare::Axis)?;
+        let (view, both) = (view.clone(), *share == ScrollShare::Both);
+        *self = Self {
+            horizontal: self.horizontal.filter(|_| !both).map(|h| !h),
+            alone: true,
+            slop: self.slop,
+            ..Self::default()
+        };
+        Some(view)
+    }
+
+    /// The view that joined, if one did.
+    pub fn joined(&self) -> Option<&V> {
+        self.joined.as_ref()
+    }
+
+    /// Forgets the views that are `gone`, so none joins later. Returns the
+    /// one that had joined, if it is one of them: its axis rests for the rest
+    /// of the scroll.
+    pub fn leave(&mut self, gone: impl Fn(&V) -> bool) -> Option<V> {
+        self.across.retain(|(v, _)| !gone(v));
+        let joined = self.joined.take_if(|v| gone(v));
+        self.left |= joined.is_some();
+        joined
+    }
+
+    /// The parts of `v` (a delta, a velocity) that are the first view's and
+    /// the other's.
+    pub fn split(&self, v: Point<Points>) -> (Point<Points>, Point<Points>) {
+        let (x, y) = (point(v.x, Points::ZERO), point(Points::ZERO, v.y));
+        match self.horizontal {
+            None => (v, Point::default()),
+            Some(true) => (x, y),
+            Some(false) => (y, x),
+        }
+    }
+}
+
 /// The view of `views` (innermost first: the one under the pointer, then
 /// the views around it) that hears a wheel (`onWheel`): the nearest that
 /// `listens`, and whether it takes the wheel (`true`: nothing scrolls or
@@ -1226,30 +1550,33 @@ pub enum WheelStep {
 }
 
 /// One scroll of the wheel or the touchpad stays where it went, as a
-/// scroll view's does: a view that took it as `onWheel`
-/// ([`wheel_listener`]) keeps the rest of it wherever the pointer goes,
-/// and a scroll a scroll view has started is not taken over by a listener
-/// that comes under the pointer meanwhile (which then only observes). The
-/// backends keep one per surface and decide each event with it before
-/// their scroll views do. Plumbing of the backends, not an API for apps.
+/// scroll view's does: the view that hears its first move as `onWheel`
+/// ([`wheel_listener`]), whether it takes the scroll or only observes it,
+/// hears the rest of a gesture or run of notches, whatever moves under the
+/// pointer, and a scroll a scroll view has started is not taken over by a
+/// listener that comes under the pointer meanwhile (which only observes,
+/// where no other heard the scroll before). The backends keep one per
+/// surface and decide each event with it before their scroll views do.
+/// Plumbing of the backends, not an API for apps.
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct WheelLatch<V> {
     state: Option<Latched<V>>,
+    /// Pointer at the first notch and time of the last, even when a
+    /// native scroll view took the wheel.
+    run: Option<(Point<Points>, f64)>,
 }
 
 #[derive(Debug, Clone)]
 enum Latched<V> {
     /// A gesture began and has not moved yet.
     Undecided,
-    /// A gesture the scroll views have.
-    Declined,
-    /// A gesture a listener took.
-    Gesture(V),
-    /// Discrete steps a listener took, along `horizontal`, the last at
-    /// `last` (ms).
+    /// A gesture, with the listener that hears it and whether it takes it.
+    Gesture(Option<(V, bool)>),
+    /// Discrete steps `heard` by a listener as a gesture is, along
+    /// `horizontal`, the last at `last` (ms).
     Steps {
-        view: V,
+        heard: (V, bool),
         horizontal: bool,
         last: f64,
     },
@@ -1257,21 +1584,45 @@ enum Latched<V> {
 
 impl<V> Default for WheelLatch<V> {
     fn default() -> Self {
-        Self { state: None }
+        Self {
+            state: None,
+            run: None,
+        }
     }
 }
 
 impl<V: Clone> WheelLatch<V> {
+    /// Before routing a wheel step, let go of the listener if the pointer
+    /// moved away from where the notches began. The native scroll view
+    /// must let go too when this returns true. Gestures keep their target.
+    pub fn retarget(&mut self, step: WheelStep, at: Point<Points>) -> bool {
+        let WheelStep::Discrete { time, .. } = step else {
+            self.run = None;
+            return false;
+        };
+        let start = self
+            .run
+            .filter(|(_, last)| time - last < WHEEL_LATCH)
+            .map_or(at, |(start, _)| start);
+        let moved = (at.x.0 - start.x.0).hypot(at.y.0 - start.y.0) >= WHEEL_SLOP.0;
+        self.run = Some((if moved { at } else { start }, time));
+        if moved {
+            self.state = None;
+        }
+        moved
+    }
+
     /// The view `step` goes to as `onWheel`, and whether it takes it
     /// (nothing scrolls), as [`wheel_listener`] answers but for the scroll
-    /// it is part of: `find` is that answer where the pointer is now,
-    /// asked only when the scroll is not decided yet or a listener may
-    /// only observe it. A gesture goes where its first event that `moved`
-    /// found a taker; discrete steps stay on their taker while they keep
-    /// coming; while `scrolling` (a scroll view's scroll is going on:
-    /// notches latched to it, a touchpad gesture or its glide) a listener
-    /// only observes. `alive`: the view still shows and still listens (a
-    /// taker that stopped listening lets the rest of the scroll go).
+    /// it is part of: `find` is that answer where the pointer is now. A
+    /// gesture goes to the listener its first event that `moved` found,
+    /// discrete steps to theirs while they keep coming; one that observes
+    /// them has them only while `scrolling` (a scroll view's scroll is going
+    /// on: notches latched to it, a touchpad gesture or its glide), as steps
+    /// nothing scrolls by are no scroll. While `scrolling` a listener only
+    /// observes. `alive`: the view still shows and still listens (one that
+    /// does not lets the rest of the scroll go, which the next one found
+    /// observes).
     pub fn route(
         &mut self,
         step: WheelStep,
@@ -1281,35 +1632,32 @@ impl<V: Clone> WheelLatch<V> {
         find: impl FnOnce() -> Option<(V, bool)>,
     ) -> Option<(V, bool)> {
         let observe = |found: Option<(V, bool)>| found.map(|(view, _)| (view, false));
+        let alive = |heard: &(V, bool)| alive(&heard.0);
         match (step, self.state.take()) {
             (WheelStep::Begin, _) | (WheelStep::Continue, Some(Latched::Undecided)) => {
                 if !moved {
                     self.state = Some(Latched::Undecided);
                     return None;
                 }
-                let found = find();
-                self.state = Some(match &found {
-                    Some((view, true)) => Latched::Gesture(view.clone()),
-                    _ => Latched::Declined,
-                });
-                found
+                let heard = find();
+                self.state = Some(Latched::Gesture(heard.clone()));
+                heard
             }
-            (WheelStep::Continue, Some(Latched::Gesture(view))) if alive(&view) => {
-                self.state = Some(Latched::Gesture(view.clone()));
-                Some((view, true))
+            (WheelStep::Continue, Some(Latched::Gesture(heard))) => {
+                let heard = heard.filter(alive).or_else(|| observe(find()));
+                self.state = Some(Latched::Gesture(heard.clone()));
+                heard
             }
-            (WheelStep::Continue, Some(Latched::Declined)) => {
-                self.state = Some(Latched::Declined);
-                observe(find())
-            }
-            // A gesture's events without its begin, or a listener gone.
+            // A gesture's events without its begin.
             (WheelStep::Continue, _) => observe(find()),
-            (WheelStep::End, Some(Latched::Gesture(view) | Latched::Steps { view, .. }))
-                if alive(&view) =>
-            {
-                Some((view, true))
+            (WheelStep::End, state) => {
+                let heard = match state {
+                    Some(Latched::Gesture(heard)) => heard,
+                    Some(Latched::Steps { heard, .. }) => Some(heard),
+                    Some(Latched::Undecided) | None => None,
+                };
+                heard.filter(alive).or_else(|| observe(find()))
             }
-            (WheelStep::End, _) => observe(find()),
             (
                 WheelStep::Discrete {
                     horizontal,
@@ -1323,33 +1671,30 @@ impl<V: Clone> WheelLatch<V> {
                     self.state = state;
                     return None;
                 }
-                if let Some(Latched::Steps {
-                    view,
-                    horizontal: h,
-                    last,
-                }) = state
-                    && latch_holds(if precise { horizontal } else { h }, last, horizontal, time)
-                    && alive(&view)
-                {
-                    self.state = Some(Latched::Steps {
-                        view: view.clone(),
-                        horizontal,
-                        last: time,
-                    });
-                    return Some((view, true));
-                }
-                let found = find();
-                if scrolling {
-                    return observe(found);
-                }
-                if let Some((view, true)) = &found {
-                    self.state = Some(Latched::Steps {
-                        view: view.clone(),
-                        horizontal,
-                        last: time,
-                    });
-                }
-                found
+                let held = match state {
+                    Some(Latched::Steps {
+                        heard,
+                        horizontal: h,
+                        last,
+                    }) => {
+                        let along = if precise { horizontal } else { h };
+                        latch_holds(along, last, horizontal, time).then_some(heard)
+                    }
+                    _ => None,
+                };
+                let heard = match held.filter(alive) {
+                    Some(heard) if heard.1 || scrolling => heard,
+                    _ => {
+                        let (view, takes) = find()?;
+                        (view, takes && !scrolling)
+                    }
+                };
+                self.state = Some(Latched::Steps {
+                    heard: heard.clone(),
+                    horizontal,
+                    last: time,
+                });
+                Some(heard)
             }
         }
     }
@@ -1358,23 +1703,36 @@ impl<V: Clone> WheelLatch<V> {
     /// has it: its later events are [`WheelStep::Continue`]s (GPUI sends a
     /// touchpad's events without phases as moves of no gesture).
     pub fn in_gesture(&self) -> bool {
-        matches!(
-            self.state,
-            Some(Latched::Undecided | Latched::Declined | Latched::Gesture(_))
-        )
+        matches!(self.state, Some(Latched::Undecided | Latched::Gesture(_)))
     }
 
     /// The view that took the scroll going on, if a listener did.
     pub fn taker(&self) -> Option<&V> {
+        self.heard().and_then(|(view, takes)| takes.then_some(view))
+    }
+
+    fn heard(&self) -> Option<&(V, bool)> {
         match &self.state {
-            Some(Latched::Gesture(view) | Latched::Steps { view, .. }) => Some(view),
-            _ => None,
+            Some(Latched::Gesture(heard)) => heard.as_ref(),
+            Some(Latched::Steps { heard, .. }) => Some(heard),
+            Some(Latched::Undecided) | None => None,
+        }
+    }
+
+    /// A view leaves the tree, and `inside` tells what is in it: a listener
+    /// there hears no more of the scroll, though a removal animation may
+    /// still show it. The next one found observes the rest of a gesture, as
+    /// where the listener is no longer `alive` ([`Self::route`]).
+    pub fn removed(&mut self, inside: impl FnOnce(&V) -> bool) {
+        if self.heard().is_some_and(|(view, _)| inside(view)) {
+            self.state = self.in_gesture().then_some(Latched::Gesture(None));
         }
     }
 
     /// Forgets the scroll (a new touch on the touchpad, the surface reset).
     pub fn clear(&mut self) {
         self.state = None;
+        self.run = None;
     }
 }
 
@@ -2224,6 +2582,26 @@ mod tests {
     }
 
     #[test]
+    fn wheel_notches_follow_the_pointer_after_it_leaves_the_first_notch() {
+        let mut latch = WheelLatch::default();
+        let mut notch = |x, time, view| {
+            let step = WheelStep::Discrete {
+                horizontal: false,
+                precise: false,
+                time,
+            };
+            let moved = latch.retarget(step, p(x, 0.0));
+            let target = latch.route(step, true, false, |_| true, || Some((view, true)));
+            (moved, target.unwrap().0)
+        };
+        assert_eq!(notch(0.0, 0.0, 1), (false, 1));
+        assert_eq!(notch(5.0, 50.0, 2), (false, 1));
+        assert_eq!(notch(10.0, 100.0, 2), (true, 2));
+        assert_eq!(notch(15.0, 150.0, 1), (false, 2));
+        assert_eq!(notch(50.0, 150.0 + WHEEL_LATCH, 1), (false, 1));
+    }
+
+    #[test]
     fn wheel_notches_latch_along_their_axis() {
         assert!(latch_holds(false, 1000.0, false, 1150.0));
         assert!(!latch_holds(false, 1000.0, false, 1250.0));
@@ -2265,6 +2643,195 @@ mod tests {
         assert_eq!(target(5.0, 0.0, &views), Some(1));
         // Only a horizontal view: it takes vertical wheels too.
         assert_eq!(target(0.0, 5.0, &views[..2].to_vec()), Some(1));
+    }
+
+    /// A view of a touchpad scroll's test: its name, its axis, whether it can
+    /// move, what it takes of a scroll.
+    type Across = (&'static str, bool, bool, ScrollShare);
+
+    fn touchpad(views: &[Across], dx: f32, dy: f32) -> Option<(Across, CrossScroll<Across>)> {
+        let delta = point(Points(dx), Points(dy));
+        let axis = |v: &Across| Some(v.1);
+        let target = scroll_target(views.to_vec(), delta.x, delta.y, axis, |v| v.2);
+        touchpad_target(views.to_vec(), target, delta, axis, |v, _| v.2, |v| v.3)
+    }
+
+    /// Runs `events` on `cross`: what the first view and the one across it
+    /// moved, and the one that joined.
+    fn run(
+        cross: &mut CrossScroll<Across>,
+        events: impl IntoIterator<Item = (f32, f32)>,
+    ) -> ((f32, f32), (f32, f32), Option<&'static str>) {
+        let (mut own, mut across) = ((0.0, 0.0), (0.0, 0.0));
+        for (dx, dy) in events {
+            let step = cross.step(point(Points(dx), Points(dy)), |v, _| v.2);
+            own = (own.0 + step.own.x.0, own.1 + step.own.y.0);
+            if let Some((_, by)) = step.across {
+                across = (across.0 + by.x.0, across.1 + by.y.0);
+            }
+        }
+        (own, across, cross.joined().map(|v| v.0))
+    }
+
+    const COLUMNS: Across = ("columns", true, true, ScrollShare::Axis);
+    const ROWS: Across = ("rows", false, true, ScrollShare::Axis);
+    const PAGE: Across = ("page", false, true, ScrollShare::Axis);
+    /// Pages, or a row that swipes: one that snaps.
+    const PAGER: Across = ("pager", true, true, ScrollShare::Alone);
+
+    #[test]
+    fn a_diagonal_touchpad_scroll_moves_a_view_along_each_axis() {
+        let (view, mut cross) = touchpad(&[COLUMNS, ROWS, PAGE], 0.8, 1.0).unwrap();
+        assert_eq!(view.0, "rows");
+        // Small first events too: nothing is lost before it joins.
+        let events = [(0.8, 1.0)].into_iter().cycle().take(20);
+        let (own, across, joined) = run(&mut cross, events);
+        assert_eq!(joined, Some("columns"));
+        assert!((own.1 - 20.0).abs() < 1e-3 && own.0 == 0.0, "{own:?}");
+        assert!(
+            (across.0 - 16.0).abs() < 1e-3 && across.1 == 0.0,
+            "{across:?}"
+        );
+        // The speeds are each view's own.
+        let v = point(Points(3.0), Points(4.0));
+        let (own, across) = cross.split(v);
+        assert_eq!((own.x.0, own.y.0), (0.0, 4.0));
+        assert_eq!((across.x.0, across.y.0), (3.0, 0.0));
+        // The rows at their end: the page has the vertical part.
+        let rows = ("rows", false, false, ScrollShare::Axis);
+        assert_eq!(
+            touchpad(&[COLUMNS, rows, PAGE], 8.0, 10.0).unwrap().0.0,
+            "page"
+        );
+    }
+
+    #[test]
+    fn a_touchpad_scroll_that_drifts_leaves_the_other_axis() {
+        let (_, mut cross) = touchpad(&[COLUMNS, ROWS], 0.0, 1.0).unwrap();
+        let drift = [
+            (1.0, 2.0),
+            (2.0, 12.0),
+            (-1.0, 9.0),
+            (4.0, 10.0),
+            (0.0, 11.0),
+        ];
+        let (own, across, joined) = run(&mut cross, drift);
+        assert_eq!((own, across, joined), ((0.0, 44.0), (0.0, 0.0), None));
+        // Turning on purpose, the scroll goes on along the other axis.
+        let turn = [(12.0, 1.0)].into_iter().cycle().take(10);
+        let (_, across, joined) = run(&mut cross, turn);
+        assert_eq!(joined, Some("columns"));
+        assert!(across.0 > 90.0, "{across:?}");
+    }
+
+    #[test]
+    fn axes_sent_as_events_of_their_own_are_one_scroll() {
+        // Windows: a vertical and a horizontal message for each move.
+        let (view, mut cross) = touchpad(&[COLUMNS, ROWS], 0.0, 10.0).unwrap();
+        assert_eq!(view.0, "rows");
+        let events = [(0.0, 10.0), (8.0, 0.0)].into_iter().cycle().take(40);
+        let (own, across, _) = run(&mut cross, events);
+        assert_eq!((own, across), ((0.0, 200.0), (160.0, 0.0)));
+    }
+
+    #[test]
+    fn views_that_snap_or_page_do_not_share_a_scroll() {
+        let (view, mut cross) = touchpad(&[ROWS, PAGER], 8.0, 10.0).unwrap();
+        assert_eq!(view.0, "rows");
+        let turn = [(8.0, 10.0), (12.0, 1.0), (12.0, 1.0)];
+        assert_eq!(run(&mut cross, turn), ((0.0, 12.0), (0.0, 0.0), None));
+        // Nor does what is in one that has the scroll.
+        let (view, mut cross) = touchpad(&[ROWS, PAGER], 10.0, 8.0).unwrap();
+        assert_eq!(view.0, "pager");
+        let turn = [(10.0, 8.0), (0.0, 12.0), (1.0, 12.0)];
+        assert_eq!(run(&mut cross, turn), ((11.0, 0.0), (0.0, 0.0), None));
+        // Alone, it takes both, as from a mouse's wheel.
+        let (_, mut cross) = touchpad(&[PAGER], 10.0, 8.0).unwrap();
+        assert_eq!(run(&mut cross, [(10.0, 8.0)]).0, (10.0, 8.0));
+    }
+
+    #[test]
+    fn the_first_points_say_which_view_has_a_scroll_two_do_not_share() {
+        // Whose the scroll is in the end, and what that view moved.
+        let scroll = |views: &[Across], events: &[(f32, f32)]| {
+            let (mut view, mut cross) = touchpad(views, events[0].0, events[0].1).unwrap();
+            let mut moved = (0.0, 0.0);
+            for &(dx, dy) in events {
+                let step = cross.step(point(Points(dx), Points(dy)), |v, _| v.2);
+                assert_eq!(step.across, None);
+                if let Some(next) = step.turned {
+                    (view, moved) = (next, (0.0, 0.0));
+                }
+                moved = (moved.0 + step.own.x.0, moved.1 + step.own.y.0);
+            }
+            (view.0, moved)
+        };
+        // A row that swipes, in a page: a vertical scroll whose first event
+        // is sideways is the page's, with all of what it moved.
+        let row = [PAGER, PAGE];
+        let down = [(1.0, 0.0), (0.0, 2.0), (1.0, 6.0), (2.0, 20.0)];
+        assert_eq!(scroll(&row, &down), ("page", (0.0, 28.0)));
+        // Until then nothing moves.
+        assert_eq!(scroll(&row, &down[..2]), ("pager", (0.0, 0.0)));
+        // One that is the row's moves it by its own axis only.
+        let aside = [(1.0, 0.0), (6.0, 1.0), (20.0, 3.0), (0.0, 9.0)];
+        assert_eq!(scroll(&row, &aside), ("pager", (27.0, 0.0)));
+        // And one whose first event is vertical is not lost to the page.
+        let aside = [(0.0, 1.0), (6.0, 1.0), (20.0, 3.0)];
+        assert_eq!(scroll(&row, &aside), ("pager", (26.0, 0.0)));
+        // A row that cannot go that way leaves it to the page, and rests in
+        // a page that cannot.
+        let still = ("pager", true, false, ScrollShare::Alone);
+        assert_eq!(scroll(&[still, PAGE], &aside), ("page", (0.0, 5.0)));
+        let end = ("page", false, false, ScrollShare::Axis);
+        assert_eq!(scroll(&[PAGER, end], &down), ("pager", (0.0, 0.0)));
+        // A picture that zooms, on a page that turns: it goes both ways, as
+        // when the scroll begins on it.
+        let picture = ("picture", false, true, ScrollShare::Both);
+        let slanted = [(1.0, 0.0), (0.0, 2.0), (1.0, 6.0), (5.0, 12.0)];
+        assert_eq!(
+            scroll(&[picture, PAGER], &slanted),
+            ("picture", (7.0, 20.0))
+        );
+        // Columns move with the first points, and it has the rest.
+        assert_eq!(
+            scroll(&[picture, COLUMNS], &slanted),
+            ("picture", (6.0, 20.0))
+        );
+    }
+
+    #[test]
+    fn a_scroll_along_an_axis_nothing_moves_on_keeps_its_other_one() {
+        let rows = ("rows", false, false, ScrollShare::Axis);
+        let (view, mut cross) = touchpad(&[COLUMNS, rows], 8.0, 10.0).unwrap();
+        assert_eq!(view.0, "columns");
+        assert_eq!(run(&mut cross, [(8.0, 10.0)]).0, (8.0, 0.0));
+        // Once the fingers only go the way nothing moves, it rests.
+        let down = [(1.0, 15.0)].into_iter().cycle().take(10);
+        assert!(run(&mut cross, down).0.0 <= 2.0);
+        // But not one that hardly points there, or hardly moved yet.
+        assert!(touchpad(&[COLUMNS, rows], 1.0, 1.0).is_none());
+        assert!(touchpad(&[COLUMNS, rows], 2.0, 10.0).is_none());
+        assert!(touchpad(&[COLUMNS, rows], 0.0, 10.0).is_none());
+    }
+
+    #[test]
+    fn a_view_that_goes_away_leaves_its_axis() {
+        let (_, mut cross) = touchpad(&[COLUMNS, ROWS], 8.0, 10.0).unwrap();
+        run(&mut cross, [(8.0, 10.0)]);
+        assert!(cross.leave(|v| *v == ROWS).is_none());
+        assert_eq!(cross.leave(|v| *v == COLUMNS), Some(COLUMNS));
+        let (own, across, joined) = run(&mut cross, [(8.0, 10.0)]);
+        assert_eq!((own, across, joined), ((0.0, 10.0), (0.0, 0.0), None));
+        assert!(cross.leave(|v| *v == COLUMNS).is_none());
+
+        // Before it joined: the one around it takes the axis instead.
+        let outer = ("outer", true, true, ScrollShare::Axis);
+        let (_, mut cross) = touchpad(&[COLUMNS, outer, ROWS], 0.0, 10.0).unwrap();
+        run(&mut cross, [(0.0, 10.0)]);
+        assert!(cross.leave(|v| *v == COLUMNS).is_none());
+        let turn = [(12.0, 1.0)].into_iter().cycle().take(10);
+        assert_eq!(run(&mut cross, turn).2, Some("outer"));
     }
 
     #[test]
@@ -2327,22 +2894,47 @@ mod tests {
             Some((7, true))
         );
         assert_eq!(latch.taker(), None);
-        // A gesture a scroll view has: a taker the pointer comes over only
-        // observes it.
+        // A gesture a scroll view has, observed by the listener its first
+        // move found: that one hears the rest of it too.
         let observer = latch.route(WheelStep::Begin, true, false, alive, || Some((1, false)));
         assert_eq!(observer, Some((1, false)));
+        assert_eq!(latch.taker(), None);
+        for step in [WheelStep::Continue, WheelStep::End] {
+            let rest = latch.route(step, true, false, alive, decided);
+            assert_eq!(rest, Some((1, false)));
+        }
+        // Nobody heard it begin: a taker the pointer comes over only
+        // observes it, from there on.
+        let unheard = latch.route(WheelStep::Begin, true, false, alive, || None);
+        assert_eq!(unheard, None);
         let passing = latch.route(WheelStep::Continue, true, false, alive, || Some((7, true)));
         assert_eq!(passing, Some((7, false)));
-        // A taker that went away hears no more of its gesture.
+        let kept = latch.route(WheelStep::Continue, true, false, alive, decided);
+        assert_eq!(kept, Some((7, false)));
+        // A listener that went away hears no more of its gesture: the next
+        // one found observes the rest.
         latch.route(WheelStep::Begin, true, false, alive, || Some((7, true)));
-        let gone = latch.route(WheelStep::Continue, true, false, |_| false, || None);
-        assert_eq!(gone, None);
+        let gone = |v: &u32| *v != 7;
+        let next = latch.route(WheelStep::Continue, true, false, gone, || Some((8, true)));
+        assert_eq!(next, Some((8, false)));
+        let kept = latch.route(WheelStep::Continue, true, false, gone, decided);
+        assert_eq!(kept, Some((8, false)));
+        // Nor does one that was removed and only fades out.
+        latch.removed(|v| *v == 7);
+        let kept = latch.route(WheelStep::Continue, true, false, alive, decided);
+        assert_eq!(kept, Some((8, false)));
+        latch.removed(|v| *v == 8);
+        let next = latch.route(WheelStep::Continue, true, false, alive, || Some((9, true)));
+        assert_eq!(next, Some((9, false)));
+        let kept = latch.route(WheelStep::Continue, true, false, alive, decided);
+        assert_eq!(kept, Some((9, false)));
     }
 
     #[test]
-    fn notches_stay_on_their_taker_and_never_take_over_a_scroll() {
+    fn notches_stay_on_their_listener_and_never_take_over_a_scroll() {
         let mut latch = WheelLatch::default();
         let alive = |_: &u32| true;
+        let decided = || -> Option<(u32, bool)> { panic!("latched notches do not look again") };
         let notch = |time| WheelStep::Discrete {
             horizontal: false,
             precise: false,
@@ -2367,9 +2959,20 @@ mod tests {
         let later = 50.0 + WHEEL_LATCH + 1.0;
         assert_eq!(latch.route(notch(later), true, false, alive, || None), None);
         // Notches latched to a scroll view: a taker under the pointer only
-        // observes them, and the scroll view keeps scrolling.
+        // observes them, also the next ones, and the scroll view keeps
+        // scrolling.
         let scrolling = latch.route(notch(later + 10.0), true, true, alive, || Some((7, true)));
         assert_eq!(scrolling, Some((7, false)));
+        let next = latch.route(notch(later + 60.0), true, true, alive, decided);
+        assert_eq!(next, Some((7, false)));
+        // Nothing scrolls by them any more: each goes to the listener under
+        // the pointer, which may take it.
+        let idle = latch.route(notch(later + 110.0), true, false, alive, || {
+            Some((1, false))
+        });
+        assert_eq!(idle, Some((1, false)));
+        let taken = latch.route(notch(later + 160.0), true, false, alive, || Some((8, true)));
+        assert_eq!(taken, Some((8, true)));
         // A notch along the other axis is another scroll; a touchpad's
         // steps stay whichever way they turn.
         latch.route(notch(1000.0), true, false, alive, || Some((7, true)));
@@ -2492,6 +3095,28 @@ mod tests {
         );
         assert_eq!(tap_feedback_delay(Duration::ZERO, true, false), None);
         assert_eq!(tap_feedback_delay(Duration::ZERO, false, true), None);
+    }
+
+    #[test]
+    fn a_resting_file_drag_says_only_its_key_changes() {
+        let at = |x: f32, shift, button| {
+            let position = point(Points(x), Points(2.0));
+            let modifiers = crate::keymap::Modifiers {
+                shift,
+                ..Default::default()
+            };
+            crate::MouseEvent::new(position, position, modifiers, button)
+        };
+        let left = Some(crate::MouseButton::Left);
+        let last = std::cell::Cell::new(None);
+        assert!(file_drag_moved(&last, at(1.0, false, left)));
+        assert!(!file_drag_moved(&last, at(1.0, false, left)));
+        assert!(file_drag_moved(&last, at(1.0, true, left)));
+        // Let go where it rests: the drop's to tell.
+        assert!(!file_drag_moved(&last, at(1.0, true, None)));
+        assert!(file_drag_moved(&last, at(3.0, true, left)));
+        last.set(None);
+        assert!(file_drag_moved(&last, at(3.0, true, left)));
     }
 
     #[test]

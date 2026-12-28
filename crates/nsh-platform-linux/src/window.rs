@@ -99,13 +99,60 @@ pub(crate) fn take_activation_token(now: Instant) -> Option<String> {
     (now.saturating_duration_since(given) <= ACTIVATION_TOKEN_LIFETIME).then_some(token)
 }
 
-/// Shows `window` activated, with the kept activation token if there is one
-/// (without one, on X11 or when the system gave none, GTK asks as before).
+/// Drops the kept activation token: the user did something newer (a press in
+/// the app, a second launch), so a compositor may refuse it (KWin does). A
+/// window shown now answers that, with a token GTK has or gets for it.
+pub(crate) fn drop_activation_token() {
+    ACTIVATION_TOKEN.take();
+}
+
+/// Drops the kept activation token when the user presses a key, a button or
+/// the screen anywhere in `widget`: a window (its views, menu bar and header,
+/// a host's widgets around them), or a popover, whose grab keeps its events
+/// from the window.
+pub(crate) fn drop_token_on_press(widget: &impl IsA<gtk::Widget>) {
+    let presses = gtk::EventControllerLegacy::new();
+    presses.set_propagation_phase(gtk::PropagationPhase::Capture);
+    presses.connect_event(|_, event| {
+        use gdk::EventType as T;
+        if matches!(
+            event.event_type(),
+            T::KeyPress | T::ButtonPress | T::TouchBegin
+        ) {
+            drop_activation_token();
+        }
+        glib::Propagation::Proceed
+    });
+    widget.add_controller(presses);
+}
+
+/// Shows `window` activated, with the kept activation token if there is one.
 fn present(window: &gtk::Window) {
-    if let Some(token) = take_activation_token(Instant::now()) {
+    present_with(window, take_activation_token(Instant::now()));
+}
+
+/// Shows `window` activated with `token`, an XDG activation token of the
+/// user's action (without one, on X11 or when the system gave none, GTK
+/// asks as before).
+///
+/// On Wayland not with GTK's `present`: it does not look at the window's
+/// startup id before it asks for a token of its own, for the last press the
+/// app saw, and activates the window with that one first. The compositor
+/// may refuse it, as the press that brought `token` was another app's
+/// (#8015).
+pub(crate) fn present_with(window: &gtk::Window, token: Option<String>) {
+    let Some(token) = token else {
+        return window.present();
+    };
+    if WidgetExt::display(window).type_().name() != "GdkWaylandDisplay" {
         window.set_startup_id(&token);
+        return window.present();
     }
-    window.present();
+    window.set_visible(true);
+    let surface = window.surface();
+    if let Some(toplevel) = surface.and_downcast_ref::<gdk::Toplevel>() {
+        toplevel.set_startup_id(&token);
+    }
 }
 
 // --- Running in the background ----------------------------------------------------------
@@ -298,15 +345,157 @@ enum Header {
     Hidden,
 }
 
+/// A window's bounds the last time it was in the normal mode.
+#[derive(Clone, Copy, Default)]
+struct NormalBounds {
+    last: Option<Bounds<Points>>,
+    /// Those before the last change, and when it came.
+    before: Option<(Bounds<Points>, Instant)>,
+}
+
+impl NormalBounds {
+    /// How long before a mode the move into it may come.
+    const LEAVING: Duration = Duration::from_millis(250);
+
+    /// The window is at `bounds` in the normal mode.
+    fn note(&mut self, bounds: Bounds<Points>) {
+        if self.last == Some(bounds) {
+            return;
+        }
+        // The first of a quick row of changes keeps what was before them all.
+        if self
+            .before
+            .is_none_or(|(_, at)| at.elapsed() > Self::LEAVING)
+        {
+            self.before = self.last.map(|last| (last, Instant::now()));
+        }
+        self.last = Some(bounds);
+    }
+
+    /// The window is at `bounds` maximized or in full screen. An X11 window
+    /// manager may move the window there before it says so (xfwm4): that
+    /// place was never its normal one.
+    fn left(&mut self, bounds: Bounds<Points>) {
+        if let Some((before, at)) = self.before.take()
+            && at.elapsed() <= Self::LEAVING
+            && self.last.is_some_and(|last| last.origin == bounds.origin)
+        {
+            self.last = Some(before);
+        }
+    }
+}
+
 /// What a window's state reports keep.
 #[derive(Default)]
 struct Tracker {
     /// What was reported last.
     last: Option<WindowState>,
-    /// The bounds of the last time it was in the normal mode.
-    normal: Option<Bounds<Points>>,
+    normal: NormalBounds,
     /// A resize waiting to settle.
     settle: Option<glib::SourceId>,
+}
+
+/// The window buttons' `headerbar` wrapper keeps theme rules scoped to
+/// `headerbar windowcontrols` matching, while stripping the `headerbar` box's
+/// own chrome above user theme rules (`~/.config/gtk-4.0/gtk.css`).
+const CONTROLS_BAR_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
+const CONTROLS_BAR_CSS: &str = "
+headerbar.nsh-window-controls,
+headerbar.nsh-window-controls:backdrop {
+  background: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+  transition: none;
+}
+windowcontrols.nsh-reading-theme, windowcontrols.nsh-reading-theme * { transition: none; }
+";
+
+mod controls_bar {
+    use gtk4::{self as gtk, glib, subclass::prelude::*};
+
+    #[derive(Default)]
+    pub(crate) struct ControlsBar;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for ControlsBar {
+        const NAME: &'static str = "NshControlsBar";
+        type Type = super::ControlsBar;
+        type ParentType = gtk::Box;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_css_name("headerbar");
+        }
+    }
+
+    impl ObjectImpl for ControlsBar {}
+    impl WidgetImpl for ControlsBar {}
+    impl BoxImpl for ControlsBar {}
+}
+
+glib::wrapper! {
+    /// A transparent `headerbar`-named wrapper around a `gtk::WindowControls`
+    /// so themes scoping title button rules to `headerbar windowcontrols`
+    /// (WhiteSur, Orchis, etc.) style the controls over a hidden title bar.
+    pub(crate) struct ControlsBar(ObjectSubclass<controls_bar::ControlsBar>)
+        @extends gtk::Box, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+
+impl ControlsBar {
+    pub(crate) fn new(pack: gtk::PackType) -> Self {
+        ensure_controls_bar_style();
+        let bar: Self = glib::Object::builder()
+            .property("orientation", gtk::Orientation::Horizontal)
+            .property("spacing", 0)
+            .build();
+        bar.add_css_class("nsh-window-controls");
+        let controls = gtk::WindowControls::new(pack);
+        bar.append(&controls);
+        bar
+    }
+
+    pub(crate) fn for_hidden_bar(pack: gtk::PackType, align: gtk::Align) -> Self {
+        let bar = Self::new(pack);
+        bar.set_halign(align);
+        bar.set_valign(gtk::Align::Start);
+        bar.set_margin_start(MARGIN);
+        bar.set_margin_end(MARGIN);
+        bar
+    }
+
+    pub(crate) fn controls(&self) -> gtk::WindowControls {
+        self.first_child()
+            .and_downcast::<gtk::WindowControls>()
+            .expect("controls bar holds window controls")
+    }
+
+    /// Shows the buttons there are, none in full screen. The controls stay
+    /// visible in the bar: GTK hears of no change of hidden ones, and would
+    /// keep their old width.
+    pub(crate) fn show(&self, fullscreen: bool) {
+        self.set_visible(!fullscreen && !self.controls().is_empty());
+    }
+}
+
+fn ensure_controls_bar_style() {
+    thread_local! {
+        static CONTROLS_BAR_STYLED: Cell<bool> = const { Cell::new(false) };
+    }
+    if CONTROLS_BAR_STYLED.with(Cell::get) {
+        return;
+    }
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(CONTROLS_BAR_CSS);
+    gtk::style_context_add_provider_for_display(&display, &provider, CONTROLS_BAR_PRIORITY);
+    CONTROLS_BAR_STYLED.with(|styled| styled.set(true));
 }
 
 /// A window of the app's own.
@@ -328,7 +517,7 @@ pub(crate) struct AppWindow {
     header: Header,
     /// The window buttons at the start and the end, while the title bar is
     /// hidden.
-    controls: Option<(gtk::WindowControls, gtk::WindowControls)>,
+    controls: Option<(ControlsBar, ControlsBar)>,
     /// Follows `gtk-decoration-layout` while the title bar is hidden.
     decoration_watch: Option<DecorationLayoutWatch>,
     tracker: Tracker,
@@ -352,7 +541,7 @@ pub(crate) struct AppWindow {
 pub(crate) struct MainWindow {
     /// Its attributes: a normal window's, with what the app set over them.
     attributes: WindowAttributes,
-    normal: Option<Bounds<Points>>,
+    normal: NormalBounds,
     /// The app closes it (`close()`): the close is not a press.
     closing: bool,
     /// The displays are followed.
@@ -374,7 +563,7 @@ impl Default for MainWindow {
     fn default() -> Self {
         MainWindow {
             attributes: WindowAttributes::for_kind(WindowKind::Normal),
-            normal: None,
+            normal: NormalBounds::default(),
             closing: false,
             displays_watched: false,
             last_displays: None,
@@ -781,6 +970,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             }),
         },
     );
+    crate::navigation::window_opened(surface, view);
     set_attributes(surface, id, &options.attributes);
     // The app's appearance was settled before this window opened (under
     // `run_app`, on the invisible host): it takes it now, or its menus stay
@@ -837,6 +1027,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     crate::file_drop::attach(surface, view);
     // The keyboard scrolls its scroll views.
     crate::scroll::watch_keys(surface, window, view);
+    // Its overlays' popups show and hide with it.
+    crate::popup::watch(surface, view);
     // The mouse's back button goes back in it, as Escape does.
     let back = gtk::GestureClick::new();
     back.set_button(8);
@@ -871,7 +1063,20 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         }
     };
     window.connect_maximized_notify(changed(surface));
-    window.connect_fullscreened_notify(changed(surface));
+    let weak = Rc::downgrade(surface);
+    window.connect_fullscreened_notify(move |window| {
+        if let Some(surface) = weak.upgrade() {
+            // The buttons first: the title bar's area goes by them.
+            let placed = surface.windows.borrow().get(&id).and_then(|w| {
+                let bar = w.attributes.title_bar.unwrap_or_default();
+                Some((w.controls.clone()?, bar))
+            });
+            if let Some((controls, bar)) = placed {
+                place_controls(window, &controls, bar);
+            }
+            state_changed(&surface, id);
+        }
+    });
     window.connect_visible_notify(changed(surface));
     let weak = Rc::downgrade(surface);
     window.connect_visible_notify(move |window| {
@@ -961,7 +1166,7 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
             crate::x11::apply_window_hints(window, &attrs);
             if let Some(origin) = origin {
                 crate::x11::move_window(window, origin);
-                settle_initial_origin(&surface, id, window);
+                settle_origin(&surface, id, window);
             }
             origin
         } else {
@@ -979,7 +1184,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         });
     });
     let weak = Rc::downgrade(surface);
-    window.connect_unmap(move |_| {
+    window.connect_unmap(move |window| {
+        crate::popup::close_menus(window.upcast_ref());
         crate::system::lifecycle_changed();
         // Its clock stops: frames move to a window that still shows.
         if let Some(surface) = weak.upgrade() {
@@ -1261,7 +1467,7 @@ fn set_attributes(surface: &Rc<Surface>, id: NodeId, diff: &WindowAttributes) {
         let main_title = main_window(surface).and_then(|w| w.title());
         match main_title {
             Some(main) if title.is_empty() => window.set_title(Some(&main)),
-            _ => window.set_title(Some(title)),
+            _ => window.set_title(Some(&crate::text::sanitize_nul(title))),
         }
     }
     if let Some(view) = &view {
@@ -1310,28 +1516,48 @@ fn apply_scheme(surface: &Surface, id: NodeId) {
         .get(&id)
         .and_then(|w| w.controls.clone());
     if let Some((start, end)) = controls {
-        controls_scheme(&start, main_dark(surface));
-        controls_scheme(&end, main_dark(surface));
+        controls_scheme(&start.controls(), main_dark(surface));
+        controls_scheme(&end.controls(), main_dark(surface));
     }
 }
 
 /// The window buttons over a hidden title bar take the color of the app's
-/// surface under them: they are not in a header bar, so the theme gives
-/// them no title bar colors of their own (white icons on a light surface
-/// with Yaru).
+/// surface under them when the theme draws symbolic glyphs (white icons on a
+/// light surface with Yaru). Themes that draw their own button artwork
+/// (WhiteSur, Dracula, Nordic, Orchis mac) hide symbolic glyphs with
+/// `color: transparent` and are left untouched.
 pub(crate) fn controls_scheme(controls: &gtk::WindowControls, dark: bool) {
-    let (add, remove) = if dark {
-        ("nsh-on-dark", "nsh-on-light")
-    } else {
-        ("nsh-on-light", "nsh-on-dark")
-    };
-    controls.remove_css_class(remove);
-    controls.add_css_class(add);
+    // A transition starts at the color before: right after a theme switch,
+    // that is the other theme's. It is off until the buttons are styled with
+    // the class they keep, so that nothing fades from the colors read here.
+    controls.add_css_class("nsh-reading-theme");
+    controls.remove_css_class("nsh-on-dark");
+    controls.remove_css_class("nsh-on-light");
+    if !hides_glyphs(controls) {
+        controls.add_css_class(if dark { "nsh-on-dark" } else { "nsh-on-light" });
+        hides_glyphs(controls);
+    }
+    controls.remove_css_class("nsh-reading-theme");
+}
+
+/// Whether a button's glyph is transparent. It reads the color of each
+/// button and glyph, which styles them all now.
+fn hides_glyphs(controls: &gtk::WindowControls) -> bool {
+    let mut hidden = false;
+    let mut child = controls.first_child();
+    while let Some(button) = child {
+        let glyph = button.first_child();
+        for widget in [Some(&button), glyph.as_ref()].into_iter().flatten() {
+            hidden |= widget.color().alpha() == 0.0;
+        }
+        child = button.next_sibling();
+    }
+    hidden
 }
 
 /// Whether the app's content is dark (its appearance).
 pub(crate) fn main_dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == nsh_core::platform::ColorScheme::Dark
+    crate::system::dark(surface)
 }
 
 /// The app's appearance changed: every window of its own follows.
@@ -1474,28 +1700,35 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
             .and_then(|w| w.controls.clone());
         let controls = existing.unwrap_or_else(|| {
             let make = |pack: gtk::PackType, align: gtk::Align| {
-                let controls = gtk::WindowControls::new(pack);
-                controls.set_halign(align);
-                controls.set_valign(gtk::Align::Start);
-                controls.set_margin_start(MARGIN);
-                controls.set_margin_end(MARGIN);
-                controls_scheme(&controls, main_dark(surface));
-                overlay.add_overlay(&controls);
-                controls
+                let bar = ControlsBar::for_hidden_bar(pack, align);
+                controls_scheme(&bar.controls(), main_dark(surface));
+                overlay.add_overlay(&bar);
+                bar
             };
             (
                 make(gtk::PackType::Start, gtk::Align::Start),
                 make(gtk::PackType::End, gtk::Align::End),
             )
         });
-        for c in [&controls.0, &controls.1] {
-            c.set_decoration_layout(Some(&layout));
+        for bar in [&controls.0, &controls.1] {
+            let wc = bar.controls();
+            wc.set_decoration_layout(Some(&layout));
+            controls_scheme(&wc, main_dark(surface));
         }
-        place_controls(&controls, title_bar);
-        // Measured again once styled: the buttons' sizes come from the
-        // theme.
-        let again = controls.clone();
-        glib::idle_add_local_once(move || place_controls(&again, title_bar));
+        place_controls(&window, &controls, title_bar);
+        // Re-check theme artwork and re-measure once styled: the buttons'
+        // colors and sizes come from the theme.
+        let again = (window.clone(), controls.clone());
+        let weak = Rc::downgrade(surface);
+        glib::idle_add_local_once(move || {
+            let (window, controls) = again;
+            if let Some(surface) = weak.upgrade() {
+                let dark = main_dark(&surface);
+                controls_scheme(&controls.0.controls(), dark);
+                controls_scheme(&controls.1.controls(), dark);
+            }
+            place_controls(&window, &controls, title_bar);
+        });
         Some(controls)
     } else {
         let taken = surface
@@ -1571,11 +1804,11 @@ fn title_bar_area(surface: &Surface, id: NodeId) -> EdgeInsets {
             ..EdgeInsets::default()
         };
     };
-    let width = |c: &gtk::WindowControls| {
-        if !c.is_visible() || c.is_empty() {
+    let width = |slot: &ControlsBar| {
+        if !slot.is_visible() || slot.controls().is_empty() {
             return 0.0;
         }
-        let measured = c.measure(gtk::Orientation::Horizontal, -1).1;
+        let measured = slot.measure(gtk::Orientation::Horizontal, -1).1;
         // With its margins: the app keeps its own content clear of both.
         measured.max(0) as f32
     };
@@ -1603,15 +1836,15 @@ fn title_bar_changed(surface: &Surface, id: NodeId) {
     report(surface, id, WindowEvent::TitleBar(area));
 }
 
-/// The height of window buttons `w`, without their margins.
-fn controls_height(w: &gtk::WindowControls) -> i32 {
-    let measured = w.measure(gtk::Orientation::Vertical, -1).1;
-    (measured - w.margin_top() - w.margin_bottom()).max(0)
+/// The height of window buttons `bar`, without their margins.
+fn controls_height(bar: &ControlsBar) -> i32 {
+    let measured = bar.measure(gtk::Orientation::Vertical, -1).1;
+    (measured - bar.margin_top() - bar.margin_bottom()).max(0)
 }
 
 /// The app's title bar's height: the one it set, else a header bar's,
 /// tall enough for the buttons.
-fn bar_height(controls: &(gtk::WindowControls, gtk::WindowControls), bar: &TitleBarOptions) -> f32 {
+fn bar_height(controls: &(ControlsBar, ControlsBar), bar: &TitleBarOptions) -> f32 {
     bar.height.map_or_else(
         || {
             let buttons = controls_height(&controls.0).max(controls_height(&controls.1));
@@ -1621,12 +1854,28 @@ fn bar_height(controls: &(gtk::WindowControls, gtk::WindowControls), bar: &Title
     )
 }
 
-/// Centers the window buttons in the app's title bar.
-fn place_controls(controls: &(gtk::WindowControls, gtk::WindowControls), bar: TitleBarOptions) {
+/// Centers the window buttons in the app's title bar, or hides them while
+/// `window` is in full screen.
+fn place_controls(
+    window: &gtk::Window,
+    controls: &(ControlsBar, ControlsBar),
+    bar: TitleBarOptions,
+) {
+    let fullscreen = window.is_fullscreen();
+    let slots = [&controls.0, &controls.1];
+    for slot in slots {
+        slot.show(fullscreen);
+    }
+    if fullscreen {
+        return;
+    }
     let top = bar_height(controls, &bar);
-    for c in [&controls.0, &controls.1] {
-        c.set_visible(!c.is_empty());
-        c.set_margin_top(((top - controls_height(c) as f32) / 2.0).round().max(0.0) as i32);
+    for slot in slots {
+        slot.set_margin_top(
+            ((top - controls_height(slot) as f32) / 2.0)
+                .round()
+                .max(0.0) as i32,
+        );
     }
 }
 
@@ -1978,17 +2227,9 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
             if let Some(content) = content {
                 set_size(&window, content.upcast_ref(), &a, frame.width, frame.height);
             }
-            if frame.x.is_some() || frame.y.is_some() {
-                let current = crate::x11::window_origin(&window)
-                    .or(pending)
-                    .unwrap_or_else(|| point(Points(0.0), Points(0.0)));
-                let target = point(frame.x.unwrap_or(current.x), frame.y.unwrap_or(current.y));
-                if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
-                    w.pending_origin = (!window.is_mapped()).then_some(target);
-                }
-                if window.surface().is_some() {
-                    crate::x11::move_window(&window, target);
-                }
+            if let Some(origin) = frame_origin(&window, pending, frame) {
+                let sized = frame.width.is_some() || frame.height.is_some();
+                place(surface, id, &window, origin, sized);
                 state_changed(surface, id);
             }
         }
@@ -2014,28 +2255,63 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
             if placement.mode == WindowMode::Normal
                 && let Some(origin) = placement_origin(placement)
             {
-                if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
-                    w.pending_origin = (!window.is_mapped()).then_some(origin);
-                }
-                if window.surface().is_some() {
-                    crate::x11::move_window(&window, origin);
-                }
+                place(surface, id, &window, origin, true);
                 state_changed(surface, id);
             }
         }
         WindowRequest::Center { display } => {
             let win_size = current_window_size(&window);
             if let Some(origin) = centered_origin_on_display(&window, *display, win_size) {
-                if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
-                    w.pending_origin = (!window.is_mapped()).then_some(origin);
-                }
-                if window.surface().is_some() {
-                    crate::x11::move_window(&window, origin);
-                }
+                place(surface, id, &window, origin, false);
                 state_changed(surface, id);
             }
         }
         WindowRequest::RequestAttention { .. } => launcher_urgent(surface, true),
+    }
+}
+
+/// Where `setBounds` puts `window`: a side it leaves out stays, from where
+/// the last request puts the window if that is still on its way. A new size
+/// alone keeps the place too, which GTK would otherwise lose (X11 only).
+fn frame_origin(
+    window: &gtk::Window,
+    pending: Option<Point<Points>>,
+    frame: &nsh_core::desktop::WindowFrame,
+) -> Option<Point<Points>> {
+    let current = pending.or_else(|| crate::x11::window_origin(window));
+    if frame.x.is_none() && frame.y.is_none() {
+        return current.filter(|_| window.is_mapped());
+    }
+    let current = current.unwrap_or_else(|| point(Points(0.0), Points(0.0)));
+    Some(point(
+        frame.x.unwrap_or(current.x),
+        frame.y.unwrap_or(current.y),
+    ))
+}
+
+/// Puts window `id` at `origin` (X11 only): now, or, when it was given a
+/// size too (`sized`), once it has it. GTK applies a size later and sends the
+/// place the window had along with it, and a window manager answers a move
+/// before that with the size the window had.
+fn place(
+    surface: &Rc<Surface>,
+    id: NodeId,
+    window: &gtk::Window,
+    origin: Point<Points>,
+    sized: bool,
+) {
+    let mapped = window.is_mapped();
+    let kept = (!mapped || crate::x11::window_origin(window).is_some()).then_some(origin);
+    if id == ROOT_ID {
+        surface.main_window.borrow_mut().pending_origin = kept;
+    } else if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
+        w.pending_origin = kept;
+    }
+    if window.surface().is_some() && !(mapped && sized) {
+        crate::x11::move_window(window, origin);
+    }
+    if mapped && kept.is_some() {
+        settle_origin(surface, id, window);
     }
 }
 
@@ -2265,19 +2541,20 @@ fn moved_only(last: &WindowState, next: &WindowState) -> bool {
 fn state_of(
     window: &gtk::Window,
     content: &gtk::Widget,
-    normal: &mut Option<Bounds<Points>>,
+    normal: &mut NormalBounds,
 ) -> Option<WindowState> {
     let (width, height) = (window.width(), window.height());
     if width <= 0 || height <= 0 {
         return None;
     }
-    let origin =
-        crate::x11::window_origin(window).unwrap_or_else(|| point(Points(0.0), Points(0.0)));
+    let zero = point(Points(0.0), Points(0.0));
+    // `client`: where GTK's window starts, under the window manager's title bar.
+    let (origin, client) = crate::x11::window_origins(window).unwrap_or((zero, zero));
     let win_size = size(Points(width as f32), Points(height as f32));
     let bounds = Bounds::new(origin, win_size);
     let content_bounds = content.compute_bounds(window).map_or(bounds, |r| {
         Bounds::new(
-            point(Points(origin.x.0 + r.x()), Points(origin.y.0 + r.y())),
+            point(Points(client.x.0 + r.x()), Points(client.y.0 + r.y())),
             size(Points(r.width()), Points(r.height())),
         )
     });
@@ -2287,10 +2564,13 @@ fn state_of(
         .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
         .is_some_and(|s| s.contains(gdk::ToplevelState::MINIMIZED));
     let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
-    if mode == WindowMode::Normal && !minimized {
-        *normal = Some(bounds);
+    if mode != WindowMode::Normal {
+        normal.left(bounds);
+    } else if !minimized {
+        normal.note(bounds);
     }
-    let mut state = WindowState::new(bounds, WindowPlacement::new(mode, normal.unwrap_or(bounds)));
+    let kept = normal.last.unwrap_or(bounds);
+    let mut state = WindowState::new(bounds, WindowPlacement::new(mode, kept));
     state.mode = mode;
     state.minimized = minimized;
     // A suspended toplevel (on another workspace or fully covered on
@@ -2462,34 +2742,38 @@ fn state_before_show(window: &gtk::Window, seen: Option<WindowState>) -> Option<
 }
 
 /// X11 reported a configure, reparent, or frame/shadow extent change.
-pub(crate) fn x11_geometry_changed(
-    surface: &Rc<Surface>,
-    id: NodeId,
-    gtk_extents_changed: bool,
-) {
-    if gtk_extents_changed {
-        let (win, pending_origin) = if id == ROOT_ID {
-            (
-                main_window(surface),
-                surface.main_window.borrow().pending_origin,
-            )
-        } else {
-            surface
-                .windows
-                .borrow()
-                .get(&id)
-                .map(|w| (Some(w.window.clone()), w.pending_origin))
-                .unwrap_or((None, None))
-        };
-        if let (Some(win), Some(origin)) = (win, pending_origin)
-            && win.is_mapped()
-        {
-            let off = crate::x11::window_origin(&win).is_none_or(|cur| {
-                (cur.x.0 - origin.x.0).abs() > 0.5 || (cur.y.0 - origin.y.0).abs() > 0.5
-            });
-            if off {
-                crate::x11::move_window(&win, origin);
-            }
+pub(crate) fn x11_geometry_changed(surface: &Rc<Surface>, id: NodeId, gtk_extents_changed: bool) {
+    let (win, pending_origin) = if id == ROOT_ID {
+        (
+            main_window(surface),
+            surface.main_window.borrow().pending_origin,
+        )
+    } else {
+        surface
+            .windows
+            .borrow()
+            .get(&id)
+            .map(|w| (Some(w.window.clone()), w.pending_origin))
+            .unwrap_or((None, None))
+    };
+    // GDK keeps the size a move reports until its next layout, where it goes
+    // before one the app gave since: laid out now, it is out of the way. A
+    // window on its way to another size is laid out anyway.
+    if let Some(win) = &win
+        && (win.width(), win.height()) == win.default_size()
+        && let Some(gdk_surface) = win.surface()
+    {
+        gdk_surface.request_layout();
+    }
+    if gtk_extents_changed
+        && let (Some(win), Some(origin)) = (win, pending_origin)
+        && win.is_mapped()
+    {
+        let off = crate::x11::window_origin(&win).is_none_or(|cur| {
+            (cur.x.0 - origin.x.0).abs() > 0.5 || (cur.y.0 - origin.y.0).abs() > 0.5
+        });
+        if off {
+            crate::x11::move_window(&win, origin);
         }
     }
     if id == ROOT_ID {
@@ -2499,48 +2783,59 @@ pub(crate) fn x11_geometry_changed(
     }
 }
 
-/// Re-applies `pending_origin` once GTK has laid out the mapped window (and
-/// published `_GTK_FRAME_EXTENTS` for client-side shadows), then clears it.
-fn settle_initial_origin(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window) {
+/// Puts the mapped `window` at its `pending_origin` once GTK has laid it out
+/// at the size it was given last (and published `_GTK_FRAME_EXTENTS` for
+/// client-side shadows), then clears it. A window manager may keep another
+/// size or place, so it waits half a second for the size and moves it three
+/// times at most.
+fn settle_origin(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window) {
     let weak = Rc::downgrade(surface);
+    let until = Instant::now() + Duration::from_millis(500);
+    let (frames, moves, moved) = (Cell::new(0), Cell::new(0), Cell::new(until));
     window.add_tick_callback(move |win, _| {
-        if !win.is_mapped() {
+        let Some(surface) = weak.upgrade().filter(|_| win.is_mapped()) else {
             return glib::ControlFlow::Break;
-        }
-        if win.width() <= 0 || win.height() <= 0 {
+        };
+        let (width, height) = (win.width(), win.height());
+        if width <= 0 || height <= 0 {
             return glib::ControlFlow::Continue;
         }
-        let weak = weak.clone();
-        let win_weak = win.downgrade();
-        glib::idle_add_local_once(move || {
-            let (Some(surface), Some(win)) = (weak.upgrade(), win_weak.upgrade()) else {
-                return;
-            };
-            let origin = if id == ROOT_ID {
-                surface.main_window.borrow_mut().pending_origin.take()
-            } else {
-                surface
-                    .windows
-                    .borrow_mut()
-                    .get_mut(&id)
-                    .and_then(|w| w.pending_origin.take())
-            };
-            if let Some(origin) = origin
-                && win.is_mapped()
-            {
-                let off = crate::x11::window_origin(&win).is_none_or(|cur| {
-                    (cur.x.0 - origin.x.0).abs() > 0.5 || (cur.y.0 - origin.y.0).abs() > 0.5
-                });
-                if off {
-                    crate::x11::move_window(&win, origin);
-                }
-                if id == ROOT_ID {
-                    main_state_changed(&surface);
-                } else {
-                    state_changed(&surface, id);
-                }
-            }
+        // The first is before GTK lays out what this frame changes.
+        frames.set(frames.get() + 1);
+        let normal = !win.is_maximized() && !win.is_fullscreen();
+        let sized = !normal || (width, height) == win.default_size() || Instant::now() >= until;
+        if frames.get() < 2 || !sized {
+            return glib::ControlFlow::Continue;
+        }
+        let pending = if id == ROOT_ID {
+            surface.main_window.borrow().pending_origin
+        } else {
+            let windows = surface.windows.borrow();
+            windows.get(&id).and_then(|w| w.pending_origin)
+        };
+        let Some(origin) = pending else {
+            return glib::ControlFlow::Break;
+        };
+        let off = crate::x11::window_origin(win).is_some_and(|cur| {
+            (cur.x.0 - origin.x.0).abs() > 0.5 || (cur.y.0 - origin.y.0).abs() > 0.5
         });
+        if off && moves.get() < 3 {
+            if moves.get() == 0 || moved.get().elapsed() > Duration::from_millis(100) {
+                moves.set(moves.get() + 1);
+                moved.set(Instant::now());
+                crate::x11::move_window(win, origin);
+            }
+            return glib::ControlFlow::Continue;
+        }
+        if id == ROOT_ID {
+            surface.main_window.borrow_mut().pending_origin = None;
+            main_state_changed(&surface);
+        } else {
+            if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
+                w.pending_origin = None;
+            }
+            state_changed(&surface, id);
+        }
         glib::ControlFlow::Break
     });
 }
@@ -2625,7 +2920,7 @@ pub(crate) fn watch_main(surface: &Rc<Surface>, window: &gtk::Window) {
             crate::x11::apply_window_hints(window, &attrs);
             if let Some(origin) = pending_origin {
                 crate::x11::move_window(window, origin);
-                settle_initial_origin(&surface, ROOT_ID, window);
+                settle_origin(&surface, ROOT_ID, window);
             }
             report_once_sized(&surface, window);
         }
@@ -2685,7 +2980,7 @@ pub(crate) fn main_attributes(surface: &Rc<Surface>, diff: &WindowAttributes) {
         return;
     };
     if let Some(title) = &diff.title {
-        window.set_title(Some(title));
+        window.set_title(Some(&crate::text::sanitize_nul(title)));
     }
     apply(surface, &window, surface.root.upcast_ref(), &full, diff);
     if diff.pointer_events.is_some() {
@@ -2735,16 +3030,9 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
                 frame.width,
                 frame.height,
             );
-            if frame.x.is_some() || frame.y.is_some() {
-                let current = crate::x11::window_origin(&window)
-                    .or(pending)
-                    .unwrap_or_else(|| point(Points(0.0), Points(0.0)));
-                let target = point(frame.x.unwrap_or(current.x), frame.y.unwrap_or(current.y));
-                surface.main_window.borrow_mut().pending_origin =
-                    (!window.is_mapped()).then_some(target);
-                if window.surface().is_some() {
-                    crate::x11::move_window(&window, target);
-                }
+            if let Some(origin) = frame_origin(&window, pending, frame) {
+                let sized = frame.width.is_some() || frame.height.is_some();
+                place(surface, ROOT_ID, &window, origin, sized);
                 moved = true;
             }
         }
@@ -2756,22 +3044,14 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
             if placement.mode == WindowMode::Normal
                 && let Some(origin) = placement_origin(placement)
             {
-                surface.main_window.borrow_mut().pending_origin =
-                    (!window.is_mapped()).then_some(origin);
-                if window.surface().is_some() {
-                    crate::x11::move_window(&window, origin);
-                }
+                place(surface, ROOT_ID, &window, origin, true);
                 moved = true;
             }
         }
         WindowRequest::Center { display } => {
             let win_size = current_window_size(&window);
             if let Some(origin) = centered_origin_on_display(&window, *display, win_size) {
-                surface.main_window.borrow_mut().pending_origin =
-                    (!window.is_mapped()).then_some(origin);
-                if window.surface().is_some() {
-                    crate::x11::move_window(&window, origin);
-                }
+                place(surface, ROOT_ID, &window, origin, false);
                 moved = true;
             }
         }
@@ -3446,6 +3726,115 @@ mod tests {
         assert_eq!(take_activation_token(Instant::now()), None);
     }
 
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_newer_press_drops_the_activation_token() {
+        use crate::{
+            gtk_test::{run, show, surface, wait_until},
+            xtest::{Xtest, char_keysym},
+        };
+        fn given() {
+            give_activation_token("token".into());
+        }
+        fn dropped() -> bool {
+            wait_until(|| ACTIVATION_TOKEN.with_borrow(Option::is_none))
+        }
+        run(|| {
+            Xtest::with(|x| {
+                let surface = surface();
+                let window = show(&surface);
+                assert!(wait_until(|| window.is_mapped()));
+                x.focus(&window);
+                assert!(wait_until(|| window.is_active()));
+                given();
+                assert!(x.stroke(&[], char_keysym('a')));
+                assert!(dropped(), "a key in the window");
+                given();
+                x.click(&window, 20, 20);
+                assert!(dropped(), "a click in the window");
+                let menu = gtk::gio::Menu::new();
+                menu.append(Some("Item"), None);
+                let popover = gtk::PopoverMenu::from_model(Some(&menu));
+                popover.set_parent(&surface.root);
+                // Not below the window, where a small screen has no room for
+                // it and GTK closes it.
+                popover.set_pointing_to(Some(&gdk::Rectangle::new(20, 20, 1, 1)));
+                crate::key_focus::observe_popovers(&surface, popover.upcast_ref());
+                popover.popup();
+                assert!(wait_until(|| popover.is_mapped() && popover.width() > 0));
+                given();
+                x.click(&popover, popover.width() / 2, popover.height() / 2);
+                assert!(dropped(), "a click in a menu");
+                popover.unparent();
+                window.destroy();
+            })
+            .expect("X11 tests require the XTest extension and libXtst");
+        });
+    }
+
+    #[test]
+    fn a_token_shows_a_hidden_window_on_x11() {
+        crate::gtk_test::run(|| {
+            let window = gtk::Window::new();
+            window.present();
+            window.set_visible(false);
+            present_with(&window, Some("token".into()));
+            assert!(window.is_visible() && window.is_mapped());
+            window.destroy();
+        });
+    }
+
+    /// Runs itself again as a client of a headless sway of its own, and
+    /// reads the requests the client sent (`WAYLAND_DEBUG`).
+    #[test]
+    #[ignore = "requires sway"]
+    fn a_token_is_the_only_activation_on_wayland() {
+        const NAME: &str = "window::tests::a_token_is_the_only_activation_on_wayland";
+        let Some(requests) = crate::gtk_test::in_sway(NAME) else {
+            return activate_hidden_and_shown();
+        };
+        for step in ["hidden", "shown"] {
+            let sent: Vec<&str> = requests
+                .split_once(&format!("[{step}]\n"))
+                .and_then(|(_, rest)| rest.split_once("[end]\n"))
+                .unwrap_or_else(|| panic!("no step {step}:\n{requests}"))
+                .0
+                .lines()
+                .filter(|l| l.contains("get_activation_token(") || l.contains(".activate("))
+                .collect();
+            assert!(
+                sent.len() == 1 && sent[0].contains(&format!(".activate(\"{step}-token\"")),
+                "a {step} window: {sent:#?}"
+            );
+        }
+    }
+
+    /// The client of the test above: a window activated with a token while
+    /// it is hidden, then while it shows.
+    fn activate_hidden_and_shown() {
+        fn settle() {
+            let until = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        gtk::init().expect("a Wayland display");
+        let window = gtk::Window::new();
+        window.present();
+        settle();
+        window.set_visible(false);
+        settle();
+        for step in ["hidden", "shown"] {
+            eprintln!("[{step}]");
+            give_activation_token(format!("{step}-token"));
+            present(&window);
+            settle();
+            eprintln!("[end]");
+            assert!(window.is_mapped());
+        }
+    }
+
     #[test]
     fn a_hidden_main_window_reads_where_it_was_left() {
         crate::gtk_test::run(|| {
@@ -3758,10 +4147,13 @@ mod tests {
                 title_bar_area(&surface, 40).right > Points(0.0)
             }));
 
-            let (start, end) = surface.windows.borrow()[&40]
+            let (start_bar, end_bar) = surface.windows.borrow()[&40]
                 .controls
                 .clone()
                 .expect("hidden title bar controls");
+            assert_eq!(start_bar.css_name(), "headerbar");
+            assert!(start_bar.has_css_class("nsh-window-controls"));
+            let (start, end) = (start_bar.controls(), end_bar.controls());
             assert_eq!(
                 start.decoration_layout().as_deref(),
                 Some(":minimize,maximize,close")
@@ -3833,6 +4225,86 @@ mod tests {
             assert!(surface.windows.borrow()[&40].decoration_watch.is_none());
 
             assert!(removed(&surface, &view));
+            drop(restore);
+        });
+    }
+
+    /// The app's title bar takes the whole width in full screen: no buttons
+    /// are over it.
+    #[test]
+    fn a_full_screen_window_shows_no_buttons() {
+        crate::gtk_test::run(|| {
+            let restore = RestoreDecorationLayout::set(":minimize,maximize,close");
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(42, nsh_core::ViewKind::View);
+            let mut open_opts = OpenWindow::default();
+            let mut bar = TitleBarOptions::default();
+            bar.style = TitleBarStyle::Hidden;
+            open_opts.options.attributes.title_bar = Some(bar);
+            open_opts.options.default_mode = Some(WindowMode::FullScreen);
+            open(&surface, &view, &open_opts);
+            let window = gtk_window(&surface, 42).expect("window");
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(crate::gtk_test::wait_until(|| {
+                window.is_mapped() && window.is_fullscreen()
+            }));
+
+            let (_, buttons) = surface.windows.borrow()[&42]
+                .controls
+                .clone()
+                .expect("hidden title bar controls");
+            assert!(crate::gtk_test::wait_until(|| !buttons.is_visible()));
+            assert_eq!(title_bar_area(&surface, 42), EdgeInsets::default());
+
+            assert!(removed(&surface, &view));
+            drop(restore);
+        });
+    }
+
+    /// Buttons that change out of sight, as in full screen, take the room of
+    /// the ones there are once they show again.
+    #[test]
+    fn buttons_changed_while_hidden_take_their_new_room() {
+        crate::gtk_test::run(|| {
+            let restore = RestoreDecorationLayout::set(":minimize,maximize,close");
+            let surface = crate::gtk_test::surface();
+            let open_window = |id: NodeId, attributes: &WindowAttributes| {
+                let view = NshView::new(id, nsh_core::ViewKind::View);
+                let mut open_opts = OpenWindow::default();
+                open_opts.options.attributes = attributes.clone();
+                open(&surface, &view, &open_opts);
+                batch_applied(&surface);
+                batch_applied(&surface);
+                assert!(crate::gtk_test::wait_until(|| {
+                    title_bar_area(&surface, id).right > Points(0.0)
+                }));
+                view
+            };
+            let mut attributes = WindowAttributes::default();
+            let mut bar = TitleBarOptions::default();
+            bar.style = TitleBarStyle::Hidden;
+            attributes.title_bar = Some(bar);
+            let view = open_window(44, &attributes);
+            let (_, buttons) = surface.windows.borrow()[&44]
+                .controls
+                .clone()
+                .expect("hidden title bar controls");
+
+            buttons.show(true);
+            assert_eq!(title_bar_area(&surface, 44).right, Points(0.0));
+            let mut fewer = WindowAttributes::default();
+            fewer.maximizable = Some(false);
+            set_attributes(&surface, 44, &fewer);
+            // As much as in a window that never had more.
+            attributes.merge(&fewer);
+            let other = open_window(45, &attributes);
+            assert!(crate::gtk_test::wait_until(|| {
+                title_bar_area(&surface, 44) == title_bar_area(&surface, 45)
+            }));
+
+            assert!(removed(&surface, &view));
+            assert!(removed(&surface, &other));
             drop(restore);
         });
     }
@@ -4242,6 +4714,97 @@ mod tests {
             assert!(removed(&surface, &first));
             assert!(removed(&surface, &second));
             assert!(focused, "a click focuses a field in the first window");
+        });
+    }
+
+    /// A dialog open from the first render is presented before the window
+    /// of the app's own that holds it opens (its insertion comes first in
+    /// the batch): it shows in that window, at its size, not under the
+    /// surface's root, whose window never shows.
+    #[test]
+    fn a_dialog_presented_before_its_window_opens_moves_into_it() {
+        use nsh_core::{Command, InputConfig, ModalConfig, MountItem, ViewKind};
+
+        use crate::gtk_test::{run, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let create = |id, kind| MountItem::Create { id, kind };
+            let insert = |parent, child| MountItem::Insert {
+                parent,
+                child,
+                before: None,
+            };
+            let modal = |id, window| MountItem::ModalConfig {
+                id,
+                config: ModalConfig {
+                    window,
+                    ..Default::default()
+                },
+            };
+            let open = Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::default())));
+            {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in [
+                    // The main window has a dialog of its own, which stays.
+                    create(30, ViewKind::Modal),
+                    modal(30, ROOT_ID),
+                    insert(ROOT_ID, 30),
+                    // Two in the window, in the order they opened.
+                    create(7, ViewKind::Modal),
+                    create(20, ViewKind::Modal),
+                    modal(20, 7),
+                    insert(7, 20),
+                    create(21, ViewKind::Modal),
+                    modal(21, 7),
+                    insert(7, 21),
+                    create(22, ViewKind::Input),
+                    MountItem::Frame {
+                        id: 22,
+                        frame: crate::gtk_test::frame(10.0, 10.0, 200.0, 36.0),
+                    },
+                    MountItem::Input {
+                        id: 22,
+                        config: Box::new(InputConfig::default()),
+                    },
+                    insert(21, 22),
+                    insert(ROOT_ID, 7),
+                    MountItem::Command {
+                        id: 7,
+                        command: open,
+                    },
+                ] {
+                    mounter.apply(&surface, &item);
+                }
+                mounter.end_batch(&surface);
+            }
+            let root = view(&surface, 7);
+            let (under, top) = (view(&surface, 20), view(&surface, 21));
+            for dialog in [&under, &top] {
+                assert_eq!(
+                    dialog.parent().as_ref(),
+                    Some(root.upcast_ref()),
+                    "the dialog is in the window it opened with"
+                );
+                assert_eq!(dialog.state().frame.size, root.state().frame.size);
+            }
+            assert!(root.state().frame.size.width > Points::ZERO);
+            assert_eq!(under.next_sibling().as_ref(), Some(top.upcast_ref()));
+            assert_eq!(
+                view(&surface, 30).parent().as_ref(),
+                Some(surface.root.upcast_ref()),
+                "the main window's own dialog stays"
+            );
+            // Only the newest can take the keyboard, as one opened later.
+            let window = surface.windows.borrow()[&7].window.clone();
+            window.present();
+            let field = view(&surface, 22);
+            assert!(wait_until(|| field.is_mapped()), "the dialog shows");
+            assert!(top.can_focus() && !under.can_focus());
+            crate::text_input::focus(&field);
+            assert!(wait_until(|| gtk::prelude::RootExt::focus(&window)
+                .is_some_and(|w| w == field || w.is_ancestor(&field))));
+            window.destroy();
         });
     }
 
@@ -4930,6 +5493,30 @@ mod tests {
         });
     }
 
+    /// The place a window manager moves a window to just before it says that
+    /// it is maximized is not kept as its normal one; one the app gave is.
+    #[test]
+    fn a_move_into_the_maximized_mode_is_not_the_normal_place() {
+        let at = |x: f32| {
+            Bounds::new(
+                point(Points(x), Points(x)),
+                size(Points(300.0), Points(200.0)),
+            )
+        };
+        let mut normal = NormalBounds::default();
+        normal.note(at(330.0));
+        normal.note(at(0.0));
+        normal.left(at(0.0));
+        assert_eq!(normal.last, Some(at(330.0)));
+        // Still maximized.
+        normal.left(at(0.0));
+        assert_eq!(normal.last, Some(at(330.0)));
+
+        normal.note(at(140.0));
+        normal.left(at(0.0));
+        assert_eq!(normal.last, Some(at(140.0)));
+    }
+
     #[test]
     fn x11_window_position_set_bounds_center_and_displays() {
         crate::gtk_test::run(|| {
@@ -5081,6 +5668,7 @@ mod tests {
                                 .tracker
                                 .last
                                 .is_some_and(|s| near(s.bounds.origin, partial_target))
+                            && surface.windows.borrow()[&id].pending_origin.is_none()
                     }),
                     "hidden_bar={hidden_bar}: expected partial {partial_target:?}, origin={:?}, state={:?}",
                     crate::x11::window_origin(&window),
@@ -5102,6 +5690,40 @@ mod tests {
                     crate::x11::window_origin(&window),
                     surface.windows.borrow()[&id].tracker.last
                 );
+
+                // A place and a size at once, then a size alone, and two places
+                // in one turn: GTK applies a size later, with the old place.
+                // Where nothing knows of GTK's shadow (openbox, no window
+                // manager), a hidden title bar's window ends ten points less.
+                let at_rest = |origin: Point<Points>, width: f32| {
+                    let there = || {
+                        crate::x11::window_origin(&window).is_some_and(|o| near(o, origin))
+                            && (window.width() as f32 - width).abs() <= 10.0
+                            && surface.windows.borrow()[&id].pending_origin.is_none()
+                    };
+                    assert!(
+                        crate::gtk_test::wait_until(there),
+                        "hidden_bar={hidden_bar}: expected {origin:?} at width {width}, origin={:?}, width={}",
+                        crate::x11::window_origin(&window),
+                        window.width()
+                    );
+                };
+                let frame = |x: Option<f32>, y: Option<f32>, width: Option<f32>| {
+                    WindowRequest::SetBounds(nsh_core::desktop::WindowFrame {
+                        x: x.map(Points),
+                        y: y.map(Points),
+                        width: width.map(Points),
+                        height: None,
+                        animated: None,
+                    })
+                };
+                request(&surface, id, &frame(Some(330.0), Some(170.0), Some(360.0)));
+                at_rest(point(Points(330.0), Points(170.0)), 360.0);
+                request(&surface, id, &frame(None, None, Some(320.0)));
+                at_rest(point(Points(330.0), Points(170.0)), 320.0);
+                request(&surface, id, &frame(Some(120.0), Some(90.0), None));
+                request(&surface, id, &frame(Some(140.0), None, None));
+                at_rest(point(Points(140.0), Points(90.0)), 320.0);
 
                 removed(&surface, &view);
             }
@@ -5143,7 +5765,9 @@ mod tests {
                             .last_displays
                             .as_ref()
                             .and_then(|ds| ds.iter().find(|d| d.primary).or_else(|| ds.first()))
-                            .is_some_and(|d| (d.visible_bounds.origin.y.0 - before_top.0).abs() <= 0.5)
+                            .is_some_and(|d| {
+                                (d.visible_bounds.origin.y.0 - before_top.0).abs() <= 0.5
+                            })
                     }),
                     "expected visible_bounds.origin.y to restore to {}, got {:?}",
                     before_top.0,

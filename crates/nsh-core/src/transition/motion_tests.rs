@@ -36,7 +36,7 @@ enum Fault {
 }
 
 /// The samples of one motion, a display frame apart.
-struct Film(Vec<Sample>);
+pub(crate) struct Film(Vec<Sample>);
 
 /// Display frames are this many steps of [`STEP`] apart (120 Hz).
 const FRAME: usize = 8;
@@ -47,7 +47,7 @@ const STEP: f64 = 8.333_333 / FRAME as f64;
 impl Film {
     /// Steps `subject` until it finishes, aiming it at each target when its
     /// time (a frame) comes.
-    fn shoot(subject: &mut impl Subject, targets: &[(usize, f32)]) -> Film {
+    pub(crate) fn shoot(subject: &mut impl Subject, targets: &[(usize, f32)]) -> Film {
         let mut samples = Vec::new();
         let mut targets = targets.iter().copied().peekable();
         let (mut target, mut before) = (f32::NAN, subject.value());
@@ -63,7 +63,9 @@ impl Film {
                     .map(|(_, to)| {
                         target = to;
                         subject.aim(to);
-                        assert_eq!(subject.value(), value, "aiming it moved it");
+                        // Within the rounding of where another view is.
+                        let off = (subject.value() - value).abs();
+                        assert!(off < 1e-3, "aiming it moved it by {off}");
                     })
                     .is_some();
             let last = finished && !aimed && targets.peek().is_none();
@@ -135,7 +137,7 @@ impl Film {
     }
 
     #[track_caller]
-    fn check(&self, what: &str, turned_at: usize) {
+    pub(crate) fn check(&self, what: &str, turned_at: usize) {
         let faults = self.faults();
         assert!(
             faults.is_empty(),
@@ -146,7 +148,7 @@ impl Film {
 }
 
 /// Something one number of which animates.
-trait Subject {
+pub(crate) trait Subject {
     fn aim(&mut self, to: f32);
     /// One frame: true when nothing is left to animate.
     fn step(&mut self, now: f64) -> bool;
@@ -287,7 +289,7 @@ impl Subject for Guest {
 /// Critically damped.
 const SPRING: &str = "spring(400, 40, 1)";
 
-fn springs() -> [(&'static str, LayoutTransition); 4] {
+pub(crate) fn springs() -> [(&'static str, LayoutTransition); 4] {
     [
         (
             "critically damped",
@@ -450,7 +452,7 @@ fn a_style_on_a_spring_keeps_its_speed() {
                 s.set("filter", StyleValue::Str(&format!("blur({v}px)")))
                     .unwrap()
             },
-            |s| blur_radius(s).unwrap().0,
+            |s| crate::blur_radius(filters(s)).0,
         ),
         (
             "clipPath",
@@ -746,7 +748,7 @@ fn numbers(s: &ViewStyle) -> Vec<f32> {
             out.push(at.0 * 100.0);
         }
     }
-    out.push(blur_radius(s).unwrap().0);
+    out.push(crate::blur_radius(filters(s)).0);
     out.extend(
         s.corner_radius
             .to_array()
@@ -791,7 +793,7 @@ fn every_number_of_a_style_keeps_its_own_speed() {
 fn a_value_that_jumped_has_no_speed() {
     let write: fn(&mut Style, f32) = |s, v| {
         let transform = if v < 0.0 {
-            format!("scale({})", -v)
+            format!("skewX({}deg)", -v)
         } else {
             format!("translateX({v}px)")
         };
@@ -803,18 +805,54 @@ fn a_value_that_jumped_has_no_speed() {
         .unwrap();
     };
     let read = |s: &ViewStyle| s.transform.ops()[0].value;
-    let (_, scale) = frames(
+    let (_, skew) = frames(
         Restyled::new(SPRING, 0.0, write, read),
         20,
         |view, i| match i {
             0 => view.aim(300.0),
-            // A list of another kind applies at once, while the opacity goes on.
+            // A step that does not go with it applies at once, while the opacity
+            // goes on.
             6 => view.aim(-2.0),
             9 => view.aim(-1.0),
             _ => {}
         },
     );
-    assert_eq!(scale[7..10], [2.0; 3]);
-    assert!(scale[10] <= 2.0 && scale[10] > 1.9, "{scale:?}");
-    assert!(scale[10..].windows(2).all(|w| w[1] <= w[0]), "{scale:?}");
+    assert_eq!(skew[7..10], [2.0; 3]);
+    assert!(skew[10] <= 2.0 && skew[10] > 1.9, "{skew:?}");
+    assert!(skew[10..].windows(2).all(|w| w[1] <= w[0]), "{skew:?}");
+}
+
+#[test]
+fn a_transform_step_keeps_its_speed_behind_new_ones() {
+    // `y` is sent back by a list with a step ahead of it, which moves its
+    // place: it goes on as in lists that have that step all along.
+    let y = |s: &ViewStyle| pure_translation_y(&s.transform);
+    let aim = |view: &mut Restyled, i: usize| match i {
+        0 => view.aim(300.0),
+        7 => view.aim(0.0),
+        _ => {}
+    };
+    let write = |s: &mut Style, v: f32| {
+        let list = match v {
+            0.0 => "scale(0.5) translateY(0px)".to_owned(),
+            v => format!("translateY({v}px)"),
+        };
+        s.set("transform", StyleValue::Str(&list)).unwrap();
+    };
+    let always = |s: &mut Style, v: f32| {
+        let scale = if v == 0.0 { 0.5 } else { 1.0 };
+        let list = format!("scale({scale}) translateY({v}px)");
+        s.set("transform", StyleValue::Str(&list)).unwrap();
+    };
+    let (view, got) = frames(Restyled::new(SPRING, -1.0, write, y), 20, aim);
+    let (_, expected) = frames(Restyled::new(SPRING, -1.0, always, y), 20, aim);
+    same(&got, &expected);
+    assert_eq!(view.style.transform.ops().len(), 2);
+}
+
+fn pure_translation_y(t: &crate::Transform) -> f32 {
+    let ops = t.ops().iter();
+    ops.filter(|op| op.kind == crate::TransformKind::TranslateY)
+        .map(|op| op.value)
+        .sum()
 }

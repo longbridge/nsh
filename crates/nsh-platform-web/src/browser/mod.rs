@@ -332,6 +332,15 @@ impl Runtime {
                 ));
                 Ok(Value(0))
             }
+            // A development bundle starts, and a hot update of it (`hot.js`).
+            411 | 412 => {
+                self.bindings.ops.borrow_mut().push(if op == 411 {
+                    nsh_core::Op::TakeHotUpdates
+                } else {
+                    nsh_core::Op::HotUpdate
+                });
+                Ok(Value(0))
+            }
             // `addTranslations(json)`, checked by `i18n.js`: merges runtime
             // translations into the core's dictionary too.
             409 => {

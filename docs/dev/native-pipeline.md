@@ -146,6 +146,9 @@ module:
   handler, touches to the responder system (`touch.rs`).
 - Dynamic children are reconciled natively: a node that comes again is moved, never remade, and a change in one
   `<If>`, `<Each>` or expression among siblings re-runs only that part (an input beside it keeps its text and focus).
+  Each function among them gets a memo (`memoize_items`; `memoize` in the browser's `dom.js`), those in nested arrays
+  too: components beside each other that return fragments share one insert, whose effect reads the memos of them all.
+  A function alone in a fragment (`<>{props.children}</>`) is inserted as one outside it (`lone_function`).
 - `each` keys rows (`key(item, index)`, the index for `key="index"`, else the item; objects by identity, primitives by
   value) and updates the item and index of kept rows (rows get accessors: `item()`, `index()`); each row has its own
   owner, and a function the row renders (an `<If>` whose branch is an expression, each one in a fragment) gets a memo

@@ -1,12 +1,24 @@
-//! LLRT recognizes `utf-16be` but not the `utf16be` spelling in its types, and
-//! counts UTF-8 bytes in `Buffer.byteLength` for UTF-16 encodings.
-//! Keep the original Buffer constructor, normalize `utf16be`, and count UTF-16
-//! code units in `Buffer.byteLength` for every UTF-16 label LLRT accepts.
+//! LLRT recognizes `utf-16be` but not the `utf16be` spelling in its types,
+//! counts UTF-8 bytes in `Buffer.byteLength` for UTF-16 and single-byte
+//! encodings, and encodes strings as UTF-8 for single-byte `Buffer` labels
+//! while decoding `latin1` and `ascii` through Windows-1252.
+//! Keep the original Buffer constructor, normalize `utf16be`, count UTF-16
+//! code units in `Buffer.byteLength`, and handle single-byte string encodings
+//! as one byte per UTF-16 code unit. `Buffer.alloc` is filled here: LLRT
+//! divides by the fill's length, so a fill of no bytes (`Buffer.alloc(8, '')`)
+//! would panic and end the process. `toString` of bytes is done here too: LLRT
+//! would panic on a `start` past the `end`.
+use quickjs_jit_stdlib::{
+    encoding::Encoder,
+    utils::{bytes::ObjectBytes, result::ResultExt},
+};
 use rquickjs::{
-    Class, Ctx, Function, IntoJs, JsLifetime, Object, Result, Value,
+    Class, Ctx, FromJs, Function, IntoJs, JsLifetime, Object, Result, TypedArray, Value,
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
     function::{Args, Constructor, Params},
 };
+
+use super::bounds::{View, capped};
 
 fn is_utf16_label(label: &str) -> bool {
     [
@@ -25,6 +37,215 @@ fn is_utf16_label(label: &str) -> bool {
     ]
     .iter()
     .any(|candidate| label.eq_ignore_ascii_case(candidate))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SingleByte {
+    Latin1,
+    Ascii,
+    Windows1252,
+}
+
+fn single_byte_encoding(label: &str) -> Option<SingleByte> {
+    if [
+        "cp819",
+        "csisolatin1",
+        "ibm819",
+        "iso-8859-1",
+        "iso-ir-100",
+        "iso8859-1",
+        "iso88591",
+        "iso_8859-1",
+        "iso_8859-1:1987",
+        "l1",
+        "latin1",
+    ]
+    .iter()
+    .any(|candidate| label.eq_ignore_ascii_case(candidate))
+    {
+        Some(SingleByte::Latin1)
+    } else if ["ansi_x3.4-1968", "ascii", "us-ascii"]
+        .iter()
+        .any(|candidate| label.eq_ignore_ascii_case(candidate))
+    {
+        Some(SingleByte::Ascii)
+    } else if ["cp1252", "windows-1252", "x-cp1252"]
+        .iter()
+        .any(|candidate| label.eq_ignore_ascii_case(candidate))
+    {
+        Some(SingleByte::Windows1252)
+    } else {
+        None
+    }
+}
+
+fn encode_windows_1252(unit: u16) -> u8 {
+    match unit {
+        0x20AC => 0x80,
+        0x201A => 0x82,
+        0x0192 => 0x83,
+        0x201E => 0x84,
+        0x2026 => 0x85,
+        0x2020 => 0x86,
+        0x2021 => 0x87,
+        0x02C6 => 0x88,
+        0x2030 => 0x89,
+        0x0160 => 0x8A,
+        0x2039 => 0x8B,
+        0x0152 => 0x8C,
+        0x017D => 0x8E,
+        0x2018 => 0x91,
+        0x2019 => 0x92,
+        0x201C => 0x93,
+        0x201D => 0x94,
+        0x2022 => 0x95,
+        0x2013 => 0x96,
+        0x2014 => 0x97,
+        0x02DC => 0x98,
+        0x2122 => 0x99,
+        0x0161 => 0x9A,
+        0x203A => 0x9B,
+        0x0153 => 0x9C,
+        0x017E => 0x9E,
+        0x0178 => 0x9F,
+        _ => unit as u8,
+    }
+}
+
+fn encode_single_byte(text: &str, kind: SingleByte) -> Vec<u8> {
+    match kind {
+        SingleByte::Latin1 | SingleByte::Ascii => text.encode_utf16().map(|u| u as u8).collect(),
+        SingleByte::Windows1252 => text.encode_utf16().map(encode_windows_1252).collect(),
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// `Buffer.alloc(size, fill[, encoding])` with text or bytes as its fill,
+/// repeated over the buffer; `None` for the calls that are LLRT's (another
+/// fill, or an encoding it refuses).
+fn alloc_filled<'js>(
+    alloc: &Function<'js>,
+    params: &Params<'_, 'js>,
+) -> Result<Option<Value<'js>>> {
+    let cx = params.ctx();
+    let Some(fill) = params
+        .arg(1)
+        .filter(|fill| fill.is_string() || fill.is_object())
+    else {
+        return Ok(None);
+    };
+    let label = match params.arg(2) {
+        None => None,
+        Some(label) => match label.as_string() {
+            Some(label) => Some(label.to_string()?),
+            None => return Ok(None),
+        },
+    };
+    let bytes = if let Some(text) = fill.as_string() {
+        let text = text.to_string()?;
+        ObjectBytes::Vec(match label.as_deref() {
+            None => text.into_bytes(),
+            Some(label) => match single_byte_encoding(label.trim_ascii()) {
+                Some(kind) => encode_single_byte(&text, kind),
+                None => Encoder::from_str(encoder_label(label))
+                    .and_then(|encoder| encoder.decode_from_string(text))
+                    .or_throw(cx)?,
+            },
+        })
+    } else if let Some(object) = fill.as_object() {
+        // An object without bytes fills nothing. Not LLRT's: it would read
+        // the object's `buffer` again and may find an empty one.
+        ObjectBytes::from_array_buffer(object)?.unwrap_or_else(|| ObjectBytes::Vec(Vec::new()))
+    } else {
+        return Ok(None);
+    };
+    let buffer: TypedArray<'js, u8> = alloc.call((params.arg(0),))?;
+    if let Some(raw) = buffer.as_raw() {
+        // SAFETY: the new buffer's own memory, which nothing else refers to
+        // yet; no JS runs until it is filled.
+        repeat(bytes.as_bytes(cx)?, unsafe { &mut *raw.as_ptr() });
+    }
+    Ok(Some(buffer.into_value()))
+}
+
+/// Writes `bytes` over and over until `target` is full; none leave it as is.
+fn repeat(bytes: &[u8], target: &mut [u8]) {
+    match bytes {
+        [] => {}
+        [byte] => target.fill(*byte),
+        _ => {
+            let mut filled = bytes.len().min(target.len());
+            target[..filled].copy_from_slice(&bytes[..filled]);
+            while filled < target.len() {
+                let more = filled.min(target.len() - filled);
+                target.copy_within(..more, filled);
+                filled += more;
+            }
+        }
+    }
+}
+
+/// The label LLRT knows for `label`.
+fn encoder_label(label: &str) -> &str {
+    let trimmed = label.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("utf16be") || trimmed.eq_ignore_ascii_case("utf-16be") {
+        "utf-16be"
+    } else {
+        label
+    }
+}
+
+/// `buffer.toString([encoding[, start[, end]]])` of a `Uint8Array`; `None`
+/// for other objects, which are LLRT's to refuse.
+fn text<'js>(params: &Params<'_, 'js>) -> Result<Option<String>> {
+    let cx = params.ctx();
+    let Some(view) = View::of_bytes(&params.this()) else {
+        return Ok(None);
+    };
+    let label = params
+        .arg(0)
+        .map(|label| String::from_js(cx, label))
+        .transpose()?;
+    let kind = label
+        .as_deref()
+        .and_then(|label| single_byte_encoding(label.trim_ascii()))
+        .filter(|kind| *kind != SingleByte::Windows1252);
+    let number = |i: usize| -> Result<Option<usize>> {
+        params
+            .arg(i)
+            .filter(|number| kind.is_none() || !number.is_undefined())
+            .map(|number| Ok(i32::from_js(cx, number)?.max(0) as usize))
+            .transpose()
+    };
+    let (start, end) = (number(1)?, number(2)?);
+    let Ok(view) = view else {
+        // A detached buffer has no text, as in Node.js.
+        cx.catch();
+        return Ok(Some(String::new()));
+    };
+    // SAFETY: a live buffer's bytes; no JS runs until the text is made.
+    let bytes = unsafe { view.bytes()?.as_ref() };
+    let end = end.map_or(bytes.len(), |end| end.min(bytes.len()));
+    let start = start.map_or(0, |start| start.min(bytes.len()));
+    let Some(bytes) = bytes.get(start..end) else {
+        return Ok(Some(String::new()));
+    };
+    Ok(Some(match kind {
+        Some(SingleByte::Latin1) => bytes.iter().map(|&b| char::from(b)).collect(),
+        Some(_) => bytes.iter().map(|&b| char::from(b & 0x7f)).collect(),
+        None => Encoder::from_optional_str(label.as_deref().map(encoder_label))
+            .and_then(|encoder| encoder.encode_to_string(bytes, true))
+            .or_throw(cx)?,
+    }))
 }
 
 struct Encoded<'js> {
@@ -56,6 +277,17 @@ impl<'js> JsClass<'js> for Encoded<'js> {
     fn call<'a>(this: &JsCell<'js, Self>, params: Params<'a, 'js>) -> Result<Value<'js>> {
         let method = this.borrow();
         let cx = params.ctx();
+        if params.len() > 1
+            && method.name == "alloc"
+            && let Some(buffer) = alloc_filled(&method.inner, &params)?
+        {
+            return Ok(buffer);
+        }
+        if method.name == "toString"
+            && let Some(text) = text(&params)?
+        {
+            return text.into_js(cx);
+        }
         let mut args = Args::new(cx.clone(), params.len());
         args.this(params.this())?;
         // write(string[, offset[, length]][, encoding]) takes the first
@@ -68,13 +300,49 @@ impl<'js> JsClass<'js> for Encoded<'js> {
                     let label = label.to_string()?;
                     let label = label.trim_ascii();
                     // LLRT counts UTF-8 bytes for byteLength even when
-                    // encoding a string as UTF-16. Count code units here for
-                    // every UTF-16 label LLRT accepts.
+                    // encoding a string as UTF-16 or a single-byte encoding.
                     if method.name == "byteLength"
-                        && is_utf16_label(label)
                         && let Some(text) = params.arg(0).and_then(Value::into_string)
                     {
-                        return (2 * text.to_string()?.encode_utf16().count()).into_js(cx);
+                        if is_utf16_label(label) {
+                            return (2 * text.to_string()?.encode_utf16().count()).into_js(cx);
+                        }
+                        if single_byte_encoding(label).is_some() {
+                            return text.to_string()?.encode_utf16().count().into_js(cx);
+                        }
+                    }
+                    if let Some(kind) = single_byte_encoding(label) {
+                        match method.name {
+                            "from" => {
+                                if let Some(text) = params.arg(0).and_then(Value::into_string) {
+                                    let hex = to_hex(&encode_single_byte(&text.to_string()?, kind));
+                                    let mut inner_args = Args::new(cx.clone(), 2);
+                                    inner_args.this(params.this())?;
+                                    inner_args.push_arg(hex)?;
+                                    inner_args.push_arg("hex")?;
+                                    return inner_args.apply(&method.inner);
+                                }
+                            }
+                            "write" => {
+                                if let Some(text) = params.arg(0).and_then(Value::into_string) {
+                                    let hex = to_hex(&encode_single_byte(&text.to_string()?, kind));
+                                    let mut inner_args = Args::new(cx.clone(), params.len());
+                                    inner_args.this(params.this())?;
+                                    inner_args.push_arg(hex)?;
+                                    for j in 1..i {
+                                        inner_args
+                                            .push_arg(params.arg(j).expect("argument in range"))?;
+                                    }
+                                    inner_args.push_arg("hex")?;
+                                    for j in (i + 1)..params.len() {
+                                        inner_args
+                                            .push_arg(params.arg(j).expect("argument in range"))?;
+                                    }
+                                    return inner_args.apply(&method.inner);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     if label.eq_ignore_ascii_case("utf16be")
                         || label.eq_ignore_ascii_case("utf-16be")
@@ -87,7 +355,11 @@ impl<'js> JsClass<'js> for Encoded<'js> {
                     encoding = Some(i + 1);
                 }
             }
-            args.push_arg(value)?;
+            args.push_arg(if method.name == "from" && i > 0 {
+                capped(cx, value)
+            } else {
+                value
+            })?;
         }
         args.apply(&method.inner)
     }

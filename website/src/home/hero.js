@@ -206,21 +206,24 @@ void main(){
     const i = inside ? ringAt(hand.x, hand.y) : -1; if (i !== over) { over = i; choose(); } wake();
   }, { passive: true });
   names.forEach((b, i) => { b.onpointerenter = b.onfocus = () => { named = i; choose(); }; b.onpointerleave = b.onblur = () => { named = -1; choose(); }; });
+  // One picture, now. True while something is still on its way.
+  function draw(now) {
+    const n = Math.min((now - last) / 33, 3), ease = (x) => 1 - Math.pow(1 - x, n); last = now;
+    if (!still.matches && !wave && now >= waveAt) { if (named < 0 && over < 0) wave = true; else later(now); }
+    if (wave) { const e = (now - waveAt) / step; for (let i = 0; i < 8; i++) { const k = inward ? 7 - i : i; goal[i] = e > k && e < k + 2 ? 1 : 0; } if (e > 10) { later(now); choose(); } }
+    let moving = false; for (let i = 0; i < 8; i++) { const d = goal[i] - lit[i]; if (Math.abs(d) > .002) moving = true; lit[i] += d * ease(.28); }
+    hand.on += (hand.goal - hand.on) * ease(.16); if (Math.abs(hand.goal - hand.on) > .002) moving = true;
+    const dx = hand.x - A.x, dy = hand.y - (h - A.y), len = Math.hypot(dx, dy) || 1, pull = Math.min(len * .02, A.r * .012) * hand.on, turn = -.5 + (Math.max(-1.2, Math.min(1.2, Math.atan2(dx, Math.max(-dy, len * .25)))) + .5) * .75 * hand.on;
+    sun += (turn - sun) * ease(.10); lx += (dx / len * pull - lx) * ease(.14); ly += (dy / len * pull - ly) * ease(.14); bead.style.translate = `${lx.toFixed(2)}px ${ly.toFixed(2)}px`;
+    const time = still.matches ? 40 : (now - start) / 1000 + 40;
+    gl.useProgram(progs[0]); gl.bindFramebuffer(gl.FRAMEBUFFER, target.f); gl.viewport(0, 0, ...small); gl.uniform2f(uf("uRes"), w, h); gl.uniform2f(uf("uSize"), ...small); gl.uniform1f(uf("uT"), time); gl.uniform4f(uf("uText"), ...text); gl.uniform3f(uf("uArch"), A.x, A.y, A.r); gl.uniform3f(uf("uPtr"), hand.x, hand.y, hand.on); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.useProgram(progs[1]); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height); gl.uniform2f(u("uRes"), w, h); gl.uniform1f(u("uDpr"), dpr); gl.uniform1f(u("uT"), time); gl.uniform1f(u("uDark"), isDark() ? 1 : 0); gl.uniform1f(u("uFoot"), foot); gl.uniform1f(u("uSun"), sun); gl.uniform3f(u("uArch"), A.x, A.y, A.r); gl.uniform3f(u("uPtr"), hand.x, hand.y, hand.on); gl.uniform1fv(u("uLit[0]"), lit);
+    gl.clear(gl.COLOR_BUFFER_BIT); gl.drawArrays(gl.TRIANGLES, 0, 3); if (stage.classList.contains("on")) canvas.classList.add("on");
+    return moving;
+  }
   function frame(now) {
     raf = 0; if (!ready || !seen || document.hidden || !hero.offsetParent) return;
-    if (now - last >= 30) {
-      const n = Math.min((now - last) / 33, 3), ease = (x) => 1 - Math.pow(1 - x, n); last = now;
-      if (!still.matches && !wave && now >= waveAt) { if (named < 0 && over < 0) wave = true; else later(now); }
-      if (wave) { const e = (now - waveAt) / step; for (let i = 0; i < 8; i++) { const k = inward ? 7 - i : i; goal[i] = e > k && e < k + 2 ? 1 : 0; } if (e > 10) { later(now); choose(); } }
-      let moving = false; for (let i = 0; i < 8; i++) { const d = goal[i] - lit[i]; if (Math.abs(d) > .002) moving = true; lit[i] += d * ease(.28); }
-      hand.on += (hand.goal - hand.on) * ease(.16); if (Math.abs(hand.goal - hand.on) > .002) moving = true;
-      const dx = hand.x - A.x, dy = hand.y - (h - A.y), len = Math.hypot(dx, dy) || 1, pull = Math.min(len * .02, A.r * .012) * hand.on, turn = -.5 + (Math.max(-1.2, Math.min(1.2, Math.atan2(dx, Math.max(-dy, len * .25)))) + .5) * .75 * hand.on;
-      sun += (turn - sun) * ease(.10); lx += (dx / len * pull - lx) * ease(.14); ly += (dy / len * pull - ly) * ease(.14); bead.style.translate = `${lx.toFixed(2)}px ${ly.toFixed(2)}px`;
-      const time = still.matches ? 40 : (now - start) / 1000 + 40;
-      gl.useProgram(progs[0]); gl.bindFramebuffer(gl.FRAMEBUFFER, target.f); gl.viewport(0, 0, ...small); gl.uniform2f(uf("uRes"), w, h); gl.uniform2f(uf("uSize"), ...small); gl.uniform1f(uf("uT"), time); gl.uniform4f(uf("uText"), ...text); gl.uniform3f(uf("uArch"), A.x, A.y, A.r); gl.uniform3f(uf("uPtr"), hand.x, hand.y, hand.on); gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.useProgram(progs[1]); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height); gl.uniform2f(u("uRes"), w, h); gl.uniform1f(u("uDpr"), dpr); gl.uniform1f(u("uT"), time); gl.uniform1f(u("uDark"), isDark() ? 1 : 0); gl.uniform1f(u("uFoot"), foot); gl.uniform1f(u("uSun"), sun); gl.uniform3f(u("uArch"), A.x, A.y, A.r); gl.uniform3f(u("uPtr"), hand.x, hand.y, hand.on); gl.uniform1fv(u("uLit[0]"), lit);
-      gl.clear(gl.COLOR_BUFFER_BIT); gl.drawArrays(gl.TRIANGLES, 0, 3); if (stage.classList.contains("on")) canvas.classList.add("on"); if (still.matches && !moving) return;
-    }
+    if (now - last >= 30 && !draw(now) && still.matches) return;
     raf = requestAnimationFrame(frame);
   }
   const wake = () => { if (!raf) raf = requestAnimationFrame(frame); };
@@ -236,8 +239,23 @@ void main(){
       const names = (x, at = {}) => (y) => (at[y] ??= gl.getUniformLocation(x, y)); uf = names(progs[0]); u = names(progs[1]); ready = true; start = performance.now(); waveAt = start + 500; wake();
     }; wait();
   }
-  // the slogan is as wide as the name above it
-  const title = document.querySelector(".h-name"), fit = () => { const a = title.querySelector("h1 span"), p = title.querySelector("p"), t = p.firstElementChild; p.style.fontSize = ""; const x = a.getBoundingClientRect().width, y = t.getBoundingClientRect().width; if (x && y) p.style.fontSize = parseFloat(getComputedStyle(p).fontSize) * x / y + "px"; };
-  document.fonts.ready.then(fit); let timer; new ResizeObserver(() => { fit(); layout(); clearTimeout(timer); timer = setTimeout(paint, 60); wake(); }).observe(hero);
+  // The slogan is as wide as the name above it, and both start on the page's edge: by their ink, since the room a
+  // letter keeps at its sides grows with its size and would leave the edges a few pixels apart.
+  const title = document.querySelector(".h-name"), pen = document.createElement("canvas").getContext("2d");
+  // the line's own width, less the room its first and last letters keep at their sides
+  const ink = (el, text) => {
+    const s = getComputedStyle(el), all = [...text.textContent.trim()]; pen.font = `${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
+    const first = pen.measureText(all[0]), last = pen.measureText(all[all.length - 1]), left = -first.actualBoundingBoxLeft;
+    const right = last.width - last.actualBoundingBoxRight + (parseFloat(s.letterSpacing) || 0);
+    return { left, width: text.getBoundingClientRect().width - left - right };
+  };
+  const fit = () => {
+    const h = title.querySelector("h1"), p = title.querySelector("p"), name = h.firstElementChild, slogan = p.firstElementChild; p.style.fontSize = "";
+    const a = ink(h, name), b = ink(p, slogan); if (!a.width || !b.width || document.documentElement.dir === "rtl") return;
+    const k = a.width / b.width; p.style.fontSize = parseFloat(getComputedStyle(p).fontSize) * k + "px"; h.style.marginLeft = -a.left + "px"; p.style.marginLeft = -b.left * k + "px";
+  };
+  document.fonts.ready.then(fit); let timer;
+  // A canvas is wiped when its size is set, and the next frame comes after this one is shown: draw at once, or it flashes.
+  new ResizeObserver(() => { fit(); layout(); if (ready && hero.offsetParent) draw(performance.now()); clearTimeout(timer); timer = setTimeout(paint, 60); wake(); }).observe(hero);
   new IntersectionObserver((es) => { seen = es[es.length - 1].isIntersecting; if (seen) wake(); }).observe(hero); document.addEventListener("visibilitychange", wake); new MutationObserver(() => { paint(); wake(); }).observe(document.documentElement, { attributeFilter: ["class"] }); layout(); paint();
 })();

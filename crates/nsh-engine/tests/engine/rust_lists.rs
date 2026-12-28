@@ -48,10 +48,9 @@ fn start(root: Root) -> (Engine, Receiver<MountBatch>) {
         login_item: None,
         data_dir: None,
     };
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
 }
 
 /// What the batches built: texts, parents, kinds, and the list cells'
@@ -419,10 +418,9 @@ fn start_js(app: &str) -> (Engine, Receiver<MountBatch>) {
         login_item: None,
         data_dir: None,
     };
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
 }
 
 const APP_LIST_VIEW: &str = r#"import { mount, signal, Text, View } from "nsh";

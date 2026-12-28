@@ -261,7 +261,7 @@ export function createBrowserHost(player) {
         const reactive = createReactive(call, active, values);
         const dom = createDom(call, values, reactive, active, requestPump);
         dom.setBase(player.baseURL);
-        const hot = app.hot = createHot(reactive, report);
+        const hot = app.hot = createHot(reactive, report, { takeHotUpdates: () => call(411, []), hotUpdate: () => call(412, []) });
         dom.setHot(hot);
         const env = createEnvironment(reactive, call, dom, requestPump);
         dom.setPlatform(env.api.platform);
@@ -390,7 +390,9 @@ export function createBrowserHost(player) {
         // modules are rewritten to name what the map would give.
         let rewriter = null;
         if (!linked && !frame) {
-          rewriter = createModuleRewriter(map, new Set(urls), "__nsh_page_import", { owned: urls });
+          // The app's own source (`runSource`, in `owned`) is rewritten too.
+          const facades = new Set(urls.slice(owned.length));
+          rewriter = createModuleRewriter(map, facades, "__nsh_page_import", { owned: urls });
           Object.defineProperty(realm, "__nsh_page_import", { value: (base, specifier) => rewriter.import(base, specifier), configurable: true });
           stopped.push(() => { delete realm.__nsh_page_import; });
         } else if (!linked) addImportMap(doc, { imports: map });

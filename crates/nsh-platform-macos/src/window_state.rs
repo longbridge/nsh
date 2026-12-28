@@ -392,10 +392,14 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             if miniaturized {
                 crate::input::window_hidden(&surface, id);
             }
+            if let Some(window) = with_watch(&surface, target, Watch::window).flatten() {
+                crate::text_input::window_key_changed(&window);
+            }
             report(&surface, target);
             // Shown, hidden, minimized, covered, on another screen or the
             // key one: the display link follows a window that shows.
             surface.follow_windows();
+            crate::shader::window_shown(&surface);
             crate::system::sync_lifecycle();
         }
     });

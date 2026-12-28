@@ -2,6 +2,8 @@ package com.longbridge.nsh;
 
 import java.lang.reflect.Array;
 import java.util.Map;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Which intents of the app's activity {@link Notifications} hands to the handler of the notifications NSH did not
@@ -17,6 +19,14 @@ final class ForeignIntents {
     static final String ACTION_MAIN = "android.intent.action.MAIN";
     /** {@code Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY}: the user opened the task again from Recents. */
     static final int FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY = 0x00100000;
+
+    /** The most containers in each other {@link #json} writes. */
+    static final int MAX_DEPTH = 32;
+    /**
+     * The most values and characters of strings {@link #json} writes: several times what fits in an intent, whose
+     * binder transaction holds about 1 MB.
+     */
+    static final int MAX_SIZE = 4 << 20;
 
     private ForeignIntents() {}
 
@@ -51,60 +61,103 @@ final class ForeignIntents {
     }
 
     /**
-     * {@code value} as JSON: strings and characters, numbers, booleans, arrays, lists and maps (a {@code Bundle} the
-     * caller made one of, with string keys; other keys are left out) keep their values. Other values (byte arrays,
-     * which are data, parcelables, non-finite numbers) are {@code null}, so one such value does not lose the rest.
+     * {@code value} as JSON: strings and characters, numbers, booleans, arrays, lists and maps (with string keys; other
+     * keys are left out) keep their values. Other values (byte arrays, which are data, parcelables, non-finite numbers)
+     * are {@code null}, so one such value does not lose the rest.
+     *
+     * <p>Any app can send the extras, and a small intent can hold a great deal: values nested without end, or one list
+     * named many times over by the lists around it. So what is nested deeper than {@link #MAX_DEPTH} is {@code null},
+     * and what is past {@link #MAX_SIZE} is {@code null} or left out.
+     *
+     * @param plain a value as one of those above ({@link Notifications} opens a {@code Bundle} as a map), or itself
      */
-    static String json(Object value) {
-        StringBuilder out = new StringBuilder();
-        write(out, value);
-        return out.toString();
+    static String json(Object value, UnaryOperator<Object> plain) {
+        Json json = new Json(plain);
+        json.write(value, 0);
+        return json.out.toString();
     }
 
-    private static void write(StringBuilder out, Object value) {
-        if (value instanceof CharSequence || value instanceof Character) {
-            string(out, value.toString());
-        } else if (value instanceof Boolean) {
-            out.append(value);
-        } else if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
-            out.append(((Number) value).longValue());
-        } else if (value instanceof Float || value instanceof Double) {
-            double d = ((Number) value).doubleValue();
-            // Float's own digits: 0.1f is 0.1, not the double nearest it.
-            if (Double.isNaN(d) || Double.isInfinite(d)) out.append("null");
-            else out.append(value);
-        } else if (value instanceof Map) {
-            out.append('{');
-            boolean first = true;
-            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
-                if (!(entry.getKey() instanceof String)) continue;
-                if (!first) out.append(',');
-                first = false;
-                string(out, (String) entry.getKey());
-                out.append(':');
-                write(out, entry.getValue());
+    private static final class Json {
+        final StringBuilder out = new StringBuilder();
+        private final UnaryOperator<Object> plain;
+        /** What {@link #MAX_SIZE} leaves for the values to come. */
+        private int left = MAX_SIZE;
+
+        Json(UnaryOperator<Object> plain) {
+            this.plain = plain;
+        }
+
+        void write(Object opened, int depth) {
+            Object value = plain.apply(opened);
+            if (value instanceof CharSequence || value instanceof Character) {
+                text(value instanceof CharSequence ? ((CharSequence) value).length() : 1, value::toString);
+            } else if (value instanceof Boolean) {
+                out.append(value);
+            } else if (value instanceof Byte || value instanceof Short || value instanceof Integer
+                    || value instanceof Long) {
+                out.append(((Number) value).longValue());
+            } else if (value instanceof Float || value instanceof Double) {
+                double d = ((Number) value).doubleValue();
+                // Float's own digits: 0.1f is 0.1, not the double nearest it.
+                if (Double.isNaN(d) || Double.isInfinite(d)) out.append("null");
+                else out.append(value);
+            } else if (value instanceof char[]) {
+                text(((char[]) value).length, () -> new String((char[]) value));
+            } else if (value == null || value instanceof byte[] || depth >= MAX_DEPTH) {
+                out.append("null");
+            } else if (value instanceof Map) {
+                out.append('{');
+                boolean first = true;
+                for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                    if (left-- <= 0) break;
+                    if (!(entry.getKey() instanceof String)) continue;
+                    String key = (String) entry.getKey();
+                    if (key.length() > left) {
+                        left = 0;
+                        break;
+                    }
+                    if (!first) out.append(',');
+                    first = false;
+                    text(key.length(), () -> key);
+                    out.append(':');
+                    write(entry.getValue(), depth + 1);
+                }
+                out.append('}');
+            } else if (value instanceof Iterable) {
+                out.append('[');
+                boolean first = true;
+                for (Object item : (Iterable<?>) value) {
+                    if (left-- <= 0) break;
+                    if (!first) out.append(',');
+                    first = false;
+                    write(item, depth + 1);
+                }
+                out.append(']');
+            } else if (value.getClass().isArray()) {
+                out.append('[');
+                for (int i = 0, n = Array.getLength(value); i < n; i++) {
+                    if (left-- <= 0) break;
+                    if (i > 0) out.append(',');
+                    write(Array.get(value, i), depth + 1);
+                }
+                out.append(']');
+            } else {
+                out.append("null");
             }
-            out.append('}');
-        } else if (value instanceof Iterable) {
-            out.append('[');
-            boolean first = true;
-            for (Object item : (Iterable<?>) value) {
-                if (!first) out.append(',');
-                first = false;
-                write(out, item);
+        }
+
+        /**
+         * Writes {@code text}, {@code length} long. One that is past the limit is not even made, as one array may be
+         * named very often, and nothing is written after it.
+         */
+        private void text(int length, Supplier<String> text) {
+            if (length > left) {
+                left = 0;
+                out.append("null");
+                return;
             }
-            out.append(']');
-        } else if (value instanceof char[]) {
-            string(out, new String((char[]) value));
-        } else if (value != null && value.getClass().isArray() && !(value instanceof byte[])) {
-            out.append('[');
-            for (int i = 0, n = Array.getLength(value); i < n; i++) {
-                if (i > 0) out.append(',');
-                write(out, Array.get(value, i));
-            }
-            out.append(']');
-        } else {
-            out.append("null");
+            left -= length;
+            string(out, text.get());
         }
     }
 
@@ -121,7 +174,7 @@ final class ForeignIntents {
                 case '\b': out.append("\\b"); break;
                 case '\f': out.append("\\f"); break;
                 default:
-                    if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+                    if (c < 0x20) out.append("\\u00").append(c < 0x10 ? '0' : '1').append(Character.forDigit(c & 15, 16));
                     else out.append(c);
             }
         }

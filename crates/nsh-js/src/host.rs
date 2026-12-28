@@ -312,6 +312,11 @@ impl Host {
         }
     }
 
+    /// Whether the stop flag ([`Host::set_stop_flag`]) cut a script off.
+    pub fn cut_off(&self) -> bool {
+        self.budget.cut_off()
+    }
+
     /// Why the VM was stopped, if it was: it ran out of memory, or the app
     /// went over a quota. No JS runs after that; the views stay as they are.
     pub fn fatal(&self) -> Option<String> {
@@ -647,6 +652,9 @@ impl Host {
     /// evaluating the bundle. `Extensions.activate(api)` imports the loaded
     /// ones.
     pub fn set_extensions(&self, extensions: Vec<nsh_core::runtime::ExtensionInfo>) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the context's state, for this call.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }.set(extensions)
@@ -660,12 +668,17 @@ impl Host {
         #[cfg(not(debug_assertions))]
         let _ = mapper;
         #[cfg(debug_assertions)]
-        self.cx.with(|cx| {
-            // SAFETY: the graph, for this call; no JS runs.
-            unsafe { crate::reactive::graph(cx.as_raw().as_ptr()) }
-                .data
-                .source_mapper = Some(mapper);
-        });
+        {
+            if self.fatal().is_some() || !self.cx.is_live() {
+                return;
+            }
+            self.cx.with(|cx| {
+                // SAFETY: the graph, for this call; no JS runs.
+                unsafe { crate::reactive::graph(cx.as_raw().as_ptr()) }
+                    .data
+                    .source_mapper = Some(mapper);
+            });
+        }
     }
 
     /// Sets what is told that an extension's activation failed: its default
@@ -673,6 +686,9 @@ impl Host {
     /// what it threw (message and stack, as the VM has them). Without one,
     /// failures are logged.
     pub fn set_extension_failure_handler(&self, handler: ExtensionFailureHandler) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the context's state, for this call.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
@@ -687,6 +703,9 @@ impl Host {
         &self,
         handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
     ) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the context's state, for this call.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
@@ -697,6 +716,9 @@ impl Host {
     /// Picks the next chunk specifier for extension `id` in this VM.
     #[doc(hidden)]
     pub fn next_extension_chunk(&self, id: &str) -> (String, bool) {
+        if !self.cx.is_live() {
+            return (nsh_core::js::extension_chunk(id), false);
+        }
         self.cx.with(|cx| {
             let raw = cx.as_raw().as_ptr();
             // SAFETY: the context's state, for this call.
@@ -746,6 +768,9 @@ impl Host {
     /// Updates the reported state of extension `id` in `Extensions.list()`.
     #[doc(hidden)]
     pub fn set_extension_state(&self, id: &str, state: nsh_core::runtime::ExtensionState) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the context's state, for this call.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
@@ -890,12 +915,14 @@ impl Host {
                     grant_user_files(raw, event, payload_in);
                     // One batch per event, as for Rust listeners (a component
                     // method it calls runs the effects first, `call_method`).
-                    let called =
-                        if crate::reactive::call_listener(raw, f.as_raw(), payload.as_raw()) {
-                            Err(rquickjs::Error::Exception)
-                        } else {
-                            Ok(())
-                        };
+                    let threw = crate::keymap::in_event_of(raw, id, || {
+                        crate::reactive::call_listener(raw, f.as_raw(), payload.as_raw())
+                    });
+                    let called = if threw {
+                        Err(rquickjs::Error::Exception)
+                    } else {
+                        Ok(())
+                    };
                     // Its effects ran at the batch's end: what they threw
                     // reaches error boundaries (or this listener) now.
                     if crate::reactive::finish_listener(raw) && called.is_ok() {
@@ -922,6 +949,9 @@ impl Host {
     /// placeholders, until the core asks for them (`content_culling`);
     /// off by default. Set before evaluating the bundle.
     pub fn set_lazy_rows(&self, lazy: bool) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the state of this host's context.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).dom }
@@ -1293,7 +1323,10 @@ impl Host {
             for rejection in rejections {
                 let mut text = String::new();
                 if let Ok(reason) = rejection.reason(&cx) {
-                    console::format_value(&reason, &mut text);
+                    // Stopped by the VM: what there is of it is reported.
+                    if console::format_value(&reason, &mut text).is_err() {
+                        cx.catch();
+                    }
                 }
                 // An error without a stack ends with its empty line.
                 text.truncate(text.trim_end().len());
@@ -1532,6 +1565,9 @@ impl Host {
     /// before evaluating the bundle, then when the embedding app's tokens
     /// change.
     pub fn set_theme_tokens(&self, theme: nsh_core::element::ThemeTokens) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             crate::env::set_theme_tokens(cx.as_raw().as_ptr(), theme);
         });
@@ -1544,6 +1580,9 @@ impl Host {
     /// still carries; `development` stays the build's. Call before
     /// evaluating the bundle, and only for a verified package.
     pub fn set_package_app_info(&self, info: nsh_core::platform::AppInfo) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             crate::env::set_package_app_info(cx.as_raw().as_ptr(), info);
         });
@@ -1555,6 +1594,9 @@ impl Host {
     ///
     /// [`Release::FIRST_COMPATIBLE`]: crate::Release::FIRST_COMPATIBLE
     pub fn target(&self) -> crate::Release {
+        if !self.cx.is_live() {
+            return crate::Release::FIRST_COMPATIBLE;
+        }
         self.cx.with(|cx| crate::env::target(cx.as_raw().as_ptr()))
     }
 
@@ -1941,9 +1983,18 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             // Contents come only where there are no paths (the Web, macOS file promises).
             obj.set("files", rquickjs::Array::new(cx.clone())?)?;
             obj.set("links", rquickjs::Array::new(cx.clone())?)?;
-            if let EventPayload::FileDropAt { page_position, .. } = payload {
-                obj.set("pagePosition", point_object(cx, *page_position)?)?;
-            }
+            let modifiers = match payload {
+                EventPayload::FileDropAt {
+                    page_position,
+                    modifiers,
+                    ..
+                } => {
+                    obj.set("pagePosition", point_object(cx, *page_position)?)?;
+                    *modifiers
+                }
+                _ => Default::default(),
+            };
+            obj.set("modifiers", modifiers_object(cx, &modifiers)?)?;
         }
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
@@ -1996,6 +2047,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             if let Some(at) = drop.page_position {
                 obj.set("pagePosition", point_object(cx, at)?)?;
             }
+            obj.set("modifiers", modifiers_object(cx, &drop.modifiers)?)?;
         }
         EventPayload::TextDrop(drop) => {
             obj.set("text", drop.text.as_str())?;
@@ -2184,38 +2236,84 @@ fn map_object<'js>(
 
 /// JSON as a JS value (owned), for natives.
 pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -> qjs::JSValue {
-    // SAFETY: a context reference; the value's ownership moves out.
-    let cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
-    match json_value(&cx, json) {
-        // A value of our own; the wrapper (and its context reference) go.
-        Ok(v) => unsafe { qjs::JS_DupValue(raw, v.as_raw()) },
-        Err(_) => qjs::JS_UNDEFINED,
+    let value = json_root(raw, json);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(value) } {
+        qjs::JS_UNDEFINED
+    } else {
+        value
     }
 }
 
 /// JSON (a native component's event data) as a JS value.
-fn json_value<'js>(cx: &Ctx<'js>, value: &nsh_core::JsonValue) -> rquickjs::Result<Value<'js>> {
+fn json_value<'js>(cx: &Ctx<'js>, json: &nsh_core::JsonValue) -> rquickjs::Result<Value<'js>> {
+    let raw = cx.as_raw().as_ptr();
+    let value = json_root(raw, json);
+    // SAFETY: a value of this context, whose ownership moves in.
+    unsafe {
+        if qjs::JS_IsException(value) {
+            Err(rquickjs::Error::Exception)
+        } else {
+            Ok(Value::from_raw(cx.clone(), value))
+        }
+    }
+}
+
+/// [`json_raw`] with the buffer its lists share, as QuickJS returns values:
+/// owned, or `JS_EXCEPTION`. In a `Result` the value could lie across a cache
+/// line, which made copies of small ones slower.
+fn json_root(cx: web::js::Ctx, json: &nsh_core::JsonValue) -> qjs::JSValue {
+    let mut buffer = web::js::ITEM_BUFFER;
+    let mut lists = web::js::Items::new(cx, &mut buffer);
+    let value = match json {
+        // Directly: an event's payload is one object, most often a small one.
+        nsh_core::JsonValue::Object(fields) => json_object(cx, fields, &mut lists),
+        json => json_raw(cx, json, &mut lists),
+    };
+    match value {
+        Ok(value) => value.take(),
+        Err(web::js::Throw) => qjs::JS_EXCEPTION,
+    }
+}
+
+/// JSON as `JSON.parse` makes it: every item and key is a property of its
+/// own. Assigned, `__proto__` would be the object's prototype, and a key or
+/// an index that a prototype has an accessor for would go to its setter.
+fn json_raw(
+    cx: web::js::Ctx,
+    json: &nsh_core::JsonValue,
+    lists: &mut web::js::Items,
+) -> web::js::R<web::js::V> {
     use nsh_core::JsonValue as J;
-    Ok(match value {
-        J::Null => Value::new_null(cx.clone()),
-        J::Bool(b) => Value::new_bool(cx.clone(), *b),
-        J::Number(n) => Value::new_float(cx.clone(), n.as_f64().unwrap_or(0.0)),
-        J::String(s) => rquickjs::String::from_str(cx.clone(), s)?.into_value(),
-        J::Array(items) => {
-            let array = rquickjs::Array::new(cx.clone())?;
-            for (i, item) in items.iter().enumerate() {
-                array.set(i, json_value(cx, item)?)?;
-            }
-            array.into_value()
-        }
-        J::Object(fields) => {
-            let object = rquickjs::Object::new(cx.clone())?;
-            for (key, item) in fields {
-                object.set(key.as_str(), json_value(cx, item)?)?;
-            }
-            object.into_value()
-        }
+    use web::js::{self, V};
+    Ok(match json {
+        J::Null => V::null(),
+        J::Bool(b) => V::bool(*b),
+        J::Number(n) => V::num(n.as_f64().unwrap_or(0.0)),
+        J::String(s) => js::string(cx, s)?,
+        J::Array(items) => return lists.array_of(items, |lists, item| json_raw(cx, item, lists)),
+        J::Object(fields) => return json_object(cx, fields, lists),
     })
+}
+
+/// [`json_raw`] of an object. Not inlined: a level of lists would hold its
+/// stack too.
+#[inline(never)]
+fn json_object(
+    cx: web::js::Ctx,
+    fields: &serde_json::Map<String, nsh_core::JsonValue>,
+    lists: &mut web::js::Items,
+) -> web::js::R<web::js::V> {
+    let object = web::js::new_object(cx)?;
+    for (key, item) in fields {
+        let item = match item {
+            // Directly: two calls a level make deep objects slower.
+            nsh_core::JsonValue::Object(fields) => json_object(cx, fields, lists)?,
+            item => json_raw(cx, item, lists)?,
+        };
+        web::js::define(cx, object.raw(), key, item, true)?;
+    }
+    Ok(object)
 }
 
 /// A `Point` (`{ x, y }`).
@@ -3119,6 +3217,34 @@ const report = (v) => text(String(v));
     }
 
     #[test]
+    fn host_entry_points_on_retired_context_are_noops() {
+        let host = sandboxed(Limits {
+            memory_bytes: 16 << 20,
+            ..Limits::default()
+        });
+        let _ = host.eval_source(
+            "try { const keep=[]; for (;;) keep.push(new Array(100000).fill(1)); } catch (_) {}",
+        );
+        assert!(host.fatal().is_some());
+        assert!(!host.cx.is_live());
+
+        // Calls that arrive after OOM or Host::stop must not panic on a retired JS context.
+        host.set_theme_tokens(nsh_core::element::ThemeTokens::default());
+        host.set_package_app_info(nsh_core::platform::AppInfo::default());
+        host.set_extensions(Vec::new());
+        host.set_source_mapper(Rc::new(|site| site.to_owned()));
+        host.set_extension_failure_handler(Rc::new(|_, _| {}));
+        host.set_extension_runtime_handler(Rc::new(|_| {}));
+        host.set_extension_state("demo", nsh_core::runtime::ExtensionState::Failed);
+        assert_eq!(
+            host.next_extension_chunk("demo"),
+            (nsh_core::js::extension_chunk("demo"), false)
+        );
+        host.set_lazy_rows(true);
+        assert_eq!(host.target(), crate::Release::FIRST_COMPATIBLE);
+    }
+
+    #[test]
     fn stopping_host_releases_exit_delegate_and_refuses_replacement() {
         let host = Host::new().unwrap();
         let captured = Rc::new(());
@@ -3257,6 +3383,61 @@ const report = (v) => text(String(v));
             assert!(!modifiers.get::<_, bool>("altGraph").unwrap());
             assert_eq!(obj.get::<_, u32>("clickCount").unwrap(), 2);
         });
+    }
+
+    #[test]
+    fn gpu_view_keeps_a_renderers_own_error_events_and_props() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { gpuView } from "nsh";
+            globalThis.seen = [];
+            globalThis.views = [
+                gpuView("scene", { props: [] })({ onError: e => seen.push(e.message) }),
+                ...["error", "Error"].map(name =>
+                    gpuView("scene", { props: [], events: [name] })({ onError: e => seen.push(e.code) })
+                ),
+                gpuView("scene", { props: ["onError"] })({ onError: "retry" })
+            ];"#,
+        )
+        .unwrap();
+        let ops = ops(&host);
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp { prop: nsh_core::Prop::ComponentProp(name, Some(value)), .. }
+                if &**name == "onError" && value == "retry"
+        )));
+        let views: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::GpuView,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(views.len(), 4);
+        for &id in &views {
+            host.dispatch_event(
+                id,
+                EventKind::Error,
+                &EventPayload::Error {
+                    message: "GPU unavailable".into(),
+                },
+            );
+        }
+        for (&id, name) in views[1..3].iter().zip(["error", "Error"]) {
+            host.dispatch_event(
+                id,
+                EventKind::NativeEvent,
+                &EventPayload::Native {
+                    name: name.into(),
+                    data: serde_json::json!({ "code": name }),
+                },
+            );
+        }
+        let seen: Vec<String> = host.cx.with(|cx| cx.globals().get("seen").unwrap());
+        assert_eq!(seen, ["GPU unavailable", "error", "Error"]);
     }
 
     #[test]
@@ -3548,6 +3729,44 @@ const report = (v) => text(String(v));
             assert_eq!(actual, uris);
             let types: Vec<String> = value.as_object().unwrap().get("mimeTypes").unwrap();
             assert_eq!(types, ["text/plain", ""]);
+        });
+    }
+
+    #[test]
+    fn file_drops_say_the_modifier_keys_held_as_they_were_let_go() {
+        let host = Host::new().unwrap();
+        let alt = nsh_core::keymap::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let uris = vec!["file:///tmp/a.txt".to_owned()];
+        let page_position = nsh_core::geometry::point(nsh_core::Points(3.0), nsh_core::Points(4.0));
+        let contents = nsh_core::FileContents::new(Vec::new(), Vec::new(), Some(page_position))
+            .with_uris(uris.clone());
+        let payloads = [
+            (EventPayload::FileDrop(uris.clone()), false),
+            (
+                EventPayload::FileDropAt {
+                    uris,
+                    page_position,
+                    modifiers: alt,
+                },
+                true,
+            ),
+            (
+                EventPayload::FileContents(Box::new(contents.clone().with_modifiers(alt))),
+                true,
+            ),
+            (EventPayload::FileContents(Box::new(contents)), false),
+        ];
+        host.cx.with(|cx| {
+            for (payload, expected) in payloads {
+                let value = payload_object(&cx, &payload).unwrap();
+                let held: rquickjs::Object<'_> =
+                    value.as_object().unwrap().get("modifiers").unwrap();
+                assert_eq!(held.get::<_, bool>("alt").unwrap(), expected, "{payload:?}");
+                assert!(!held.get::<_, bool>("control").unwrap());
+            }
         });
     }
 
@@ -4491,6 +4710,29 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// UTC's offset is written as another zone's at that offset is, and its
+    /// other names stay `UTC`.
+    #[test]
+    fn utcs_offset_is_written_as_an_offset() {
+        let host = host_with_zones(&["America/New_York"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const zone of ["UTC", "Etc/GMT", "+00:00"])
+                report(["shortOffset", "longOffset", "short", "long"]
+                    .map(style => time(zone, style).format(0)).join());
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "00:00 GMT,00:00 GMT,00:00 UTC,00:00 UTC",
+                "00:00 GMT,00:00 GMT,00:00 UTC,00:00 UTC",
+                "00:00 GMT,00:00 GMT,00:00 GMT,00:00 GMT",
+            ]
+        );
+    }
+
     /// `timeZoneName: "short"` writes what it did before long names.
     #[test]
     fn short_zone_names_are_unchanged() {
@@ -5007,6 +5249,75 @@ const report = (v) => text(String(v));
             .filter(|op| matches!(op, Op::Create { .. }))
             .count();
         assert_eq!(created, 1);
+        assert!(host.fatal().is_none());
+    }
+
+    /// An interrupt is no failure of the app's: under an `ErrorBoundary` it
+    /// is reported as without one, and the children stay.
+    #[test]
+    fn an_error_boundary_does_not_catch_an_interrupt() {
+        let mut host = sandboxed(Limits {
+            call_budget: Duration::from_millis(50),
+            ..Limits::default()
+        });
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        host.set_error_handler(Box::new(move |e| seen.borrow_mut().push(e.message.clone())));
+        host.eval_source(
+            r#"import { mount, signal, ErrorBoundary } from "nsh";
+            import { component, element, insert, prop, text } from "nsh:rt";
+            const n = signal(0);
+            const Child = () => {
+                const button = (press) => {
+                    const v = element("view");
+                    prop(v, "onPress", press);
+                    return v;
+                };
+                const all = element("view");
+                insert(all, button(() => { for (;;) {} }));
+                insert(all, button(() => n.set(1)));
+                insert(all, button(() => n.set(2)));
+                insert(all, () => {
+                    if (n() === 1) for (;;) {}
+                    return "n" + n();
+                });
+                return all;
+            };
+            mount(() => component(ErrorBoundary, {
+                fallback: (e) => text("caught " + e.message),
+                get children() { return component(Child, {}); },
+            }));"#,
+        )
+        .unwrap();
+        let listening: Vec<_> = ops(&host)
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Listen { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let [in_listener, in_binding, goes_on] = listening[..] else {
+            panic!("three listeners: {listening:?}");
+        };
+        let texts = |host: &Host| -> Vec<String> {
+            ops(host)
+                .into_iter()
+                .filter_map(|op| match op {
+                    Op::CreateText { text, .. } | Op::SetText { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (nth, id) in [in_listener, in_binding].into_iter().enumerate() {
+            host.dispatch_event(id, EventKind::Press, &EventPayload::None);
+            assert_eq!(texts(&host), Vec::<String>::new(), "no fallback");
+            let errors = errors.borrow();
+            assert_eq!(errors.len(), nth + 1, "{errors:?}");
+            assert!(errors[nth].contains("budget of 50 ms"), "{}", errors[nth]);
+        }
+        // The children are still there and follow the next change.
+        host.dispatch_event(goes_on, EventKind::Press, &EventPayload::None);
+        assert_eq!(texts(&host), ["n2"]);
         assert!(host.fatal().is_none());
     }
 
@@ -5538,6 +5849,29 @@ source.set(2);"#,
         assert_eq!(host.pending_rejections(), 0);
     }
 
+    /// Describing a value that is not JSON throws inside the VM: left pending,
+    /// the exception was the result of the next `import()`.
+    #[test]
+    fn what_a_log_throws_does_not_reach_the_next_import() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"const loop = {};
+            loop.self = loop;
+            console.error(loop);
+            import("os").then(() => { globalThis.loaded = true; });"#,
+        )
+        .unwrap();
+        assert!(host.eval_script("t", "loaded").unwrap());
+        assert_eq!(logs::take(), ["[object Object]"]);
+
+        host.eval_source("const loop = {}; loop.self = loop; Promise.reject(loop);")
+            .unwrap();
+        assert_eq!(logs::take(), ["unhandled rejection: [object Object]"]);
+        assert!(!host.has_exception());
+        host.eval_source(r#"import "zlib";"#).unwrap();
+    }
+
     #[test]
     fn rejections_handled_in_the_same_turn_are_not_logged() {
         logs::capture();
@@ -5871,7 +6205,8 @@ source.set(2);"#,
                 globalThis.seen.push(`focus:${args.length}:${typeof args[0]}`);
             });
             prop(node, "onDetentChange", (e) => {
-                globalThis.seen.push(`detent:${e.detent}`);
+                // `serde_json` sorts the keys, or keeps their order where another crate of the build turns that on.
+                globalThis.seen.push(`detent:${e.detent}:${e.admin}:${Object.keys(e).sort()}`);
             });
             prop(node, "onContentSizeChange", (e) => {
                 globalThis.seen.push(
@@ -5895,7 +6230,10 @@ source.set(2);"#,
         host.dispatch_event(
             id,
             EventKind::DetentChange,
-            &EventPayload::Json(serde_json::json!({ "detent": "large" })),
+            &EventPayload::Json(serde_json::json!({
+                "detent": "large",
+                "__proto__": { "admin": true },
+            })),
         );
         host.dispatch_event(
             id,
@@ -5910,8 +6248,160 @@ source.set(2);"#,
             .with(|cx| cx.eval("globalThis.seen.join('|')").unwrap());
         assert_eq!(
             seen,
-            "focus:1:undefined|detent:large|size:size:width,height:320x48.5"
+            "focus:1:undefined|detent:large:undefined:__proto__,detent|size:size:width,height:320x48.5"
         );
+    }
+
+    /// JSON handed to the app has every key and item as its own property, as
+    /// `JSON.parse` makes it, whatever the prototypes have by those names.
+    #[test]
+    fn json_keys_and_items_are_own_properties_whatever_the_prototypes_have() {
+        let json = serde_json::json!({
+            "__proto__": 1,
+            "__defineGetter__": 2,
+            "constructor": 3,
+            "taken": 4,
+            "readOnly": 5,
+            "list": [{ "taken": 6 }, "b", 7.5],
+            "": null,
+        });
+        for harden in [false, true] {
+            let host = Host::with_options(HostOptions {
+                harden,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            // Hardened, the prototypes are frozen and refuse these.
+            host.eval_source(
+                r#"
+                "use strict";
+                globalThis.calls = 0;
+                const accessor = { get() { return "theirs"; }, set() { calls++; }, configurable: true };
+                Reflect.defineProperty(Object.prototype, "taken", accessor);
+                Reflect.defineProperty(Object.prototype, "readOnly", { value: 0, configurable: true });
+                Reflect.defineProperty(Array.prototype, 1, accessor);
+                "#,
+            )
+            .unwrap();
+            host.cx.with(|cx| {
+                let value = json_value(&cx, &json).unwrap();
+                assert_eq!(cx.eval::<i32, _>("calls").unwrap(), 0, "harden: {harden}");
+                cx.globals().set("value", value).unwrap();
+                cx.globals().set("text", json.to_string()).unwrap();
+                let out: String = cx
+                    .eval(
+                        r#"
+                        const own = (o) => Reflect.ownKeys(o).map((k) => {
+                            const d = Object.getOwnPropertyDescriptor(o, k);
+                            const v = typeof d.value === "object" && d.value ? own(d.value) : d.value;
+                            return [k, v, d.writable, d.enumerable, d.configurable];
+                        });
+                        const [made, parsed] = [own(value), own(JSON.parse(text))].map((v) => JSON.stringify(v));
+                        `${made === parsed} ${made.includes('["taken",6,true,true,true]')}`
+                        "#,
+                    )
+                    .unwrap();
+                assert_eq!(out, "true true", "harden: {harden}");
+            });
+        }
+    }
+
+    /// The same for a list too long to go through a buffer, by whatever its
+    /// prototypes are.
+    #[test]
+    fn a_long_json_list_has_its_own_items_whatever_the_prototypes_have() {
+        let numbers: Vec<_> = (0..10_000).collect();
+        let json = serde_json::json!(numbers);
+        for prototypes in [
+            "",
+            "Object.defineProperty(Array.prototype, 9000, accessor);",
+            "Object.defineProperty(Object.prototype, 9000, accessor);",
+            "Object.defineProperty(Object.prototype, 9000, { value: 0 });",
+            "Object.setPrototypeOf(Array.prototype, new Proxy({}, { set() { calls++; return true; } }));",
+            "Object.setPrototypeOf(Array.prototype, new String('text'));",
+            "Object.setPrototypeOf(Array.prototype, null);",
+        ] {
+            let host = Host::with_options(HostOptions {
+                harden: false,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            host.eval_source(&format!(
+                r#"
+                globalThis.calls = 0;
+                const accessor = {{ get() {{ return -1; }}, set() {{ calls++; }} }};
+                {prototypes}
+                "#
+            ))
+            .unwrap();
+            host.cx.with(|cx| {
+                let value = json_value(&cx, &json).unwrap();
+                cx.globals().set("value", value).unwrap();
+                let out: String = cx
+                    .eval(
+                        r#"
+                        let own = 0;
+                        for (let i = 0; i < value.length; i++) {
+                            const d = Object.getOwnPropertyDescriptor(value, i);
+                            if (d && d.value === i && d.writable && d.enumerable && d.configurable) own++;
+                        }
+                        `${value.length} ${own} ${calls}`
+                        "#,
+                    )
+                    .unwrap();
+                assert_eq!(out, "10000 10000 0", "{prototypes}");
+            });
+        }
+    }
+
+    /// Lists in lists, whose items wait in one buffer together: around as many
+    /// as it holds, and more than one holds.
+    #[test]
+    fn nested_json_lists_keep_their_items() {
+        let wide = |len: usize, depth: usize, last: bool| {
+            (0..depth).fold(serde_json::json!("end"), |inner, level| {
+                let mut items: Vec<_> = (1..len).map(|i| (level * 1000 + i).into()).collect();
+                items.insert(if last { items.len() } else { 0 }, inner);
+                items.into()
+            })
+        };
+        let host = Host::with_options(HostOptions {
+            harden: false,
+            ..HostOptions::default()
+        })
+        .unwrap();
+        host.cx.with(|cx| {
+            for (len, depth) in [
+                (1, 100),
+                (2, 100),
+                (9, 60),
+                (64, 3),
+                (65, 3),
+                (128, 3),
+                (511, 3),
+                (512, 3),
+                (513, 3),
+            ] {
+                for last in [false, true] {
+                    let json =
+                        serde_json::json!({ "a": wide(len, depth, last), "b": [[], [1], {}] });
+                    // Refuses an item assigned to an array that has none there.
+                    let refuse = "Object.defineProperty(Array.prototype, 3,
+                        { set() { throw Error('assigned'); }, configurable: true }); 0";
+                    cx.eval::<i32, _>(refuse).unwrap();
+                    let value = json_value(&cx, &json).unwrap();
+                    cx.globals().set("value", value).unwrap();
+                    let out: String = cx
+                        .eval("delete Array.prototype[3]; JSON.stringify(value)")
+                        .unwrap();
+                    assert_eq!(
+                        out,
+                        json.to_string(),
+                        "{len} items, {depth} deep, last: {last}"
+                    );
+                }
+            }
+        });
     }
 
     #[test]

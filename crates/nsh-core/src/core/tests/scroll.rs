@@ -5211,3 +5211,54 @@ fn a_batch_without_scroll_by_sends_the_scroll_of_a_list_in_the_viewport_last() {
     // The header and 15 rows of 50 are above the row.
     assert_eq!(page_scrolls(&batch).last(), Some(&(true, 850.0)));
 }
+
+/// Where a scroll the core sent lands moves along with the `ScrollBy`s
+/// after it: one that ends there landed, one that ends elsewhere is where
+/// the user took it, and the end of a scroll before it says nothing.
+#[test]
+fn a_scroll_lands_where_the_scrolls_after_it_move_its_end() {
+    let command = |c: &mut Core<FakeEngine>, command: Command| {
+        c.apply(Op::Command { id: 2, command }).unwrap();
+        c.commit();
+    };
+    let to = |y: f32| Command::ScrollTo {
+        x: px(0.0),
+        y: px(y),
+        animated: true,
+    };
+    let by = |dy: f32| Command::ScrollBy {
+        x: px(0.0),
+        y: px(dy),
+    };
+    let at = |y: f32| crate::geometry::point(px(0.0), px(y));
+    let mut c = padded_scroll(false, 900.0, Vec::new());
+    c.apply(Op::Listen {
+        id: 2,
+        event: EventKind::ScrollEnd,
+        enabled: true,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.scroll_landed(2, at(0.0)), None, "nothing was sent");
+
+    command(&mut c, to(200.0));
+    assert_eq!(c.scroll_landed(2, at(10.0)), None, "not applied yet");
+    c.set_scroll_offset(2, at(0.0), 1);
+    assert_eq!(c.scroll_landed(2, at(200.0)), Some(true));
+    assert_eq!(c.scroll_landed(2, at(150.0)), Some(false));
+
+    // On its way, the platform may have applied it or not.
+    command(&mut c, by(30.0));
+    assert_eq!(c.scroll_landed(2, at(200.0)), Some(true));
+    assert_eq!(c.scroll_landed(2, at(230.0)), Some(true));
+    c.set_scroll_offset(2, at(40.0), 2);
+    assert_eq!(c.scroll_landed(2, at(200.0)), Some(false));
+    assert_eq!(c.scroll_landed(2, at(230.0)), Some(true));
+
+    // The next one starts over.
+    command(&mut c, to(100.0));
+    assert_eq!(c.scroll_landed(2, at(230.0)), None);
+    c.set_scroll_offset(2, at(230.0), 3);
+    assert_eq!(c.scroll_landed(2, at(230.0)), Some(false));
+    assert_eq!(c.scroll_landed(2, at(100.0)), Some(true));
+}

@@ -336,9 +336,9 @@ fn SingleCapped(props: SingleCappedProps) -> impl IntoElement {
         .child(text("Ready"))
 }
 
-pub(super) struct ProportionalWrapEngine;
+pub(crate) struct ProportionalWrapEngine;
 
-pub(super) struct WrapPrepared {
+pub(crate) struct WrapPrepared {
     text: String,
     bold: bool,
 }

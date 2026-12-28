@@ -136,5 +136,7 @@ video(url)
 - iOS 在 `AVPlayerLayer` 中绘制视频，设置 `controls` 时使用系统播放器视图；AVFoundation 在第一次创建视频时才加载。
 - 在 iOS 上，`audioSession="playback"` 或 `"mixWithOthers"` 允许视频在后台继续播放，应用的 `Info.plist` 还需包含
   `UIBackgroundModes: ["audio"]`（打包应用可通过 `nsh.json` 的 `ios.infoPlist` 设置）。切回 `"default"` 后恢复系统的自动后台播放策略。
-- Android 用 MediaPlayer 在 TextureView 上播放，`controls` 使用 MediaController。视频播放时屏幕保持常亮。拔下耳机或蓝牙耳机断开时，
+- 在 Android 上，应用进入后台或被另一个 activity 遮住时，视频会暂停，回到前台后继续播放。设置 `audioSession="playback"` 或
+  `"mixWithOthers"` 的视频，以及没有画面的源，在后台仍会发声。
+- Android 用 MediaPlayer 在 TextureView 上播放，`controls` 显示 NSH 自己的控制栏：点按时出现，TalkBack 开启时一直显示。视频播放时屏幕保持常亮。拔下耳机或蓝牙耳机断开时，
   正在出声的视频会暂停；`paused` 再变为 `false` 时继续播放。

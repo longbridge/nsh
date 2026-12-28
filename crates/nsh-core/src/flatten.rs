@@ -61,6 +61,16 @@ struct Node {
     overflow: Option<Bounds<Points>>,
     /// The frame last sent for it while real, in its host's coordinates.
     sent: Option<Bounds<Points>>,
+    /// The batch being rewritten deletes it.
+    deleting: bool,
+}
+
+impl Node {
+    fn forget_child(&mut self, id: NodeId) {
+        if let Some(at) = self.children.iter().rposition(|c| *c == id) {
+            self.children.remove(at);
+        }
+    }
 }
 
 /// What a batch says of a node ([`Flattener::choose`]).
@@ -117,16 +127,17 @@ impl Flattener {
     /// Rewrite `batch` in place for the platform.
     pub fn rewrite(&mut self, batch: &mut MountBatch) {
         let (flat, around_buttons) = self.choose(&batch.items);
-        // A released subtree's children need not leave their parent's list
-        // one by one (quadratic for a large one): the parent goes too.
-        let deleting: FxHashSet<NodeId> = batch
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                MountItem::Delete { id } => Some(*id),
-                _ => None,
-            })
-            .collect();
+        // What the batch both creates and deletes is not known yet.
+        let mut passing: FxHashSet<NodeId> = FxHashSet::default();
+        for item in &batch.items {
+            if let MountItem::Delete { id } = item {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.deleting = true;
+                } else {
+                    passing.insert(*id);
+                }
+            }
+        }
         let items = std::mem::take(&mut batch.items);
         let mut out = Vec::with_capacity(items.len());
         // Before the batch's own items (module docs).
@@ -136,7 +147,7 @@ impl Flattener {
             }
         }
         for item in items {
-            self.apply(item, &flat, &deleting, &mut out);
+            self.apply(item, &flat, &passing, &mut out);
         }
         batch.items = out;
     }
@@ -211,7 +222,7 @@ impl Flattener {
         &mut self,
         item: MountItem,
         flat: &FxHashSet<NodeId>,
-        deleting: &FxHashSet<NodeId>,
+        passing: &FxHashSet<NodeId>,
         out: &mut Vec<MountItem>,
     ) {
         match item {
@@ -227,6 +238,7 @@ impl Flattener {
                         frame: None,
                         overflow: None,
                         sent: None,
+                        deleting: passing.contains(&id),
                     },
                 );
                 if !is_flat {
@@ -243,25 +255,33 @@ impl Flattener {
                 self.remove_views(id, out);
             }
             MountItem::Delete { id } => {
-                let parent = self.nodes.get(&id).and_then(|n| n.parent);
-                if parent.is_some_and(|p| deleting.contains(&p)) {
-                    if let Some(n) = self.nodes.get_mut(&id) {
-                        n.parent = None;
-                    }
-                } else {
-                    self.detach(id);
+                let Some(node) = self.nodes.remove(&id) else {
+                    out.push(MountItem::Delete { id });
+                    return;
+                };
+                // A released subtree's children need not leave their
+                // parent's list one by one (quadratic for a large one): the
+                // parent goes too.
+                if let Some(parent) = node.parent.and_then(|p| self.nodes.get_mut(&p))
+                    && !parent.deleting
+                {
+                    parent.forget_child(id);
                 }
-                if let Some(node) = self.nodes.remove(&id) {
-                    for child in node.children {
-                        if let Some(c) = self.nodes.get_mut(&child) {
-                            c.parent = None;
-                        }
-                    }
-                    if node.flat {
-                        return;
+                for child in node.children {
+                    let Some(c) = self.nodes.get_mut(&child) else {
+                        continue;
+                    };
+                    c.parent = None;
+                    // A view takes along what is in it. A flat node has
+                    // none: what the batch keeps of its content leaves the
+                    // host.
+                    if node.flat && !c.deleting {
+                        self.remove_views(child, out);
                     }
                 }
-                out.push(MountItem::Delete { id });
+                if !node.flat {
+                    out.push(MountItem::Delete { id });
+                }
             }
             MountItem::Frame { id, frame } => {
                 let Some(node) = self.nodes.get_mut(&id) else {
@@ -358,10 +378,8 @@ impl Flattener {
         let Some(parent) = self.nodes.get_mut(&id).and_then(|n| n.parent.take()) else {
             return;
         };
-        if let Some(p) = self.nodes.get_mut(&parent)
-            && let Some(at) = p.children.iter().rposition(|c| *c == id)
-        {
-            p.children.remove(at);
+        if let Some(p) = self.nodes.get_mut(&parent) {
+            p.forget_child(id);
         }
     }
 
@@ -553,6 +571,7 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         | M::Remove { id }
         | M::Delete { id }
         | M::Frame { id, .. }
+        | M::FrameFrom { id, .. }
         | M::FrameContent { id, .. }
         | M::Overflow { id, .. }
         | M::ViewStyle { id, .. }

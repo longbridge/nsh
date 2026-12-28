@@ -8,7 +8,11 @@ use std::{
     cell::RefCell,
     panic::{self, AssertUnwindSafe},
     rc::Rc,
-    sync::{OnceLock, mpsc},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -64,6 +68,14 @@ pub(crate) fn run<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
                 let initialized = gtk::init().is_ok();
                 let _ = ready.send(initialized);
                 if initialized {
+                    // The test input methods in text_input stay registered
+                    // for the process. Even the lowest priority can put one
+                    // ahead of GTK's fallback. Keep GTK's choice before any
+                    // widgets exist. Changing it later resets their contexts.
+                    let im = gtk::IMMulticontext::new().context_id();
+                    gtk::Settings::default()
+                        .expect("GTK settings")
+                        .set_gtk_im_module(Some(&im));
                     for job in queue {
                         job();
                     }
@@ -143,6 +155,104 @@ pub(crate) fn show(surface: &Surface) -> gtk::Window {
     window
 }
 
+/// Runs the test `name` (an ignored one) again as a client of a headless
+/// sway of its own, and returns what it wrote to its error output, the
+/// requests it sent included (`WAYLAND_DEBUG`). `None` in that client, which
+/// then does its part.
+pub(crate) fn in_sway(name: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const LOG: &str = "NSH_TEST_SWAY_LOG";
+    if std::env::var_os(LOG).is_some() {
+        return None;
+    }
+    // A short path: a socket's holds 107 bytes.
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nsh-sway-{}-{run}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The sockets' folder too, which must be the user's alone.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (config, log) = (dir.join("config"), dir.join("log"));
+    let exe = std::env::current_exe().unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "exec '\"{}\" --exact {name} --ignored --nocapture 2> \"${LOG}\"; swaymsg exit'\n",
+            exe.display()
+        ),
+    )
+    .unwrap();
+    let sway = std::process::Command::new("timeout")
+        .args(["170", "sway", "-c"])
+        .arg(&config)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .envs([
+            ("WLR_BACKENDS", "headless"),
+            ("WLR_RENDERER", "pixman"),
+            ("WLR_LIBINPUT_NO_DEVICES", "1"),
+            ("GDK_BACKEND", "wayland"),
+            ("GSK_RENDERER", "cairo"),
+            ("WAYLAND_DEBUG", "client"),
+        ])
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env(LOG, &log)
+        .output()
+        .expect("sway runs");
+    let written = std::fs::read_to_string(&log);
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(written.unwrap_or_else(|_| panic!("the client did not run: {sway:?}")))
+}
+
+/// A theme in the user's `~/.config/gtk-4.0/gtk.css`, at the priority GTK
+/// loads that file with, until it is dropped.
+pub(crate) struct UserTheme(gtk::CssProvider);
+
+impl UserTheme {
+    pub(crate) fn new(css: &str) -> Self {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(css);
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().expect("a display"),
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER,
+        );
+        Self(provider)
+    }
+}
+
+impl Drop for UserTheme {
+    fn drop(&mut self) {
+        if let Some(display) = gtk::gdk::Display::default() {
+            gtk::style_context_remove_provider_for_display(&display, &self.0);
+        }
+    }
+}
+
+/// What `widget`, in a shown window, draws: its pixels in rows, red, green,
+/// blue and (premultiplied) alpha.
+pub(crate) fn pixels(widget: &impl IsA<gtk::Widget>) -> Vec<[u8; 4]> {
+    let (w, h) = (widget.width() as f32, widget.height() as f32);
+    let snapshot = gtk::Snapshot::new();
+    gtk::WidgetPaintable::new(Some(widget)).snapshot(&snapshot, f64::from(w), f64::from(h));
+    let Some(node) = snapshot.to_node() else {
+        return Vec::new();
+    };
+    let texture = widget
+        .native()
+        .and_then(|n| n.renderer())
+        .expect("a shown window has a renderer")
+        .render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w, h)));
+    let mut downloader = gtk::gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied);
+    let (bytes, stride) = downloader.download_bytes();
+    bytes
+        .chunks(stride)
+        .flat_map(|row| row[..w as usize * 4].as_chunks::<4>().0.to_vec())
+        .collect()
+}
+
 /// Runs the GTK thread's main loop until `done`, for five seconds at most:
 /// whether it is done.
 pub(crate) fn wait_until(mut done: impl FnMut() -> bool) -> bool {
@@ -157,4 +267,28 @@ pub(crate) fn wait_until(mut done: impl FnMut() -> bool) -> bool {
         }
     }
     true
+}
+
+/// Flushes the engine again until it reports idle: a flush that ends while
+/// something is still due (a timer coming due as it ran) answers false once
+/// and nothing more.
+pub(crate) fn flush(surface: &Surface) {
+    let (sent, received) = mpsc::channel();
+    let send = || {
+        let sent = sent.clone();
+        surface.control(|control| {
+            control.flush(move |idle| {
+                let _ = sent.send(idle);
+            });
+        });
+    };
+    send();
+    assert!(wait_until(|| match received.try_recv() {
+        Ok(true) => true,
+        Ok(false) => {
+            send();
+            false
+        }
+        Err(_) => false,
+    }));
 }

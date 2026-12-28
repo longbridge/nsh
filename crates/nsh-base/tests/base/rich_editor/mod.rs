@@ -5,6 +5,7 @@
 //! back, and lists' items show their markers.
 
 mod accessibility;
+mod bidi_caret;
 mod code_highlight;
 mod commands;
 mod composition;
@@ -17,11 +18,13 @@ mod images;
 mod keyboard;
 mod layout_hits;
 mod link_clicks;
+mod long_documents;
 mod marks_clipboard_history;
 mod node_view_presses;
 mod outer_scroll;
+mod position_scrolls;
 mod selection;
-mod sizing;
+pub(crate) mod sizing;
 mod structure;
 mod tables;
 mod tiptap;

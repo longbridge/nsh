@@ -85,6 +85,7 @@ fn start_root(
         },
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     (engine, rx)
 }
 
@@ -182,6 +183,7 @@ fn a_tsx_apps_token_classes_follow_the_host_theme() {
         data_dir: None,
     };
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::wait_until(|| !rx.is_empty());
     assert_eq!(backgrounds(&rx), vec![default_primary()]);
     engine
         .control()
@@ -283,6 +285,7 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
         |control| control.set_tokens(Some(overrides)),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let colors = |seen: BTreeMap<u32, Color>| seen.into_values().collect::<Vec<_>>();
     // The host's primary; the app's own background stays.
     assert_eq!(

@@ -249,6 +249,8 @@ view()
     .gradient_to_position(percentage(0.3))
 ```
 
+A radial gradient takes one length for a circle (`radial-gradient(40px, white, transparent)`) or two radii for an ellipse (`radial-gradient(66% 76% at 50% 40%, white, transparent)`). You can name the shape: `circle 40px` or `ellipse 60% 24px`. Radii must be nonnegative. Percentages refer to the view's width and height respectively, so an ellipse can grow with the view.
+
 Color stops are placed by percentages or lengths (`px`, `pt`, `rem`; plain numbers are points) along a linear or radial gradient, and by percentages or angles (`deg`, `turn`, `rad`, `grad`) around a conic one. A stop with two positions (`#8250df 0 12px`) is a band of one color, as are two stops at the same position. Lengths are measured along the gradient line at the view's current size, so a 12px band stays 12px wide as the view resizes.
 
 Colors mix between stops as in CSS: in the space a gradient names (`linear-gradient(in oklab, …)`; also `srgb`, `srgb-linear`, `xyz`, `oklch` with a hue method such as `longer hue`, and `hsl`), and otherwise in sRGB when every color is a hex, `rgb()`, `hsl()` or named color, and in Oklab when one is `oklch()`, `oklab()`, `lab()`, `lch()` or `color()`.
@@ -531,17 +533,22 @@ view()
 
 | Property | Value | Rust |
 |---|---|---|
-| `transitionProperty` | What animates: `"all"`, or names separated by commas: colors (`"colors"`, `"backgroundColor"`, `"borderColor"`, ...), `"opacity"`, `"transform"` (every transform property), `"boxShadow"`, `"borderRadius"` / `"borderWidth"`, `"filter"` (lone `blur()` radius), `"clip-path"`, `"mask-image"` | `.transition()`, `.transition_all()`, `.transition_colors()`, `.transition_opacity()`, `.transition_transform()`, `.transition_shadow()`, `.transition_filter()`, `.transition_clip_path()`, `.transition_mask()` |
+| `transitionProperty` | What animates: `"all"`, or names separated by commas: colors (`"colors"`, `"backgroundColor"`, `"borderColor"`, ...), `"opacity"`, `"transform"` (every transform property), `"boxShadow"`, `"borderRadius"` / `"borderWidth"`, `"filter"`, `"clip-path"`, `"mask-image"` | `.transition()`, `.transition_all()`, `.transition_colors()`, `.transition_opacity()`, `.transition_transform()`, `.transition_shadow()`, `.transition_filter()`, `.transition_clip_path()`, `.transition_mask()` |
 | `transitionDuration` | `300`, `"300ms"`, `"0.3s"` | `.duration(300.0)` |
 | `transitionDelay` | As the duration | `.delay(100.0)` |
 | `transitionTimingFunction` | `"linear"`, `"ease"`, `"ease-in"`, `"ease-out"`, `"ease-in-out"`, `"cubic-bezier(x1, y1, x2, y2)"`, `"spring(stiffness, damping)"`, `"spring(stiffness, damping, mass)"` | `.ease_linear()`, `.ease_in()`, `.ease_out()`, `.ease_in_out()`, `.ease_bezier(x1, y1, x2, y2)`, `.ease_spring(Spring { .. })` |
+
+On Windows and Linux, `filter` transitions animate matching functions in order. For example, halfway from
+`"none"` to `"brightness(0.5) blur(6px)"` with linear easing, the view has `"brightness(0.75) blur(3px)"`.
+If neither list is `"none"`, both must have the same functions in the same order or the change is immediate.
+The web uses CSS transitions.
 
 A `cubic-bezier()` whose `y` goes past 0..1 overshoots, as in CSS (`"cubic-bezier(0.3, 1.25, 0.6, 1)"`). `spring()` runs
 the transition on a spring's physics instead: its stiffness, its damping (the coefficient, not a ratio) and its mass
 (1 when left out), from rest. A spring times itself, lasting until it settles, so `transitionDuration` is not used;
 `"spring(620, 36)"` passes its target by about 4% and settles in about 380 ms. The class is `ease-spring-[620,36]`
-(`ease-spring-[620,36,1]` with the mass), and a popup's exit waits for its spring as for any transition. On macOS,
-Windows and Linux, a spring that interrupts another keeps its speed: a panel sent back halfway slows down and turns.
+(`ease-spring-[620,36,1]` with the mass), and a popup's exit waits for its spring as for any transition. A
+spring that interrupts another keeps its speed: a panel sent back halfway slows down and turns.
 
 ```tsx tabs
 <View class="transition-transform ease-spring-[620,36]" style={{ scale: open() ? 1 : 0.95 }} />

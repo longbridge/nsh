@@ -56,6 +56,7 @@ use nsh_engine::{
     Chunk, Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink,
     perf::PerfMonitor,
 };
+use nsh_platform_apple::core_text::DeviceScale;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
@@ -69,7 +70,7 @@ use crate::{animation::UiAnimation, mount::Mounter, text::CoreTextEngine, view::
 enum Message {
     /// A batch, when the engine handed it over (while a performance
     /// monitor measures), and the pictures of its texts the engine thread
-    /// painted ([`crate::text::prerender`]).
+    /// painted ([`crate::text::prerender_into`]).
     Batch(MountBatch, Option<Instant>, crate::text::Rasters),
     Error(String),
     Frame,
@@ -248,7 +249,7 @@ struct Sink {
     raster_state: Arc<Mutex<crate::text::RasterState>>,
     compaction: Compaction,
     /// Latest main-thread scroll offsets (`(x, y)` in points; `NaN` when
-    /// zoomed or unknown) shared with `Surface` so `prerender` can skip
+    /// zoomed or unknown) shared with `Surface` so `prerender_into` can skip
     /// off-screen overscan texts without waiting for `MountItem` echoes.
     raster_scrolls: Arc<Mutex<FxHashMap<NodeId, (f32, f32)>>>,
 }
@@ -264,18 +265,18 @@ impl MountSink for Sink {
         // The texts are painted here, off the main thread, which then only
         // shows them: Core Animation would draw each in its commit.
         let scale = f64::from_bits(self.raster_scale.load(Ordering::Relaxed));
-        let rasters = {
+        let sent = self.perf.load(Ordering::Relaxed);
+        {
             let mut state = self
                 .raster_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             state.sync_scrolls(&self.raster_scrolls);
-            let rasters = crate::text::prerender(&batch, scale, &mut state);
+            crate::text::prerender_into(batch, scale, &mut state, |batch, rasters| {
+                self.send(Message::Batch(batch, sent.then(Instant::now), rasters));
+            });
             self.compaction.batch(&state);
-            rasters
-        };
-        let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
-        self.send(Message::Batch(batch, sent, rasters));
+        }
     }
 
     fn report_error(&self, message: &str) {
@@ -381,9 +382,15 @@ pub(crate) struct Surface {
     outbox: RefCell<Option<Outbox>>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
-    /// The app's appearance (`nsh.json`, `setColorScheme`): the color
-    /// scheme is the system's resolved with it ([`crate::system`]).
+    /// The app's appearance (`nsh.json`, `setColorScheme`): what is drawn
+    /// follows it over the environment's color scheme, which stays the
+    /// system's ([`crate::system::dark`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// Whether the running app set `appearance` itself. Until then it is the
+    /// launch value (`AppOptions::appearance`, or what an app before it
+    /// left), which the engine does not know: it hears that one as the
+    /// system's.
+    pub(crate) appearance_set: Cell<bool>,
     /// The embedding app's light or dark mode
     /// ([`crate::AppView::set_appearance`]), which stands in for the
     /// system's (`None`: the system's).
@@ -465,8 +472,12 @@ pub(crate) struct Surface {
     perf_on: Arc<AtomicBool>,
     /// The backing scale of its window (`f64` bits; its environment's
     /// pixel ratio until it has one), for the sink, on the engine thread,
-    /// which paints the texts of a batch at it ([`crate::text::prerender`]).
+    /// which paints the texts of a batch at it ([`crate::text::prerender_into`]).
     raster_scale: Arc<AtomicU64>,
+    /// The environment's pixel ratio, for the text engine, which puts
+    /// baselines on its device pixels. Set before the core hears of a new
+    /// one: the core then prepares every text again.
+    text_scale: DeviceScale,
     /// Live scroll offsets shared with [`Sink`] for off-screen text culling.
     raster_scrolls: Arc<Mutex<FxHashMap<NodeId, (f32, f32)>>>,
     /// Shows or hides the view's performance monitor
@@ -522,6 +533,9 @@ pub(crate) struct Surface {
     /// The surface fills the standalone runner's window ([`crate::run_app`]),
     /// not a view of a host app.
     pub(crate) standalone: Cell<bool>,
+    /// The app's windows keep the size they are opened at, whether or not
+    /// they fit on their display ([`crate::AppOptions::keep_size`]).
+    pub(crate) keep_size: Cell<bool>,
     /// The overlays shown beyond their windows, in panels of their own
     /// ([`crate::popup`]).
     pub(crate) popups: crate::popup::Popups,
@@ -539,6 +553,8 @@ pub(crate) struct Surface {
     pub(crate) media_session: crate::media_session::Session,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
+    /// How its images download: `None`, as the process's own app's.
+    pub(crate) image_transport: RefCell<Option<Arc<dyn nsh_core::image::loader::Transport>>>,
     /// The roots the app's `<Image>` files are read under
     /// ([`nsh_engine::Engine::media_files`]).
     pub(crate) media_files: RefCell<Arc<nsh_core::access::MediaFiles>>,
@@ -615,6 +631,7 @@ impl Surface {
             outbox: RefCell::new(None),
             environment: Cell::new(environment),
             appearance: Cell::default(),
+            appearance_set: Cell::new(false),
             host_dark: Cell::new(None),
             chunks: RefCell::new(None),
             host_environment: Cell::default(),
@@ -642,6 +659,7 @@ impl Surface {
             perf: RefCell::new(None),
             perf_on: Arc::new(AtomicBool::new(false)),
             raster_scale: Arc::new(AtomicU64::new(f64::from(environment.pixel_ratio).to_bits())),
+            text_scale: DeviceScale::default(),
             raster_scrolls: Arc::new(Mutex::new(FxHashMap::default())),
             perf_toggle: RefCell::new(None),
             perf_mode: RefCell::new(None),
@@ -662,6 +680,7 @@ impl Surface {
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
+            keep_size: Cell::new(false),
             popups: Default::default(),
             transparent: Cell::new(false),
             on_error: RefCell::new(None),
@@ -670,6 +689,7 @@ impl Surface {
             audio: Default::default(),
             media_session: Default::default(),
             image_cache: RefCell::new(None),
+            image_transport: RefCell::new(None),
             media_files: RefCell::default(),
             native: Default::default(),
             keymap: Default::default(),
@@ -733,10 +753,19 @@ impl Surface {
 
     /// Starts `config`'s app, replacing what ran.
     pub(crate) fn start(self: &Rc<Self>, mut config: EngineConfig) {
+        *self.image_transport.borrow_mut() =
+            (config.network.as_ref()).and_then(|network| network.image_transport());
         self.stop();
-        let env = self.environment.get();
+        let mut env = self.environment.get();
+        // The app that ran may have left an appearance it forced, which is a
+        // launch value to the one that starts.
+        if self.appearance_set.replace(false) {
+            env.color_scheme = self.appearance.get().resolve(env.color_scheme);
+            self.environment.set(env);
+        }
         config.viewport = Size::new(env.window.width, env.window.height);
         config.environment = env;
+        self.text_scale.set(f64::from(env.pixel_ratio));
         // A test session's app: the test's storage, network and trace.
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
@@ -801,7 +830,8 @@ impl Surface {
                 crate::app::engine_thread_lost();
             });
         }
-        match Engine::start_with(config, CoreTextEngine::default, sink, setup) {
+        let scale = self.text_scale.clone();
+        match Engine::start_with(config, || CoreTextEngine::on_screen(scale), sink, setup) {
             Ok(engine) => {
                 // The app's downloaded images go through its disk cache.
                 crate::image::set_disk_cache(self, engine.image_cache());
@@ -913,6 +943,7 @@ impl Surface {
         // The embedding app's settings over the system's.
         self.host_environment.get().apply(&mut environment);
         self.set_raster_scale(f64::from(environment.pixel_ratio));
+        self.text_scale.set(f64::from(environment.pixel_ratio));
         if self.environment.replace(environment) != environment {
             self.control(|c| c.set_environment(environment));
             crate::system::environment_applied(self);
@@ -950,6 +981,7 @@ impl Surface {
         }
         if env.pixel_ratio != scale {
             self.set_raster_scale(f64::from(scale));
+            self.text_scale.set(f64::from(scale));
         }
         env.window = size;
         env.pixel_ratio = scale;
@@ -2872,6 +2904,44 @@ mod tests {
         surface.apply(&delete(10..=10));
         assert!(!surface.defers_batches());
         idle_frames(&surface);
+    }
+
+    #[test]
+    fn views_deleted_faster_than_frames_free_them_do_not_pile_up() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        // A chart built again every second in a window that does not show,
+        // with a frame a second: the system slows a hidden app down (#8563).
+        const COLUMNS: u32 = 200;
+        const EACH: u32 = COLUMNS * 3;
+        let start = surface.now();
+        let mut most = 0;
+        for second in 1..=40 {
+            let first = second * 1000;
+            for column in 0..COLUMNS {
+                let id = first + column * 3;
+                idle_view(&surface, id, nsh_core::ROOT_ID);
+                // The column still holds its bars when their turn comes.
+                idle_view(&surface, id + 1, id);
+                idle_view(&surface, id + 2, id);
+            }
+            surface.apply(&MountBatch {
+                items: (first..first + EACH)
+                    .map(|id| MountItem::Delete { id })
+                    .collect(),
+            });
+            surface.frame(start + f64::from(second), 1.0, false);
+            most = most.max(surface.mounter.borrow().waiting_to_be_freed());
+        }
+        // What eight seconds delete, until freeing is found to be behind.
+        assert!(
+            most <= 10 * EACH as usize,
+            "{most} deleted views waited to be freed, {EACH} deleted a second"
+        );
+        for frame in 1..=600 {
+            surface.frame(start + 40.0 + f64::from(frame) / 60.0, 1.0 / 60.0, true);
+        }
+        assert_eq!(surface.mounter.borrow().waiting_to_be_freed(), 0);
     }
 
     #[test]

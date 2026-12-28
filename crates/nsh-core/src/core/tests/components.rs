@@ -8002,7 +8002,9 @@ fn Notifier() -> impl IntoElement {
     let add = move |line: String| shown.set(format!("{} {line}", untracked(|| shown.get())));
     spawn(async move {
         loop {
-            add(format!("pressed {}", next_notification_press().await));
+            let press = next_notification_press().await;
+            let action = press.action.map_or_else(String::new, |a| format!("/{a}"));
+            add(format!("pressed {}{action}", press.id));
         }
     });
     view()
@@ -8122,12 +8124,15 @@ fn notifications_go_through_the_platform() {
     );
     notification_event(
         &mut c,
-        vec![(Field::PRESSED, PayloadValue::Str("b".into()))],
+        vec![
+            (Field::PRESSED, PayloadValue::Str("b".into())),
+            (Field::ACTION, PayloadValue::Str("reply".into())),
+        ],
     );
     let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains("pressed b")));
     assert_eq!(
         shown.last().unwrap(),
-        "said granted shown true pressed a pressed b"
+        "said granted shown true pressed a pressed b/reply"
     );
 }
 
@@ -8425,6 +8430,31 @@ fn ShaderCheck() -> impl IntoElement {
     view()
         .child(text(move || format!("shaders {}", shaders_available())))
         .child(when(shaders_available, || text("shader")).otherwise(|| text("canvas")))
+}
+
+#[test]
+fn a_rust_gpu_view_receives_the_missing_renderer_error() {
+    #[component]
+    fn MissingRenderer() -> impl IntoElement {
+        let message = signal(String::new());
+        view()
+            .child(
+                gpu_view()
+                    .renderer_named("test/missing")
+                    .on_error(move |event: &GpuViewErrorEvent| message.set(event.message.clone())),
+            )
+            .child(text(move || message.get()))
+    }
+
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<MissingRenderer>(|| ()));
+    c.commit().unwrap();
+    let events = js_events(&mut c);
+    let [(id, EventKind::Error, payload)] = &events[..] else {
+        panic!("expected a missing renderer: {events:?}");
+    };
+    assert!(c.component_event(*id, EventKind::Error, payload));
+    assert!(texts(&c.commit().unwrap())[0].contains("test/missing"));
 }
 
 #[component]

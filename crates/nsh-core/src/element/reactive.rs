@@ -511,6 +511,14 @@ fn disposed_handle(running_disposed: bool, what: &str) -> ! {
 pub(crate) struct Node(Handle);
 
 impl Node {
+    /// Settles this memo before queued computations under the current owner
+    /// run. Used by a list cell before it builds its row's bindings.
+    pub(crate) fn before_children(self) {
+        if self.is_live() {
+            graph().prerequisite(self.0.id);
+        }
+    }
+
     /// Whether its owner is still live (it was not disposed).
     pub(crate) fn is_live(self) -> bool {
         self.0.live()
@@ -1521,6 +1529,37 @@ pub(crate) fn provide_context_from(caller: Owner) {
     }
 }
 
+/// Provides on the current owner all that `from` sees and it does not, also
+/// what it sees another value of.
+fn provide_context_as(from: Owner) {
+    if !from.is_live() {
+        return;
+    }
+    let frames = {
+        let graph = graph();
+        let mut frame = graph.context_of(from.graph_id());
+        let mut frames: Vec<(TypeId, Rc<dyn Any>)> = Vec::new();
+        while let Some(f) = frame {
+            let mut here = graph.context();
+            while let Some(h) = here.as_ref().filter(|h| !Rc::ptr_eq(h, &f)) {
+                here = h.parent.clone();
+            }
+            if here.is_some() {
+                break;
+            }
+            if !frames.iter().any(|(ty, _)| *ty == f.data.0) {
+                frames.push(f.data.clone());
+            }
+            frame = f.parent.clone();
+        }
+        frames
+    };
+    for data in frames.into_iter().rev() {
+        let replaced = graph().provide(data);
+        drop(replaced);
+    }
+}
+
 /// Provides on the current owner, again, what `memo`'s run provided itself:
 /// the context frames it sees above those of `root`, the root it was made
 /// in. The elements a memo made are expanded under the owner that places
@@ -1611,6 +1650,15 @@ impl Owner {
     /// Whether it is still live (not disposed).
     pub fn is_live(&self) -> bool {
         self.0.is_some_and(|h| h.live() && !graph().disposed(h.id))
+    }
+
+    /// Provides on the current owner what this one sees: content of this
+    /// owner's code that a view places elsewhere (a menu's sheet, a list's
+    /// row outside of the list) reads the same there. Internal: for
+    /// `nsh-base`; not part of the public API.
+    #[doc(hidden)]
+    pub fn __provide_context_here(&self) {
+        provide_context_as(*self);
     }
 
     /// Runs `f` under this owner, untracked (what it makes is this owner's;

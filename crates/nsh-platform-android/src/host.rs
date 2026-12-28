@@ -27,9 +27,9 @@ use nsh_core::{
     platform::{Network, NetworkKind},
 };
 use nsh_engine::{
-    App, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine, EngineConfig, EngineControl,
-    Environment, HourCycle, Idiom, Languages, Lifecycle, Locale, LocaleSettings, MountSink, Policy,
-    Root, TimeZone,
+    App, AppError, AppErrorKind, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine,
+    EngineConfig, EngineControl, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
+    LocaleSettings, MountSink, Root, TimeZone,
 };
 
 use crate::{
@@ -220,26 +220,9 @@ impl Host {
         Ok(())
     }
 
-    /// Runs `app`, replacing the running app.
-    pub(crate) fn load(self: &Arc<Self>, app: impl Into<App>) {
-        let mut app = app.into();
-        let access = match &mut app {
-            App::Js(bundle) => {
-                if let Some(granted) = self.granted.lock().expect("granted").clone() {
-                    bundle.policy.granted = Some(granted);
-                }
-                bundle.policy.access()
-            }
-            // Native code reaches what the platform allows.
-            App::Rust(_) => Policy::default().access(),
-        };
-        *self.access.lock().expect("access") = Arc::new(access);
-        let viewport = *self.viewport.lock().expect("viewport");
-        if viewport.width <= px(0.0) || viewport.height <= px(0.0) {
-            *self.pending.lock().expect("pending") = Some(app);
-            return;
-        }
-        // Stop the old engine first: its batches must not reach the new app.
+    /// Stops the running app, if one runs, and returns the generation of
+    /// the next one's web views.
+    pub(crate) fn stop(&self) -> u64 {
         *self.answers.lock().expect("answers") = None;
         let (old, web_generation) = {
             let mut engine = self.engine.lock().expect("engine");
@@ -252,6 +235,25 @@ impl Host {
             // are told here (`NshComponent.destroy`).
             self.app_stopped();
         }
+        web_generation
+    }
+
+    /// Runs `app`, replacing the running app.
+    pub(crate) fn load(self: &Arc<Self>, app: impl Into<App>) {
+        let mut app = app.into();
+        if let App::Js(bundle) = &mut app
+            && let Some(granted) = self.granted.lock().expect("granted").clone()
+        {
+            bundle.policy.granted = Some(granted);
+        }
+        *self.access.lock().expect("access") = Arc::new(app.access());
+        let viewport = *self.viewport.lock().expect("viewport");
+        if viewport.width <= px(0.0) || viewport.height <= px(0.0) {
+            *self.pending.lock().expect("pending") = Some(app);
+            return;
+        }
+        // Stop the old engine first: its batches must not reach the new app.
+        let web_generation = self.stop();
         *self.animation_queue.lock().expect("queue") = VecDeque::new();
         self.keymap
             .lock()
@@ -359,7 +361,20 @@ impl Host {
                 *self.answers.lock().expect("answers") = Some(engine.control());
                 *self.engine.lock().expect("engine") = Some(engine);
             }
-            Err(err) => log::error!("failed to start the engine: {err}"),
+            Err(err) => {
+                let message = format!("failed to start the engine: {err}");
+                log::error!("{message}");
+                with_env(|env| {
+                    let message = env.new_string(&message)?;
+                    env.call_method(
+                        self.view.as_obj(),
+                        "engineFailed",
+                        "(Ljava/lang/String;)V",
+                        &[JValue::Object(&message)],
+                    )
+                    .map(drop)
+                });
+            }
         }
     }
 
@@ -374,6 +389,22 @@ impl Host {
             }
             None => false,
         }
+    }
+
+    /// Has the view launch the app in `dir` of the APK's assets again
+    /// (`NshView.relaunch`, UI thread).
+    #[cfg(feature = "js")]
+    fn relaunch(&self, dir: &str) {
+        with_env(|env| {
+            let dir = env.new_string(dir)?;
+            env.call_method(
+                self.view.as_obj(),
+                "relaunch",
+                "(Ljava/lang/String;)V",
+                &[(&dir).into()],
+            )
+            .map(drop)
+        });
     }
 
     /// Tells Java the running app stopped for another one.
@@ -392,16 +423,24 @@ impl Host {
         });
     }
 
-    pub(crate) fn report_error(&self, message: &str) {
+    fn report(&self, error: &AppError) {
         with_env(|env| {
-            let message = env.new_string(message)?;
+            let message = env.new_string(&error.message)?;
+            let stack = match &error.stack {
+                Some(stack) => JObject::from(env.new_string(stack)?),
+                None => JObject::null(),
+            };
             // SAFETY: matches the signature checked in `java::init`.
             unsafe {
                 env.call_method_unchecked(
                     self.view.as_obj(),
                     java().view_report_error,
                     ReturnType::Primitive(Primitive::Void),
-                    &[JValue::Object(&message).as_jni()],
+                    &[
+                        JValue::Int(app_error_kind(error)).as_jni(),
+                        JValue::Object(&message).as_jni(),
+                        JValue::Object(&stack).as_jni(),
+                    ],
                 )
             }
             .map(|_| ())
@@ -468,6 +507,22 @@ struct InlineSources {
     pixels: rustc_hash::FxHashSet<Arc<str>>,
 }
 
+/// The images `item` shows.
+fn image_sources(item: &MountItem) -> impl Iterator<Item = &nsh_core::ImageSource> {
+    use nsh_core::{Command, notifications::NotificationCommand};
+    let (first, second) = match item {
+        MountItem::Image {
+            source, options, ..
+        } => (source.as_ref(), options.placeholder.as_ref()),
+        MountItem::Command {
+            command: Command::Notification(NotificationCommand::Show { notification, .. }),
+            ..
+        } => (notification.icon.as_ref(), None),
+        _ => (None, None),
+    };
+    first.into_iter().chain(second)
+}
+
 /// Makes the bytes of the in-memory images `batch` shows (`data:` URIs,
 /// blobs, pixel buffers) reachable by their URI for `Images.java`, and
 /// forgets those no view's source holds any more: returns the pixel buffers
@@ -475,13 +530,7 @@ struct InlineSources {
 fn register_inline_images(host: &Host, batch: &MountBatch) -> Vec<Arc<str>> {
     let mut inline = None;
     for item in &batch.items {
-        let MountItem::Image {
-            source, options, ..
-        } = item
-        else {
-            continue;
-        };
-        for source in source.iter().chain(&options.placeholder) {
+        for source in image_sources(item) {
             let Some(data) = &source.data else { continue };
             let inline =
                 inline.get_or_insert_with(|| host.inline_images.lock().expect("inline images"));
@@ -633,16 +682,38 @@ impl MountSink for Sink {
         }
     }
 
-    fn report_error(&self, message: &str) {
+    fn report(&self, error: &AppError) {
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.0.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
-            model.error(message);
+            model.error(error.to_string());
         }
         #[cfg(feature = "dev")]
         if let Some(dev) = self.0.dev.lock().ok().as_ref().and_then(|d| d.as_ref()) {
-            dev.show_error(&self.0, "Uncaught error", message);
+            dev.show_error(&self.0, "Uncaught error", &error.to_string());
         }
-        self.0.report_error(message);
+        self.0.report(error);
+    }
+}
+
+/// `NshAppError.java`'s `LOAD`, `UNCAUGHT`, `STOPPED`, `HOT_UPDATE` and
+/// `ASSET`.
+const APP_ERROR_LOAD: jint = 0;
+const APP_ERROR_UNCAUGHT: jint = 1;
+const APP_ERROR_STOPPED: jint = 2;
+const APP_ERROR_HOT_UPDATE: jint = 3;
+const APP_ERROR_ASSET: jint = 4;
+
+/// The `APP_ERROR_*` of `error`. A kind the engine has and Java does not is
+/// the one that says the same of whether the app goes on.
+fn app_error_kind(error: &AppError) -> jint {
+    match error.kind {
+        AppErrorKind::Load => APP_ERROR_LOAD,
+        AppErrorKind::Uncaught => APP_ERROR_UNCAUGHT,
+        AppErrorKind::Stopped => APP_ERROR_STOPPED,
+        AppErrorKind::HotUpdate => APP_ERROR_HOT_UPDATE,
+        AppErrorKind::Asset => APP_ERROR_ASSET,
+        _ if error.is_fatal() => APP_ERROR_STOPPED,
+        _ => APP_ERROR_UNCAUGHT,
     }
 }
 
@@ -687,8 +758,8 @@ pub(crate) unsafe fn host<'a>(handle: jlong) -> &'a Arc<Host> {
 
 /// Gives the WebSocket client's TLS verifier (rustls-platform-verifier,
 /// `CertificateVerifier.java`) the app's Context, once per process, so
-/// `wss://` trusts the system's roots (and those a user or administrator
-/// installed) rather than a compiled-in set (#914).
+/// `wss://` trusts the roots the app's network security config names (the
+/// system's by default) rather than a compiled-in set (#914).
 #[cfg(feature = "websocket")]
 fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
     static DONE: std::sync::Once = std::sync::Once::new();
@@ -697,7 +768,7 @@ fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             Ok(context) => context,
             Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: no Context for the TLS verifier: {err}");
+                crate::logger::early_error!("nsh: no Context for the TLS verifier: {err}");
                 return;
             }
         };
@@ -717,9 +788,11 @@ fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             jni_verifier::Outcome::Ok(()) => {}
             jni_verifier::Outcome::Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: TLS verifier setup failed: {err}");
+                crate::logger::early_error!("nsh: TLS verifier setup failed: {err}");
             }
-            jni_verifier::Outcome::Panic(_) => log::error!("nsh: TLS verifier setup panicked"),
+            jni_verifier::Outcome::Panic(_) => {
+                crate::logger::early_error!("nsh: TLS verifier setup panicked")
+            }
         }
     });
 }
@@ -744,6 +817,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
     crate::context::init(&mut env, &view);
     #[cfg(feature = "websocket")]
     init_tls_verifier(&mut env, &view);
+    crate::init_logger();
     let Ok(view) = env.new_global_ref(view) else {
         return 0;
     };
@@ -1459,6 +1533,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     app: JString<'_>,
     updater: JString<'_>,
     extensions: JString<'_>,
+    dir: JString<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1470,7 +1545,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
         // assets (`NshView.loadAssetBundle`).
         unsafe { Bundle::bytecode(code) }
     } else {
-        Bundle::source(String::from_utf8_lossy(&code).into_owned())
+        // A file from outside the APK (`NshView.loadBundleFile`): it has no
+        // updater configuration, whatever its assets hold.
+        let mut bundle = Bundle::source(String::from_utf8_lossy(&code).into_owned());
+        bundle.updater_config = Some(Default::default());
+        bundle
     };
     if !source_map.is_null()
         && let Ok(map) = env.get_string(&source_map)
@@ -1497,13 +1576,26 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     // it downloaded instead, and its extensions beside either.
     #[cfg(feature = "js")]
     if bytecode != 0 && !updater.is_null() {
+        // The updates are the running app's until its engine stops: its
+        // trial ends with it, and its package's files may go.
+        host.stop();
         if let Some(run) = crate::package::downloaded(&mut env, host, &mut bundle, &updater) {
             bundle = run;
         }
         crate::package::extensions(&mut env, host, &mut bundle, &extensions);
+        // `restartToPackage`: the view reads the APK's bundle again and
+        // comes back here. The engine has this, and the host the engine.
+        if let Ok(dir) = env.get_string(&dir).map(String::from) {
+            let view = Arc::downgrade(host);
+            bundle = bundle.with_relaunch(move || {
+                if let Some(host) = view.upgrade() {
+                    host.relaunch(&dir);
+                }
+            });
+        }
     }
     #[cfg(not(feature = "js"))]
-    let _ = (updater, extensions);
+    let _ = (updater, extensions, dir);
     host.load(bundle);
 }
 
@@ -1587,7 +1679,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// density, screen reader (1), API level, idiom (0 phone, 1 pad, 3 TV),
 /// app state (0 resumed, 1 paused, 2 stopped), 24-hour time (1), the
 /// default network's kind (`NetworkState.java`: 0 unknown, 1 none, 2 Wi-Fi,
-/// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1).
+/// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1), UI
+/// scale, the size text of each of `NshView.CURVE_SIZES` is drawn at (0: the
+/// font scale times its size).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
 /// locale's, with Android 14's regional preferences as its extension;
 /// `short_date`: `DateFormat.getDateFormat`'s pattern, or empty; `accent`: the dynamic colors' primary in light and in dark (ARGB), null
@@ -1608,7 +1702,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 19];
+    let mut v = [0f32; 19 + 9];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1622,6 +1716,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     environment.keyboard_height = Points(v[4]);
     environment.keyboard_duration = v[5];
     environment.font_scale = v[6];
+    environment.font_curve = (v[19] > 0.0).then(|| std::array::from_fn(|i| Points(v[19 + i])));
     environment.rtl = v[7] != 0.0;
     environment.reduce_motion = v[8] != 0.0;
     environment.pixel_ratio = v[9];
@@ -1719,6 +1814,20 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
         if remount {
             control.remount();
         }
+    }
+}
+
+/// The typefaces `TextLayouts` gives changed (the system's bold text): texts
+/// and inputs are measured and sent again.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_fontsChanged(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    if let Some(control) = unsafe { host(handle) }.control() {
+        control.fonts_changed();
     }
 }
 
@@ -2034,7 +2143,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_press(
             cmd: modifiers & 8 != 0,
             alt_graph: false,
         },
-        clicks: clicks.max(1) as u32,
+        clicks: clicks.max(0) as u32,
     };
     if let Some(control) = host.control() {
         control.dispatch_event(id as NodeId, kind, EventPayload::Press(event));
@@ -2301,6 +2410,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_fileDrop(
         EventPayload::FileDropAt {
             uris: list,
             page_position: point(px(x), px(y)),
+            modifiers: Default::default(),
         }
     } else {
         EventPayload::FileDrop(list)
@@ -3088,12 +3198,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     if !gpu_events.is_empty()
         && let Some(control) = host.control()
     {
-        for (id, name, data) in gpu_events {
-            control.dispatch_event(
-                id,
-                EventKind::NativeEvent,
-                EventPayload::Native { name, data },
-            );
+        for (id, kind, payload) in gpu_events {
+            control.dispatch_event(id, kind, payload);
         }
     }
     if !refusals.is_empty()
@@ -4099,6 +4205,27 @@ fn with_app_json(bundle: Bundle, json: &str) -> Bundle {
         );
     }
     bundle.with_links(links)
+}
+
+#[cfg(test)]
+mod app_error_tests {
+    use super::*;
+
+    /// Every kind crosses as the value `NshAppError.java` gives it.
+    #[test]
+    fn app_error_kinds_cross_as_java_reads_them() {
+        let java = include_str!("../java/com/longbridge/nsh/NshAppError.java");
+        let value = |kind| app_error_kind(&AppError::new(kind, "x"));
+        let line = format!(
+            "static final int LOAD = {}, UNCAUGHT = {}, STOPPED = {}, HOT_UPDATE = {}, ASSET = {};",
+            value(AppErrorKind::Load),
+            value(AppErrorKind::Uncaught),
+            value(AppErrorKind::Stopped),
+            value(AppErrorKind::HotUpdate),
+            value(AppErrorKind::Asset),
+        );
+        assert!(java.contains(&line), "NshAppError.java has no `{line}`");
+    }
 }
 
 #[cfg(test)]

@@ -38,7 +38,7 @@ test('files dragged in reach the nearest file drop receiver with their bytes', {
         player.root = root; player.app = 1;
         player.windowLayer = () => root; player.layerScale = () => [1, 1];
         const sent = [];
-        player.event = (id, kind) => sent.push({ id, kind });
+        player.event = (id, kind, payload) => sent.push({ id, kind, payload });
         player.call = (f) => f();
         player.withStrings = (values, f) => f(...values.flatMap((v) => [v, v.length]));
         player.withFiles = (files, f) => f([...files], files.length);
@@ -50,8 +50,8 @@ test('files dragged in reach the nearest file drop receiver with their bytes', {
           t.items.add(new File([new Uint8Array([0xe4, 0xbd, 0xa0])], 'b.bin'));
           return t;
         };
-        const fire = (el, type, dataTransfer) => {
-          const e = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer, clientX: 40, clientY: 50 });
+        const fire = (el, type, dataTransfer, init) => {
+          const e = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer, clientX: 40, clientY: 50, ...init });
           el.dispatchEvent(e);
           return e.defaultPrevented;
         };
@@ -129,13 +129,27 @@ test('files dragged in reach the nearest file drop receiver with their bytes', {
             && sent[0].info.files.map((f) => f.name).join() === 'cat.png' && !sent[0].info.links?.length,
           'files+links drop delivers files only and no links',
         );
+
+        sent.length = 0;
+        target._events.add('onFileDragOver');
+        fire(target, 'dragenter', files(), { buttons: 1 });
+        for (let i = 0; i < 3; i++) fire(target, 'dragover', files(), { buttons: 1 });
+        for (let i = 0; i < 3; i++) fire(target, 'dragover', files(), { buttons: 1, ctrlKey: true });
+        fire(child, 'dragover', files(), { buttons: 1, ctrlKey: true, clientX: 45 });
+        fire(child, 'drop', files(), { ctrlKey: true, clientX: 45 });
+        for (let i = 0; i < 500 && sent.length < 5; i++) await new Promise((r) => setTimeout(r, 20));
+        const at = (s) => s.kind === 'onFileDragOver'
+          ? [s.id, s.payload.position.x, s.payload.position.y, s.payload.pagePosition.x, s.payload.modifiers.control, s.payload.pressedButton].join()
+          : s.kind + ' ' + s.info.modifiers?.control;
+        check(sent.map(at).join('|') === 'enter undefined|2,30,40,40,false,left|2,30,40,40,true,left|2,35,40,45,true,left|drop true',
+          'moves and key changes are told once each, and the drop has its keys');
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
     </script>`);
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=20000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

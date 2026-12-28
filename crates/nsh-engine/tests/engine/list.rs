@@ -1,15 +1,16 @@
 //! The runtime's `List` with the engine: rows render, scrolling rebinds
 //! recycled cells and `onLoadMore` reaches JS.
 
-use std::{sync::mpsc, time::Duration};
+use std::time::Duration;
 
+use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, ViewKind, geometry::px};
 use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
 
 /// Sends batches to the test, and answers a request for a display frame
 /// at once, as a display would at its next refresh.
 struct Sink(
-    mpsc::Sender<MountBatch>,
+    Sender<MountBatch>,
     std::sync::Arc<std::sync::OnceLock<nsh_engine::EngineControl>>,
 );
 
@@ -144,14 +145,15 @@ fn config(app: &str) -> (EngineConfig, std::path::PathBuf) {
 
 /// Bundles `app` and starts it on a 320 x 500 viewport: the engine, its
 /// batches and the app's directory (the caller removes it).
-fn start(app: &str) -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
+fn start(app: &str) -> (Engine, Receiver<MountBatch>, std::path::PathBuf) {
     let (config, dir) = config(app);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let control = std::sync::Arc::new(std::sync::OnceLock::new());
     let engine = Engine::start(config, || ApproxTextEngine, Sink(tx, control.clone())).unwrap();
     let _ = control.set(engine.control());
     // A frame asked for before the control was there.
     engine.control().frame();
+    crate::wait_until(|| !rx.is_empty());
     (engine, rx, dir)
 }
 
@@ -372,7 +374,7 @@ struct Seen {
     frame: std::sync::atomic::AtomicBool,
 }
 
-struct PacedSink(mpsc::Sender<MountBatch>, std::sync::Arc<Seen>);
+struct PacedSink(Sender<MountBatch>, std::sync::Arc<Seen>);
 
 impl MountSink for PacedSink {
     fn submit(&self, batch: MountBatch) {
@@ -395,7 +397,7 @@ impl MountSink for PacedSink {
 /// frame the engine asked for. Keeps what each text view shows.
 struct Paced {
     engine: nsh_engine::LocalEngine<ApproxTextEngine>,
-    rx: mpsc::Receiver<MountBatch>,
+    rx: Receiver<MountBatch>,
     seen: std::sync::Arc<Seen>,
     texts: std::collections::HashMap<nsh_core::NodeId, String>,
     /// Text views made so far.
@@ -422,7 +424,7 @@ impl Paced {
     }
 
     fn start_with(config: EngineConfig, dir: std::path::PathBuf) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let seen = std::sync::Arc::new(Seen::default());
         let engine =
             nsh_engine::LocalEngine::start(config, ApproxTextEngine, PacedSink(tx, seen.clone()))
@@ -1058,6 +1060,74 @@ mount(App);
     }
     assert!(checked >= 10, "rows checked: {checked}");
     assert!(after.values().any(|l| l == "new"));
+    assert_eq!(paced.errors(), Vec::<String>::new());
+}
+
+/// A row that comes in under a layout animation takes a spare cell, which is
+/// at its place at once: what the cell showed before goes at once too,
+/// instead of fading out there. What a row that stays lets go fades out.
+#[test]
+fn what_a_recycled_cell_showed_does_not_fade_at_its_new_place() {
+    let app = r#"
+import { LayoutAnimation, List, mount, signal, Text, View } from "nsh";
+const rows = signal(Array.from({ length: 100 }, (_, i) => ({ label: `row ${i}`, note: i < 30 })));
+const badge = signal(true);
+function App() {
+  const change = () => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    rows.update((r) => [...r.slice(0, 57), { label: "new", note: false }, ...r.slice(57)]);
+    badge.set(false);
+  };
+  return (
+    <View style={{ flex: 1 }}>
+      <View onPress={change} style={{ height: 0 }} />
+      <List each={rows()} estimatedItemSize={50} style={{ flex: 1 }}>
+        {(row) => (
+          <View style={{ height: row().note ? 20 : 100 }}>
+            {row().note ? <Text>{`note ${row().label}`}</Text> : <Text>{row().label}</Text>}
+            {badge() && row().label === "row 56" ? <Text>badge</Text> : null}
+          </View>
+        )}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let mut paced = Paced::start(app);
+    paced.settle(|_, _| {});
+    // Past the short rows: fewer cells show, the rest are spare.
+    paced.scroll_to(3000.0);
+    paced.settle(|_, _| {});
+    paced.items.clear();
+    let shown = paced.texts.clone();
+    paced.engine.control().dispatch_event(
+        paced.pressable.expect("the pressable view"),
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    paced.turn();
+    let (mut fades, mut badge, mut others) = (false, None, Vec::new());
+    for item in &paced.items {
+        match item {
+            MountItem::LayoutAnimation(animation) => fades = animation.delete.is_some(),
+            MountItem::Remove { id } => match shown.get(id).map(String::as_str) {
+                Some("badge") => badge = Some(fades),
+                Some(text) => others.push((text, fades)),
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    assert!(paced.texts.values().any(|t| t == "new"));
+    assert_eq!(badge, Some(true), "the badge of a row that stays fades out");
+    assert!(
+        !others.is_empty(),
+        "the new row took no cell of another row"
+    );
+    for (text, faded) in others {
+        assert!(!faded, "`{text}` fades out where the new row shows");
+    }
     assert_eq!(paced.errors(), Vec::<String>::new());
 }
 

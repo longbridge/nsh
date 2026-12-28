@@ -14,7 +14,9 @@
 //!   until it was ended): it is deleted and the app goes back.
 //!   A download during the trial writes `next.nshpkg` without touching it;
 //! - `current.nshpkg`: the package that last proved healthy;
-//! - `trust/`: the trust store's state (accepted builds, revocations);
+//! - `trust/`: the trust store's state (accepted builds, revocations). A
+//!   build is accepted once its package is `current.nshpkg`; a launch that
+//!   finds the installed build missing there adds it;
 //! - `packages/`: the running package's extracted assets;
 //! - `extensions/<id>/`: an extension's own `next`, `trying` and `current`
 //!   (`docs/dev/extensions.md`), chosen as the app's package is, and its
@@ -29,7 +31,8 @@
 //! runs the shipped bundle. A package that needs more than the app offers
 //! (its host profile, [`crate::host_profile()`]: a Rust nshm or a runtime part
 //! the app's build lacks) does not run either, but stays installed: a later
-//! build of the app may run it. A package runs with the shipped app's id, URL
+//! build of the app may run it. One that cannot be read, or its assets
+//! written (a full disk), stays too, for the next launch to try again. A package runs with the shipped app's id, URL
 //! schemes and trusted paths, its own declared capabilities granted at most
 //! what the shipped app declares, and `nsh/updater` reads the shipped
 //! app's update configuration ([`Bundle::updater_config`]).
@@ -87,8 +90,108 @@ static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
 /// app's trial and its extensions' may accept at once.
 static TRUST_LOCK: Mutex<()> = Mutex::new(());
 
+/// The trust store in `updates`, trusting `roots`.
+fn open_trust(updates: &Path, roots: &[PublicKey]) -> Result<TrustStore, String> {
+    let mut trust = TrustStore::open(updates.join(TRUST)).map_err(|e| e.to_string())?;
+    for root in roots {
+        trust.add_root(*root);
+    }
+    Ok(trust)
+}
+
+/// Records the build of the installed package `receipt` stands for, so that
+/// older ones are refused. It follows the installation: a package is never
+/// lost to a record that could not be written, and the next launch writes
+/// one that is missing ([`record_installed`]).
+fn accept_installed(updates: &Path, roots: &[PublicKey], receipt: &PackageReceipt) {
+    let _trust = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let accepted = open_trust(updates, roots)
+        .and_then(|mut trust| trust.accept_receipt(receipt).map_err(|e| e.to_string()));
+    if let Err(err) = accepted {
+        log::error!(
+            "updates: cannot record that {} build {} is installed, the next launch tries \
+             again: {err}",
+            receipt.app.id,
+            receipt.app.build
+        );
+    }
+}
+
+/// [`accept_installed`] for the package a launch runs off trial, if `trust`
+/// has no record of its build: the process that installed it ended before it
+/// wrote it, or could not.
+fn record_installed(
+    trust: &TrustStore,
+    updates: &Path,
+    roots: &[PublicKey],
+    receipt: &PackageReceipt,
+) {
+    if trust
+        .accepted_build(&receipt.app.id)
+        .is_none_or(|accepted| accepted < receipt.app.build)
+    {
+        accept_installed(updates, roots, receipt);
+    }
+}
+
 /// The [`LOCK`] files this process has locked, open until it exits.
 static HELD: Mutex<Vec<(PathBuf, std::fs::File)>> = Mutex::new(Vec::new());
+
+/// The updates directory of each app that runs, or is about to, in this
+/// process.
+static RUNNING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// An app that runs from the updates in a directory, until dropped: from
+/// the moment its launch picks what runs ([`Picked`]), as its engine may
+/// start much later (a view that has no size yet).
+#[derive(Debug)]
+pub(crate) struct Running(PathBuf);
+
+impl Running {
+    pub(crate) fn from(updates: PathBuf) -> Running {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        running.push(updates.clone());
+        Running(updates)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = running.iter().position(|updates| *updates == self.0) {
+            running.swap_remove(at);
+        }
+    }
+}
+
+/// The [`Running`] of a bundle a launch picked, until its engine takes it.
+/// A copy of the bundle has none: it counts once its own engine starts.
+#[derive(Debug, Default)]
+pub(crate) struct Picked(Option<Running>);
+
+impl Picked {
+    /// The engine that starts from `updates` counts from here on.
+    pub(crate) fn start(&mut self, updates: PathBuf) -> Running {
+        match self.0.take() {
+            Some(running) if running.0 == updates => running,
+            _ => Running::from(updates),
+        }
+    }
+}
+
+impl Clone for Picked {
+    fn clone(&self) -> Picked {
+        Picked::default()
+    }
+}
+
+/// Whether more than one app of this process runs from `updates`
+/// (several views of an app): a launch in place of one would delete the
+/// files another one reads.
+pub(crate) fn shared(updates: &Path) -> bool {
+    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    running.iter().filter(|of| *of == updates).count() > 1
+}
 
 /// The update state of app `app_id` under `support_dir` (the directory
 /// each app has a directory of its own in, as
@@ -146,7 +249,10 @@ impl Launch {
 /// not run. Never fails: any problem with a package is
 /// logged and the shipped bundle runs. On desktops, launched while the app
 /// runs already, it leaves a trial of that process alone; an app that runs
-/// once starts none either, as this process will hand over and exit.
+/// once starts none either, as this process will hand over and exit. A host
+/// that narrows what the app may do sets [`Bundle::policy`] on `shipped`:
+/// one set on the result is gone once the app restarts in place
+/// (`restartToPackage` on iOS).
 pub fn launch(
     shipped: Bundle,
     resources: &Path,
@@ -161,6 +267,10 @@ pub fn launch(
         shipped.system_paths.installed_assets = Some(assets.clone());
     }
     let access = access(config.as_deref(), support_dir, resources);
+    let launcher = config
+        .is_some()
+        .then(|| Launcher::of(&mut shipped, resources, support_dir, host))
+        .flatten();
     let mut launch = match run_package(&mut shipped, config, support_dir, host, access) {
         Some(run) => Launch {
             bundle: run.bundle,
@@ -203,7 +313,79 @@ pub fn launch(
             trial
         });
     }
+    launch.bundle.launcher = launcher;
     launch
+}
+
+/// [`launch`] again in the process that launched the app, for a platform
+/// whose apps cannot start themselves again ([`Bundle::with_relaunch`]).
+/// The engine that runs is stopped before: its trial ends with it, and the
+/// files a launch replaces are its package's.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Launcher {
+    /// The shipped bundle as [`launch`] got it, without its code, which a
+    /// running app needs no second copy of.
+    shipped: Bundle,
+    path: PathBuf,
+    resources: PathBuf,
+    support_dir: Option<PathBuf>,
+    host: HostProfile,
+}
+
+impl Launcher {
+    /// `None` for a bundle that was not read from a file.
+    fn of(
+        shipped: &mut Bundle,
+        resources: &Path,
+        support_dir: Option<&Path>,
+        host: &HostProfile,
+    ) -> Option<Arc<Launcher>> {
+        let path = shipped.path.clone()?;
+        let code = std::mem::replace(&mut shipped.code, BundleCode::Source(String::new()));
+        let without_code = shipped.clone();
+        shipped.code = code;
+        Some(Arc::new(Launcher {
+            shipped: without_code,
+            path,
+            resources: resources.to_owned(),
+            support_dir: support_dir.map(Path::to_owned),
+            host: host.clone(),
+        }))
+    }
+
+    /// With links in its paths resolved: a link that names another directory
+    /// later does not have another app launched.
+    pub(crate) fn resolved(&self) -> Option<Launcher> {
+        Some(Launcher {
+            shipped: self.shipped.clone(),
+            path: nsh_core::access::canonicalize(&self.path).ok()?,
+            resources: nsh_core::access::canonicalize(&self.resources).ok()?,
+            support_dir: self.support_dir.clone(),
+            host: self.host.clone(),
+        })
+    }
+
+    /// Whether what it reads again, the bundle's file and the resources,
+    /// lies where `inside` says.
+    pub fn is_inside(&self, inside: impl Fn(&Path) -> bool) -> bool {
+        inside(&self.path) && inside(&self.resources)
+    }
+
+    /// Picks what runs now, as [`launch`] does at a start.
+    pub fn launch(&self) -> std::io::Result<Launch> {
+        // SAFETY: whoever read this file into the bundle this launcher is of
+        // answered for it ([`Bundle::read_trusted`]).
+        let read = unsafe { Bundle::read_trusted(&self.path) }?;
+        let mut shipped = self.shipped.clone();
+        shipped.code = read.code;
+        Ok(launch(
+            shipped,
+            &self.resources,
+            self.support_dir.as_deref(),
+            &self.host,
+        ))
+    }
 }
 
 /// What a launch may change in the app's updates.
@@ -461,10 +643,15 @@ fn run_package(
         shipped.app_id.as_deref(),
     )?;
     let dir = updates_dir(support_dir?, &update.app_id);
+    let picked = Picked(Some(Running::from(dir.clone())));
     let chosen = if access.may_change(&dir) {
-        choose(&dir, &update, host)?
+        choose(&dir, &update, host)
     } else {
-        choose_installed(&dir, &update, host)?
+        choose_installed(&dir, &update, host)
+    };
+    let Some(chosen) = chosen else {
+        shipped.picked = picked;
+        return None;
     };
     let app = chosen.loaded.app.clone();
     log::info!(
@@ -474,9 +661,11 @@ fn run_package(
         app.build,
         update.build
     );
+    let mut bundle = as_shipped(chosen.loaded.bundle, shipped, chosen.trial);
+    bundle.picked = picked;
     Some(PackageRun {
         assets: chosen.loaded.assets.clone(),
-        bundle: as_shipped(chosen.loaded.bundle, shipped, chosen.trial),
+        bundle,
         app,
     })
 }
@@ -545,11 +734,7 @@ impl Shipped {
     }
 
     fn trust(&self, dir: &Path) -> Result<TrustStore, String> {
-        let mut trust = TrustStore::open(dir.join(TRUST)).map_err(|e| e.to_string())?;
-        for root in &self.roots {
-            trust.add_root(*root);
-        }
-        Ok(trust)
+        open_trust(dir, &self.roots)
     }
 }
 
@@ -597,6 +782,18 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
                 );
                 remove(&next);
             }
+            // Newer than this download, but its record is missing
+            // ([`record_installed`]).
+            Ok((loaded, _))
+                if installed_build(&trust, &current, &shipped.app_id)
+                    .is_some_and(|installed| installed > loaded.app.build) =>
+            {
+                log::warn!(
+                    "updates: the downloaded build {} is older than the installed one",
+                    loaded.app.build
+                );
+                remove(&next);
+            }
             Ok((loaded, raw)) => match install(&raw, &next, &trying) {
                 Ok(()) => {
                     let trial = PackageTrial {
@@ -616,6 +813,14 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
             Err(Refused::Incompatible(err)) => {
                 log::warn!("updates: the downloaded package does not run on this build: {err}");
             }
+            Err(Refused::Unavailable(err)) => {
+                log::error!("updates: the downloaded package waits for the next launch: {err}");
+                // The assets it has written so far leave the installed one,
+                // whose own may be gone, no room for them.
+                clean_packages(&packages.join(&shipped.app_id), |assets| {
+                    assets.join(crate::COMPLETE).exists()
+                });
+            }
             Err(Refused::Invalid(err)) => {
                 log::warn!("updates: downloaded package refused: {err}");
                 remove(&next);
@@ -625,6 +830,7 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
     if chosen.is_none() && current.exists() {
         match open(&trust, &current, &packages, shipped, host) {
             Ok((loaded, _)) => {
+                record_installed(&trust, dir, &shipped.roots, &loaded.receipt);
                 chosen = Some(Chosen {
                     loaded,
                     trial: None,
@@ -633,6 +839,9 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
             Err(Refused::Incompatible(err)) => {
                 log::warn!("updates: the installed package does not run on this build: {err}");
             }
+            Err(Refused::Unavailable(err)) => {
+                log::error!("updates: the installed package does not run at this launch: {err}");
+            }
             Err(Refused::Invalid(err)) => {
                 log::warn!("updates: the installed package does not run: {err}");
                 remove(&current);
@@ -640,15 +849,32 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
         }
     }
     // Only the running package's assets stay.
-    let keep = chosen.as_ref().map(|c| c.loaded.receipt.sha256.clone());
-    if let Ok(entries) = std::fs::read_dir(packages.join(&shipped.app_id)) {
-        for entry in entries.flatten() {
-            if keep.as_deref() != entry.file_name().to_str() {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
+    let keep = chosen.as_ref().map(|c| c.loaded.receipt.sha256.as_str());
+    clean_packages(&packages.join(&shipped.app_id), |assets| {
+        keep.is_some() && keep == assets.file_name().and_then(|name| name.to_str())
+    });
+    chosen
+}
+
+/// Deletes the extracted assets in `dir`, a directory for each package, but
+/// those to `keep`.
+fn clean_packages(dir: &Path, keep: impl Fn(&Path) -> bool) {
+    let _unpacked = crate::UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !keep(&entry.path()) {
+            remove_unpacked(&entry.path());
         }
     }
-    chosen
+}
+
+/// Deletes `dir`, a package's extracted assets, the mark that they are all
+/// there first: interrupted, it leaves none that a launch takes for whole.
+fn remove_unpacked(dir: &Path) {
+    let done = dir.join(crate::COMPLETE);
+    remove(&done);
+    if !done.exists() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// [`choose`] for a launch that may not change the updates: the installed
@@ -679,7 +905,8 @@ fn choose_installed(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option
 /// assets: refused unless it is the app's, newer than the shipped build
 /// and runs here (`TrustStore::verify`, and `host` meets what it needs).
 /// Only a package this build does not meet the needs of is
-/// [`Refused::Incompatible`]: a later build may run it. Also returns the
+/// [`Refused::Incompatible`]: a later build may run it. One that could not
+/// be read, or its assets written, is [`Refused::Unavailable`]. Also returns the
 /// bytes verified in their raw encoding, which [`install`] writes.
 fn open(
     trust: &TrustStore,
@@ -688,8 +915,8 @@ fn open(
     shipped: &Shipped,
     host: &HostProfile,
 ) -> Result<(LoadedPackage, Vec<u8>), Refused<String>> {
-    let bytes =
-        std::fs::read(path).map_err(|e| Refused::Invalid(format!("{}: {e}", path.display())))?;
+    let bytes = std::fs::read(path)
+        .map_err(|e| Refused::Unavailable(format!("{}: {e}", path.display())))?;
     // The header's claims are checked before anything is extracted.
     let mut package = match trust.verify(&bytes, crate::BYTECODE_VERSION) {
         Ok(package) => package,
@@ -722,7 +949,10 @@ fn open(
     check_not_extension(&package.app, package.extension.as_ref()).map_err(Refused::Invalid)?;
     crate::runs_on(&package, host).map_err(|e| Refused::Incompatible(e.to_string()))?;
     let raw = package.take_raw_encoding().unwrap_or(bytes);
-    let loaded = crate::unpack_verified_package(package, packages).map_err(Refused::Invalid)?;
+    let loaded = crate::unpack_verified_package(package, packages).map_err(|e| match e {
+        crate::UnpackError::Bundle(e) => Refused::Invalid(e),
+        crate::UnpackError::Write(e) => Refused::Unavailable(format!("cannot write assets: {e}")),
+    })?;
     Ok((loaded, raw))
 }
 
@@ -819,6 +1049,13 @@ fn build_of(path: &Path) -> Option<u64> {
         .ok()
         .and_then(|bytes| nsh_package::verify_signature(&bytes).ok())
         .map(|header| header.app().build)
+}
+
+/// The build of app `id`'s package at `path`, if `trust` verifies it.
+fn installed_build(trust: &TrustStore, path: &Path, id: &str) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    let package = trust.verify(&bytes, crate::BYTECODE_VERSION).ok()?;
+    (package.app.id == id).then_some(package.app.build)
 }
 
 fn remove(path: &Path) {
@@ -922,7 +1159,7 @@ pub fn verify_extension_download(
     Ok(package.app)
 }
 
-/// The trial of `trying.nshpkg`: healthy, it becomes `current.nshpkg` and
+/// The trial of `trying.nshpkg`: healthy, it becomes `current.nshpkg`, then
 /// its build is accepted; failed, it is deleted.
 #[derive(Debug)]
 struct PackageTrial {
@@ -940,15 +1177,36 @@ impl PackageTrial {
         (!self.done.swap(true, Ordering::SeqCst)).then_some(guard)
     }
 
+    /// `trying.nshpkg` holds another package than the one on this trial:
+    /// another view of the app was launched meanwhile. One that cannot be
+    /// read is not known to.
+    fn replaced(&self) -> bool {
+        std::fs::read(self.dir.join(TRYING))
+            .ok()
+            .and_then(|bytes| nsh_package::identity(&bytes).ok())
+            .is_some_and(|sha256| sha256 != self.receipt.sha256)
+    }
+
+    /// Installs it, unless it was revoked meanwhile: the package installed
+    /// before stays. Accepting its build first would have the launch after a
+    /// crash in between refuse that one as too old, having deleted this one
+    /// as never proven.
     fn accept(&self) -> Result<(), String> {
-        {
-            let _trust = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut trust = self.shipped.trust(&self.dir)?;
-            trust
-                .accept_receipt(&self.receipt)
-                .map_err(|e| e.to_string())?;
+        let trying = self.dir.join(TRYING);
+        if self.replaced() {
+            return Err(format!("{TRYING} is another package by now"));
         }
-        std::fs::rename(self.dir.join(TRYING), self.dir.join(CURRENT)).map_err(|e| e.to_string())
+        // It is not lost to files that cannot be read now: each launch
+        // verifies it again.
+        if let Ok(trust) = self.shipped.trust(&self.dir)
+            && let Ok(bytes) = std::fs::read(&trying)
+            && let Err(err @ nsh_package::Error::Revoked(_)) = trust.verify(&bytes, "")
+        {
+            return Err(err.to_string());
+        }
+        std::fs::rename(&trying, self.dir.join(CURRENT)).map_err(|e| e.to_string())?;
+        accept_installed(&self.dir, &self.shipped.roots, &self.receipt);
+        Ok(())
     }
 }
 
@@ -973,7 +1231,9 @@ impl Trial for PackageTrial {
             self.receipt.app.build,
             error.message
         );
-        remove(&self.dir.join(TRYING));
+        if !self.replaced() {
+            remove(&self.dir.join(TRYING));
+        }
     }
 }
 
@@ -1139,11 +1399,7 @@ impl ExtensionHost {
 
     /// The app's trust store (`updates/trust`) with the extension roots.
     fn trust(&self, updates: &Path) -> Result<TrustStore, String> {
-        let mut trust = TrustStore::open(updates.join(TRUST)).map_err(|e| e.to_string())?;
-        for root in &self.roots {
-            trust.add_root(*root);
-        }
-        Ok(trust)
+        open_trust(updates, &self.roots)
     }
 }
 
@@ -1156,12 +1412,15 @@ enum Refused<T = UnloadedExtension> {
     /// capabilities or what the app's build offers: kept installed (an
     /// extension listed), as a later app may run it.
     Incompatible(T),
+    /// It could not be read, or its assets written: kept, for the next
+    /// launch to try again.
+    Unavailable(String),
 }
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refused::Invalid(reason) => f.write_str(reason),
+            Refused::Invalid(reason) | Refused::Unavailable(reason) => f.write_str(reason),
             Refused::Incompatible(e) => f.write_str(&e.reason),
         }
     }
@@ -1170,7 +1429,9 @@ impl std::fmt::Display for Refused {
 impl std::fmt::Display for Refused<String> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refused::Invalid(reason) | Refused::Incompatible(reason) => f.write_str(reason),
+            Refused::Invalid(reason)
+            | Refused::Incompatible(reason)
+            | Refused::Unavailable(reason) => f.write_str(reason),
         }
     }
 }
@@ -1369,6 +1630,10 @@ fn choose_extension(
                 remove(&current);
                 None
             }
+            Err(Refused::Unavailable(err)) => {
+                log::error!("extensions: the installed {id} does not run at this launch: {err}");
+                None
+            }
         }
     } else {
         None
@@ -1384,35 +1649,48 @@ fn choose_extension(
                 );
                 remove(&next);
             }
-            Ok((package, raw)) => match install(&raw, &next, &trying) {
-                Ok(()) => chosen = Some((package, true)),
-                Err(err) => log::error!("extensions: cannot start {id}'s trial: {err}"),
+            // Its assets first: a trial that cannot have them does not start.
+            Ok((package, raw)) => match unpack_extension(&package, dir) {
+                Ok(assets) => match install(&raw, &next, &trying) {
+                    Ok(()) => chosen = Some((package, assets)),
+                    Err(err) => log::error!("extensions: cannot start {id}'s trial: {err}"),
+                },
+                Err(Refused::Unavailable(err)) => {
+                    log::error!("extensions: downloaded {id} waits for the next launch: {err}");
+                }
+                Err(err) => {
+                    log::warn!("extensions: downloaded {id} refused: {err}");
+                    remove(&next);
+                }
             },
+            Err(Refused::Unavailable(err)) => {
+                log::error!("extensions: downloaded {id} waits for the next launch: {err}");
+            }
             Err(err) => {
                 log::warn!("extensions: downloaded {id} refused: {err}");
                 remove(&next);
             }
         }
     }
-    let (package, on_trial) = match (chosen, installed) {
+    let on_trial = chosen.is_some();
+    let (package, assets) = match (chosen, installed) {
         (Some(chosen), _) => chosen,
-        (None, Some(Ok(package))) => (package, false),
+        (None, Some(Ok(package))) => match unpack_extension(&package, dir) {
+            Ok(assets) => {
+                record_installed(trust, updates, &host.roots, &package.receipt());
+                (package, assets)
+            }
+            Err(err) => {
+                log::error!("extensions: cannot write {id}'s assets: {err}");
+                return None;
+            }
+        },
         (None, Some(Err(unloaded))) => {
             clean_assets(dir, None);
             return Some(Err(unloaded));
         }
         (None, None) => {
             clean_assets(dir, None);
-            return None;
-        }
-    };
-    let assets = match unpack_extension(&package, dir) {
-        Ok(assets) => assets,
-        Err(err) => {
-            log::error!("extensions: cannot write {id}'s assets: {err}");
-            if on_trial {
-                remove(&trying);
-            }
             return None;
         }
     };
@@ -1447,7 +1725,7 @@ fn choose_installed_extension(
     let package = match open_extension(&current, id, trust, host) {
         Ok((package, _)) => package,
         Err(Refused::Incompatible(unloaded)) => return Some(Err(unloaded)),
-        Err(Refused::Invalid(err)) => {
+        Err(Refused::Invalid(err) | Refused::Unavailable(err)) => {
             log::warn!("extensions: the installed {id} does not run: {err}");
             return None;
         }
@@ -1469,8 +1747,8 @@ fn open_extension(
     trust: &TrustStore,
     host: &Host,
 ) -> Result<(VerifiedPackage, Vec<u8>), Refused> {
-    let bytes =
-        std::fs::read(path).map_err(|e| Refused::Invalid(format!("{}: {e}", path.display())))?;
+    let bytes = std::fs::read(path)
+        .map_err(|e| Refused::Unavailable(format!("{}: {e}", path.display())))?;
     let mut package = verify_extension(trust, &bytes, Some(id), host)?;
     let raw = package.take_raw_encoding().unwrap_or(bytes);
     Ok((package, raw))
@@ -1704,39 +1982,43 @@ pub(crate) fn read_confined_asset(base: &Path, rel: &str) -> Result<Vec<u8>, Str
 /// Writes the assets of verified extension `package` under
 /// `dir/assets/<package identity>/ext/<id>/` via a fresh staging directory,
 /// enforcing symlink confinement, case-collision rejection, file count and
-/// total byte bounds. Partial extractions are deleted on any error.
-fn unpack_extension(package: &VerifiedPackage, dir: &Path) -> Result<Option<PathBuf>, String> {
+/// total byte bounds. Partial extractions are deleted on any error, which is
+/// [`Refused::Unavailable`] when writing them failed.
+fn unpack_extension(
+    package: &VerifiedPackage,
+    dir: &Path,
+) -> Result<Option<PathBuf>, Refused<String>> {
     if package.assets.is_empty() {
         return Ok(None);
     }
     if package.assets.len() > MAX_EXTENSION_ASSET_FILES {
-        return Err(format!(
+        return Err(Refused::Invalid(format!(
             "extension has {} assets, exceeding limit of {MAX_EXTENSION_ASSET_FILES}",
             package.assets.len()
-        ));
+        )));
     }
     let mut total_bytes: usize = 0;
     let mut seen_lower = HashSet::with_capacity(package.assets.len());
     for (path, data) in &package.assets {
         total_bytes = total_bytes
             .checked_add(data.len())
-            .ok_or_else(|| "extension assets size overflow".to_owned())?;
+            .ok_or_else(|| Refused::Invalid("extension assets size overflow".into()))?;
         if total_bytes > MAX_EXTENSION_EXTRACTED_BYTES {
-            return Err(format!(
+            return Err(Refused::Invalid(format!(
                 "extension extracted assets ({total_bytes} bytes) exceed limit of {MAX_EXTENSION_EXTRACTED_BYTES} bytes"
-            ));
+            )));
         }
         if !seen_lower.insert(path.to_ascii_lowercase()) {
-            return Err(format!(
+            return Err(Refused::Invalid(format!(
                 "extension asset {path:?} collides case-insensitively with another asset"
-            ));
+            )));
         }
     }
 
-    let assets_root = ensure_confined_dir(dir, &[ASSETS])?;
+    let assets_root = ensure_confined_dir(dir, &[ASSETS]).map_err(Refused::Unavailable)?;
     let base = assets_root.join(&package.sha256);
-    reject_symlink(&base)?;
-    let done = base.join(".complete");
+    reject_symlink(&base).map_err(Refused::Unavailable)?;
+    let done = base.join(crate::COMPLETE);
     if let Ok(meta) = std::fs::symlink_metadata(&done)
         && meta.file_type().is_file()
         && !meta.file_type().is_symlink()
@@ -1748,42 +2030,47 @@ fn unpack_extension(package: &VerifiedPackage, dir: &Path) -> Result<Option<Path
     let stage_name = format!(".stage-{}-{}-{nonce}", package.sha256, std::process::id());
     let stage = assets_root.join(&stage_name);
     let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    std::fs::create_dir(&stage)
+        .map_err(|e| Refused::Unavailable(format!("{}: {e}", stage.display())))?;
 
-    let write_res = (|| -> Result<(), String> {
-        let into = ensure_confined_dir(&stage, &[EXTENSIONS_URL, &package.app.id])?;
+    let write_res = (|| -> Result<(), Refused<String>> {
+        let into = ensure_confined_dir(&stage, &[EXTENSIONS_URL, &package.app.id])
+            .map_err(Refused::Unavailable)?;
         for (path, data) in &package.assets {
             let parts: Vec<&str> = path.split('/').collect();
             let (file_name, parents) = parts
                 .split_last()
-                .ok_or_else(|| format!("invalid asset path {path:?}"))?;
+                .ok_or_else(|| Refused::Invalid(format!("invalid asset path {path:?}")))?;
             if file_name.is_empty()
                 || *file_name == "."
                 || *file_name == ".."
                 || file_name.contains(['\\', '\0'])
             {
-                return Err(format!("invalid asset file name {path:?}"));
+                return Err(Refused::Invalid(format!(
+                    "invalid asset file name {path:?}"
+                )));
             }
             let parent_dir = if parents.is_empty() {
                 into.clone()
             } else {
-                ensure_confined_dir(&into, parents)?
+                ensure_confined_dir(&into, parents).map_err(Refused::Unavailable)?
             };
             let dest = parent_dir.join(file_name);
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&dest)
-                .map_err(|e| format!("{}: {e}", dest.display()))?;
+                .map_err(|e| Refused::Unavailable(format!("{}: {e}", dest.display())))?;
             std::io::Write::write_all(&mut file, data)
-                .map_err(|e| format!("{}: {e}", dest.display()))?;
+                .map_err(|e| Refused::Unavailable(format!("{}: {e}", dest.display())))?;
         }
         let mut marker = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(stage.join(".complete"))
-            .map_err(|e| format!("{}: {e}", stage.display()))?;
-        std::io::Write::write_all(&mut marker, b"").map_err(|e| e.to_string())?;
+            .open(stage.join(crate::COMPLETE))
+            .map_err(|e| Refused::Unavailable(format!("{}: {e}", stage.display())))?;
+        std::io::Write::write_all(&mut marker, b"")
+            .map_err(|e| Refused::Unavailable(e.to_string()))?;
         Ok(())
     })();
 
@@ -1793,12 +2080,12 @@ fn unpack_extension(package: &VerifiedPackage, dir: &Path) -> Result<Option<Path
     }
 
     if base.exists() {
-        reject_symlink(&base)?;
+        reject_symlink(&base).map_err(Refused::Unavailable)?;
         let _ = std::fs::remove_dir_all(&base);
     }
     if let Err(err) = std::fs::rename(&stage, &base) {
         let _ = std::fs::remove_dir_all(&stage);
-        return Err(format!("{}: {err}", base.display()));
+        return Err(Refused::Unavailable(format!("{}: {err}", base.display())));
     }
     Ok(Some(base))
 }
@@ -1816,7 +2103,7 @@ fn clean_assets(dir: &Path, keep: Option<&str>) {
                 {
                     let _ = std::fs::remove_file(&path);
                 } else {
-                    let _ = std::fs::remove_dir_all(&path);
+                    remove_unpacked(&path);
                 }
             }
         }
@@ -1825,8 +2112,8 @@ fn clean_assets(dir: &Path, keep: Option<&str>) {
 
 /// The trial of an extension's staged package (`trying.nshpkg` at launch or
 /// `trying-<sha256>.nshpkg` at runtime): healthy, it verifies the exact
-/// digest matches its receipt before accepting in `TrustStore` and promoting
-/// to `current.nshpkg`; failed, it deletes only its own staged file and
+/// digest matches its receipt before promoting to `current.nshpkg` and
+/// accepting in `TrustStore`; failed, it deletes only its own staged file and
 /// failed assets. Neither touches the app's own files.
 #[derive(Debug)]
 pub(crate) struct ExtensionTrial {
@@ -1858,8 +2145,8 @@ impl ExtensionTrial {
 
     /// Attempts to accept this trial once. Returns `true` ONLY when this call
     /// won `decide()`, verified the staged file's exact `(id, build, sha256)`
-    /// against `self.receipt`, recorded it in `TrustStore`, and promoted it to
-    /// `current.nshpkg`.
+    /// against `self.receipt`, and promoted it to `current.nshpkg`; its build
+    /// is then recorded in `TrustStore`.
     pub(crate) fn try_accept(&self) -> bool {
         let Some(_guard) = self.decide() else {
             return false;
@@ -1888,11 +2175,7 @@ impl ExtensionTrial {
         )?;
         {
             let _trust = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut trust =
-                TrustStore::open(self.updates.join(TRUST)).map_err(|e| e.to_string())?;
-            for root in &self.roots {
-                trust.add_root(*root);
-            }
+            let trust = open_trust(&self.updates, &self.roots)?;
             // Bind promotion strictly to the exact verified receipt digest & identity.
             let verified = trust.verify(&bytes, "").map_err(|e| e.to_string())?;
             if verified.sha256 != self.receipt.sha256
@@ -1907,15 +2190,14 @@ impl ExtensionTrial {
                     self.receipt.sha256
                 ));
             }
-            trust
-                .accept_receipt(&self.receipt)
-                .map_err(|e| e.to_string())?;
         }
         let trying = self.dir.join(&self.trying_file);
         let current = self.dir.join(CURRENT);
         reject_symlink(&trying)?;
         reject_symlink(&current)?;
+        // Installed, then accepted, as the app's package ([`PackageTrial`]).
         std::fs::rename(&trying, &current).map_err(|e| e.to_string())?;
+        accept_installed(&self.updates, &self.roots, &self.receipt);
         // A trial since the launch began with this clean-up: other assets
         // there now are of another instance, which runs the build before.
         if self.trying_file != TRYING {
@@ -1940,7 +2222,7 @@ impl Trial for ExtensionTrial {
         );
         remove(&self.dir.join(&self.trying_file));
         if let Some(failed_assets) = &self.failed_assets {
-            let _ = std::fs::remove_dir_all(failed_assets);
+            remove_unpacked(failed_assets);
         }
     }
 }
@@ -2121,7 +2403,7 @@ pub(crate) fn install_extension_runtime(
     let trying_file = format!("{TRYING_PREFIX}{}.nshpkg", package.sha256);
     if let Err(err) = write_atomic_confined(&dir, &trying_file, stored_bytes) {
         if let Some(unpacked) = &assets {
-            let _ = std::fs::remove_dir_all(unpacked);
+            remove_unpacked(unpacked);
         }
         return Err(err);
     }
@@ -2856,6 +3138,34 @@ mod tests {
         assert!(!dir.join(CURRENT).exists());
     }
 
+    /// An app build with another root takes updates again, whatever build a
+    /// key of the root before reached.
+    #[test]
+    fn an_app_with_a_new_root_starts_from_its_own_build() {
+        let (old, new, dir) = (Keys::new(), Keys::new(), temp("new-root"));
+        put(&dir, NEXT, &old.package(ID, u64::MAX));
+        let chosen = choose(&dir, &old.shipped(1), &any_host()).unwrap();
+        chosen.trial.unwrap().healthy();
+        assert_eq!(accepted(&dir, &old, ID), Some(u64::MAX));
+        // The app build that trusts the new root runs its own code.
+        assert!(choose(&dir, &new.shipped(5), &any_host()).is_none());
+        assert!(!dir.join(CURRENT).exists());
+        // Its next package is taken, runs and is accepted.
+        put(&dir, NEXT, &new.package(ID, 7));
+        let roots = [new.root.public().to_base64()];
+        verify_download(&dir.join(NEXT), &dir, ID, &roots, 5, &any_host()).unwrap();
+        let chosen = choose(&dir, &new.shipped(5), &any_host()).unwrap();
+        assert_eq!(chosen.loaded.app.build, 7);
+        chosen.trial.unwrap().healthy();
+        assert_eq!(accepted(&dir, &new, ID), Some(7));
+        let again = choose(&dir, &new.shipped(5), &any_host()).unwrap();
+        assert_eq!((again.loaded.app.build, again.trial.is_none()), (7, true));
+        // Older builds are refused, as before.
+        put(&dir, NEXT, &new.package(ID, 6));
+        let err = verify_download(&dir.join(NEXT), &dir, ID, &roots, 5, &any_host()).unwrap_err();
+        assert!(err.contains("build 6 is older than build 7"), "{err}");
+    }
+
     #[test]
     fn an_older_download_than_the_installed_package_is_refused() {
         let (keys, dir) = (Keys::new(), temp("older"));
@@ -3507,6 +3817,217 @@ mod tests {
                 .extensions()
                 .is_empty()
         );
+    }
+
+    /// The build `trust` in `updates` accepted for `id`, for an app that
+    /// trusts the root of `keys`.
+    fn accepted(updates: &Path, keys: &Keys, id: &str) -> Option<u64> {
+        open_trust(updates, &[keys.root.public()])
+            .unwrap()
+            .accepted_build(id)
+    }
+
+    /// Makes saving the trust store in `updates` fail, as a full disk does:
+    /// a directory is where its file is written.
+    fn block_trust(updates: &Path) -> PathBuf {
+        let blocked = updates.join(TRUST).join("nsh-trust.json.tmp");
+        std::fs::create_dir_all(&blocked).unwrap();
+        blocked
+    }
+
+    #[test]
+    fn a_healthy_package_outlives_a_launch_that_could_not_record_it() {
+        let (keys, dir) = (Keys::new(), temp("unrecorded"));
+        put(&dir, NEXT, &keys.package(ID, 2));
+        let first = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        first.trial.unwrap().healthy();
+        put(&dir, NEXT, &keys.package(ID, 3));
+        let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        let blocked = block_trust(&dir);
+        // What a process killed right after the package was installed leaves,
+        // too.
+        chosen.trial.unwrap().healthy();
+        assert!(dir.join(CURRENT).exists() && !dir.join(TRYING).exists());
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
+        // It runs, off trial, for as long as the record cannot be written.
+        let again = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        assert_eq!((again.loaded.app.build, again.trial.is_none()), (3, true));
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
+        // Nor does an older download replace it meanwhile.
+        put(&dir, NEXT, &keys.package(ID, 2));
+        let again = choose(&dir, &keys.shipped(1), &any_host());
+        assert_eq!(chosen_build(&again), Some(3));
+        assert!(!dir.join(NEXT).exists());
+        // Then the launch records it: older builds are refused again.
+        std::fs::remove_dir(blocked).unwrap();
+        choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        assert_eq!(accepted(&dir, &keys, ID), Some(3));
+    }
+
+    #[test]
+    fn a_package_that_cannot_be_installed_leaves_the_one_before() {
+        let (keys, dir) = (Keys::new(), temp("uninstallable"));
+        put(&dir, NEXT, &keys.package(ID, 2));
+        let first = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        first.trial.unwrap().healthy();
+        put(&dir, NEXT, &keys.package(ID, 3));
+        let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        // The renaming fails: a directory is where the package goes.
+        std::fs::rename(dir.join(CURRENT), dir.join("aside")).unwrap();
+        std::fs::create_dir_all(dir.join(CURRENT).join("x")).unwrap();
+        chosen.trial.unwrap().healthy();
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
+        std::fs::remove_dir_all(dir.join(CURRENT)).unwrap();
+        std::fs::rename(dir.join("aside"), dir.join(CURRENT)).unwrap();
+        let back = choose(&dir, &keys.shipped(1), &any_host());
+        assert_eq!(chosen_build(&back), Some(2));
+    }
+
+    #[test]
+    fn a_damaged_trust_state_keeps_the_installed_package_and_its_floor() {
+        let (keys, dir) = (Keys::new(), temp("damaged-trust"));
+        put(&dir, NEXT, &keys.package(ID, 3));
+        let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        chosen.trial.unwrap().healthy();
+        put(&dir.join(TRUST), "nsh-trust.json", b"{\"bui");
+        put(&dir, NEXT, &keys.package(ID, 2));
+        let chosen = choose(&dir, &keys.shipped(1), &any_host());
+        assert_eq!(chosen_build(&chosen), Some(3));
+        assert!(!dir.join(NEXT).exists(), "an older build is refused");
+        // Both copies damaged: no package runs, and none is deleted.
+        put(&dir.join(TRUST), "nsh-trust.json.bak", b"");
+        assert!(choose(&dir, &keys.shipped(1), &any_host()).is_none());
+        assert!(dir.join(CURRENT).exists());
+    }
+
+    #[test]
+    fn packages_whose_assets_cannot_be_written_are_tried_again() {
+        let (keys, dir) = (Keys::new(), temp("no-room"));
+        put(&dir, CURRENT, &keys.package(ID, 2));
+        put(&dir, NEXT, &keys.package(ID, 3));
+        // A file is where the assets go: they cannot be written.
+        put(&dir, PACKAGES, b"");
+        assert!(choose(&dir, &keys.shipped(1), &any_host()).is_none());
+        assert!(dir.join(CURRENT).exists() && dir.join(NEXT).exists());
+        assert!(!dir.join(TRYING).exists());
+        remove(&dir.join(PACKAGES));
+        // Some are written and one is not: a directory is where it goes.
+        let trust = keys.shipped(1).trust(&dir).unwrap();
+        let bytes = std::fs::read(dir.join(NEXT)).unwrap();
+        let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
+        let next = dir.join(PACKAGES).join(ID).join(&package.sha256);
+        std::fs::create_dir_all(next.join("assets/a.txt/x")).unwrap();
+        let chosen = choose(&dir, &keys.shipped(1), &any_host());
+        // The installed one runs, and what was written is gone.
+        assert_eq!(chosen_build(&chosen), Some(2));
+        assert!(dir.join(NEXT).exists() && !next.exists());
+        let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        assert_eq!((chosen.loaded.app.build, chosen.trial.is_some()), (3, true));
+    }
+
+    #[test]
+    fn a_failed_unpacking_deletes_nothing_others_may_be_writing() {
+        let (keys, dir) = (Keys::new(), temp("unpacking"));
+        let trust = keys.shipped(1).trust(&dir).unwrap();
+        let bytes = keys.package(ID, 2);
+        let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
+        let unpacked = dir.join(ID).join(&package.sha256);
+        // An asset another process wrote, and one that cannot be written.
+        std::fs::create_dir_all(unpacked.join("assets/a.txt/x")).unwrap();
+        put(&unpacked, "assets/b.txt", b"b");
+        assert!(crate::verify_package(&trust, &bytes, &dir, &any_host()).is_err());
+        assert!(unpacked.join("assets/b.txt").exists());
+        assert!(!unpacked.join(crate::COMPLETE).exists());
+    }
+
+    #[test]
+    fn assets_are_unmarked_before_they_are_deleted() {
+        let dir = temp("unmarked");
+        put(&dir, "a.txt", b"a");
+        // The mark cannot be removed: nor are the assets.
+        std::fs::create_dir_all(dir.join(crate::COMPLETE)).unwrap();
+        remove_unpacked(&dir);
+        assert!(dir.join("a.txt").exists());
+        std::fs::remove_dir(dir.join(crate::COMPLETE)).unwrap();
+        put(&dir, crate::COMPLETE, b"");
+        remove_unpacked(&dir);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_package_revoked_during_its_trial_leaves_the_one_before() {
+        let (keys, dir) = (Keys::new(), temp("revoked-trial"));
+        put(&dir, NEXT, &keys.package(ID, 2));
+        let first = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        first.trial.unwrap().healthy();
+        put(&dir, NEXT, &keys.package(ID, 3));
+        let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        let revoked = chosen.loaded.receipt.sha256.clone();
+        let list = nsh_package::revoke(&keys.root, 1, &[], &[revoked]);
+        let mut trust = keys.shipped(1).trust(&dir).unwrap();
+        trust.update_revocations(list).unwrap();
+        chosen.trial.unwrap().healthy();
+        let back = choose(&dir, &keys.shipped(1), &any_host());
+        assert_eq!(chosen_build(&back), Some(2));
+        assert_eq!(accepted(&dir, &keys, ID), Some(2));
+    }
+
+    #[test]
+    fn a_healthy_extension_outlives_a_launch_that_could_not_record_it() {
+        let keys = extension_keys(&["com.example.app.*"]);
+        let updates = temp("ext-unrecorded");
+        let dir = updates.join(EXTENSIONS).join(EXT);
+        std::fs::create_dir_all(&dir).unwrap();
+        put(&dir, NEXT, &keys.extension(Ext::default()));
+        let launched = choose_ext(&keys, &updates).unwrap().unwrap();
+        let blocked = block_trust(&updates);
+        launched.trial.unwrap().healthy();
+        assert!(dir.join(CURRENT).exists() && !dir.join(TRYING).exists());
+        assert_eq!(accepted(&updates, &keys, EXT), None);
+        std::fs::remove_dir(blocked).unwrap();
+        let again = choose_ext(&keys, &updates).unwrap().unwrap();
+        assert_eq!((again.build, again.trial.is_none()), (2, true));
+        assert_eq!(accepted(&updates, &keys, EXT), Some(2));
+    }
+
+    #[test]
+    fn extensions_whose_assets_cannot_be_written_are_tried_again() {
+        let keys = extension_keys(&["com.example.app.*"]);
+        let updates = temp("ext-no-room");
+        let dir = updates.join(EXTENSIONS).join(EXT);
+        std::fs::create_dir_all(&dir).unwrap();
+        let newer = Ext {
+            build: 3,
+            ..Ext::default()
+        };
+        put(&dir, CURRENT, &keys.extension(Ext::default()));
+        put(&dir, NEXT, &keys.extension(newer));
+        put(&dir, ASSETS, b"");
+        assert!(choose_ext(&keys, &updates).is_none());
+        assert!(dir.join(CURRENT).exists() && dir.join(NEXT).exists());
+        remove(&dir.join(ASSETS));
+        let launched = choose_ext(&keys, &updates).unwrap().unwrap();
+        assert_eq!((launched.build, launched.trial.is_some()), (3, true));
+
+        // One whose assets no launch can write is deleted.
+        let contents = Contents::new(
+            nsh_package::App {
+                id: EXT.into(),
+                name: "Tools".into(),
+                version: "0.1.4".into(),
+                build: 4,
+            },
+            "export default () => 1;",
+        )
+        .asset("Icon.png", b"a".to_vec())
+        .asset("icon.png", b"b".to_vec())
+        .extension(nsh_package::Extension::new(ID, ApiVersion::new(1, 2)));
+        let colliding = build(&contents, &keys.release, &keys.cert).unwrap();
+        launched.trial.unwrap().healthy();
+        put(&dir, NEXT, &colliding);
+        let launched = choose_ext(&keys, &updates).unwrap().unwrap();
+        assert_eq!((launched.build, launched.trial.is_none()), (3, true));
+        assert!(!dir.join(NEXT).exists());
     }
 
     /// Set for the processes [`Run`] starts: the test's directory.

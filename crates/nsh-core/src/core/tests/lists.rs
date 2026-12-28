@@ -1318,6 +1318,241 @@ fn a_list_in_a_page_of_a_hidden_stack_keeps_its_window_and_cells() {
 }
 
 #[test]
+fn a_cell_leaves_its_list_under_a_layout_animation() {
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let cell = bind_cell_with_child(&mut c);
+    c.begin_mount_turn();
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+            },
+            // What it shows goes first, then the cell itself.
+            Op::Remove {
+                parent: cell,
+                child: 200,
+            },
+            Op::Remove {
+                parent: 2,
+                child: cell,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let removed: Vec<_> = (batch.items.iter())
+        .filter_map(|m| match m {
+            MountItem::Remove { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed, [200, cell]);
+}
+
+/// What a cell without its row showed goes at once, and together: the views
+/// that go one after another share one empty layout animation, and none is
+/// sent where the turn's fades nothing out.
+#[test]
+fn what_a_left_cell_showed_goes_together() {
+    let fading = crate::LayoutAnimation::EASE_IN_EASE_OUT;
+    let moving = crate::LayoutAnimation {
+        delete: None,
+        ..fading
+    };
+    for (animation, sent) in [(fading, 3), (moving, 1)] {
+        let mut c = core();
+        thousand_rows(&mut c);
+        c.commit();
+        let cell = bind_cell_with_child(&mut c);
+        for id in [201, 202] {
+            apply(
+                &mut c,
+                tagged(id, cell, Tag::View, &placed(11.0, 13.0, 24.0, 18.0)),
+            );
+        }
+        c.commit();
+        c.begin_mount_turn();
+        let mut ops = vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(animation),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(0),
+            },
+        ];
+        for child in [200, 201, 202] {
+            ops.push(Op::Remove {
+                parent: cell,
+                child,
+            });
+            ops.push(Op::Release { id: child });
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let (mut fades, mut animations, mut removed) = (false, 0, Vec::new());
+        for item in &batch.items {
+            match item {
+                MountItem::LayoutAnimation(a) => {
+                    fades = a.delete.is_some();
+                    animations += 1;
+                }
+                MountItem::Remove { id } => {
+                    assert!(!fades, "view {id} fades out");
+                    removed.push(*id);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((animations, removed), (sent, vec![200, 201, 202]));
+    }
+}
+
+/// An overlay or a `position: fixed` view of a row shows in the root view: it
+/// is still at its place as the row's cell leaves its own, and fades out.
+#[test]
+fn what_a_left_cell_showed_in_the_root_view_fades_out() {
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let cell = bind_cell_with_child(&mut c);
+    apply(&mut c, tagged(202, cell, Tag::Overlay, &[]));
+    let fixed = [("position", StyleValue::Str("fixed"))];
+    apply(&mut c, tagged(204, cell, Tag::View, &fixed));
+    c.commit();
+    c.begin_mount_turn();
+    let mut ops = vec![
+        Op::Command {
+            id: ROOT_ID,
+            command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+        },
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Count(0),
+        },
+    ];
+    ops.extend([200, 202, 204].map(|child| Op::Remove {
+        parent: cell,
+        child,
+    }));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let (mut fades, mut removed) = (false, Vec::new());
+    for item in &batch.items {
+        match item {
+            MountItem::LayoutAnimation(a) => fades = a.delete.is_some(),
+            MountItem::Remove { id } => removed.push((*id, fades)),
+            _ => {}
+        }
+    }
+    removed.sort_unstable();
+    assert_eq!(removed, [(200, false), (202, true), (204, true)]);
+}
+
+/// What leaves a view goes by the cell that view is in by then: here one
+/// that moves into a cell without its row, at once or after it was taken out.
+#[test]
+fn a_moved_view_is_in_its_new_cell() {
+    for out_first in [false, true] {
+        let mut c = core();
+        thousand_rows(&mut c);
+        c.commit();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        let (left, stays) = (cells[0], cells[1]);
+        apply(&mut c, tagged(200, stays, Tag::View, &[]));
+        for id in [201, 202] {
+            apply(
+                &mut c,
+                tagged(id, 200, Tag::View, &placed(11.0, 13.0, 24.0, 18.0)),
+            );
+        }
+        c.commit();
+        c.begin_mount_turn();
+        let mut ops = vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Splice(0, 1, 0),
+            },
+        ];
+        if out_first {
+            ops.push(Op::Remove {
+                parent: stays,
+                child: 200,
+            });
+        }
+        ops.extend([
+            Op::Remove {
+                parent: 200,
+                child: 201,
+            },
+            Op::Insert {
+                parent: left,
+                child: 200,
+                before: None,
+            },
+            Op::Remove {
+                parent: 200,
+                child: 202,
+            },
+        ]);
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let (mut fades, mut removed) = (false, Vec::new());
+        for item in &batch.items {
+            match item {
+                MountItem::LayoutAnimation(a) => fades = a.delete.is_some(),
+                MountItem::Remove { id } => removed.push((*id, fades)),
+                _ => {}
+            }
+        }
+        assert_eq!(removed[removed.len() - 2..], [(201, true), (202, false)]);
+    }
+}
+
+/// The rows that stay as their list scrolls are sent to where they showed
+/// and on to their place only by an animation that moves frames.
+#[test]
+fn a_fade_sends_no_frames_to_the_rows_that_stay() {
+    let moving = crate::LayoutAnimation::EASE_IN_EASE_OUT;
+    let fading = crate::LayoutAnimation {
+        update: None,
+        ..moving
+    };
+    for (animation, sent) in [(moving, 2), (fading, 0)] {
+        let (mut c, _) = list_following_its_end(false);
+        let stays = cell_showing(&c, 2, 95);
+        c.begin_mount_turn();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: ROOT_ID,
+                    command: Command::LayoutAnimation(animation),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Splice(100, 0, 1),
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(scrolled(&batch, 0.0), 50.0);
+        let frames = batch.items.iter();
+        let frames = frames.filter(|m| matches!(m, MountItem::Frame { id, .. } if *id == stays));
+        assert_eq!(frames.count(), sent);
+    }
+}
+
+#[test]
 fn list_cells_unbound_before_they_are_placed_are_hidden() {
     let mut c = core();
     thousand_rows(&mut c);
@@ -1685,6 +1920,131 @@ fn follow_end_survives_a_viewport_growth_reported_late() {
     }
 }
 
+/// A chat at its end or a few points above it as the software keyboard goes
+/// away: the viewport grows, the platform clamps the offset to the nearer
+/// end as the frame animates (a scroll would land ahead of it), and the next commit moves the end again (the composer that floats over
+/// the list, the list's end padding, grows into the bottom safe area).
+/// Whatever the platform reported by then, its clamp counts once.
+#[test]
+fn a_bottom_aligned_list_survives_a_viewport_growth_reported_late() {
+    // The threshold the list follows its end within, and how far above
+    // the end it is.
+    let places = [
+        (None, 0.0),
+        (None, 10.0),
+        (Some(px(40.0)), 0.0),
+        (Some(px(40.0)), 10.0),
+        (Some(px(40.0)), 60.0),
+        (Some(px(40.0)), 120.0),
+    ];
+    // The viewport and the end padding after the second commit: the end
+    // further, where it was, and nearer.
+    let moves = [(716.0, 83.0), (700.0, 83.0), (716.0, 16.0), (750.0, 0.0)];
+    for (threshold, above) in places {
+        for (viewport, padding) in moves {
+            for reported in [None, Some(4450.0), Some(4300.0)] {
+                let mut c = bottom_aligned_list(threshold, 4600.0 - above);
+                let mut platform = ClampingScroll {
+                    viewport: 400.0,
+                    content: 5000.0,
+                    offset: 4600.0 - above,
+                };
+                c.apply(style_op(2, &[("height", StyleValue::Number(700.0))]))
+                    .unwrap();
+                let grown = c.commit().expect("the viewport grew");
+                assert_eq!(scrolled(&grown, 0.0), 0.0, "{above} above");
+                platform.apply(&grown);
+                assert_eq!(platform.offset, 4300.0);
+                if let Some(y) = reported {
+                    c.set_scroll_offset(2, point(px(0.0), px(y)), u32::MAX);
+                }
+                apply(
+                    &mut c,
+                    vec![
+                        style_op(2, &[("height", StyleValue::Number(viewport))]),
+                        end_padding(padding),
+                    ],
+                );
+                platform.apply(&c.commit().expect("the end moved"));
+                assert_eq!(
+                    platform.offset,
+                    5000.0 + padding - viewport,
+                    "threshold {threshold:?}, {above} above, viewport {viewport}, \
+                     padding {padding}, reported {reported:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The same move leaves alone a reader whose place the grown viewport
+/// still has room for, and a list a finger holds.
+#[test]
+fn a_viewport_growth_moves_no_bottom_aligned_list_that_keeps_its_place() {
+    for (above, held) in [(500.0, false), (10.0, true)] {
+        let start = 4600.0 - above;
+        let mut c = bottom_aligned_list(Some(px(40.0)), start);
+        if held {
+            let scroll = EventPayload::Scroll(point(px(0.0), px(start)));
+            assert!(c.component_event(2, EventKind::ScrollDragStart, &scroll));
+        }
+        for (viewport, padding) in [(700.0, 0.0), (716.0, 83.0)] {
+            apply(
+                &mut c,
+                vec![
+                    style_op(2, &[("height", StyleValue::Number(viewport))]),
+                    end_padding(padding),
+                ],
+            );
+            let batch = c.commit().expect("the list resized");
+            assert_eq!(scrolled(&batch, start), start, "{above} above, held {held}");
+        }
+    }
+}
+
+fn end_padding(bottom: f32) -> Op {
+    Op::SetProp {
+        id: 2,
+        prop: Prop::ListContent(crate::ListContentStyle {
+            padding: crate::Edges {
+                bottom: px(bottom),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    }
+}
+
+/// List 2 aligned to its bottom with 100 rows of 50 pt in a viewport of
+/// 400 pt, following its end within `threshold`, that the user scrolled to
+/// `offset`.
+fn bottom_aligned_list(threshold: Option<Points>, offset: f32) -> Core<FakeEngine> {
+    let mut c = core();
+    estimated_list(&mut c);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ListAlignment(crate::ListAlignment::Bottom),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(threshold, false),
+            },
+        ],
+    );
+    let (mut next_id, mut cells) = (100, Vec::new());
+    let mut platform = ScrollingPlatform::default();
+    platform.settle(&mut c, &mut next_id, &mut cells, &|_| 50.0);
+    assert_eq!(platform.y, 4600.0, "opens at its end");
+    c.set_scroll_offset(2, point(px(0.0), px(offset)), u32::MAX);
+    platform.y = offset;
+    platform.settle(&mut c, &mut next_id, &mut cells, &|_| 50.0);
+    assert_eq!(platform.y, offset);
+    c
+}
+
 /// A list at its end folded to no height while a row above its viewport
 /// grows: the scroll that kept its rows in place counts once.
 #[test]
@@ -1798,6 +2158,218 @@ fn an_inverted_list_whose_viewport_and_header_grow_together_stays_at_its_end() {
             content + 300.0 - 600.0,
             "{rows} rows: the grown content reaches the platform before the grown frame"
         );
+    }
+}
+
+#[test]
+fn follow_end_tracks_streaming_growth_during_a_label_animation() {
+    let (mut c, last) = list_following_its_end(false);
+    let label = |width| {
+        [
+            ("width", StyleValue::Number(width)),
+            ("height", StyleValue::Number(20.0)),
+        ]
+    };
+    apply(&mut c, styled_view(3, last, &label(40.0)));
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: 3,
+                command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+            },
+            style_op(3, &label(90.0)),
+        ],
+    );
+    assert_eq!(last_row_resized(&mut c, last, 200.0).1, [150.0]);
+    assert_eq!(last_row_resized(&mut c, last, 220.0).1, [20.0]);
+}
+
+#[test]
+fn follow_end_ignores_single_pixel_rounding_on_fractional_animated_label() {
+    for (scale, step_growth) in [(2.0_f32, 22.4_f32), (1.0_f32, 100.4_f32)] {
+        let (mut c, last) = list_following_its_end(false);
+        at_ratio(&mut c, scale);
+        let mut ops = vec![style_op(last, &[("height", StyleValue::Null)])];
+        ops.extend(styled_view(
+            3,
+            last,
+            &[("height", StyleValue::Number(50.0))],
+        ));
+        ops.extend(styled_view(
+            4,
+            last,
+            &[
+                ("width", StyleValue::Number(40.0)),
+                ("height", StyleValue::Number(18.7)),
+            ],
+        ));
+        apply(&mut c, ops);
+        if let Some(batch) = c.commit() {
+            let mut offset = 100.0 * 50.0 - 400.0;
+            for item in &batch.items {
+                if let MountItem::ScrollBy { id: 2, dy, .. } = item {
+                    offset += dy.0;
+                }
+            }
+            c.set_scroll_offset(2, point(px(0.0), px(offset)), u32::MAX);
+            c.commit();
+        }
+
+        // Stream fractional growth above the 18.7pt animated label across multiple commits
+        // so its rounded height oscillates by 1 device pixel while its width animates.
+        let mut h = 50.0_f32;
+        for step in 0..6 {
+            h += step_growth;
+            let width = if step % 2 == 0 { 90.0 } else { 40.0 };
+            apply(
+                &mut c,
+                vec![
+                    style_op(3, &[("height", StyleValue::Number(h))]),
+                    Op::Command {
+                        id: 4,
+                        command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+                    },
+                    style_op(
+                        4,
+                        &[
+                            ("width", StyleValue::Number(width)),
+                            ("height", StyleValue::Number(18.7)),
+                        ],
+                    ),
+                ],
+            );
+            let batch = c.commit().unwrap();
+            let followed = batch.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::ScrollBy { id: 2, dy, .. } if dy.0 > 0.0
+                )
+            }) || !scroll_tos(&batch).is_empty();
+            assert!(
+                followed,
+                "1px rounding jitter on fractional label must not suppress follow_end (scale={scale}, step={step})"
+            );
+        }
+    }
+}
+
+#[test]
+fn follow_end_keeps_its_place_for_main_axis_reveals_in_rows_and_footer() {
+    // Row's own root view grows 50 -> 350 under its own animateLayout.
+    {
+        let (mut c, last) = list_following_its_end(false);
+        apply(
+            &mut c,
+            styled_view(3, last, &[("height", StyleValue::Number(50.0))]),
+        );
+        c.commit();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: 3,
+                    command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+                },
+                style_op(3, &[("height", StyleValue::Number(350.0))]),
+            ],
+        );
+        assert!(last_row_resized(&mut c, last, 350.0).1.is_empty());
+    }
+    // Padded closed region (height 0 + 8pt vertical padding = 16pt) reveals to 166pt.
+    {
+        let (mut c, last) = list_following_its_end(false);
+        apply(
+            &mut c,
+            styled_view(
+                3,
+                last,
+                &[
+                    ("height", StyleValue::Number(0.0)),
+                    ("paddingTop", StyleValue::Number(8.0)),
+                    ("paddingBottom", StyleValue::Number(8.0)),
+                ],
+            ),
+        );
+        c.commit();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: 3,
+                    command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+                },
+                style_op(
+                    3,
+                    &[
+                        ("height", StyleValue::Number(150.0)),
+                        ("paddingTop", StyleValue::Number(8.0)),
+                        ("paddingBottom", StyleValue::Number(8.0)),
+                    ],
+                ),
+            ],
+        );
+        assert!(last_row_resized(&mut c, last, 200.0).1.is_empty());
+    }
+    // Panel mounted in the same commit as its reveal (previous frame is NaN).
+    {
+        let (mut c, last) = list_following_its_end(false);
+        let mut ops = styled_view(3, last, &[("height", StyleValue::Number(150.0))]);
+        ops.push(Op::Command {
+            id: 3,
+            command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+        });
+        apply(&mut c, ops);
+        assert!(last_row_resized(&mut c, last, 200.0).1.is_empty());
+    }
+    // Collapsible region in the list's footer reveals.
+    {
+        let (mut c, _last) = list_following_its_end(false);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Cell,
+                },
+                Op::SetProp {
+                    id: 3,
+                    prop: Prop::Slot(CellSlot::Footer),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                style_op(4, &[("height", StyleValue::Number(30.0))]),
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let at = scrolled(&batch, 4600.0);
+        c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+        c.commit();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: 4,
+                    command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+                },
+                style_op(4, &[("height", StyleValue::Number(180.0))]),
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(scrolled(&batch, at), at);
     }
 }
 
@@ -2647,6 +3219,68 @@ fn each_root_view_has_its_own_overlay_area_and_presses_beyond_it() {
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 10), Some(rect(8.0, 220.0, 360.0, 200.0)));
     assert_eq!(beyond(&batch), Some(false));
+}
+
+/// A horizontal scroll view laid out right to left tells the platforms to
+/// read its content from the right, and again as its direction or its axis
+/// changes. A list does not: its cells' frames count from its start.
+#[test]
+fn a_right_to_left_scroll_view_is_read_from_the_right() {
+    let read = |c: &mut Core<FakeEngine>, id: NodeId| {
+        c.commit().and_then(|batch| {
+            batch.items.iter().rev().find_map(|i| match i {
+                MountItem::ViewProps { id: i, props } if *i == id => Some(props.right_to_left),
+                _ => None,
+            })
+        })
+    };
+    let create = |id, tag, parent, direction: &'static str| {
+        let mut ops = vec![
+            Op::Create { id, tag },
+            Op::SetProp {
+                id,
+                prop: Prop::Horizontal(true),
+            },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ];
+        if !direction.is_empty() {
+            ops.push(style_op(
+                id,
+                &[("direction", StyleValue::Str(direction.into()))],
+            ));
+        }
+        ops
+    };
+    let mut c = core();
+    apply(&mut c, create(2, Tag::Scroll, ROOT_ID, "rtl"));
+    assert_eq!(read(&mut c, 2), Some(true));
+    apply(&mut c, create(3, Tag::Scroll, ROOT_ID, ""));
+    assert_eq!(read(&mut c, 3), None);
+    apply(&mut c, create(4, Tag::List, ROOT_ID, "rtl"));
+    assert_ne!(read(&mut c, 4), Some(true));
+    // The direction can be a parent's.
+    apply(&mut c, create(5, Tag::View, ROOT_ID, "rtl"));
+    apply(&mut c, create(6, Tag::Scroll, 5, ""));
+    assert_eq!(read(&mut c, 6), Some(true));
+    let direct = |to: &'static str| vec![style_op(2, &[("direction", StyleValue::Str(to.into()))])];
+    apply(&mut c, direct("ltr"));
+    assert_eq!(read(&mut c, 2), Some(false));
+    apply(&mut c, direct("rtl"));
+    assert_eq!(read(&mut c, 2), Some(true));
+    let horizontal = |on| {
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(on),
+        }]
+    };
+    apply(&mut c, horizontal(false));
+    assert_eq!(read(&mut c, 2), Some(false));
+    apply(&mut c, horizontal(true));
+    assert_eq!(read(&mut c, 2), Some(true));
 }
 
 /// A list in its parent's viewport is a plain view: its props tell the

@@ -1164,9 +1164,9 @@ pub(crate) fn watch_window(window: &gtk::Window, surface: &Rc<Surface>, id: Node
 pub(crate) fn unwatch_window(surface: &Surface, id: NodeId) {
     let surface_key = surface.key();
     XEVENT_STATE.with_borrow_mut(|state| {
-        state
-            .windows
-            .retain(|w| w.surface.strong_count() > 0 && !(w.surface_key == surface_key && w.id == id));
+        state.windows.retain(|w| {
+            w.surface.strong_count() > 0 && !(w.surface_key == surface_key && w.id == id)
+        });
     });
 }
 
@@ -1221,6 +1221,12 @@ pub(crate) fn watch_workarea(surface: &Rc<Surface>) {
 /// compensating for `_NET_FRAME_EXTENTS` and `_GTK_FRAME_EXTENTS`.
 /// Returns `None` outside X11 or before the window is realized.
 pub(crate) fn window_origin(window: &gtk::Window) -> Option<Point<Points>> {
+    window_origins(window).map(|(outer, _)| outer)
+}
+
+/// [`window_origin`], and where the window's own content starts: below the
+/// title bar and inside the borders the window manager draws, if any.
+pub(crate) fn window_origins(window: &gtk::Window) -> Option<(Point<Points>, Point<Points>)> {
     let surface = window.surface()?;
     let scale = window_scale(window);
     X11::with(|x11| {
@@ -1250,7 +1256,8 @@ pub(crate) fn window_origin(window: &gtk::Window) -> Option<Point<Points>> {
             }
             let net = x11.read_extents(xid, x11.atom_net_frame_extents);
             let gtk = x11.read_extents(xid, x11.atom_gtk_frame_extents);
-            Some(visible_origin_from_client((dest_x, dest_y), net, gtk, scale))
+            let at = |net| visible_origin_from_client((dest_x, dest_y), net, gtk, scale);
+            Some((at(net), at(FrameExtentsPx::default())))
         })
     })
     .flatten()
@@ -1327,7 +1334,13 @@ pub(crate) fn external_move_for_test(window: &gtk::Window, origin: Point<Points>
             let gtk = x11.read_extents(xid, x11.atom_gtk_frame_extents);
             let target = move_target_from_visible(origin, gtk, scale);
             let use_net = x11.wm_supports(x11.atom_net_moveresize_window);
-            Some((xid, target, use_net, x11.root, x11.atom_net_moveresize_window))
+            Some((
+                xid,
+                target,
+                use_net,
+                x11.root,
+                x11.atom_net_moveresize_window,
+            ))
         }) else {
             return;
         };
@@ -1439,14 +1452,25 @@ pub(crate) fn spawn_test_strut_window(top_px: i32) -> Option<TestStrutWindow> {
                 sym::<unsafe extern "C" fn(*mut Display, XWindow) -> c_int>(lib, c"XDestroyWindow"),
                 sym::<unsafe extern "C" fn(*mut Display) -> c_int>(lib, c"XFlush"),
                 sym::<unsafe extern "C" fn(*mut Display, c_int) -> c_int>(lib, c"XSync"),
-            ) else {
+            )
+            else {
                 return None;
             };
             let dpy = open(std::ptr::null());
             if dpy.is_null() {
                 return None;
             }
-            let win = create_simple(dpy, root, 0, 0, root_w.max(1) as c_uint, top_px.max(1) as c_uint, 0, 0, 0);
+            let win = create_simple(
+                dpy,
+                root,
+                0,
+                0,
+                root_w.max(1) as c_uint,
+                top_px.max(1) as c_uint,
+                0,
+                0,
+                0,
+            );
             let atom_type = intern(dpy, c"_NET_WM_WINDOW_TYPE".as_ptr(), 0);
             let atom_dock = intern(dpy, c"_NET_WM_WINDOW_TYPE_DOCK".as_ptr(), 0);
             change_prop(
@@ -1534,10 +1558,9 @@ pub(crate) fn has_wm_for_test() -> bool {
                 if lib.is_null() {
                     return false;
                 }
-                let Some(intern) = sym::<unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom>(
-                    lib,
-                    c"XInternAtom",
-                ) else {
+                let Some(intern) = sym::<
+                    unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom,
+                >(lib, c"XInternAtom") else {
                     return false;
                 };
                 intern(x11.dpy, c"_NET_SUPPORTING_WM_CHECK".as_ptr(), 1)
