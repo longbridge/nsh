@@ -133,7 +133,7 @@ Things that were found the hard way. Read the section of the area you change bef
   main tree are skipped.
 - **Taffy defaults are CSS semantics**; `Style::default()` switches to RN semantics: column, flexShrink 0, alignContent flex-start (stored as `normal` and
   resolved per display by `style::resolve_normal_alignment`, so grids keep CSS's `normal`), position relative,
-  and min sizes 0 (an unset or `auto` `minWidth` / `minHeight` is 0). Taffy's `auto` minimum is CSS's automatic minimum size (the
+  and min sizes 0 (an unset `minWidth` / `minHeight` is 0). Taffy's `auto` minimum is CSS's automatic minimum size (the
   min-content size); text has no cheap min-content and reports its natural width, so `flex: 1` text in a row could not shrink and
   overflowed instead of wrapping. Yoga has no automatic minimum.
 - **A container sized by its content works out its width first, then lays its items out at it** (`layout_tree::compute_flex_layout`), when
