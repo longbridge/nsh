@@ -2778,11 +2778,16 @@ first frames and commits are cold and not counted. Without a monitor nothing is 
 per frame). Other platforms need only call `record_work` / `vsync` / `record_latency` where the macOS surface does and
 draw a panel.
 
-Android (`nsh-platform-android`'s `fps.rs`) logs the `nsh::fps` line iOS does, with no panel. The UI thread's work is
-Java's, so `NshView` times it while `measuring`: a batch applied (`Mounter.apply`, `drain`), the native animations of a
+Android (`nsh-platform-android`'s `fps.rs`) logs the same frame and commit statistics as iOS in `nsh::fps`, plus the
+time batches wait for the UI thread (`hop`). There is no panel. Java does the UI thread's work, so `NshView` times it
+while `measuring`: a batch applied (`Mounter.apply`, `drain`), the native animations of a
 `Choreographer` frame with their bound values (`tick`) and a scroll view's move with what follows it (`scroll`),
 each reported with `Native.perfWork`; a frame callback of its own closes a frame at every display refresh
-(`Native.perfVsync`, the period from `Display.getRefreshRate`). Off, the cost is one field read per batch, frame and
+(`Native.perfVsync`, the period from `Display.getRefreshRate`). `NshView.submit` also stamps a batch on the engine
+thread, and `Native.perfHop` reports how long it waited for the UI thread (`hop`, the macOS panel's `HOP`). A batch
+can wait for earlier batches to finish applying or for other work on the UI thread. The log cannot distinguish
+the two. A long `drain` means the batch itself took a long time to apply. The bytes are
+encoded before the stamp, so their cost is in neither. Off, the cost is two volatile field reads per batch and one per frame and
 scroll event. `NSH_FPS` (an `nsh.env.NSH_FPS` extra from `nsh run --fps` / `nsh test --fps`) turns it on when the
 view is made; the app's `setFpsEnabled` arrives as `Mounter` command kind 73; an engine started while it runs gets it
 in its setup.
