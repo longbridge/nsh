@@ -13117,6 +13117,7 @@ class Player {
     } catch (error) {
       console.warn("[nsh] iframe viewport host:", error);
     }
+    this.keepUndrawnFocus();
     const channel = new MessageChannel();
     release = () => { channel.port1.postMessage("release"); channel.port1.close(); };
     channel.port1.onmessage = ({ data }) => {
@@ -13138,6 +13139,39 @@ class Player {
     // Send after this document's load, including for initially open dialogs.
     if (document.readyState === "complete") request();
     else window.addEventListener("load", request, { once: true });
+  }
+
+  /** Chrome stops drawing an iframe of another origin for a moment as its host lifts it or puts it back, and a layout
+   * of its page in that moment drops the page's focus. Once the page is drawn the focus goes back, or to the alert
+   * opened meanwhile. Neither the app nor the player hears that it left and came back. */
+  keepUndrawnFocus() {
+    if (this.undrawnFocus) return;
+    const quiet = (e) => e.stopImmediatePropagation();
+    const back = (target) => {
+      if (!document.hasFocus()) {
+        addEventListener("focus", () => back(target), { once: true });
+        return;
+      }
+      if (document.activeElement === document.body) {
+        const alert = this.dialogs?.[this.dialogs.length - 1];
+        if (alert && !alert.contains(target)) alert._focus?.focus({ preventScroll: true });
+        else {
+          for (const type of ["focus", "focusin"]) addEventListener(type, quiet, true);
+          target.focus({ preventScroll: true });
+          for (const type of ["focus", "focusin"]) removeEventListener(type, quiet, true);
+        }
+      }
+      if (document.activeElement === target) return;
+      // It lost the focus after all.
+      target.dispatchEvent(new FocusEvent("blur"));
+      target.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    };
+    this.undrawnFocus = (e) => {
+      if (!this.root.contains(e.target) || !e.isTrusted || document.documentElement.getClientRects().length) return;
+      quiet(e);
+      if (e.type === "blur") requestAnimationFrame(() => back(e.target));
+    };
+    for (const type of ["blur", "focusout"]) addEventListener(type, this.undrawnFocus, true);
   }
 
   releaseFrame(el) {
