@@ -1215,6 +1215,10 @@ impl<M: TextEngine> Core<M> {
             let on_grid = self.layout.grid().is_some();
             let unrounded = (!hidden && !on_grid)
                 .then(|| content_box(self.layout.unrounded_layout(layout)).size);
+            let unrounded_width = content_box(self.layout.unrounded_layout(layout))
+                .size
+                .width
+                .0;
             let measured_width = unrounded.map(|size| snap_to_pixel(size.width, ratio));
             // Attachments that take another size in this box's width build
             // the text again: it is laid out with them in another round.
@@ -1230,6 +1234,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             cx.content_box = content;
+            cx.unrounded_width = unrounded_width;
             // The width its text was last laid out at. Out of the layout
             // (`display: none`, below) it was laid out at none: shown again,
             // it takes a width, which continues no burst of widths.
@@ -1273,6 +1278,7 @@ impl<M: TextEngine> Core<M> {
                         engine.layout(&engine.prepare(&AttributedText::default()), content.size);
                     cx.laid_out = Some(LaidText {
                         content,
+                        width: content.size.width,
                         layout: layout.clone(),
                         text: cx.text.clone(),
                         shared: None,
@@ -1324,7 +1330,19 @@ impl<M: TextEngine> Core<M> {
                 // within a pixel of the box Taffy measured, `typeset_width` would
                 // take that width back and put the last line's word back up.
                 let typeset = |rounded: Points| if narrowed { rounded } else { typeset(rounded) };
-                if let Some((text, layout)) = cx.remount_metadata(content) {
+                let size = content.size;
+                let width = if fit.is_none() {
+                    typeset(size.width)
+                } else if on_grid {
+                    size.width
+                } else {
+                    snap_to_pixel(size.width, ratio)
+                };
+                // Whether its last layout is the one for this box.
+                let stands = cx.laid_out.as_ref().is_some_and(|l| {
+                    l.content == content && (l.width == width || keeps_lines(cx, l, size))
+                });
+                if stands && let Some((text, layout)) = cx.remount_metadata(content) {
                     self.mount.push(MountItem::Text {
                         id,
                         text,
@@ -1333,20 +1351,12 @@ impl<M: TextEngine> Core<M> {
                     });
                     break 'text;
                 }
-                let size = content.size;
                 if let Some(min) = fit {
                     // Shrunk to fit: its own text, laid out on its own.
-                    if matches!(&cx.laid_out, Some(l) if l.content == content) {
+                    if stands {
                         break 'text;
                     }
-                    let fit_size = Size::new(
-                        if on_grid {
-                            size.width
-                        } else {
-                            snap_to_pixel(size.width, ratio)
-                        },
-                        size.height,
-                    );
+                    let fit_size = Size::new(width, size.height);
                     let (text, prepared) = fitted(engine, cache, cx, fit_size, min);
                     let text_layout = engine.layout(&prepared, fit_size);
                     commit_text(
@@ -1360,6 +1370,7 @@ impl<M: TextEngine> Core<M> {
                         key,
                         id,
                         content,
+                        width,
                         text,
                         text_layout,
                         report_lines,
@@ -1371,16 +1382,13 @@ impl<M: TextEngine> Core<M> {
                 // before rounding: rounding its edges to device pixels can take
                 // most of a pixel off a box as tall as its lines.
                 let box_height = unrounded.map_or(size.height, |u| size.height.max(u.height));
-                if let Some(lines) =
-                    lines_in_box(engine, cache, cx, typeset(size.width), box_height)
-                {
+                if let Some(lines) = lines_in_box(engine, cache, cx, width, box_height) {
                     // A box shorter than its lines (a fixed height, no or a
                     // larger `numberOfLines`): the lines that fit, the last one
                     // cut as the text says (an ellipsis by default, `text-clip`
                     // none), as CoreText does in a frame. Laid out on its own,
                     // as a fitted text.
-                    if matches!(&cx.laid_out, Some(l) if l.content == content && l.text.max_lines == lines)
-                    {
+                    if stands && matches!(&cx.laid_out, Some(l) if l.text.max_lines == lines) {
                         break 'text;
                     }
                     let mut clamped = (*cx.text).clone();
@@ -1388,8 +1396,7 @@ impl<M: TextEngine> Core<M> {
                     let text = Arc::new(clamped);
                     cache.prepares += 1;
                     let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
-                    let text_layout =
-                        engine.layout(&prepared, Size::new(typeset(size.width), size.height));
+                    let text_layout = engine.layout(&prepared, Size::new(width, size.height));
                     commit_text(
                         engine,
                         &self.geometry_engine,
@@ -1401,6 +1408,7 @@ impl<M: TextEngine> Core<M> {
                         key,
                         id,
                         content,
+                        width,
                         text,
                         text_layout,
                         report_lines,
@@ -1412,16 +1420,18 @@ impl<M: TextEngine> Core<M> {
                 // layout kept from before was reported when it was made, and a
                 // layout shared with another text is new to this one.
                 let (text_layout, typeset_again, shared_key) = match &cx.laid_out {
-                    Some(l) if l.content == content => break 'text,
+                    Some(_) if stands => break 'text,
                     // Only moved (padding, vertical alignment): the same layout.
-                    Some(l) if l.content.size == size => (l.layout.clone(), false, l.shared),
+                    Some(l) if l.content.size == size && l.width == width => {
+                        (l.layout.clone(), false, l.shared)
+                    }
                     // Another width with the same lines in the same places: what
                     // a window's resize does to most text, typeset for nothing.
                     Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false, l.shared),
                     _ => {
                         // A box another text of the same content laid out
                         // before shows the same layout (`shares_layout`).
-                        let box_size = Size::new(typeset(size.width), size.height);
+                        let box_size = Size::new(width, size.height);
                         let shareable = shares_layout(engine, cache, cx);
                         let shared = shareable
                             .then(|| {
@@ -1464,6 +1474,7 @@ impl<M: TextEngine> Core<M> {
                     key,
                     id,
                     content,
+                    width,
                     text,
                     text_layout,
                     report_lines && typeset_again,

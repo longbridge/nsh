@@ -258,9 +258,11 @@ impl<M: TextEngine> Core<M> {
         }
         if kind == Kind::Text {
             // Its padding or border can change where its lines go in a frame
-            // that stays (a box of a fixed width), which `set_frame` leaves.
+            // that stays (a box of a fixed width), which `set_frame` leaves,
+            // and so can a box that rounds to the same frame.
             if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
-                && cx.content_box != content_box(&l)
+                && (cx.content_box != content_box(&l)
+                    || cx.unrounded_width != content_box(&unrounded).size.width.0)
             {
                 self.queue_text(key);
             }

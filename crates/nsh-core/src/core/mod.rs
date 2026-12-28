@@ -1745,6 +1745,9 @@ struct TextContext<P> {
     /// it again ([`Core::emit_frames_in`]). [`LaidText::content`] is where
     /// its lines went, which can differ (`align-middle`, `text-nowrap`).
     content_box: Bounds<Points>,
+    /// The width of that box before it was rounded to device pixels: with
+    /// another one the text may fit otherwise in the same frame.
+    unrounded_width: f32,
     /// The width of the content box its attachments are laid out in (that
     /// of its last final layout, [`Core::fit_attachments`]); `None` until
     /// it has one, when they take their max-content width.
@@ -1875,6 +1878,10 @@ fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
 /// The final text can have fitted font sizes, so retain it with its layout.
 struct LaidText {
     content: Bounds<Points>,
+    /// The width its lines were typeset in ([`typeset_width`]): boxes that
+    /// round to the same `content` can differ by a fraction of a pixel,
+    /// which a line may need.
+    width: Points,
     layout: TextLayout,
     text: Arc<AttributedText>,
     /// `(layout_hash, box_size)` when the layout is shareable: put back in
@@ -1911,6 +1918,7 @@ impl<P> TextContext<P> {
             baseline: None,
             laid_out: None,
             content_box: Bounds::default(),
+            unrounded_width: 0.0,
             attachment_width: None,
             metadata_changed: false,
             pretty: None,
@@ -1941,6 +1949,7 @@ impl<P> TextContext<P> {
             estimated_at: self.estimated_at,
             laid_out: None,
             content_box: Bounds::default(),
+            unrounded_width: 0.0,
             attachment_width: self.attachment_width,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),

@@ -4277,6 +4277,84 @@ fn text_a_hair_over_a_pixel_wide_keeps_its_line() {
     }
 }
 
+/// A one-line text (3) cut in a box a fraction of a pixel too narrow for it,
+/// which starts between two pixels: its frame is as wide as the whole text's.
+/// Given room, it is typeset again though its frame stays.
+#[test]
+fn a_text_cut_by_a_fraction_of_a_pixel_is_whole_once_it_has_room() {
+    // Its five characters take 38.5 points.
+    let mut c = Core::new(crate::text::ApproxTextEngine, size_pt(320.0, 480.0));
+    at_ratio(&mut c, 2.0);
+    let width = |width| {
+        style_op(
+            2,
+            &[
+                ("flexDirection", StyleValue::Str("row")),
+                ("alignSelf", StyleValue::Str("flex-start")),
+                ("marginLeft", StyleValue::Number(0.2)),
+                ("width", StyleValue::Number(width)),
+            ],
+        )
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "label".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            width(38.1),
+            style_op(
+                3,
+                &[
+                    ("flexShrink", StyleValue::Number(1.0)),
+                    ("numberOfLines", StyleValue::Number(1.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let typeset = |batch: &MountBatch| {
+        batch
+            .items
+            .iter()
+            .filter(|i| matches!(i, MountItem::Text { id: 3, .. }))
+            .count()
+    };
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 3).unwrap().size.width, px(38.5));
+    assert_eq!(typeset(&batch), 1);
+    c.apply(width(200.0)).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 3), None);
+    assert_eq!(typeset(&batch), 1);
+    // More room changes nothing about it.
+    c.apply(width(210.0)).unwrap();
+    assert!(c.commit().is_none_or(|batch| typeset(&batch) == 0));
+}
+
 #[test]
 fn padded_text_as_wide_as_its_content_keeps_its_line_at_fractional_ratios() {
     // A bordered and padded label (a stamp on a tile), absolutely placed at
