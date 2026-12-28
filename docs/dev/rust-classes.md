@@ -228,7 +228,10 @@ For that, two choices of the first version change:
   must still be declared elsewhere), `#[prop(skip_none)]` on an `Option` field leaves it out when `None` rather
   than `null` (`process`' exit `error`), and `#[prop(nullable)]` on an `Option` field emits a required nullable
   TypeScript property (`field: T | null`) instead of an optional one (`from_js` still treats a missing key as
-  `None`, so this narrows only the `.d.ts` type).
+  `None`, so this narrows only the `.d.ts` type). A `JsObject` with type parameters is declared once with them
+  (`export interface Page<T>`) and named with its arguments (`Page<User>`). An enum's get their `JsValue` bound from
+  the derive; a struct's need one written out (`struct Page<T: JsValue>`), without which TypeScript has no parameter.
+  Other bounds can only be what std derives, `Send`, `Sync` and `'static`.
 - **Interfaces**: `#[class(interface)]` on the struct makes a class whose objects come from members only: its
   module exports no value of it and TypeScript declares an `interface` (`fs/promises`' `Stats`); it has no
   constructor or statics. Its getters are read once when its object is made, as own enumerable data properties

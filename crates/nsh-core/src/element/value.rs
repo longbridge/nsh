@@ -1873,6 +1873,61 @@ mod tests {
         assert_eq!(from_json::<TreeNode>(&json).unwrap(), tree);
     }
 
+    /// A page of rows.
+    #[derive(Debug, PartialEq, JsObject)]
+    struct Page<T: JsValue> {
+        rows: Vec<T>,
+    }
+
+    /// A call's outcome.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "type")]
+    enum Outcome<T, E> {
+        Ok { value: T },
+        Err { error: E },
+    }
+
+    #[test]
+    fn generic_types_round_trip_and_declare_their_parameters_once() {
+        use crate::element::{TsTypes, from_json, to_json};
+
+        let mut types = TsTypes::default();
+        assert_eq!(Page::<u32>::ts_type(&mut types), "Page<number>");
+        assert_eq!(
+            Outcome::<Page<TreeNode>, String>::ts_type(&mut types),
+            "Outcome<Page<TreeNode>, string>"
+        );
+        let decl = types.declarations().collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            decl,
+            concat!(
+                "/** A call's outcome. */\n",
+                "export type Outcome<T, E> =\n",
+                "  | { type: \"ok\"; value: T }\n",
+                "  | { type: \"err\"; error: E };\n",
+                "/** A page of rows. */\n",
+                "export interface Page<T> {\n",
+                "  rows: (T)[];\n",
+                "}\n",
+                "/** A recursive tree node. */\n",
+                "export type TreeNode =\n",
+                "  | { type: \"leaf\"; label: string }\n",
+                "  | { type: \"branch\"; children: (TreeNode)[] };",
+            )
+        );
+
+        let page: Outcome<Page<u32>, String> = Outcome::Ok {
+            value: Page { rows: vec![1, 2] },
+        };
+        let json = serde_json::json!({ "type": "ok", "value": { "rows": [1, 2] } });
+        assert_eq!(to_json(&page).unwrap(), json);
+        assert_eq!(
+            from_json::<Outcome<Page<u32>, String>>(&json).unwrap(),
+            page
+        );
+        assert!(from_json::<Outcome<Page<String>, String>>(&json).is_err());
+    }
+
     /// Pure unit tagged enum (verifies no unused `types` warning).
     #[derive(Debug, PartialEq, JsObject)]
     #[prop(tag = "status")]
