@@ -1,5 +1,7 @@
 //! The Windows zone that both the device settings and local dates follow.
 
+use std::cell::RefCell;
+
 use windows_sys::{
     Win32::System::{
         LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
@@ -25,8 +27,34 @@ impl TimeZone {
         }
         let key = &info.TimeZoneKeyName;
         let len = key.iter().position(|&c| c == 0).unwrap_or(key.len());
-        Self::parse(&iana_name(&key[..len])?)
+        zone_for(&key[..len], iana_name)
     }
+}
+
+/// Read the Windows setting on every call, but only ask ICU again when
+/// the key changes. Each thread keeps one mapping, so a JS host and the
+/// window thread never wait on each other.
+fn zone_for(key: &[u16], lookup: impl FnOnce(&[u16]) -> Option<String>) -> Option<TimeZone> {
+    struct Mapping {
+        key: Box<[u16]>,
+        zone: TimeZone,
+    }
+    crate::pooled_thread_local! {
+        static LAST: RefCell<Option<Mapping>> = const { RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        if let Some(hit) = last.borrow().as_ref()
+            && hit.key.as_ref() == key
+        {
+            return Some(hit.zone);
+        }
+        let zone = TimeZone::parse(&lookup(key)?)?;
+        *last.borrow_mut() = Some(Mapping {
+            key: key.into(),
+            zone,
+        });
+        Some(zone)
+    })
 }
 
 /// The IANA name of the Windows zone `key` (`W. Europe Standard Time`:
@@ -35,7 +63,7 @@ impl TimeZone {
 /// it is missing.
 fn iana_name(key: &[u16]) -> Option<String> {
     type ToIana = unsafe extern "C" fn(*const u16, i32, *const u8, *mut u16, i32, *mut i32) -> i32;
-    // Only the function is constant. The user can change the system zone.
+    // The ICU function is shared by all threads.
     static TO_IANA: std::sync::OnceLock<Option<ToIana>> = std::sync::OnceLock::new();
     let to_iana = (*TO_IANA.get_or_init(|| {
         // SAFETY: system libraries by name, from System32 only, kept
@@ -70,4 +98,29 @@ fn iana_name(key: &[u16]) -> Option<String> {
         return None;
     }
     String::from_utf16(name.get(..len as usize)?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_successful_zone_is_reused() {
+        let pacific: Vec<_> = "Pacific Standard Time".encode_utf16().collect();
+        let japan: Vec<_> = "Tokyo Standard Time".encode_utf16().collect();
+        let la = TimeZone::parse("America/Los_Angeles").unwrap();
+        let tokyo = TimeZone::parse("Asia/Tokyo").unwrap();
+        let cached = |_: &[u16]| unreachable!("the Windows key has not changed");
+        assert_eq!(zone_for(&pacific, |_| Some(la.as_str().into())), Some(la));
+        assert_eq!(zone_for(&pacific, cached), Some(la));
+        // A failed lookup neither returns the old zone nor poisons the new key.
+        assert_eq!(zone_for(&japan, |_| None), None);
+        assert_eq!(zone_for(&pacific, cached), Some(la));
+        assert_eq!(
+            zone_for(&japan, |_| Some(tokyo.as_str().into())),
+            Some(tokyo)
+        );
+        assert_eq!(zone_for(&japan, cached), Some(tokyo));
+        assert_eq!(zone_for(&pacific, |_| None), None);
+    }
 }
