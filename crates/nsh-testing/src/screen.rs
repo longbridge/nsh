@@ -17,7 +17,7 @@ use nsh_core::{
     EventKind, EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation,
     MountBatch, MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size,
     StickyCell, ViewKind,
-    element::{ClipboardItem, PropEnum},
+    element::{ClipboardImage, ClipboardItem, PropEnum},
     input::{HitArea, ScrollShare, hit_area},
     keymap::Keystroke,
     platform::Os,
@@ -106,6 +106,8 @@ struct SheetState {
     app: Option<SheetDetent>,
     /// `grabber`.
     grabber: bool,
+    /// `largestUndimmedDetent`.
+    undimmed: Option<SheetDetent>,
 }
 
 impl SheetState {
@@ -128,23 +130,36 @@ impl SheetState {
             detents: config.detents.clone(),
             app: config.detent,
             grabber: config.grabber,
+            undimmed: config.largest_undimmed_detent,
         })
     }
 
     /// The detent it rests at, on a screen `screen` tall.
     fn resting(&self, screen: Points) -> Option<SheetDetent> {
         self.resting.or_else(|| {
-            let height = |d: &SheetDetent| match *d {
-                SheetDetent::Medium => screen.0 * 0.5,
-                SheetDetent::Large => screen.0,
-                SheetDetent::Height(height) => height.0.min(screen.0),
-                SheetDetent::Fraction(fraction) => screen.0 * fraction.0.clamp(0.0, 1.0),
-            };
-            self.detents
-                .iter()
-                .copied()
-                .min_by(|a, b| height(a).total_cmp(&height(b)))
+            let height = |d| detent_height(d, screen);
+            let detents = self.detents.iter().copied();
+            detents.min_by(|&a, &b| height(a).total_cmp(&height(b)))
         })
+    }
+
+    /// Whether what is behind it takes touches, on a screen `screen` tall: it
+    /// rests at its largest undimmed detent or at a lower one.
+    fn is_undimmed(&self, screen: Points) -> bool {
+        let height = |d| detent_height(d, screen);
+        let most = self.undimmed.filter(|d| self.detents.contains(d));
+        most.zip(self.resting(screen))
+            .is_some_and(|(most, at)| height(at) <= height(most))
+    }
+}
+
+/// How high a sheet rests at `detent` on a screen `screen` tall.
+fn detent_height(detent: SheetDetent, screen: Points) -> f32 {
+    match detent {
+        SheetDetent::Medium => screen.0 * 0.5,
+        SheetDetent::Large => screen.0,
+        SheetDetent::Height(height) => height.0.min(screen.0),
+        SheetDetent::Fraction(fraction) => screen.0 * fraction.0.clamp(0.0, 1.0),
     }
 }
 
@@ -222,9 +237,17 @@ pub struct Screen {
     /// The item on the clipboard: its text, and the HTML written with it
     /// (`Clipboard.write`).
     clipboard: Option<ClipboardItem>,
+    /// The image on the clipboard in place of an item
+    /// (`Clipboard.writeImage`), if [`Self::keeps_images`].
+    clipboard_image: Option<ClipboardImage>,
+    /// Whether the clipboard is this model's, as in a headless run. In a
+    /// native one the platform keeps and reads the images.
+    keeps_images: bool,
     /// Clipboard reads to answer: the request, and whether it asks only if
     /// the clipboard holds text.
     clipboard_reads: Vec<(u32, bool)>,
+    /// The same for an image.
+    clipboard_image_reads: Vec<(u32, bool)>,
     /// The `Image.getSize` / `Image.prefetch` requests to answer.
     image_infos: Vec<u32>,
     /// The source each image view is loading, until a test fails it
@@ -1241,14 +1264,21 @@ impl Screen {
                 self.closed_dialogs.insert(*dialog);
             }
             Command::SetClipboard(text) => self.set_clipboard(Some(text.clone())),
-            Command::SetClipboardItem(item) => self.clipboard = Some(item.clone()),
+            Command::SetClipboardItem(item) => {
+                self.clipboard = Some(item.clone());
+                self.clipboard_image = None;
+            }
             // An image replaces the text.
-            Command::SetClipboardImage(_) => {
-                self.clipboard = None;
+            Command::SetClipboardImage(_) if !self.keeps_images => self.clipboard = None,
+            Command::SetClipboardImage(uri) => {
+                if let Some(image) = nsh_core::platform::clipboard::kept_image(uri) {
+                    self.clipboard = None;
+                    self.clipboard_image = Some(image);
+                }
             }
             Command::ReadClipboard { id, has_only } => self.clipboard_reads.push((*id, *has_only)),
-            Command::ReadClipboardImage { .. } => {
-                self.unsupported.push("reading an image from the clipboard");
+            Command::ReadClipboardImage { id, has_only } => {
+                self.clipboard_image_reads.push((*id, *has_only));
             }
             Command::ReadClipboardFiles { .. } => {
                 self.unsupported.push("reading files from the clipboard");
@@ -2145,6 +2175,11 @@ impl Screen {
         self.native_header = Some(native_header);
     }
 
+    /// The clipboard's images are kept here.
+    pub(crate) fn keep_images(&mut self) {
+        self.keeps_images = true;
+    }
+
     /// Its scroll views are `os`'s.
     pub(crate) fn set_os(&mut self, os: Os) {
         self.os = Some(os);
@@ -2645,17 +2680,28 @@ impl Screen {
         self.clipboard.as_ref()
     }
 
+    /// The image on the clipboard (`Clipboard.writeImage`), in a headless run.
+    pub(crate) fn clipboard_image(&self) -> Option<&ClipboardImage> {
+        self.clipboard_image.as_ref()
+    }
+
     pub(crate) fn set_clipboard(&mut self, text: Option<String>) {
         self.clipboard = text.map(|text| {
             let mut item = ClipboardItem::default();
             item.text = text;
             item
         });
+        self.clipboard_image = None;
     }
 
     /// The clipboard reads asked since the last call.
     pub(crate) fn take_clipboard_reads(&mut self) -> Vec<(u32, bool)> {
         std::mem::take(&mut self.clipboard_reads)
+    }
+
+    /// The same for an image.
+    pub(crate) fn take_clipboard_image_reads(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.clipboard_image_reads)
     }
 
     /// What the app asked that only a real platform answers, since the
@@ -3515,6 +3561,19 @@ impl Screen {
             }
             id = self.nodes.get(&id).and_then(|v| v.parent)?;
         }
+    }
+
+    /// The view of a dialog over `target` that takes a pointer at the middle
+    /// of what shows of it. An iOS sheet that leaves what is behind it usable
+    /// is no such dialog.
+    pub(crate) fn dialog_over(&self, target: NodeId) -> Option<NodeId> {
+        let at = self.visible_bounds_in_root(target)?.center();
+        let hit = self.hit_pointer_for(target, at);
+        let dialog = self.up_to(hit, |v| v.kind == Some(ViewKind::Modal))?;
+        let screen = self.viewport.map_or(Points(0.0), |size| size.height);
+        let sheet = self.nodes.get(&dialog)?.sheet.as_ref();
+        let is_undimmed = self.os == Some(Os::Ios) && sheet.is_some_and(|s| s.is_undimmed(screen));
+        (!is_undimmed && !self.is_inside(target, dialog)).then_some(hit)
     }
 
     /// `id` as a selector a test would write: its test id, else the first
@@ -5389,6 +5448,22 @@ mod tests {
             events.set(EventKind::Touch, false);
             events.set(kind, true);
             assert_eq!(screen.covering(4, at), Some(6), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_model_of_a_native_run_keeps_no_copied_image() {
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAAA=";
+        for headless in [false, true] {
+            let mut screen = Screen::default();
+            if headless {
+                screen.keep_images();
+            }
+            screen.apply(&batch(vec![MountItem::Command {
+                id: nsh_core::ROOT_ID,
+                command: Command::SetClipboardImage(url.into()),
+            }]));
+            assert_eq!(screen.clipboard_image().is_some(), headless);
         }
     }
 

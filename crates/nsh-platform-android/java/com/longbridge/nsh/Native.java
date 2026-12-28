@@ -424,7 +424,8 @@ final class Native {
     static native void pointerInput(long handle);
 
     /**
-     * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}) of
+     * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}, or a drag's
+     * {@code onFileDragOver}) of
      * view {@code id}: the pointer at ({@code x}, {@code y}) in it and at ({@code pageX},
      * {@code pageY}) in its root view (dp), with no button down; {@code modifiers}: 1 Ctrl, 2 Alt,
      * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s; -1 none, the

@@ -4,7 +4,7 @@
 // meanwhile and put round the stage. So the picture that has arrived is the one
 // that stays, and the way back starts as fast. The addresses are real: each is a
 // page of its own when it is loaded, opened in a tab or without scripts.
-import { addCopyButton } from './code-copy';
+import { addCopyButton, initPromptButton } from './code-copy';
 import { askAgain, inBuild, initSource, initStage, initTiles, loadPlayer, loadRuntime, loopsAfter, openEarly, runtimeHere, saveData, schedule, shapeIn, stop, waits, waitsNoMore } from './effects-client';
 import type { Opens } from './effects';
 
@@ -159,6 +159,8 @@ function start({ root }: View) {
   initStage(stage, () => lingers?.stage === stage && lingers.end(true));
   const source = root.querySelector<HTMLElement>('[data-code]')!;
   addCopyButton(source.querySelector('pre')!, initSource(source));
+  const prompt = root.querySelector<HTMLButtonElement>('[data-prompt]');
+  if (prompt) initPromptButton(prompt);
 }
 
 /** Learns what the links of a view open with, and loads it as the reader reaches for one. */
