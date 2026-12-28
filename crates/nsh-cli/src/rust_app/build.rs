@@ -2161,8 +2161,8 @@ pub(super) const DEV_OPTIMIZED_CRATES: &[&str] =
     &["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"];
 
 /// The profile the generated workspace builds release runners with
-/// (`nsh package`): `release` with parallel thin LTO over 16 codegen units
-/// (or fat LTO over 1 codegen unit under `--optimize-size`).
+/// (`nsh package`): `release` with rustc's default local ThinLTO (`lto = false`,
+/// `codegen-units = 16`), or fat LTO over 1 codegen unit under `--optimize-size`.
 pub(super) const RUNNER_PROFILE: &str = "runner";
 /// The directory an Android runtime is written to: a Rust app's library
 /// (`rust`) has no development support, and a development session rebuilds

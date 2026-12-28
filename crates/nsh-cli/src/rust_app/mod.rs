@@ -131,7 +131,7 @@ static RELEASE_HOSTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 /// Set by `nsh package --optimize-size`: release runners link with
 /// single-threaded fat LTO (`lto = "fat"`, `codegen-units = 1`) instead of
-/// parallel thin LTO.
+/// `lto = false` (rustc's default local ThinLTO).
 static OPTIMIZE_SIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The Rust nshm each app described by this command links through Cargo

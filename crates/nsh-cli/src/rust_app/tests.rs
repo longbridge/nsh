@@ -4809,13 +4809,13 @@ panic = \"abort\"
 }
 
 #[test]
-fn release_runners_build_with_thin_lto_and_no_symbols_in_a_profile_of_their_own() {
+fn release_runners_build_with_local_lto_and_no_symbols_in_a_profile_of_their_own() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-runner-prof-{}", std::process::id()));
     let app = app(&dir, &[("app-native", dir.join("native"))], None);
     app.write_workspace().unwrap();
     let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
     let runner = format!(
-        "[profile.{p}]\ninherits = \"release\"\nlto = \"thin\"\ncodegen-units = 16\nstrip = true\n\n[profile.{p}.build-override]\nstrip = \"none\"\n",
+        "[profile.{p}]\ninherits = \"release\"\nlto = false\ncodegen-units = 16\nstrip = true\n\n[profile.{p}.build-override]\nstrip = \"none\"\n",
         p = super::RUNNER_PROFILE
     );
     assert!(manifest.contains(&runner), "{manifest}");

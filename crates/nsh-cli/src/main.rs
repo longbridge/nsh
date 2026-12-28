@@ -1008,8 +1008,8 @@ struct PackageArgs {
     /// feature-trimmed runner from source for TSX apps and links Rust
     /// runners with single-threaded fat LTO (`lto = "fat"`,
     /// `codegen-units = 1`). Without it, TSX apps package from the
-    /// prebuilt runtime / link kit and Rust runners link with parallel
-    /// thin LTO.
+    /// prebuilt runtime / link kit and Rust runners build without
+    /// cross-crate LTO (`lto = false`, 16 codegen units).
     #[arg(long)]
     optimize_size: bool,
 }
