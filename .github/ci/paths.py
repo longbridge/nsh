@@ -56,6 +56,8 @@ WORKFLOWS = {
             "tests/compat/cases/layout/fonts/**",
             # nsh-core's test of Android's event codes.
             "crates/nsh-platform-android/java/com/longbridge/nsh/Native.java",
+            # nsh-js's test of what the browser runtime has to export.
+            "crates/nsh-platform-web/tests/native-exports.txt",
         ],
     },
     "compat.yml": {
