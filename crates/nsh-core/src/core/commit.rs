@@ -369,7 +369,13 @@ impl<M: TextEngine> Core<M> {
             self.layout_roots();
             self.layout_cells();
             for key in relaid {
+                let area = self.nodes[key as usize].rare().overflow;
                 self.emit_frames(key);
+                // The walk stops at the boundary, whose parent may not have
+                // been laid out again.
+                if self.nodes[key as usize].rare().overflow != area {
+                    self.queue_parent_overflow(key);
+                }
             }
             if !commit_anchors.is_empty() {
                 self.keep_resize_anchors(commit_anchors);
