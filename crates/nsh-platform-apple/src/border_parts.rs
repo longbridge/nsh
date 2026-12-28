@@ -1,16 +1,127 @@
 //! Which part of a box each side of a border whose sides differ draws in.
 //!
 //! The macOS and iOS backends fill such a border as one ring per color and
-//! mask each to its sides' parts. A part is where the distance to its side,
-//! in that side's border widths, is less than to any other side. Adjacent
-//! parts meet on the line from the outer corner through the inner one (as
-//! CSS joins differing borders), which runs on into the box until it meets
-//! another: a rounded corner's ring lies whole in the two parts beside it,
-//! however far its arc bends inward. A side without width has no part, so
-//! its neighbours take the whole arc.
+//! mask each to its sides' parts; a dashed or dotted one is a stroke per
+//! side ([`stroke_side`]). A part is where the distance to its side, in that
+//! side's border widths, is less than to any other side. Adjacent parts meet
+//! on the line from the outer corner through the inner one (as CSS joins
+//! differing borders), which runs on into the box until it meets another: a
+//! rounded corner's ring lies whole in the two parts beside it, however far
+//! its arc bends inward. A side without width has no part, so its neighbours
+//! take the whole arc.
 
-use objc2_core_foundation::{CFRetained, CGFloat};
+use nsh_core::{BorderStyle, Borders, CornerRadii};
+use objc2::rc::Retained;
+use objc2_core_foundation::{CFRetained, CGFloat, CGRect};
 use objc2_core_graphics::CGMutablePath;
+use objc2_foundation::{NSArray, NSNumber};
+use objc2_quartz_core::{CAShapeLayer, kCALineCapButt, kCALineCapRound};
+
+use crate::outline::{inset, rounded};
+
+/// Shapes `layer` as side `side`, which has a width, of dashed or dotted
+/// `borders` whose sides differ, on a box `rect` with the corners `radii`: a
+/// line as wide as the side, kept to the side's part of the box. The color is
+/// the caller's.
+pub fn stroke_side(
+    layer: &CAShapeLayer,
+    rect: CGRect,
+    radii: CornerRadii,
+    borders: &Borders,
+    side: usize,
+) {
+    let widths = borders.widths.to_array().map(|w| w.0 as CGFloat);
+    let width = widths[side];
+    let square = radii.is_zero();
+    let line = if square {
+        edge(rect, side, width)
+    } else {
+        let half = borders.widths.to_array()[side] / 2.0;
+        rounded(inset(rect, width / 2.0), radii.inset(half))
+    };
+    layer.setPath(Some(&line));
+    layer.setLineWidth(width);
+    set_dashes(layer, borders.style, width);
+    // Dashes end where a square side does, so without a side next to it
+    // there is nothing to hide, and a list's separators need no mask.
+    let alone = widths[(side + 1) % 4] <= 0.0 && widths[(side + 3) % 4] <= 0.0;
+    if square && alone && borders.style == BorderStyle::Dashed {
+        // SAFETY: clearing the mask.
+        unsafe { layer.setMask(None) };
+        return;
+    }
+    // A square side strokes its own edge only: beside a side without width
+    // it runs whole to the corner.
+    let split = if square {
+        widths
+    } else {
+        pattern_widths(widths)
+    };
+    let (w, h) = (rect.size.width, rect.size.height);
+    set_mask(layer, rect, &parts_path(w, h, split, std::iter::once(side)));
+}
+
+/// Masks `layer`, which draws in the box `rect`, to `part` of the box. The
+/// mask stays the same layer: a resize that iOS animates takes along the
+/// layers that were there before it.
+pub fn set_mask(layer: &CAShapeLayer, rect: CGRect, part: &CGMutablePath) {
+    let mask = layer.mask().and_then(|m| m.downcast::<CAShapeLayer>().ok());
+    let mask = mask.unwrap_or_else(|| {
+        let mask = CAShapeLayer::new();
+        // SAFETY: a fresh mask layer owned by `layer`.
+        unsafe { layer.setMask(Some(&mask)) };
+        mask
+    });
+    mask.setFrame(rect);
+    mask.setPath(Some(part));
+}
+
+/// The middle of side `side` of a square box `rect`, whose border is `width`
+/// there: an open line, as a closed rectangle would double back over itself
+/// on a one-point separator, filling the gaps.
+fn edge(rect: CGRect, side: usize, width: CGFloat) -> CFRetained<CGMutablePath> {
+    let half = width / 2.0;
+    let (w, h) = (rect.size.width, rect.size.height);
+    let (start, end) = match side {
+        0 => ((0.0, half), (w, half)),
+        1 => ((w - half, 0.0), (w - half, h)),
+        2 => ((w, h - half), (0.0, h - half)),
+        _ => ((half, h), (half, 0.0)),
+    };
+    let path = CGMutablePath::new();
+    // SAFETY: a valid mutable path and a null transform.
+    unsafe {
+        CGMutablePath::move_to_point(Some(&path), std::ptr::null(), start.0, start.1);
+        CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), end.0, end.1);
+    }
+    path
+}
+
+/// Sets the dash pattern of a stroke `width` wide in `style`.
+pub fn set_dashes(layer: &CAShapeLayer, style: BorderStyle, width: CGFloat) {
+    let pattern: Option<Retained<NSArray<NSNumber>>> = match style {
+        BorderStyle::Solid => None,
+        BorderStyle::Dashed => Some(NSArray::from_retained_slice(&[
+            NSNumber::new_f64(width * 3.0),
+            NSNumber::new_f64(width * 3.0),
+        ])),
+        // A tiny positive dash keeps Core Animation from dropping dots on
+        // an open, straight path. Round caps supply the visible circle.
+        BorderStyle::Dotted => Some(NSArray::from_retained_slice(&[
+            NSNumber::new_f64(width * 0.001),
+            NSNumber::new_f64(width * 2.0),
+        ])),
+    };
+    layer.setLineDashPattern(pattern.as_deref());
+    // SAFETY: immutable Core Animation constants.
+    layer.setLineCap(unsafe {
+        if style == BorderStyle::Dotted {
+            kCALineCapRound
+        } else {
+            kCALineCapButt
+        }
+    });
+}
 
 /// The parts of a `w` x `h` box that `sides` of borders `widths` (top,
 /// right, bottom, left) draw in, as a mask's path.
@@ -25,13 +136,14 @@ pub fn parts_path(
     let m = std::ptr::null();
     for side in sides {
         let part = side_part(w, h, widths, side);
-        let Some((&(x, y), rest)) = part.points().split_first() else {
+        if part.points().is_empty() {
             continue;
-        };
+        }
+        let [(x, y), rest @ ..] = part.padded();
         // SAFETY: a valid mutable path and a null transform.
         unsafe {
             CGMutablePath::move_to_point(p, m, x, y);
-            for &(x, y) in rest {
+            for (x, y) in rest {
                 CGMutablePath::add_line_to_point(p, m, x, y);
             }
             CGMutablePath::close_subpath(p);
@@ -40,7 +152,7 @@ pub fn parts_path(
     path
 }
 
-/// A convex part of a box, clockwise from the outer edge (`points`).
+/// A convex part of a box, clockwise from its side's edge (`points`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Part {
     buf: [(f64, f64); 8],
@@ -51,6 +163,17 @@ impl Part {
     /// The corners of the part; fewer than three when it is empty.
     pub fn points(&self) -> &[(f64, f64)] {
         &self.buf[..self.len]
+    }
+
+    /// The corners with the last one repeated, as many for every part. Core
+    /// Animation moves one path to another point by point, and the part of a
+    /// tall box has other corners than that of a wide or a collapsed one.
+    fn padded(&self) -> [(f64, f64); 8] {
+        let mut points = self.buf;
+        if let Some(&last) = self.points().last() {
+            points[self.len..].fill(last);
+        }
+        points
     }
 
     /// Whether `(x, y)` is in the part (on its edge included).
@@ -76,6 +199,8 @@ pub fn side_part(w: f64, h: f64, widths: [f64; 4], side: usize) -> Part {
         len: 4,
     };
     part.buf[..4].copy_from_slice(&[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]);
+    // From the side's own edge, whose two corners are always in its part.
+    part.buf[..4].rotate_left(side);
     let wi = widths[side];
     if wi <= 0.0 {
         part.len = 0;
@@ -90,7 +215,7 @@ pub fn side_part(w: f64, h: f64, widths: [f64; 4], side: usize) -> Part {
     };
     let (ix, iy, ic) = distance(side);
     for (k, &wk) in widths.iter().enumerate() {
-        if k == side || part.len == 0 {
+        if k == side {
             continue;
         }
         let (kx, ky, kc) = distance(k);
@@ -102,9 +227,6 @@ pub fn side_part(w: f64, h: f64, widths: [f64; 4], side: usize) -> Part {
             iy * wk - ky * wi,
             ic * wk - kc * wi,
         );
-    }
-    if part.len < 3 {
-        part.len = 0;
     }
     part
 }
@@ -204,6 +326,48 @@ mod tests {
                     let pt = (i as f64 * 5.0 + 1.3, j as f64 * 5.0 + 1.7);
                     let owners = owner(200.0, 100.0, widths, pt);
                     assert_eq!(owners.len(), 1, "{widths:?} {pt:?}: {owners:?}");
+                }
+            }
+        }
+    }
+
+    /// A resize that iOS animates moves the points of the old box's parts to
+    /// those of the new one: halfway, the border is split as on the box
+    /// halfway.
+    #[test]
+    fn the_parts_of_two_boxes_have_those_of_the_box_between_them() {
+        let half = |a: f64, b: f64| (a + b) / 2.0;
+        for widths in [[4.0; 4], [4.0, 2.0, 6.0, 3.0], [3.0, 3.0, 0.0, 3.0]] {
+            for [(w0, h0), (w1, h1)] in [
+                [(80.0, 150.0), (80.0, 50.0)],
+                [(80.0, 150.0), (80.0, 0.0)],
+                [(300.0, 40.0), (20.0, 40.0)],
+                [(300.0, 40.0), (0.0, 40.0)],
+            ] {
+                let (w, h) = (half(w0, w1), half(h0, h1));
+                let between = [0, 1, 2, 3].map(|side| {
+                    let old = side_part(w0, h0, widths, side).padded();
+                    let new = side_part(w1, h1, widths, side).padded();
+                    Part {
+                        buf: std::array::from_fn(|i| {
+                            (half(old[i].0, new[i].0), half(old[i].1, new[i].1))
+                        }),
+                        len: 8,
+                    }
+                });
+                for i in 0..w as usize {
+                    for j in 0..h as usize {
+                        let (x, y) = (i as f64 + 0.31, j as f64 + 0.73);
+                        let distances = [y, w - x, h - y, x];
+                        if (0..4).all(|s| distances[s] >= widths[s]) {
+                            continue;
+                        }
+                        let owners: Vec<usize> = (0..4)
+                            .filter(|&s| widths[s] > 0.0 && between[s].contains((x, y)))
+                            .collect();
+                        let expected = owner(w, h, widths, (x, y));
+                        assert_eq!(owners, expected, "{widths:?} {w}x{h}: {x}, {y}");
+                    }
                 }
             }
         }
