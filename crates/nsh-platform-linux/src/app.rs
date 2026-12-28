@@ -568,7 +568,7 @@ fn initial_environment() -> Environment {
         webview_requests: cfg!(feature = "webview"),
         web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
-        shaders: nsh_engine::shader::LINKED,
+        shaders: nsh_engine::shader::linked(),
         ..Environment::default()
     }
 }
