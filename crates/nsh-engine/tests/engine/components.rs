@@ -8210,12 +8210,12 @@ fn a_calendars_js_matcher_is_asked_once_per_date() {
 
 /// A calendar whose function takes 1 ms a day, with the focus on December
 /// 31, 2026 and the keys of its days bound: the engine, its batches, the
-/// views of the day and of the next month's button, and the keymap.
+/// views of the day, of the next month's button and of the app's own that
+/// sets December 10, and the keymap.
 fn slow_matcher_calendar() -> (
     Engine,
     Receiver<MountBatch>,
-    nsh_core::NodeId,
-    nsh_core::NodeId,
+    [nsh_core::NodeId; 3],
     Arc<Keymap>,
 ) {
     let (engine, rx) = start_in(
@@ -8223,6 +8223,7 @@ fn slow_matcher_calendar() -> (
 import { Calendar } from "nsh/base";
 
 const picked = signal("none");
+const value = signal<string | null>("2026-12-31");
 const slow = () => {
   for (const end = performance.now() + 1; performance.now() < end; );
   return false;
@@ -8230,11 +8231,19 @@ const slow = () => {
 mount(() => (
   <View>
     <Text>{`picked ${picked()}`}</Text>
+    <View
+      role="button"
+      accessibilityLabel="Set"
+      onPress={() => value.set("2026-12-10")}
+    />
     <Calendar
-      defaultValue="2026-12-31"
+      value={value()}
       disabledMatcher={slow}
       nextAccessibilityLabel="Next month"
-      onChange={(e) => picked.set(String(e.value))}
+      onChange={(e) => {
+        value.set(e.value as string | null);
+        picked.set(String(e.value));
+      }}
     />
   </View>
 ));
@@ -8260,7 +8269,7 @@ mount(() => (
             })
             .unwrap()
     };
-    let (day, next) = (button("2026-12-31"), button("Next month"));
+    let [day, next, set] = ["2026-12-31", "Next month", "Set"].map(button);
     engine
         .control()
         .dispatch_event(day, EventKind::Focus, EventPayload::None);
@@ -8268,7 +8277,7 @@ mount(() => (
         .last()
         .and_then(last_keymap)
         .unwrap();
-    (engine, rx, day, next, keymap)
+    (engine, rx, [day, next, set], keymap)
 }
 
 fn last_keymap(b: &MountBatch) -> Option<Arc<Keymap>> {
@@ -8312,7 +8321,7 @@ fn keys_ahead_of_a_calendars_js_matcher_keep_their_order() {
     // The platform takes 5 ms to report a focus, so the focus of a move
     // comes between the keys after it.
     for _ in 0..3 {
-        let (engine, rx, day, _, keymap) = slow_matcher_calendar();
+        let (engine, rx, [day, ..], keymap) = slow_matcher_calendar();
         for key in ["pagedown", "pagedown", "pagedown", "pagedown", "enter"] {
             press_bound(&engine, &keymap, key);
         }
@@ -8339,7 +8348,7 @@ fn keys_ahead_of_a_calendars_js_matcher_keep_their_order() {
 /// the days' keys are unbound once it leaves.
 #[test]
 fn a_calendars_keys_unbind_after_moves_made_in_one_update() {
-    let (engine, rx, day, _, keymap) = slow_matcher_calendar();
+    let (engine, rx, [day, ..], keymap) = slow_matcher_calendar();
     for key in ["pagedown", "left", "left", "right"] {
         press_bound(&engine, &keymap, key);
     }
@@ -8379,7 +8388,7 @@ fn a_calendars_keys_unbind_after_moves_made_in_one_update() {
 /// pressed on days no longer shown, and is dropped.
 #[test]
 fn a_calendars_waiting_keys_are_dropped_once_its_months_turn() {
-    let (engine, rx, _, next, keymap) = slow_matcher_calendar();
+    let (engine, rx, [_, next, _], keymap) = slow_matcher_calendar();
     press_bound(&engine, &keymap, "pagedown");
     press_bound(&engine, &keymap, "enter");
     engine
@@ -8399,7 +8408,7 @@ fn a_calendars_waiting_keys_are_dropped_once_its_months_turn() {
 /// was pressed on them, so it picks, and the focus is not taken back.
 #[test]
 fn a_calendars_waiting_keys_pick_once_the_focus_left() {
-    let (engine, rx, day, _, keymap) = slow_matcher_calendar();
+    let (engine, rx, [day, ..], keymap) = slow_matcher_calendar();
     press_bound(&engine, &keymap, "pagedown");
     press_bound(&engine, &keymap, "enter");
     engine
@@ -8408,6 +8417,60 @@ fn a_calendars_waiting_keys_pick_once_the_focus_left() {
     let mut after = until(&rx, |b| shows(b, "picked 2027-01-31"));
     after.extend(settle(&rx));
     assert!(after.iter().all(|b| focuses(b).is_empty()));
+}
+
+/// The text of the day picked last in `batches`.
+fn last_picked(batches: &[MountBatch]) -> Option<String> {
+    batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } if text.text.starts_with("picked ") => {
+                Some(text.text.to_string())
+            }
+            _ => None,
+        })
+        .next_back()
+}
+
+/// The keys still waiting as the focus leaves go on from the day the
+/// keyboard was on, not from the selected one.
+#[test]
+fn a_calendars_waiting_keys_go_on_from_the_keyboards_day() {
+    let (engine, rx, [day, ..], keymap) = slow_matcher_calendar();
+    // The keyboard is not on the selected day.
+    press_bound(&engine, &keymap, "left");
+    let moved = settle(&rx);
+    let to = moved.iter().flat_map(focuses).last().unwrap();
+    let control = engine.control();
+    control.dispatch_event(day, EventKind::Blur, EventPayload::None);
+    control.dispatch_event(to, EventKind::Focus, EventPayload::None);
+    settle(&rx);
+    press_bound(&engine, &keymap, "pagedown");
+    press_bound(&engine, &keymap, "enter");
+    control.dispatch_event(to, EventKind::Blur, EventPayload::None);
+    let after = settle(&rx);
+    assert_eq!(last_picked(&after).as_deref(), Some("picked 2027-01-30"));
+    assert!(after.iter().all(|b| focuses(b).is_empty()));
+}
+
+/// What the user does with the pointer after leaving the days comes after
+/// the keys that wait: they do not undo it.
+#[test]
+fn a_calendars_waiting_keys_do_not_undo_a_later_press() {
+    for (pressed, shown) in ["picked 2026-12-31", "picked none", "picked none"]
+        .into_iter()
+        .enumerate()
+    {
+        let (engine, rx, views, keymap) = slow_matcher_calendar();
+        press_bound(&engine, &keymap, "pagedown");
+        press_bound(&engine, &keymap, "enter");
+        let control = engine.control();
+        control.dispatch_event(views[0], EventKind::Blur, EventPayload::None);
+        control.dispatch_event(views[pressed], EventKind::Press, EventPayload::None);
+        let picked = last_picked(&settle(&rx));
+        assert_eq!(picked.as_deref().unwrap_or("picked none"), shown);
+    }
 }
 
 /// A date picker's popup on a desktop, opened on a day the app's function
