@@ -8009,6 +8009,9 @@ impl Mounter {
     }
 
     fn clear_preview_anim_tracking(&mut self) {
+        if self.preview_anim_nodes.is_empty() && self.preview_gesture_nodes.is_empty() {
+            return;
+        }
         self.preview_anim_nodes.clear();
         self.preview_gesture_nodes.clear();
         self.preview_changed_views.clear();
@@ -8119,6 +8122,10 @@ impl Mounter {
     }
 
     fn check_preview_anim_epoch(&mut self) {
+        // Runs on every display link frame, nearly always with no preview up.
+        if self.preview_anim_nodes.is_empty() && self.preview_gesture_nodes.is_empty() {
+            return;
+        }
         if !crate::system_context_menu::has_active_preview() {
             self.clear_preview_anim_tracking();
             return;

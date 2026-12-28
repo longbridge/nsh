@@ -1003,7 +1003,16 @@ pub(crate) struct ActivePreviews {
 /// Captures all currently live custom previews once, pruning entries whose
 /// controller UIKit already released. Returns `None` with no allocation when
 /// no custom preview is active.
+#[inline]
 pub(crate) fn active_previews() -> Option<ActivePreviews> {
+    if ACTIVE_PREVIEWS.with(|slot| slot.borrow().is_empty()) {
+        return None;
+    }
+    capture_active_previews()
+}
+
+#[cold]
+fn capture_active_previews() -> Option<ActivePreviews> {
     let menus = active_menus();
     if menus.is_empty() {
         return None;
