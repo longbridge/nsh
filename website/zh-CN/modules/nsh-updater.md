@@ -211,7 +211,7 @@ function restartToPackage(): Promise<void>;
 ```
 
 重启应用并进入下载好的包。本次运行像用户退出应用时那样结束，所以 Promise 仅在失败时结束。在 macOS、Windows 和 Linux 上，应用会像调用 `Application.restart()` 一样重新启动。iOS 和 Android 上的应用无法自己重新启动，新包会在同一个进程和视图中接替本次运行：应用从第一个页面开始，已保存的数据都在，只存在于内存中的内容会丢失。两种情况下，新包的第一次运行都是[试运行](#下次启动时)。
-在 iOS 和 Android 上，如果同一进程中还有另一个视图在运行该应用，调用会以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，新包会在应用下次启动时运行。
+在 iOS 和 Android 上，如果同一进程中还有另一个视图在运行该应用（或已加载、尚未显示），调用会以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，新包会在应用下次启动时运行。
 启用更新功能后，若还没有下载好的包，调用会以 `ERR_NSH_UPDATE_NOT_DOWNLOADED` 拒绝：请先调用 `downloadPackage()`。
 
 ### runningPackage
@@ -248,7 +248,7 @@ interface ShellInfo {
 
 ### 下次启动时
 
-应用运行通过验证、且比自带构建号更新的最新包。新包第一次运行是试运行：从第一帧起运行 10 秒，或用户退出应用后，它成为已安装的包。如果它启动失败、VM 被停止，或在此之前应用崩溃，应用会回到之前运行的包（或自带的代码），并删除新包。包以已安装应用的身份运行：使用它的 id、URL scheme 和更新来源，能力最多为已安装应用声明的能力。构建号更新的应用更新会替换旧构建的包。
+应用运行通过验证、且比自带构建号更新的最新包。新包第一次运行是试运行：从第一帧起运行 10 秒，或用户退出应用后，它成为已安装的包。如果它启动失败、VM 被停止，或在此之前应用崩溃，应用会回到之前运行的包（或自带的代码），并删除新包。用户退出时，如果应用代码（例如 `quit` listener）阻塞超过 200 毫秒而被强行中止，也按失败处理；只是在等待 promise 则不算。包以已安装应用的身份运行：使用它的 id、URL scheme 和更新来源，能力最多为已安装应用声明的能力。构建号更新的应用更新会替换旧构建的包。
 
 ```tsx
 import { checkForPackage, downloadPackage, restartToPackage } from "nsh/updater";

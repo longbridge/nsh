@@ -182,7 +182,7 @@ struct ModalNav {
     paintable: Option<gtk::WidgetPaintable>,
     /// What had the keyboard focus when it was presented: it gets it back
     /// when the modal closes, as a desktop dialog gives it back.
-    restore: Option<glib::WeakRef<NshView>>,
+    restore: Option<Restore>,
 }
 
 /// What leaves the screen during a pop.
@@ -1105,7 +1105,7 @@ impl Nav {
             return;
         };
         let Some(view) = m.view.take() else { return };
-        let restore = m.restore.take().and_then(|w| w.upgrade());
+        let restore = m.restore.take();
         let host = view
             .parent()
             .and_downcast::<NshView>()
@@ -1265,9 +1265,12 @@ impl Nav {
         surface: &Surface,
         host: &NshView,
         window: NodeId,
-        restore: Option<NshView>,
+        restore: Option<Restore>,
     ) {
-        let Some(view) = restore else {
+        let Some(restore) = restore else {
+            return;
+        };
+        let Some(view) = restore.view.upgrade() else {
             return;
         };
         let Some(root) = host.root() else {
@@ -1285,6 +1288,12 @@ impl Nav {
         }
         if view.kind() == ViewKind::Input {
             crate::text_input::focus(&view);
+        } else if let Some(page) = restore.page.and_then(|page| page.upgrade()) {
+            // Not `key_focus::focus`: a web view is no stop unless the app
+            // makes it one, and its view would keep the keys from the page.
+            if view.state().props.focus_stop(true) {
+                page.grab_focus();
+            }
         } else if crate::key_focus::is_stop(&view) {
             crate::key_focus::focus(&view);
         } else if view.is_focusable() {
@@ -1648,9 +1657,7 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     if let (Some(window), Some(_)) = (&window, &focus) {
         window.set_focus(None::<&gtk::Widget>);
     }
-    m.restore = focus
-        .and_then(|f| enclosing_view(&f, &host))
-        .map(|v| v.downgrade());
+    m.restore = focus.and_then(|f| Restore::of(&f, &host));
     m.view = Some(view.clone());
     m.paintable = Some(gtk::WidgetPaintable::new(Some(view)));
     m.closed = false;
@@ -1676,11 +1683,7 @@ pub(crate) fn release(surface: &Rc<Surface>, id: NodeId) {
     let host = nav.host(surface, id);
     nav.order.retain(|&m| m != id);
     nav.presenting.retain(|&m| m != id);
-    let restore = nav
-        .modals
-        .remove(&id)
-        .and_then(|m| m.restore)
-        .and_then(|w| w.upgrade());
+    let restore = nav.modals.remove(&id).and_then(|m| m.restore);
     nav.scope_focus(surface);
     nav.restore_focus(surface, &host, window, restore);
 }
@@ -1718,11 +1721,31 @@ pub(crate) fn window_opened(surface: &Rc<Surface>, root: &NshView) {
             view.unparent();
         }
         view.insert_before(root, None::<&gtk::Widget>);
-        restores.extend(m.restore.take().and_then(|w| w.upgrade()));
+        restores.extend(m.restore.take());
     }
     nav.scope_focus(surface);
     for restore in restores {
         nav.restore_focus(surface, &surface.root, ROOT_ID, Some(restore));
+    }
+}
+
+/// What had the keyboard focus as a modal was presented.
+struct Restore {
+    view: glib::WeakRef<NshView>,
+    /// The page in `view`, a web view, when the page had it rather than the
+    /// view (a `focusable` web view is a stop itself).
+    page: Option<glib::WeakRef<gtk::Widget>>,
+}
+
+impl Restore {
+    /// Of `focus`, the focus widget of the window of `host`.
+    fn of(focus: &gtk::Widget, host: &NshView) -> Option<Self> {
+        let view = enclosing_view(focus, host)?;
+        let page = view.kind() == ViewKind::WebView && focus != view.upcast_ref::<gtk::Widget>();
+        Some(Self {
+            view: view.downgrade(),
+            page: page.then(|| focus.downgrade()),
+        })
     }
 }
 
@@ -2133,6 +2156,70 @@ mod tests {
                         assert!(line.text().ends_with('!'));
                     }
                     _ => assert!(matches!(kind, TargetKind::Stop)),
+                }
+                window.destroy();
+            }
+        });
+    }
+
+    /// A web view's page that had the keyboard under a modal has it again,
+    /// though the web view is no stop, and not its view when it is one;
+    /// `focusable={false}` keeps it out. The page is an entry here, which
+    /// takes the focus as WebKit's does.
+    #[test]
+    fn modal_close_gives_the_keyboard_back_to_a_page() {
+        gtk_test::run(|| {
+            for focusable in [None, Some(true), Some(false)] {
+                let surface = gtk_test::surface();
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 10,
+                            kind: ViewKind::WebView,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 10,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 10,
+                            frame: frame(10.0, 10.0, 160.0, 48.0),
+                        },
+                        MountItem::ViewProps {
+                            id: 10,
+                            props: Box::new(ViewProps {
+                                focusable,
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                );
+                let web = view(&surface, 10);
+                let page = gtk::Entry::new();
+                web.set_native(&page, frame(0.0, 0.0, 160.0, 48.0));
+                let window = show(&surface);
+                assert!(wait_until(|| page.is_mapped()));
+                let in_page =
+                    || GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&page));
+                page.grab_focus();
+                assert!(wait_until(in_page));
+                mount_modal(&surface, 20, ModalConfig::default());
+                assert_eq!(GtkWindowExt::focus(&window), None);
+                close_modal_by_remove(&surface, 20);
+                if focusable == Some(false) {
+                    assert_eq!(GtkWindowExt::focus(&window), None);
+                } else {
+                    assert!(in_page(), "focusable: {focusable:?}");
+                }
+                // The view itself, which Tab reached, gets it back itself.
+                if focusable == Some(true) {
+                    crate::key_focus::focus(&web);
+                    assert!(web.is_focus());
+                    mount_modal(&surface, 20, ModalConfig::default());
+                    close_modal_by_remove(&surface, 20);
+                    assert!(web.is_focus(), "the view, not its page");
                 }
                 window.destroy();
             }

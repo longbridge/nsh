@@ -1814,9 +1814,15 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
 /// Focuses `widget` or the first focusable widget inside it. A text
 /// field keeps its selection and caret, as a click into it does: its
 /// `grab_focus` selects all its text (`gtk-entry-select-on-focus`), which
-/// the keys typed next would replace.
+/// the keys typed next would replace. A web view's page takes it itself:
+/// WebKitGTK keeps a `GtkTextView` of its own in there, whose keys the page
+/// never hears.
 fn focus_native(widget: &gtk::Widget) {
     crate::text_input::choose_focus(widget);
+    if crate::native::page_of(widget).as_ref() == Some(widget) {
+        widget.grab_focus();
+        return;
+    }
     if let Some(text) = text_inside(widget)
         && focus_text(&text)
     {

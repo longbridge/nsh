@@ -1598,8 +1598,8 @@ NSH apps run on phones, tablets, desktops, and the web, and often inside a host 
   above the software keyboard (`env(keyboard-inset-height)`) ([Device and environment](./device-and-environment.md)).
 - **Appearance, text size, and motion.** Every surface works in light and dark (`dark:`, `colorScheme()`), at the
   user's text size, and with reduced motion (`motion-reduce:`, `reduceMotion()`).
-- **Right to left.** The layout direction follows the locale, and the `direction` style sets it for a view and its
-  subtree; start and end properties mirror ([Right to left](./layout.md#right-to-left)).
+- **Right to left.** The layout direction follows the language the app shows, and the `direction` style sets it for a
+  view and its subtree; start and end properties mirror ([Right to left](./layout.md#right-to-left)).
 - **Touch and pointer.** Touch targets are at least 44 × 44 points; hover and tooltips exist only with a pointer.
 
 ```tsx tabs
