@@ -869,6 +869,78 @@ fn a_layout_animation_does_not_carry_into_a_list_that_updates() {
     }
 }
 
+/// A region (4) that closes with a scoped layout animation above a group (6)
+/// that only positions its head (8) and what is under it (10), so it gets no
+/// view where a platform flattens: the group goes up by 598.5 device pixels,
+/// which rounds the head to another height, and still the head moves once,
+/// with the animation (#8628).
+#[test]
+fn a_flattened_group_below_a_closing_region_moves_with_it() {
+    let mut c = core();
+    at_ratio(&mut c, 2.625);
+    let mut ops = Vec::new();
+    for (id, parent, height, drawn) in [
+        (2, 1, None, true),
+        (4, 2, Some(228.0), true),
+        (6, 2, None, false),
+        (8, 6, Some(44.0), true),
+        (10, 6, Some(44.0), true),
+    ] {
+        ops.push(Op::Create { id, tag: Tag::View });
+        let mut style = Vec::new();
+        if let Some(height) = height {
+            style.push(("height", StyleValue::Number(height)));
+        }
+        if drawn {
+            style.push(("backgroundColor", StyleValue::Str("#222222")));
+        }
+        ops.push(style_op(id, &style));
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let mut flattener = crate::flatten::Flattener::new();
+    flattener.rewrite(&mut c.commit().unwrap());
+    assert!(flattener.is_flat(6));
+    let spring = crate::LayoutTransition::new(
+        crate::LayoutCurve::FittedSpring { damping_ratio: 1.0 },
+        265.0,
+    );
+    apply(
+        &mut c,
+        vec![
+            style_op(4, &[("height", StyleValue::Number(0.0))]),
+            Op::Command {
+                id: 4,
+                command: Command::LayoutAnimation(crate::LayoutAnimation {
+                    update: Some(spring),
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+    let head = |items: &[MountItem]| {
+        let mut current = None;
+        let mut head = Vec::new();
+        for item in items {
+            match item {
+                MountItem::LayoutAnimation(a) => current = a.update,
+                MountItem::Frame { id: 8, frame } => head.push((frame.origin.y.0, current)),
+                _ => {}
+            }
+        }
+        head
+    };
+    let mut batch = c.commit().unwrap();
+    // In the group it only rounds to another height, at once.
+    assert_eq!(head(&batch.items), [(0.0, None)]);
+    flattener.rewrite(&mut batch);
+    assert_eq!(head(&batch.items), [(0.0, Some(spring))]);
+}
+
 #[test]
 fn a_layout_animation_on_the_root_still_animates_every_frame() {
     let frames = scoped_layout_commit(true);
