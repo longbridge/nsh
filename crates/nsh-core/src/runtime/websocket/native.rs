@@ -57,10 +57,10 @@ const PENDING_WRITES: usize = LIMIT;
 /// start the count again: with [`UNREAD`] of them waiting the socket is not
 /// polled.
 const FRAMES_PER_TURN: usize = 32;
-/// Bytes after which one poll of a connection reads no more ([`ReadShare`]).
-/// The core polls a task that wakes itself many times in a turn, so this is
-/// less than a poll could afford.
-const READ_SHARE: usize = 64 * 1024;
+/// How long one poll of a connection goes on reading ([`ReadShare`]). The core
+/// polls a task that wakes itself many times in a turn, so this is less than
+/// a poll could afford.
+const READ_SHARE: Duration = Duration::from_micros(500);
 /// The close code of a close frame without one (RFC 6455 7.1.5).
 const NO_STATUS: u16 = 1005;
 
@@ -353,8 +353,7 @@ async fn open(
     .map_err(|error| failure("WebSocket handshake failed", error))?;
     let (commands, receiver) = mpsc::channel(UNREAD);
     let status = Rc::<RefCell<Option<CloseStatus>>>::default();
-    let drive = drive(socket, receiver, held, status.clone());
-    let driver = spawn(async move { share.run(drive).await });
+    let driver = spawn(share.run(drive(socket, receiver, held, status.clone())));
     Ok(WebSocketConnection {
         commands,
         reading: Rc::default(),
@@ -670,7 +669,7 @@ mod tests {
         let (commands, receiver) = mpsc::channel(UNREAD);
         let held = slot(&System::default()).unwrap();
         let drive = drive(socket, receiver, held, Rc::default());
-        (commands, async move { share.run(drive).await }, server)
+        (commands, share.run(drive), server)
     }
 
     /// The answer to a read, when it comes within `limit`.

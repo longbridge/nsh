@@ -1,43 +1,64 @@
-//! How much of a socket one poll of its task reads. The WebSocket clients
+//! How long one poll of a socket's task reads. The WebSocket clients
 //! ([`runtime`](crate::runtime)'s and `nsh-js`'s) are polled on the
 //! engine's thread, outside tokio's own tasks and so without its budget.
 //! Counting frames there ends a poll only at the frames the protocol hands
 //! over; the pieces of a message that is not complete are taken below it,
 //! in a loop that goes on while the stream has bytes. So the stream itself
 //! stops: below the protocol, and below TLS.
+//!
+//! The share is time, not bytes: the bytes of a large message cost next to
+//! nothing, the same number of them in empty pieces takes far longer.
 use std::{
     future::{Future, poll_fn},
     io::{IoSlice, Result},
-    pin::{Pin, pin},
+    pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// The least a read takes of the share: a call that brings a few bytes
-/// costs as much time as one that brings this many.
+/// The least a read counts for: a call that brings a few bytes costs as much
+/// time as one that brings this many.
 const READ: usize = 4096;
 
-/// The bytes a task reads in one poll, known to the task
-/// ([`ReadShare::run`]) and to its stream ([`ReadShare::stream`]). Only
-/// `run` renews the share, so every future that reads the stream runs in it.
+/// What a poll reads before it looks at the clock, so that one that only
+/// takes a small message does not pay for it.
+const UNTIMED: usize = 16 * 1024;
+
+/// The time a task reads in one poll, known to the task
+/// ([`ReadShare::run`]) and to its stream ([`ReadShare::stream`]). `run`
+/// renews the share for each poll, so every future that reads the stream runs
+/// in it.
 #[derive(Debug)]
 pub struct ReadShare {
-    bytes: usize,
-    left: Arc<AtomicUsize>,
+    time: Duration,
+    spent: Arc<Spent>,
+}
+
+/// What the task and its stream tell each other. Both are on one thread; the
+/// protocol asks for a stream that could move to another.
+#[derive(Debug, Default)]
+struct Spent {
+    /// A poll began that has not read yet.
+    renewed: AtomicBool,
+    /// The stream looks at the clock in this poll.
+    timed: AtomicBool,
+    /// Nanoseconds of this poll that are not the socket's.
+    apart: AtomicU64,
 }
 
 impl ReadShare {
-    /// A share of `bytes` for every poll. The read that uses it up is not cut
-    /// short, so a poll may read a buffer more.
-    pub fn new(bytes: usize) -> Self {
+    /// A share of `time` for every poll, from its first 16 KiB on. What was
+    /// read is not taken back, so a poll may last a buffer longer.
+    pub fn new(time: Duration) -> Self {
         Self {
-            bytes,
-            left: Arc::new(AtomicUsize::new(bytes)),
+            time,
+            spent: Arc::default(),
         }
     }
 
@@ -46,19 +67,39 @@ impl ReadShare {
     pub fn stream<S>(&self, stream: S) -> SharedStream<S> {
         SharedStream {
             stream,
-            left: self.left.clone(),
+            time: self.time,
+            spent: self.spent.clone(),
+            read: 0,
+            since: None,
         }
     }
 
     /// Runs `future`, which reads the stream, with a whole share for each
     /// time it is polled.
-    pub async fn run<F: Future>(&self, future: F) -> F::Output {
-        let mut future = pin!(future);
-        poll_fn(|cx| {
-            self.left.store(self.bytes, Relaxed);
+    pub fn run<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+        let spent = self.spent.clone();
+        // Boxed, not awaited: a connection is polled for every few messages,
+        // and each `async` layer around it would cost all of them.
+        let mut future = Box::pin(future);
+        poll_fn(move |cx| {
+            spent.renewed.store(true, Relaxed);
             future.as_mut().poll(cx)
         })
-        .await
+    }
+
+    /// Calls `f`, whose time is not the socket's: the app's handler of a
+    /// message, which the task calls as it reads.
+    pub fn apart<T>(&self, f: impl FnOnce() -> T) -> T {
+        // A small message's poll does not look at the clock here either.
+        if self.spent.renewed.load(Relaxed) || !self.spent.timed.load(Relaxed) {
+            return f();
+        }
+        let start = Instant::now();
+        let output = f();
+        let took = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let apart = self.spent.apart.load(Relaxed).saturating_add(took);
+        self.spent.apart.store(apart, Relaxed);
+        output
     }
 }
 
@@ -67,7 +108,12 @@ impl ReadShare {
 #[derive(Debug)]
 pub struct SharedStream<S> {
     stream: S,
-    left: Arc<AtomicUsize>,
+    time: Duration,
+    spent: Arc<Spent>,
+    /// Bytes read in this poll, up to [`UNTIMED`].
+    read: usize,
+    /// When this poll had read that many.
+    since: Option<Instant>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for SharedStream<S> {
@@ -76,16 +122,30 @@ impl<S: AsyncRead + Unpin> AsyncRead for SharedStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<Result<()>> {
-        let left = self.left.load(Relaxed);
-        if left == 0 {
+        if self.spent.renewed.load(Relaxed) {
+            self.spent.renewed.store(false, Relaxed);
+            self.spent.timed.store(false, Relaxed);
+            self.read = 0;
+            self.since = None;
+        }
+        if let Some(since) = self.since
+            && since.elapsed()
+                >= self
+                    .time
+                    .saturating_add(Duration::from_nanos(self.spent.apart.load(Relaxed)))
+        {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
-        if polled.is_ready() {
-            let read = (buf.filled().len() - before).max(READ);
-            self.left.store(left.saturating_sub(read), Relaxed);
+        if polled.is_ready() && self.since.is_none() {
+            self.read += (buf.filled().len() - before).max(READ);
+            if self.read >= UNTIMED {
+                self.since = Some(Instant::now());
+                self.spent.apart.store(0, Relaxed);
+                self.spent.timed.store(true, Relaxed);
+            }
         }
         polled
     }
@@ -123,7 +183,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SharedStream<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::task::{Wake, Waker};
+    use std::{
+        pin::pin,
+        sync::atomic::AtomicUsize,
+        task::{Wake, Waker},
+    };
 
     use super::*;
 
@@ -192,33 +256,41 @@ mod tests {
         unreachable!()
     }
 
-    const SHARE: usize = 64 * 1024;
+    /// Over at the first look at the clock, and never.
+    const NONE: Duration = Duration::ZERO;
+    const ENDLESS: Duration = Duration::MAX;
+
+    /// The polls it takes to read `reads` times `step` bytes.
+    fn reading(time: Duration, reads: usize, step: usize) -> usize {
+        use tokio::io::AsyncReadExt;
+        let share = ReadShare::new(time);
+        let mut stream = share.stream(Ready::new(vec![0; reads * step], step));
+        let (_, polls) = polls(share.run(async {
+            let mut buf = vec![0; step];
+            for _ in 0..reads {
+                assert_eq!(stream.read(&mut buf).await.unwrap(), step);
+            }
+        }));
+        polls
+    }
 
     #[test]
-    fn a_poll_ends_when_its_share_is_read() {
-        use tokio::io::AsyncReadExt;
-        // Reads of 16 KiB take what they bring, those of 2 bytes `READ`.
-        for (step, reads) in [(16 * 1024, 4), (2, SHARE / READ)] {
-            let share = ReadShare::new(SHARE);
-            let total = 10 * reads * step;
-            let mut stream = share.stream(Ready::new(vec![0; total], step));
-            let (_, polls) = polls(share.run(async {
-                let mut buf = vec![0; step];
-                for _ in 0..10 * reads {
-                    assert_eq!(stream.read(&mut buf).await.unwrap(), step);
-                }
-            }));
-            assert_eq!(polls, 10, "{step} bytes a read");
+    fn a_poll_ends_when_its_share_is_over() {
+        // Reads of 8 KiB count for what they bring, those of 2 bytes for
+        // `READ`.
+        for (step, reads) in [(8 * 1024, 2), (2, UNTIMED / READ)] {
+            assert_eq!(reading(NONE, 10 * reads, step), 10, "{step} bytes a read");
+            assert_eq!(reading(ENDLESS, 10 * reads, step), 1);
         }
     }
 
     #[test]
     fn every_poll_has_a_whole_share() {
         // What earlier polls read does not count: a task that reads less
-        // than its share a poll is never cut short.
-        let share = ReadShare::new(SHARE);
-        let mut stream = share.stream(Ready::new(vec![0; 64 * SHARE], usize::MAX));
-        let mut buf = vec![0; SHARE - 1];
+        // than the untimed bytes a poll is never cut short.
+        let share = ReadShare::new(NONE);
+        let mut stream = share.stream(Ready::new(vec![0; 64 * UNTIMED], usize::MAX));
+        let mut buf = vec![0; UNTIMED - 1];
         let mut task = pin!(share.run(poll_fn(|cx| {
             let read = Pin::new(&mut stream).poll_read(cx, &mut ReadBuf::new(&mut buf));
             assert!(read.is_ready());
@@ -226,6 +298,48 @@ mod tests {
         })));
         for _ in 0..50 {
             let _ = task.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        }
+    }
+
+    #[test]
+    fn the_time_of_a_handler_is_not_the_sockets() {
+        use tokio::io::AsyncReadExt;
+        // Without a share the second read ends the poll, unless an hour of
+        // it was the handler's.
+        for (hours, polled) in [(0, 2), (1, 1)] {
+            let share = ReadShare::new(NONE);
+            let mut stream = share.stream(Ready::new(vec![0; 2 * UNTIMED], UNTIMED));
+            let (_, polls) = polls(share.run(async {
+                let mut buf = vec![0; UNTIMED];
+                stream.read_exact(&mut buf).await.unwrap();
+                let nanos = hours * 3600 * 1_000_000_000;
+                share.spent.apart.store(nanos, Relaxed);
+                stream.read_exact(&mut buf).await.unwrap();
+            }));
+            assert_eq!(polls, polled, "{hours} hours");
+        }
+    }
+
+    #[test]
+    fn a_handler_is_timed_only_while_the_clock_runs() {
+        let share = ReadShare::new(ENDLESS);
+        let mut stream = share.stream(Ready::new(vec![0; 2 * UNTIMED], usize::MAX));
+        let handled = || {
+            share.apart(|| std::thread::sleep(Duration::from_millis(2)));
+            Duration::from_nanos(share.spent.apart.load(Relaxed))
+        };
+        for size in [UNTIMED - 1, UNTIMED] {
+            let mut buf = vec![0; size];
+            let mut task = pin!(share.run(poll_fn(|cx| {
+                let read = Pin::new(&mut stream).poll_read(cx, &mut ReadBuf::new(&mut buf));
+                assert!(read.is_ready());
+                Poll::Ready(handled())
+            })));
+            let Poll::Ready(apart) = task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                unreachable!()
+            };
+            assert_eq!(apart >= Duration::from_millis(2), size == UNTIMED);
         }
     }
 
@@ -239,10 +353,13 @@ mod tests {
 
         use super::*;
 
+        /// The most the protocol reads at once, unless a frame is larger.
+        const BUFFER: usize = 128 * 1024;
+
         /// The next message of a peer that sent `bytes`, and the polls it
         /// took to read it.
         fn next(bytes: Vec<u8>) -> (Option<Message>, usize) {
-            let share = ReadShare::new(SHARE);
+            let share = ReadShare::new(NONE);
             let stream = share.stream(Ready::new(bytes, usize::MAX));
             polls(share.run(async {
                 let mut socket = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
@@ -266,7 +383,7 @@ mod tests {
                 }
                 let (message, polls) = next(bytes);
                 assert!(message == Some(Message::binary(data.clone())), "{frame}");
-                assert!(polls > 8 * 1024 * 1024 / (4 * SHARE), "{polls} polls");
+                assert!(polls > 8 * 1024 * 1024 / BUFFER / 2, "{polls} polls");
             }
         }
 
@@ -275,7 +392,7 @@ mod tests {
             for piece in [&[0x00, 0x00][..], &[0x00, 0x01, b'a']] {
                 let mut bytes = vec![0x01, 0x00];
                 bytes.extend(piece.repeat(1024 * 1024));
-                let least = bytes.len() / (4 * SHARE);
+                let least = bytes.len() / BUFFER / 2;
                 // The peer is gone in the end.
                 let (message, polls) = next(bytes);
                 assert_eq!(message, None);

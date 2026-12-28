@@ -22,9 +22,10 @@ const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// pings and pongs it takes: a peer can send those without end, and JS sees
 /// none. Counted apart, so that pings between messages do not end turns early.
 const FRAMES_PER_TURN: usize = 32;
-/// Bytes after which one poll of a socket reads no more ([`ReadShare`]): the
-/// pieces of an unfinished message are no frames the loop below could count.
-const READ_SHARE: usize = 256 * 1024;
+/// How long one poll of a socket goes on reading ([`ReadShare`]): the pieces
+/// of an unfinished message are no frames the loop below could count. The
+/// app's handlers run in the same poll and do not count.
+const READ_SHARE: std::time::Duration = std::time::Duration::from_millis(4);
 /// How long sending a message or a pong may take.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long closing may take: sending the close frame, and waiting for the
@@ -383,8 +384,8 @@ fn open<'js>(
                             None => Ok(Some(socket.next().await)),
                         }
                     } => { let Some(incoming) = incoming? else { pong = None; continue; }; match incoming {
-                        Some(Ok(Message::Text(text))) => { delivered += 1; emit(&callback, "message", rquickjs::String::from_str(task_cx.clone(), text.as_str()).map_err(|e| e.to_string())?.into_value()).map_err(|e| e.to_string())?; },
-                        Some(Ok(Message::Binary(bytes))) => { delivered += 1; let buffer = rquickjs::ArrayBuffer::new_copy(task_cx.clone(), &bytes).map_err(|e| e.to_string())?; emit(&callback, "message", buffer.into_value()).map_err(|e| e.to_string())?; },
+                        Some(Ok(Message::Text(text))) => { delivered += 1; let text = rquickjs::String::from_str(task_cx.clone(), text.as_str()).map_err(|e| e.to_string())?; share.apart(|| emit(&callback, "message", text.into_value())).map_err(|e| e.to_string())?; },
+                        Some(Ok(Message::Binary(bytes))) => { delivered += 1; let buffer = rquickjs::ArrayBuffer::new_copy(task_cx.clone(), &bytes).map_err(|e| e.to_string())?; share.apart(|| emit(&callback, "message", buffer.into_value())).map_err(|e| e.to_string())?; },
                         Some(Ok(Message::Close(frame))) => { let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.flush()).await; closed(&task_cx, &callback, frame, true).map_err(|e| e.to_string())?; return Ok(()); },
                         Some(Ok(Message::Ping(_))) => {
                             taken += 1;
