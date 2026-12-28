@@ -9901,14 +9901,19 @@ class Player {
     return /(auto|scroll|hidden|clip)/.test(`${st.overflow}${st.overflowX}${st.overflowY}`);
   }
 
-  /** Window pixels per layout pixel of `el`, whose window rectangle is `r`,
-   * along each axis: its CSS zoom and the scales of the transforms on it and
-   * around it, a running animation's included. `offsetWidth` rounds to whole
-   * pixels, so a difference under one is no scale. */
-  barScale(el, r) {
+  /** Window pixels per layout pixel of `el` along each axis: its CSS zoom and
+   * the scales of the transforms on it and around it, a running animation's
+   * included. `r` is its window rectangle, `width` and `height` are its client
+   * size. Reads `offsetWidth` only where a border or a scale tells the two
+   * apart. It rounds to whole pixels, so a difference under one is no scale. */
+  barScale(el, r, width, height) {
     const z = this.cssZoom(el);
-    const along = (drawn, size) => (drawn > 0 && size > 0 && Math.abs(drawn / z - size) >= 1 ? drawn / size : z);
-    return [along(r.width, el.offsetWidth), along(r.height, el.offsetHeight)];
+    const along = (drawn, inner, outer) => {
+      if (Math.abs(drawn / z - inner) < 1) return z;
+      const size = el[outer];
+      return drawn > 0 && size > 0 && Math.abs(drawn / z - size) >= 1 ? drawn / size : z;
+    };
+    return [along(r.width, width, "offsetWidth"), along(r.height, height, "offsetHeight")];
   }
 
   /** The part of `el` the scroll views and clips around it leave in sight,
@@ -9923,8 +9928,8 @@ class Player {
     }
     if (!clippers) return null;
     const r = el.getBoundingClientRect();
-    const [sx, sy] = this.barScale(el, r);
     let top = 0, left = 0, bottom = el.clientHeight, right = el.clientWidth;
+    const [sx, sy] = this.barScale(el, r, right, bottom);
     for (const p of clippers) {
       const pr = p.getBoundingClientRect();
       top = Math.max(top, (pr.top - r.top) / sy);
