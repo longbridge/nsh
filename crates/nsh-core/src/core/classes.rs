@@ -547,18 +547,22 @@ impl<M: TextEngine> Core<M> {
         // Another state of a view the core blurred as it left the window,
         // reported before the platform took the focus off it: no new focus.
         let blurred = self.blur_told == Some(id) && self.out_of_window(key);
+        let cancelled = !held && self.press_cancelled(key);
         let node = &mut self.nodes[key as usize];
-        let mut new = node.states & !REPORTED | states & REPORTED;
+        // Only what it tracks: a platform still to apply `TrackStates` may
+        // report a state the core forgot (`update_tracking`), then drops it
+        // without a word, and it would show once the classes read it again.
+        let reported = states & (node.tracked | ALWAYS_REPORTED);
+        let mut new = node.states & !REPORTED | reported;
         if blurred {
             new &= !state::FOCUSED;
         }
         if held {
             new |= state::PRESSED;
         }
-        if !held && self.press_cancelled(key) {
+        if cancelled {
             new &= !state::PRESSED;
         }
-        let node = &mut self.nodes[key as usize];
         if new == node.states {
             return;
         }

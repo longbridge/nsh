@@ -6314,9 +6314,11 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     el._tracked = states;
-    // The focus is reported whatever is tracked (the core works out
-    // `focus-within` from it): it stays; the rest is forgotten.
-    el._states = (el._states || 0) & FOCUSED;
+    // The core keeps the states still tracked and forgets the rest
+    // (`Core::update_tracking`): so do we, or the end of a hover tracked
+    // throughout would never reach it. The focus is reported whatever is
+    // tracked (the core works out `focus-within` from it): it stays.
+    el._states = (el._states || 0) & (states | FOCUSED);
     if (states & HOVERED && !el._hoverListeners) this.installHover(el);
   }
 
@@ -6343,6 +6345,12 @@ class Player {
     if (next === states) return;
     el._states = next;
     this.call((w) => w.nsh_states(el._id, next));
+  }
+
+  /** The press on `views` ended: on the elements they have by now, as its
+   * `onPress` may have had one drawn as another tag (`retag`). */
+  releaseStates(views) {
+    for (const v of views) this.setState(this.views?.get(v._id) ?? v, PRESSED, false);
   }
 
   op_vp([, id, props]) {
@@ -16509,7 +16517,7 @@ class Player {
     const p = this.keyPress;
     this.keyPress = null;
     this.pressOut(p, inside);
-    for (const v of p.states) this.setState(v, PRESSED, false);
+    this.releaseStates(p.states);
   }
 
   /** The selectable text `el` is in. */
@@ -18604,7 +18612,7 @@ class Player {
       }
       if (p.mode || Math.hypot(tx, ty) > 10) {
         this.pressOut(p, false);
-        for (const v of p.states) this.setState(v, PRESSED, false);
+        this.releaseStates(p.states);
       }
     }
     if (p.mode === "pan") {
@@ -18847,7 +18855,7 @@ class Player {
     p.pressure = 0;
     if (p.touchPath.length) this.touchEvent(cancelled ? 3 : 2, e.pointerId);
     this.pointers.delete(e.pointerId);
-    for (const v of p.states) this.setState(v, PRESSED, false);
+    this.releaseStates(p.states);
     if (this.twoFinger) {
       this.endTwoFinger();
       return;
@@ -19050,7 +19058,7 @@ class Player {
       p.gate = null;
       p.gateScrolls = null;
       p.mode = null;
-      for (const v of p.states ?? []) this.setState(v, PRESSED, false);
+      this.releaseStates(p.states ?? []);
       p.states = [];
     }
   }

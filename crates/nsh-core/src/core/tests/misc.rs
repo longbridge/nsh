@@ -1368,6 +1368,52 @@ fn untracked_states_are_forgotten() {
     );
 }
 
+/// A platform that has not heard yet that a view stopped tracking a state
+/// still reports it: a press that selects a tab takes its `hover:` away,
+/// and its release goes out before the platform applies that batch.
+#[test]
+fn late_reports_of_untracked_states_are_dropped() {
+    use crate::tailwind::state::{FOCUSED, HOVERED, PRESSED};
+    const WHITE: Color = Color(0xffff_ffff);
+    // The ground and the opacity it shows, after a commit.
+    let mut shown = (WHITE, 1.0);
+    let mut show = move |c: &mut Core<FakeEngine>| {
+        if let Some(style) = c.commit().and_then(|batch| view_style_of(&batch, 2)) {
+            shown = (style.background_color, style.opacity);
+        }
+        shown
+    };
+    let idle = "bg-white hover:bg-red-500 focus:opacity-50 active:opacity-70";
+    let chosen = "bg-white focus:opacity-50 active:opacity-70";
+    let mut c = core();
+    view_with_classes(&mut c, 2, idle);
+    assert_eq!(show(&mut c), (WHITE, 1.0));
+    c.set_states(2, HOVERED | PRESSED | FOCUSED);
+    let (red, opacity) = show(&mut c);
+    assert!(red != WHITE && opacity == 0.7);
+
+    apply(&mut c, vec![class_op(2, chosen)]);
+    assert_eq!(show(&mut c), (WHITE, 0.7));
+    // The release, with the hover the platform still knows of. The states
+    // the view does track are taken.
+    c.set_states(2, HOVERED | FOCUSED);
+    assert_eq!(show(&mut c), (WHITE, 0.5));
+    // The platform applies the batch and forgets the hover: the pointer
+    // leaves unreported.
+    apply(&mut c, vec![class_op(2, idle)]);
+    assert_eq!(show(&mut c), (WHITE, 0.5));
+    // Tracked again, a pointer over it is reported and shows.
+    c.set_states(2, HOVERED | FOCUSED);
+    assert_eq!(show(&mut c), (red, 0.5));
+
+    // The same for a press: `active:` gone while the button is down.
+    apply(&mut c, vec![class_op(2, "bg-white hover:bg-red-500")]);
+    show(&mut c);
+    c.set_states(2, PRESSED);
+    apply(&mut c, vec![class_op(2, "bg-white active:bg-red-500")]);
+    assert_eq!(show(&mut c), (WHITE, 1.0));
+}
+
 #[test]
 fn sibling_positions() {
     let mut c = core();
