@@ -11,7 +11,8 @@ const report = () => window.nsh.postMessage("text=" + area.value + " escapes=" +
 area.addEventListener("input", report);
 addEventListener("keydown", (e) => { if (e.key === "Escape") { escapes++; report(); } });
 addEventListener("mousedown", () => { downs++; report(); });
-report();
+// Once the page is drawn: Chrome can drop a press on a frame it has not drawn yet.
+requestAnimationFrame(() => requestAnimationFrame(report));
 </script>`;
 
 function App() {
