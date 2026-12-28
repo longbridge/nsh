@@ -369,7 +369,14 @@ impl<M: TextEngine> Core<M> {
             self.layout_roots();
             self.layout_cells();
             for key in relaid {
+                // Nothing walks the views around it, whose hit areas take in
+                // what overflows it now. Its layout can stand while that
+                // changes: Taffy leaves out what overflows a box of no size.
+                let overflow = self.nodes[key as usize].rare().overflow;
                 self.emit_frames(key);
+                if self.nodes[key as usize].rare().overflow != overflow {
+                    self.queue_parent_overflow(key);
+                }
             }
             if !commit_anchors.is_empty() {
                 self.keep_resize_anchors(commit_anchors);

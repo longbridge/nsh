@@ -1681,6 +1681,80 @@ mod tests {
         Some((x, y))
     }
 
+    /// A panel above a composer, in an anchor of no height: made after the
+    /// first layout, only the composer's boundary is laid out again, and the
+    /// views around it still take in the panel, as when it is there at first
+    /// (#8664). They give its place back once it is gone.
+    #[test]
+    fn hit_areas_around_a_boundary_follow_what_overflows_it() {
+        let n = StyleValue::Number;
+        let flex = [("flexGrow", n(1.0)), ("flexBasis", n(0.0))];
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        for anchor in [0.0, 1.0] {
+            let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
+            let views: [(NodeId, NodeId, &[(&str, StyleValue<'_>)]); 5] = [
+                (2, ROOT_ID, &[("height", n(100.0))]),
+                (3, ROOT_ID, &[("height", n(40.0))]),
+                (4, 3, &[flex[0], flex[1], ("minHeight", n(0.0))]),
+                (5, 4, &[flex[0], flex[1], ("marginTop", n(8.0))]),
+                (
+                    6,
+                    5,
+                    &[
+                        ("position", StyleValue::Str("absolute")),
+                        ("left", n(0.0)),
+                        ("right", n(0.0)),
+                        ("bottom", n(32.0)),
+                        ("height", n(anchor)),
+                    ],
+                ),
+            ];
+            for (id, parent, style) in views {
+                c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+                c.apply(style_op(id, style)).unwrap();
+                c.apply(insert(parent, id)).unwrap();
+            }
+            let _ = c.commit();
+            let top = |c: &Core<ApproxTextEngine>, id| {
+                let node = &c.nodes[c.key(id).unwrap() as usize];
+                node.rare().overflow.map(|area| area.origin.y)
+            };
+            c.apply(Op::Create {
+                id: 7,
+                tag: Tag::View,
+            })
+            .unwrap();
+            c.apply(style_op(
+                7,
+                &[
+                    ("position", StyleValue::Str("absolute")),
+                    ("left", n(0.0)),
+                    ("right", n(0.0)),
+                    ("bottom", n(0.0)),
+                    ("height", n(60.0)),
+                ],
+            ))
+            .unwrap();
+            c.apply(insert(6, 7)).unwrap();
+            let _ = c.commit();
+            // The composer starts 8 pt down, and the panel ends at its top.
+            assert_eq!(top(&c, 4), Some(px(-52.0)), "anchor {anchor}");
+            assert_eq!(top(&c, 3), Some(px(-52.0)), "anchor {anchor}");
+
+            c.apply(Op::Remove {
+                parent: 6,
+                child: 7,
+            })
+            .unwrap();
+            let _ = c.commit();
+            assert_eq!(top(&c, 3), None, "anchor {anchor}");
+        }
+    }
+
     /// Remembered page origins answer as the walk does after every kind of
     /// change that moves views: scroll reports, zooms, layout and moves in
     /// the tree, in nested scroll views, overlays and modals.
