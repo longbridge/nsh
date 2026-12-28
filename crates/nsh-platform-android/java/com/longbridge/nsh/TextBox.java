@@ -745,6 +745,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
         // `SameLines` leaves out at a line's ends.
         int until = 0;
         float half = 0;
+        // Whether a right edge was taken where `getPrimaryHorizontal` puts its run, which leaves that shift out and puts
+        // a later run half the spacing of the one before it too early; and both edges with every run there.
+        boolean doubt = false;
+        float askedLeft = Float.MAX_VALUE, askedRight = -Float.MAX_VALUE;
         float left = Float.MAX_VALUE, top = Float.MAX_VALUE, right = -Float.MAX_VALUE, bottom = -Float.MAX_VALUE;
         for (int line = 0; line < shown; line++) {
             if (layout.getParagraphDirection(line) != Layout.DIR_LEFT_TO_RIGHT || layout.getLineContainsTab(line)
@@ -775,17 +779,22 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (!INK.isEmpty()) {
                     float y = baseline + tp.baselineShift;
                     float l = x + INK.left, r = x + INK.right;
+                    askedLeft = Math.min(askedLeft, l - trimmed);
+                    askedRight = Math.max(askedRight, r - trimmed);
                     // The bounds were rounded out before the shift by half a spacing. Where it alone takes them past
                     // the box they may still fit, and only the outlines would tell, at more than the cost of all the
-                    // rest: leave it out there.
+                    // rest: take the edge as asked for, and then the whole text has to fit as asked for too.
                     if (at == start && half != 0) {
                         if (r - half <= width || r > width) {
                             // A glyph's own bounds are whole pixels, and the line's first glyph is at x.
                             l = x + (float) Math.ceil(INK.left - half);
                             r -= half;
+                        } else {
+                            doubt = true;
                         }
                     } else if (r > width && r - trimmed <= width) {
                         r -= trimmed;
+                        doubt = true;
                     }
                     left = Math.min(left, l);
                     right = Math.max(right, r);
@@ -808,6 +817,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
             }
         }
         if (left > right) return new float[] {0, 0, 0, 0};
+        if (doubt) {
+            left = Math.min(left, askedLeft);
+            right = Math.max(right, askedRight);
+        }
         return new float[] {left, top, right, bottom};
     }
 

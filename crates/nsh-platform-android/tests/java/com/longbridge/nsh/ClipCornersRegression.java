@@ -145,6 +145,14 @@ public final class ClipCornersRegression extends Instrumentation {
                         "the price would clip at offset " + shift);
             }
         }
+        if (android.os.Build.VERSION.SDK_INT < 35) return;
+        // Both edges with the shift of the letter spacing, or both without it: the first line's right edge is in doubt
+        // here, the second line has the left one.
+        Layout lines = label("MARKET\nA", 42, -1.05f, 8);
+        float[] shifted = TextBox.ink(lines, TextLayouts.drawLayout(lines), 2, 260);
+        float[] doubtful = TextBox.ink(lines, TextLayouts.drawLayout(lines), 2, shifted[2] - 0.1f);
+        require(doubtful[2] < shifted[2] && doubtful[0] < shifted[0], "a right edge without the shift, a left one with it: "
+                + java.util.Arrays.toString(shifted) + ", " + java.util.Arrays.toString(doubtful));
     }
 
     private static Layout price(float spacing) {
