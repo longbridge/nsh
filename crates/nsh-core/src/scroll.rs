@@ -620,7 +620,12 @@ pub struct MovedBars {
     bars: FxHashSet<NodeId>,
     batch: Vec<NodeId>,
     /// Moved by a bound value, and whether since the timer last fired.
-    bound: FxHashMap<NodeId, bool>,
+    bound: Vec<(NodeId, bool)>,
+    /// Where each is in `bound`.
+    bound_at: FxHashMap<NodeId, usize>,
+    /// Where in `bound` the next is expected: every frame of a motion writes
+    /// the same views in the same order.
+    next: usize,
     waiting: bool,
 }
 
@@ -649,6 +654,7 @@ impl MovedBars {
     }
 
     /// The batch being applied moves view `id`.
+    #[inline]
     pub fn moved(&mut self, id: NodeId) {
         if !self.bars.is_empty() {
             self.batch.push(id);
@@ -669,15 +675,35 @@ impl MovedBars {
     }
 
     /// A bound value, which every frame of a motion writes, moves view `id`.
+    #[inline]
     pub fn bound_moved(&mut self, id: NodeId) {
-        if !self.bars.is_empty() {
-            self.bound.insert(id, true);
+        match self.bound.get_mut(self.next) {
+            Some((expected, moving)) if *expected == id => {
+                *moving = true;
+                self.next += 1;
+            }
+            _ => self.bound_moved_anew(id),
         }
     }
 
+    fn bound_moved_anew(&mut self, id: NodeId) {
+        if self.bars.is_empty() {
+            return;
+        }
+        let at = *self.bound_at.entry(id).or_insert(self.bound.len());
+        match self.bound.get_mut(at) {
+            Some((_, moving)) => *moving = true,
+            None => self.bound.push((id, true)),
+        }
+        self.next = at + 1;
+    }
+
     /// Whether to start a timer of [`Self::SETTLE_MS`] that calls
-    /// [`Self::settled`]: bound values moved views and none runs.
+    /// [`Self::settled`]: bound values moved views and none runs. Asked after
+    /// each frame's writes.
+    #[inline]
     pub fn starts_waiting(&mut self) -> bool {
+        self.next = 0;
         !self.bound.is_empty() && !std::mem::replace(&mut self.waiting, true)
     }
 
@@ -686,13 +712,17 @@ impl MovedBars {
     pub fn settled(&mut self) -> Vec<NodeId> {
         self.waiting = false;
         let mut still = Vec::new();
-        self.bound.retain(|id, moving| {
+        self.bound.retain_mut(|(id, moving)| {
             let moved = std::mem::take(moving);
             if !moved {
                 still.push(*id);
             }
             moved
         });
+        if !still.is_empty() {
+            let ids = self.bound.iter().enumerate();
+            self.bound_at = ids.map(|(at, (id, _))| (*id, at)).collect();
+        }
         still
     }
 
@@ -3650,8 +3680,10 @@ mod tests {
         bars.moved(1);
         bars.bound_moved(1);
         assert!(bars.take().is_empty() && !bars.starts_waiting(), "no bar");
-        let mut bar = StickyCell::default();
-        bar.pinned = true;
+        let bar = StickyCell {
+            pinned: true,
+            ..StickyCell::default()
+        };
         bars.cells(8, &[bar]);
         assert!(bars.few(0).is_none());
         assert_eq!(bars.few(1).unwrap().len(), 1);
@@ -3673,6 +3705,18 @@ mod tests {
         assert!(!bars.starts_waiting());
         bars.bound_moved(3);
         assert!(bars.starts_waiting(), "a new motion");
+        // Written in any order, and one more than before.
+        for id in [5, 6, 3, 6, 5, 7] {
+            bars.bound_moved(id);
+        }
+        assert!(bars.settled().is_empty());
+        for id in [6, 7] {
+            bars.bound_moved(id);
+        }
+        assert_eq!(sorted(bars.settled()), [3, 5]);
+        bars.bound_moved(7);
+        assert_eq!(sorted(bars.settled()), [6]);
+        assert_eq!(sorted(bars.settled()), [7]);
         bars.deleted(8);
         bars.moved(1);
         assert!(bars.take().is_empty(), "its only bar went");

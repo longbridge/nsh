@@ -531,12 +531,14 @@ impl ViewState {
     }
 
     /// Whether `style`, about to be its style, clips or comes to rest
-    /// elsewhere than the one it has or is on its way to.
-    pub(crate) fn rests_elsewhere(&self, style: &ViewStyle) -> bool {
-        let old = self.resting_style();
-        old.overflow_hidden != style.overflow_hidden
-            || old.transform != style.transform
-            || old.transform_origin != style.transform_origin
+    /// elsewhere than a running transition takes it.
+    pub(crate) fn leaves_target(&self, style: &ViewStyle) -> bool {
+        let target = self.live.as_ref().and_then(|l| l.style_target());
+        target.is_some_and(|t| {
+            t.overflow_hidden != style.overflow_hidden
+                || t.transform != style.transform
+                || t.transform_origin != style.transform_origin
+        })
     }
 
     /// Whether a new frame at rest, `to` after `from`, may move what is in

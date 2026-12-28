@@ -59,6 +59,7 @@ impl UiAnimation {
     /// Writes every dirty bound property's current value into its view;
     /// `bars` gets the views it moves that hold scroll views.
     pub(crate) fn write(&mut self, mounter: &Mounter, bars: &mut MovedBars) {
+        let has_bars = mounter.has_bars;
         self.0.write_dirty(
             |id| mounter.views.get(&id),
             |view, values, canvas| {
@@ -72,7 +73,7 @@ impl UiAnimation {
                 match moved {
                     Some(true) => {
                         view.moved();
-                        if view.scroll_count() > 0 {
+                        if has_bars && view.scroll_count() > 0 {
                             bars.bound_moved(view.id());
                         }
                     }

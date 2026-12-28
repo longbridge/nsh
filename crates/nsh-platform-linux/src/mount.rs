@@ -40,14 +40,15 @@ pub(crate) struct Mounter {
     /// Scroll views whose children or sticky list changed in this batch and
     /// need [`crate::scroll::front_sticky`] once the batch is applied.
     dirty_sticky: FxHashSet<NodeId>,
+    /// A scroll view has had a built-in bar: before one, nothing that moves is
+    /// looked at for bars ([`bars_moved`]).
+    pub(crate) has_bars: bool,
 }
 
-/// The batch moves `view`: bars of scroll views in it are placed again once
-/// it is applied ([`crate::scroll::pin_moved_bars`]).
+/// The batch moves `view`, which holds scroll views: their bars are placed
+/// again once it is applied ([`crate::scroll::pin_moved_bars`]).
 fn bars_moved(surface: &Surface, view: &NshView) {
-    if view.scroll_count() > 0 {
-        surface.moved_bars.borrow_mut().moved(view.id());
-    }
+    surface.moved_bars.borrow_mut().moved(view.id());
 }
 
 impl Mounter {
@@ -63,6 +64,7 @@ impl Mounter {
             rtl: false,
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
+            has_bars: false,
         }
     }
 
@@ -188,7 +190,9 @@ impl Mounter {
                         parent.sync_overflow();
                         parent.moved();
                     }
-                    bars_moved(surface, child);
+                    if self.has_bars && child.scroll_count() > 0 {
+                        bars_moved(surface, child);
+                    }
                 }
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if !already_in_place {
@@ -284,7 +288,8 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
-                if view.scroll_count() > 0
+                if self.has_bars
+                    && view.scroll_count() > 0
                     && (carried.is_some() || view.state().moves_bars(target.unwrap_or(old), *frame))
                 {
                     bars_moved(surface, view);
@@ -323,9 +328,8 @@ impl Mounter {
             }
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
-                if view.scroll_count() > 0 && view.state().rests_elsewhere(style) {
-                    bars_moved(surface, view);
-                }
+                let holds_scroll = self.has_bars && view.scroll_count() > 0;
+                let turns_back = holds_scroll && view.state().leaves_target(style);
                 let was_draw_extra = view.uses_draw_extra();
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
                 crate::input::style_changed(view);
@@ -336,10 +340,17 @@ impl Mounter {
                 // Only a transform places the view anew (`size_allocate`);
                 // any other style (a hover background) only redraws it, so
                 // its siblings are not allocated again on every change.
-                let placed = was_draw_extra != view.uses_draw_extra() || {
+                let draw_extra = was_draw_extra != view.uses_draw_extra();
+                let transformed = (holds_scroll || !draw_extra) && {
                     let s = &view.state().style;
                     s.transform != old.transform || s.transform_origin != old.transform_origin
                 };
+                let placed = draw_extra || transformed;
+                if holds_scroll
+                    && (turns_back || transformed || style.overflow_hidden != old.overflow_hidden)
+                {
+                    bars_moved(surface, view);
+                }
                 if placed {
                     view.moved();
                 } else {
@@ -435,6 +446,7 @@ impl Mounter {
                 }
             }
             MountItem::StickyCells { id, cells } => {
+                self.has_bars |= cells.iter().any(|c| c.pinned);
                 let has_sticky = self
                     .get(*id)
                     .is_some_and(|view| crate::scroll::sticky(surface, view, cells.clone()));
