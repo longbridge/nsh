@@ -563,7 +563,7 @@ final class InputBox extends FrameLayout implements Node {
 
     void configure(float fontSizeDp, int weight, boolean italic, int color, String family, float letterSpacingDp,
                    int align, String placeholder, boolean hasPlaceholderColor, int placeholderColor,
-                   boolean secure, int keyboard, int returnKey, int capitalize, boolean autoCorrect,
+                   boolean secure, int keyboard, int returnKey, int capitalize, boolean autoCorrect, boolean spellCheck,
                    boolean multiline, int maxLength, boolean editable, boolean autoFocus, boolean selectOnFocus,
                    boolean hasSelectionColor, int selectionColor, boolean hasCaretColor, int caretColor,
                    int submit, boolean rtl, String fontFeatures, String fontAxes) {
@@ -605,8 +605,14 @@ final class InputBox extends FrameLayout implements Node {
                 case 3: type |= InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS; break;
                 default: break;
             }
-            type |= autoCorrect && keyboard != 8
-                    ? InputType.TYPE_TEXT_FLAG_AUTO_CORRECT : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            InputSpelling.Flags spelling = secure || keyboard == 8
+                    ? InputSpelling.forPassword()
+                    : InputSpelling.forText(autoCorrect, spellCheck);
+            switch (spelling) {
+                case AUTO_CORRECT: type |= InputType.TYPE_TEXT_FLAG_AUTO_CORRECT; break;
+                case NO_SUGGESTIONS: type |= InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS; break;
+                default: break;
+            }
             if (multiline) type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
             if (secure) type = (type & ~InputType.TYPE_MASK_VARIATION) | InputType.TYPE_TEXT_VARIATION_PASSWORD;
         } else if (secure && (type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER) {
@@ -627,7 +633,7 @@ final class InputBox extends FrameLayout implements Node {
         // After the input type: password types reset the typeface to monospace.
         setTypeface(family, weight, italic, fontAxes);
         edit.setFontFeatureSettings(fontFeatures);
-        edit.setFontVariationSettings(TextLayouts.paintAxes(weight, fontAxes));
+        setPaintAxes(edit, TextLayouts.paintAxes(weight, fontAxes));
         // The whole selection, not only its end: an update while the text is
         // selected (`selectTextOnFocus`, then a prop set from `onFocus`) keeps it.
         if (selectionStart >= 0 && selectionEnd >= 0 && Math.max(selectionStart, selectionEnd) <= edit.length()) {
@@ -1148,6 +1154,16 @@ final class InputBox extends FrameLayout implements Node {
         if (TextLayouts.weightAdjustment != 0) {
             edit.getPaint().setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
         }
+    }
+
+    /**
+     * Sets the axes the field's paint has to hold ({@link TextLayouts#paintAxes}), after its typeface. A typeface set
+     * again (a password's, the user's bold text) drops them from the paint, which still returns them, and the field skips
+     * the ones its paint returns.
+     */
+    static void setPaintAxes(EditText edit, String axes) {
+        if (axes != null) edit.getPaint().setFontVariationSettings(null);
+        edit.setFontVariationSettings(axes);
     }
 
     /** Autofill: a hint ("" for none, null for the default). */

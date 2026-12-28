@@ -3719,6 +3719,7 @@ dependencies = [
  "tokio-tungstenite 0.28.0",
  "unicode-linebreak",
  "unicode-properties",
+ "unicode-segmentation",
  "ureq",
  "url",
  "windows-sys 0.61.2",
@@ -3861,7 +3862,6 @@ dependencies = [
  "brotli",
  "flate2",
  "futures-util",
- "getrandom 0.4.4",
  "icu_normalizer",
  "libc",
  "log",
@@ -4120,6 +4120,7 @@ dependencies = [
  "crc32c",
  "crc32fast",
  "flate2",
+ "getrandom 0.4.4",
  "hmac",
  "log",
  "md-5",
@@ -8344,6 +8345,15 @@ dependencies = [
  "nsh-core",
  "nsh-gpu",
  "serde_json",
+]
+
+[[package]]
+name = "web-random-fixture"
+version = "0.11.1"
+dependencies = [
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
+ "nsh-core",
 ]
 
 [[package]]

@@ -1584,3 +1584,55 @@ fn shrinking_fixed_height_input_relayouts_when_auto_min_size_grows() {
     assert_eq!(frame_of(&batch, 2).map(|f| f.size.height.0), Some(54.0));
     assert_no_prepared_handles(&c);
 }
+
+#[test]
+fn spell_check_prop_decodes_and_reaches_the_input_config() {
+    use crate::{
+        js::host::{HostCx, HostProps},
+        platform::Os,
+    };
+    let mut cx = HostCx::for_element(Tag::Input);
+    let mut decode = |value: HostTestValue<'_>| {
+        <Prop as HostProps>::decode("spellCheck", &value, &mut cx)
+            .expect("a spellCheck prop")
+            .expect("a value")
+    };
+    assert_eq!(
+        decode(HostTestValue::Bool(true)),
+        Prop::SpellCheck(Some(true))
+    );
+    assert_eq!(
+        decode(HostTestValue::Bool(false)),
+        Prop::SpellCheck(Some(false))
+    );
+    assert_eq!(decode(HostTestValue::Null), Prop::SpellCheck(None));
+    assert_eq!(
+        Prop::SpellCheck(Some(true)).reset(),
+        Some(Prop::SpellCheck(None))
+    );
+
+    let mut c = input_core();
+    c.commit();
+    let config_after = |c: &mut Core<FakeEngine>, prop: Prop| {
+        c.apply(Op::SetProp { id: 2, prop }).unwrap();
+        let batch = c.commit().unwrap();
+        batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Input { id: 2, config } => Some((**config).clone()),
+                _ => None,
+            })
+            .expect("the input's config")
+    };
+    let config = config_after(&mut c, Prop::SpellCheck(Some(true)));
+    assert_eq!(config.spell_check, Some(true));
+    assert!(config.checks_spelling(Os::MacOs));
+    let config = config_after(&mut c, Prop::SpellCheck(Some(false)));
+    assert_eq!(config.spell_check, Some(false));
+    assert!(!config.checks_spelling(Os::MacOs));
+    let config = config_after(&mut c, Prop::SpellCheck(None));
+    assert_eq!(config.spell_check, None);
+    assert!(config.checks_spelling(Os::MacOs));
+}

@@ -7,3 +7,4 @@ out/
 /target-*
 /.claude/worktrees
 /crates/gpui/target
+__pycache__/

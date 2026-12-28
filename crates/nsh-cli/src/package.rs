@@ -2646,7 +2646,9 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         }
     }
     // The bundle's appInfo(), updater metadata and platform package all
-    // use the identity selected for this build.
+    // use the identity selected for this build; the app's update manifests
+    // keep the one of `nsh.json`.
+    let manifest_id = options.config.id.clone();
     options.config.id = configured_id(
         options.config.id.as_deref(),
         options.target.asset_target(),
@@ -2727,7 +2729,14 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     };
     // The terminal host does not update itself.
     if !matches!(options.target, PackageTarget::Web | PackageTarget::Tui) {
-        crate::updater::add_config(config, &id, &config_dir(&entry), options.out, &mut built)?;
+        crate::updater::add_config(
+            config,
+            &id,
+            manifest_id.as_deref(),
+            &config_dir(&entry),
+            options.out,
+            &mut built,
+        )?;
     }
     crate::app_assets::add(
         config,
@@ -2840,7 +2849,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             return crate::windows::package(&options, config, &name, &id, &built);
         }
         PackageTarget::Web => {
-            return crate::web::package(&options, config, &name, &id, &built);
+            return crate::web::package(&options, config, &name, &id, built);
         }
         PackageTarget::Tui => unreachable!("packaged above"),
         PackageTarget::Gpui => unreachable!("refused above"),
@@ -3270,12 +3279,8 @@ fn linux_web_view(
     config: &AppConfig,
     runner: &Path,
 ) -> anyhow::Result<bool> {
-    let granted = built
-        .capabilities
-        .as_ref()
-        .is_some_and(|c| c.webview.is_some());
     let Some(app) = crate::rust_app::current() else {
-        return Ok(granted || may_make_web_view(built, config, Default::default()));
+        return Ok(web_view_may_come(built, config));
     };
     let code = crate::rust_app::rust_code_use(&app);
     let may = if built.rust_root {
@@ -3283,11 +3288,26 @@ fn linux_web_view(
     } else {
         may_make_web_view(built, config, code)
     };
-    if granted || may {
+    if grants_web_views(built) || may {
         return Ok(true);
     }
     let runner = fs::read(runner).with_context(|| format!("read {}", runner.display()))?;
     Ok(opens_webkit(&runner))
+}
+
+/// Whether the app's `nsh.json` grants web views.
+fn grants_web_views(built: &crate::build::Built) -> bool {
+    built
+        .capabilities
+        .as_ref()
+        .is_some_and(|c| c.webview.is_some())
+}
+
+/// Whether a TSX app without Rust code may show a web view: its bundle or
+/// `nsh.json`'s `features` say so, or `nsh.json` grants web views, which an
+/// update over the air may bring.
+pub(crate) fn web_view_may_come(built: &crate::build::Built, config: &AppConfig) -> bool {
+    grants_web_views(built) || may_make_web_view(built, config, Default::default())
 }
 
 /// Whether a TSX app's package keeps the runner's `webview`.

@@ -103,7 +103,7 @@ as the subsystem: Console shows a connected iPhone's, and
 ## Application events
 
 A standalone app's `UIApplicationDelegate` belongs to NSH. The Rust code of the app's crate or of an
-[nshm](./nshm.md) receives its launch and remote-notification callbacks with
+[nshm](./nshm.md) receives its launch, remote-notification and background-transfer callbacks with
 `nsh_platform_ios::on_application_event`. Call it once, from the `#[native_module]` entry, which runs on the main
 thread before the app starts; each call adds another handler, so code that runs the entry again (its `registry()`)
 adds it again. The crate depends on `nsh-platform-ios` for iOS only, at the version and from the source of its other
@@ -131,13 +131,17 @@ nsh_platform_ios::on_application_event(|event| match event {
 ```
 
 The events are `Launched` (with the launch options), `RegisteredForRemoteNotifications`,
-`FailedToRegisterForRemoteNotifications` and `RemoteNotification`. NSH only passes them on: the app's code asks for
-remote notifications itself (`registerForRemoteNotifications`). The `aps-environment` entitlement comes from the
-provisioning profile the app is signed with, and the app declares the `remote-notification` background mode in
-`nsh.json` ([Info.plist keys and entitlements](./packaging.md#infoplist-keys-and-entitlements)); `nsh-extra`'s
-[`push`](./nshm.md#push) feature adds that mode itself. An app with no handler has a
-delegate without these methods. An app that embeds NSH in its own UIKit app keeps its own delegate and receives them
-there.
+`FailedToRegisterForRemoteNotifications`, `RemoteNotification` and `BackgroundUrlSession`. NSH only passes them on:
+the app's code asks for remote notifications itself (`registerForRemoteNotifications`). The `aps-environment`
+entitlement comes from the provisioning profile the app is signed with, and the app declares the `remote-notification`
+background mode in `nsh.json` ([Info.plist keys and entitlements](./packaging.md#infoplist-keys-and-entitlements));
+`nsh-extra`'s [`push`](./nshm.md#push) feature adds that mode itself. An app with no handler has a delegate without
+these methods. An app that embeds NSH in its own UIKit app keeps its own delegate and receives them there.
+
+`BackgroundUrlSession` comes when the transfers of a background `NSURLSession` ended while the app was suspended or not
+running. Make a session with the event's `identifier` unless the app still has it, and keep a clone of `completion`
+until the session's delegate hears `URLSessionDidFinishEventsForBackgroundURLSession:`. Dropping the last clone tells
+the system that the app is done.
 
 ## Embedding in an iOS app
 
@@ -320,7 +324,7 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 | `registerFont(_ data: Data) throws` | Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host ships. Apps name its family in `fontFamily` and do not bundle the file. A font registered before a load is in that app's first frame; one registered while an app runs is used from the next layout. Throws `NshError` when `data` is not a font. |
 | `storageDirectory: URL?` | Where the apps loaded from now on keep their [storage](../modules/nsh.md#storage); `nil`: `Library/Application Support/nsh/<app id>`, by the app's own id. |
 | `cacheOptions: NshCacheOptions` | Where the apps loaded from now on keep their caches, the [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps: `location` `.system` (`Library/Caches/nsh`, each app in `<app id>`), `.directory(URL)` or `.off`; `images` `.default` (256 MB), `.maxSize(megabytes:)` or `.off`. |
-| `loadBundle(at url: URL) throws` | Runs a bundle written by `nsh build`. Assets come from `assets/` next to it; `bundle.js.map` and `capabilities.json` next to it are read too. When `assets/nsh-updater.json` is there, a newer [signed package](ota-updates.md) the app downloaded runs instead, on trial; one that fails is reported to `onError` and not run again. |
+| `loadBundle(at url: URL) throws` | Runs a bundle written by `nsh build`. Assets come from `assets/` next to it; `bundle.js.map` and `capabilities.json` next to it are read too. When the bundle is inside the app bundle and has `assets/nsh-updater.json`, a newer [signed package](ota-updates.md) the app downloaded runs instead, on trial; one that fails is reported to `onError` and not run again. A bundle loaded from anywhere else runs as it is and takes no updates through `nsh/updater`. |
 | `run(_ package: NshPackage)` | Runs a verified signed package (see below). A package runs once. |
 | `loadPackage(at:trust:) async throws -> NshPackage.Info` | Verifies the package at a URL off the main thread, then runs it. Throws why it was refused; the running app stays. |
 | `connectDevServer(_ url: URL) throws` | Development: loads from a `nsh dev` server and reloads on every change. Throws with `NativeShell.xcframework`, which has no development support. |
@@ -340,6 +344,8 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 > [signed package](./signed-packages.md).
 
 `limits`, `handoff`, `grantCapabilities`, `storageDirectory` and `cacheOptions` apply from the next load: set them before `loadBundle` / `run`.
+
+What an app's `fetch` keeps is its own as well: its cookies, in memory and shared by the views that run the same app, and its HTTP cache, in `http` beside its images. Neither is your app's or another app's (apps without an id share them, as they share their storage). Its images download with the same cookies. To give an app the session of a user signed in to yours, hand it a token through [`params` or `handle`](#talking-to-the-app), which it sends in a header.
 
 Each app keeps its storage under its own id with no setting: a signed package under the id its release key's certificate vouches for, a bundle under the `id` of its `nsh.json` (`app.json` next to it, written by `nsh build`). Set `storageDirectory` to keep an app's data somewhere of the host's choosing:
 

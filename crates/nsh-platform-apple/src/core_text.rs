@@ -8,12 +8,13 @@ use std::{
 
 use nsh_core::{FamilyName, ResolvedTextStyle, TextAlign};
 use objc2_core_foundation::{
-    CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFRange, CFRetained,
-    CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+    CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFNumber, CFRange,
+    CFRetained, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGPath};
 use objc2_core_text::{
-    CTFont, CTFontSymbolicTraits, CTFrame, CTFramesetter, CTLine, CTRun, kCTFontAttributeName,
+    CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontUIFontType, CTFrame, CTFramesetter,
+    CTLine, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
     kCTRunDelegateAttributeName,
 };
 
@@ -116,6 +117,48 @@ pub fn oblique(font: &CTFont) -> CFRetained<CTFont> {
     };
     // SAFETY: a valid font; size 0 keeps its size; a live matrix.
     unsafe { font.copy_with_attributes(0.0, &skew, None) }
+}
+
+/// CoreText's own `kind` of system font at `weight` (an `NSFontWeight` /
+/// `UIFontWeight`), for when AppKit or UIKit answers no font (#8422):
+/// rarely, as an app starts, for a reason not known. `None` when CoreText
+/// has none either.
+#[cold]
+pub fn fallback_ui_font(
+    kind: CTFontUIFontType,
+    size: CGFloat,
+    weight: CGFloat,
+) -> Option<CFRetained<CTFont>> {
+    log::warn!("the system gave no font (size {size}, weight {weight}); asking CoreText for one");
+    // SAFETY: a plain constructor; no language is the system's.
+    let font = unsafe { CTFont::new_ui_font_for_language(kind, size, None) }?;
+    let weight = CFNumber::new_cgfloat(weight);
+    // SAFETY: immutable CoreText constants.
+    let (traits, weight_trait) = unsafe { (kCTFontTraitsAttribute, kCTFontWeightTrait) };
+    let weight = CFDictionary::<CFString, CFType>::from_slices(&[weight_trait], &[weight.as_ref()]);
+    let attributes = CFDictionary::<CFString, CFType>::from_slices(&[traits], &[weight.as_ref()]);
+    // SAFETY: the attribute's value has the type CoreText documents; size 0
+    // and a null matrix keep the font's.
+    Some(unsafe {
+        let descriptor = CTFontDescriptor::with_attributes(attributes.as_opaque());
+        font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor))
+    })
+}
+
+/// [`fallback_ui_font`] of the system font. Text needs some font: Helvetica when
+/// CoreText has no system font, since it answers a name with a font always.
+#[cold]
+pub fn fallback_system_font(size: CGFloat, weight: CGFloat) -> CFRetained<CTFont> {
+    fallback_ui_font(CTFontUIFontType::System, size, weight).unwrap_or_else(|| {
+        // SAFETY: a plain constructor; a null matrix is the identity.
+        unsafe {
+            CTFont::with_name(
+                &CFString::from_static_str("Helvetica"),
+                size,
+                std::ptr::null(),
+            )
+        }
+    })
 }
 
 /// Apply the style to a face selected from `family`. System UI faces already
@@ -982,16 +1025,27 @@ pub fn ends_paragraph(unit: u16) -> bool {
         .is_some_and(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::B)
 }
 
+/// The last UTF-16 unit of the characters `range` of `string`.
+fn last_unit(string: &CFAttributedString, range: CFRange) -> Option<u16> {
+    let end = range.location + range.length;
+    let chars = string.string()?;
+    (end > range.location.max(0) && end <= chars.length())
+        // SAFETY: an index within the string.
+        .then(|| unsafe { chars.character_at_index(end - 1) })
+}
+
 /// Whether the characters `range` of `string` end with a paragraph
 /// separator ([`ends_paragraph`]; not U+2028, which breaks a line inside
 /// its paragraph).
 pub fn line_ends_paragraph(string: &CFAttributedString, range: CFRange) -> bool {
-    let end = range.location + range.length;
-    end > range.location.max(0)
-        && string.string().is_some_and(|chars| {
-            // SAFETY: an index within the string.
-            end <= chars.length() && ends_paragraph(unsafe { chars.character_at_index(end - 1) })
-        })
+    last_unit(string, range).is_some_and(ends_paragraph)
+}
+
+/// Whether the characters `range` of `string` end with a mandatory line
+/// break (one that [`segment_content_end`] finds). Reads one character,
+/// however long the text is.
+pub fn line_ends_at_break(string: &CFAttributedString, range: CFRange) -> bool {
+    last_unit(string, range).is_some_and(|unit| hard_break_set().is_character_member(unit))
 }
 
 /// UTF-16 end of the mandatory-break segment starting at `start` (the
@@ -1055,28 +1109,6 @@ pub fn trimmed_line_width(line: &CTLine) -> CGFloat {
     w - unsafe { line.trailing_whitespace_width() }
 }
 
-/// Whether a last line starting at `start` is cut in `Tail` mode right before
-/// another paragraph: the case where `clamped_last_line` draws that paragraph
-/// (without trailing whitespace) followed by an ellipsis rather than cutting
-/// across text. `measure` uses this to measure that line with its ellipsis.
-pub fn cuts_before_paragraph(
-    source: &CFAttributedString,
-    start: CFIndex,
-    ellipsize: nsh_core::EllipsizeMode,
-) -> bool {
-    if ellipsize != nsh_core::EllipsizeMode::Tail {
-        return false;
-    }
-    let len = source.length();
-    let start_c = start.clamp(0, len);
-    let seg_end = segment_content_end(source, start_c);
-    let chars = source.string();
-    // SAFETY: `seg_end` and `seg_end + 1` read only below `len`.
-    let unit = |i: CFIndex| chars.as_ref().map(|c| unsafe { c.character_at_index(i) });
-    let crlf = seg_end + 1 < len && unit(seg_end) == Some(0x0d) && unit(seg_end + 1) == Some(0x0a);
-    seg_end + if crlf { 2 } else { 1 } < len
-}
-
 /// The last line of a text cut by `numberOfLines` or the box's height, shared
 /// by `truncate` and `truncation_growth` so what is measured is what is drawn.
 /// `start` is the cut line's source start.
@@ -1088,7 +1120,8 @@ pub fn cuts_before_paragraph(
 ///   has no width: the line's own paragraph without its trailing whitespace.
 ///   `Tail` cuts it to `width`, or puts one `…` after it if it fits, as text
 ///   is left out either way: an empty line is a bare `…`, as with the
-///   browser's `-webkit-line-clamp`. `Clip` leaves it as it is.
+///   browser's `-webkit-line-clamp`. `Clip` leaves it as it is (`None` for an
+///   empty line, which stays as set).
 pub fn clamped_last_line(
     source: &CFAttributedString,
     typesetter: &objc2_core_text::CTTypesetter,
@@ -1145,32 +1178,29 @@ pub fn clamped_last_line(
     {
         trim_end -= 1;
     }
-    if ellipsize == nsh_core::EllipsizeMode::Clip {
+    // An empty line has no `base`: CoreText takes an empty range for all of
+    // the rest, which is the next paragraph.
+    let base = (trim_end > start_c).then(|| {
         // SAFETY: `start_c..trim_end` lies within `source`.
-        return Some(unsafe {
+        unsafe {
             typesetter.line(CFRange {
                 location: start_c,
                 length: trim_end - start_c,
             })
-        });
+        }
+    });
+    if ellipsize == nsh_core::EllipsizeMode::Clip {
+        return base;
     }
     // `Tail`: cut `base` (`start_c..trim_end`) to `width` with CoreText first;
     // when `base` is wider than the box it adds the token itself.
     let idx = attr_index.clamp(0, (len - 1).max(0));
-    // SAFETY: `start_c..trim_end` lies within `source` and `idx` below `len`.
-    let (base, token) = unsafe {
-        (
-            typesetter.line(CFRange {
-                location: start_c,
-                length: trim_end - start_c,
-            }),
-            ellipsis_token(source, idx),
-        )
-    };
+    // SAFETY: `idx` lies below `len`.
+    let token = unsafe { ellipsis_token(source, idx) };
     // SAFETY: valid line and token.
-    if let Some(cut) =
-        unsafe { base.truncated_line(width, CTLineTruncationType::End, Some(&token)) }
-        && line_has_ellipsis_token(&cut)
+    if let Some(cut) = base.and_then(|base| unsafe {
+        base.truncated_line(width, CTLineTruncationType::End, Some(&token))
+    }) && line_has_ellipsis_token(&cut)
     {
         return Some(cut);
     }
@@ -4593,6 +4623,17 @@ mod hard_break_clamp_tests {
     }
 
     #[test]
+    fn an_empty_cut_line_takes_nothing_of_the_next_paragraph() {
+        let s = attributed("First\n\nThird, a paragraph wider than its box");
+        // SAFETY: valid source.
+        let ts = unsafe { CTFramesetter::with_attributed_string(&s).typesetter() };
+        let cut = |ellipsize| clamped_last_line(&s, &ts, 6, ellipsize, 6, 60.0);
+        let info = runs_info(&cut(nsh_core::EllipsizeMode::Tail).unwrap());
+        assert!(info.len() == 1 && info[0].2, "only the ellipsis: {info:?}");
+        assert!(cut(nsh_core::EllipsizeMode::Clip).is_none());
+    }
+
+    #[test]
     fn segment_content_end_finds_every_mandatory_break_kind() {
         for sep in [
             "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
@@ -4600,6 +4641,13 @@ mod hard_break_clamp_tests {
             let s = attributed(&format!("abc{sep}def"));
             assert_eq!(segment_content_end(&s, 0), 3, "{sep:?}");
             assert_eq!(segment_content_end(&s, 3), 3, "from break {sep:?}");
+            let line = |length| CFRange {
+                location: 0,
+                length,
+            };
+            let break_end = 3 + sep.encode_utf16().count() as CFIndex;
+            assert!(line_ends_at_break(&s, line(break_end)), "{sep:?}");
+            assert!(!line_ends_at_break(&s, line(3)), "before {sep:?}");
         }
         let plain = attributed("no breaks here");
         assert_eq!(segment_content_end(&plain, 2), 14);

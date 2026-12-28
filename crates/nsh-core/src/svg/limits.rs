@@ -123,14 +123,14 @@ fn check_namespaces(text: &str, repeated: usize, entity: usize) -> Result<(), Er
         };
         count += 1;
         let value = value.trim_start();
-        let length = value
+        let namespace = value
             .chars()
             .next()
             .filter(|quote| matches!(quote, '"' | '\''))
-            .and_then(|quote| value[1..].find(quote))
-            .unwrap_or(0);
-        let entities = references(&value[..length]).saturating_mul(entity);
-        if length.saturating_add(entities) > MAX_NAMESPACE {
+            .and_then(|quote| value[1..].split_once(quote))
+            .map_or("", |(namespace, _)| namespace);
+        let entities = references(namespace).saturating_mul(entity);
+        if namespace.len().saturating_add(entities) > MAX_NAMESPACE {
             return Err(Error::TooManyNodes);
         }
         prefixes.insert(prefix);
@@ -284,9 +284,9 @@ fn check_copies<'a>(doc: &'a Document<'_>) -> Result<(), Error> {
     // Each is read once: an element may have many attributes, and long ones.
     let mut targets = HashMap::new();
     let mut target = |node: Node<'a, 'a>| {
-        *targets
-            .entry(node.id())
-            .or_insert_with(|| href(node).and_then(|id| ids.get(id).copied()))
+        *targets.entry(node.id()).or_insert_with(|| {
+            href(node, node.tag_name().name()).and_then(|id| ids.get(id).copied())
+        })
     };
     let mut costs = HashMap::new();
     let mut copied = 0u64;

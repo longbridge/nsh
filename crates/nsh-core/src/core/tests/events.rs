@@ -1117,9 +1117,19 @@ fn file_drop_callbacks_keep_urls_and_disabled_targets_unmount_their_events() {
             .on_file_drag_enter(move |event: &crate::element::FileDragEvent| {
                 received.set(format!("enter {}", event.uris.join("\n")))
             })
+            .on_file_drag_over(move |event: &crate::MouseEvent| {
+                received.set(format!(
+                    "over {:?} {}",
+                    event.position.x, event.modifiers.ctrl
+                ))
+            })
             .on_file_drag_leave(|_: &()| {})
             .on_file_drop(move |event: &crate::element::FileDropEvent| {
-                received.set(event.uris.join("\n"))
+                received.set(format!(
+                    "{} {}",
+                    event.uris.join("\n"),
+                    event.modifiers.ctrl
+                ))
             })
             .child(text(move || received.get()))
     }
@@ -1146,14 +1156,28 @@ fn file_drop_callbacks_keep_urls_and_disabled_targets_unmount_their_events() {
     let entered = c.commit().unwrap();
     assert!(entered.items.iter().any(|item| matches!(item,
         MountItem::Text { text, .. } if text.text == format!("enter {}", uris.join("\n")))));
+    let at = crate::geometry::point(Points(4.0), Points(6.0));
+    let ctrl = crate::keymap::Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let over = crate::MouseEvent::new(at, at, ctrl, None);
+    assert!(c.component_event(host, EventKind::FileDragOver, &EventPayload::Mouse(over)));
+    let moved = c.commit().unwrap();
+    assert!(moved.items.iter().any(|item| matches!(item,
+        MountItem::Text { text, .. } if text.text == format!("over {:?} true", at.x))));
     assert!(c.component_event(
         host,
         EventKind::FileDrop,
-        &EventPayload::FileDrop(uris.clone())
+        &EventPayload::FileDropAt {
+            uris: uris.clone(),
+            page_position: at,
+            modifiers: ctrl,
+        }
     ));
     let delivered = c.commit().unwrap();
     assert!(delivered.items.iter().any(|item| matches!(item,
-        MountItem::Text { text, .. } if text.text == uris.join("\n"))));
+        MountItem::Text { text, .. } if text.text == format!("{} true", uris.join("\n")))));
     assert!(c.component_event(host, EventKind::Press, &EventPayload::None));
     let disabled = c.commit().unwrap();
     let events = disabled
@@ -1166,6 +1190,7 @@ fn file_drop_callbacks_keep_urls_and_disabled_targets_unmount_their_events() {
         .unwrap();
     for event in [
         EventKind::FileDragEnter,
+        EventKind::FileDragOver,
         EventKind::FileDragLeave,
         EventKind::FileDrop,
     ] {

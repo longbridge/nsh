@@ -262,6 +262,8 @@ pub(crate) struct InputState {
     count: Cell<u32>,
     /// A change made here, not by the user, is being applied.
     applying: Cell<bool>,
+    /// The app's value while GTK displays a replacement for a NUL, until the first edit.
+    original: RefCell<Option<String>>,
     /// A clipped insertion (`maxLength`) is being applied.
     clipping: Cell<bool>,
     /// The key press being handled, until the main loop is idle again.
@@ -393,6 +395,7 @@ impl Ctx {
             return;
         }
         // The user's edits show the caret, as GTK's do; the app's do not.
+        input.original.take();
         blink::restart(&input);
         // Counted now, so JS values based on the text before it are stale.
         input.count.set(input.count.get() + 1);
@@ -418,7 +421,7 @@ impl Ctx {
         if !input.pending.replace(false) {
             return;
         }
-        let text = input.editor.borrow().text();
+        let text = input.app_text();
         // Always reported: the engine keeps the text for layout and for
         // dropping stale values, whether JS listens or not.
         surface.event(
@@ -721,7 +724,7 @@ impl Ctx {
         };
         self.key_press("Enter");
         self.flush_change();
-        let text = input.editor.borrow().text();
+        let text = input.app_text();
         let count = input.count.get();
         self.send(EventKind::SubmitEditing, || EventPayload::Text {
             text,
@@ -758,6 +761,13 @@ impl Drop for InputState {
 }
 
 impl InputState {
+    fn app_text(&self) -> String {
+        self.original
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.editor.borrow().text())
+    }
+
     /// Gives the paragraphs an edit touched their line boxes.
     fn edited_lines(&self) {
         let Editor::Area { view, .. } = &*self.editor.borrow() else {
@@ -815,7 +825,10 @@ impl InputState {
         let caret = editor.caret() as usize;
         let at_end = caret >= old.chars().count();
         self.applying.set(true);
-        editor.set_text(text);
+        let display = crate::text::sanitize_nul(text);
+        *self.original.borrow_mut() =
+            matches!(display, std::borrow::Cow::Owned(_)).then(|| text.to_owned());
+        editor.set_text(&display);
         let len = text.chars().count();
         let caret = if at_end { len } else { caret.min(len) } as i32;
         editor.select(caret, caret);
@@ -928,6 +941,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         content: Cell::new(None),
         count: Cell::new(0),
         applying: Cell::new(false),
+        original: RefCell::new(None),
         clipping: Cell::new(false),
         key: Cell::new(None),
         pasting: Cell::new(false),
@@ -1255,7 +1269,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let multiline = matches!(&*input.editor.borrow(), Editor::Area { .. });
     if config.multiline != multiline {
         let old = input.editor.borrow().clone();
-        let text = old.text();
+        let text = input.app_text();
         let focused = input.focused.get();
         view.remove_native(&old.host());
         let editor = new_editor(config.multiline);
@@ -1329,7 +1343,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         input.lines.borrow_mut().configure(view, &config.style);
     }
     let label = &input.placeholder;
-    label.set_label(&config.placeholder);
+    label.set_label(&crate::text::sanitize_nul(&config.placeholder));
     label.set_xalign(xalign);
     label.set_direction(direction);
     label.pango_context().set_language(pango_lang.as_ref());
@@ -1957,7 +1971,7 @@ fn placeholder_lift(
         layout.baseline() as f32 / gtk::pango::SCALE as f32
     };
     let typed = baseline(text.create_pango_layout(Some("Ag")));
-    let layout = label.create_pango_layout(Some(&config.placeholder));
+    let layout = label.create_pango_layout(Some(&crate::text::sanitize_nul(&config.placeholder)));
     layout.set_width(width.saturating_mul(gtk::pango::SCALE));
     layout.set_wrap(gtk::pango::WrapMode::WordChar);
     let attrs = gtk::pango::AttrList::new();
@@ -2116,8 +2130,7 @@ fn css_families(name: &str) -> Option<String> {
 #[cfg(feature = "dev")]
 pub(crate) fn current_text(view: &NshView) -> Option<String> {
     let input = view.state().input.clone()?;
-    let text = input.editor.borrow().text();
-    Some(text)
+    Some(input.app_text())
 }
 
 /// Whether the input `view` inserts what is pasted (`pasteBehavior`).
@@ -2138,7 +2151,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     if count < input.count.get() {
         return true;
     }
-    if input.editor.borrow().text() == text {
+    if input.app_text() == text {
         return false;
     }
     if input.composition.borrow().is_some() {
@@ -2577,6 +2590,7 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
         return;
     }
     let text = nsh_core::text_edit::pasted(text, multiline);
+    let text = crate::text::sanitize_nul(&text);
     let editor = input.editor.borrow().clone();
     // Neither the deletion nor the insertion types a key.
     input.pasting.set(true);
@@ -2586,7 +2600,7 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
                 t.emit_by_name::<()>("delete-from-cursor", &[&gtk::DeleteType::Chars, &1i32]);
             }
             if !text.is_empty() {
-                t.emit_by_name::<()>("insert-at-cursor", &[&text]);
+                t.emit_by_name::<()>("insert-at-cursor", &[&text.as_ref()]);
             }
         }
         Editor::Area { view, .. } => {
@@ -3174,11 +3188,19 @@ mod tests {
         });
     }
 
+    /// A new widget must still get the same input method after registration.
+    fn register_test_im(name: &str, ty: glib::Type) {
+        let default = gtk::IMMulticontext::new().context_id();
+        gtk::gio::IOExtensionPoint::implement("gtk-im-module", ty, name, -1)
+            .expect("GTK's extension point");
+        assert_eq!(gtk::IMMulticontext::new().context_id(), default);
+    }
+
     /// An input method that composes what the test tells it to.
     mod composer {
         use std::cell::RefCell;
 
-        use gtk4::{gio, glib, prelude::*, subclass::prelude::*};
+        use gtk4::{glib, prelude::*, subclass::prelude::*};
 
         thread_local! {
             static PREEDIT: RefCell<String> = const { RefCell::new(String::new()) };
@@ -3209,17 +3231,12 @@ mod tests {
 
         /// Makes it the input method of `view`.
         pub(super) fn attach(view: &gtk4::TextView) -> gtk4::IMContext {
-            gio::IOExtensionPoint::implement(
-                "gtk-im-module",
-                Im::static_type(),
-                "nsh-test-composer",
-                0,
-            )
-            .expect("GTK's extension point");
+            const NAME: &str = "nsh-test-composer";
+            super::register_test_im(NAME, Im::static_type());
             let im = super::im_context(view.upcast_ref()).expect("an input method");
             im.downcast_ref::<gtk4::IMMulticontext>()
                 .expect("GTK's own context")
-                .set_context_id(Some("nsh-test-composer"));
+                .set_context_id(Some(NAME));
             im
         }
 
@@ -3577,7 +3594,7 @@ mod tests {
     mod holding_im {
         use std::cell::RefCell;
 
-        use gtk4::{self as gtk, gio, glib, prelude::*, subclass::prelude::*};
+        use gtk4::{self as gtk, glib, prelude::*, subclass::prelude::*};
 
         pub(super) const NAME: &str = "nsh-test-holding";
 
@@ -3619,10 +3636,6 @@ mod tests {
         glib::wrapper! {
             pub(super) struct Im(ObjectSubclass<Imp>) @extends gtk::IMContext;
         }
-
-        pub(super) fn register() {
-            gio::IOExtensionPoint::implement("gtk-im-module", Im::static_type(), NAME, -1);
-        }
     }
 
     /// #7797: an input method that holds its client keeps no editor alive
@@ -3634,7 +3647,7 @@ mod tests {
         use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
 
         run(|| {
-            holding_im::register();
+            register_test_im(holding_im::NAME, holding_im::Im::static_type());
             for multiline in [false, true] {
                 let input = |multiline| MountItem::Input {
                     id: 2,
@@ -3670,6 +3683,10 @@ mod tests {
                     editor.set_property("im-module", holding_im::NAME);
                     let im = im_context(&editor).expect("an input method");
                     im.reset();
+                    let multi = im
+                        .downcast_ref::<gtk::IMMulticontext>()
+                        .expect("GTK's own context");
+                    assert_eq!(multi.context_id(), holding_im::NAME);
                     editor.downgrade()
                 };
                 let window = show(&surface);
@@ -4167,6 +4184,81 @@ mod tests {
                     .as_deref(),
                 Some("ja")
             );
+        });
+    }
+
+    #[test]
+    fn interior_nul_in_input_and_clipboard_does_not_panic() {
+        use nsh_core::{Command, MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+        run(|| {
+            let surface = surface();
+            let mut cfg = InputConfig {
+                placeholder: "type\0here".into(),
+                ..Default::default()
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 160.0, 32.0),
+                    },
+                    MountItem::Input {
+                        id: 2,
+                        config: Box::new(cfg.clone()),
+                    },
+                    MountItem::InputValue {
+                        id: 2,
+                        text: "one\0two".into(),
+                        count: 1,
+                    },
+                ],
+            );
+            let field = view(&surface, 2);
+            let input = field.state().input.clone().expect("input state");
+            assert_eq!(input.editor.borrow().text(), "one\u{fffd}two");
+            assert_eq!(input.placeholder.label().as_str(), "type\u{fffd}here");
+            assert_eq!(input.app_text(), "one\0two");
+            assert!(!input.pending.get());
+            assert_eq!(input.count.get(), 0);
+            assert!(!value(&field, "one\0two", 0));
+            cfg.multiline = true;
+            config(&surface, &field, &cfg);
+            assert_eq!(input.app_text(), "one\0two");
+            assert!(!input.pending.get());
+            assert_eq!(input.count.get(), 0);
+            cfg.multiline = false;
+            config(&surface, &field, &cfg);
+
+            insert_text(&field, "x\0y");
+            assert!(input.editor.borrow().text().contains("x\u{fffd}y"));
+            assert_eq!(input.app_text(), input.editor.borrow().text());
+
+            // Multiline editor and clipboard with NUL.
+            cfg.multiline = true;
+            config(&surface, &field, &cfg);
+            input.replace_text("a\0b");
+            assert_eq!(input.editor.borrow().text(), "a\u{fffd}b");
+            insert_text(&field, "c\0d");
+            assert!(input.editor.borrow().text().contains("c\u{fffd}d"));
+
+            crate::system::command(
+                &surface,
+                ROOT_ID,
+                &Command::SetClipboard("clip\0text".into()),
+            );
+            crate::system::set_clipboard_html("plain\0text", "<p>hi</p>");
         });
     }
 }

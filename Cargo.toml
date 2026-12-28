@@ -12,6 +12,7 @@ members = [
     "tests/compat/rust/tagged-enum/native",
     "tests/web/by-name/native",
     "tests/web/gpu-view/native",
+    "tests/web/random/native",
     "tests/web/set-shader/native",
 ]
 # The GPUI backend is a workspace of its own (`crates/gpui/Cargo.toml`).
@@ -129,7 +130,7 @@ serde_path_to_error = "0.1.20"
 # Calendar dates and times of day (`nsh-base`'s `Calendar`, `TimeField`, `DatePicker`).
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 plist = "1.7"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.1", default-features = false, features = ["deflate"] }
 # The manifests of Android libraries (AARs) `nsh package` merges (`nsh-cli`).
 quick-xml = { version = "0.42", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -292,7 +293,7 @@ rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = fa
 quickjs-jit-stdlib = { version = "=0.15.3", default-features = false, features = ["buffer", "path"] }
 # 0.4.4: earlier 0.4 releases do not compile the custom backend (the web runtime's) beside the
 # `wasm_js` feature an app's crate may enable (#4711, rust-random/getrandom#876).
-getrandom-stdlib = { package = "getrandom", version = "0.4.4", default-features = false }
+getrandom-04 = { package = "getrandom", version = "0.4.4", default-features = false }
 cap-std = "4.0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
@@ -343,6 +344,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSError",
   "NSFormatter",
   "NSGeometry",
+  "NSHTTPCookie",
+  "NSHTTPCookieStorage",
   "NSKeyValueObserving",
   "NSLocale",
   "NSNotification",
@@ -561,6 +564,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
   "CGImage",
   "CGLayer",
   "CGPath",
+  "CGRemoteOperation",
   "CGWindowLevel",
 ] }
 objc2-core-text = { version = "0.3.2", default-features = false, features = [

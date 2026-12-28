@@ -3,13 +3,14 @@
 // one (`edits`), last in the text first: one for every caret, for every
 // match `replaceAll` replaced, and for what undo takes back.
 import { Text, View, signal } from "nsh";
-import { Editor, type EditorEdit, type EditorRef } from "nsh/base";
+import { Editor, type EditorEdit, type EditorRef, type EditorSearch } from "nsh/base";
 
 const show = ({ range: { start, end }, text }: EditorEdit) =>
   `${start.line}:${start.column}-${end.line}:${end.column}=${text || "-"}`;
 
 export default function BaseEditorEdits() {
   const edits = signal("none");
+  const search = signal<EditorSearch>({ query: "foo" });
   let editor!: EditorRef;
   const caret = (line: number, column: number) => ({ anchor: { line, column }, head: { line, column } });
   return (
@@ -18,7 +19,7 @@ export default function BaseEditorEdits() {
         <Editor
           ref={r => (editor = r)}
           defaultValue={"foo\nbar\nfoo"}
-          search={{ query: "foo" }}
+          search={search()}
           onChange={e => edits.set(e.edits.map(show).join(" "))}
           style={{ flex: 1 }}
         />
@@ -34,6 +35,23 @@ export default function BaseEditorEdits() {
       />
       <View testID="undo" style={{ height: 20 }} onPress={() => editor.run("undo")} />
       <View testID="replace-all" style={{ height: 20 }} onPress={() => editor.replaceAll("quux")} />
+      <View
+        testID="ends"
+        style={{ height: 20 }}
+        onPress={() => {
+          editor.setSelections([caret(0, 4)]);
+          search.set({ query: "$", regex: true });
+        }}
+      />
+      <View
+        testID="trailing-x"
+        style={{ height: 20 }}
+        onPress={() => {
+          editor.setSelections([{ anchor: { line: 2, column: 3 }, head: { line: 2, column: 4 } }]);
+          search.set({ query: "x*$", regex: true });
+        }}
+      />
+      <View testID="suffix" style={{ height: 20 }} onPress={() => editor.replace("!")} />
     </View>
   );
 }

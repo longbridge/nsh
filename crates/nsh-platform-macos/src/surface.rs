@@ -533,6 +533,9 @@ pub(crate) struct Surface {
     /// The surface fills the standalone runner's window ([`crate::run_app`]),
     /// not a view of a host app.
     pub(crate) standalone: Cell<bool>,
+    /// The app's windows keep the size they are opened at, whether or not
+    /// they fit on their display ([`crate::AppOptions::keep_size`]).
+    pub(crate) keep_size: Cell<bool>,
     /// The overlays shown beyond their windows, in panels of their own
     /// ([`crate::popup`]).
     pub(crate) popups: crate::popup::Popups,
@@ -550,6 +553,8 @@ pub(crate) struct Surface {
     pub(crate) media_session: crate::media_session::Session,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
+    /// How its images download: `None`, as the process's own app's.
+    pub(crate) image_transport: RefCell<Option<Arc<dyn nsh_core::image::loader::Transport>>>,
     /// The roots the app's `<Image>` files are read under
     /// ([`nsh_engine::Engine::media_files`]).
     pub(crate) media_files: RefCell<Arc<nsh_core::access::MediaFiles>>,
@@ -675,6 +680,7 @@ impl Surface {
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
+            keep_size: Cell::new(false),
             popups: Default::default(),
             transparent: Cell::new(false),
             on_error: RefCell::new(None),
@@ -683,6 +689,7 @@ impl Surface {
             audio: Default::default(),
             media_session: Default::default(),
             image_cache: RefCell::new(None),
+            image_transport: RefCell::new(None),
             media_files: RefCell::default(),
             native: Default::default(),
             keymap: Default::default(),
@@ -746,6 +753,8 @@ impl Surface {
 
     /// Starts `config`'s app, replacing what ran.
     pub(crate) fn start(self: &Rc<Self>, mut config: EngineConfig) {
+        *self.image_transport.borrow_mut() =
+            (config.network.as_ref()).and_then(|network| network.image_transport());
         self.stop();
         let mut env = self.environment.get();
         // The app that ran may have left an appearance it forced, which is a
