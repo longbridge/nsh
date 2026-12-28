@@ -1220,8 +1220,8 @@ final class Mounter {
 
     /**
      * The app stopped (the view was destroyed, or another app replaced it):
-     * its native components hear {@link NshComponent#destroy} now, since no
-     * {@code DELETE} follows for them. Those already deleted are not told
+     * its native components hear {@link NshComponent#destroy} now, and its
+     * web views and videos end, since no {@code DELETE} follows for them. Those already deleted are not told
      * again: one still shown in a page that leaves heard it as it was
      * deleted ({@link #delete}).
      */
@@ -1242,6 +1242,8 @@ final class Mounter {
             releaseImages(v);
             if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
             if (v instanceof WebBox) ((WebBox) v).destroy();
+            // Its player sounds on by itself, whatever becomes of the view.
+            if (v instanceof VideoBox) ((VideoBox) v).destroy();
             if (v instanceof ScrollBox) {
                 ((ScrollBox) v).unmounted = true;
                 unkeyScroll((ScrollBox) v);
