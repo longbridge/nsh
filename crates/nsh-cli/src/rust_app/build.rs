@@ -348,6 +348,20 @@ impl RustApp {
             if triple.is_some() {
                 dirs.push(profile_dir(root, None));
             }
+            // Cargo configured with an external `build-dir` writes `build/`
+            // and `deps/` there rather than under `target_directory`: fall
+            // back to `build_directory` so `BuiltOnce` can still track unit
+            // env dependencies and skip redundant warm Cargo invocations.
+            if !dirs
+                .iter()
+                .any(|d| d.join("deps").is_dir() || d.join("build").is_dir())
+                && let Some(build_root) = cargo_build_directory(workspace)
+            {
+                dirs = vec![profile_dir(build_root.clone(), triple)];
+                if triple.is_some() {
+                    dirs.push(profile_dir(build_root, None));
+                }
+            }
             once.record(&path, &dirs);
         }
         SESSION_BUILT
@@ -1031,6 +1045,17 @@ pub(super) fn put_back(aside: &[(PathBuf, PathBuf)]) {
 
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
+    cargo_metadata_dir(workspace, "target_directory")
+}
+
+/// The build directory Cargo reports for the workspace at `workspace`
+/// (`build_directory` in `cargo metadata`, used when `build.build-dir` or a
+/// custom Cargo wrapper stores intermediate units outside `target_directory`).
+pub(crate) fn cargo_build_directory(workspace: &Path) -> Option<PathBuf> {
+    cargo_metadata_dir(workspace, "build_directory")
+}
+
+fn cargo_metadata_dir(workspace: &Path, key: &str) -> Option<PathBuf> {
     let out = cargo_command()
         .args([
             "metadata",
@@ -1045,7 +1070,7 @@ pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
         .ok()
         .filter(|out| out.status.success())?;
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    json.get("target_directory")?.as_str().map(PathBuf::from)
+    json.get(key)?.as_str().map(PathBuf::from)
 }
 
 /// The `cargo` to run: Cargo's own when it runs `nsh`, else the one on
@@ -1124,9 +1149,7 @@ impl BuiltOnce {
             nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
         let given = (workspace, home);
         let workspace = dunce::canonicalize(workspace).ok()?;
-        if workspace.join("app-crates").exists() {
-            return None;
-        }
+        let retargeted_dir = workspace.join("app-crates");
         let home = home.and_then(|h| dunce::canonicalize(h).ok());
         let mut roots = vec![(workspace.clone(), "$WORKSPACE")];
         roots.extend(home.map(|h| (h, "$NSH_HOME")));
@@ -1169,6 +1192,13 @@ impl BuiltOnce {
                 member = Some(entry.path());
             }
         }
+        if retargeted_dir.is_dir() {
+            for entry in fs::read_dir(&retargeted_dir).ok()?.flatten() {
+                if entry.path().join("Cargo.toml").is_file() {
+                    members.push(entry.path());
+                }
+            }
+        }
         let member = member?;
         // The dependency closure of `package`: the paths its manifest
         // (and the workspace root's, for `[patch]`) names, walked
@@ -1178,9 +1208,13 @@ impl BuiltOnce {
         // covers the latter); every other directory the closure reads
         // is hashed below, so an external crate's change is a miss here
         // instead of the bail-out this used to be — an app's own path
-        // crate, and a checkout CLI's crates, live out there.
+        // crate, and a checkout CLI's crates, live out there. Retargeted
+        // crates under `app-crates/` are traced back to their original
+        // source directories (bailing out if any retargeted manifest
+        // cannot be mapped to an existing source directory).
         let mut external: Vec<PathBuf> = Vec::new();
         let mut workspace_roots: Vec<PathBuf> = Vec::new();
+        let mut retargeted_manifests: Vec<PathBuf> = Vec::new();
         let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut queue = vec![member.clone(), workspace.clone()];
         while let Some(dir) = queue.pop() {
@@ -1190,6 +1224,20 @@ impl BuiltOnce {
             let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
                 continue;
             };
+            if dir.starts_with(&retargeted_dir) {
+                retargeted_manifests.push(dir.join("Cargo.toml"));
+                let source_dir = retargeted_source_dir(&text)?;
+                let source_dir = dunce::canonicalize(&source_dir).unwrap_or(source_dir);
+                if !installed
+                    .as_deref()
+                    .is_some_and(|d| source_dir.starts_with(d))
+                {
+                    if !external.contains(&source_dir) {
+                        external.push(source_dir.clone());
+                    }
+                    queue.push(source_dir);
+                }
+            }
             // An external crate may inherit dependencies, features or
             // path patches from its own workspace root (`foo.workspace =
             // true`): that manifest, and the `path = "…"` values it
@@ -1236,6 +1284,13 @@ impl BuiltOnce {
             hash.update(b"\0workspace-root:");
             hash.update(relative_to(&aliases, root.as_os_str()).as_bytes());
             hash.update(fs::read(root.join("Cargo.toml")).ok()?);
+        }
+        retargeted_manifests.sort();
+        retargeted_manifests.dedup();
+        for manifest in &retargeted_manifests {
+            hash.update(b"\0retargeted-manifest:");
+            hash.update(relative_to(&aliases, manifest.as_os_str()).as_bytes());
+            hash.update(fs::read(manifest).ok()?);
         }
         hash_dir(&mut hash, &member).ok()?;
         let mut budget = EXTERNAL_HASH_CAP;
@@ -1430,6 +1485,279 @@ impl BuiltOnce {
             && fs::create_dir_all(dir).is_ok()
         {
             // Renamed into place: a reader never sees a record cut short.
+            let _ = write(&self.record, &record.to_string());
+        }
+    }
+}
+
+/// Cross-workspace cache of an app's Rust description JSON
+/// (`<app>/.nsh/describe-cache.json`), shared between `.nsh/rust` (`nsh run`,
+/// `nsh dev`, `nsh test`) and `.nsh/rust-describe` (`nsh build`, `nsh check`,
+/// `nsh package`).
+///
+/// Once any command describes the app's crates, every other command reuses the
+/// cached JSON in milliseconds without building `.nsh/rust-describe` or
+/// spawning Cargo, while invalidating immediately on any edit to Rust sources,
+/// manifests, locks, NSH checkout crates, or tracked environment variables.
+pub(super) struct DescribeCache {
+    record: PathBuf,
+    fingerprint: String,
+    roots: Vec<(PathBuf, &'static str)>,
+}
+
+impl DescribeCache {
+    /// Computes the description fingerprint for `app`.
+    pub(super) fn of(app: &RustApp) -> Option<Self> {
+        let home = nsh_bundler::nshm::home();
+        Self::of_in(app, home.as_deref())
+    }
+
+    pub(super) fn of_in(app: &RustApp, home: Option<&Path>) -> Option<Self> {
+        use sha2::Digest as _;
+        let installed =
+            nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
+        let app_dir = dunce::canonicalize(&app.dir).ok()?;
+        let home = home.and_then(|h| dunce::canonicalize(h).ok());
+        let mut roots = vec![(app_dir.clone(), "$APP")];
+        roots.extend(home.map(|h| (h, "$NSH_HOME")));
+        roots.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+
+        let nsh_dir = app_dir.join(".nsh");
+        let stat_cache_path = nsh_dir.join("describe-stat-cache.json");
+        let mut stat_cache = StatCache::load(&stat_cache_path);
+        let mut hash = sha2::Sha256::new();
+        hash.update(concat!("describe-cache-v1\n", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
+        hash.update(current_exe_hash_cached(&mut stat_cache)?.as_bytes());
+        hash.update(b"\0nsh:");
+        match &app.nsh {
+            Nsh::Registry => hash.update(b"registry"),
+            Nsh::Nightly(rev) => {
+                hash.update(b"nightly:");
+                hash.update(rev.as_bytes());
+            }
+            Nsh::Source(checkout) => {
+                hash.update(b"source:");
+                hash.update(relative_to(&roots, checkout.as_os_str()).as_bytes());
+            }
+            Nsh::Git { checkout, url, rev } => {
+                hash.update(b"git:");
+                hash.update(url.as_bytes());
+                hash.update(b":");
+                hash.update(rev.as_deref().unwrap_or_default().as_bytes());
+                hash.update(b":");
+                hash.update(relative_to(&roots, checkout.as_os_str()).as_bytes());
+            }
+        }
+        let (split_expr, split_fns) = app.describe_split_code("");
+        hash.update(b"\0split:");
+        hash.update(split_expr.as_bytes());
+        hash.update(b"\0");
+        hash.update(split_fns.as_bytes());
+        if let Ok(lock) = fs::read(app_dir.join("nsh.lock")) {
+            hash.update(b"\0nsh.lock:");
+            hash.update(&lock);
+        }
+
+        let mut external: Vec<PathBuf> = Vec::new();
+        let mut workspace_roots: Vec<PathBuf> = Vec::new();
+        let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut queue: Vec<PathBuf> = Vec::new();
+        for c in &app.crates {
+            hash.update(b"\0crate:");
+            hash.update(c.package.as_bytes());
+            hash.update(b":");
+            hash.update(if c.is_listed() { b"1" } else { b"0" });
+            hash.update(if c.is_fetched() { b"1" } else { b"0" });
+            for f in &c.features {
+                hash.update(b",");
+                hash.update(f.as_bytes());
+            }
+            let dir = dunce::canonicalize(&c.dir).unwrap_or_else(|_| c.dir.clone());
+            hash.update(b":");
+            hash.update(relative_to(&roots, dir.as_os_str()).as_bytes());
+            if !installed.as_deref().is_some_and(|d| dir.starts_with(d)) {
+                external.push(dir.clone());
+                queue.push(dir);
+            }
+        }
+        // When running against a local NSH checkout, edits to `nsh-core` or
+        // `nsh-macros` can change description output even if app crates did not.
+        if let Nsh::Source(checkout) = &app.nsh {
+            for name in ["nsh-core", "nsh-macros"] {
+                let dir = checkout.join("crates").join(name);
+                if dir.is_dir() {
+                    let dir = dunce::canonicalize(&dir).unwrap_or(dir);
+                    external.push(dir.clone());
+                    queue.push(dir);
+                }
+            }
+        }
+        while let Some(dir) = queue.pop() {
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+                continue;
+            };
+            if !installed.as_deref().is_some_and(|d| dir.starts_with(d))
+                && let Some(root) = owning_workspace_root(&dir)
+            {
+                if !workspace_roots.contains(&root) {
+                    workspace_roots.push(root.clone());
+                }
+                if root != dir && !seen.contains(&root) {
+                    queue.push(root);
+                }
+            }
+            for path in toml_paths(&text) {
+                let full = resolve_path(&dir, &path);
+                let full = dunce::canonicalize(&full).unwrap_or(full);
+                if installed.as_deref().is_some_and(|d| full.starts_with(d)) {
+                    continue;
+                }
+                if !external.contains(&full) {
+                    external.push(full.clone());
+                }
+                queue.push(full);
+            }
+        }
+        external.sort();
+        external.dedup_by(|b, a| b.starts_with(a));
+        workspace_roots.sort();
+        workspace_roots.dedup();
+        for root in &workspace_roots {
+            hash.update(b"\0workspace-root:");
+            hash.update(relative_to(&roots, root.as_os_str()).as_bytes());
+            hash.update(fs::read(root.join("Cargo.toml")).ok()?);
+            if let Ok(lock) = fs::read(root.join("Cargo.lock")) {
+                hash.update(b"\0workspace-lock:");
+                hash.update(&lock);
+            }
+        }
+        let mut budget = EXTERNAL_HASH_CAP;
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for dir in &external {
+            hash.update(b"\0external:");
+            hash.update(relative_to(&roots, dir.as_os_str()).as_bytes());
+            if dir.is_dir() {
+                hash_dir_stat_cached(
+                    &mut hash,
+                    dir,
+                    &mut budget,
+                    &roots,
+                    &mut stat_cache,
+                    now_nanos,
+                )
+                .ok()?;
+            } else if dir.is_file() {
+                hash_file_stat_cached(
+                    &mut hash,
+                    dir,
+                    &mut budget,
+                    &roots,
+                    &mut stat_cache,
+                    now_nanos,
+                )
+                .ok()?;
+            } else {
+                return None;
+            }
+        }
+        stat_cache.save_if_dirty(&stat_cache_path);
+        let mut env_vars: Vec<_> = env::vars_os()
+            .filter(|(key, _)| {
+                let key_text = key.to_string_lossy();
+                key_text.starts_with("CARGO_")
+                    || key_text.starts_with("RUST")
+                    || key_text.ends_with("_DEPLOYMENT_TARGET")
+                    || matches!(&*key_text, "CC" | "CXX" | "CFLAGS" | "CXXFLAGS" | "SDKROOT")
+            })
+            .collect();
+        env_vars.sort();
+        for (key, value) in env_vars {
+            hash.update(b"\0");
+            hash.update(key.as_encoded_bytes());
+            hash.update(b"=");
+            hash.update(relative_to(&roots, &value).as_bytes());
+        }
+        let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Some(DescribeCache {
+            record: nsh_dir.join("describe-cache.json"),
+            fingerprint,
+            roots,
+        })
+    }
+
+    fn env_hash(&self, names: &[&str]) -> String {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        for name in names {
+            hash.update(name.as_bytes());
+            match env::var_os(name) {
+                Some(value) => {
+                    hash.update(b"=");
+                    hash.update(relative_to(&self.roots, &value).as_bytes());
+                }
+                None => hash.update(b"\x01"),
+            }
+            hash.update(b"\0");
+        }
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Returns the cached description JSON when fingerprint and tracked env vars match.
+    pub(super) fn load(&self) -> Option<String> {
+        let record: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&self.record).ok()?).ok()?;
+        if record["fingerprint"].as_str()? != self.fingerprint {
+            return None;
+        }
+        let names: Vec<&str> = record["env"]
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<_>>()?;
+        if record["env_hash"].as_str()? != self.env_hash(&names) {
+            return None;
+        }
+        record["description"].as_str().map(str::to_owned)
+    }
+
+    /// Saves `description` alongside the build's tracked environment variables.
+    pub(super) fn record(&self, app: &RustApp, profile: &str, description: &str) {
+        let mut candidates = Vec::new();
+        if let Ok(target) = app.target_dir() {
+            candidates.push(target.join(profile));
+        }
+        candidates.push(app.workspace.join("target").join(profile));
+        let mut dirs: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|d| d.join("deps").is_dir() || d.join("build").is_dir())
+            .collect();
+        if dirs.is_empty()
+            && let Some(build_root) = cargo_build_directory(&app.workspace)
+        {
+            let dir = build_root.join(profile);
+            if dir.join("deps").is_dir() || dir.join("build").is_dir() {
+                dirs.push(dir);
+            }
+        }
+        let Some(names) = tracked_env(&dirs) else {
+            return;
+        };
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let record = serde_json::json!({
+            "fingerprint": self.fingerprint,
+            "env": names,
+            "env_hash": self.env_hash(&names),
+            "description": description,
+        });
+        if let Some(dir) = self.record.parent()
+            && fs::create_dir_all(dir).is_ok()
+        {
             let _ = write(&self.record, &record.to_string());
         }
     }
@@ -1640,6 +1968,16 @@ pub(super) fn owning_workspace_root(dir: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Extracts the original crate directory from the header written by
+/// [`write_retargeted`] (`# Generated by nsh from <dir>/Cargo.toml: do not edit.`).
+fn retargeted_source_dir(text: &str) -> Option<PathBuf> {
+    let first = text.lines().next()?;
+    let rest = first.strip_prefix("# Generated by nsh from ")?;
+    let manifest = rest.strip_suffix(": do not edit.")?;
+    let dir = Path::new(manifest).parent()?;
+    dir.is_dir().then(|| dir.to_path_buf())
+}
+
 /// The `path = "…"` values of a manifest.
 pub(super) fn toml_paths(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1817,12 +2155,15 @@ fn main() {
     }
     if let Ok(out) = std::env::var("OUT_DIR") {
         if let Some(profile) = std::path::Path::new(&out).ancestors().nth(3) {
+            println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{}", profile.display());
             println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{}/deps", profile.display());
         }
     }
     if target_os == "macos" {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path");
         println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/deps");
     } else {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
         println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN/deps");
     }
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());

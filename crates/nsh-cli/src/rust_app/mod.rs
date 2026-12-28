@@ -520,55 +520,74 @@ impl RustApp {
         // the run below the program may be missing (#5950). Building,
         // stamping and running it hold the workspace's describe lock.
         let _lock = lock_file(&self.workspace.join(DESCRIBE_LOCK))?;
-        let via_host = host_platform.filter(|&p| self.can_describe_via_host(p));
-        let program = match via_host {
-            Some(platform) => self.runtime(platform, false, None)?,
-            None => self.build_profiled(
-                &self.workspace,
-                &self.bin("describe"),
-                None,
-                false,
-                self.describe_profile(),
-                &[],
-                &what,
-            )?,
-        };
-        let cache = self.workspace.join("description.json");
-        let stamp = stamp(&program)?;
-        let cached = fs::read_to_string(&cache).ok().and_then(|text| {
-            let cached: serde_json::Value = serde_json::from_str(&text).ok()?;
-            (cached["stamp"].as_str()? == stamp)
-                .then(|| cached["description"].as_str().map(str::to_owned))?
-        });
-        let text = match cached {
-            Some(text) => text,
-            None => {
-                let mut cmd = Command::new(&program);
-                if via_host.is_some() {
-                    cmd.arg("--nsh-describe");
+        let cross_cache = DescribeCache::of(self);
+        let text = if let Some(cached) = cross_cache.as_ref().and_then(DescribeCache::load) {
+            ui::debug(format!("description of {what}: cached"));
+            cached
+        } else {
+            let via_host = host_platform.filter(|&p| self.can_describe_via_host(p));
+            let program = match via_host {
+                Some(platform) => self.runtime(platform, false, None)?,
+                None => self.build_profiled(
+                    &self.workspace,
+                    &self.bin("describe"),
+                    None,
+                    false,
+                    self.describe_profile(),
+                    &[],
+                    &what,
+                )?,
+            };
+            let cache = self.workspace.join("description.json");
+            let stamp = stamp(&program)?;
+            let cached = fs::read_to_string(&cache).ok().and_then(|text| {
+                let cached: serde_json::Value = serde_json::from_str(&text).ok()?;
+                (cached["stamp"].as_str()? == stamp)
+                    .then(|| cached["description"].as_str().map(str::to_owned))?
+            });
+            let text = match cached {
+                Some(text) => text,
+                None => {
+                    let mut cmd = Command::new(&program);
+                    if via_host.is_some() {
+                        cmd.arg("--nsh-describe");
+                    }
+                    let output = cmd
+                        .output()
+                        .with_context(|| format!("run {}", program.display()))?;
+                    if !output.status.success() {
+                        return Err(ui::failure(
+                            format!("describing {what} failed ({})", output.status),
+                            String::from_utf8_lossy(&output.stderr),
+                        ));
+                    }
+                    // What failed making a set of its parts (a panic): `-v`
+                    // shows it.
+                    for line in String::from_utf8_lossy(&output.stderr).lines() {
+                        ui::debug(line);
+                    }
+                    let text = String::from_utf8(output.stdout)
+                        .with_context(|| format!("the description of {what} is not UTF-8"))?;
+                    write(
+                        &cache,
+                        &serde_json::json!({ "stamp": stamp, "description": text }).to_string(),
+                    )?;
+                    text
                 }
-                let output = cmd
-                    .output()
-                    .with_context(|| format!("run {}", program.display()))?;
-                if !output.status.success() {
-                    return Err(ui::failure(
-                        format!("describing {what} failed ({})", output.status),
-                        String::from_utf8_lossy(&output.stderr),
-                    ));
-                }
-                // What failed making a set of its parts (a panic): `-v`
-                // shows it.
-                for line in String::from_utf8_lossy(&output.stderr).lines() {
-                    ui::debug(line);
-                }
-                let text = String::from_utf8(output.stdout)
-                    .with_context(|| format!("the description of {what} is not UTF-8"))?;
-                write(
-                    &cache,
-                    &serde_json::json!({ "stamp": stamp, "description": text }).to_string(),
-                )?;
-                text
+            };
+            if let Some(cross_cache) = cross_cache {
+                let profile = if via_host.is_some() {
+                    if RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed) && !self.shared {
+                        "release"
+                    } else {
+                        "debug"
+                    }
+                } else {
+                    self.describe_profile().unwrap_or("debug")
+                };
+                cross_cache.record(self, profile, &text);
             }
+            text
         };
         let (sets, mut splits) = read_description(&text, &self.crates, &what)?;
         let defined = nsh_core::element::description::crates_from_json(&text)
