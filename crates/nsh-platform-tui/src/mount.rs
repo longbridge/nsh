@@ -607,6 +607,7 @@ impl Mounter {
                     }
                 }
                 MountItem::Appearance { appearance } => self.appearance = Some(appearance),
+                MountItem::WindowAppearance { .. } => {}
                 MountItem::Component { id, name } => {
                     let component = self.components.make(&name);
                     if component.is_none() && self.unsupported.insert(name.to_string()) {

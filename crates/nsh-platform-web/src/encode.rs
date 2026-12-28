@@ -1909,6 +1909,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         }
         MountItem::LayoutDirection { rtl } => out.item("dir").bool(*rtl).end(),
         MountItem::Appearance { appearance } => out.item("appearance").num(*appearance as u8).end(),
+        MountItem::WindowAppearance { .. } => {}
         MountItem::StickyCells { id, cells } => {
             out.item("sticky").num(*id);
             out.s.push_str(",[");

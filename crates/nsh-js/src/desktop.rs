@@ -1689,6 +1689,18 @@ export interface WindowRef {
   state(): WindowState | null;
   /** Its hidden title bar's area, in points (reactive). */
   titleBar(): TitleBarArea;
+  /** The appearance shown in this window (reactive): its own override, else
+   * the app's, else the system's. Safe to call outside a render (e.g. in
+   * event handlers) on a captured `WindowRef`. */
+  colorScheme(): "light" | "dark";
+  /** Overrides this window's appearance (`"light"`, `"dark"` or `"system"`),
+   * independent of the app's and other windows'; `null` clears the override
+   * so the window follows the app's appearance again. */
+  setColorScheme(scheme: "light" | "dark" | "system" | null): void;
+  /** Overrides this window's design-token theme independent of the app's and
+   * other windows'; `null` clears the override so the window follows the
+   * app's theme again. */
+  setTheme(theme: Theme | null): void;
   /** Changes the attributes `attributes` sets; the others keep their
    * values. An attribute the app's capabilities do not grant is left as it
    * is, with a warning. */

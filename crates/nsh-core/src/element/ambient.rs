@@ -45,6 +45,10 @@ pub(crate) struct Ambient {
     executor: Option<Rc<Executor>>,
     env: Option<EnvSignals>,
     tokens: Option<Signal<Arc<Tokens>>>,
+    /// Per-window dark appearance signals, keyed by window root node.
+    window_dark: FxHashMap<NodeId, Signal<bool>>,
+    /// Per-window design-token signals, keyed by window root node.
+    window_tokens: FxHashMap<NodeId, Signal<Arc<Tokens>>>,
     globals: FxHashMap<TypeId, Box<dyn Any>>,
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
@@ -347,6 +351,74 @@ impl super::Runtime {
             }
         });
     }
+
+    /// Sets the effective dark appearance for window `window`, creating its
+    /// signal if needed.
+    pub(crate) fn set_window_dark(&self, window: NodeId, dark: bool) {
+        let _entered = self.enter();
+        let existing = with_data(|d| d.ambient.window_dark.get(&window).copied());
+        match existing {
+            Some(signal) => {
+                if signal.get_untracked() != dark {
+                    signal.set(dark);
+                }
+            }
+            None => {
+                let signal = Owner::detached().run(|| super::signal(dark));
+                with_data(|d| d.ambient.window_dark.insert(window, signal));
+            }
+        }
+    }
+
+    /// Sets the effective design tokens for window `window`, creating its
+    /// signal if needed.
+    pub(crate) fn set_window_tokens(&self, window: NodeId, tokens: Arc<Tokens>) {
+        let _entered = self.enter();
+        let existing = with_data(|d| d.ambient.window_tokens.get(&window).copied());
+        match existing {
+            Some(signal) => {
+                let same = {
+                    let prev = signal.get_untracked();
+                    Arc::ptr_eq(&prev, &tokens) || *prev == *tokens
+                };
+                if !same {
+                    signal.set(tokens);
+                }
+            }
+            None => {
+                let signal = Owner::detached().run(|| signal_with(tokens, SignalEquals::Never));
+                with_data(|d| d.ambient.window_tokens.insert(window, signal));
+            }
+        }
+    }
+
+    /// Windows whose dark appearance has been read or set.
+    pub(crate) fn tracked_window_dark(&self) -> Vec<NodeId> {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.window_dark.keys().copied().collect())
+    }
+
+    /// Windows whose design tokens have been read or set.
+    pub(crate) fn tracked_window_tokens(&self) -> Vec<NodeId> {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.window_tokens.keys().copied().collect())
+    }
+
+    /// Window `window` closed: release its ambient appearance/token signals.
+    pub(crate) fn forget_window(&self, window: NodeId) {
+        let _entered = self.enter();
+        with_data(|d| {
+            d.ambient.window_dark.remove(&window);
+            d.ambient.window_tokens.remove(&window);
+        });
+    }
+}
+
+/// The window root node of the current reactive context, when inside an own window.
+fn current_window_node() -> Option<NodeId> {
+    super::use_context::<super::desktop::WindowRef>()
+        .and_then(|w| w.dialog_root())
+        .and_then(|el| el.node())
 }
 
 fn env<T: Clone + 'static>(part: impl FnOnce(&EnvSignals) -> Memo<T>) -> T {
@@ -420,6 +492,17 @@ pub fn keyboard_duration() -> f32 {
 /// Dark appearance (TS: `colorScheme() === "dark"`). Theme colors follow
 /// it without this; read it for anything else.
 pub fn dark() -> bool {
+    if let Some(window) = current_window_node() {
+        let existing = with_data(|d| d.ambient.window_dark.get(&window).copied());
+        let signal = existing.unwrap_or_else(|| {
+            let initial = with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
+                .is_some_and(|s| s.with_untracked(|e| e.dark));
+            let signal = Owner::detached().run(|| super::signal(initial));
+            with_data(|d| d.ambient.window_dark.insert(window, signal));
+            signal
+        });
+        return signal.get();
+    }
     env(|e| e.dark)
 }
 
@@ -653,6 +736,18 @@ pub fn is_desktop() -> bool {
 /// The design tokens the app is drawn with (reading them subscribes: new
 /// tokens reach what read them).
 pub fn tokens() -> Arc<Tokens> {
+    if let Some(window) = current_window_node() {
+        let existing = with_data(|d| d.ambient.window_tokens.get(&window).copied());
+        let signal = existing.unwrap_or_else(|| {
+            let initial = with_data(|d| d.ambient.tokens)
+                .map(|s| s.get_untracked())
+                .unwrap_or_default();
+            let signal = Owner::detached().run(|| signal_with(initial, SignalEquals::Never));
+            with_data(|d| d.ambient.window_tokens.insert(window, signal));
+            signal
+        });
+        return signal.get();
+    }
     with_data(|d| d.ambient.tokens)
         .expect("the core sets the tokens")
         .get()

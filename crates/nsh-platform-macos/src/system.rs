@@ -324,6 +324,7 @@ fn appearance_changed(surface: &Rc<Surface>) {
         if appearance(surface) == nsh_core::platform::Appearance::System {
             crate::popup::set_appearance(surface, None);
         }
+        crate::window::refresh_appearances(surface);
         update(surface);
     }
 }
@@ -1292,6 +1293,47 @@ pub(crate) fn ns_appearance(
         Appearance::System => return None,
     };
     NSAppearance::appearanceNamed(name)
+}
+
+/// Whether macOS itself is currently in Dark Mode (`AppleInterfaceStyle`).
+fn macos_system_is_dark() -> bool {
+    NSUserDefaults::standardUserDefaults()
+        .stringForKey(ns_string!("AppleInterfaceStyle"))
+        .is_some_and(|s| s.to_string().eq_ignore_ascii_case("dark"))
+}
+
+/// The AppKit appearance for window `id`: its per-window override when set,
+/// else the surface's app appearance. When a window explicitly requests
+/// `Appearance::System` while the application itself forces light or dark,
+/// this resolves against the host/system appearance so the window does not
+/// inherit `NSApplication`'s forced appearance.
+pub(crate) fn window_ns_appearance(
+    surface: &Surface,
+    id: nsh_core::NodeId,
+) -> Option<Retained<NSAppearance>> {
+    use nsh_core::platform::Appearance;
+    let override_appearance = surface
+        .window_appearances
+        .try_borrow()
+        .ok()
+        .and_then(|map| map.get(&id).copied());
+    match override_appearance {
+        Some(Appearance::Light) => ns_appearance(Appearance::Light),
+        Some(Appearance::Dark) => ns_appearance(Appearance::Dark),
+        Some(Appearance::System) => {
+            if appearance(surface) == Appearance::System {
+                None
+            } else {
+                let dark = surface.host_dark.get().unwrap_or_else(macos_system_is_dark);
+                ns_appearance(if dark {
+                    Appearance::Dark
+                } else {
+                    Appearance::Light
+                })
+            }
+        }
+        None => ns_appearance(appearance(surface)),
+    }
 }
 
 /// Reports one dialog's answer, once.

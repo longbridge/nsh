@@ -2081,8 +2081,8 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         let windows = surface.windows.borrow();
         let w = windows.get(&id).expect("just inserted");
         apply(surface, id, &window, kind, &w.held, a);
-        // It takes the app's appearance, as the main window's root does.
-        window.setAppearance(surface.root.ns().appearance().as_deref());
+        let initial_appearance = crate::system::window_ns_appearance(surface, id);
+        window.setAppearance(initial_appearance.as_deref());
         crate::window_state::observe(surface, Target::Own(id), &w.watch, Some(&window));
     }
     // The mode it opens in: zoomed now, in full screen once it shows.
@@ -2121,9 +2121,8 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         w.showing.set(Showing::Waiting(1));
     }
     view.set_window_of(Rc::downgrade(surface));
-    if let Some(appearance) = surface.root.ns().appearance() {
-        view.ns().setAppearance(Some(&appearance));
-    }
+    let initial_appearance = crate::system::window_ns_appearance(surface, id);
+    view.ns().setAppearance(initial_appearance.as_deref());
     if crate::file_drop::accepting(surface) {
         crate::file_drop::register(view.ns());
     }
@@ -2968,6 +2967,7 @@ fn resigned_key(surface: &Surface, blur: PendingBlur) {
 /// owns close. Whether it had one.
 pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
     let id = view.id();
+    surface.window_appearances.borrow_mut().remove(&id);
     let Some(w) = surface.windows.borrow_mut().remove(&id) else {
         return false;
     };
@@ -2990,6 +2990,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
 /// windows go with it.
 pub(crate) fn close_all(surface: &Surface) {
     crate::popup::clear(surface);
+    surface.window_appearances.borrow_mut().clear();
     let windows: Vec<(NodeId, AppWindow)> = surface.windows.borrow_mut().drain().collect();
     for (id, w) in windows {
         dock::set(surface.key(), id, None);
@@ -3112,15 +3113,66 @@ pub(crate) fn root_containing(surface: &Surface, view: &NshView) -> Option<NshVi
         .map(|w| w.view.clone())
 }
 
-/// The app's appearance changed (`setColorScheme`): its windows follow, as
-/// the main window's root does.
+/// Updates window `id`'s per-window appearance override (`WindowRef.setColorScheme`).
+pub(crate) fn set_window_appearance(
+    surface: &Surface,
+    id: NodeId,
+    appearance: Option<nsh_core::platform::Appearance>,
+) {
+    {
+        let mut overrides = surface.window_appearances.borrow_mut();
+        match appearance {
+            Some(a) => {
+                overrides.insert(id, a);
+            }
+            None => {
+                overrides.remove(&id);
+            }
+        }
+    }
+    let target = crate::system::window_ns_appearance(surface, id);
+    if let Ok(windows) = surface.windows.try_borrow()
+        && let Some(w) = windows.get(&id)
+    {
+        w.window.setAppearance(target.as_deref());
+        w.view.ns().setAppearance(target.as_deref());
+    }
+    crate::popup::set_window_appearance(surface, id, target.as_deref());
+}
+
+/// Re-applies every open window's effective AppKit appearance (after an
+/// app-level or system appearance change), respecting per-window overrides.
+pub(crate) fn refresh_appearances(surface: &Surface) {
+    let Ok(windows) = surface.windows.try_borrow() else {
+        return;
+    };
+    for (&id, w) in windows.iter() {
+        let target = crate::system::window_ns_appearance(surface, id);
+        w.window.setAppearance(target.as_deref());
+        w.view.ns().setAppearance(target.as_deref());
+        crate::popup::set_window_appearance(surface, id, target.as_deref());
+    }
+}
+
+/// The app's appearance changed (`setColorScheme`): windows without a
+/// per-window override follow, while overriding windows keep theirs.
 pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&objc2_app_kit::NSAppearance>) {
     let Ok(windows) = surface.windows.try_borrow() else {
         return;
     };
-    for w in windows.values() {
-        w.window.setAppearance(appearance);
-        w.view.ns().setAppearance(appearance);
+    let has_overrides = surface
+        .window_appearances
+        .try_borrow()
+        .is_ok_and(|m| !m.is_empty());
+    for (&id, w) in windows.iter() {
+        if has_overrides {
+            let target = crate::system::window_ns_appearance(surface, id);
+            w.window.setAppearance(target.as_deref());
+            w.view.ns().setAppearance(target.as_deref());
+        } else {
+            w.window.setAppearance(appearance);
+            w.view.ns().setAppearance(appearance);
+        }
     }
 }
 

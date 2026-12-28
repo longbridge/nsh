@@ -358,6 +358,7 @@ impl<M: TextEngine> Core<M> {
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(new_key);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
         self.update_direction(new_key);
+        self.sync_subtree_window_style(new_key);
         if self.nodes[parent as usize]
             .rare()
             .child_perspective
@@ -654,6 +655,7 @@ impl<M: TextEngine> Core<M> {
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(child);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
         self.update_direction(child);
+        self.sync_subtree_window_style(child);
         if self.nodes[parent as usize]
             .rare()
             .child_perspective

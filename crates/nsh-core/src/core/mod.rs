@@ -2774,6 +2774,13 @@ pub struct Core<M: TextEngine> {
     class_env: ClassEnvironment,
     /// The appearance the app asked for.
     appearance: crate::platform::Appearance,
+    /// Per-window appearance overrides, keyed by window root node (`None` = inherits app).
+    window_appearances: rustc_hash::FxHashMap<NodeId, crate::platform::Appearance>,
+    /// Per-window design-token theme overrides, keyed by window root node.
+    window_themes: rustc_hash::FxHashMap<NodeId, classes::WindowThemeOverride>,
+    /// Monotonic id for [`classes::WindowThemeOverride::id`] so resolved style
+    /// cache keys never collide across windows or theme replacements.
+    next_window_theme_id: u32,
     /// The platform reports dark appearance.
     system_dark: bool,
     /// [`Core::set_max_nodes`].

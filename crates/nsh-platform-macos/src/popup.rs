@@ -428,25 +428,54 @@ pub(crate) fn refocusing() -> bool {
     REFOCUSING.get()
 }
 
-/// The appearance a popup panel takes: its root view's explicit one when
-/// forced, else its owner window's.
+/// The appearance a popup panel takes: its owner window's explicit one when
+/// forced, else its root view's.
 fn panel_appearance(root: &NshView, owner: &NSWindow) -> Option<Retained<NSAppearance>> {
-    root.ns().appearance().or_else(|| owner.appearance())
+    owner.appearance().or_else(|| root.ns().appearance())
+}
+
+/// Updates open popup panels belonging to window `root_id`.
+pub(crate) fn set_window_appearance(
+    surface: &Surface,
+    root_id: NodeId,
+    appearance: Option<&NSAppearance>,
+) {
+    let key = surface.key();
+    OPEN.with_borrow(|open| {
+        for popup in open
+            .iter()
+            .filter(|p| p.surface == key && p.root_id == root_id)
+        {
+            popup.panel.setAppearance(appearance);
+        }
+    });
 }
 
 /// The app's appearance changed (`setColorScheme`, or the host window's
 /// effective appearance under `"system"`): open popups of `surface` follow,
-/// falling back to their owner window's appearance when cleared.
+/// preserving per-window appearance overrides and falling back to their
+/// owner window's appearance when cleared.
 pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&NSAppearance>) {
     let key = surface.key();
     OPEN.with_borrow(|open| {
         for popup in open.iter().filter(|p| p.surface == key) {
+            let override_app;
             let fallback;
-            let target = match appearance {
-                Some(appearance) => Some(appearance),
-                None => {
-                    fallback = popup.owner.appearance();
-                    fallback.as_deref()
+            let target = if popup.root_id != nsh_core::ROOT_ID
+                && surface
+                    .window_appearances
+                    .try_borrow()
+                    .is_ok_and(|m| m.contains_key(&popup.root_id))
+            {
+                override_app = crate::system::window_ns_appearance(surface, popup.root_id);
+                override_app.as_deref()
+            } else {
+                match appearance {
+                    Some(appearance) => Some(appearance),
+                    None => {
+                        fallback = popup.owner.appearance();
+                        fallback.as_deref()
+                    }
                 }
             };
             popup.panel.setAppearance(target);

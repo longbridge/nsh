@@ -264,6 +264,15 @@ pub(crate) fn taskbar_dark() -> bool {
     ) != Some(1)
 }
 
+/// True when the system (or embedding host) is dark, ignoring any app-level
+/// appearance override (`surface.appearance`).
+pub(crate) fn system_dark_for_surface(surface: &Surface) -> bool {
+    surface
+        .host_dark
+        .get()
+        .unwrap_or_else(|| surface.os_dark.get())
+}
+
 /// True when the surface draws in its dark appearance: the app's, else the
 /// system's. The environment is kept current by this module, so drawing
 /// never reads the registry.
@@ -565,6 +574,7 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
 
 /// Writes `settings` and the surface's own values into its environment.
 fn update(surface: &Surface, settings: Settings) {
+    surface.os_dark.set(settings.dark);
     let mut env: Environment = surface.environment.get();
     // An embedding app's appearance stands in for the system's.
     let system = if surface.host_dark.get().unwrap_or(settings.dark) {

@@ -2104,6 +2104,14 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::WindowAppearance(appearance) => {
+                self.set_window_appearance(id, appearance);
+                return Ok(());
+            }
+            Prop::WindowTheme(json) => {
+                self.set_window_theme(id, json.as_deref());
+                return Ok(());
+            }
             Prop::Keymap(keymap) => {
                 // The surface's shortcuts (the root's): `nsh/keymap`.
                 if key == self.root {

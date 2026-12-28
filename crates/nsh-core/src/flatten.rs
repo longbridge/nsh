@@ -701,6 +701,7 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         M::TreeOrder(_)
         | M::LayoutDirection { .. }
         | M::Appearance { .. }
+        | M::WindowAppearance { .. }
         | M::Keymap(_)
         | M::LayoutAnimation(_)
         | M::Animation(_) => return None,

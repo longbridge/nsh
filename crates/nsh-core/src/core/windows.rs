@@ -257,6 +257,7 @@ impl<M: TextEngine> Core<M> {
             // Its overlays' room goes with it: a node that takes its id
             // later is no window the platform told of.
             self.overlay_bounds.retain(|(root, _)| *root != id);
+            self.forget_window_appearance_and_theme(id);
         }
         // The last window went: the quit mode decides whether that ends the
         // app. The app's own close path has run by now (its root is gone),
@@ -440,6 +441,27 @@ impl<M: TextEngine> Core<M> {
                 self.mark(key, dirty::SCROLL_BEHAVIOR);
             }
         }
+    }
+
+    /// The window root node whose appearance or theme override applies to `key`
+    /// (including `key` itself when `key` is a window modal root), or [`ROOT_ID`]
+    /// when `key` inherits the app-level appearance and theme.
+    pub(crate) fn style_window_of(&self, key: Key) -> NodeId {
+        if self.window_appearances.is_empty() && self.window_themes.is_empty() {
+            return crate::ROOT_ID;
+        }
+        let mut k = key;
+        while k != NO_KEY {
+            let n = &self.nodes[k as usize];
+            if n.kind == Kind::Modal
+                && (self.window_appearances.contains_key(&n.id)
+                    || self.window_themes.contains_key(&n.id))
+            {
+                return n.id;
+            }
+            k = n.parent;
+        }
+        crate::ROOT_ID
     }
 
     /// The surface is in a window whose attributes its platform applies: a

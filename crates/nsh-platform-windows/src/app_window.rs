@@ -1048,6 +1048,51 @@ pub(crate) fn invalidate_all(surface: &Surface) {
     }
 }
 
+/// Updates window `id`'s per-window appearance override (`WindowRef.setColorScheme`).
+pub(crate) fn set_window_appearance(
+    surface: &Surface,
+    id: NodeId,
+    appearance: Option<nsh_core::platform::Appearance>,
+) {
+    {
+        let mut overrides = surface.window_appearances.borrow_mut();
+        match appearance {
+            Some(a) => {
+                overrides.insert(id, a);
+            }
+            None => {
+                overrides.remove(&id);
+            }
+        }
+    }
+    if let Some(window) = get(surface, id) {
+        crate::shell::set_color_scheme(
+            surface,
+            window.hwnd,
+            nsh_core::platform::Appearance::System,
+        );
+        fill_background(surface, id, window.hwnd);
+        invalidate(&window);
+    }
+}
+
+/// Whether `hwnd` (if it belongs to an app window with a per-window override)
+/// should draw dark; `None` when the window inherits the app's appearance.
+pub(crate) fn window_dark_for_hwnd(surface: &Surface, hwnd: HWND) -> Option<bool> {
+    let overrides = surface.window_appearances.try_borrow().ok()?;
+    if overrides.is_empty() {
+        return None;
+    }
+    let windows = surface.windows.try_borrow().ok()?;
+    let id = windows.iter().find(|w| w.hwnd == hwnd)?.id;
+    let appearance = overrides.get(&id).copied()?;
+    Some(match appearance {
+        nsh_core::platform::Appearance::Dark => true,
+        nsh_core::platform::Appearance::Light => false,
+        nsh_core::platform::Appearance::System => crate::system::system_dark_for_surface(surface),
+    })
+}
+
 /// The app's appearance changed: the windows' frames follow it.
 pub(crate) fn appearance_changed(surface: &Surface) {
     let Ok(windows) = surface.windows.try_borrow() else {
@@ -1059,6 +1104,7 @@ pub(crate) fn appearance_changed(surface: &Surface) {
             window.hwnd,
             nsh_core::platform::Appearance::System,
         );
+        fill_background(surface, window.id, window.hwnd);
         invalidate(window);
     }
 }
@@ -1825,6 +1871,7 @@ impl Drop for InputRoot<'_> {
 
 /// Dialog root `view` was removed: its window goes. Whether it had one.
 pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
+    surface.window_appearances.borrow_mut().remove(&view.id());
     let window = {
         let mut windows = surface.windows.borrow_mut();
         let Some(i) = windows.iter().position(|w| w.id == view.id()) else {
@@ -1855,6 +1902,7 @@ pub(crate) fn primary(surface: &Surface) -> Option<(Size<Points>, f32)> {
 
 /// Closes every window of the app's own (the app stopped).
 pub(crate) fn close_all(surface: &Surface) {
+    surface.window_appearances.borrow_mut().clear();
     let windows = std::mem::take(&mut *surface.windows.borrow_mut());
     for window in &windows {
         destroy(surface, window);

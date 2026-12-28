@@ -1035,12 +1035,12 @@ pub(crate) fn zoom_changed(hwnd: HWND) {
     }
 }
 
-/// The window's frame dark or light: its own scheme, else the app's.
+/// The window's frame dark or light: its own scheme, else the window/app's.
 pub(crate) fn set_color_scheme(surface: &Surface, hwnd: HWND, scheme: Appearance) {
     let dark = match scheme {
         Appearance::Dark => true,
         Appearance::Light => false,
-        _ => crate::system::dark(surface),
+        _ => dark(surface, hwnd),
     };
     if crate::window::set_dark_title_bar(hwnd, dark) {
         refresh_backdrop(hwnd);
@@ -1097,9 +1097,11 @@ fn backdrop_refresh(backdrop: Backdrop) -> Vec<i32> {
     }
 }
 
-/// Draws window `hwnd` (its caption buttons) dark: the app's scheme.
-pub(crate) fn dark(surface: &Surface, _hwnd: HWND) -> bool {
-    crate::system::dark(surface)
+/// Draws window `hwnd` (its caption buttons) dark: its per-window override
+/// when set, else the app's scheme.
+pub(crate) fn dark(surface: &Surface, hwnd: HWND) -> bool {
+    crate::app_window::window_dark_for_hwnd(surface, hwnd)
+        .unwrap_or_else(|| crate::system::dark(surface))
 }
 
 /// The progress on the window's taskbar button.

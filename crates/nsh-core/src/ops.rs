@@ -4491,6 +4491,12 @@ pub enum Prop {
     /// `setColorScheme`).
     #[prop(js = "appearance", internal)]
     Appearance(crate::platform::Appearance),
+    /// A window's own appearance override (`WindowRef.setColorScheme`;
+    /// `None` inherits the app's appearance). Set on the window's root node.
+    WindowAppearance(Option<crate::platform::Appearance>),
+    /// A window's own design-token theme JSON (`WindowRef.setTheme`;
+    /// `None` inherits the app's theme). Set on the window's root node.
+    WindowTheme(Option<Box<str>>),
     /// The surface's keyboard shortcuts (on the root, from `nsh/keymap`):
     /// the whole table, mounted as [`crate::MountItem::Keymap`].
     Keymap(std::sync::Arc<crate::keymap::Keymap>),
