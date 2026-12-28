@@ -333,8 +333,8 @@ impl<M: TextEngine> Core<M> {
         let laid_out = self.layout.unrounded_layout(layout).size;
         // Whole points of the screen; 25 at 1.2, `30.000002` in `f32`, is 30.
         let whole = |length: f32| {
-            let fitted = super::text_measure::ceil_to_pixel(Points(length), self.ui_scale);
-            Points((fitted.0 * self.ui_scale).round())
+            let drawn = length * self.ui_scale;
+            Points((drawn - drawn * 4.0 * f32::EPSILON).ceil())
         };
         let size = crate::geometry::size(whole(laid_out.width), whole(laid_out.height));
         if record.fitted == Some(size) {

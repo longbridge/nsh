@@ -409,7 +409,7 @@ fn the_base_font_size_leaves_a_terminal_alone() {
 fn ReadsOnce() -> impl nsh_core::prelude::IntoElement {
     use nsh_core::prelude::*;
 
-    let window = window_size();
+    let window = nsh_core::element::window();
     view()
         .test_id("box")
         .w(px(100.0))
