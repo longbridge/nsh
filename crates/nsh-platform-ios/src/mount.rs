@@ -2036,7 +2036,7 @@ impl Mounter {
                     }
                     let image = matches!(s.native, Native::Image(_));
                     let view = view.retain();
-                    if s.decor.sized() || followed.is_some() {
+                    if s.decor.sized(frame.size) || followed.is_some() {
                         if moves {
                             self.decorate_along(id);
                         } else {
