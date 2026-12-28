@@ -3086,8 +3086,8 @@ fn aspect_ratio_follows_the_flexed_size() {
 }
 
 /// What is sized by a percentage of an item that `aspectRatio` sizes, what
-/// its content adds to it, and how wide a column around it is; the sizes
-/// are Chrome's.
+/// its content adds to it, how wide a column around it is, and what is left
+/// of both by a minimum or a maximum; the sizes are Chrome's.
 #[test]
 fn aspect_ratio_items_and_what_is_in_and_around_them() {
     use StyleValue::{Number as N, Str as S};
@@ -3269,6 +3269,92 @@ fn aspect_ratio_items_and_what_is_in_and_around_them() {
             vec![of(3.0, 3.0)],
         )),
         &[(800.0, 200.0), (400.0, 200.0), (3.0, 3.0)],
+    );
+
+    // Of a size across with a minimum or a maximum, the ratio is of what
+    // they leave: for the item, and for the container it is in.
+    let around = |child| {
+        let style = [("width", N(240.0)), ("alignSelf", S("flex-start"))];
+        view(&style, vec![child])
+    };
+    let (wide, most) = (("width", N(640.0)), ("maxWidth", N(150.0)));
+    let held = [wide, ("maxWidth", S("100%")), ratio(1.5)];
+    check(
+        "a width held to its maximum",
+        around(view(&held, vec![view(&fill, vec![])])),
+        &[(240.0, 160.0), (240.0, 160.0), (240.0, 160.0)],
+    );
+    check(
+        "an image held to its maximum",
+        around(image((30.0, 90.0), &held)),
+        &[(240.0, 160.0), (240.0, 160.0)],
+    );
+    check(
+        "a percentage held to its maximum",
+        around(view(
+            &[("width", S("100%")), most, ratio(1.5)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    check(
+        "a width held to its minimum",
+        around(view(
+            &[("width", N(90.0)), ("minWidth", N(150.0)), ratio(1.5)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    check(
+        "a maximum of the content box",
+        around(view(
+            &[
+                wide,
+                most,
+                ("boxSizing", S("content-box")),
+                ("padding", N(10.0)),
+                ratio(1.5),
+            ],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 120.0), (170.0, 120.0), (3.0, 3.0)],
+    );
+    check(
+        "a maximum of an item with no basis",
+        around(view(&[wide, most, flex, ratio(1.5)], vec![of(3.0, 3.0)])),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    // Nor is what the ratio has no say in taken from them.
+    let margin = ("margin", N(5.0));
+    let far = [wide, ("maxWidth", N(640.0)), ("maxHeight", N(90.0))];
+    check(
+        "a maximum height, with margins",
+        around(view(
+            &[&far[..], &[flex, margin, ratio(2.0)]].concat(),
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (640.0, 90.0), (3.0, 3.0)],
+    );
+    let least = [("width", N(40.0)), ("minWidth", N(150.0))];
+    let basis = [("flexGrow", N(1.0)), ("flexBasis", N(60.0))];
+    check(
+        "a basis, with margins",
+        around(view(
+            &[&least[..], &basis, &[margin, ratio(2.0)]].concat(),
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 70.0), (150.0, 60.0), (3.0, 3.0)],
+    );
+    let style = [
+        ("flexDirection", S("row")),
+        ("height", N(100.0)),
+        ("alignSelf", S("flex-start")),
+    ];
+    let held = [("height", N(640.0)), ("maxHeight", S("100%")), ratio(1.5)];
+    check(
+        "a height held to its maximum in a row",
+        view(&style, vec![view(&held, vec![view(&fill, vec![])])]),
+        &[(150.0, 100.0), (150.0, 100.0), (150.0, 100.0)],
     );
 }
 

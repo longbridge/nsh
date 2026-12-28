@@ -43,6 +43,7 @@ on:
       - "tests/compat/rust/generic-maps/**"
       - "tests/compat/rust/tagged-enum/**"
       - "tests/web/by-name/**"
+      - "tests/web/random/**"
       - "tests/web/set-shader/**"
       - "tests/web/tree/**"
       - "tests/web/web-view-hosts/**"
@@ -227,6 +228,8 @@ jobs:
         run: cargo build -p nsh-cli --locked
       - name: Test Tree row disposal in Chrome
         run: ./target/debug/nsh test tests/web/tree --target web
+      - name: Test random bytes in an app's Rust crate in Chrome
+        run: ./target/debug/nsh test tests/web/random --target web
       - name: Publish the Rust gallery for the web
         run: |
           # nsh.json "root": a Rust app, mounted with no QuickJS.
@@ -367,6 +370,8 @@ jobs:
           ./target/debug/nsh test crates/nsh-platform-web/tests/selection --target web
           # One Escape in a dialog's field closes the dialog.
           ./target/debug/nsh test crates/nsh-platform-web/tests/dialog-escape --target web
+          # A menu over a web view closes on Escape and on a press in the page.
+          ./target/debug/nsh test crates/nsh-platform-web/tests/web-overlay --target web
           # focus() on a web view gives its page the keyboard.
           ./target/debug/nsh test crates/nsh-platform-web/tests/web-focus --target web
           ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-viewport --target web

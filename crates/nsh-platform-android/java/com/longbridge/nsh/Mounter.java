@@ -1220,8 +1220,8 @@ final class Mounter {
 
     /**
      * The app stopped (the view was destroyed, or another app replaced it):
-     * its native components hear {@link NshComponent#destroy} now, since no
-     * {@code DELETE} follows for them. Those already deleted are not told
+     * its native components hear {@link NshComponent#destroy} now, and its
+     * web views and videos end, since no {@code DELETE} follows for them. Those already deleted are not told
      * again: one still shown in a page that leaves heard it as it was
      * deleted ({@link #delete}).
      */
@@ -1242,6 +1242,8 @@ final class Mounter {
             releaseImages(v);
             if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
             if (v instanceof WebBox) ((WebBox) v).destroy();
+            // Its player sounds on by itself, whatever becomes of the view.
+            if (v instanceof VideoBox) ((VideoBox) v).destroy();
             if (v instanceof ScrollBox) {
                 ((ScrollBox) v).unmounted = true;
                 unkeyScroll((ScrollBox) v);
@@ -5029,9 +5031,9 @@ final class Mounter {
 
     // --- Mouse wheels --------------------------------------------------------
 
-    /** The view that took the last wheel as {@code onWheel}, and its id then (views are reused). */
-    private View wheelTaker;
-    private int wheelTakerId;
+    /** The view that heard the last wheel as {@code onWheel}, and its id then (views are reused). */
+    private View wheelListener;
+    private int wheelListenerId;
     /** When a native view last scrolled by the wheel (ms), and along which axis. */
     private long wheelScrolled = -1;
     private boolean wheelScrolledHorizontal;
@@ -5068,9 +5070,11 @@ final class Mounter {
             }
             i++;
         }
-        boolean alive = wheelTaker != null && wheelTaker.isShown() && wheelTaker.getRootView() == root.getRootView()
-                && ((Node) wheelTaker).nodeId() == wheelTakerId && wants(wheelTakerId, Native.WHEEL);
-        if (!alive) wheelTaker = null;
+        boolean alive = wheelListener != null && wheelListener.isShown()
+                && wheelListener.getRootView() == root.getRootView()
+                && ((Node) wheelListener).nodeId() == wheelListenerId && wants(wheelListenerId, Native.WHEEL)
+                && leavingWith(wheelListener) == null;
+        if (!alive) wheelListener = null;
         // Nobody listens: the scroll views' alone.
         if (!listener && !alive) return false;
         boolean horizontal = wheelHorizontal(e);
@@ -5080,11 +5084,11 @@ final class Mounter {
         if (to < 0) return false;
         int id = (int) to;
         boolean takes = (to & Native.WHEEL_TAKEN) != 0;
-        View v = alive && wheelTakerId == id ? wheelTaker : null;
+        View v = alive && wheelListenerId == id ? wheelListener : null;
         for (int j = 0; j < count && v == null; j++) if (ids[j] == id) v = views[j];
         if (v == null) return false;
-        wheelTaker = takes ? v : null;
-        wheelTakerId = id;
+        wheelListener = v;
+        wheelListenerId = id;
         // As a hover's: in the view, and in the surface or the window of the modal the view is in.
         View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
         int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];
@@ -5968,6 +5972,11 @@ final class Mounter {
         return panActivations.get(id);
     }
 
+    /** Whether any view has a `panActivation`. */
+    boolean hasPanActivations() {
+        return panActivations.size() > 0;
+    }
+
     /** The pan gate of {@code v} activated: the scroll views around it stop taking the touches. */
     void gateBlock(View v) {
         gateRelease();
@@ -5978,15 +5987,19 @@ final class Mounter {
                 gatedScrolls.add((ScrollBox) p);
             }
         }
-        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
         // And the scroll views inside it that the touch went through: the pan has the drag now, as on the other
         // platforms. In the move that activates it, the finger can pass their touch slop too (a mostly sideways
         // diagonal on a sideways pan around a vertical list): unblocked, the list scrolled along with the pan.
-        blockInside(v);
+        blockInside(v, v instanceof Box && ((Box) v).pannable());
+        // After them: letting go of the touch, they ask every view around for it, those around `v` included.
+        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
     }
 
-    /** {@link #gateBlock}'s scroll views under the touch inside {@code v}. */
-    private void blockInside(View v) {
+    /**
+     * {@link #gateBlock}'s scroll views under the touch inside {@code v}; with {@code pans}, the gated view has a pan
+     * of its own, which can start only once they let go of the touch.
+     */
+    private void blockInside(View v, boolean pans) {
         if (!(v instanceof ViewGroup)) return;
         ViewGroup group = (ViewGroup) v;
         for (int i = 0; i < group.getChildCount(); i++) {
@@ -5994,8 +6007,9 @@ final class Mounter {
             if (child instanceof ScrollBox && ((ScrollBox) child).touching) {
                 ((ScrollBox) child).gateBlocked = true;
                 gatedScrolls.add((ScrollBox) child);
+                if (pans) ((ScrollBox) child).letGo();
             }
-            blockInside(child);
+            blockInside(child, pans);
         }
     }
 

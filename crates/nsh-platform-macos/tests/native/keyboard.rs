@@ -17,13 +17,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_core::{KeyCapture, KeyEvent, keymap::Keystroke, platform::Os, prelude::*};
+use nsh_core::{KeyCapture, KeyEvent, element::input, keymap::Keystroke, platform::Os, prelude::*};
 use nsh_platform_macos as platform;
 use platform::{
     objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSView,
-        NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType,
+        NSTextView, NSView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -109,6 +109,33 @@ fn Pads() -> impl IntoElement {
                 .focusable(true)
                 .element_ref(&second)
                 .on_focus(move |_: &()| record_focus("second")),
+        )
+}
+
+/// A shortcut listener moves focus into an input while the key is held.
+#[component]
+fn FocusOnModifier() -> impl IntoElement {
+    let line = element_ref();
+    let area = element_ref();
+    view()
+        .flex_1()
+        .on_key_down(move |event: &KeyEvent| {
+            record("down", event);
+            match event.key.as_str() {
+                "Meta" => line.focus(),
+                "Shift" => area.focus(),
+                _ => {}
+            }
+        })
+        .on_key_up(move |event: &KeyEvent| record("up", event))
+        .child(view().test_id("pad").focusable(true).h(px(40.0)).w_full())
+        .child(input().element_ref(&line).h(px(40.0)).w_full())
+        .child(
+            input()
+                .element_ref(&area)
+                .multiline(true)
+                .h(px(80.0))
+                .w_full(),
         )
 }
 
@@ -268,6 +295,45 @@ fn happened(recorded: &str) -> bool {
 /// every field, as `record` always appends them).
 fn recorded(prefix: &str) -> bool {
     EVENTS.lock().unwrap().iter().any(|e| e.starts_with(prefix))
+}
+
+fn modifier_release(surface: &platform::AppView, window: &NSWindow) {
+    surface.load(platform::App::Rust(platform::Root::of::<FocusOnModifier>()));
+    let root = surface.view();
+    until("the pad's mount", || view_with_id(&root, "pad").is_some());
+    let pad = view_with_id(&root, "pad").unwrap();
+    for (code, flag, key) in [
+        (55, NSEventModifierFlags::Command, "Meta"),
+        (56, NSEventModifierFlags::Shift, "Shift"),
+    ] {
+        assert!(window.makeFirstResponder(Some(&pad)));
+        EVENTS.lock().unwrap().clear();
+        send_flags(window, &pad, code, flag);
+        until("the input's focus", || {
+            window
+                .firstResponder()
+                .is_some_and(|v| v.downcast_ref::<NSTextView>().is_some())
+        });
+        let editor = window
+            .firstResponder()
+            .unwrap()
+            .downcast::<NSView>()
+            .unwrap();
+        send_flags(window, &editor, code, NSEventModifierFlags::empty());
+        let release = format!("up key={key} ");
+        until("the matching modifier release", || recorded(&release));
+        let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+        assert_eq!(events.len(), 2, "{key} across the focus change: {events:?}");
+        assert!(events[0].starts_with(&format!("down key={key} ")));
+        assert!(events[1].starts_with(&release));
+        assert!(events[1].contains("shift=false ctrl=false alt=false cmd=false"));
+
+        // An unpaired release and a press made in the field stay with it.
+        send_flags(window, &editor, code, NSEventModifierFlags::empty());
+        send_flags(window, &editor, code, flag);
+        send_flags(window, &editor, code, NSEventModifierFlags::empty());
+        assert!(EVENTS.lock().unwrap().is_empty());
+    }
 }
 
 #[allow(clippy::field_reassign_with_default)]
@@ -824,6 +890,8 @@ pub(super) fn run() {
         "the unrelated sibling portal neither hears nor captures: {:?}",
         EVENTS.lock().unwrap()
     );
+
+    modifier_release(&surface, &window);
 
     println!(
         "keyboard: AppKit maps keys, reports them once at the focused view, captures before Tab and menus do, and follows a portaled overlay's logical ancestors"

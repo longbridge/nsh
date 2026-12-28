@@ -610,6 +610,9 @@ engine has nothing due.
 - **Local time** is the browser's own: app code runs on its engine. Rust's default zone is the page's
   (`nsh.time_zone`: `timeZoneName`, `format/mod.rs` `local_zone_name`).
 - `nsh-package` cannot generate keys there (no `getrandom`); verifying works.
+- **Random bytes** for the crates of an app come from the page: `random.rs` defines getrandom's custom backend (0.3 and
+  0.4), which the CLI selects for every web build, on `crypto.getRandomValues`. Every web runtime links this crate, so
+  a Rust app has it too (`tests/web/random`).
 
 ## Standard modules in the browser
 
@@ -660,6 +663,7 @@ first), `regional` (the locale's hour cycle and first day of the week from `Intl
 (`Intl.DateTimeFormat().resolvedOptions().timeZone`), `lifecycle` (`background` while `document.visibilityState` is
 `hidden` or the page is in the back / forward cache, from a `persisted` `pagehide` to a `persisted` `pageshow`, else
 `active` with the focus and `inactive` without), `rtl` (`<html dir>`, else the locale's script),
+`explicitDirection` (the page has a `<html dir>`, which stands whatever language the app shows),
 `reduceMotion`, `accentColor` (the `AccentColor` system color of a hidden probe in each `color-scheme`, `null` where
 the browser has none; read again with the rest), `fontScale` (the root font size / 16), `pixelRatio`, `safeArea` (`env(safe-area-inset-*)` read through a
 hidden probe element, clipped to the container) and `keyboard` (the container's part below `visualViewport`). The Rust
@@ -991,6 +995,9 @@ browsers' touches into what phones report:
   way to scroll, the mouse has the wheel, the keyboard and the scroll bar. Its drags go to pans, the responder system
   and selectable text (`pointerDown` only takes touches and pens in zoomable views, which pan themselves; a press
   elsewhere has its `mousedown` prevented, so it selects no page text).
+- **Selection of fields** (`selectionChanged`): reported on `select`, `keyup` and `pointerup`, and before an edit
+  (`beforeinput`, `compositionstart`), so that the core hears where a text goes before the text: a click in a selected
+  text moves the caret after its `pointerup`, a key before its `keyup`.
 - **Presses on fields**: a field takes its own presses (the caret, a selection, the focus are the browser's), and so
   does its input's padding around it, which gives the field the focus (`mouseDown`); only an `Input` that listens to
   presses hears them, after the focus the press gives, and no view around it does, as on Linux and Windows
@@ -1435,7 +1442,10 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player
   carrying a random token hands it a `MessageChannel` port, over which `window.nsh.postMessage` reaches
   `onMessage` and `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
-  message. The injected scripts are `<script>`s at the start and end (after a doctype). A URL loads as it is, keeping
+  message. The injected scripts are `<script>`s at the start and end (after a doctype). A source that comes before
+  a first page has loaded gets a new `<iframe>` over the last one, which goes as the new page comes in (`op_web`):
+  Chrome drops a navigation that starts as the first page commits in a process of its own, and that page stays.
+  A URL loads as it is, keeping
   its origin unless it is the player's own (which must not reach it either); the browser hides what such a page
   does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
   the frame again. The core checks the source it is given against the `webview` capability; the
@@ -1448,10 +1458,28 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   `focus()` on a web view that is no stop of Tab focuses the `<iframe>` (`focusPressable`): a page of another origin cannot take the keyboard from the app on its own, and Chrome drops the page's focused element as
   the focus leaves the frame, so the page puts its caret back in its window's `focus` event
   (`crates/nsh-platform-web/tests/web-focus`, `--target web` only). A page still loading hears no focus the frame
-  has already, so the frame gives it up and takes it again as the page loads (`webLoaded`): after a `focus()` that
-  came first, and when a new source or `reload` replaces the page that had the keyboard. The frame has
-  `allowfullscreen` and `allow="clipboard-write *"`, without which the browser refuses a page's full-screen control and
-  "Copy" button (`click-browser.test.mjs`). Both need the user's press in the page; reading the clipboard is not given.
+  has already, so the frame gives it up and takes it again once the page is there (`webShown`; HTML says so with its
+  bridge's token, as a `load` may be of HTML replaced since): after a `focus()` that came first, and when a new
+  source or `reload` replaces the page that had the keyboard.
+  The frame has `allowfullscreen` and `allow="clipboard-write *"`, without which the browser refuses a page's
+  full-screen control and "Copy" button (`click-browser.test.mjs`). Both need the user's press in the page; reading the
+  clipboard is not given.
+  A page (or a `<video>`) that has the whole screen gives it up when a dialog or an alert opens outside it
+  (`leaveFullScreen`, also on a `fullscreenchange` that comes after): the browser draws the full-screen element over
+  the root and makes everything around it inert, a layer raised over it with `dialogs: "viewport"` included, which
+  shows and takes no press. The focus asked for meanwhile, and covering the page around the app (`coverHost`), wait
+  until the screen is left.
+  The HTML's bridge also tells the player what its page gets events of its own for: each press (`press`, placed in
+  the window and reported as `nsh_press_on_native`, so overlays hear `onPressOutside`; the page still gets the
+  click) and, while an overlay or a modal would close on it (`closes`, which the player sends ahead, `syncPages`,
+  as the key cannot wait for an answer), a plain Escape (`escape`: the overlay's or a drag's binding,
+  `nsh_overlay_escape`, else, for a modal, the app's own `escape` binding, else back). A page that forges one is not heard while it is
+  under a modal, nor its Escape while the keyboard is elsewhere. That Escape, its repeats and its release are kept
+  from the page, and the focus stays in it; otherwise the key is the page's, also when the app has an `escape`
+  binding of its own. A page without the bridge (another site's, or without scripts) reports nothing: the focus
+  moving into it from the app (the window's `blur`) counts as a press on its view, unless the player gave it
+  (`focusPage`), but once it has the focus neither a press in it nor Escape closes anything.
+  `crates/nsh-platform-web/tests/web-overlay` checks this in Chrome.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source

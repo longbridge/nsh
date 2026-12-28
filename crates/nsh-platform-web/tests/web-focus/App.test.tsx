@@ -56,6 +56,10 @@ test("the page of a new source has the keyboard the one before it had", async ()
   await app.waitFor("Opened: uv", { timeout: 10_000 });
   await app.keyboard.press("z");
   await app.waitFor("Opened: uzv");
+  await app.press("Change page twice");
+  await app.waitFor("Opened: op", { timeout: 10_000 });
+  await app.keyboard.press("z");
+  await app.waitFor("Opened: ozp");
   // The keyboard is in the app's field as the source changes.
   await app.type("id:field", "b");
   await app.press("Change and focus page");

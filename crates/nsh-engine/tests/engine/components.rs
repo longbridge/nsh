@@ -3258,6 +3258,8 @@ fn the_apps_font_scale_overrides_the_systems() {
     // The system's text size changes: the app's holds.
     engine.control().set_environment(Environment {
         font_scale: 2.0,
+        // Android's at 2: large text grows less.
+        font_curve: Some([16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(px)),
         color_scheme: nsh_core::platform::ColorScheme::Dark,
         ..Environment::default()
     });
@@ -3278,7 +3280,7 @@ fn the_apps_font_scale_overrides_the_systems() {
         system.iter().any(|b| shows(b, "scale 2 dark")),
         "{system:?}"
     );
-    assert_eq!(sample(&system), Some(size * 2.0));
+    assert_eq!((size, sample(&system)), (14.0, Some(26.0)));
 }
 
 const TOKENS: &str = r#"import { mount, Text, token } from "nsh";
@@ -4328,6 +4330,64 @@ fn set_locale_lays_a_js_app_out_in_its_languages_direction() {
         })
         .next_back();
     assert_eq!(last, Some(true));
+}
+
+/// An app in English, whose translations change (`CHANGE`) when pressed.
+const LANGUAGE_PACK: &str = r#"import { mount, Text, View } from "nsh";
+import { addTranslations, t } from "nsh/i18n";
+import { i18n } from "nsh:rt";
+
+i18n(JSON.stringify({ translations: { en: { hello: "Hello" } } }));
+
+mount(() => (
+  <View>
+    <Text onPress={() => CHANGE}>{t("hello")}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn a_js_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
+    let arabic = nsh_engine::Locale::parse("ar-SA").unwrap();
+    let mut environment = Environment {
+        locale: arabic,
+        rtl: true,
+        ..Environment::default()
+    };
+    environment.locale_settings.languages = nsh_engine::Languages::one(arabic);
+    // The root's direction by the time `text` shows, and the text's id.
+    let shown = |rx: &Receiver<MountBatch>, text: &str| {
+        let batches = until(rx, |b| shows(b, text));
+        let items = batches.iter().flat_map(|b| &b.items);
+        let direction = items.rev().find_map(|item| match item {
+            MountItem::LayoutDirection { rtl } => Some(*rtl),
+            _ => None,
+        });
+        let id = text_ids(batches.last().unwrap(), text).unwrap();
+        (direction, id)
+    };
+    // It gets Arabic, or has no translations left: then the user's counts.
+    for (change, after) in [
+        (r#"addTranslations({ ar: { hello: "مرحبا" } })"#, "مرحبا"),
+        (
+            r#"i18n(JSON.stringify({ translations: {} }))"#,
+            "ar-SA.hello",
+        ),
+    ] {
+        let (engine, rx) = start_in(&LANGUAGE_PACK.replace("CHANGE", change), environment);
+        // It has no Arabic: its English, left to right.
+        let (direction, id) = shown(&rx, "Hello");
+        assert_eq!(direction, Some(false));
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+        assert_eq!(shown(&rx, after).0, Some(true), "{change}");
+    }
+    // A page's own direction stays, also where it is that of the user's
+    // Arabic.
+    environment.explicit_direction = true;
+    let (_engine, rx) = start_in(&LANGUAGE_PACK.replace("CHANGE", "{}"), environment);
+    assert_eq!(shown(&rx, "Hello").0, Some(true));
 }
 
 /// Persian's data, as the bundle of an app listing it carries it: numbers

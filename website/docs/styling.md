@@ -249,6 +249,8 @@ view()
     .gradient_to_position(percentage(0.3))
 ```
 
+A radial gradient takes one length for a circle (`radial-gradient(40px, white, transparent)`) or two radii for an ellipse (`radial-gradient(66% 76% at 50% 40%, white, transparent)`). You can name the shape: `circle 40px` or `ellipse 60% 24px`. Radii must be nonnegative. Percentages refer to the view's width and height respectively, so an ellipse can grow with the view.
+
 Color stops are placed by percentages or lengths (`px`, `pt`, `rem`; plain numbers are points) along a linear or radial gradient, and by percentages or angles (`deg`, `turn`, `rad`, `grad`) around a conic one. A stop with two positions (`#8250df 0 12px`) is a band of one color, as are two stops at the same position. Lengths are measured along the gradient line at the view's current size, so a 12px band stays 12px wide as the view resizes.
 
 Colors mix between stops as in CSS: in the space a gradient names (`linear-gradient(in oklab, …)`; also `srgb`, `srgb-linear`, `xyz`, `oklch` with a hue method such as `longer hue`, and `hsl`), and otherwise in sRGB when every color is a hex, `rgb()`, `hsl()` or named color, and in Oklab when one is `oklch()`, `oklab()`, `lab()`, `lch()` or `color()`.

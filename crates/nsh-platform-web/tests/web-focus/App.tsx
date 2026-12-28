@@ -37,6 +37,10 @@ function App() {
       {button("Focus disabled", () => off?.focus())}
       {button("Open page", () => showing.set(true))}
       {button("Change page", () => source.set(PAGE.replace("xy", "uv")))}
+      {button("Change page twice", () => {
+        source.set(PAGE.replace("xy", "mn"));
+        setTimeout(() => source.set(PAGE.replace("xy", "op")), 2);
+      })}
       {button("Reload page", () => late?.reload())}
       {button("Change and focus page", () => {
         source.set(PAGE.replace("xy", "st"));

@@ -1,11 +1,30 @@
 //! Markdown text read into a tree by `markdown-rs`, around its faults.
 
+use std::sync::OnceLock;
+
 use markdown::{ParseOptions, mdast::Node};
+use regex::Regex;
 
 use crate::{
     mdast_tree::shift,
     text_view::markdown::container::{fence_closes, fence_opens, strip_containers},
 };
+
+/// Unicode punctuation as CommonMark counts it: the general categories P
+/// (punctuation) and S (symbols).
+pub(crate) fn is_punctuation(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_punctuation();
+    }
+    // The unified ideographs are letters. Avoid a regex search on each
+    // side of a delimiter in Chinese text.
+    if ('\u{4e00}'..='\u{9fff}').contains(&c) {
+        return false;
+    }
+    static PUNCTUATION: OnceLock<Regex> = OnceLock::new();
+    let regex = PUNCTUATION.get_or_init(|| Regex::new(r"[\p{P}\p{S}]").expect("valid pattern"));
+    regex.is_match(c.encode_utf8(&mut [0; 4]))
+}
 
 /// `text` parsed by `markdown-rs`, without three of its faults:
 ///

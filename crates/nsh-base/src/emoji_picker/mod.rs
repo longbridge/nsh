@@ -1286,6 +1286,9 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
     .flex_grow(1.0)
     .flex_shrink(1.0)
     .min_h(px(0.0))
+    // An emoji is chosen on the first tap while the software keyboard is up
+    // for the search field: it does not only dismiss the keyboard.
+    .keyboard_taps(KeyboardTaps::Handled)
     .app_class(props.list_class)
     .inline_style(props.list_style);
     let loading = when(move || !loaded.get(), move || props.loading.place(|e| e));

@@ -23,7 +23,7 @@ use super::{Core, Kind};
 use crate::{
     animation::{self, AnimationOp, AnimationProp, MathOp, Operand},
     canvas::{CanvasOp, Drawing, Num},
-    effects::{BoxShadow, Effects, Filter, Gradient},
+    effects::{BoxShadow, Effects, Filter, Gradient, GradientKind, GradientSize},
     geometry::{AbsoluteLength, Bounds, DefiniteLength, Edges, Points},
     mount::{InputConfig, MountItem, ScreenConfig, ScrollBehavior},
     ops::{Command, NodeId, SheetDetent},
@@ -309,6 +309,14 @@ fn filter(f: Filter, s: f32) -> Filter {
 
 fn gradient(g: &Gradient, s: f32) -> Gradient {
     let mut g = g.clone();
+    if let GradientKind::Radial {
+        size: GradientSize::Radii { x, y },
+        ..
+    } = &mut g.kind
+    {
+        *x = definite(*x, s);
+        *y = definite(*y, s);
+    }
     for stop in &mut g.stops {
         stop.position = stop.position.map(|p| definite(p, s));
     }
