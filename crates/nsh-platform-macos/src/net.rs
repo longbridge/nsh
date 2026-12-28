@@ -578,7 +578,8 @@ mod tests {
     /// A server on this machine that answers every request with the `Cookie`
     /// it came with; `/set/<name>` sets a cookie, and `/cached/…` may be
     /// cached (`/cached/size/<bytes>/…`: with so many more).
-    /// `/moved/<status>/<name>` redirects to `/to/<name>`.
+    /// `/moved/<status>/<name>` redirects to `/to/<name>`, with a body of
+    /// 30 KB if the name starts with `large`.
     struct Server {
         url: String,
         /// Requests answered.
@@ -630,6 +631,10 @@ mod tests {
                             if let Some(moved) = path.strip_prefix("/moved/") {
                                 let (code, name) = moved.split_once('/').unwrap();
                                 status = code;
+                                if name.starts_with("large") {
+                                    body = "-".repeat(30_000);
+                                    head = format!("Content-Length: {}\r\n", body.len());
+                                }
                                 head += &format!("Location: /to/{name}\r\n");
                             }
                             let answer = format!("HTTP/1.1 {status} OK\r\n{head}\r\n{body}");
@@ -852,7 +857,9 @@ mod tests {
     /// delegate: `app`, whose cache is in `cache`, has those a signed-in user
     /// got in memory only, whether it follows them or not.
     fn redirects_of_a_signed_in_user_stay_in_memory(app: &dyn Network, cache: &Path) {
-        let server = Server::start();
+        let mut server = Server::start();
+        // Not the host of the other tests, whose cookies this one would get.
+        server.url = server.url.replace("127.0.0.1", "localhost");
         let run = std::process::id();
         let get = |path: &str, token: bool, follow: bool| {
             let mut request = HttpRequest::get(format!("{}{path}", server.url));
@@ -879,6 +886,15 @@ mod tests {
             }
         };
         twice("token", true);
+        let large = format!("large-{run}");
+        get(&format!("/moved/301/{large}"), true, false);
+        // A token NSH does not know for one, sent as the docs say.
+        let other = format!("other-{run}");
+        let path = format!("/moved/301/{other}");
+        let request = HttpRequest::get(format!("{}{path}", server.url))
+            .header("X-Auth-Token", format!("unnamed-{run}"))
+            .cache(HttpCache::NoStore);
+        server.send(app, &path, request, true);
         server.get(app, "/set/sid", &[], true);
         twice("cookie", false);
         let sent = server.count();
@@ -890,6 +906,7 @@ mod tests {
         server.send(app, &last, request, false);
         written(cache, &format!("/to/last-{run}"));
         assert!(on_disk(cache, &format!("/to/public-{run}")));
+        own.extend([large, other, format!("unnamed-{run}")]);
         for text in own {
             assert!(!on_disk(cache, &text), "{text} is on the disk");
         }

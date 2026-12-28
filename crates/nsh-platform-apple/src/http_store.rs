@@ -124,9 +124,15 @@ define_class!(
         #[unsafe(method(storeCachedResponse:forRequest:))]
         fn store(&self, proposed: &NSCachedURLResponse, request: &NSURLRequest) {
             let response = proposed.response();
-            let private = (is_redirect(&response)
+            let private = (status(&response).is_some_and(|status| (300..400).contains(&status))
                 && is_signed_in(request, &response, self.ivars().as_deref()))
                 .then(|| in_memory(proposed, &proposed.data()));
+            if let Some(private) = &private
+                && private.data().length() + ENTRY_OVERHEAD > self.memoryCapacity() / IN_MEMORY
+            {
+                // The memory does not take it, and it is not to go elsewhere.
+                return;
+            }
             let proposed = private.as_deref().unwrap_or(proposed);
             // SAFETY: the method overridden, with arguments of its types.
             unsafe { msg_send![super(self), storeCachedResponse: proposed, forRequest: request] }
@@ -435,8 +441,9 @@ impl MemoryOnly {
         }
     }
 
-    /// What `keep` comes to, now that `response` starts with `answer`. Called once the app has the head: it looks at the cookies (a
-    /// microsecond or two) while the body is on its way.
+    /// What `keep` comes to, now that `response` starts with `answer`. Called
+    /// once the app has the head: it looks at the cookies (a microsecond or
+    /// two) while the body is on its way.
     pub fn settle(&self, keep: Keep, response: &NSURLResponse, answer: Answer) -> Keep {
         if answer.sets_cookie {
             self.changes.fetch_add(1, Ordering::Relaxed);
@@ -444,13 +451,14 @@ impl MemoryOnly {
         let in_memory = Keep::InMemory {
             again: answer.again,
         };
+        if matches!(status(response), Some(301 | 308)) {
+            // The cache has it already ([`GuardedCache`]).
+            return Keep::Nothing;
+        }
         match keep {
             Keep::Nothing => keep,
             Keep::InMemory { .. } => in_memory,
             _ if answer.sets_cookie => in_memory,
-            // The cache has it already ([`GuardedCache`]), and is not asked
-            // to store one it had.
-            Keep::Unknown(_) if is_redirect(response) => keep,
             Keep::Unknown(changes) if answer.may_be_stored => {
                 let url = response.URL();
                 // Cookies that came or went while it was under way: it may
@@ -619,9 +627,9 @@ impl MemoryOnly {
     }
 }
 
-fn is_redirect(response: &NSURLResponse) -> bool {
-    (response.downcast_ref::<NSHTTPURLResponse>())
-        .is_some_and(|http| (300..400).contains(&http.statusCode()))
+/// The status of `response`, if it is an HTTP one.
+fn status(response: &NSURLResponse) -> Option<isize> {
+    (response.downcast_ref::<NSHTTPURLResponse>()).map(|http| http.statusCode())
 }
 
 /// Whether `request` went with credentials, those kept in `cookies` included,
