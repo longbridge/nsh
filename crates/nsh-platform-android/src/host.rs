@@ -2164,9 +2164,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_press(
 const TOUCH_STRIDE: usize = 10;
 
 /// Doubles per merged sample in `Native.touch`'s `samples`: the finger's
-/// index, pageX, pageY, locationX, locationY, pressure, tiltX, tiltY, time
-/// (uptime ms, the clock of the event's `time`).
-const SAMPLE_STRIDE: usize = 9;
+/// index, pageX, pageY, pressure, tiltX, tiltY, time (uptime ms, the clock
+/// of the event's `time`), and with `placed` locationX and locationY.
+const SAMPLE_STRIDE: usize = 7;
 
 /// Touches for the JS responder system (see `Native.touch`).
 #[unsafe(no_mangle)]
@@ -2182,6 +2182,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     paths: jni::objects::JIntArray<'_>,
     coords: JFloatArray<'_>,
     samples: jni::objects::JDoubleArray<'_>,
+    placed: jni::sys::jboolean,
     changed: jni::objects::JBooleanArray<'_>,
     time: jlong,
     activated: jint,
@@ -2205,10 +2206,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     let n = ids.len();
     let mut c = vec![0.0; n * TOUCH_STRIDE];
     let mut flags = vec![0u8; n];
+    let stride = SAMPLE_STRIDE + if placed != 0 { 2 } else { 0 };
     let mut merged = vec![0.0; env.get_array_length(&samples).unwrap_or(0).max(0) as usize];
     if targets.len() != n
         || path_lengths.len() != n
-        || !merged.len().is_multiple_of(SAMPLE_STRIDE)
+        || !merged.len().is_multiple_of(stride)
         || env.get_float_array_region(&coords, 0, &mut c).is_err()
         || env
             .get_double_array_region(&samples, 0, &mut merged)
@@ -2251,18 +2253,20 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
             }
         })
         .collect();
-    for s in merged.as_chunks::<SAMPLE_STRIDE>().0 {
+    for s in merged.chunks_exact(stride) {
         if let Some(p) = points.get_mut(s[0] as usize) {
             p.push_coalesced(
                 point(px(s[1] as f32), px(s[2] as f32)),
-                (s[5] as f32).clamp(0.0, 1.0),
-                s[6] as f32,
-                s[7] as f32,
-                s[8],
+                (s[3] as f32).clamp(0.0, 1.0),
+                s[4] as f32,
+                s[5] as f32,
+                s[6],
             );
-            // Not this point's offset: in a scaled view the two differ.
-            if let Some(sample) = p.coalesced.last_mut() {
-                sample.location = point(px(s[3] as f32), px(s[4] as f32));
+            // Not as far from the page's as this point's: in a scaled view the two differ.
+            if let (Some(sample), [.., x, y]) = (p.coalesced.last_mut(), s)
+                && placed != 0
+            {
+                sample.location = point(px(*x as f32), px(*y as f32));
             }
         }
     }

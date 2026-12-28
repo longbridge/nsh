@@ -620,6 +620,7 @@ final class ModalHost {
         float scale = backPreview.scale(fade);
         float alpha = backPreview.alpha();
         java.util.ArrayList<BackPanel> panels = held();
+        if (scale != 1) mounter.transforms = true;
         for (int i = 0; i < panels.size(); i++) {
             BackPanel panel = panels.get(i);
             panel.pivot();

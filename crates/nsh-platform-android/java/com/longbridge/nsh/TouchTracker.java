@@ -57,8 +57,9 @@ final class TouchTracker {
          * the root), pressure, tiltX, tiltY and time (uptime ms); empty once reported.
          */
         double[] history = NO_HISTORY;
-        /** Takes a point of the root into {@code view}; set by each report. */
+        /** Takes a point of the root into {@code view}, set by a report that says {@link #mapped}. */
         final Matrix into = new Matrix();
+        boolean mapped;
     }
 
     /** Doubles per merged sample in {@link Tracked#history}. */
@@ -535,7 +536,10 @@ final class TouchTracker {
         int pathTotal = 0, sampleTotal = 0;
         float d = mounter.density;
         int[] rootAt = new int[2], at = new int[2];
-        root.getLocationInWindow(rootAt);
+        // This runs for every move, so the matrices are for an app that has transformed a view. Without one, a view's
+        // corner says where a finger is in it.
+        boolean transforms = mounter.transforms, placed = false;
+        if (!transforms) root.getLocationInWindow(rootAt);
         for (int i = 0; i < n; i++) {
             Tracked t = tracked.get(i);
             ids[i] = t.id;
@@ -545,18 +549,15 @@ final class TouchTracker {
                 pathLengths[i] = t.path.length;
                 pathTotal += t.path.length;
             }
-            if (!into(root, t.view, t.into)) {
-                // The view left the root under the finger: from where its corner is.
-                t.view.getLocationInWindow(at);
-                t.into.setTranslate(rootAt[0] - at[0], rootAt[1] - at[1]);
+            if (transforms) {
+                placed |= place(t);
+                if (!t.mapped) root.getLocationInWindow(rootAt);
             }
-            point[0] = t.x;
-            point[1] = t.y;
-            t.into.mapPoints(point);
+            if (!t.mapped) t.view.getLocationInWindow(at);
             coords[i * 10] = t.x / d;
             coords[i * 10 + 1] = t.y / d;
-            coords[i * 10 + 2] = point[0] / d;
-            coords[i * 10 + 3] = point[1] / d;
+            coords[i * 10 + 2] = (t.mapped ? point[0] : t.x + rootAt[0] - at[0]) / d;
+            coords[i * 10 + 3] = (t.mapped ? point[1] : t.y + rootAt[1] - at[1]) / d;
             coords[i * 10 + 4] = t.pressure;
             coords[i * 10 + 5] = t.tiltX;
             coords[i * 10 + 6] = t.tiltY;
@@ -565,26 +566,24 @@ final class TouchTracker {
             coords[i * 10 + 9] = t.barrel ? 1 : 0;
             if (isChanged[i]) sampleTotal += t.history.length / SAMPLE;
         }
-        // Each changed finger's merged samples, oldest first: its index, pageX, pageY, locationX, locationY (dp),
-        // pressure, tiltX, tiltY and time (uptime ms, as doubles: floats lose the milliseconds).
-        double[] samples = new double[sampleTotal * 9];
+        // Each changed finger's merged samples, oldest first: its index, pageX, pageY (dp), pressure, tiltX, tiltY
+        // and time (uptime ms, as doubles: floats lose the milliseconds), and with `placed` locationX and locationY.
+        int stride = placed ? 9 : 7;
+        double[] samples = new double[sampleTotal * stride];
         for (int i = 0, k = 0; i < n; i++) {
             Tracked t = tracked.get(i);
             if (isChanged[i]) {
-                for (int s = 0; s < t.history.length; s += SAMPLE, k += 9) {
-                    point[0] = (float) t.history[s];
-                    point[1] = (float) t.history[s + 1];
-                    t.into.mapPoints(point);
+                for (int s = 0; s < t.history.length; s += SAMPLE, k += stride) {
                     samples[k] = i;
                     samples[k + 1] = t.history[s] / d;
                     samples[k + 2] = t.history[s + 1] / d;
-                    samples[k + 3] = point[0] / d;
-                    samples[k + 4] = point[1] / d;
-                    samples[k + 5] = t.history[s + 2];
-                    samples[k + 6] = t.history[s + 3];
-                    samples[k + 7] = t.history[s + 4];
-                    samples[k + 8] = t.history[s + 5];
+                    samples[k + 3] = t.history[s + 2];
+                    samples[k + 4] = t.history[s + 3];
+                    samples[k + 5] = t.history[s + 4];
+                    samples[k + 6] = t.history[s + 5];
                 }
+                if (placed) placeSamples(t, samples, k, coords[i * 10 + 2] - coords[i * 10],
+                        coords[i * 10 + 3] - coords[i * 10 + 1]);
             }
             t.history = NO_HISTORY;
         }
@@ -594,7 +593,39 @@ final class TouchTracker {
             System.arraycopy(tracked.get(i).path, 0, flat, k, pathLengths[i]);
             k += pathLengths[i];
         }
-        mounter.touches(phase, ids, targets, pathLengths, flat, coords, samples, isChanged, time, activated);
+        mounter.touches(phase, ids, targets, pathLengths, flat, coords, samples, placed, isChanged, time, activated);
+    }
+
+    /**
+     * Sets {@link #point} to where {@code t}'s finger is in its view, through the transforms between; false when the
+     * view left the root under the finger: its corner says it then, as without transforms.
+     */
+    private boolean place(Tracked t) {
+        t.mapped = into(root, t.view, t.into);
+        if (!t.mapped) return false;
+        point[0] = t.x;
+        point[1] = t.y;
+        t.into.mapPoints(point);
+        return true;
+    }
+
+    /**
+     * Writes locationX and locationY (dp) of {@code t}'s merged samples, the last ones in {@code samples} before
+     * {@code end}: ({@code dx}, {@code dy}) from the page's for a finger whose view no transform places.
+     */
+    private void placeSamples(Tracked t, double[] samples, int end, float dx, float dy) {
+        int n = t.history.length / SAMPLE;
+        float[] in = new float[n * 2];
+        for (int s = 0; s < n; s++) {
+            in[s * 2] = (float) t.history[s * SAMPLE];
+            in[s * 2 + 1] = (float) t.history[s * SAMPLE + 1];
+        }
+        if (t.mapped && n > 0) t.into.mapPoints(in);
+        float d = mounter.density;
+        for (int s = 0, k = end - n * 9; s < n; s++, k += 9) {
+            samples[k + 7] = in[s * 2] / d + (t.mapped ? 0 : dx);
+            samples[k + 8] = in[s * 2 + 1] / d + (t.mapped ? 0 : dy);
+        }
     }
 
     /** The node view under ({@code x}, {@code y}) of the root and the nodes around it listening to touches. */

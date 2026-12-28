@@ -1463,6 +1463,7 @@ final class Mounter {
         a.setStartDelay(t.delay);
         a.setInterpolator(tween(t, null, null));
         float alpha = v.getAlpha(), sx = v.getScaleX(), sy = v.getScaleY();
+        if (t.property == 1) transforms = true;
         a.addUpdateListener(x -> {
             float f = 1 - (float) x.getAnimatedValue();
             if (t.property == 1) {
@@ -1555,6 +1556,7 @@ final class Mounter {
             if (v == null || v.getParent() == null) continue;
             float alpha = v.getAlpha(), sx = v.getScaleX(), sy = v.getScaleY();
             if (t.property == 1) {
+                transforms = true;
                 v.setScaleX(0);
                 v.setScaleY(0);
             } else {
@@ -2578,12 +2580,15 @@ final class Mounter {
         v.setAlpha(look.alpha(d.opacity * ma));
         v.setTranslationX(back * look.translationX(d.tx) * density);
         v.setTranslationY(look.has(2) ? look.values[2] * density : d.ty * density + mty);
-        float sx = look.scaleX(d.sx * ms);
+        float sx = look.scaleX(d.sx * ms), sy = look.scaleY(d.sy * ms);
+        float turn = look.rotation(d.rotate + mr), turnX = look.rotationX(d.rotateX), turnY = look.rotationY(d.rotateY);
+        float skew = look.skew(d.skew);
         v.setScaleX(mirror != 0 ? -sx : sx);
-        v.setScaleY(look.scaleY(d.sy * ms));
-        v.setRotation(back * look.rotation(d.rotate + mr));
-        v.setRotationX(look.rotationX(d.rotateX));
-        v.setRotationY(back * look.rotationY(d.rotateY));
+        v.setScaleY(sy);
+        v.setRotation(back * turn);
+        v.setRotationX(turnX);
+        v.setRotationY(back * turnY);
+        if (mirror != 0 || sx != 1 || sy != 1 || turn != 0 || turnX != 0 || turnY != 0 || skew != 0) transforms = true;
         setPerspective(v, look.perspective(d.perspective));
         // A sticky cell's translation is where its scroll view pins it: pin it
         // again over the style's. The first batch sets a cell's style after
@@ -2597,7 +2602,7 @@ final class Mounter {
         Decor backface = decor(v);
         if (backface != null) backface.applyBackface(v);
         Decor decor = decor(v);
-        if (decor != null) Skew.set(v, decor, look.skew(d.skew));
+        if (decor != null) Skew.set(v, decor, skew);
         int fill = look.fill(d.background);
         if (decor != null) {
             boolean changed = decor.fill != fill;
@@ -3216,6 +3221,8 @@ final class Mounter {
     /** Sets animated transform property `prop` of `v`, its accessibility report held ({@link #animating}). */
     private void transform(View v, int prop, float value) {
         animating = v;
+        // 3 to 5 scale, the others above 2 turn.
+        if (prop > 2 && value != (prop < 6 ? 1 : 0)) transforms = true;
         try {
             switch (prop) {
                 case 1: v.setTranslationX((mirror(v) == 2 ? -1 : 1) * value * density); break;
@@ -3261,6 +3268,7 @@ final class Mounter {
             case 13: {
                 Decor decor = decor(v);
                 if (decor != null) Skew.set(v, decor, value);
+                if (value != 0) transforms = true;
                 break;
             }
             case 7: {
@@ -5246,6 +5254,12 @@ final class Mounter {
         return (events.get(id) & (1L << kind)) != 0;
     }
 
+    /**
+     * Whether a view was ever scaled, turned or skewed, which moving it is not. Until then a view's corner places the
+     * touches in it ({@link TouchTracker}).
+     */
+    boolean transforms;
+
     /** Whether a box that says its steps ({@link Box#saysSteps}) was ever mounted: most apps have none. */
     boolean steppers;
 
@@ -5981,10 +5995,10 @@ final class Mounter {
 
     /** See {@link Native#touch}. */
     void touches(int phase, int[] ids, int[] targets, int[] pathLengths, int[] paths, float[] coords, double[] samples,
-            boolean[] changed, long time, int activated) {
+            boolean placed, boolean[] changed, long time, int activated) {
         long handle = handle();
         if (handle == 0) return;
-        Native.touch(handle, phase, ids, targets, pathLengths, paths, coords, samples, changed, time, activated);
+        Native.touch(handle, phase, ids, targets, pathLengths, paths, coords, samples, placed, changed, time, activated);
     }
 
     /**

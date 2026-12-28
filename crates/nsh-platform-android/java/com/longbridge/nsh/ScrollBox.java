@@ -2044,6 +2044,7 @@ final class ScrollBox extends FrameLayout implements Node {
             content.setPivotY(0);
             content.setScaleX(scale);
             content.setScaleY(scale);
+            if (scale != 1) mounter.transforms = true;
             content.setTranslationX(offsetX(scale));
             content.setTranslationY(offsetY(scale));
             // The zoom changes the range: scaling the content alone does not draw the fades again.
