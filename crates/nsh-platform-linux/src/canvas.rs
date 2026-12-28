@@ -981,7 +981,7 @@ fn draw_panned(
                     started.elapsed().as_secs_f64() * 1000.0
                 );
                 if tx.send(strips).is_ok() {
-                    glib::MainContext::default().invoke(move || {
+                    crate::surface::run_on_main(move || {
                         if let Some(view) = weak.upgrade() {
                             view.queue_draw();
                         }

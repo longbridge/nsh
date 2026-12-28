@@ -458,7 +458,7 @@ fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> (u64, impl FnOnce(
     let f: Box<dyn FnOnce(T)> = Box::new(f);
     WAITING.with_borrow_mut(|w| w.insert(id, Box::new(f) as Box<dyn Any>));
     let run = move |value: T| {
-        glib::MainContext::default().invoke(move || {
+        crate::surface::run_on_main(move || {
             let f = WAITING.with_borrow_mut(|w| w.remove(&id));
             if let Some(f) = f.and_then(|f| f.downcast::<Box<dyn FnOnce(T)>>().ok()) {
                 f(value);
@@ -528,7 +528,7 @@ impl Drop for RefreshGuard {
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             let id = self.id;
-            glib::MainContext::default().invoke(move || {
+            crate::surface::run_on_main(move || {
                 WAITING.with_borrow_mut(|w| w.remove(&id));
             });
         }
@@ -577,7 +577,7 @@ fn fetch_inner(
     let progress = progress.map(|p| {
         PROGRESS.with_borrow_mut(|m| m.insert(listener, Rc::from(p)));
         Arc::new(move |loaded: u64, total: u64| {
-            glib::MainContext::default().invoke(move || {
+            crate::surface::run_on_main(move || {
                 if let Some(p) = PROGRESS.with_borrow(|m| m.get(&listener).cloned()) {
                     p(loaded, total);
                 }
@@ -1771,6 +1771,35 @@ mod tests {
         shown.set_visible(true);
         shown.set_child_visible(false);
         assert!(loading(root).is_empty());
+    }
+
+    #[test]
+    fn a_loaded_image_shows_while_a_paint_is_always_due() {
+        use nsh_core::{MountItem, ViewKind};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let create = MountItem::Create {
+                id: 2,
+                kind: ViewKind::Image,
+            };
+            crate::gtk_test::apply(&surface, &[create]);
+            let view = crate::gtk_test::view(&surface, 2);
+            let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"##;
+            let source = ImageSource {
+                uri: "data:image/svg+xml;nsh-key=loaded-while-painting".into(),
+                data: Some(nsh_core::ImageData::new(svg.to_vec())),
+                ..Default::default()
+            };
+            let (mode, options) = (ResizeMode::Contain, ImageOptions::default());
+            set(&surface, &view, Some(&source), mode, &options);
+            assert!(
+                crate::gtk_test::wait_while_painting(|| {
+                    view.state().image.as_ref().unwrap().image.is_some()
+                }),
+                "the image waited for the paints to end"
+            );
+        });
     }
 
     #[test]
