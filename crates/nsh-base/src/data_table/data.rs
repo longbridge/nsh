@@ -446,15 +446,14 @@ fn add_places(column: &mut Vec<Cell>, places: usize) {
 ///
 /// A column has a place for every row, so that a cell is read by its index.
 /// Rows that each bring fields of their own would then take the square of
-/// what they hold, so past `allowance` places a new column starts without places
-/// and its cells wait in `loose`. It is due its places once they are worth
+/// what they hold, so once `places` are used up a new column starts without
+/// any and its cells wait in `loose`. It is due its places once they are worth
 /// it, and gets them with the others due when most of `loose` is theirs;
 /// the columns never due stay loose.
 struct Filling {
     data: DataTableRows,
-    /// Places given to columns on their first cell, and the most there are.
+    /// How many more places columns get on their first cell.
     places: usize,
-    allowance: usize,
     loose: Vec<LooseCell>,
     /// How many cells each column put in `loose`.
     counts: FxHashMap<ColumnId, u32>,
@@ -467,8 +466,7 @@ impl Filling {
     fn new(len: usize) -> Self {
         Filling {
             data: DataTableRows::new(len),
-            places: 0,
-            allowance: len.saturating_mul(COLUMNS).clamp(PLACES, PLACES_MAX),
+            places: len.saturating_mul(COLUMNS).clamp(PLACES, PLACES_MAX),
             loose: Vec::new(),
             counts: FxHashMap::default(),
             due: Vec::new(),
@@ -484,11 +482,10 @@ impl Filling {
                     if *c >= self.data.indexed.len() {
                         self.add_indexed(*c);
                     }
-                    let column = &mut self.data.indexed[*c];
-                    if r < column.len() {
-                        column[r] = cell.clone();
-                    } else {
-                        self.put_loose(r, ColumnId::indexed(*c), cell.clone());
+                    let cell = cell.clone();
+                    match self.data.indexed[*c].get_mut(r) {
+                        Some(place) => *place = cell,
+                        None => self.put_loose(r, ColumnId::indexed(*c), cell),
                     }
                 }
             }
@@ -529,10 +526,10 @@ impl Filling {
 
     fn new_column(&mut self) -> Vec<Cell> {
         let len = self.data.len;
-        if len > self.allowance - self.places {
+        if len > self.places {
             return Vec::new();
         }
-        self.places += len;
+        self.places -= len;
         vec![Cell::Empty; len]
     }
 
@@ -878,7 +875,7 @@ mod tests {
     /// `rows` rows where only the first column gets places on its first cell.
     fn one_column(rows: usize) -> Filling {
         Filling {
-            allowance: rows,
+            places: rows,
             ..Filling::new(rows)
         }
     }
