@@ -40,4 +40,13 @@ fn main() {
         }
         println!("cargo:rustc-link-arg-bins=-Wl,--defsym=nsh_part_{part}=nsh_have_{part}");
     }
+    if std::env::var_os("CARGO_FEATURE_LINK_GATES").is_some() {
+        for (std_mod, feature) in [("zlib", "ZLIB"), ("crypto", "CRYPTO")] {
+            if std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some() {
+                println!(
+                    "cargo:rustc-link-arg-bins=-Wl,--defsym=nsh_std_{std_mod}=nsh_have_std_{std_mod}"
+                );
+            }
+        }
+    }
 }

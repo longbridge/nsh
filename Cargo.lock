@@ -3841,6 +3841,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-js",
  "nsh-platform-apple",
  "nsh-platform-ios",
 ]
@@ -3893,6 +3894,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-js",
  "nsh-platform-linux",
  "serde_json",
 ]
@@ -3916,6 +3918,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-js",
  "nsh-platform-apple",
  "nsh-platform-macos",
  "serde_json",
@@ -4238,6 +4241,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-js",
  "nsh-platform-windows",
  "serde_json",
 ]

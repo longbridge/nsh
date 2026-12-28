@@ -46,4 +46,16 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=-Wl,-Xlink=-alternatename:{alias}");
         }
     }
+    if std::env::var_os("CARGO_FEATURE_LINK_GATES").is_some() {
+        for (std_mod, feature) in [("zlib", "ZLIB"), ("crypto", "CRYPTO")] {
+            if std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some() {
+                let alias = format!("nsh_std_{std_mod}=nsh_have_std_{std_mod}");
+                if msvc {
+                    println!("cargo:rustc-link-arg-bins=/ALTERNATENAME:{alias}");
+                } else {
+                    println!("cargo:rustc-link-arg-bins=-Wl,-Xlink=-alternatename:{alias}");
+                }
+            }
+        }
+    }
 }

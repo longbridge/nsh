@@ -33,7 +33,7 @@ pub(crate) fn load<'js>(cx: &Ctx<'js>, name: &str) -> Result<Module<'js>> {
     // LLRT's crypto module expects the classes its global defines.
     // Compiling to bytecode declares modules in a context without NSH's
     // state, and runs none.
-    #[cfg(feature = "crypto")]
+    #[cfg(all(feature = "crypto", not(feature = "link-gates")))]
     if name == "crypto" && !crate::state::state(cx.as_raw().as_ptr()).is_null() {
         init_crypto(cx)?;
     }
@@ -44,15 +44,19 @@ pub(crate) fn load<'js>(cx: &Ctx<'js>, name: &str) -> Result<Module<'js>> {
     }
     match name {
         "buffer" => declare!(quickjs_jit_stdlib::buffer::BufferModule),
-        #[cfg(feature = "crypto")]
+        #[cfg(all(feature = "crypto", not(feature = "link-gates")))]
         "crypto" => declare!(CryptoModule),
+        #[cfg(all(feature = "crypto", feature = "link-gates"))]
+        "crypto" => gates::load_crypto(cx.clone(), name),
         #[cfg(not(target_arch = "wasm32"))]
         "path" => declare!(quickjs_jit_stdlib::path::PathModule),
         #[cfg(target_arch = "wasm32")]
         "path" => declare!(path::PathModule),
         "url" => declare!(url::UrlModule),
-        #[cfg(feature = "zlib")]
+        #[cfg(all(feature = "zlib", not(feature = "link-gates")))]
         "zlib" => declare!(zlib::ZlibModule),
+        #[cfg(all(feature = "zlib", feature = "link-gates"))]
+        "zlib" => gates::load_zlib(cx.clone(), name),
         "console" => declare!(console::ConsoleModule),
         _ => Err(Error::new_loading(name)),
     }
@@ -67,10 +71,17 @@ type Init = fn(&Ctx<'_>) -> Result<()>;
 /// or assigning any name of a group installs the whole group, which
 /// replaces the accessors with plain data properties. An app that froze or
 /// sealed `globalThis` keeps the accessors, which give the values installed.
-#[cfg(feature = "crypto")]
+#[cfg(all(feature = "crypto", not(feature = "link-gates")))]
 const LAZY: &[(&[&str], Init)] = &[
     (&["process"], init_process),
     (nsh_core::js::CRYPTO_GLOBALS, init_crypto),
+];
+/// [`LAZY`] of a link-gated runtime: dispatches `crypto` through [`gates`]
+/// so unlinking `nsh_std_crypto` drops all Web Crypto code.
+#[cfg(all(feature = "crypto", feature = "link-gates"))]
+const LAZY: &[(&[&str], Init)] = &[
+    (&["process"], init_process),
+    (nsh_core::js::CRYPTO_GLOBALS, gates::init_crypto),
 ];
 /// [`LAZY`] of a runtime without `crypto` (feature `crypto`).
 #[cfg(not(feature = "crypto"))]
@@ -96,6 +107,11 @@ pub(crate) const LAZY_COUNT: usize = {
 /// [`crate::sandbox::harden`].
 pub(crate) fn install<'js>(cx: &Ctx<'js>) -> Result<()> {
     init_buffer(cx)?;
+    #[cfg(all(feature = "crypto", feature = "link-gates"))]
+    let names = lazy_names()
+        .take(if gates::has_crypto() { LAZY_COUNT } else { 1 })
+        .map(|(name, _)| name.as_bytes());
+    #[cfg(not(all(feature = "crypto", feature = "link-gates")))]
     let names = lazy_names().map(|(name, _)| name.as_bytes());
     web::define_lazy(cx.as_raw().as_ptr(), web::STANDARD, names, true)
         .map_err(|js::Throw| Error::Exception)
@@ -393,6 +409,113 @@ fn init_crypto(cx: &Ctx<'_>) -> Result<()> {
         quickjs_jit_stdlib::crypto::init(cx)?;
         bounds::guard_crypto(cx)
     })
+}
+
+/// Link-time registration hooks for Link Kit release runners (`link-gates`).
+///
+/// Each optional standard module (`zlib`, `crypto`) is registered at startup
+/// through an external linker-aliased gate (`nsh_std_zlib`, `nsh_std_crypto`).
+/// When `runner_link` redirects an unused gate to `nsh_std_none`, fat LTO plus
+/// linker dead-stripping drops the module's entire crate cone without
+/// recompiling from source.
+#[cfg(feature = "link-gates")]
+pub mod gates {
+    use std::sync::OnceLock;
+
+    use rquickjs::{Ctx, Error, Module, Result};
+
+    /// Function that declares a standard JS module in `cx`.
+    pub type LoadFn = for<'js> fn(Ctx<'js>, &str) -> Result<Module<'js>>;
+    /// Function that installs a standard global group in `cx`.
+    pub type InitFn = fn(&Ctx<'_>) -> Result<()>;
+
+    /// The optional standard modules enabled by this runner's Link Kit gates.
+    #[derive(Default)]
+    pub struct StdModules {
+        /// Loader for `zlib` (`nsh_std_zlib`).
+        pub zlib: Option<LoadFn>,
+        /// Loader for `crypto` (`nsh_std_crypto`).
+        pub crypto_load: Option<LoadFn>,
+        /// Lazy global installer for `crypto` (`nsh_std_crypto`).
+        pub crypto_init: Option<InitFn>,
+    }
+
+    static MODULES: OnceLock<StdModules> = OnceLock::new();
+
+    /// Installs the linked standard modules before any JS host starts.
+    pub fn install(modules: StdModules) {
+        let _ = MODULES.set(modules);
+    }
+
+    /// Registers `zlib` in `modules` (called from `nsh_have_std_zlib`).
+    #[cfg(feature = "zlib")]
+    pub fn enable_zlib(modules: &mut StdModules) {
+        // `black_box` prevents LTO from devirtualizing the call site in
+        // `load_zlib` when `nsh_have_std_zlib` is kept in the base build.
+        modules.zlib = Some(std::hint::black_box(load_zlib_real as LoadFn));
+    }
+
+    /// Registers `crypto` in `modules` (called from `nsh_have_std_crypto`).
+    #[cfg(feature = "crypto")]
+    pub fn enable_crypto(modules: &mut StdModules) {
+        modules.crypto_load = Some(std::hint::black_box(load_crypto_real as LoadFn));
+        modules.crypto_init = Some(std::hint::black_box(super::init_crypto as InitFn));
+    }
+
+    #[cfg(feature = "zlib")]
+    fn load_zlib_real<'js>(cx: Ctx<'js>, name: &str) -> Result<Module<'js>> {
+        Module::declare_def::<super::zlib::ZlibModule, _>(cx, name)
+    }
+
+    #[cfg(feature = "crypto")]
+    fn load_crypto_real<'js>(cx: Ctx<'js>, name: &str) -> Result<Module<'js>> {
+        if !crate::state::state(cx.as_raw().as_ptr()).is_null() {
+            super::init_crypto(&cx)?;
+        }
+        Module::declare_def::<super::CryptoModule, _>(cx, name)
+    }
+
+    #[cfg(feature = "zlib")]
+    pub(super) fn load_zlib<'js>(cx: Ctx<'js>, name: &str) -> Result<Module<'js>> {
+        match MODULES.get().and_then(|m| m.zlib) {
+            Some(f) => f(cx, name),
+            None => Err(Error::new_loading(name)),
+        }
+    }
+
+    #[cfg(feature = "crypto")]
+    pub(super) fn load_crypto<'js>(cx: Ctx<'js>, name: &str) -> Result<Module<'js>> {
+        match MODULES.get().and_then(|m| m.crypto_load) {
+            Some(f) => f(cx, name),
+            None => Err(Error::new_loading(name)),
+        }
+    }
+
+    #[cfg(feature = "crypto")]
+    pub(super) fn init_crypto(cx: &Ctx<'_>) -> Result<()> {
+        match MODULES.get().and_then(|m| m.crypto_init) {
+            Some(f) => f(cx),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(feature = "crypto")]
+    pub(super) fn has_crypto() -> bool {
+        MODULES.get().is_some_and(|m| m.crypto_init.is_some())
+    }
+
+    pub(crate) fn linked_parts() -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if let Some(m) = MODULES.get() {
+            if m.zlib.is_some() {
+                out.push("zlib");
+            }
+            if m.crypto_load.is_some() {
+                out.push("crypto");
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]

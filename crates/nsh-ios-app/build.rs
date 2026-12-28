@@ -40,10 +40,24 @@ fn main() {
         }
         println!("cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_{part},_nsh_part_{part}");
     }
+    if std::env::var_os("CARGO_FEATURE_LINK_GATES").is_some() {
+        for (std_mod, feature) in [("zlib", "ZLIB"), ("crypto", "CRYPTO")] {
+            if std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some() {
+                println!(
+                    "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_std_{std_mod},_nsh_std_{std_mod}"
+                );
+            }
+        }
+    }
     // Not exported, as an executable's symbols are by default: a part whose
     // gate points elsewhere then has nothing that keeps it, and
     // `-dead_strip` drops it.
-    for symbol in ["_nsh_have_*", "_nsh_part_*"] {
+    for symbol in [
+        "_nsh_have_*",
+        "_nsh_part_*",
+        "_nsh_have_std_*",
+        "_nsh_std_*",
+    ] {
         println!("cargo:rustc-link-arg-bins=-Wl,-unexported_symbol,{symbol}");
     }
 }

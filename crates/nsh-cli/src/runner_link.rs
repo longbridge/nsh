@@ -135,7 +135,7 @@ pub(crate) fn link(
 /// `kit` and the executable `out`; and the parts left out, those whose
 /// gate is not in `gates`.
 fn args(template: &str, kit: &str, gates: &[String], out: &str) -> (Vec<String>, Vec<String>) {
-    let kept = |part: &str| gates.iter().any(|g| *g == format!("nsh_part_{part}"));
+    let kept = |gate: &str| gates.iter().any(|g| g == gate);
     let mut left_out = Vec::new();
     let mut args: Vec<String> = template
         .lines()
@@ -144,26 +144,36 @@ fn args(template: &str, kit: &str, gates: &[String], out: &str) -> (Vec<String>,
         .map(|line| line.replace("${KIT}", kit))
         .collect();
     for i in 0..args.len() {
-        // Windows: `...alternatename:nsh_part_<part>=nsh_have_<part>`,
-        // Linux: `--defsym=nsh_part_<part>=nsh_have_<part>`.
-        if let Some(part) = part_of_gate(&args[i]).map(str::to_owned) {
-            if !kept(&part) {
-                args[i] = args[i].replace(&format!("=nsh_have_{part}"), "=nsh_part_none");
-                left_out.push(part);
+        // Windows: `...alternatename:nsh_part_<part>=nsh_have_<part>` (or
+        // `nsh_std_<name>=nsh_have_std_<name>`), Linux: `--defsym=...`.
+        if let Some((gate, name, have, none)) = gate_of_arg(&args[i]) {
+            let (gate, name, have, none) =
+                (gate.to_owned(), name.to_owned(), have.to_owned(), none);
+            if !kept(&gate) {
+                args[i] = args[i].replace(&format!("={have}"), &format!("={none}"));
+                left_out.push(name);
             }
             continue;
         }
-        // macOS: `-alias _nsh_have_<part> _nsh_part_<part>`.
+        // macOS / iOS: `-alias _nsh_have_<part> _nsh_part_<part>` or
+        // `-alias _nsh_have_std_<name> _nsh_std_<name>`.
         if args[i] == "-alias"
-            && let Some(part) = args
-                .get(i + 2)
-                .and_then(|gate| gate.strip_prefix("_nsh_part_"))
-                .map(str::to_owned)
-            && args[i + 1] == format!("_nsh_have_{part}")
-            && !kept(&part)
+            && let Some(target) = args.get(i + 2).cloned()
+            && let Some(source) = args.get(i + 1)
         {
-            args[i + 1] = "_nsh_part_none".to_owned();
-            left_out.push(part);
+            if let Some(part) = target.strip_prefix("_nsh_part_")
+                && source == &format!("_nsh_have_{part}")
+                && !kept(&format!("nsh_part_{part}"))
+            {
+                args[i + 1] = "_nsh_part_none".to_owned();
+                left_out.push(part.to_owned());
+            } else if let Some(std_mod) = target.strip_prefix("_nsh_std_")
+                && source == &format!("_nsh_have_std_{std_mod}")
+                && !kept(&format!("nsh_std_{std_mod}"))
+            {
+                args[i + 1] = "_nsh_std_none".to_owned();
+                left_out.push(std_mod.to_owned());
+            }
         }
     }
     args.extend(["-o".to_owned(), out.to_owned()]);
@@ -191,15 +201,27 @@ fn system_library_dirs() -> Vec<String> {
     .collect()
 }
 
-/// The part whose gate the argument resolves (Windows: `...alternatename:
-/// nsh_part_<part>=nsh_have_<part>`, Linux: `--defsym=nsh_part_<part>=
-/// nsh_have_<part>`).
-fn part_of_gate(arg: &str) -> Option<&str> {
+/// The gate (`(gate_name, short_name, have_symbol, none_symbol)`) that the
+/// argument resolves on Windows (`alternatename:<gate>=<have>`) or Linux
+/// (`--defsym=<gate>=<have>`), covering both `nsh_part_<part>` and
+/// `nsh_std_<name>`.
+fn gate_of_arg(arg: &str) -> Option<(&str, &str, &str, &'static str)> {
     let (_, alias) = arg
-        .split_once("alternatename:nsh_part_")
-        .or_else(|| arg.split_once("--defsym=nsh_part_"))?;
-    let (part, have) = alias.split_once('=')?;
-    (have == format!("nsh_have_{part}")).then_some(part)
+        .split_once("alternatename:")
+        .or_else(|| arg.split_once("--defsym="))?;
+    let (gate, have) = alias.split_once('=')?;
+    if let Some(part) = gate.strip_prefix("nsh_part_") {
+        return (have == format!("nsh_have_{part}")).then_some((gate, part, have, "nsh_part_none"));
+    }
+    if let Some(std_mod) = gate.strip_prefix("nsh_std_") {
+        return (have == format!("nsh_have_std_{std_mod}")).then_some((
+            gate,
+            std_mod,
+            have,
+            "nsh_std_none",
+        ));
+    }
+    None
 }
 
 /// Shared distribution linker for kits that reuse another target's linker
@@ -393,5 +415,58 @@ mod tests {
         .unwrap();
         assert_eq!(kit_for(&runner), Some(kit));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standard_module_gates_resolve_to_none_across_all_linkers() {
+        let keep_zlib = ["nsh_std_zlib".to_owned()];
+        // macOS / iOS Mach-O aliases
+        let darwin = "\"-alias\"\n\"_nsh_have_std_zlib\"\n\"_nsh_std_zlib\"\n\
+            \"-alias\"\n\"_nsh_have_std_crypto\"\n\"_nsh_std_crypto\"\n";
+        let (a, left) = args(darwin, "/kit", &keep_zlib, "/out/App");
+        assert_eq!(
+            a,
+            [
+                "-alias",
+                "_nsh_have_std_zlib",
+                "_nsh_std_zlib",
+                "-alias",
+                "_nsh_std_none",
+                "_nsh_std_crypto",
+                "-o",
+                "/out/App",
+            ]
+        );
+        assert_eq!(left, ["crypto"]);
+
+        // Linux --defsym
+        let linux = "\"--defsym=nsh_std_zlib=nsh_have_std_zlib\"\n\
+            \"--defsym=nsh_std_crypto=nsh_have_std_crypto\"\n";
+        let (a, left) = args(linux, "/kit", &keep_zlib, "/out/app");
+        assert_eq!(
+            a,
+            [
+                "--defsym=nsh_std_zlib=nsh_have_std_zlib",
+                "--defsym=nsh_std_crypto=nsh_std_none",
+                "-o",
+                "/out/app",
+            ]
+        );
+        assert_eq!(left, ["crypto"]);
+
+        // Windows -alternatename
+        let win = "\"-Xlink=-alternatename:nsh_std_zlib=nsh_have_std_zlib\"\n\
+            \"-Xlink=-alternatename:nsh_std_crypto=nsh_have_std_crypto\"\n";
+        let (a, left) = args(win, "C:/kit", &keep_zlib, "C:/out/App.exe");
+        assert_eq!(
+            a,
+            [
+                "-Xlink=-alternatename:nsh_std_zlib=nsh_have_std_zlib",
+                "-Xlink=-alternatename:nsh_std_crypto=nsh_std_none",
+                "-o",
+                "C:/out/App.exe",
+            ]
+        );
+        assert_eq!(left, ["crypto"]);
     }
 }

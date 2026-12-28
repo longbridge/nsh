@@ -8,10 +8,54 @@
 //! drops those parts' code, as if the runner were compiled without them.
 
 fn main() {
+    #[cfg(all(target_os = "ios", feature = "link-gates"))]
+    std_gates::install();
     // Runs any app's JS: every part of `nsh/base` it may import.
     #[cfg(target_os = "ios")]
     nsh_platform_ios::set_ui_sets(vec![parts::registry()]);
     nsh_ios_app::main();
+}
+
+#[cfg(all(target_os = "ios", feature = "link-gates"))]
+mod std_gates {
+    use nsh_js::standard_gates::StdModules;
+
+    #[unsafe(no_mangle)]
+    fn nsh_std_none(_: &mut StdModules) {}
+
+    unsafe extern "Rust" {
+        #[cfg(feature = "zlib")]
+        fn nsh_std_zlib(modules: &mut StdModules);
+        #[cfg(feature = "crypto")]
+        fn nsh_std_crypto(modules: &mut StdModules);
+    }
+
+    #[cfg(feature = "zlib")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_std_zlib(modules: &mut StdModules) {
+        nsh_js::standard_gates::enable_zlib(modules);
+    }
+
+    #[cfg(feature = "crypto")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_std_crypto(modules: &mut StdModules) {
+        nsh_js::standard_gates::enable_crypto(modules);
+    }
+
+    pub(crate) fn install() {
+        let mut modules = StdModules::default();
+        // SAFETY: the linker resolves each gate to `nsh_have_std_*` or
+        // `nsh_std_none`, both `fn(&mut StdModules)`.
+        #[cfg(feature = "zlib")]
+        unsafe {
+            nsh_std_zlib(&mut modules);
+        }
+        #[cfg(feature = "crypto")]
+        unsafe {
+            nsh_std_crypto(&mut modules);
+        }
+        nsh_js::standard_gates::install(modules);
+    }
 }
 
 #[cfg(target_os = "ios")]

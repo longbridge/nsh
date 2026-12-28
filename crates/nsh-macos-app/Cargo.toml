@@ -36,6 +36,9 @@ websocket = ["nsh-platform-macos/websocket"]
 updater = ["nsh-platform-macos/updater"]
 # SVG images and (Linux, Windows) HTTP for `fetch` and remote images.
 svg = ["nsh-platform-macos/svg"]
+# Route `zlib` and `crypto` through Link Kit aliases so `runner_link` can
+# dead-strip unused standard modules without recompiling.
+link-gates = ["dep:nsh-js", "nsh-js/link-gates"]
 
 [dependencies]
 log.workspace = true
@@ -49,4 +52,5 @@ nsh-platform-macos.workspace = true
 nsh-platform-apple.workspace = true
 # Over-the-air packages of the app's code (`nsh_engine::updates`).
 nsh-engine.workspace = true
+nsh-js = { workspace = true, optional = true }
 serde_json.workspace = true

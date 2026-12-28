@@ -302,10 +302,18 @@ pub(crate) fn imported_parts(uses: &nsh_bundler::NativeUse) -> Vec<&'static str>
     parts
 }
 
-/// The features that are parts of `nsh/base` of their own: a Windows
-/// or macOS runner linked for an app ([`crate::runner_link`]) has a part when
-/// [`choose`] keeps its feature.
-const PART_FEATURES: &[&str] = &["editor", "rich-editor", "plot", "term", "emoji-picker"];
+/// The features that have Link Kit gates of their own: a runner linked for an
+/// app ([`crate::runner_link`]) keeps each part or standard module when
+/// [`choose`] keeps its feature (including explicit `nsh.json` `"features"`).
+const PART_FEATURES: &[&str] = &[
+    "editor",
+    "rich-editor",
+    "plot",
+    "term",
+    "emoji-picker",
+    "zlib",
+    "crypto",
+];
 
 /// The part of `nsh/base` whose setup installs the window of `promptForUpdate`
 /// (`nsh/updater`), which shows the notes in a `TextView`
@@ -695,5 +703,27 @@ mod tests {
             },
         );
         assert!(!has(&c, "sound") && has(&c, "media"), "{c:?}");
+    }
+
+    #[test]
+    fn part_gates_keeps_explicit_std_module_features_from_config() {
+        let plain = bundle("import { View } from 'nsh'; use(View);");
+        let gates = part_gates(
+            Some(&plain),
+            &[],
+            RustCodeUse::default(),
+            PackageTarget::Macos,
+        );
+        assert!(!gates.iter().any(|g| g == "nsh_std_zlib"), "{gates:?}");
+        assert!(!gates.iter().any(|g| g == "nsh_std_crypto"), "{gates:?}");
+
+        let kept = part_gates(
+            Some(&plain),
+            &["zlib".into(), "crypto".into()],
+            RustCodeUse::default(),
+            PackageTarget::Ios,
+        );
+        assert!(kept.iter().any(|g| g == "nsh_std_zlib"), "{kept:?}");
+        assert!(kept.iter().any(|g| g == "nsh_std_crypto"), "{kept:?}");
     }
 }

@@ -100,7 +100,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     )?;
 
     if WITH_IOS {
-        ios_runtimes(&release, &out)?;
+        ios_runtimes(&root, &release, &out)?;
     }
     if cfg!(target_os = "macos") {
         let package = "nsh-macos-host";
@@ -447,29 +447,67 @@ fn web_runtimes(root: &Path, out: &Path, release: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The iOS runtimes: release runners, development hosts.
-fn ios_runtimes(release: &Path, out: &Path) -> anyhow::Result<()> {
+/// The iOS runtimes: release runners (with link kits on Apple silicon,
+/// reusing `macos-linker`), and development hosts.
+fn ios_runtimes(root: &Path, release: &Path, out: &Path) -> anyhow::Result<()> {
     let release_runners: &[(&str, &str)] = if WITH_IOS_DEVICES {
         &[(IOS, "iphoneos"), (IOS_SIM, "iphonesimulator")]
     } else {
         &[(IOS_SIM, "iphonesimulator")]
     };
     for &(triple, dir) in release_runners {
+        let package = "nsh-ios-app";
+        let what = format!("the release runner for {triple}");
+        let built = release.join(triple).join("release");
+        let runner = built.join(package);
+        let runtime = out.join("runtime/ios").join(dir);
+        if !cfg!(target_arch = "aarch64") {
+            cargo(
+                &["build", "--release", "-p", package, "--target", triple],
+                &what,
+            )?;
+            copy_executable(&runner, &runtime.join(package))?;
+            continue;
+        }
+        let link_args = built.join("nsh-ios-app.link-args.txt");
+        remove(&runner)?;
+        remove(&link_args)?;
+        let print = format!("link-args={}", link_args.display());
         cargo(
             &[
-                "build",
+                "rustc",
                 "--release",
                 "-p",
-                "nsh-ios-app",
+                package,
+                "--bin",
+                package,
                 "--target",
                 triple,
+                "--features",
+                "link-gates",
+                "--config",
+                "profile.release.lto=\"fat\"",
+                "--config",
+                "profile.release.codegen-units=1",
+                "--",
+                "-C",
+                "save-temps",
+                "--print",
+                &print,
             ],
-            &format!("the release runner for {triple}"),
+            &what,
         )?;
-        copy_executable(
-            &release.join(triple).join("release/nsh-ios-app"),
-            &out.join("runtime/ios").join(dir).join("nsh-ios-app"),
+        copy_executable(&runner, &runtime.join(package))?;
+        let kit = runtime.join("nsh-ios-app.link");
+        let step = term::Step::start(format!("making the {dir} runner's link kit"));
+        term::run(
+            Command::new("node")
+                .arg(root.join("crates/nsh-macos-app/script/link-kit.js"))
+                .arg(&link_args)
+                .arg(&runner)
+                .arg(&kit),
         )?;
+        step.done(format!("made the {dir} runner's link kit"));
     }
     let hosts: &[(&str, &str)] = if WITH_IOS_DEVICES {
         // The device's: `nsh run`/`nsh test --target ios --device <paired>`.
@@ -565,6 +603,8 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
             package,
             "--target",
             WINDOWS_GNULLVM,
+            "--features",
+            "link-gates",
             "--config",
             "profile.release.lto=\"fat\"",
             "--config",
@@ -627,6 +667,8 @@ fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<(
             package,
             "--bin",
             package,
+            "--features",
+            "link-gates",
             "--config",
             "profile.release.lto=\"fat\"",
             "--config",
@@ -708,6 +750,8 @@ fn linux_runner(root: &Path, release: &Path, runtime: &Path, webkit: bool) -> an
     let mut args = vec!["rustc", "--release", "-p", package, "--bin", package];
     args.extend(&features);
     args.extend([
+        "--features",
+        "link-gates",
         "--config",
         "profile.release.lto=\"fat\"",
         "--config",
