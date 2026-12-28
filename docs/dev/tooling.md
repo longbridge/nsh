@@ -660,8 +660,9 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   A fake may stand in process-wide, so `Headless` takes a turn for its fakes: apps with other fakes never overlap in
   one process, while apps started with the same fakes (clones of one registry, as one test file's apps) run
   together; fake names are unique across an app's sets (`Registry::merged`);
-- the clipboard holds text (`SetClipboard`, `ReadClipboard` answered with `onClipboard`), modals get `onShow` when
-  inserted;
+- the clipboard holds the text or the image the app copied (`SetClipboard`, `SetClipboardImage`), and reads are
+  answered with `onClipboard`: an image as `platform::clipboard::kept_image` keeps it, as in a `MemoryClipboard`;
+- modals get `onShow` when inserted;
 - with `TestRun::page_host` (`nsh test`'s `--web-host`, else `nsh.json` `web.host`; `TestRequest::page_host` for an
   app's runner) the web page's host answers `nsh`'s `host` (`page_host.rs`, feature `js`): each app `open` starts
   headless gets a host of its own, started before the engine (`createHost(player)` in a QuickJS context of its own on

@@ -17,7 +17,7 @@ use nsh_core::{
     EventKind, EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation,
     MountBatch, MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size,
     StickyCell, ViewKind,
-    element::{ClipboardItem, PropEnum},
+    element::{ClipboardImage, ClipboardItem, PropEnum},
     input::{HitArea, ScrollShare, hit_area},
     keymap::Keystroke,
     platform::Os,
@@ -222,9 +222,17 @@ pub struct Screen {
     /// The item on the clipboard: its text, and the HTML written with it
     /// (`Clipboard.write`).
     clipboard: Option<ClipboardItem>,
+    /// The image on the clipboard in place of an item
+    /// (`Clipboard.writeImage`), if [`Self::keeps_images`].
+    clipboard_image: Option<ClipboardImage>,
+    /// Whether the clipboard is this model's, as in a headless run. In a
+    /// native one the platform keeps and reads the images.
+    keeps_images: bool,
     /// Clipboard reads to answer: the request, and whether it asks only if
     /// the clipboard holds text.
     clipboard_reads: Vec<(u32, bool)>,
+    /// The same for an image.
+    clipboard_image_reads: Vec<(u32, bool)>,
     /// The `Image.getSize` / `Image.prefetch` requests to answer.
     image_infos: Vec<u32>,
     /// The source each image view is loading, until a test fails it
@@ -1241,14 +1249,21 @@ impl Screen {
                 self.closed_dialogs.insert(*dialog);
             }
             Command::SetClipboard(text) => self.set_clipboard(Some(text.clone())),
-            Command::SetClipboardItem(item) => self.clipboard = Some(item.clone()),
+            Command::SetClipboardItem(item) => {
+                self.clipboard = Some(item.clone());
+                self.clipboard_image = None;
+            }
             // An image replaces the text.
-            Command::SetClipboardImage(_) => {
-                self.clipboard = None;
+            Command::SetClipboardImage(_) if !self.keeps_images => self.clipboard = None,
+            Command::SetClipboardImage(uri) => {
+                if let Some(image) = nsh_core::platform::clipboard::kept_image(uri) {
+                    self.clipboard = None;
+                    self.clipboard_image = Some(image);
+                }
             }
             Command::ReadClipboard { id, has_only } => self.clipboard_reads.push((*id, *has_only)),
-            Command::ReadClipboardImage { .. } => {
-                self.unsupported.push("reading an image from the clipboard");
+            Command::ReadClipboardImage { id, has_only } => {
+                self.clipboard_image_reads.push((*id, *has_only));
             }
             Command::ReadClipboardFiles { .. } => {
                 self.unsupported.push("reading files from the clipboard");
@@ -2145,6 +2160,11 @@ impl Screen {
         self.native_header = Some(native_header);
     }
 
+    /// The clipboard's images are kept here.
+    pub(crate) fn keep_images(&mut self) {
+        self.keeps_images = true;
+    }
+
     /// Its scroll views are `os`'s.
     pub(crate) fn set_os(&mut self, os: Os) {
         self.os = Some(os);
@@ -2645,17 +2665,28 @@ impl Screen {
         self.clipboard.as_ref()
     }
 
+    /// The image on the clipboard (`Clipboard.writeImage`), in a headless run.
+    pub(crate) fn clipboard_image(&self) -> Option<&ClipboardImage> {
+        self.clipboard_image.as_ref()
+    }
+
     pub(crate) fn set_clipboard(&mut self, text: Option<String>) {
         self.clipboard = text.map(|text| {
             let mut item = ClipboardItem::default();
             item.text = text;
             item
         });
+        self.clipboard_image = None;
     }
 
     /// The clipboard reads asked since the last call.
     pub(crate) fn take_clipboard_reads(&mut self) -> Vec<(u32, bool)> {
         std::mem::take(&mut self.clipboard_reads)
+    }
+
+    /// The same for an image.
+    pub(crate) fn take_clipboard_image_reads(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.clipboard_image_reads)
     }
 
     /// What the app asked that only a real platform answers, since the
@@ -5389,6 +5420,22 @@ mod tests {
             events.set(EventKind::Touch, false);
             events.set(kind, true);
             assert_eq!(screen.covering(4, at), Some(6), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_model_of_a_native_run_keeps_no_copied_image() {
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAAA=";
+        for headless in [false, true] {
+            let mut screen = Screen::default();
+            if headless {
+                screen.keep_images();
+            }
+            screen.apply(&batch(vec![MountItem::Command {
+                id: nsh_core::ROOT_ID,
+                command: Command::SetClipboardImage(url.into()),
+            }]));
+            assert_eq!(screen.clipboard_image().is_some(), headless);
         }
     }
 

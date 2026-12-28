@@ -653,7 +653,8 @@ that only a real platform can do:
 - **Going back** pops screens and closes modals as a platform does (`app.back()`).
 - **Dialogs are answered**: by the test's `onDialog`, else by their cancel button, else they are closed when they can
   be; a dialog that only its other buttons answer fails the step that showed it until the test says which to press.
-- **The clipboard holds text**: what the app copies, read back when it pastes (`clipboard` to start with some).
+- **The clipboard holds text or an image**: what the app copies, read back when it pastes (`clipboard` to start with
+  some text).
 - **The page's host answers `host`** when the app's `nsh.json` names one in `web.host` ([The page's
   host](#the-pages-host)).
 - **The app runs under its capabilities**: what its `nsh.json` declares in `capabilities` is enforced as on a device,
@@ -668,7 +669,7 @@ that only a real platform can do:
 - **Sound plays to a fake speaker**: sounds decode as WAV (their length from the header; other bytes fail with `decode`), players play a minute of their source at once and end at `endAudio()`.
 - **Modals show at once**: `onShow` comes when one is presented.
 - **Images are not loaded**: no `onLoad` comes, nor `onError` unless the test fails the image (`app.failImages`), and `Image.getSize` and `Image.prefetch` reject, in the app and in the test file alike. A `blob:` URL's size is read from its bytes, so `Image.getSize` of one resolves.
-- **What only a real platform answers fails the step**: an image or files on the clipboard.
+- **What only a real platform answers fails the step**: files on the clipboard.
 
 ### The page's host
 
