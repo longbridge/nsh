@@ -7,6 +7,7 @@ animation::animator::Animator::pan_values ->                     # a generic ani
 animation::animator::Animator::deadline ->                       # time
 animation::animator::Animator::deadline(now)                     # time
 animation::animator::Animator::frame_rate ->                     # a frame rate (Hz)
+animation::animator::Animator::loop_frame_rate ->                # a frame rate (Hz)
 animation::animator::Animator::tick(now)                         # time
 animation::animator::Animator::tick_frame(now)                   # time
 animation::animator::Animator::transform_moved(amount)           # a gesture amount fed to a generic animated value (a pinch scale, a rotation in degrees)

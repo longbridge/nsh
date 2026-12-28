@@ -229,10 +229,13 @@ pub struct Graph {
     /// Reusable BFS buffers for [`Graph::depends`].
     depends_scratch: RefCell<DependsScratch>,
     /// Monotonic stamp of changes to the active driver set (running leaf
-    /// values, composite programs and the steps they are at, and settling
-    /// snaps). Steady ticking does
+    /// values, composite programs and settling snaps). Steady ticking does
     /// not change it, so visibility reachability can stay cached.
     drivers_epoch: u64,
+    /// Monotonic stamp of what changes [`Graph::loop_frame_rate`] and leaves
+    /// `drivers_epoch`: a composite's step or part over, an animation in the
+    /// place of a value's running one.
+    steps_epoch: u64,
     /// Monotonic stamp incremented for each dirty propagation pass.
     epoch: u64,
     /// Reusable DFS stack for dirty propagation.
@@ -662,7 +665,7 @@ impl Step {
                     match step.advance(g, now, at, finished)? {
                         (true, end) => {
                             *index += 1;
-                            g.drivers_epoch += 1;
+                            g.steps_epoch += 1;
                             at = end;
                             *start = Some(end);
                         }
@@ -681,7 +684,7 @@ impl Step {
                 for (step, end) in steps.iter_mut().zip(ends.iter_mut()) {
                     if end.is_none() {
                         *end = step.advance(g, now, at, finished);
-                        g.drivers_epoch += u64::from(end.is_some());
+                        g.steps_epoch += u64::from(end.is_some());
                         interrupted |= matches!(*end, Some((false, _)));
                     }
                 }
@@ -1398,6 +1401,8 @@ impl Graph {
                 finished.push(Finished::new(p.id, false));
                 self.unlink_program(idx, &p);
             } else {
+                // A part of it may be over, and the rest end with it.
+                self.steps_epoch += 1;
                 self.programs.put_program(idx, p);
             }
         }
@@ -1684,6 +1689,7 @@ impl Graph {
             new = new.starting_at(start);
         }
         if let Some(old) = running.replace(new) {
+            self.steps_epoch += 1;
             finished.push(Finished {
                 animation: old.id,
                 finished: false,
@@ -1989,6 +1995,12 @@ impl Graph {
     /// unchanged; a driver starting or ending increments it.
     pub fn drivers_epoch(&self) -> u64 {
         self.drivers_epoch
+    }
+
+    /// Monotonic stamp of what [`Graph::loop_frame_rate`] answers from:
+    /// steady ticking leaves it unchanged.
+    pub(crate) fn loops_epoch(&self) -> u64 {
+        self.drivers_epoch + self.steps_epoch
     }
 
     /// Visits every node reachable from currently active animation sources

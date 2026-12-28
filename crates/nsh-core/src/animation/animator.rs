@@ -58,9 +58,8 @@ pub struct Animator {
     /// active-driver epoch and invalidated by edge, binding, visibility
     /// and sticky changes.
     wants_frames_cache: Cell<Option<(u64, bool)>>,
-    /// Cached answer of [`Animator::loop_frame_rate`], keyed by the graph's
-    /// active-driver epoch and invalidated by animation ops (one replacing
-    /// the animation of a value leaves the epoch).
+    /// Cached answer of [`Animator::loop_frame_rate`], keyed by
+    /// [`Graph::loops_epoch`].
     loop_rate_cache: Cell<Option<(u64, Option<f32>)>>,
     /// Reusable traversal buffers for reachability recomputation.
     reach_scratch: RefCell<ReachScratch>,
@@ -181,7 +180,6 @@ impl Animator {
                 ) {
                     self.invalidate_wants_frames();
                 }
-                self.loop_rate_cache.set(None);
                 self.graph.apply(op.clone(), &mut self.finished);
             }
             MountItem::ComponentPropSlots { id, names } => {
@@ -412,7 +410,7 @@ impl Animator {
     pub fn frame_rate(&self) -> Option<f32> {
         match self.loop_rate_cache.get() {
             // Endless animations that all have a rate need just that.
-            Some((epoch, rate @ Some(_))) if epoch == self.graph.drivers_epoch() => rate,
+            Some((epoch, rate @ Some(_))) if epoch == self.graph.loops_epoch() => rate,
             _ => self.graph.frame_rate(),
         }
     }
@@ -423,7 +421,7 @@ impl Animator {
     /// until what runs changes, so asking for each batch costs the same
     /// however many run.
     pub fn loop_frame_rate(&self) -> Option<f32> {
-        let epoch = self.graph.drivers_epoch();
+        let epoch = self.graph.loops_epoch();
         if let Some((cached, rate)) = self.loop_rate_cache.get()
             && cached == epoch
         {
@@ -1424,7 +1422,39 @@ mod tests {
         assert!(a.cached_wants_frames().is_none());
     }
 
-    /// A composite of `spec` on key and id `id`.
+    fn rated(ms: f32, frame_rate: Option<f32>) -> Driver {
+        Driver::Timing {
+            to: 1.0,
+            duration_ms: ms,
+            easing: Easing::Linear,
+            delay_ms: 0.0,
+            frame_rate,
+        }
+    }
+
+    fn rated_run(node: u32, frame_rate: Option<f32>) -> Composite {
+        Composite::Run {
+            node,
+            driver: rated(200.0, frame_rate),
+        }
+    }
+
+    fn forever(child: Composite) -> Composite {
+        Composite::Loop {
+            child: Box::new(child),
+            iterations: None,
+            reset: true,
+        }
+    }
+
+    fn parallel(children: Vec<Composite>) -> Composite {
+        Composite::Parallel {
+            children,
+            stop_together: false,
+        }
+    }
+
+    /// Starts `spec` on key and id `id`.
     fn composite(id: u32, spec: Composite) -> MountItem {
         MountItem::Animation(AnimationOp::StartComposite {
             animation: id,
@@ -1433,23 +1463,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn loop_frame_rate_follows_what_runs() {
-        let run = |node, hz| Composite::Run {
-            node,
-            driver: Driver::Timing {
-                to: 1.0,
-                duration_ms: 200.0,
-                easing: Easing::Linear,
-                delay_ms: 0.0,
-                frame_rate: hz,
-            },
-        };
-        let forever = |child| Composite::Loop {
-            child: Box::new(child),
-            iterations: None,
-            reset: true,
-        };
+    /// An animator of values 1 to 4.
+    fn four_values() -> Animator {
         let mut a = Animator::default();
         for node in 1..=4 {
             a.apply(&MountItem::Animation(AnimationOp::CreateValue {
@@ -1457,79 +1472,161 @@ mod tests {
                 value: 0.0,
             }));
         }
+        a
+    }
+
+    /// The rates the animator keeps are the graph's own.
+    #[track_caller]
+    fn check_rates(a: &Animator) -> Option<f32> {
+        let rate = a.graph.frame_rate();
+        let looping = rate.filter(|_| !a.graph.is_finishing());
+        assert_eq!(a.frame_rate(), rate);
+        assert_eq!(a.loop_frame_rate(), looping);
+        assert_eq!(a.loop_frame_rate(), looping, "kept");
+        assert_eq!(a.frame_rate(), rate, "kept");
+        looping
+    }
+
+    #[test]
+    fn loop_frame_rate_follows_what_runs() {
+        let hz = Some(30.0);
+        let start = |node| {
+            MountItem::Animation(AnimationOp::Start {
+                node,
+                animation: 90 + node,
+                driver: rated(200.0, hz),
+            })
+        };
+        let mut a = four_values();
         let mut now = 0.0;
-        // The kept answer is the graph's own, on every frame.
-        let mut frames = |a: &mut Animator, seconds: f64| {
-            let end = now + seconds;
-            while now < end {
+        let mut frames = |a: &mut Animator, n: u32| {
+            for _ in 0..n {
                 a.tick_frame(now);
-                let rate = a.graph.frame_rate();
-                let looping = rate.filter(|_| !a.graph.is_finishing());
-                assert_eq!(a.frame_rate(), rate, "at {now}");
-                assert_eq!(a.loop_frame_rate(), looping, "at {now}");
-                assert_eq!(a.loop_frame_rate(), looping, "kept, at {now}");
-                assert_eq!(a.frame_rate(), rate, "kept, at {now}");
+                check_rates(a);
                 now += 1.0 / 60.0;
             }
+            check_rates(a)
         };
-        assert_eq!(a.loop_frame_rate(), None);
-        a.apply(&composite(1, forever(run(1, Some(30.0)))));
-        frames(&mut a, 0.5);
-        assert_eq!(a.loop_frame_rate(), Some(30.0));
-        a.apply(&composite(2, forever(run(2, Some(24.0)))));
-        frames(&mut a, 0.5);
-        assert_eq!(a.loop_frame_rate(), Some(30.0));
+        assert_eq!(check_rates(&a), None);
+        a.apply(&composite(1, forever(rated_run(1, hz))));
+        assert_eq!(frames(&mut a, 30), hz);
+        a.apply(&composite(2, forever(rated_run(2, Some(24.0)))));
+        assert_eq!(frames(&mut a, 30), hz);
         // One that ends beside them, until it does.
-        a.apply(&composite(3, run(3, Some(30.0))));
-        assert_eq!(a.loop_frame_rate(), None);
-        frames(&mut a, 0.5);
-        assert_eq!(a.loop_frame_rate(), Some(30.0));
-        // Delays before a loop: no value starts or stops as they end.
+        a.apply(&start(3));
+        assert_eq!(check_rates(&a), None);
+        assert_eq!(frames(&mut a, 30), hz);
+        // A loop on a value that animates takes its place on the next frame.
+        a.apply(&start(3));
+        a.apply(&composite(3, forever(rated_run(3, hz))));
+        assert_eq!(check_rates(&a), None);
+        assert_eq!(frames(&mut a, 2), hz);
+        // And the other way round, at once.
+        a.apply(&start(3));
+        assert_eq!(check_rates(&a), None);
+        assert_eq!(frames(&mut a, 30), hz);
+        // A delay before a loop that begins with one, and beside one: no
+        // value starts or stops as it ends.
+        let delayed = || {
+            forever(Composite::Sequence(vec![
+                Composite::Delay(300.0),
+                rated_run(3, hz),
+            ]))
+        };
+        for spec in [
+            Composite::Sequence(vec![Composite::Delay(100.0), delayed()]),
+            parallel(vec![Composite::Delay(100.0), delayed()]),
+        ] {
+            a.apply(&composite(3, spec));
+            assert_eq!(frames(&mut a, 2), None);
+            assert_eq!(frames(&mut a, 8), hz);
+        }
+        // A value set during its delay ends its part of a loop, which then
+        // ends with the other part.
         a.apply(&composite(
             3,
-            Composite::Sequence(vec![
-                Composite::Delay(100.0),
-                forever(Composite::Sequence(vec![
-                    Composite::Delay(300.0),
-                    run(3, Some(30.0)),
-                ])),
-            ]),
+            forever(parallel(vec![
+                Composite::Sequence(vec![Composite::Delay(500.0), rated_run(3, hz)]),
+                rated_run(4, hz),
+            ])),
         ));
-        assert_eq!(a.loop_frame_rate(), None);
-        frames(&mut a, 0.2);
-        assert_eq!(a.loop_frame_rate(), Some(30.0));
-        // A loop stopped beside a part that runs on, which now ends.
-        a.apply(&composite(
-            3,
-            Composite::Parallel {
-                children: vec![forever(run(3, Some(30.0))), forever(run(4, Some(30.0)))],
-                stop_together: false,
-            },
-        ));
-        frames(&mut a, 0.1);
-        assert_eq!(a.loop_frame_rate(), Some(30.0));
-        a.apply(&MountItem::Animation(AnimationOp::Stop { node: 4 }));
-        frames(&mut a, 0.5);
-        // Another animation in the place of a loop's own, on its value.
-        a.apply(&composite(3, forever(run(3, Some(30.0)))));
-        frames(&mut a, 0.1);
-        assert_eq!(a.loop_frame_rate(), Some(30.0));
-        a.apply(&MountItem::Animation(AnimationOp::Start {
-            node: 3,
-            animation: 9,
-            driver: Driver::Timing {
-                to: 5.0,
-                duration_ms: 200.0,
-                easing: Easing::Linear,
-                delay_ms: 0.0,
-                frame_rate: Some(30.0),
-            },
-        }));
-        assert_eq!(a.loop_frame_rate(), None);
-        frames(&mut a, 0.5);
-        a.apply(&composite(4, forever(run(4, None))));
-        assert_eq!(a.loop_frame_rate(), None);
-        frames(&mut a, 0.1);
-        assert_eq!(a.loop_frame_rate(), None);
+        assert_eq!(frames(&mut a, 3), hz);
+        a.graph.set(3, 0.5, &mut a.finished);
+        assert_eq!(check_rates(&a), None);
+        assert_eq!(frames(&mut a, 30), hz);
+        a.apply(&composite(4, forever(rated_run(4, None))));
+        assert_eq!(frames(&mut a, 3), None);
+    }
+
+    /// Any mix of starts, stops, sets and frames, asked at any point.
+    #[test]
+    fn kept_loop_frame_rate_is_the_graphs() {
+        fn spec(next: &mut impl FnMut(u32) -> u32, depth: u32) -> Composite {
+            let kind = if depth == 0 { next(2) } else { next(6) };
+            match kind {
+                0 => rated_run(
+                    1 + next(4),
+                    [Some(30.0), Some(24.0), None][next(5) as usize % 3],
+                ),
+                1 => Composite::Delay(next(120) as f32),
+                2 => Composite::Sequence((0..1 + next(3)).map(|_| spec(next, depth - 1)).collect()),
+                3 => Composite::Parallel {
+                    children: (0..1 + next(3)).map(|_| spec(next, depth - 1)).collect(),
+                    stop_together: next(2) == 0,
+                },
+                4 => Composite::Loop {
+                    child: Box::new(spec(next, depth - 1)),
+                    iterations: Some(1 + next(3)),
+                    reset: next(2) == 0,
+                },
+                _ => forever(spec(next, depth - 1)),
+            }
+        }
+        let mut looped = 0;
+        for seed in 1..=600u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = move |n: u32| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 33) % u64::from(n)) as u32
+            };
+            let mut a = four_values();
+            let mut now = 0.0;
+            for _ in 0..80 {
+                let (id, node) = (1 + next(3), 1 + next(4));
+                match next(12) {
+                    0 => {
+                        let spec = spec(&mut next, 3);
+                        a.apply(&composite(id, spec));
+                    }
+                    1 => {
+                        let spec = forever(spec(&mut next, 2));
+                        a.apply(&composite(id, spec));
+                    }
+                    2 => a.apply(&MountItem::Animation(AnimationOp::Start {
+                        node,
+                        animation: 90 + node,
+                        driver: rated(next(200) as f32, [None, Some(30.0)][next(2) as usize]),
+                    })),
+                    3 => a.apply(&MountItem::Animation(AnimationOp::StopAnimation {
+                        animation: id,
+                    })),
+                    4 => a.graph.set(node, 0.5, &mut a.finished),
+                    _ => {
+                        now += f64::from(1 + next(60)) / 1000.0;
+                        if next(4) == 0 {
+                            a.tick(now);
+                        } else {
+                            a.tick_frame(now);
+                        }
+                    }
+                }
+                if next(3) != 0 {
+                    looped += u32::from(check_rates(&a).is_some());
+                }
+            }
+        }
+        assert!(looped > 1_000, "{looped}");
     }
 }
