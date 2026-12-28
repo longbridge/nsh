@@ -983,15 +983,31 @@ fn RowsOfImages() -> impl IntoElement {
         "<img src='https://example.com/d.png' alt='D' width='140' height='20'>",
         "<img src='https://example.com/e.png' alt='E' width='140' height='20'></p>",
         "<p><img src='https://example.com/f.png' alt='F' width='40%'>",
-        "<img src='https://example.com/g.png' alt='G' width='40%'></p>",
+        "<img src='https://example.com/g.png' alt='G' width='40%' height='30'></p>",
         "<table><tr><td><img src='https://example.com/h.png' alt='H' width='20' height='20'>",
         "<img src='https://example.com/i.png' alt='I' width='20' height='20'></td></tr></table>",
+        "<p><img src='https://example.com/j.png' alt='J' width='5%'>",
+        "<img src='https://example.com/k.png' alt='K' width='15' height='15'></p>",
     )))
 }
 
 #[test]
 fn images_of_a_paragraph_stand_side_by_side_and_wrap() {
-    let app = desktop::<RowsOfImages>();
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<RowsOfImages>(),
+    ))
+    .unwrap();
+    let transforms = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let into = transforms.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item {
+                into.lock().unwrap().insert(*id, style.transform);
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("label:K").unwrap();
     let nodes = app.screen().layout_nodes();
     let bounds = |alt: &str| {
         let id = app.screen().id(&format!("label:{alt}")).unwrap();
@@ -1008,12 +1024,22 @@ fn images_of_a_paragraph_stand_side_by_side_and_wrap() {
     assert_eq!((d.origin.x, d.origin.y), (end(c), c.origin.y));
     assert_eq!(e.origin.x, px(0.0), "{e:?}");
     assert!(e.origin.y >= bottom(c), "{c:?} {e:?}");
-    // A percentage is of the text's width.
+    // A percentage is of the text's width, and a height beside it counts.
     let (f, g) = (bounds("F"), bounds("G"));
-    assert_eq!((f.size.width, g.size.width), (px(120.0), px(120.0)));
-    assert_eq!((g.origin.x, g.origin.y), (end(f), f.origin.y));
+    assert_eq!(f.size.width, px(120.0));
+    assert_eq!(g.size, Size::new(px(120.0), px(30.0)));
+    assert_eq!(g.origin.x, end(f));
     let (h, i) = (bounds("H"), bounds("I"));
     assert_eq!((i.origin.x, i.origin.y), (end(h), h.origin.y));
+    // One lower than the line is moved down for its height, however it asks
+    // for it.
+    let moved = |alt: &str| {
+        let id = app.screen().id(&format!("label:{alt}")).unwrap();
+        transforms.lock().unwrap()[&id]
+    };
+    assert_eq!(bounds("J").size, bounds("K").size);
+    assert_eq!(moved("J"), moved("K"));
+    assert_ne!(moved("J"), moved("F"));
 }
 
 /// The app's own images of a paragraph: two icons, and two as wide as the

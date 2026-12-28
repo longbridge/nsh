@@ -3125,21 +3125,27 @@ impl Cx {
                     .into_element()
             }
             ImageFlow::Inline(line) => {
-                // How tall it asks to be; a share of the text's width is
-                // taller than a line.
-                let tall = move || match (width, height) {
-                    (Some(ImageLength::Fraction(_)), _) => px(line),
-                    (Some(ImageLength::Points(w)), _) => w / aspect(),
-                    (None, Some(ImageLength::Points(h))) => h,
-                    (None, _) => natural.get().map_or(blank, |s| s.height),
-                };
+                // How tall it is, up to a line: the shift looks no further.
+                let tall = signal(px(line));
                 let el = el
                     .w(move || match failed.get() {
                         true => px(0.0).into(),
                         false => asked(),
                     })
                     .max_w(relative(1.0))
-                    .translate_y(move || inline_image_shift(tall(), line));
+                    .on_layout(move |b: &Bounds<Points>| tall.set(b.size.height.min(px(line))))
+                    .translate_y(move || inline_image_shift(tall.get(), line));
+                // A height in points beside a share of the text's width gives
+                // no ratio: it is the image's.
+                let el = match (width, height) {
+                    (Some(ImageLength::Fraction(_)), Some(ImageLength::Points(h))) => {
+                        el.h(move || match failed.get() {
+                            true => px(0.0),
+                            false => h,
+                        })
+                    }
+                    _ => el,
+                };
                 view()
                     .flex_row()
                     .__pass_position(true)
