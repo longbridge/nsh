@@ -1265,6 +1265,14 @@ final class ScrollBox extends FrameLayout implements Node {
     }
 
     /**
+     * The pan of a view around took the drag this view still claims ({@link #claim}): the views around may intercept
+     * it again, so that pan can start. Not when a view inside asked for the touch itself.
+     */
+    void letGo() {
+        if (claiming && !childClaimed) scroller.getParent().requestDisallowInterceptTouchEvent(false);
+    }
+
+    /**
      * Whether something around this view takes a drag by ({@code dx}, {@code dy}) px that this view has no content
      * to move for: its own pull to refresh, a pan of a view around it, or a scroll view around it that moves that
      * way (an outer list, a pager, the host's). With none, the drag stays with the platform scroll view, which pulls
@@ -2314,7 +2322,8 @@ final class ScrollBox extends FrameLayout implements Node {
     // --- Pull to refresh -------------------------------------------------
 
     private boolean canPull() {
-        return !horizontal && !zooms && (events & (1L << Native.REFRESH)) != 0 && scroller.getScrollY() == 0;
+        return !gateBlocked && !horizontal && !zooms && (events & (1L << Native.REFRESH)) != 0
+                && scroller.getScrollY() == 0;
     }
 
     /** Whether this view starts its pull on the next downward move once a view inside lets it intercept the touch. */

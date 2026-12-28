@@ -125,8 +125,8 @@ pub use crate::emoji_picker::{
 pub use crate::term::{
     Terminal, TerminalAnsi, TerminalApi, TerminalColor, TerminalCursor, TerminalElement,
     TerminalEmulator, TerminalEmulatorEvent, TerminalEmulatorFactory, TerminalEvent, TerminalLine,
-    TerminalModes, TerminalPalette, TerminalProps, TerminalRun, TerminalSize, TerminalStyle,
-    VtEmulator, terminal,
+    TerminalModes, TerminalMouseTracking, TerminalPalette, TerminalProps, TerminalRun,
+    TerminalSize, TerminalStyle, VtEmulator, terminal,
 };
 pub use crate::{
     accordion::{

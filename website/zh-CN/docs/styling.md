@@ -249,6 +249,8 @@ view()
     .gradient_to_position(percentage(0.3))
 ```
 
+径向渐变指定一个长度时绘制圆形（`radial-gradient(40px, white, transparent)`），指定两个半径时绘制椭圆（`radial-gradient(66% 76% at 50% 40%, white, transparent)`）。也可以写明形状，如 `circle 40px` 或 `ellipse 60% 24px`。半径不能为负数。水平和垂直半径的百分比分别相对于视图的宽和高，椭圆会随视图尺寸变化。
+
 线性和径向渐变的色标位置可以是百分比或长度（`px`、`pt`、`rem`；纯数字表示点），锥形渐变的色标位置可以是百分比或角度（`deg`、`turn`、`rad`、`grad`）。带两个位置的色标（`#8250df 0 12px`）是一段纯色，位置相同的两个色标也是。长度沿视图当前尺寸下的渐变线计算，因此视图尺寸变化时，12px 的色带始终是 12px 宽。
 
 色标之间的颜色与 CSS 一样混合：在渐变指定的色彩空间中（`linear-gradient(in oklab, …)`；还有 `srgb`、`srgb-linear`、`xyz`、可带色相方法（如 `longer hue`）的 `oklch` 以及 `hsl`）；未指定时，若所有颜色都是十六进制、`rgb()`、`hsl()` 或具名颜色，则在 sRGB 中混合，若有颜色是 `oklch()`、`oklab()`、`lab()`、`lch()` 或 `color()`，则在 Oklab 中混合。

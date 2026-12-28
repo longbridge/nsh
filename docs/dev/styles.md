@@ -314,7 +314,10 @@
   `backgroundClip: "text"` (`Effects::background_clip_text`; the web emits CSS `background-clip: text`, GPUI skips the
   background box and colors the glyphs with the first visible gradient stop, Windows uses only the top layer, a terminal colors each glyph with the background sampled at its Cells; Apple, Android and Linux clip every layer to the glyphs),
   `backgroundImage` (linear / radial / conic gradients and their `repeating-` forms,
-  drawn over `backgroundColor` as in CSS; a repeating gradient's stops repeat with period last − first both ways
+  drawn over `backgroundColor` as in CSS; `GradientSize::radii` resolves a radial gradient's size keyword or explicit
+  radii against the box, for both painting and the line length. A circle takes one length for both axes; an ellipse
+  takes two `DefiniteLength`s, fractions of the width and height or lengths. Android receives both axes after the
+  center for size 4 only, the web emits CSS. A repeating gradient's stops repeat with period last − first both ways
   over the whole box, a radial one's rings out to its farthest corner: Core Animation's gradient layers and Android's
   shaders repeat nothing, so macOS and iOS take `Gradient::unrolled_stops` (the stops repeated over the line, cut at
   its ends with the colors there, at most 16384; a period of at most 1e-4 of the line is drawn once) and Android's

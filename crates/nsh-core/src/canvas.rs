@@ -267,15 +267,32 @@ impl CanvasGradient {
         let (w, h) = (size.width.0, size.height.0);
         let (left, top) = (area.origin.x.0, area.origin.y.0);
         let at = |x: f32, y: f32| point(px(x), px(y));
+        let mut reach = Percentage(1.0);
         let shape = match gradient.kind {
             GradientKind::Radial { circle: false, .. } => return None,
-            GradientKind::Radial { x, y, .. } => {
-                let center = at(left + x.0 * w, top + y.0 * h);
+            GradientKind::Radial {
+                x, y, size: extent, ..
+            } => {
+                let (cx, cy) = (x.0 * w, y.0 * h);
+                let center = at(left + cx, top + cy);
+                let mut end_radius = gradient.line_length(size);
+                // A canvas clamps at the last circle. Repeat an explicit
+                // radius out to the farthest corner of the box.
+                if gradient.repeating
+                    && matches!(extent, crate::GradientSize::Radii { .. })
+                    && end_radius > Points::ZERO
+                {
+                    let corner = px(cx.max(w - cx).hypot(cy.max(h - cy)));
+                    if corner > end_radius {
+                        reach = Percentage(corner / end_radius);
+                        end_radius = corner;
+                    }
+                }
                 GradientShape::Radial {
                     start: center,
                     start_radius: Points::ZERO,
                     end: center,
-                    end_radius: gradient.line_length(size),
+                    end_radius,
                 }
             }
             // CSS turns from the top, a canvas from the x axis; both
@@ -313,7 +330,7 @@ impl CanvasGradient {
                 }
             }
         };
-        let mut stops = gradient.unrolled_stops(size, Percentage(1.0));
+        let mut stops = gradient.unrolled_stops(size, reach);
         // A canvas gradient clamps offsets, which would squeeze stops past
         // either end: they are cut there, at the color between.
         if !stops.iter().all(|s| (0.0..=1.0).contains(&s.1.0)) {
@@ -1716,6 +1733,12 @@ mod tests {
         assert!(gradient("radial-gradient(#ff0000, #0000ff)").is_none());
         let circle = gradient("radial-gradient(circle, #ff0000, #0000ff)").unwrap();
         assert!(matches!(circle.shape, GradientShape::Radial { .. }));
+        let rings = gradient("repeating-radial-gradient(10px, red, blue)").unwrap();
+        let GradientShape::Radial { end_radius, .. } = rings.shape else {
+            panic!();
+        };
+        assert_eq!(end_radius, px(50.0_f32.hypot(25.0)));
+        assert!(rings.stops.len() > 2);
     }
 
     /// A drawing filling with its view's background: the color, then each

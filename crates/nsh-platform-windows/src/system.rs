@@ -831,7 +831,7 @@ fn accent_shades(palette: &[u8]) -> (Color, Color) {
 }
 
 /// The accent a default button has in the light or dark theme.
-fn accent(dark: bool) -> Color {
+pub(crate) fn accent(dark: bool) -> Color {
     let (light, dark_shade) = ACCENT
         .with(Cell::get)
         // Windows 11's default blue.
