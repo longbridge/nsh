@@ -6000,8 +6000,7 @@
 //#region ../nsh-platform-web/web/browser/keymap.js
 	const ACTION_IDS = 4026531840;
 	function createKeymap(invoke, reactive, dom, platform, wake, hot) {
-		let next = 1, entries = [], nextHandler = 1, actionKeys = [];
-		const actions = /* @__PURE__ */ new Map(), handlers = [];
+		let next = 1, entries = [], handlers = [];
 		const call = (op, args) => {
 			try {
 				const result = invoke(op, args);
@@ -6011,18 +6010,15 @@
 				throw new TypeError(error.message);
 			}
 		};
-		const send = (list) => {
-			const keys = [...actions.values()].filter((b) => b.context == null && b.name != null && handlers.some((h) => h.name === b.name)).map((b) => b.text);
-			const table = keys.map((text, i) => [
-				text,
-				ACTION_IDS + i,
-				void 0,
-				false,
-				false,
-				false,
-				false
-			]);
-			const result = call(451, [[...table, ...list.map((e) => [
+		const actions = (op, a, b, c) => call(op, [
+			a,
+			b,
+			c,
+			!!platform.appleKeyboard
+		]);
+		const send = (list, named = handlers) => {
+			const keys = named.length ? actions(455, named.map((h) => h.name)) : [];
+			return call(451, [[...keys.map((text, i) => [text, ACTION_IDS + i]), ...list.map((e) => [
 				e.text,
 				e.id,
 				e.when,
@@ -6031,8 +6027,6 @@
 				e.forFocus,
 				e.overFocused
 			])], !!platform.appleKeyboard]);
-			actionKeys = keys;
-			return result;
 		};
 		const undo = (remove) => {
 			if (reactive.getOwner()) reactive.cleanup(remove);
@@ -6040,12 +6034,10 @@
 		};
 		dom.rootProp("onKeyCommand", (id) => {
 			if (id >= ACTION_IDS) {
-				const keystroke = actionKeys[id - ACTION_IDS];
-				const action = [...actions.values()].find((b) => b.context == null && b.text === keystroke)?.name;
-				const handler = [...handlers].reverse().find((h) => h.name === action);
-				if (handler) handler.handler({
+				const [action, args, keystroke] = actions(456, id - ACTION_IDS) ?? [];
+				handlers.findLast((h) => h.name === action)?.handler({
 					action,
-					args: void 0,
+					args,
 					keystroke
 				});
 				return;
@@ -6059,25 +6051,9 @@
 			},
 			bind(first, handler, options) {
 				if ((first === null || typeof first !== "object") && (typeof handler === "string" || handler === null)) {
-					if (first == null) throw new TypeError("keymap.bind: expected a keystroke or object of handlers");
-					if (handler === "") throw new TypeError("keymap.bind: an action name cannot be empty");
-					if (options != null && typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
-					const text = String(first), context = options?.context == null ? void 0 : String(options.context);
-					const key = `${context ?? ""}\0${call(450, [text, !!platform.appleKeyboard])}`;
-					const before = actions.has(key), previous = actions.get(key);
-					actions.delete(key);
-					actions.set(key, {
-						text,
-						name: handler,
-						context
-					});
-					try {
-						send(entries);
-					} catch (error) {
-						actions.delete(key);
-						if (before) actions.set(key, previous);
-						throw error;
-					}
+					const context = options?.context;
+					actions(453, String(first), handler, context == null ? void 0 : String(context));
+					if (handlers.length) send(entries);
 					return;
 				}
 				let pairs;
@@ -6121,22 +6097,26 @@
 				undo(unbind);
 				return unbind;
 			},
+			load(table) {
+				actions(452, typeof table === "string" ? table : String(JSON.stringify(table)));
+				if (handlers.length) send(entries);
+			},
+			keystrokesFor(name) {
+				return actions(454, String(name));
+			},
 			onAction(name, handler) {
-				if (typeof name !== "string" || name === "") throw new TypeError("keymap.onAction: expected an action name");
 				if (typeof handler !== "function") throw new TypeError("keymap.onAction: the handler is not a function");
 				const entry = {
-					id: nextHandler++,
-					name,
+					name: String(name),
 					handler
-				};
-				handlers.push(entry);
-				send(entries);
-				let removed = false;
+				}, added = [...handlers, entry];
+				send(entries, added);
+				handlers = added;
 				const remove = () => {
-					if (removed) return;
-					handlers.splice(handlers.indexOf(entry), 1);
-					send(entries);
-					removed = true;
+					const remaining = handlers.filter((h) => h !== entry);
+					if (remaining.length === handlers.length) return;
+					send(entries, remaining);
+					handlers = remaining;
 					hot?.forgetUndo(remove);
 				};
 				undo(remove);

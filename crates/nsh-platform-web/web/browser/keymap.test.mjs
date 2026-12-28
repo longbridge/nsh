@@ -16,26 +16,60 @@ test("a binding's options reach Rust's table: when, repeat, passThrough and forF
   ]);
 });
 
-test("bind(keystroke, action) binds a named action that onAction handlers run (#6399)", () => {
-  const tables = [];
+// The calls on Rust's action keymap (452 to 456), answered by `answers`.
+function actionKeymap(answers = {}) {
+  const calls = [], tables = [];
   let onKey;
-  const invoke = (op, args) => { if (op === 451) tables.push(args[0]); if (op === 450) return args[0].replace("cmd", "mod"); };
-  const keymap = createKeymap(invoke, { getOwner: () => null }, { rootProp(_, f) { onKey = f; } }, {}, () => {});
-  assert.equal(keymap.bind("mod+n", "demo::New"), undefined);
-  // No handler yet: the keystroke stays out of the table, as on native.
-  assert.deepEqual(tables.at(-1), []);
+  const invoke = (op, args) => {
+    if (op === 451) tables.push(args[0]);
+    else { calls.push([op, ...args]); return answers[op]?.(...args); }
+  };
+  const keymap = createKeymap(invoke, { getOwner: () => null }, { rootProp(_, f) { onKey = f; } }, { appleKeyboard: true }, () => {});
+  return { keymap, calls, tables, key: id => onKey(id) };
+}
+
+test("the keys of the actions with a handler reach the table, and the newest handler runs (#6399)", () => {
+  const { keymap, calls, tables, key } = actionKeymap({
+    455: names => names.includes("demo::New") ? ["cmd+n"] : [],
+    456: i => i === 0 ? ["demo::New", { levels: 1 }, "cmd+n"] : undefined,
+  });
+  keymap.bind("mod+n", "demo::New", { context: "Editor" });
+  keymap.bind("mod+s", null);
+  assert.deepEqual(calls, [[453, "mod+n", "demo::New", "Editor", true], [453, "mod+s", null, undefined, true]]);
+  // No handler: no key of an action is sent.
+  assert.deepEqual(tables, []);
   const seen = [];
-  const remove = keymap.onAction("demo::New", event => seen.push(event));
+  const older = keymap.onAction("demo::New", () => seen.push("older"));
+  const newer = keymap.onAction("demo::New", event => seen.push(event));
   const [[text, id]] = tables.at(-1);
-  assert.equal(text, "mod+n");
-  onKey(id);
-  assert.deepEqual(seen, [{ action: "demo::New", args: undefined, keystroke: "mod+n" }]);
-  // A context binding waits for the focus chain, as on native.
-  keymap.bind("mod+s", "demo::New", { context: "Editor" });
-  assert.deepEqual(tables.at(-1).map(([t]) => t), ["mod+n"]);
-  // `null` unbinds the keystroke, under any spelling of it.
-  keymap.bind("cmd+n", null);
+  assert.equal(text, "cmd+n");
+  key(id);
+  assert.deepEqual(seen, [{ action: "demo::New", args: { levels: 1 }, keystroke: "cmd+n" }]);
+  newer(); newer();
+  key(id);
+  assert.equal(seen.at(-1), "older");
+  // A key matched before its binding went away runs nothing.
+  key(id + 1);
+  older();
   assert.deepEqual(tables.at(-1), []);
-  remove();
-  assert.throws(() => keymap.bind("mod+n", ""), TypeError);
+  assert.equal(seen.length, 2);
+});
+
+test("load takes JSON text or the table, and a refused call changes nothing", () => {
+  const { keymap, calls, tables } = actionKeymap({
+    452: json => { if (json === "[1]") throw new Error("keymap.load: no"); },
+    454: name => [name],
+    455: names => { if (names.includes("bad")) throw new Error("keymap.onAction: no"); return ["f3"]; },
+  });
+  keymap.load('[{"bindings":{}}]');
+  keymap.load([{ bindings: { f3: ["demo::Step", { amount: 10 }] } }]);
+  assert.deepEqual(calls.map(c => c[1]), ['[{"bindings":{}}]', '[{"bindings":{"f3":["demo::Step",{"amount":10}]}}]']);
+  assert.throws(() => keymap.load([1]), { name: "TypeError", message: "keymap.load: no" });
+  assert.deepEqual(keymap.keystrokesFor("demo::Step"), ["demo::Step"]);
+  assert.throws(() => keymap.onAction("bad", () => {}), { name: "TypeError", message: "keymap.onAction: no" });
+  assert.throws(() => keymap.onAction("demo::Step"), TypeError);
+  assert.deepEqual(tables, []);
+  keymap.onAction("demo::Step", () => {});
+  assert.deepEqual(calls.at(-1)[1], ["demo::Step"]);
+  assert.equal(tables.length, 1);
 });

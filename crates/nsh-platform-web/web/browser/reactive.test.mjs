@@ -707,6 +707,40 @@ test("navigation keeps duplicate route entries and keymaps validate atomically",
 });
 
 
+test("the action keymap has the defaults, overrides, arguments and errors of native", { skip: !path }, async () => {
+  for (const appleKeyboard of [true, false]) {
+    const f=await fixture();const tables=[];
+    const invoke=(op,args)=>{if(op===451)tables.push(args[0]);return f.invoke(op,args);};
+    const keymap=createKeymap(invoke,f.api,f.dom,{appleKeyboard},()=>{});
+    const mod=appleKeyboard?"cmd":"ctrl",seen=[];
+    keymap.load([{bindings:{"mod+k":"demo::Search",f3:["demo::Step",{amount:10}],"mod+w":"demo::Close"}},{context:"Editor",bindings:{"mod+j":"demo::Search"}}]);
+    assert.deepEqual(keymap.keystrokesFor("demo::Search"),[`${mod}+k`]);
+    assert.deepEqual(keymap.keystrokesFor("demo::None"),[]);
+    // Refused whole: `f4` is not kept either.
+    for(const [table,why] of [
+      ["[",/^keymap\.load: the keymap is not valid JSON/],[{},/^keymap\.load: the keymap must be an array of sections/],
+      [[{bindings:{f4:"demo::Search",f5:"nope"}}],/^keymap\.load: "nope" is not an action name/],
+      [[{context:"&&",bindings:{}}],/^keymap\.load: /],
+    ]) assert.throws(()=>keymap.load(table),error=>error instanceof TypeError&&why.test(error.message));
+    assert.deepEqual(keymap.keystrokesFor("demo::Search"),[`${mod}+k`]);
+    assert.throws(()=>keymap.bind("mod+n","nope"),/^TypeError: keymap\.bind: "nope" is not an action name/);
+    assert.throws(()=>keymap.onAction("nope",()=>{}),/^TypeError: keymap\.onAction: "nope" is not an action name/);
+    const offs=["demo::Search","demo::Step","demo::Close"].map(name=>keymap.onAction(name,event=>seen.push(event)));
+    const press=text=>f.dom.event(1,"onKeyCommand",tables.at(-1).find(([t])=>t===text)?.[1]);
+    assert.deepEqual(tables.at(-1).map(([t])=>t).sort(),[`${mod}+k`,`${mod}+w`,"f3"].sort());
+    press(`${mod}+k`);press("f3");
+    assert.deepEqual(seen,[{action:"demo::Search",args:undefined,keystroke:`${mod}+k`},{action:"demo::Step",args:{amount:10},keystroke:"f3"}]);
+    // Any spelling of a key rebinds it, and null unbinds it.
+    keymap.bind(appleKeyboard?"command+K":"control+K","demo::Step");press(`${mod}+k`);
+    assert.equal(seen.at(-1).action,"demo::Step");
+    keymap.bind("f3",null);
+    assert.deepEqual(keymap.keystrokesFor("demo::Step"),[`${mod}+k`]);
+    for(const off of offs)off();
+    assert.deepEqual(tables.at(-1),[]);
+    f.close();
+  }
+});
+
 test("a pop reads the outgoing page's animation before the route disappears", { skip: !path }, async () => {
   const f = await fixture();
   const changes = [];
