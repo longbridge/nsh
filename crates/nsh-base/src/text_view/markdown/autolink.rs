@@ -52,10 +52,11 @@ pub(super) fn url_end(
             // Where the parser ends a literal itself.
             '<' => return Some((end, false)),
             ']' if !opened && rest.starts_with(['(', '[']) => return Some((end, false)),
-            '|' | '>' if ends(end) => return Some((end, false)),
-            '`' if ends(end) => {
+            '>' if ends(end) => return Some((end, false)),
+            '`' | '|' if ends(end) => {
                 // Else the URL goes on, over what is not its own if CJK text comes
-                // next. The character ends it, and in code it does nothing.
+                // next. The character ends it, and does nothing in code or at the
+                // end of a cell.
                 let after = rest.trim_start_matches(|c: char| c.is_ascii_punctuation());
                 return Some((
                     end,
@@ -237,18 +238,24 @@ mod tests {
             "[a](/`b) https://a.dev，见 `c`",
             "[a](/`b) https://a.dev|，见 `c`",
         );
+        // Not after a backtick: in no code.
+        check("$5 https://a.dev/`中文", "$5 https://a.dev/`中文");
     }
 
     #[test]
     fn urls_end_with_their_table_cell() {
         let prepared = |text: &str| beside_cjk_text(text, true).0.into_owned();
         for text in [
-            "|https://a.dev|重点，|\n|---|---|",
-            "> |a|b|\r\n> |---|:-:|\r\n> |https://a.dev|重点，|",
+            "|https://a.dev@|重点，|\n|---|---|",
+            "> |a|b|\r\n> |---|:-:|\r\n> |https://a.dev@|重点，|",
+            // This looks like a table, but has no head.
+            "-|-\nhttps://a.dev/@|。下一句",
+            "|https://a.dev|b，|\n|---|---|",
             // The cell goes on, and so does the link.
             "|[a\\|b](/c?d=https://a.dev)，|\n|---|",
         ] {
-            assert_eq!(prepared(text), text);
+            let expected = text.replace('@', &END.to_string());
+            assert_eq!(prepared(&text.replace('@', "")), expected);
         }
         // Not where the `|` is escaped, or in no table.
         assert_eq!(

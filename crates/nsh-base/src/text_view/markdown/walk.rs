@@ -39,6 +39,12 @@ impl Found {
 
     /// Keeps the parser from looking for what the text has none of.
     pub(super) fn limit(self, constructs: &mut Constructs) {
+        let c = &*constructs;
+        let links = c.label_start_image && c.label_start_link && c.label_end;
+        if !(c.code_fenced && c.code_text && links) {
+            // A plugin made text of what the walk skips.
+            return;
+        }
         let starts = |any: &[u8]| any.iter().any(|b| self.starts >> b & 1 != 0);
         constructs.gfm_table &= self.tables;
         constructs.gfm_autolink_literal &= self.urls;
@@ -82,6 +88,7 @@ pub(super) fn walk(text: &str, urls: bool) -> (Places, Found) {
         resource: 0,
         tag: None,
         sure: true,
+        ticks: false,
         // Front matter may hold a fence.
         fences: !body.starts_with("---") && !body.starts_with("+++"),
         paragraph: false,
@@ -113,6 +120,8 @@ struct Walk<'a> {
     /// what may hold the start of either: HTML, math, and code or a link that
     /// does not end on its line, but may end on a later one.
     sure: bool,
+    /// Whether a backtick came that may start code where that is not `sure`.
+    ticks: bool,
     /// Whether a line that starts with a code fence starts fenced code. That is
     /// not certain after HTML, math or code whose end the walk does not look for.
     fences: bool,
@@ -194,6 +203,7 @@ impl Walk<'_> {
         self.labels.clear();
         self.tag = None;
         self.sure = true;
+        self.ticks = false;
         self.paragraph = false;
         self.table = false;
     }
@@ -213,7 +223,7 @@ impl Walk<'_> {
             b'\r' if bytes.get(next) == Some(&b'\n') => {}
             b'\n' | b'\r' => return self.start_line(next),
             b'`' if self.sure && !escaped(bytes, at) => return self.code(at..run_end(bytes, at)),
-            b'`' => {}
+            b'`' => self.ticks = true,
             b'[' | b']' | b'<' if escaped(bytes, at) => {}
             b'[' => {
                 let before = at.checked_sub(1).map(|at| bytes[at]);
@@ -252,6 +262,7 @@ impl Walk<'_> {
         // Neither URLs nor runs are in it, and a pair of runs can be around it.
         self.code_end(&ticks).unwrap_or_else(|| {
             self.sure = false;
+            self.ticks = true;
             self.runs.lose(self.text, &mut self.places);
             ticks.end
         })
@@ -325,7 +336,7 @@ impl Walk<'_> {
         let (end, before_cjk) = autolink::url_end(text, at, prefix, |end| match bytes[end] {
             b'|' => !escaped(bytes, end) && self.in_row(end),
             b'>' => in_tag,
-            _ => !self.sure,
+            _ => !self.sure && self.ticks,
         })?;
         if before_cjk {
             self.places.push((end, END));
@@ -532,7 +543,7 @@ fn next_stop(bytes: &[u8], at: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::github, Found, walk};
+    use super::{super::github, Constructs, Found, walk};
 
     #[test]
     fn what_a_text_may_have() {
@@ -602,8 +613,9 @@ mod tests {
             "www.a.dev",
             "\\",
         ];
-        let read = |text: &str, found: Found| {
+        let read_with = |plain: fn(&mut Constructs), text: &str, found: Found| {
             let mut parse = github();
+            plain(&mut parse.constructs);
             found.limit(&mut parse.constructs);
             let options = markdown::Options {
                 parse,
@@ -611,6 +623,7 @@ mod tests {
             };
             markdown::to_html_with_options(text, &options).unwrap()
         };
+        let read = |text: &str, found: Found| read_with(|_| {}, text, found);
         let no_tables = Found {
             tables: false,
             ..Found::ANYTHING
@@ -629,6 +642,14 @@ mod tests {
             let found = walk(&text, true).1;
             let expected = read(&text, Found::ANYTHING);
             assert_eq!(read(&text, found), expected, "{text:?}");
+            // As a plugin may have it.
+            let plain: fn(&mut Constructs) = match text.len() % 3 {
+                0 => |c| c.code_fenced = false,
+                1 => |c| c.code_text = false,
+                _ => |c| c.label_start_link = false,
+            };
+            let expected_plain = read_with(plain, &text, Found::ANYTHING);
+            assert_eq!(read_with(plain, &text, found), expected_plain, "{text:?}");
             if !found.tables {
                 left_out += 1;
             } else if !expected.contains("<table>") && read(&text, no_tables) != expected {
