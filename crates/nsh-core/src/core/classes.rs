@@ -3169,23 +3169,21 @@ impl<M: TextEngine> Core<M> {
     /// `pointer-events-none`, with no `pointer-events-auto` above it: the
     /// top of the region `key`'s class `pointer-events` depends on. A region
     /// ends at a popup or dialog ([`pointer_bit::APART`]).
-    ///
-    /// A call of its own: in the inserts and removals it is made from, the
-    /// loop would share their registers and cost more on every level.
-    #[inline(never)]
+    #[inline]
     pub(super) fn pointer_region(&self, key: Key) -> Option<Key> {
         let mut top = None;
         let mut k = key;
         loop {
             // Most views say nothing of it.
-            let bits = loop {
-                if k == NO_KEY {
+            let (node, bits) = loop {
+                // The slab's own check finds the end: it holds no `NO_KEY`.
+                let Some(node) = self.nodes.get(k as usize) else {
+                    debug_assert_eq!(k, NO_KEY, "a released parent");
                     return top;
-                }
-                let node = &self.nodes[k as usize];
+                };
                 let bits = node.pointer_bits & !pointer_bit::AUTO_INSIDE;
                 if bits != 0 {
-                    break bits;
+                    break (node, bits);
                 }
                 k = node.parent;
             };
@@ -3198,16 +3196,37 @@ impl<M: TextEngine> Core<M> {
             if bits & pointer_bit::APART != 0 {
                 return top;
             }
-            k = self.nodes[k as usize].parent;
+            k = node.parent;
         }
     }
 
     /// `parent` gained or lost a child: the region it is in follows, at
     /// the round's end ([`Self::flush_pointer_events`]).
+    ///
+    /// A call of its own: in the inserts it is made from, the walk would
+    /// share their registers and cost more on every level.
+    #[inline(never)]
     pub(super) fn pointer_events_moved(&mut self, parent: Key) {
         if let Some(top) = self.pointer_region(parent) {
-            self.pointer_pending.push(top);
+            self.note_pointer_region(top, None);
         }
+    }
+
+    /// `child` left `parent`: the region that one is in follows, and
+    /// `child`, which no longer inherits its `none`.
+    #[inline(never)]
+    pub(super) fn pointer_events_left(&mut self, parent: Key, child: Key) {
+        if let Some(top) = self.pointer_region(parent) {
+            self.note_pointer_region(top, Some(child));
+        }
+    }
+
+    /// Apart from the walks, which most often find no region, so that they
+    /// save no registers for this.
+    #[inline(never)]
+    fn note_pointer_region(&mut self, top: Key, left: Option<Key>) {
+        self.pointer_pending.push(top);
+        self.pointer_pending.extend(left);
     }
 
     /// Works out the regions views joined, left or changed in this round
@@ -3366,17 +3385,18 @@ impl<M: TextEngine> Core<M> {
             || old.ellipsize != props.ellipsize
             || old.no_wrap != props.no_wrap
             || old.pretty != props.pretty;
-        let pointer = old.pointer_events != props.pointer_events;
-        let none = Some(crate::props::PointerEvents::None);
-        match (old.pointer_events == none, props.pointer_events == none) {
-            (false, true) => self.pointer_none_classes += 1,
-            (true, false) => self.pointer_none_classes -= 1,
-            _ => {}
-        }
-        if pointer {
+        if old.pointer_events != props.pointer_events {
+            let none = Some(crate::props::PointerEvents::None);
+            if props.pointer_events == none {
+                self.pointer_none_classes += 1;
+            } else if old.pointer_events == none {
+                self.pointer_none_classes -= 1;
+            }
             let node = &mut self.nodes[key as usize];
             node.pointer_bits &= !(pointer_bit::NONE | pointer_bit::OTHER);
             node.pointer_bits |= pointer_bit::of_value(props.pointer_events);
+            let top = self.pointer_region(key).unwrap_or(key);
+            self.pointer_pending.push(top);
         }
         let space = old.space != props.space;
         let input = old.placeholder_color != props.placeholder_color
@@ -3395,10 +3415,6 @@ impl<M: TextEngine> Core<M> {
             // The texts inside inherit them (a text's, those inside its
             // attachments).
             self.mark_inheriting_text(key);
-        }
-        if pointer {
-            let top = self.pointer_region(key).unwrap_or(key);
-            self.pointer_pending.push(top);
         }
         if selection && kind == Kind::Text {
             self.mark_text_block(key);

@@ -246,7 +246,6 @@ mod prop_bit {
 /// (`Node::pointer_bits`), for the walks and hit tests that ask it of every
 /// view they pass.
 mod pointer_bit {
-    use super::Kind;
     use crate::props::PointerEvents;
 
     /// Its own value is `none`.
@@ -262,20 +261,12 @@ mod pointer_bit {
     /// A popup or dialog: its native view is in the root view (or the
     /// dialog) it shows in, not in the view that opens it, so it inherits
     /// no value from there. Not a `position: fixed` view, which inherits as
-    /// in CSS.
+    /// in CSS. Set as it is made (`Core::became`).
     pub(super) const APART: u8 = 16;
     /// A `pointer-events-auto` is inside it, under a `pointer-events-none`,
     /// or it is a dialog a popup opens in (scratch of
     /// `update_pointer_events`).
     pub(super) const AUTO_INSIDE: u8 = 32;
-
-    /// What a node of `kind` starts with.
-    pub(super) fn of_kind(kind: Kind) -> u8 {
-        match kind {
-            Kind::Overlay | Kind::Modal => APART,
-            _ => 0,
-        }
-    }
 
     /// The bit of a value of its own.
     pub(super) fn of_value(value: Option<PointerEvents>) -> u8 {
@@ -1631,7 +1622,7 @@ impl Node {
             decoration: false,
             ring_inside: false,
             class_pointer: crate::props::PointerEvents::Auto,
-            pointer_bits: pointer_bit::of_kind(kind),
+            pointer_bits: 0,
             events: EventMask::default(),
             z_index: 0,
             rtl: false,
