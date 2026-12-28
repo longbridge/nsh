@@ -1,7 +1,7 @@
 // Where the user writes: the text, what goes with it, whose answer it is and
 // one button that sends or stops. While a reply is written its state shows
 // at the top, and what is sent meanwhile waits there for its turn.
-import { computed, effect, type InputRef, keymap, Picker, platform, type Point, reduceMotion, signal, Text, token, untracked, View, type ViewRef } from "nsh";
+import { computed, effect, type InputRef, keymap, Picker, platform, type Point, reduceMotion, Scroll, type ScrollRef, signal, Text, token, untracked, View, type ViewRef } from "nsh";
 import { Input, Menu, MenuItem } from "nsh/base";
 import { LucideIcon } from "../../icons";
 import { alpha, colors, finish, focusRing, follow, menuIndicator, menuItemGlyph, menuItemLabel, menuItemLook, MenuMark, menuItemSize, menuPopup, motion, popupSurface, Spinner, terminal, TERMINAL_COLUMN, TERMINAL_ROW, Tip } from "../../ui";
@@ -23,7 +23,7 @@ const models: { value: Model; label: string; note: string }[] = [
 const sizeOf = (bytes: number) => (bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
 
 /** `below`: the command list opens under the box, where the empty state has its room. */
-export function Composer(props: { store: Store; slim: boolean; below: boolean; /** Where the text being written has its caret; `null` with no text. */ onCaret: (at: Point | null) => void }) {
+export function Composer(props: { store: Store; slim: boolean; below: boolean; /** The height there is for the command list. */ room: number; /** Where the text being written has its caret; `null` with no text. */ onCaret: (at: Point | null) => void }) {
   const { store } = props;
   const c = store.current;
   const run = () => c().run();
@@ -42,10 +42,25 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
   });
   const listing = () => commands().length > 0 && !dismissed();
   const at = signal(0);
+  /** All of them where they fit; else a half one at the end says there are more. */
+  const listed = () => {
+    const fits = Math.max(1, Math.floor((props.room - 24) / COMMAND - 0.5) + 0.5);
+    return Math.min(commands().length, terminal ? Math.floor(fits) : fits) * COMMAND;
+  };
+  let scroller: ScrollRef | undefined;
+  /** Brings the chosen one into view when the arrows go past the edge. */
+  let top = 0;
+  const reveal = (i: number) => {
+    const y = i * COMMAND;
+    if (y < top) scroller?.scrollTo({ y, animated: false });
+    else if (y + COMMAND > top + untracked(listed)) scroller?.scrollTo({ y: y + COMMAND - untracked(listed), animated: false });
+  };
   const commandY = follow(() => at() * COMMAND, motion.move);
   effect(() => {
     commands();
     at.set(0);
+    top = 0;
+    scroller?.scrollTo({ y: 0, animated: false });
   });
   const choose = (index: number) => {
     const s = commands()[index];
@@ -56,7 +71,10 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
   // While the list is open the arrows walk it instead of the caret.
   effect(() => {
     if (!listing()) return;
-    const step = (by: number) => at.set((untracked(at) + by + untracked(commands).length) % untracked(commands).length);
+    const step = (by: number) => {
+      at.set((untracked(at) + by + untracked(commands).length) % untracked(commands).length);
+      reveal(untracked(at));
+    };
     const always = { when: "always", overFocused: true, repeat: true } as const;
     const off = [
       keymap.bind("down", () => step(1), always),
@@ -246,28 +264,30 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
     <View style={{ position: "absolute", left: 0, right: 0, zIndex: 1, ...(props.below ? { top: "100%", paddingTop: 8 } : { bottom: "100%", paddingBottom: terminal ? 0 : 8 }) }}>
       <Rise from={props.below ? -6 : 6}>
         <View accessibilityLabel="Commands" style={{ ...popupSurface(), ...(terminal ? { backgroundColor: colors.background } : {}) }}>
-          <If when={!terminal}>
-            <View style={{ position: "absolute", top: 4, left: 4, right: 4, height: COMMAND, borderRadius: 10, backgroundColor: token("accent"), translate: [0, commandY] }} />
-          </If>
-          <Each of={commands()} key={(s) => s.id}>
-            {(s, i) => (
-              <View
-                onPress={() => choose(i())}
-                onMouseEnter={() => at.set(i())}
-                role="option"
-                accessibilityLabel={s().prompt}
-                accessibilityState={{ selected: at() === i() }}
-                activeStyle={{ opacity: 0.7 }}
-                style={{ height: COMMAND, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: terminal ? TERMINAL_COLUMN : 10, backgroundColor: terminal && at() === i() ? token("accent") : undefined }}
-              >
-                <Text style={{ width: 72, fontSize: pointer ? 13 : 15, fontWeight: "500", color: colors.text }}>/{s().command}</Text>
-                <Text style={{ flex: 1, numberOfLines: 1, fontSize: pointer ? 13 : 15, color: colors.muted }}>{s().prompt}</Text>
-                <If when={!props.slim}>
-                  <Text style={{ numberOfLines: 1, fontSize: 12, color: colors.faint }}>{s().note}</Text>
-                </If>
-              </View>
-            )}
-          </Each>
+          <Scroll ref={scroller} onScroll={(e) => (top = e.offset.y)} keyboardShouldPersistTaps="handled" style={{ height: listed() }}>
+            <If when={!terminal}>
+              <View style={{ position: "absolute", top: 0, left: 0, right: 0, height: COMMAND, borderRadius: 10, backgroundColor: token("accent"), translate: [0, commandY] }} />
+            </If>
+            <Each of={commands()} key={(s) => s.id}>
+              {(s, i) => (
+                <View
+                  onPress={() => choose(i())}
+                  onMouseEnter={() => at.set(i())}
+                  role="option"
+                  accessibilityLabel={s().prompt}
+                  accessibilityState={{ selected: at() === i() }}
+                  activeStyle={{ opacity: 0.7 }}
+                  style={{ height: COMMAND, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: terminal ? TERMINAL_COLUMN : 10, backgroundColor: terminal && at() === i() ? token("accent") : undefined }}
+                >
+                  <Text style={{ width: 72, fontSize: pointer ? 13 : 15, fontWeight: "500", color: colors.text }}>/{s().command}</Text>
+                  <Text style={{ flex: 1, numberOfLines: 1, fontSize: pointer ? 13 : 15, color: colors.muted }}>{s().prompt}</Text>
+                  <If when={!props.slim}>
+                    <Text style={{ numberOfLines: 1, fontSize: 12, color: colors.faint }}>{s().note}</Text>
+                  </If>
+                </View>
+              )}
+            </Each>
+          </Scroll>
         </View>
       </Rise>
     </View>

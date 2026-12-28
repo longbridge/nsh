@@ -11,6 +11,7 @@ export type GlyphName =
   | "caret-down"
   | "offline"
   | "check"
+  | "circle"
   | "file";
 
 type Draw = (cx: CanvasRenderingContext2D) => void;
@@ -64,6 +65,7 @@ const glyphs: Record<GlyphName, Draw> = {
     line(c, [10, 15.5, 10, 15.6]);
     line(c, [3.5, 3.5, 16.5, 16.5]);
   },
+  circle: (c) => arc(c, 10, 10, 7.6),
   check: (c) => line(c, [4.5, 10.5, 8.5, 14, 15.5, 6]),
   file: (c) => {
     line(c, [5, 3, 12, 3, 15.5, 6.5, 15.5, 17, 5, 17, 5, 3]);

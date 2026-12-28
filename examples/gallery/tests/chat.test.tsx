@@ -191,10 +191,10 @@ test("a message written offline sends when the connection is back", async () => 
 
 test("the suggestions do not lose the network", async () => {
   const app = await start(desktop);
-  await app.press("label:What can I animate without JS?");
+  await ask(app, "When does a computed value run again?");
   expect(app.shows("Sends when you are back online")).toBe(false);
   await finish(app);
-  expect(app.shows("role:button[Animation without JS]")).toBe(true);
+  expect(app.shows("role:button[Computed values]")).toBe(true);
 });
 
 test("the arrows choose a command", async () => {
@@ -309,6 +309,167 @@ test("pressing the mascot sends nothing and keeps the draft", async () => {
   await app.press("label:Send");
   await finish(app);
   expect(app.shows("Hello")).toBe(true);
+});
+
+// --- The live cards ---------------------------------------------------------
+
+/** Whether a text on screen has `part` in it. */
+const says = (app: App, part: string) => app.texts().some((t) => t.includes(part));
+
+/** Drags the slider `label` to its start, then on until `text` shows. */
+const slide = async (app: App, label: string, text: string) => {
+  await app.drag(`label:${label}`, { x: -900, y: 0 });
+  for (let i = 0; i < 60 && !app.shows(text); i++) await app.drag(`label:${label}`, { x: 16, y: 0 });
+};
+
+/** Plays the command `name` and lets its reply end. */
+const play = async (app: App, name: string) => {
+  await ask(app, `/${name}`);
+  await finish(app);
+};
+
+test("every command answers, and names its conversation", async () => {
+  const app = await start(desktop);
+  await app.type("id:composer", "/");
+  const commands = app.texts().filter((t) => /^\/[a-z]+$/.test(t));
+  expect(commands.length).toBe(10);
+  await app.clear("id:composer");
+  for (const command of commands.filter((c) => c !== "/retry")) {
+    await app.press("label:New chat");
+    await ask(app, command);
+    // One of them waits for the network first.
+    await app.waitFor("label:Good reply", { timeout: 60_000 });
+    expect(app.shows("role:button[Retry]")).toBe(false);
+    expect(app.shows("label:Good reply")).toBe(true);
+    expect(app.shows(`role:button[${command}]`)).toBe(false);
+  }
+});
+
+test("the plot changes its week, and is as it was left when the conversation opens again", async () => {
+  const app = await start(desktop);
+  await play(app, "plot");
+  expect(app.shows("text:7 h 5 min")).toBe(true);
+  await app.press("text:Last week");
+  await app.press("text:Line");
+  expect(app.shows("text:5 h 25 min")).toBe(true);
+  await app.press("label:Liked rows jump around");
+  await app.press("role:button[A week of focus]");
+  expect(app.shows("text:5 h 25 min")).toBe(true);
+  expect(app.accessibility("role:tab[Last week]")?.selected).toBe(true);
+});
+
+test("the list keeps few of its rows, and a mark stays with its row", async () => {
+  const app = await start(desktop);
+  await play(app, "list");
+  const exist = () => Number(app.texts().at(app.texts().indexOf("exist right now") - 1));
+  expect(exist()).toBeGreaterThan(5);
+  expect(exist()).toBeLessThan(60);
+  await app.press("label:Row 2");
+  await app.press("label:Go to the last row");
+  expect(app.shows("label:Row 10,000")).toBe(true);
+  expect(app.shows("label:Row 2")).toBe(false);
+  expect(exist()).toBeLessThan(60);
+  await app.press("label:Go to the first row");
+  expect(app.accessibility("label:Row 2")?.checked).toBe("true");
+  expect(app.accessibility("label:Row 3")?.checked).toBe("false");
+  expect(app.shows("text:1 marked")).toBe(true);
+});
+
+test("the weather gives its advice for the hour picked", async () => {
+  const app = await start(desktop);
+  await play(app, "weather");
+  expect(app.shows("text:Take a jacket")).toBe(true);
+  expect(app.shows("text:16°")).toBe(true);
+  await app.press("text:°F");
+  expect(app.shows("text:61°")).toBe(true);
+  await slide(app, "Going out at", "13:00, 5% chance of rain");
+  expect(app.shows("13:00, 5% chance of rain")).toBe(true);
+  expect(app.shows("text:No jacket needed")).toBe(true);
+});
+
+test("the riddle's price can be tried until it fits", async () => {
+  const app = await start(desktop);
+  await play(app, "think");
+  expect(app.texts().some((t) => /^Thought for \d+ s$/.test(t))).toBe(true);
+  expect(app.shows("10¢ too much")).toBe(true);
+  await slide(app, "The ball's price", "2¢ too little");
+  expect(app.shows("2¢ too little")).toBe(true);
+  await slide(app, "The ball's price", "That is it");
+  expect(app.shows("That is it")).toBe(true);
+  expect(app.shows("text:$1.10")).toBe(true);
+});
+
+test("a search shows its pages one by one, and each opens", async () => {
+  const app = await start(desktop);
+  await ask(app, "/docs");
+  await app.waitFor("label:Source 1: Lists");
+  expect(app.shows("label:Source 4: Animation")).toBe(false);
+  await finish(app);
+  await app.press("label:Source 4: Animation");
+  expect(says(app, "Anything that can be an animated value should be one.")).toBe(true);
+  await app.press("role:button[Open the page]");
+  expect(app.openedUrls()).toEqual(["https://nsh.dev/docs/animation/#what-runs-where"]);
+  // The numbers in the text are the sources, not text in brackets.
+  expect(says(app, "[1]")).toBe(false);
+  expect(app.count("role:link")).toBe(4);
+});
+
+test("what the photo shows is told part by part", async () => {
+  const app = await start(desktop);
+  await app.press("label:What is in this photo?");
+  await finish(app);
+  expect(app.shows("launch-at-night.jpg")).toBe(true);
+  await app.press("role:button[Legs]");
+  expect(says(app, "Folded out, they hold the booster up.")).toBe(true);
+  await app.press("role:button[Floodlight]");
+  expect(says(app, "Folded out, they hold the booster up.")).toBe(false);
+  await app.press("role:button[Floodlight]");
+  expect(app.accessibility("role:button[Floodlight]")?.selected).toBe(false);
+});
+
+test("a file of the user's is not described", async () => {
+  const app = await start(desktop);
+  app.onPick(() => [{ name: "mine.png", type: "image/png", data: new Uint8Array([1, 2, 3]) }]);
+  await app.press("label:Add");
+  await app.press("label:Choose a photo");
+  await app.waitFor("mine.png");
+  await ask(app, "What is in this photo?");
+  await finish(app);
+  expect(says(app, "I cannot open what you attached")).toBe(true);
+  expect(app.shows("role:button[Legs]")).toBe(false);
+});
+
+test("the dots play, wait while the code is busy, and stop", async () => {
+  const app = await start(desktop);
+  await play(app, "motion");
+  expect(app.accessibility("role:button[Keep JS busy for 1 s]")?.disabled).toBe(true);
+  await app.press("label:Play the dots");
+  await app.clock!.runFor(400);
+  await app.press("role:button[Keep JS busy for 1 s]");
+  await app.clock!.runFor(400);
+  expect(app.shows("role:button[Keep JS busy for 1 s]")).toBe(true);
+  await app.press("label:Stop the dots");
+  expect(app.shows("label:Play the dots")).toBe(true);
+});
+
+test("the arrows reach a command that is out of sight", async () => {
+  const app = await start({ ...desktop, height: 620 } as never);
+  await app.type("id:composer", "/");
+  await app.keyboard.press("up");
+  await app.clock!.runFor(300);
+  expect(app.accessibility("role:option[When does a computed value run again?]")?.selected).toBe(true);
+  expect(app.layout("role:option[When does a computed value run again?]")?.clipped).toBe(false);
+});
+
+test("the sidebar's conversations hold live cards too", async () => {
+  const app = await start(desktop);
+  await app.press("role:button[An evening in Lisbon]");
+  expect(app.shows("Lisbon, an autumn day")).toBe(true);
+  await app.press("text:°F");
+  await app.press("role:button[Reading a photo]");
+  await app.press("role:button[Booster]");
+  await app.press("role:button[An evening in Lisbon]");
+  expect(app.shows("text:61°")).toBe(true);
 });
 
 /** Presses the mascot `times` times, `gap` ms from one to the next, and lets it come to rest. */

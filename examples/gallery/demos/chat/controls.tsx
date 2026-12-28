@@ -31,17 +31,21 @@ export function DrawnIcon(props: { icon: ChatIcon; size: number; tint: string })
   );
 }
 
-/** Shows its icon; another one grows into its place as the first goes. `lively` gives it a little bounce. */
-export function Swap(props: { icon: ChatIcon; size: number; tint: string; lively?: boolean }) {
+/** Shows its icon; another one grows into its place as the first goes. `lively` gives it a little bounce, also when it turns `on` with the same icon. */
+export function Swap(props: { icon: ChatIcon; size: number; tint: string; lively?: boolean; on?: boolean }) {
   const t = createAnimatedValue(1);
   const name = () => iconName(props.icon);
   let shown = name();
+  let was = !!props.on;
   effect(() => {
     const next = name();
-    if (next === shown) return;
+    const lit = !!props.lively && !!props.on && !was;
+    const other = next !== shown;
+    was = !!props.on;
     shown = next;
-    if (reduceMotion()) return;
-    t.set(0);
+    if ((!other && !lit) || reduceMotion()) return;
+    // The same icon stays in sight: it only starts smaller.
+    t.set(other ? 0 : 0.5);
     t.spring(1, props.lively ? { stiffness: 420, damping: 16 } : motion.control);
   });
   return (
@@ -89,7 +93,7 @@ export function IconButton(props: {
       focusVisibleStyle={focusRing()}
       style={{ ...look.style, width: SIDE, height: SIDE, borderRadius: SIDE / 2, transitionProperty: "background-color, transform", transitionDuration: 150, transitionTimingFunction: "ease-out" }}
     >
-      <Swap icon={props.icon} size={platform.desktop ? 15 : 18} tint={tint()} lively={props.lively} />
+      <Swap icon={props.icon} size={platform.desktop ? 15 : 18} tint={tint()} lively={props.lively} on={props.on} />
       <Tip label={props.label} />
     </View>
   );
@@ -102,11 +106,11 @@ export function Rise(props: { index?: number; from?: number; still?: boolean; st
 }
 
 /** A suggestion or a follow-up: a pill of words to press. */
-export function Suggestion(props: { label: string; onPress: () => void }) {
+export function Suggestion(props: { label: string; /** It is the one chosen, where they choose. */ on?: boolean; onPress: () => void }) {
   if (terminal) {
     return (
       <View onPress={props.onPress} role="button" accessibilityLabel={props.label} focusVisibleStyle={focusRing()} style={{ height: TERMINAL_ROW }}>
-        <Text style={{ color: colors.accent }}>› {props.label}</Text>
+        <Text style={{ color: colors.accent }}>{props.on ? "•" : "›"} {props.label}</Text>
       </View>
     );
   }
@@ -115,6 +119,7 @@ export function Suggestion(props: { label: string; onPress: () => void }) {
       onPress={props.onPress}
       role="button"
       accessibilityLabel={props.label}
+      accessibilityState={props.on === undefined ? undefined : { selected: props.on }}
       hitSlop={platform.desktop ? undefined : 3}
       hoverStyle={{ backgroundColor: alpha(colors.text, 0.05), borderColor: alpha(colors.text, 0.18) }}
       activeStyle={{ backgroundColor: alpha(colors.text, 0.09), ...give(0.97) }}
@@ -124,7 +129,8 @@ export function Suggestion(props: { label: string; onPress: () => void }) {
         paddingHorizontal: platform.desktop ? 13 : 15,
         borderRadius: 19,
         borderWidth: 1,
-        borderColor: colors.border,
+        borderColor: props.on ? alpha(colors.text, 0.3) : colors.border,
+        backgroundColor: props.on ? alpha(colors.text, 0.08) : undefined,
         justifyContent: "center",
         transitionProperty: "background-color, border-color, transform",
         transitionDuration: 150,

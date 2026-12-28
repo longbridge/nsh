@@ -7,6 +7,7 @@ import { IconButton, Rise, slide, Suggestion } from "./controls";
 import { Glyph } from "./glyphs";
 import { Mark, type Mood } from "./mark";
 import { Markdown } from "./markdown";
+import { SceneCard } from "./scenes";
 import { Timeline } from "./steps";
 import type { Assistant, Attachment, Conversation, Msg, Store, User } from "./store";
 
@@ -184,7 +185,7 @@ function AssistantRow(props: { store: Store; c: Conversation; m: Assistant; besi
   });
   // A part that joins the reply moves the mark under it, instead of it being somewhere else at once.
   let root: ViewRef | undefined;
-  const parts = () => `${!!thought()}${steps().length}${!!card()}${!!md()}${!!run()}`;
+  const parts = () => `${!!thought()}${steps().length}${!!card()}${!!m().card}${!!md()}${!!run()}`;
   let had = untracked(parts);
   effect(() => {
     const now = parts();
@@ -205,8 +206,9 @@ function AssistantRow(props: { store: Store; c: Conversation; m: Assistant; besi
         <Timeline steps={steps()} live={!!run()} />
       </If>
       <If when={card()}>{(a) => <ArtifactCard artifact={a()} message={m()} live={!!run()} beside={props.beside} onOpen={props.onOpen} />}</If>
+      <If when={m().card}>{(scene) => <SceneCard card={scene()} />}</If>
       <If when={md()}>
-        <Markdown md={md()} id={m().id} streaming={!!run()} caret={run() ? <Caret /> : undefined} />
+        <Markdown cites={m().card?.kind === "docs"} md={md()} id={m().id} streaming={!!run()} caret={run() ? <Caret /> : undefined} />
       </If>
       <If when={run() ? undefined : m().error}>{(e) => <Trouble text={e().text} detail={e().detail} onRetry={() => store.retry(m())} />}</If>
       <If when={!run() && m().status === "stopped"}>
@@ -231,7 +233,7 @@ function AssistantRow(props: { store: Store; c: Conversation; m: Assistant; besi
           </If>
         </View>
       </If>
-      <If when={latest() && !run() && m().status === "done" && store.followUps().length > 0 && m().steps.length + (m().version ?? 0) > 0}>
+      <If when={latest() && !run() && m().status === "done" && !!m().version && store.followUps().length > 0}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: terminal ? TERMINAL_COLUMN * 2 : 8 }}>
           <Each of={store.followUps()}>
             {(text, i) => (

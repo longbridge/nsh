@@ -20,7 +20,7 @@ const WITH_BOTH = 1040;
 const BAR = terminal ? 0 : 54;
 
 /** What the empty state offers; `/` lists the rest. */
-const IDEAS = ["timer", "list", "motion"].map((id) => scenario(id).prompt);
+const IDEAS = ["timer", "plot", "list", "photo"].map((id) => scenario(id).prompt);
 
 /**
  * An assistant that builds native interfaces in its replies. The replies are
@@ -225,6 +225,8 @@ export function Chat() {
           initialScrollAtEnd={start === null}
           maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40, animated: true }}
           keyboardDismissMode="interactive"
+          // A button in a reply works on the first press, with the keyboard up too.
+          keyboardShouldPersistTaps="handled"
           fadingEdgeLength={terminal ? 0 : { start: 12, end: 0 }}
           scrollbarInset={{ bottom: composer() }}
           scrollEventThrottle={100}
@@ -302,7 +304,7 @@ export function Chat() {
           style={{ position: "absolute", left: 0, right: 0, bottom: raised(), paddingHorizontal: gutter(), paddingBottom: bottom(), opacity: pane().height > 0 ? 1 : 0, pointerEvents: "box-none" }}
         >
           <View style={{ width: "100%", maxWidth: 680, alignSelf: "center" }}>
-            <Composer store={store} slim={slim()} below={empty() && roomy()} onCaret={(at) => empty() && mascot?.caret(at)} />
+            <Composer store={store} slim={slim()} below={empty() && roomy()} room={empty() && roomy() ? raised() : pane().height - composer() - (sidebar() ? 0 : BAR)} onCaret={(at) => empty() && mascot?.caret(at)} />
           </View>
         </View>
         <If when={!sidebar()}>{bar}</If>

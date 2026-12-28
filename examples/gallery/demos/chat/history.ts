@@ -2,7 +2,7 @@
 // on the project's site (`website/docs`): change them together.
 
 /** A conversation as question and answer in turn; `hours` ago it ended. */
-export type Preset = { title: string; hours: number; pinned?: boolean; turns: string[] };
+export type Preset = { title: string; hours: number; turns: string[] } | { title: string; hours: number; /** A scenario (`scripts.ts`) already played. */ scene: string };
 
 const basics: string[] = [
   "Do components run again when something changes?",
@@ -80,14 +80,8 @@ export const presets: Preset[] = [
       "Good. The same goes for anything that belongs to the item: open or closed, selected, a draft.",
     ],
   },
-  {
-    title: "Spring or transition?",
-    hours: 27,
-    turns: [
-      "When do I use a spring and when a transition?",
-      "A **transition** when a style goes from one value to another: a color, an opacity, a small move. You set the style and it eases there.\n\nAn **animated value** with a spring when something can be interrupted or is held: a sheet, a drag, a thumb. A spring picks up from where it is, with its speed.",
-    ],
-  },
+  { title: "Reading a photo", hours: 26, scene: "photo" },
+  { title: "An evening in Lisbon", hours: 28, scene: "weather" },
   {
     title: "One look, light and dark",
     hours: 31,

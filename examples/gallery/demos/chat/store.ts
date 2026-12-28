@@ -3,9 +3,11 @@
 // changes nothing in it: the reply goes on, and the sidebar says so.
 import { batch, cleanup, computed, platform, type Signal, signal, untracked } from "nsh";
 import { play as sound } from "../../../nsh-gallery-ui/sound";
+import { type Card, createCard } from "./cards";
 import { presets } from "./history";
 import { type Failure, localReply, type Provider } from "./local";
 import { type Beat, FEATURES, followUps, type Scenario, scenario, type StepId, type StepState, titleOf, understand } from "./scripts";
+import { DOCS } from "./sources";
 import { createTimer, type Timer } from "./timer";
 import { applied, changes, type Feature, timerCode } from "./timerCode";
 
@@ -27,6 +29,8 @@ export type Assistant = {
   model: Model;
   thought?: { text: string; seconds: number; open: boolean };
   steps: Step[];
+  /** The live card it put in the reply. */
+  card?: Card;
   /** The version of the timer it built. */
   version?: number;
   md: string;
@@ -124,7 +128,17 @@ export function createStore() {
     artifact: signal<Artifact | null>(null),
   });
 
+  /** What a scenario of an old conversation said and showed, all of it there already. */
+  const scene = (s: Scenario): Msg[] => {
+    const show = s.beats.find((b): b is { show: Card["kind"] } => "show" in b);
+    const md = s.beats.flatMap((b) => ("say" in b ? [b.say] : [])).join("");
+    return [
+      { kind: "user", id: nextId(), text: s.prompt, attachment: s.attachment },
+      { kind: "assistant", id: nextId(), scenario: s, model: "NSH", steps: [], card: show && createCard(show.show, false), md, status: "done" },
+    ];
+  };
   const past = (p: (typeof presets)[number]) =>
+    "scene" in p ? make(p.title, Date.now() - p.hours * HOUR, scene(scenario(p.scene))) :
     make(
       p.title,
       Date.now() - p.hours * HOUR,
@@ -344,6 +358,30 @@ export function createStore() {
       await wait(420);
     };
 
+    /** Finds the pages one after another, then reads them. */
+    const look = async (what: string) => {
+      const card = createCard("docs", true) as Extract<Card, { kind: "docs" }>;
+      run.steps.set([
+        { id: "search", state: "running", title: "Search the documentation", note: `“${what}”` },
+        { id: "read", state: "waiting", title: "Read the pages", note: "" },
+      ]);
+      run.doing.set("Searching the documentation");
+      await wait(700);
+      setMessage(c, run.id, (m) => ({ ...m, card }));
+      for (let i = 1; i <= DOCS.length; i++) {
+        await wait(320);
+        batch(() => card.found.set(i));
+      }
+      batch(() => {
+        step("search", { state: "done", note: `${DOCS.length} pages` });
+        step("read", { state: "running" });
+        run.doing.set("Reading the pages");
+      });
+      await wait(1100);
+      step("read", { state: "done" });
+      await wait(260);
+    };
+
     try {
       // The first reply waits for the mascot to reach it.
       await wait(untracked(flying) ? 640 : o.beats ? 500 : 420);
@@ -356,7 +394,12 @@ export function createStore() {
           run.thoughtFor.set(Math.max(1, Math.round((performance.now() - from) / 1000)));
           await wait(260);
         } else if ("build" in beat) await build(beat.build);
-        else if ("say" in beat) {
+        else if ("search" in beat) await look(beat.search);
+        else if ("show" in beat) {
+          run.doing.set("Making something to use");
+          setMessage(c, run.id, (m) => ({ ...m, card: createCard(beat.show, true) }));
+          await wait(700);
+        } else if ("say" in beat) {
           run.doing.set("Writing");
           const before = run.md();
           await type(beat.say.length, PROSE, (n) => run.md.set(before + beat.say.slice(0, n)));
@@ -384,9 +427,9 @@ export function createStore() {
       return;
     }
     const artifact = untracked(c.artifact);
-    const s = played ?? understand(text, artifact ? untracked(artifact.versions).at(-1)?.features ?? [] : null);
+    const s = played ?? understand(text, artifact ? untracked(artifact.versions).at(-1)?.features ?? [] : null, !!attachment);
     const wait = untracked(model) === "NSH" ? s.beats.find((b): b is { offline: number } => "offline" in b) : undefined;
-    const user: User = { kind: "user", id: nextId(), text, attachment, waiting: !!wait };
+    const user: User = { kind: "user", id: nextId(), text, attachment: attachment ?? (untracked(model) === "NSH" ? s.attachment : undefined), waiting: !!wait };
     arriving.add(user.id);
     sound("tap");
     const first = untracked(c.messages).length === 0;
@@ -444,7 +487,7 @@ export function createStore() {
   const regenerate = (m: Assistant) => {
     const c = untracked(current);
     if (untracked(c.run)) return;
-    void reply(c, { ...m.scenario }, { at: m.id, beats: m.scenario.beats.filter((b) => !("drop" in b || "offline" in b || "build" in b)) });
+    void reply(c, { ...m.scenario }, { at: m.id, beats: m.scenario.beats.filter((b) => !("drop" in b || "offline" in b || "build" in b || "search" in b || "show" in b)) });
   };
 
   /** Makes an earlier version the newest one. */
