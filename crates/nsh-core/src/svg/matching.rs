@@ -23,7 +23,7 @@ use std::{
 use resvg::usvg::roxmltree::{Document, Node, NodeId};
 
 use super::{
-    Error, href,
+    Error, SVG_NS, href,
     layers::MAX_VISITS,
     limits::{self, Css, CssRead, Name, Set, each_element, levels, style_properties, style_text},
 };
@@ -500,23 +500,29 @@ fn is_small<'a>(
     let has_styles = !sheets.styles.is_empty();
     // Icons have little text, and often copy a few elements.
     let is_icon = doc.input_text().len() <= LITTLE && !has_entities;
-    let (mut counted, found) = (None, Cell::new(None));
+    let found = Cell::new(None);
     // Whether a value may be taken from the elements around.
     let has_inherit = || {
         let has = found.get().unwrap_or_else(|| has_inherit(doc, sheets));
         found.set(Some(has));
         has
     };
-    if is_icon && !sheets.uses.is_empty() && (has_styles || has_inherit()) {
-        let mut copies = Copies::new(sheets, &mut named);
-        counted = Some((copies.all(&sheets.uses), copies.nested));
-    }
     if !has_styles && !has_inherit() {
         return Ok(true);
     }
-    let copied = match counted {
-        Some((all, nested)) => all.map(|all| (all, nested)),
-        None => sheets.uses.is_empty().then_some((0, 0)),
+    let mut counted = None;
+    let mut count = || {
+        *counted.get_or_insert_with(|| {
+            let mut copies = Copies::new(sheets, &mut named);
+            (copies.all(&sheets.uses), copies.nested)
+        })
+    };
+    let told = |(all, nested): (Option<u64>, u32)| all.map(|all| (all, nested));
+    // The most copies, which often tells without a look for what they are of.
+    let most = is_icon.then(|| sheets.most_copies()).flatten();
+    let mut copied = match most {
+        None if is_icon => told(count()),
+        most => most,
     };
     // Whether any rules of so little take no more, without a look at what each
     // element has.
@@ -526,8 +532,8 @@ fn is_small<'a>(
         rules.are_tiny_in(doc, sheets, &Glance::most(doc, sheets), has_inherit)
             || rules.are_tiny_in(doc, sheets, glance(), has_inherit)
     };
-    let is_tiny_icon = |rules: &mut Rules<'_>| {
-        copied.filter(|_| is_icon).is_some_and(|copied| {
+    let is_tiny_icon = |rules: &mut Rules<'_>, copied: Option<(u64, u32)>| {
+        copied.is_some_and(|copied| {
             (rules.copies, rules.nested) = copied;
             are_tiny(rules)
         })
@@ -535,7 +541,16 @@ fn is_small<'a>(
     // Most have so little that it takes no look at what the rules say.
     if is_icon && has_styles {
         let mut any = Rules::of_any(sheets);
-        if is_tiny_icon(&mut any) || any.limit_parts(sheets) && is_tiny_icon(&mut any) {
+        if is_tiny_icon(&mut any, copied) {
+            return Ok(true);
+        }
+        if !sheets.uses.is_empty() && most.is_some() {
+            copied = told(count());
+            if is_tiny_icon(&mut any, copied) {
+                return Ok(true);
+            }
+        }
+        if any.limit_parts(sheets) && is_tiny_icon(&mut any, copied) {
             return Ok(true);
         }
     }
@@ -557,10 +572,7 @@ fn is_small<'a>(
     // `do_look` is for what each element has, which takes longer than a glance.
     let mut fit = |rules: &mut Rules<'_>, do_look: bool| {
         if !sheets.uses.is_empty() {
-            let (all, nested) = *counted.get_or_insert_with(|| {
-                let mut copies = Copies::new(sheets, &mut named);
-                (copies.all(&sheets.uses), copies.nested)
-            });
+            let (all, nested) = count();
             match all {
                 Some(all) => (rules.copies, rules.nested) = (all, nested),
                 None if has_inherit() => return Some(false),
@@ -592,7 +604,7 @@ fn is_small<'a>(
         let bytes = texts.iter().map(|text| text.len() as u64).sum::<u64>();
         let is_few = is_plain && bytes > 0 && sheets.elements <= FEW.max(bytes / ELEMENT);
         let is_close = is_simple && !(is_plain && quick.is_flat());
-        if is_tiny_icon(&mut quick) {
+        if is_tiny_icon(&mut quick, copied) {
             return Ok(true);
         }
         // Where it is not small, sorting the rules of so many stylesheets may
@@ -620,7 +632,7 @@ fn is_small<'a>(
         return Err(Error::TooManyNodes);
     }
     let mut rules = Rules::of(css, &sets);
-    if is_plain && rules.are_tiny(doc, sheets) || is_tiny_icon(&mut rules) {
+    if is_plain && rules.are_tiny(doc, sheets) || is_tiny_icon(&mut rules, copied) {
         return Ok(true);
     }
     rules.is_plain = is_plain;
@@ -1570,6 +1582,30 @@ impl<'a, 'input> Sheets<'a, 'input> {
             "style" => self.styles.push(node),
             _ => {}
         }
+    }
+
+    /// The most elements that a few uses add, and how often one may be in a copy
+    /// for another; none where one may be, as what they add is not told then.
+    // In `check` it would cost every icon some 700 instructions, also without a use.
+    #[inline(never)]
+    fn most_copies(&self) -> Option<(u64, u32)> {
+        /// So many are quicker to go through than the ids of an icon.
+        const FEW: usize = 8;
+
+        // What is copied has an id, so a copy holds no use that is in nothing
+        // with one. The root holds the use itself, which usvg skips then, but
+        // it finds only one with the namespace there.
+        let may_nest = |node: &Node<'_, '_>| {
+            node.ancestors().any(|around| {
+                around.has_attribute("id")
+                    && !(around.parent_element().is_none() && node.has_tag_name((SVG_NS, "use")))
+            })
+        };
+        if self.uses.len() > FEW || self.uses.iter().any(may_nest) {
+            return None;
+        }
+        let uses = self.uses.len() as u64;
+        Some((uses.saturating_mul(self.elements), uses.min(1) as u32))
     }
 
     /// Those usvg reads.
