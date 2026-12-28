@@ -1778,7 +1778,10 @@ impl<M: TextEngine> Core<M> {
                 return;
             }
             self.overlay_state.resting.swap_remove(i);
-            if kind == EventKind::MouseLeave {
+            // A drag does not point at what it crosses. The platforms tell no
+            // press on a cut text, so its wait ends here.
+            let held = mouse.is_some_and(|m| m.pressed_button.is_some());
+            if kind == EventKind::MouseLeave || held {
                 return;
             }
             // Its first move is what brings the pointer over the node.
