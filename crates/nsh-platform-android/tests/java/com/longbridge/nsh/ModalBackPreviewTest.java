@@ -57,23 +57,63 @@ public final class ModalBackPreviewTest {
         check("reset is at rest", preview.atRest());
         check("reset does not travel", preview.translationY(density, false) == 0);
 
-        // Panel selection: the full-bounds backdrop behind stays fixed.
-        check("no children, no panels", ModalBackPreview.panels(new boolean[] {}).length == 0);
+        // Panel selection: the full-bounds backdrop behind stays fixed;
+        // side and top panels get no downward preview, while bottom sheets
+        // and centered cards follow.
+        int rootW = 400;
+        int rootH = 800;
+        check("no children, no panels",
+                ModalBackPreview.panels(new int[] {}, new int[] {}, new int[] {}, new int[] {},
+                        rootW, rootH).length == 0);
         check("a lone full-bounds child is ambiguous",
-                eq(ModalBackPreview.panels(new boolean[] {true}), new boolean[] {false}));
+                eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}}), new boolean[] {false}));
         check("a lone content child follows",
-                eq(ModalBackPreview.panels(new boolean[] {false}), new boolean[] {true}));
-        check("backdrop then panel",
-                eq(ModalBackPreview.panels(new boolean[] {true, false}), new boolean[] {false, true}));
+                eq(panels(rootW, rootH, new int[][] {{40, 200, 360, 600}}), new boolean[] {true}));
+        check("backdrop then bottom sheet",
+                eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}, {0, 480, rootW, rootH}}),
+                        new boolean[] {false, true}));
+        check("backdrop then centered card",
+                eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}, {40, 200, 360, 600}}),
+                        new boolean[] {false, true}));
+        check("backdrop then full-height centered card or max-width sheet",
+                eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}, {40, 0, 360, rootH}}),
+                        new boolean[] {false, true}));
         check("backdrop then a full-bounds panel wrapper",
-                eq(ModalBackPreview.panels(new boolean[] {true, true}), new boolean[] {false, true}));
+                eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}, {0, 0, rootW, rootH}}),
+                        new boolean[] {false, true}));
+        check("backdrop then left panel",
+                eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}, {0, 0, 300, rootH}}),
+                        new boolean[] {false, false}));
+        check("backdrop then right panel",
+                eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}, {100, 0, rootW, rootH}}),
+                        new boolean[] {false, false}));
+        check("backdrop then top panel",
+                eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}, {0, 0, rootW, 240}}),
+                        new boolean[] {false, false}));
         check("no backdrop: all content follows",
-                eq(ModalBackPreview.panels(new boolean[] {false, false}), new boolean[] {true, true}));
+                eq(panels(rootW, rootH, new int[][] {{40, 120, 360, 320}, {0, 480, rootW, rootH}}),
+                        new boolean[] {true, true}));
         check("backdrop then two panels",
-                eq(ModalBackPreview.panels(new boolean[] {true, false, false}),
+                eq(panels(rootW, rootH, new int[][] {
+                        {0, 0, rootW, rootH}, {40, 120, 360, 320}, {0, 480, rootW, rootH}}),
                         new boolean[] {false, true, true}));
 
         System.out.println("ModalBackPreviewTest: ok");
+    }
+
+    private static boolean[] panels(int rootW, int rootH, int[][] rects) {
+        int n = rects.length;
+        int[] left = new int[n];
+        int[] top = new int[n];
+        int[] right = new int[n];
+        int[] bottom = new int[n];
+        for (int i = 0; i < n; i++) {
+            left[i] = rects[i][0];
+            top[i] = rects[i][1];
+            right[i] = rects[i][2];
+            bottom[i] = rects[i][3];
+        }
+        return ModalBackPreview.panels(left, top, right, bottom, rootW, rootH);
     }
 
     private static void check(String what, boolean ok) {

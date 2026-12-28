@@ -73,20 +73,32 @@ final class ModalBackPreview {
 
     /**
      * Which of the modal root's children the preview transforms, given each
-     * child's bounds against the root's (`fullBounds[i]` when child <i>i</i>
-     * covers the whole root). The presented layers put the full-bounds
-     * backdrop first, behind the panel (`vec![backdrop, panel]` in Sheet
-     * and Dialog alike), so it stays fixed and everything after it follows;
-     * with no such first child the content itself follows; a lone
-     * full-bounds child is ambiguous — a backdrop with nothing over it, or
-     * full-screen content -- so nothing follows rather than moving a scrim
-     * by itself.
+     * child's bounds against the root's (`rootW` by `rootH`). The presented
+     * layers put the full-bounds backdrop first, behind the panel
+     * (`vec![backdrop, panel]` in Sheet and Dialog alike), so it stays fixed
+     * and everything after it follows; with no such first child the content
+     * itself follows; a lone full-bounds child is ambiguous — a backdrop with
+     * nothing over it, or full-screen content -- so nothing follows rather
+     * than moving a scrim by itself.
+     *
+     * <p>Panels anchored to a side (starting at the top edge and touching
+     * exactly one horizontal side) or to the top edge (starting at the top
+     * edge, full width, and ending above the bottom) get no downward preview,
+     * so drawers, side sheets, and top sheets are neither pulled down nor
+     * overwritten at rest.
      */
-    static boolean[] panels(boolean[] fullBounds) {
-        boolean[] panels = new boolean[fullBounds.length];
-        if (fullBounds.length == 1 && fullBounds[0]) return panels;
-        int first = fullBounds.length > 0 && fullBounds[0] ? 1 : 0;
-        for (int i = first; i < panels.length; i++) panels[i] = true;
+    static boolean[] panels(int[] left, int[] top, int[] right, int[] bottom, int rootW, int rootH) {
+        int n = left.length;
+        boolean[] panels = new boolean[n];
+        if (n == 0 || rootW <= 0 || rootH <= 0) return panels;
+        boolean firstFull = left[0] <= 0 && top[0] <= 0 && right[0] >= rootW && bottom[0] >= rootH;
+        if (n == 1 && firstFull) return panels;
+        int first = firstFull ? 1 : 0;
+        for (int i = first; i < n; i++) {
+            boolean sidePanel = top[i] <= 0 && (left[i] <= 0) != (right[i] >= rootW);
+            boolean topPanel = top[i] <= 0 && bottom[i] < rootH && left[i] <= 0 && right[i] >= rootW;
+            panels[i] = !sidePanel && !topPanel;
+        }
         return panels;
     }
 }

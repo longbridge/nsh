@@ -502,20 +502,28 @@ final class ModalHost {
 
     /**
      * The modal root's panel views: the presented layers after the
-     * full-bounds backdrop behind them (see {@link ModalBackPreview#panels}).
-     * Empty before layout, and when the only child is ambiguous.
+     * full-bounds backdrop behind them, omitting side and top panels
+     * (see {@link ModalBackPreview#panels}). Empty before layout, and when
+     * the only child is ambiguous.
      */
     private java.util.List<View> backPanels() {
         java.util.List<View> panels = new java.util.ArrayList<>();
-        if (root.getWidth() <= 0) return panels;
-        boolean[] fullBounds = new boolean[root.getChildCount()];
-        for (int i = 0; i < fullBounds.length; i++) {
+        int rootW = root.getWidth();
+        int rootH = root.getHeight();
+        if (rootW <= 0 || rootH <= 0) return panels;
+        int count = root.getChildCount();
+        int[] left = new int[count];
+        int[] top = new int[count];
+        int[] right = new int[count];
+        int[] bottom = new int[count];
+        for (int i = 0; i < count; i++) {
             View child = root.getChildAt(i);
-            fullBounds[i] = child.getLeft() <= 0 && child.getTop() <= 0
-                    && child.getRight() >= root.getWidth()
-                    && child.getBottom() >= root.getHeight();
+            left[i] = child.getLeft();
+            top[i] = child.getTop();
+            right[i] = child.getRight();
+            bottom[i] = child.getBottom();
         }
-        boolean[] panelFlags = ModalBackPreview.panels(fullBounds);
+        boolean[] panelFlags = ModalBackPreview.panels(left, top, right, bottom, rootW, rootH);
         for (int i = 0; i < panelFlags.length; i++) {
             if (panelFlags[i]) panels.add(root.getChildAt(i));
         }
