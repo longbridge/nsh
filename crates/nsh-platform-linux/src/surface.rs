@@ -338,6 +338,8 @@ pub(crate) struct Surface {
     /// they are done, each with its deadline ([`Next::At`]; a new one's is
     /// when it was added).
     frame_callbacks: RefCell<Vec<(FrameCallback, Option<f64>)>>,
+    /// The views whose removal animates.
+    pub(crate) removals: crate::transition::Removals,
     /// The time of the last frame run (seconds, the frame clock's): the
     /// clock's, or one a deadline ran without it. Frames never go back
     /// before it.
@@ -484,6 +486,7 @@ impl Surface {
             resize_costs: RefCell::default(),
             resize_clocks: RefCell::default(),
             frame_callbacks: RefCell::default(),
+            removals: Default::default(),
             last_frame: Cell::new(0.0),
             drawn: Cell::new(false),
             frames: Cell::new(0),

@@ -421,6 +421,8 @@ pub(crate) struct Surface {
     /// transitions), called on every frame until they are done, each with
     /// its deadline ([`Next::At`]; a new one's is when it was added).
     frame_callbacks: RefCell<Vec<(FrameCallback, Option<f64>)>>,
+    /// The views whose removal animates.
+    pub(crate) removals: crate::transition::Removals,
     /// How many of the frame callbacks are background work, not motion
     /// ([`Surface::add_background_callback`]): what [`Surface::moving`]
     /// does not count.
@@ -641,6 +643,7 @@ impl Surface {
             js_frame: Cell::new(false),
             queued: RefCell::default(),
             frame_callbacks: RefCell::default(),
+            removals: Default::default(),
             background_frames: Cell::new(0),
             release_frames: Cell::new(0),
             size_waits: RefCell::default(),
@@ -2674,6 +2677,7 @@ mod tests {
                 assert!(opacity(&panel) < faded, "{order:?}: the fade stopped");
                 (6..=40).for_each(frame);
                 assert!(!panel.has_parent(), "{order:?}: the panel never left");
+                assert!(!surface.removals.running(), "{order:?}");
                 assert!(surface.frame_callbacks.borrow().is_empty(), "{order:?}");
                 // The next batch takes it off its parent's list of leaves.
                 surface.apply(&deletes(&[]));

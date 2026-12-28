@@ -371,6 +371,16 @@ pub(crate) fn bump_a11y_epoch() {
 #[derive(Clone)]
 pub(crate) struct NshView(Rc<Node>);
 
+/// An [`NshView`] that does not keep the node alive.
+pub(crate) struct WeakView(Weak<Node>);
+
+impl WeakView {
+    /// The view, while its node lives.
+    pub(crate) fn upgrade(&self) -> Option<NshView> {
+        self.0.upgrade().map(NshView)
+    }
+}
+
 impl PartialEq for NshView {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
@@ -389,6 +399,11 @@ impl std::fmt::Debug for NshView {
 }
 
 impl NshView {
+    /// A handle that does not keep the node alive.
+    pub(crate) fn downgrade(&self) -> WeakView {
+        WeakView(Rc::downgrade(&self.0))
+    }
+
     /// Stable pointer identity of this view's node for O(1) deduplication
     /// without borrowing [`ViewState`].
     pub(crate) fn ptr_id(&self) -> usize {

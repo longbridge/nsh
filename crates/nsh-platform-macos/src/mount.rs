@@ -816,17 +816,13 @@ impl Mounter {
                         && view
                             .parent_view()
                             .is_some_and(|p| self.deleting.contains(&p.id()))
-                        || crate::transition::leaves_with_ancestor(&view);
+                        || crate::transition::leaves_with_ancestor(surface, &view);
                     // Inside, it leaves with its root.
                     if !inside && let Some(focused) = crate::input::removed(surface, &view) {
                         self.unfocused.borrow_mut().push((focused, false));
                     }
                     if inside {
-                        // Its running layout animation ends with it, but for
-                        // its own removal's: it would show whole again.
-                        if !crate::transition::dying(&view) {
-                            crate::transition::deleted(&view);
-                        }
+                        crate::transition::deleted_inside(&view);
                     } else if !crate::transition::removing(
                         surface,
                         &view,

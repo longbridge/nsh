@@ -29,9 +29,9 @@
 //! [`ViewState::live`]: crate::view::ViewState::live
 //! [`ViewState::anim`]: crate::view::ViewState::anim
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
-use gtk4::{graphene, gsk, prelude::*};
+use gtk4::{glib, graphene, gsk, prelude::*};
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
     AttributedText, Bounds, LayoutAnimation, Points, SharedResize, Size, ViewKind, ViewStyle,
@@ -143,15 +143,19 @@ pub(crate) fn removing(
     view: &NshView,
     animation: Option<&LayoutAnimation>,
 ) -> bool {
+    let delete = animation.and_then(|a| a.delete);
+    if delete.is_none() && !(surface.removals.any() && surface.removals.running()) {
+        return false;
+    }
     if view.parent().is_none() {
         return false;
     }
-    if view.state().live.as_ref().is_some_and(|l| l.dying()) {
+    if dying(view) {
         // Deleted while its removal animates, by the same batch or a later
         // one, which configures no animation: the removal runs to its end.
         return true;
     }
-    let Some(t) = animation.and_then(|a| a.delete) else {
+    let Some(t) = delete else {
         return false;
     };
     if reduce_motion(surface) || navigated(view) {
@@ -159,6 +163,7 @@ pub(crate) fn removing(
     }
     view.set_can_target(false);
     animate(surface, view, |live| live.disappear(t));
+    surface.removals.started(view);
     true
 }
 
@@ -255,13 +260,62 @@ pub(crate) fn text_changed(
 /// Whether `view` animates out after its removal, or an ancestor does and
 /// takes it along.
 pub(crate) fn animating_out(view: &NshView) -> bool {
-    view.state().live.as_ref().is_some_and(|l| l.dying()) || ancestor_dying(view)
+    dying(view) || ancestor_dying(view)
 }
 
 /// Whether deleted `view` goes on showing in a view around it that animates
-/// out, and leaves with it. A modal or a header item shows elsewhere.
-pub(crate) fn leaves_with_ancestor(view: &NshView) -> bool {
-    !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem) && ancestor_dying(view)
+/// out, and leaves with it. A modal or a header item shows elsewhere; one
+/// whose own removal animates ends by itself ([`removing`]).
+pub(crate) fn leaves_with_ancestor(surface: &Surface, view: &NshView) -> bool {
+    surface.removals.any()
+        && !dying(view)
+        && !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem)
+        && surface.removals.running()
+        && ancestor_dying(view)
+}
+
+/// Whether `view`'s own removal animates.
+fn dying(view: &NshView) -> bool {
+    view.state().live.as_ref().is_some_and(|l| l.dying())
+}
+
+/// The views whose removal animates, so that a deletion looks at the views
+/// around it only while there is one. Whether one still animates is read from
+/// the view: ended, put back or deleted, it no longer counts.
+#[derive(Default)]
+pub(crate) struct Removals(RefCell<Vec<glib::WeakRef<NshView>>>);
+
+impl Removals {
+    fn started(&self, view: &NshView) {
+        let mut views = self.0.borrow_mut();
+        if views.len() == views.capacity() {
+            views.retain(Self::animates);
+        }
+        views.push(view.downgrade());
+    }
+
+    /// Whether the removal of a view may animate: what [`Self::running`]
+    /// costs is spent only then.
+    #[inline]
+    pub(crate) fn any(&self) -> bool {
+        !self.0.borrow().is_empty()
+    }
+
+    /// Whether the removal of a view animates.
+    pub(crate) fn running(&self) -> bool {
+        let mut views = self.0.borrow_mut();
+        while let Some(last) = views.last() {
+            if Self::animates(last) {
+                return true;
+            }
+            views.pop();
+        }
+        false
+    }
+
+    fn animates(weak: &glib::WeakRef<NshView>) -> bool {
+        weak.upgrade().is_some_and(|v| dying(&v))
+    }
 }
 
 /// True if an ancestor of `view` is animating out (and takes `view` with
@@ -480,6 +534,7 @@ mod tests {
                 assert!(opacity(&panel) < faded, "{order:?}: the fade stopped");
                 step(&surface, &panel, 200.0);
                 assert!(!has_parent(&panel), "{order:?}: the panel never left");
+                assert!(!surface.removals.running(), "{order:?}");
             }
         });
     }

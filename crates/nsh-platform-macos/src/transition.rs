@@ -26,7 +26,7 @@
 //! [`ViewState::live`]: crate::view::ViewState::live
 //! [`ViewState::anim`]: crate::view::ViewState::anim
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
@@ -35,6 +35,8 @@ use nsh_core::{
     canvas::Damage,
     transition::{self, CarriedFrame, Extra},
 };
+use objc2::rc::Weak;
+use objc2_app_kit::NSView;
 
 use crate::{
     surface::{Next, Surface},
@@ -154,6 +156,10 @@ pub(crate) fn removing(
     view: &NshView,
     animation: Option<&LayoutAnimation>,
 ) -> bool {
+    let delete = animation.and_then(|a| a.delete);
+    if delete.is_none() && !(surface.removals.any() && surface.removals.running()) {
+        return false;
+    }
     if !view.has_parent() {
         return false;
     }
@@ -162,18 +168,19 @@ pub(crate) fn removing(
         // one, which configures no animation: the removal runs to its end.
         return true;
     }
-    let Some(t) = animation.and_then(|a| a.delete) else {
+    let Some(t) = delete else {
         return false;
     };
     if reduce_motion(surface) || navigated(view) {
         return false;
     }
     animate(surface, view, |live| live.disappear(t));
+    surface.removals.started(view);
     true
 }
 
 /// Whether `view`'s own removal animates.
-pub(crate) fn dying(view: &NshView) -> bool {
+fn dying(view: &NshView) -> bool {
     view.state().live.as_ref().is_some_and(|l| l.dying())
 }
 
@@ -188,6 +195,16 @@ pub(crate) fn animating_out(view: &NshView) -> bool {
 /// keep the deleted view and the display frames going.
 pub(crate) fn deleted(view: &NshView) {
     view.state_mut().live = None;
+}
+
+/// `view` is deleted with a view around it, and leaves with that one: its
+/// animations end with it, but for its own removal's, or it would show whole
+/// again.
+pub(crate) fn deleted_inside(view: &NshView) {
+    let mut s = view.state_mut();
+    if !s.live.as_ref().is_some_and(|l| l.dying()) {
+        s.live = None;
+    }
 }
 
 /// The frame a running layout animation of `view` is heading to, if any.
@@ -312,9 +329,55 @@ pub(crate) fn text_changed(
 }
 
 /// Whether deleted `view` goes on showing in a view around it that animates
-/// out, and leaves with it. A modal or a header item shows elsewhere.
-pub(crate) fn leaves_with_ancestor(view: &NshView) -> bool {
-    !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem) && ancestor_dying(view)
+/// out, and leaves with it. A modal or a header item shows elsewhere; one
+/// whose own removal animates ends by itself ([`removing`]).
+pub(crate) fn leaves_with_ancestor(surface: &Surface, view: &NshView) -> bool {
+    surface.removals.any()
+        && !dying(view)
+        && !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem)
+        && surface.removals.running()
+        && ancestor_dying(view)
+}
+
+/// The views whose removal animates, so that a deletion looks at the views
+/// around it only while there is one. Whether one still animates is read from
+/// the view: ended, put back or deleted, it no longer counts.
+#[derive(Default)]
+pub(crate) struct Removals(RefCell<Vec<Weak<NSView>>>);
+
+impl Removals {
+    fn started(&self, view: &NshView) {
+        let mut views = self.0.borrow_mut();
+        if views.len() == views.capacity() {
+            views.retain(Self::animates);
+        }
+        views.push(Weak::new(view.ns()));
+    }
+
+    /// Whether the removal of a view may animate: what [`Self::running`]
+    /// costs is spent only then.
+    #[inline]
+    pub(crate) fn any(&self) -> bool {
+        !self.0.borrow().is_empty()
+    }
+
+    /// Whether the removal of a view animates.
+    pub(crate) fn running(&self) -> bool {
+        let mut views = self.0.borrow_mut();
+        while let Some(last) = views.last() {
+            if Self::animates(last) {
+                return true;
+            }
+            views.pop();
+        }
+        false
+    }
+
+    fn animates(weak: &Weak<NSView>) -> bool {
+        weak.load()
+            .and_then(|v| NshView::from_ns(&v))
+            .is_some_and(|v| dying(&v))
+    }
 }
 
 /// True if an ancestor of `view` is animating out (and takes `view` with

@@ -392,12 +392,14 @@ impl Mounter {
                     crate::navigation::deleted(surface, &view);
                     // A removal animation detaches the view when it ends.
                     // One in a view that animates out leaves with it.
-                    if !crate::transition::leaves_with_ancestor(&view)
-                        && !crate::transition::removing(
-                            surface,
-                            &view,
-                            self.layout_animation.as_ref(),
-                        )
+                    let animates = self.layout_animation.is_some() || surface.removals.any();
+                    if !(animates
+                        && (crate::transition::leaves_with_ancestor(surface, &view)
+                            || crate::transition::removing(
+                                surface,
+                                &view,
+                                self.layout_animation.as_ref(),
+                            )))
                     {
                         crate::transition::deleted(&view);
                         self.detach_batched(surface, &view);
