@@ -482,6 +482,37 @@ export async function createHost(player) {
 - **重定向**由浏览器跟随。不应跟随重定向的请求遇到重定向时会失败：`redirect: "manual"` 和 `"error"`，以及能力声明限制了 `network` 的应用发出的请求（NSH 要逐跳检查，而浏览器在跟随之前不会透露重定向的目标）。
 - 作为 `ReadableStream` 的**请求体**会先收齐再一次发出；响应体则随到随读，以流的形式交给应用。
 
+## Web Worker
+
+TSX 代码可以启动浏览器自带的 `Worker`，例如用来运行以 OPFS 存储的 SQLite。`nsh` 不构建 worker：用
+`new URL("./worker.ts", import.meta.url)` 指向的 worker 不会出现在发布的站点里，构建时会给出警告。先用任意打包工具把
+worker 打包成一个 JavaScript 文件：
+
+```sh
+bun build worker.ts --target browser --outfile gen/worker.js
+```
+
+再用 [`?url`](./images-and-assets.md#其他资源) 导入这个文件，它就会随应用发布。浏览器不能从 `asset:/` URL 启动 worker，所以要先读出文件内容，再用 `blob:` URL 启动：
+
+```tsx
+import workerUrl from "./gen/worker.js?url";
+
+declare const Worker: any; // 浏览器的全局对象，NSH 的类型声明里没有
+
+async function startWorker() {
+  const code = await (await fetch(workerUrl)).text();
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  return new Worker(url, { type: "module" });
+}
+```
+
+- 只有浏览器有 `Worker`。应用还要在其他平台运行时，先判断 `platform.os === "web"`。
+- 页面使用[严格的内容安全策略](#在严格的内容安全策略下运行)时，需要加上 `worker-src 'self' blob:`。
+- worker 读不了应用的 `asset:/` URL；从 `blob:` URL 启动的 worker 里，相对 URL 也不可用。它需要应用里的文件（例如 `.wasm`）时，先在应用里 `fetch`，再把内容用 `postMessage` 传给它。
+- worker 的源码放在应用目录里时，`nsh check` 也会检查它。它用到的全局对象同样需要声明（`declare const self: any;`）。
+
+如果 worker 文件由你自己的服务器提供，直接写它在服务器上的路径：`new Worker("/worker.js")`。
+
 ## 拆分 bundle
 
 Web 应用不必在第一个界面出现之前下载全部代码。Rust 应用按组件拆分（[Rust 应用](#rust-应用)）。`nsh package --target web` 以拆分方式发布 TSX 应用：每个 chunk 写成 `<name>.<digest>.js`，由页面把 chunk 映射到这些文件。要自己拆分 bundle，可以用 `nsh build --split`，它把 `import()` 加载的模块放进各自的 chunk，放在 `bundle.js` 旁边：

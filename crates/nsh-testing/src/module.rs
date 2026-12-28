@@ -1757,7 +1757,7 @@ impl From<nsh_dev::protocol::ViewLayout> for ViewLayout {
     }
 }
 
-/// A view's frame in the window's points (`app.layoutTree`).
+/// A view's frame in the root's points (`app.layoutTree`).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct LayoutFrame {
@@ -3222,7 +3222,7 @@ impl App {
     }
 
     /// The views on screen as a tree, for layout checks: each node has its
-    /// `type`, `testID` (absent without one), `frame` in the window's
+    /// `type`, `testID` (absent without one), `frame` in the root's
     /// points, `hidden`, `clipped` and the nodes inside it (`children`).
     /// Styles are not here: read them with `viewStyle` and `spanStyle`.
     pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {

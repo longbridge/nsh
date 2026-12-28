@@ -114,7 +114,7 @@ Fingers drag scroll views. On the desktop (macOS, Windows, Linux) and in the bro
 | `wheelMomentum` | `.wheel_momentum(..)` | `boolean` | `false` | A mouse wheel scrolls with momentum: a notch moves at once and eases to rest, a fast run goes farther by the notch and coasts on a little once it stops, and turning back stops it. In place of `smoothWheel`'s glide, on the same platforms (not while the system reduces motion). Trackpads are unchanged. |
 | `wheelLineHeight` | `.wheel_line_height(px(..))` | `number` | `0` | How far a mouse wheel's line scrolls, in points; 0 keeps the platform's (10 on macOS, 16 on Windows, a length after the view's on Linux). 40 is what Chrome and Safari scroll a line on macOS. The desktops. |
 | `scrollbar` | `.scrollbar(..)` | `boolean` | `true` | The scroll indicator shows. |
-| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Room around the content, scrollable into. |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Room around the content, scrollable into. On macOS, Windows and Linux a view that gets the keyboard focus scrolls clear of it. |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Keeps the scroll indicator this far from the view's edges. |
 | `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | Fades the content out over this many points at an edge with more content beyond it (`start`: top or left, `end`: bottom or right); the scroll indicator stays whole. |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | Where it starts. |
@@ -252,6 +252,107 @@ scroll()
 ```
 
 Lists take the same snapping props, which makes them the better choice for a long carousel.
+
+### Rows that swipe open
+
+A row that swipes open to its buttons is a horizontal scroll view with two stops: closed, and open by the buttons' width. A scroll view that snaps does not share a diagonal touchpad scroll with the views around it. So scrolling the list never moves a row, and swiping a row never moves the list.
+
+```tsx tabs
+import { computed, effect, List, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+
+type Message = { id: number; title: string };
+
+const messages = signal<Message[]>(Array.from({ length: 100 }, (_, i) => ({ id: i, title: `Message ${i + 1}` })));
+const remove = (id: number) => messages.update((all) => all.filter((message) => message.id !== id));
+const width = signal(0);
+
+function Row(props: { message: Message }) {
+  let row!: ScrollRef;
+  const id = computed(() => props.message.id);
+  // The list reuses the row for another message, which starts closed.
+  effect(() => {
+    id();
+    row.scrollTo({ x: 0, animated: false });
+  });
+  return (
+    <Scroll ref={row} horizontal snapToOffsets={[0, 80]} disableIntervalMomentum scrollbar={false}>
+      <View style={{ flexDirection: "row", height: 56 }}>
+        <View style={{ width: width(), justifyContent: "center", paddingHorizontal: 16 }}>
+          <Text>{props.message.title}</Text>
+        </View>
+        <View
+          onPress={() => remove(id())}
+          style={{ width: 80, alignItems: "center", justifyContent: "center", backgroundColor: "#cf222e" }}
+        >
+          <Text style={{ color: "#ffffff" }}>Delete</Text>
+        </View>
+      </View>
+    </Scroll>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <List
+      each={messages()}
+      estimatedItemSize={56}
+      style={{ flex: 1, backgroundColor: "#ffffff" }}
+      onLayout={({ bounds }) => width.set(bounds.size.width)}
+    >
+      {(message) => <Row message={message()} />}
+    </List>
+  </Window>
+));
+```
+
+```rust tabs
+#[derive(Clone, PartialEq)]
+struct Message {
+    id: u32,
+    title: String,
+}
+
+fn inbox(messages: Signal<Vec<Message>>) -> impl IntoElement {
+    let width = signal(Points::ZERO);
+    list(move || messages.with(Vec::len), move |at| {
+        let message = computed(move || messages.with(|all| all[at.index()].clone()));
+        let id = computed(move || message.with(|m| m.id));
+        let title = view()
+            .w(move || width.get())
+            .justify_center()
+            .px_4()
+            .child(text(move || message.with(|m| m.title.clone())));
+        let delete = view()
+            .on_press(move || messages.update(|all| all.retain(|m| m.id != id.get_untracked())))
+            .w(px(80.0))
+            .items_center()
+            .justify_center()
+            .bg(rgb(0xcf222e))
+            .child(text("Delete").text_color(white()));
+        let row = element_ref();
+        let swipe = scroll()
+            .element_ref(&row)
+            .horizontal()
+            .snap_offsets(vec![px(0.0), px(80.0)])
+            .disable_interval_momentum(true)
+            .scrollbar(false)
+            .child(view().flex_row().h(px(56.0)).child(title).child(delete));
+        // The list reuses the row for another message, which starts closed.
+        effect(move || {
+            id.get();
+            row.scroll_to(point(px(0.0), px(0.0)), false);
+        });
+        swipe
+    })
+    .estimated_item_size(px(56.0))
+    .flex_1()
+    .bg(white())
+    .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
+}
+```
+
+A list [reuses its rows](./lists.md#how-recycling-works), and a reused row keeps its offset. That is why the example closes a row whose message changes. The example is for left-to-right layouts. Offsets count from the left, so [right to left](./device-and-environment.md#right-to-left) a row is closed at 80 and open at 0, and the effect has to scroll to 80.
 
 ## Scroll events
 
@@ -598,8 +699,9 @@ with the layout of the update it goes out with. `vertical` places the view along
 `horizontal` along horizontal ones: `"start"` (the default for `vertical`), `"center"`, `"end"`, or `"nearest"` (the
 default for `horizontal`), which leaves a view in full view, or one covering the viewport, where it is and otherwise
 brings the edge it is past to that edge of the viewport (a view longer than the viewport: its other edge to the
-viewport's other edge). `"start"` and `"end"` are physical: top and bottom along vertical scroll views, left and right
-along horizontal ones, in left-to-right and right-to-left layouts alike. Each scroll view starts from where the scrolls
+viewport's other edge). For `"nearest"` the viewport is what the scroll view's `contentInset` leaves of it, so the view
+shows clear of bars that float there (not on Android and the web). `"start"` and `"end"` are physical: top and bottom
+along vertical scroll views, left and right along horizontal ones, in left-to-right and right-to-left layouts alike. Each scroll view starts from where the scrolls
 sent to it before put it, reported or not, and stops at its content's ends, past them by its `contentInset`. The view
 is placed from the layout, as `measure()` places it, so transforms (animations included) are not taken into account,
 and neither is a `zoomTo` the platform has not applied yet. It animates by default; `animated: false` jumps. Rows of a

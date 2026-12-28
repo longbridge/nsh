@@ -174,7 +174,7 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 |---|---|---|
 | `camera` | `Camera` | 在 iOS 和 Android 上用系统相机拍一张照片 |
 | `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS、Android、Windows 和 Web |
-| `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片 |
+| `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片，并让用户选择一个视频 |
 | `push` | `Push` | 在 iOS 上接收任意推送服务发来的远程通知，在 Android 上通过该服务的绑定接收 |
 | `share` | `Share` | 在 iOS、Android、macOS、Windows 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
 | `speech` | `Speech` | 在 macOS、iOS、Android、Windows 和 Web 上把用户说的话随说随转成文字 |
@@ -268,6 +268,39 @@ Photos.on("change", () => refreshStrip());
 - 声明了 `"capabilities"` 的应用用 [`"picker": true`](./sandbox-and-capabilities.md#picker) 授予 `Photos`，和 `Picker` 用的是同一项能力：除 `access()` 外的每个函数都会先检查它。
 
 开启这个 feature 后，打包的 iOS 应用会带上相册的用途说明（应用可以在 `ios.infoPlist` 里写自己的 `NSPhotoLibraryUsageDescription` 文案）。Rust 代码使用 `nsh_extra::photos`；用 `set_backend` 设置的 `PhotosBackend` 会代替系统相册应答（嵌入方自己的相册，或测试的照片）。
+
+#### 选择视频
+
+`Photos.pickVideo()` 显示系统的照片选择器，只列出用户的视频，并以用户选中的那个 resolve；用户取消时为 `null`。它不需要相册权限，所以应用不用询问。
+
+```tsx
+import { signal, Text, Video, View } from "nsh";
+import { Photos } from "nsh-extra";
+
+function Clip() {
+  const src = signal("");
+  const pick = async () => {
+    const video = await Photos.pickVideo();
+    // video.size 以像素计，方向已摆正；video.duration 以秒计。
+    if (video) src.set(URL.createObjectURL(video.file));
+  };
+  return (
+    <View>
+      <View onPress={pick}><Text>选择视频</Text></View>
+      <Video src={src()} class="h-80" />
+    </View>
+  );
+}
+```
+
+- `file` 是一个 `File`，带视频的名称、类型和字节数。字节留在磁盘上，所以几百 MB 的视频不会占满应用的内存；应用不再持有这个 `File` 后，文件随之删除。不再需要时撤销它的 object URL。
+- 视频的元数据里可能有拍摄地点。把视频交给他人之前请将其去除。
+- 选择器关闭之后 promise 才 resolve：只存在 iCloud 上的视频会先下载，HEVC 视频会转换为 H.264，较长的视频需要一些时间。请在界面上显示应用正在等待。
+- 视频读取失败时 reject；设备没有足够空间时错误码是 `ENOSPC`。取消始终是 `null`。同一时间只显示一个选择器。
+- 目前在 iOS 上可用。其他平台以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝；桌面应用用 `FileDialog.openFile` 选择视频，Web 应用用 `Picker.pickFiles`。
+- 和 `Photos` 的其他函数一样需要 `picker` 能力。
+
+Rust 代码调用 `nsh_extra::photos::pick_video`，得到的 `PickedVideo` 包含 `file`（带字节和以像素计的尺寸）和 `duration`；`PhotosBackend` 用它的 `pick_video` 应答。
 
 #### 内嵌的照片选择器
 

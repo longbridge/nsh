@@ -300,7 +300,7 @@ of one the web view may show: list a meeting service's host under `hosts` to emb
 picks what reaches the app.
 
 It also grants the photo library to an app that turns on `nsh-extra`'s [`Photos`](./nshm.md#photos): reading the
-recent photos, their thumbnails and the photos themselves. What the user allows holds for the whole app, so this
+recent photos, their thumbnails and the photos themselves, and picking a video. What the user allows holds for the whole app, so this
 capability is what decides which code reaches them.
 
 ### `share`

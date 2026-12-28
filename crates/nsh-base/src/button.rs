@@ -46,6 +46,7 @@ pub struct ButtonProps {
     /// `accessibilityState`: a toggle button's `pressed`, a radio's
     /// `checked`. `selected`, `busy` and `hasPopup` are on when either the
     /// prop or this says so; `expanded` given as a prop wins over this.
+    /// `disabled` here has no effect: the `disabled` prop says it.
     #[prop(default)]
     pub accessibility_state: Prop<AccessibilityState>,
     /// How far outside its bounds presses still count, as a view's

@@ -31,8 +31,8 @@ location = [
   "dep:js-sys",
   "dep:web-sys",
 ]
-# `Photos`: the user's photo library, its recent photos, and `PhotosPicker`,
-# the system's photo picker embedded in the layout (iOS).
+# `Photos`: the user's photo library, its recent photos, `PhotosPicker`, the
+# system's photo picker embedded in the layout, and a video the user picks (iOS).
 photos = ["dep:tokio"]
 # `Push`: remote notifications with any push service (iOS, Android with a
 # push service's binding).

@@ -140,6 +140,34 @@ impl Events {
     }
 }
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "websocket",
+    feature = "link-gates"
+))]
+type NativeConnect = fn(
+    crate::web::js::Ctx,
+    String,
+    Vec<String>,
+    crate::web::js::V,
+) -> crate::web::js::R<crate::web::js::V>;
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "websocket",
+    feature = "link-gates"
+))]
+static NATIVE_CONNECT: std::sync::OnceLock<NativeConnect> = std::sync::OnceLock::new();
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "websocket",
+    feature = "link-gates"
+))]
+pub(crate) fn enable_native() {
+    let _ = NATIVE_CONNECT.set(std::hint::black_box(native::connect as NativeConnect));
+}
+
 pub(crate) fn connect(
     cx: crate::web::js::Ctx,
     url: String,
@@ -148,8 +176,27 @@ pub(crate) fn connect(
 ) -> crate::web::js::R<crate::web::js::V> {
     let transport = crate::dom::shared(cx).system_websocket.borrow().clone();
     let Some(transport) = transport else {
-        #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            feature = "websocket",
+            not(feature = "link-gates")
+        ))]
         return native::connect(cx, url, protocols, callback);
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            feature = "websocket",
+            feature = "link-gates"
+        ))]
+        {
+            if let Some(connect) = NATIVE_CONNECT.get() {
+                return connect(cx, url, protocols, callback);
+            }
+            let _ = (url, protocols, callback);
+            let error = JsError::Error("The host has no WebSocket transport configured".into())
+                .with_code(codes::UNAVAILABLE);
+            let value = crate::classes::error_value(cx, &error.into_thrown());
+            return Err(crate::web::js::throw(cx, value));
+        }
         #[cfg(not(all(not(target_arch = "wasm32"), feature = "websocket")))]
         {
             let _ = (url, protocols, callback);
