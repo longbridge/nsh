@@ -30,6 +30,11 @@ final class ModalBackPreview {
 
     private float eased;
 
+    /** Whether the host's predictive-back transform runs for `ModalHost.animation` (0 slide, 1 fade, 2 none). */
+    static boolean enabled(int animation) {
+        return animation != 2;
+    }
+
     /** The gesture started or moved: follow it at `progress` (clamped to 0..1). */
     void follow(float progress) {
         float p = progress < 0 ? 0 : progress > 1 ? 1 : progress;

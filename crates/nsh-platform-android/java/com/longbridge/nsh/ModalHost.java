@@ -495,7 +495,10 @@ final class ModalHost {
 
     /** The running gesture at `progress`: the content follows it. */
     private void applyBackPreview(float progress) {
-        if (dialog == null || closing || !ValueAnimator.areAnimatorsEnabled()) return;
+        if (dialog == null || closing || !ModalBackPreview.enabled(animation)
+                || !ValueAnimator.areAnimatorsEnabled()) {
+            return;
+        }
         backPreview.follow(progress);
         applyBackTransform();
     }
@@ -548,6 +551,7 @@ final class ModalHost {
     /** A cancelled or completed gesture: the panels settle back to rest. */
     private void settleBackPreview() {
         if (dialog == null || closing) return;
+        if (!ModalBackPreview.enabled(animation) && backPreview.atRest()) return;
         if (backPreview.atRest() || !ValueAnimator.areAnimatorsEnabled()) {
             resetBackTransform();
             return;

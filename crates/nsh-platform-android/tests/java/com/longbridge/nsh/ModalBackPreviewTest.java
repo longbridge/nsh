@@ -17,6 +17,11 @@ public final class ModalBackPreviewTest {
         ModalBackPreview preview = new ModalBackPreview();
         float density = 3f;
 
+        // Predictive-back transform runs for slide (0) and fade (1), not none (2).
+        check("slide enables predictive back", ModalBackPreview.enabled(0));
+        check("fade enables predictive back", ModalBackPreview.enabled(1));
+        check("none disables predictive back", !ModalBackPreview.enabled(2));
+
         // At rest nothing follows.
         check("at rest", preview.atRest());
         check("no travel at rest", preview.translationY(density, false) == 0);
