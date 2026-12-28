@@ -2522,8 +2522,8 @@ mod tests {
 
             let before = allocations();
             let now = gtk::glib::monotonic_time() as f64 / 1000.0;
-            crate::transition::step_for_test(&spinner, now + 250.0);
-            crate::transition::step_for_test(&pulser, now + 250.0);
+            crate::transition::step_for_test(&surface, &spinner, now + 250.0);
+            crate::transition::step_for_test(&surface, &pulser, now + 250.0);
             assert!(spinner.uses_draw_extra());
             let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
             wait_until(|| std::time::Instant::now() >= until);

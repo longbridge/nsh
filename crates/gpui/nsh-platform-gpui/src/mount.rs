@@ -200,6 +200,7 @@ impl Mounter {
                 let before = before
                     .and_then(|b| self.views.get(b))
                     .filter(|b| b.parent_view().as_ref() == Some(parent));
+                crate::transition::moving(surface, child, Some(parent));
                 child.insert_before(parent, before.as_ref());
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
@@ -217,8 +218,17 @@ impl Mounter {
                     crate::file_drop::invalidate(surface, *id);
                     crate::navigation::removing(surface, &view);
                     // A removal animation detaches the view when it ends.
-                    if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
+                    let animates = self.layout_animation.is_some() || surface.removals.any();
+                    if !(animates
+                        && crate::transition::removing(
+                            surface,
+                            &view,
+                            self.layout_animation.as_ref(),
+                        ))
                     {
+                        if animates {
+                            crate::transition::moving(surface, &view, None);
+                        }
                         self.detach_batched(surface, &view);
                     }
                 }
@@ -235,14 +245,15 @@ impl Mounter {
                     // One in a view that animates out leaves with it.
                     let animates = self.layout_animation.is_some() || surface.removals.any();
                     if !(animates
-                        && (crate::transition::leaves_with_ancestor(surface, &view)
-                            || crate::transition::removing(
-                                surface,
-                                &view,
-                                self.layout_animation.as_ref(),
-                            )))
+                        && (crate::transition::leaves_later(surface, &view, |p| {
+                            self.views.get(p.id()).as_ref() == Some(p)
+                        }) || crate::transition::removing(
+                            surface,
+                            &view,
+                            self.layout_animation.as_ref(),
+                        )))
                     {
-                        crate::transition::deleted(&view);
+                        crate::transition::deleted(surface, &view);
                         self.detach_batched(surface, &view);
                     }
                 }

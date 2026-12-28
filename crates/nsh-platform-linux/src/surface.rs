@@ -338,7 +338,7 @@ pub(crate) struct Surface {
     /// they are done, each with its deadline ([`Next::At`]; a new one's is
     /// when it was added).
     frame_callbacks: RefCell<Vec<(FrameCallback, Option<f64>)>>,
-    /// The views whose removal animates.
+    /// The removals that animate.
     pub(crate) removals: crate::transition::Removals,
     /// The time of the last frame run (seconds, the frame clock's): the
     /// clock's, or one a deadline ran without it. Frames never go back
@@ -747,6 +747,7 @@ impl Surface {
         crate::media_session::clear(self);
         crate::window::clear(self);
         self.mounter.borrow_mut().clear();
+        self.removals.clear();
         self.native.clear();
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();

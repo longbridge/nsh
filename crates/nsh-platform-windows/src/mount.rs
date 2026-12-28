@@ -354,6 +354,7 @@ impl Mounter {
                 let before = before
                     .and_then(|b| self.views.get(b))
                     .filter(|b| b.parent_view().as_ref() == Some(parent));
+                crate::transition::moving(surface, child, Some(parent));
                 child.insert_before(parent, before.as_ref());
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
@@ -371,8 +372,17 @@ impl Mounter {
                     }
                     crate::navigation::removing(surface, &view);
                     // A removal animation detaches the view when it ends.
-                    if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
+                    let animates = self.layout_animation.is_some() || surface.removals.any();
+                    if !(animates
+                        && crate::transition::removing(
+                            surface,
+                            &view,
+                            self.layout_animation.as_ref(),
+                        ))
                     {
+                        if animates {
+                            crate::transition::moving(surface, &view, None);
+                        }
                         self.detach_batched(surface, &view);
                     }
                 }
@@ -394,14 +404,15 @@ impl Mounter {
                     // One in a view that animates out leaves with it.
                     let animates = self.layout_animation.is_some() || surface.removals.any();
                     if !(animates
-                        && (crate::transition::leaves_with_ancestor(surface, &view)
-                            || crate::transition::removing(
-                                surface,
-                                &view,
-                                self.layout_animation.as_ref(),
-                            )))
+                        && (crate::transition::leaves_later(surface, &view, |p| {
+                            self.views.get(p.id()).as_ref() == Some(p)
+                        }) || crate::transition::removing(
+                            surface,
+                            &view,
+                            self.layout_animation.as_ref(),
+                        )))
                     {
-                        crate::transition::deleted(&view);
+                        crate::transition::deleted(surface, &view);
                         self.detach_batched(surface, &view);
                     }
                 }
@@ -820,21 +831,7 @@ impl Mounter {
 
     /// Takes `view` out of its parent (a modal is dismissed).
     pub(crate) fn detach(&self, surface: &Rc<Surface>, view: &NshView) {
-        match view.kind() {
-            ViewKind::Modal => return crate::navigation::dismiss(surface, view),
-            ViewKind::HeaderItem => return crate::navigation::header_item_removed(surface, view),
-            _ => {}
-        }
-        // A view that leaves has no keyboard focus to keep (its listeners
-        // hear no more keys).
-        crate::keyboard::forget(surface, view);
-        let parent = view.parent_view();
-        view.unparent();
-        if let Some(parent) = parent
-            && parent.kind() == ViewKind::Stack
-        {
-            crate::navigation::stack_changed(surface, &parent, None);
-        }
+        detach(surface, view);
     }
 
     fn command(&self, surface: &Rc<Surface>, id: NodeId, command: &Command) {
@@ -1053,5 +1050,24 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::ComponentProps { id, .. }
         | MountItem::Command { id, .. } => Redraw::View(*id),
         MountItem::LayoutDirection { .. } | MountItem::Appearance { .. } => Redraw::Window,
+    }
+}
+
+/// [`Mounter::detach`].
+pub(crate) fn detach(surface: &Rc<Surface>, view: &NshView) {
+    match view.kind() {
+        ViewKind::Modal => return crate::navigation::dismiss(surface, view),
+        ViewKind::HeaderItem => return crate::navigation::header_item_removed(surface, view),
+        _ => {}
+    }
+    // A view that leaves has no keyboard focus to keep (its listeners
+    // hear no more keys).
+    crate::keyboard::forget(surface, view);
+    let parent = view.parent_view();
+    view.unparent();
+    if let Some(parent) = parent
+        && parent.kind() == ViewKind::Stack
+    {
+        crate::navigation::stack_changed(surface, &parent, None);
     }
 }
