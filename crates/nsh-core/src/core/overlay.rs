@@ -3733,24 +3733,26 @@ impl<M: TextEngine> Core<M> {
         size: Size<Points>,
     ) -> Option<Bounds<Points>> {
         let cover = config.cover?;
-        let inner = self.measure(cover)?;
+        let inner = self.key(cover).ok()?;
+        let (shown, _) = self.shown(inner)?;
         // Its frame in its parent: a scroll moves the parent's content,
         // not this; a row inserted before it does. Its size too: placed
         // while the overlay's own frame is out, the view still has its
         // former one (its frame comes out after), and the end of the
         // commit, which places the overlay again, must not keep that.
-        let place = inner.frame;
+        let place = self.nodes[inner as usize].frame;
         if let Some((at, kept, was)) = self.overlay(key)?.covered
             && kept == size
             && was == place
         {
             return Some(at);
         }
-        let id = self.nodes[key as usize].id;
-        let outer = self.measure(id)?;
-        let shown = self.shown_bounds(cover)?;
+        let (outer, _) = self.shown(key)?;
         let at = Bounds {
-            origin: point(shown.origin.x - outer.page.x, shown.origin.y - outer.page.y),
+            origin: point(
+                shown.origin.x - outer.origin.x,
+                shown.origin.y - outer.origin.y,
+            ),
             size: shown.size,
         };
         self.overlay_mut(key)?.covered = Some((at, size, place));
@@ -3764,8 +3766,8 @@ impl<M: TextEngine> Core<M> {
     /// parent stretches): along one it sets (a trigger 28 points tall with
     /// its label centered), its own box is what shows.
     fn content_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        let own = self.shown_bounds(id)?;
         let key = self.key(id).ok()?;
+        let (own, zoom) = self.shown(key)?;
         let mut out: Option<(f32, f32, f32, f32)> = None;
         let count = self.nodes[key as usize].children.len();
         for i in 0..count {
@@ -3777,7 +3779,7 @@ impl<M: TextEngine> Core<M> {
             if n.is_overlay() || n.layout.is_none() {
                 continue;
             }
-            let Some(shown) = self.shown_bounds(n.id) else {
+            let Some((shown, _)) = self.shown(c) else {
                 continue;
             };
             let (x0, y0) = (shown.origin.x.0, shown.origin.y.0);
@@ -3794,7 +3796,6 @@ impl<M: TextEngine> Core<M> {
                 let l = self.rounded_layout(self.nodes[key as usize].layout?);
                 let (left, top) = (own.origin.x.0, own.origin.y.0);
                 let (right, bottom) = (own.right().0, own.bottom().0);
-                let zoom = self.page_origin(key).scale;
                 let size = self.layout.style(self.nodes[key as usize].layout?).size;
                 let auto = taffy::Dimension::auto();
                 let (x0, x1) = if size.width == auto {

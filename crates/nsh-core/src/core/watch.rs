@@ -129,8 +129,8 @@ impl<M: TextEngine> Core<M> {
                 let scale = watch
                     .target
                     .node()
-                    .and_then(|id| self.shown_scale(id))
-                    .unwrap_or(1.0);
+                    .and_then(|id| self.shown(self.key(id).ok()?))
+                    .map_or(1.0, |(_, scale)| scale);
                 let before = untracked(|| watch.scale.try_get())?;
                 (before != scale).then_some((watch.scale, scale))
             })

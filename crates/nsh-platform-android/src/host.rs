@@ -131,8 +131,9 @@ pub(crate) struct Host {
     fps: Mutex<Option<crate::fps::Fps>>,
     #[cfg(feature = "dev")]
     pub(crate) dev: Mutex<Option<crate::dev::DevSession>>,
-    /// A test session's model of the app (`nsh test --target android`):
-    /// every batch and error goes to it.
+    /// The model of the app that test steps see: a test session's
+    /// (`nsh test --target android`) or a development session's
+    /// (`nsh test --attach`). Every batch and error goes to it.
     #[cfg(feature = "dev")]
     pub(crate) test_model: Mutex<Option<Arc<nsh_testing::agent::Model>>>,
 }
@@ -141,6 +142,12 @@ impl Host {
     /// The display's density: pixels per point.
     pub(crate) fn density(&self) -> f32 {
         self.density.get()
+    }
+
+    /// The display density as it changes during the test session.
+    #[cfg(feature = "dev")]
+    pub(crate) fn shared_density(&self) -> Density {
+        self.density.clone()
     }
 
     /// The channel with the apps this surface runs.
@@ -312,7 +319,8 @@ impl Host {
         // A new core numbers its nodes afresh.
         *self.flattener.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let sink = Sink(self.clone(), web_generation);
-        // A test session's app: the test's storage, network and trace.
+        // A test session's app: the test's storage, network and trace (a
+        // development session's app keeps its own).
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.set_up_engine(&mut config);
@@ -1941,8 +1949,8 @@ fn pointer_type(kind: jint) -> nsh_core::PointerType {
 }
 
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
-/// `onMouseMove` or `onMouseLeave`, or the `onContextMenu` of its secondary
-/// button or of the keyboard.
+/// `onMouseMove` or `onMouseLeave`, the `onFileDragOver` of files dragged over
+/// it, or the `onContextMenu` of its secondary button or of the keyboard.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_mouse(
@@ -1967,6 +1975,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
                 | EventKind::MouseMove
                 | EventKind::MouseLeave
                 | EventKind::ContextMenu
+                | EventKind::FileDragOver
         )
     }) else {
         return;

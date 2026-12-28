@@ -718,6 +718,7 @@ impl Headless {
             stopped,
         } = launch(config, displays, text_engine, link)?;
         let mut screen = Screen::default();
+        screen.keep_images();
         screen.set_viewport(viewport);
         if let Some(bar) = system_bar {
             screen.set_system_bar(bar);
@@ -1704,6 +1705,11 @@ impl Headless {
                 fields.push(("text", PayloadValue::Str(text)));
             }
             control.dispatch_event(ROOT_ID, EventKind::Clipboard, EventPayload::Map(fields));
+        }
+        for (id, has_only) in self.screen.take_clipboard_image_reads() {
+            let image = self.screen.clipboard_image();
+            let answer = nsh_core::platform::clipboard::kept_image_answer(id, image, has_only);
+            control.dispatch_event(ROOT_ID, EventKind::Clipboard, answer);
         }
         for id in self.screen.take_image_infos() {
             let fields = vec![
@@ -2843,13 +2849,16 @@ impl Headless {
     /// view is drawn over it at `at` (in the root) and takes the pointer.
     fn uncovered(&self, id: NodeId, selector: &str, at: Point<Points>) -> Result<(), String> {
         match self.screen.covering(id, at) {
-            Some(cover) => Err(format!(
-                "{}; {}",
-                failure::covered(selector, &self.screen.selector_of(cover)),
-                self.on_screen()
-            )),
+            Some(cover) => Err(self.covered_by(cover, selector)),
             None => Ok(()),
         }
+    }
+
+    /// The failure of a step on the view `selector` names, which view
+    /// `cover` is over.
+    fn covered_by(&self, cover: NodeId, selector: &str) -> String {
+        let covered = failure::covered(selector, &self.screen.selector_of(cover));
+        format!("{covered}; {}", self.on_screen())
     }
 
     /// Whether a view on screen shows the text `text`.
@@ -3369,6 +3378,11 @@ impl Headless {
         let id = self.picked(pick, selector, "input")?;
         if self.screen.input(id).is_some_and(|i| !i.config.editable) {
             return Err(format!("the input `{selector}` is not editable"));
+        }
+        // Nobody can type in an input under a dialog. Other views may be over
+        // one that takes text: a terminal's rows lie over its input.
+        if let Some(cover) = self.screen.dialog_over(id) {
+            return Err(self.covered_by(cover, selector));
         }
         if self.screen.focused() != Some(id) {
             if let Some(old) = self.screen.focused() {
@@ -4193,6 +4207,50 @@ mod tests {
                 .and_then(|item| item.html.as_deref()),
             None
         );
+    }
+
+    /// A 3×2 PNG's signature and header.
+    const COPIED: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAAA=";
+
+    /// Copies an image, and shows the size of the clipboard's.
+    #[component]
+    fn ImageCopier() -> impl IntoElement {
+        let pasted = signal(String::new());
+        let paste = move || {
+            spawn(async move {
+                let size = clipboard_image().await.map(|i| i.size.map(|side| side.0));
+                pasted.set(size.map_or("no image".into(), |s| format!("{}x{}", s.width, s.height)));
+            });
+        };
+        view()
+            .child(
+                view()
+                    .on_press(|| set_clipboard_image(COPIED))
+                    .child(text("Copy")),
+            )
+            .child(view().on_press(paste).child(text("Paste")))
+            .child(text(move || format!("Pasted {}", pasted.get())))
+    }
+
+    #[test]
+    fn the_clipboard_keeps_the_image_an_app_copies() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<ImageCopier>())).unwrap();
+        app.first_render().unwrap();
+        app.set_clipboard(Some("hello".into()));
+        app.press("Paste").unwrap();
+        app.wait_for("Pasted no image").unwrap();
+        app.press("Copy").unwrap();
+        assert_eq!(app.screen().clipboard(), None);
+        assert_eq!(
+            app.screen().clipboard_image().map(|i| i.url.as_str()),
+            Some(COPIED)
+        );
+        app.press("Paste").unwrap();
+        app.wait_for("Pasted 3x2").unwrap();
+        // The user copies a text.
+        app.set_clipboard(Some("hello".into()));
+        assert!(app.screen().clipboard_image().is_none());
     }
 
     /// A pad under a 10-point strip. A press reports where it was in the

@@ -795,7 +795,7 @@ pub(crate) fn of(
     let CargoModules {
         modules: found,
         app_root,
-    } = cargo_nshm(&crates)?;
+    } = cargo_nshm_cached(dir, &crates)?;
     if !modules.is_empty() || !found.is_empty() {
         let mut named: Vec<(String, AppCrate)> = crates
             .iter()
@@ -1128,6 +1128,126 @@ pub(super) fn closing_bracket(attr: &str) -> Option<usize> {
 pub(super) struct CargoModules {
     pub(super) modules: Vec<(String, AppCrate)>,
     pub(super) app_root: Option<PathBuf>,
+}
+
+/// Cached wrapper around [`cargo_nshm`]: stores the resolved Cargo-only nshm
+/// list and workspace root in `<app_dir>/.nsh/cargo-nshm-cache.json` keyed by
+/// the `(size, mtime)` stamps of the app's manifests, local `src/lib.rs`, and
+/// `Cargo.lock`. Eliminates the full cross-platform `cargo metadata`
+/// subprocess (300–2000 ms) on warm invocations when no manifest or lock file
+/// changed.
+pub(super) fn cargo_nshm_cached(
+    app_dir: &Path,
+    crates: &[AppCrate],
+) -> anyhow::Result<CargoModules> {
+    if crates.is_empty() {
+        return Ok(CargoModules {
+            modules: Vec::new(),
+            app_root: None,
+        });
+    }
+    let fingerprint = cargo_nshm_fingerprint(crates);
+    let cache_path = app_dir.join(".nsh").join("cargo-nshm-cache.json");
+    if let Some(fp) = &fingerprint
+        && let Some(cached) = read_cargo_nshm_cache(&cache_path, fp)
+    {
+        return Ok(cached);
+    }
+    let result = cargo_nshm(crates)?;
+    if let Some(fp) = fingerprint.or_else(|| cargo_nshm_fingerprint(crates)) {
+        write_cargo_nshm_cache(&cache_path, &fp, &result);
+    }
+    Ok(result)
+}
+
+/// Fingerprint of the manifests, crate roots, and lock files that determine
+/// [`cargo_nshm`]'s output. Returns `None` when a crate's workspace has no
+/// `Cargo.lock` yet so the first resolution always runs `cargo metadata`.
+pub(super) fn cargo_nshm_fingerprint(crates: &[AppCrate]) -> Option<String> {
+    let mut hash = Sha256::new();
+    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    let mut dirs = watched(crates, None);
+    dirs.sort();
+    dirs.dedup();
+    for dir in &dirs {
+        let manifest = dir.join("Cargo.toml");
+        hash.update(b"\0m:");
+        hash.update(manifest.to_string_lossy().as_bytes());
+        hash.update(b"=");
+        hash.update(binary_stamp(&manifest)?.as_bytes());
+        let lib = dir.join("src").join("lib.rs");
+        if let Some(stamp) = binary_stamp(&lib) {
+            hash.update(b"\0s:");
+            hash.update(stamp.as_bytes());
+        }
+    }
+    let mut roots: Vec<PathBuf> = crates
+        .iter()
+        .map(|c| owning_workspace_root(&c.dir).unwrap_or_else(|| c.dir.clone()))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    for root in &roots {
+        let manifest = root.join("Cargo.toml");
+        let lock = root.join("Cargo.lock");
+        hash.update(b"\0r:");
+        hash.update(manifest.to_string_lossy().as_bytes());
+        hash.update(b"=");
+        hash.update(binary_stamp(&manifest)?.as_bytes());
+        hash.update(b"\0l:");
+        hash.update(binary_stamp(&lock)?.as_bytes());
+    }
+    Some(crate::hex(&hash.finalize()))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedCargoNshm {
+    fingerprint: String,
+    app_root: Option<PathBuf>,
+    modules: Vec<(String, String, PathBuf, Option<String>)>,
+}
+
+fn read_cargo_nshm_cache(path: &Path, fingerprint: &str) -> Option<CargoModules> {
+    let text = fs::read_to_string(path).ok()?;
+    let cached: CachedCargoNshm = serde_json::from_str(&text).ok()?;
+    if cached.fingerprint != fingerprint {
+        return None;
+    }
+    let mut modules = Vec::with_capacity(cached.modules.len());
+    for (label, package, dir, source) in cached.modules {
+        if !dir.is_dir() {
+            return None;
+        }
+        let mut krate = AppCrate::new(package, dir);
+        krate.link = Link::Cargo(source);
+        modules.push((label, krate));
+    }
+    Some(CargoModules {
+        modules,
+        app_root: cached.app_root,
+    })
+}
+
+fn write_cargo_nshm_cache(path: &Path, fingerprint: &str, result: &CargoModules) {
+    let modules = result
+        .modules
+        .iter()
+        .map(|(label, c)| {
+            let source = match &c.link {
+                Link::Cargo(s) => s.clone(),
+                _ => None,
+            };
+            (label.clone(), c.package.clone(), c.dir.clone(), source)
+        })
+        .collect();
+    let cached = CachedCargoNshm {
+        fingerprint: fingerprint.to_owned(),
+        app_root: result.app_root.clone(),
+        modules,
+    };
+    if let Ok(text) = serde_json::to_string(&cached) {
+        let _ = write(path, &text);
+    }
 }
 
 /// The nshm the app's `crates` depend on through Cargo, transitively,
@@ -1862,26 +1982,12 @@ pub(crate) const NSH_CRATES: &[&str] = &[
 /// metadata --no-deps` gives them (`name`, `req`, `path` for one by path).
 pub(super) fn nsh_dependencies(c: &AppCrate) -> anyhow::Result<Vec<serde_json::Value>> {
     let manifest = c.dir.join("Cargo.toml");
-    let output = cargo_command()
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(&manifest)
-        .output()
-        .context("run cargo metadata (is Rust installed?)")?;
-    if !output.status.success() {
-        bail!(
-            "nsh.json: \"rust\": cargo cannot read {}:\n{}",
-            manifest.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("cargo metadata's output")?;
+    let metadata = declared_metadata(&c.dir).with_context(|| {
+        format!(
+            "nsh.json: \"rust\": cargo cannot read {}",
+            manifest.display()
+        )
+    })?;
     let package = metadata["packages"]
         .as_array()
         .and_then(|packages| {
@@ -2063,10 +2169,44 @@ pub(super) fn resolve_git_dependencies(
     Ok(())
 }
 
+type DeclaredMetadataKey = (PathBuf, Option<String>, Option<String>);
+
+/// Process-wide cache of `cargo metadata --no-deps` keyed by canonical
+/// manifest path and the `(size, mtime)` stamps of the manifest and its
+/// owning workspace root manifest. Avoids spawning 2–4 redundant `cargo
+/// metadata --no-deps` subprocesses per CLI invocation.
+static DECLARED_METADATA_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<DeclaredMetadataKey, serde_json::Value>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Drops cached `cargo metadata --no-deps` and per-turn built binary entries
+/// (called on Rust restarts).
+pub(crate) fn clear_metadata_cache() {
+    DECLARED_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    clear_session_builds();
+}
+
 /// What `cargo metadata --no-deps` gives for the crate in `dir`: the
 /// packages of its workspace as they are declared.
 fn declared_metadata(dir: &Path) -> anyhow::Result<serde_json::Value> {
     let manifest = dir.join("Cargo.toml");
+    let canonical = dunce::canonicalize(&manifest).unwrap_or_else(|_| manifest.clone());
+    let manifest_stamp = binary_stamp(&canonical);
+    let root_stamp = owning_workspace_root(dir)
+        .map(|root| root.join("Cargo.toml"))
+        .and_then(|root_manifest| binary_stamp(&root_manifest));
+    let key = (canonical, manifest_stamp, root_stamp);
+    if let Some(cached) = DECLARED_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(cached);
+    }
     let output = cargo_command()
         .args([
             "metadata",
@@ -2077,7 +2217,7 @@ fn declared_metadata(dir: &Path) -> anyhow::Result<serde_json::Value> {
         ])
         .arg(&manifest)
         .output()
-        .context("run cargo metadata")?;
+        .context("run cargo metadata (is Rust installed?)")?;
     if !output.status.success() {
         bail!(
             "cargo cannot read {}:\n{}",
@@ -2085,7 +2225,13 @@ fn declared_metadata(dir: &Path) -> anyhow::Result<serde_json::Value> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    serde_json::from_slice(&output.stdout).context("cargo metadata's output")
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("cargo metadata's output")?;
+    DECLARED_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, value.clone());
+    Ok(value)
 }
 
 /// The package in the directory `dir`, as `cargo metadata --no-deps` gives

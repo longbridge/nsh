@@ -281,7 +281,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** Hovers follow pointerEvents as touches do: none passes them to the views below (`Box`'s hover routing). */
     @Override
     protected boolean dispatchHoverEvent(android.view.MotionEvent e) {
-        return pointerEvents != 1 && super.dispatchHoverEvent(e);
+        return (pointerEvents != 1 || Box.exploresRows(this, e)) && super.dispatchHoverEvent(e);
     }
 
     @Override
