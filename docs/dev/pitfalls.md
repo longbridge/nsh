@@ -889,7 +889,7 @@ Things that were found the hard way. Read the section of the area you change bef
   out of the backdrops behind it, which then blur what lies behind the whole stack: about 3 ms a frame.
   Blurred views that draw something of their own are recorded, so each one more doubled the walk again, and hwui
   lists the images (cached shadows, icons) it meets at every visit: 24 of them took half a gigabyte as a page faded
-  in (#8715). With more than ten in windows, `Backdrop.bound` counts the visits; past 16, and three more
+  in (#8715). With more than 17 in windows, `Backdrop.bound` counts the visits; past 16, and three more
   for each it draws, a backdrop draws those behind it without their blur, except the one that covers most of it, from
   pictures kept of them (`Backdrop.drawPlain`).
   A press ripple drawn into the picture first would start its press or release animation there, in software,

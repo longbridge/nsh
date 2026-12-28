@@ -147,10 +147,13 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      */
     private static final int WALKS_MAX = 16, WALKS_EACH = 3;
     /**
-     * With so many backdrops in windows nothing is counted: each drawing all before it, the last takes 512
-     * visits, less than counting them costs the UI thread.
+     * With so many backdrops in windows nothing is counted: each drawing all before it, the last takes 65 thousand
+     * visits, about 3 ms of the RenderThread, while counting took the UI thread 0.3 ms a frame of a moving list.
+     * Boxes that draw a backdrop in {@link Box#PIECES} pieces multiply by eight: with one, fewer are free.
      */
-    private static final int WALKS_FREE = 10;
+    private static final int WALKS_FREE = 17, WALKS_FREE_IN_PIECES = 5;
+    /** Whether a box around it draws its children in pieces, at its last pre-draw. */
+    private boolean inPieces;
     /**
      * How many backdrops preparing this one's node visits, itself included. The RenderThread walks
      * what a node refers to again for every reference (`RenderNode::prepareTreeImpl`), and lists the
@@ -351,7 +354,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         int reach = (int) Math.ceil(blurPx) + 1;
         recorded.set(visible);
         recorded.inset(-reach, -reach);
-        boolean counts = attached.size() > WALKS_FREE;
+        boolean counts = counts(chain);
         if (counts) recordBehind(chain, from);
         recordings++;
         walks = 1;
@@ -525,6 +528,22 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         int index = group.indexOfChild(child);
         return index >= 0 && index < group.indexOfChild(chain.get(depth)) && child.getVisibility() == View.VISIBLE
                 && !onlyBlurs(child) ? depth : 0;
+    }
+
+    /** Whether so many backdrops may draw one another that their visits are counted ({@link #WALKS_FREE}). */
+    private boolean counts(java.util.List<View> chain) {
+        int size = attached.size();
+        if (size > WALKS_FREE) return true;
+        if (size <= WALKS_FREE_IN_PIECES) return false;
+        inPieces = false;
+        for (int i = 0; i < chain.size() && !inPieces; i++) {
+            View v = chain.get(i);
+            inPieces = v instanceof Box && ((Box) v).drawsInPieces();
+        }
+        for (int i = 0; i < size; i++) {
+            if (attached.get(i).inPieces) return true;
+        }
+        return false;
     }
 
     /** How many pixels of a box in the window this one covered when it was recorded. */
