@@ -26,7 +26,7 @@ use crate::{
     protocol::Warnings,
     rejections::Rejections,
     sandbox::{self, Budget, Phase},
-    standard::scheduler::{Context, Scheduler},
+    standard::scheduler::{Context, Scheduler, VmThread},
     timers::Timers,
     web,
 };
@@ -192,6 +192,22 @@ pub struct HostOptions {
     pub base_url: Option<String>,
 }
 
+type RejectionTracker = Box<dyn for<'js> Fn(Ctx<'js>, Value<'js>, Value<'js>, bool) + Send>;
+
+/// Keeps the promises rejected with no handler in `shared`.
+fn rejection_tracker(shared: Rc<Shared>) -> RejectionTracker {
+    // SAFETY: only the runtime it is set on calls and drops the tracker, on the
+    // VM's thread (see `VmThread`).
+    let shared = unsafe { VmThread::new(shared) };
+    Box::new(move |cx, promise, reason, handled| {
+        shared
+            .get()
+            .rejections
+            .borrow_mut()
+            .track(&cx, promise, reason, handled);
+    })
+}
+
 impl Host {
     /// Creates a runtime with the default limits, not hardened, and installs
     /// `console`, timers and the op bridge.
@@ -219,15 +235,8 @@ impl Host {
             scheduler: Rc::downgrade(&scheduler),
             ..Shared::default()
         });
-        let tracked = shared.clone();
-        scheduler.ready(rt.set_host_promise_rejection_tracker(Some(Box::new(
-            move |cx, promise, reason, handled| {
-                tracked
-                    .rejections
-                    .borrow_mut()
-                    .track(&cx, promise, reason, handled);
-            },
-        ))));
+        scheduler
+            .ready(rt.set_host_promise_rejection_tracker(Some(rejection_tracker(shared.clone()))));
         // SAFETY: the context is live; its runtime outlives it.
         let raw_rt = cx.with(|cx| unsafe { qjs::JS_GetRuntime(cx.as_raw().as_ptr()) });
         // Construct `Host` before installing context state so any early error
