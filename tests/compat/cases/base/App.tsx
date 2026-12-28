@@ -72,6 +72,7 @@ import BaseRichEditorKit from "./base-rich-editor-kit";
 import BaseRichEditorPasteHooks from "./base-rich-editor-paste-hooks";
 import BaseRichEditorReadonlyInput from "./base-rich-editor-readonly-input";
 import BaseRichEditorDecorationView from "./base-rich-editor-decoration-view";
+import BaseRichEditorConceal from "./base-rich-editor-conceal";
 import BaseRichEditorNodeView from "./base-rich-editor-node-view";
 import BaseRichEditorSession from "./base-rich-editor-session";
 import BaseRichEditorTables from "./base-rich-editor-tables";
@@ -80,6 +81,7 @@ import BaseRichEditorTableFullWidth from "./base-rich-editor-table-full-width";
 import BaseRichEditorView from "./base-rich-editor-view";
 import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
+import BaseComboboxOverTitle from "./base-combobox-over-title";
 import BaseComboboxParts from "./base-combobox-parts";
 import BaseCalendar from "./base-calendar";
 import BaseCalendarParts from "./base-calendar-parts";
@@ -195,6 +197,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-paste-hooks": BaseRichEditorPasteHooks,
   "base-rich-editor-readonly-input": BaseRichEditorReadonlyInput,
   "base-rich-editor-decoration-view": BaseRichEditorDecorationView,
+  "base-rich-editor-conceal": BaseRichEditorConceal,
   "base-rich-editor-node-view": BaseRichEditorNodeView,
   "base-rich-editor-session": BaseRichEditorSession,
   "base-rich-editor-view": BaseRichEditorView,
@@ -217,6 +220,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-progress": BaseProgress,
   "base-terminal": BaseTerminal,
   "base-combobox": BaseCombobox,
+  "base-combobox-over-title": BaseComboboxOverTitle,
   "base-combobox-parts": BaseComboboxParts,
   "base-calendar": BaseCalendar,
   "base-calendar-parts": BaseCalendarParts,

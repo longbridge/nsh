@@ -168,6 +168,72 @@ test('Tab keeps the tree order where zIndex moved a view after its sibling (#627
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
+test('Tab reaches a sticky cell in its place in the tree, not where its track is (#8566)', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-sticky-tab-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><body>
+    <script type="module">
+      import { Player } from '${module}';
+      try {
+        // The rows as the core has them: cells 4 and 7 are headers. The
+        // DOM has the cells in the order they were made, and the footer
+        // before them; the browser reads it so (no reading-flow).
+        for (const [label, dom, cells] of [
+          ['top', [8, 5, 4, 6, 7], [[4, 0, 80], [7, 120, 1e9]]],
+          ['bottom', [8, 5, 4, 6, 7], [[4, 0, -80], [7, 120, 40]]],
+          ['only the headers moved', [5, 6, 4, 8, 7], [[4, 0, 80], [7, 120, 1e9]]],
+        ]) {
+          const views=new Map();
+          const make=(id, parent)=>{ const el=document.createElement('div'); el._id=id; el.id='v'+id; views.set(id, el); parent?.append(el); return el; };
+          const root=make(1, document.body), before=make(2, root), list=make(3, root);
+          before.tabIndex=0; before.textContent='before';
+          list._kind='scroll'; list._content=[300, 200];
+          for (const id of dom) { const el=make(id, list); el.tabIndex=0; el.textContent=el.id; el._frame=[0, (id-4)*40, 300, 40]; }
+          const player=Object.create(Player.prototype); player.root=root; player.views=views; player.topModal=()=>null;
+          player.op_sticky(['sticky', 3, cells]);
+          if (list.querySelectorAll('.nsh-track').length!==2) throw Error(label+': no tracks');
+          player.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7, 8]]);
+          if (!player.restacked) throw Error(label+': restack not seen');
+          const order=[2, 4, 5, 6, 7, 8], went=[];
+          const tab=(back, from, to)=>{
+            views.get(from).focus();
+            // Where the DOM's next stop is the right one, the browser moves.
+            if (!player.overlayTab(back, views.get(from))) {
+              const stops=[...root.querySelectorAll('[tabindex]')];
+              stops[stops.indexOf(views.get(from))+(back?-1:1)]?.focus();
+            }
+            if (document.activeElement!==views.get(to)) went.push((back?'Shift+Tab ':'Tab ')+from+' to '+document.activeElement.id);
+          };
+          for (let i=1;i<order.length;i++) { tab(false, order[i-1], order[i]); tab(true, order[i], order[i-1]); }
+          if (went.length) throw Error(label+': '+went.join(', '));
+          // Inserted anew after its siblings (its zIndex changed), a cell
+          // is out of its track, which has no place without it.
+          if (label==='top') {
+            for (const id of [4, 5, 6, 7, 8]) { const el=views.get(id); (el.parentNode===el._track?el._track:el).remove(); }
+            for (const id of [4, 5, 6, 7, 8]) list.append(views.get(id)._track ?? views.get(id));
+            player.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7, 8]]);
+            if (player.restacked) throw Error('restacked in tree order');
+            player.op_i(['i', 3, 4, null]);
+            player.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7, 8]]);
+            if (!player.restacked) throw Error('a cell out of its track: restack not seen');
+            tab(false, 2, 4); tab(false, 4, 5); tab(true, 4, 2);
+            if (went.length) throw Error('a cell out of its track: '+went.join(', '));
+          }
+          root.remove();
+        }
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
 test('a link with an href and focusable={false} is skipped by Tab and Shift+Tab, remains clickable, and returns when re-enabled', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-link-focus-browser-'));
   const profile = join(dir, 'profile');

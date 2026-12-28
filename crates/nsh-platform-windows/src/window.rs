@@ -841,9 +841,10 @@ thread_local! {
 /// ([`crate::AppOptions::background`], `nsh test`'s apps): its windows show
 /// without activating and nothing activates them (no `SetForegroundWindow`,
 /// no `SetFocus`, which activates the window it focuses), so the keyboard
-/// stays with the app the user works in. The window that would have the
-/// keyboard is kept here: the app sees it as focused (its state, its
-/// focused field's caret), and the test agent's keys go to it.
+/// stays with the app the user works in. Windows still activates a window the
+/// app maximizes or restores. The window that would have the keyboard is
+/// kept here: the app sees it as focused (its state, its focused field's
+/// caret), and the test agent's keys go to it.
 pub(crate) fn run_in_background() {
     BACKGROUND.set(true);
 }

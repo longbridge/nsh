@@ -97,8 +97,11 @@
   it prepares in batches (`TextEngine::prepares_in_batches`) and there are 8 or more, prepares them with one
   `TextEngine::prepare_batch` call: each distinct text once, a text whose state the commit already has takes that
   state without a request, and the results are shared like the others. CoreText says so and prepares a batch of 32 texts
-  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). The other
-  engines prepare one text at a time, as layout first needs it.
+  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). Android
+  prepares a batch of 24 texts or more on up to four threads, the engine's and workers that live as long as it; each
+  takes the next text when it is done with one, as a phone's cores differ several times in speed. The other engines
+  prepare one text at a time, as layout first needs it. The texts a scroll view holds back are not in such a batch:
+  they are estimated, and measured one by one as their views are made (`Core::measure_for_real`).
 - **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
   `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
   default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile
@@ -402,7 +405,11 @@
 - **Inline attachments**: any other element inside a `<Text>` (also inside its spans) is an attachment: laid out as its own
   layout root in the text's content width (`update_attachments`, `attachment_space`), as CSS lays out an `inline-block`
   in its containing block: its percentages are of that width, it shrinks to fit it (its own max-content width when
-  narrower, its min-content width at least) and takes its content's height. The width is that of the text's last final
+  narrower, its min-content width at least) and takes its content's height. Views that only wrap one the app made are
+  as wide as that one: a render's placeholder, JS's holder in it, and a component's own box that passes its position on
+  (`Element::__pass_position`: the view that takes the press on `TextView`'s images). There the app's view counts
+  (`Core::attachment_content`): its percentages are of the text's width (`LayoutTree::fix_percentages`), and its
+  `verticalAlign` and `copyText` are the attachment's. The width is that of the text's last final
   layout (`TextContext::attachment_width`), max-content before it has one: `flush_text` lays the attachments out again
   when the text's content box has another width (`fit_attachments`), and when one of them changes size it skips that
   final layout, builds the text again and lays it out in another round of the commit (`attachments_resized`), so the

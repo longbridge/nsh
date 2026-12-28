@@ -552,8 +552,11 @@ final class Decor extends Drawable {
         int kind;
         float angle;
         boolean right, bottom, circle;
-        /** Radial: 0 closest side, 1 closest corner, 2 farthest side, 3 farthest corner. */
+        /** Radial: 0 closest side, 1 closest corner, 2 farthest side, 3 farthest corner, 4 explicit radii. */
+        static final int RADII = 4;
         int size;
+        private float radiusX, radiusY;
+        private boolean fractionX, fractionY;
         float x = 0.5f, y = 0.5f;
         int[] colors;
         /** Fractions of the gradient line, placed by {@link #resolve} when {@link #units} is set. */
@@ -568,6 +571,23 @@ final class Decor extends Drawable {
         float[] drawnPositions;
         /** What {@link #drawnColors} and {@link #drawnPositions} were placed for. */
         private float placedLine = Float.NaN, placedReach = Float.NaN;
+
+        /** The radial geometry in `encode.rs`'s `gradients`. Only explicit sizes carry two lengths. */
+        void readRadial(java.nio.ByteBuffer b, float density) {
+            circle = b.getInt() != 0;
+            size = b.getInt();
+            x = b.getFloat();
+            y = b.getFloat();
+            if (size != RADII) return;
+            fractionX = b.getInt() == 1;
+            radiusX = b.getFloat() * (fractionX ? 1 : density);
+            fractionY = b.getInt() == 1;
+            radiusY = b.getFloat() * (fractionY ? 1 : density);
+        }
+
+        // Keep both axes at least half a pixel for the shader and its scale, even for a zero radius.
+        float radiusX(float width) { return Math.max(0.5f, fractionX ? radiusX * width : radiusX); }
+        float radiusY(float height) { return Math.max(0.5f, fractionY ? radiusY * height : radiusY); }
 
         /** Most stops {@link #place} repeats a gradient's into, as the core's `MAX_UNROLLED_STOPS`. */
         private static final int MAX_UNROLLED_STOPS = 16384;
@@ -1262,12 +1282,16 @@ final class Decor extends Drawable {
                 float ax = g.x * w, ay = g.y * h;
                 float dx, dy;
                 switch (g.size) {
+                    case Gradient.RADII:
+                        dx = g.radiusX(w);
+                        dy = g.radiusY(h);
+                        break;
                     case 0: dx = Math.min(ax, w - ax); dy = Math.min(ay, h - ay); break;
                     case 2: dx = Math.max(ax, w - ax); dy = Math.max(ay, h - ay); break;
                     case 1: dx = Math.min(ax, w - ax) * 1.4142135f; dy = Math.min(ay, h - ay) * 1.4142135f; break;
                     default: dx = Math.max(ax, w - ax) * 1.4142135f; dy = Math.max(ay, h - ay) * 1.4142135f;
                 }
-                if (g.circle) {
+                if (g.circle && g.size != Gradient.RADII) {
                     float r = g.size == 0 ? Math.min(dx, dy) : g.size == 2 ? Math.max(dx, dy)
                             : (float) Math.hypot(dx / 1.4142135f, dy / 1.4142135f);
                     dx = dy = r;

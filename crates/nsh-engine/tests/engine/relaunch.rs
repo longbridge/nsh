@@ -160,7 +160,8 @@ impl Test {
             version: format!("1.0.{number}"),
             build: number,
         };
-        let bytes = build(&Contents::new(app, code), &self.release, &self.cert).unwrap();
+        let contents = Contents::new(app, code).asset("logo.txt", b"NSH".to_vec());
+        let bytes = build(&contents, &self.release, &self.cert).unwrap();
         std::fs::create_dir_all(&self.updates).unwrap();
         // In one step: the app looks for it all the time.
         let part = self.updates.join("next.part");
@@ -175,16 +176,21 @@ impl Test {
             .expect("the app says something")
     }
 
-    /// Another view that launches the app in this process, as [`Test::start`]
-    /// did the first; what it says.
-    fn second_view(&self) -> (Arc<View>, mpsc::Receiver<Sent>) {
+    /// Another launch of the app in this process, as [`Test::start`]'s; what
+    /// it runs.
+    fn launch(&self) -> updates::Launch {
         let resources = self.dir.join("nsh");
-        let launch = updates::launch(
+        updates::launch(
             Bundle::read(&resources.join("bundle.js")).unwrap(),
             &resources,
             Some(&self.view.data),
             &HostProfile::new(env!("CARGO_PKG_VERSION")),
-        );
+        )
+    }
+
+    /// Another view that launches the app; what it says.
+    fn second_view(&self) -> (Arc<View>, mpsc::Receiver<Sent>) {
+        let launch = self.launch();
         let (tx, sent) = mpsc::channel();
         let view = Arc::new(View {
             engine: Mutex::new(None),
@@ -322,6 +328,38 @@ fn a_view_does_not_restart_under_another_one_of_the_app() {
 }
 
 #[test]
+fn a_view_does_not_restart_under_one_that_has_yet_to_start() {
+    let test = Test::start("relaunch-waiting");
+    assert_eq!(test.said().message, "Error: runs shipped");
+    let again = CODE.replace("else say(", "else setTimeout(restart, 5), say(");
+    let second = test.download(2, &again);
+    assert_eq!(test.said().message, "Error: runs 2");
+    test.view.stop();
+    assert_eq!(test.package(updates::CURRENT), second);
+
+    // A view without a size has picked what it runs, its engine starts with
+    // its first layout.
+    let waiting = test.launch();
+    let logo = waiting.assets.join("logo.txt");
+    assert!(waiting.package.is_some() && logo.exists());
+    View::load(&test.view, test.launch().bundle);
+    assert_eq!(test.said().message, "Error: runs 2");
+    let third = test.download(3, CODE);
+    let refused = "Error: refused: ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+    let said = test.said().message;
+    assert!(logo.exists(), "deleted: {said}");
+    assert_eq!(said, refused);
+    assert_eq!(test.package(updates::NEXT), third);
+
+    // Once it is gone the app restarts; a copy of its bundle runs nothing.
+    let _copy = waiting.bundle.clone();
+    drop(waiting);
+    let said = std::iter::repeat_with(|| test.said().message).find(|said| said != refused);
+    assert_eq!(said.as_deref(), Some("Error: runs 3"));
+    assert_eq!(test.package(updates::TRYING), third);
+}
+
+#[test]
 fn a_trial_ends_only_for_its_own_package() {
     let test = Test::start("relaunch-identity");
     assert_eq!(test.said().message, "Error: runs shipped");
@@ -359,6 +397,30 @@ fn a_script_the_stop_cuts_off_passes_no_trial() {
     assert_eq!(test.package(updates::CURRENT), None);
     // The next launch goes back.
     assert_eq!(test.package(updates::TRYING), second);
+}
+
+#[test]
+fn a_quit_listener_fails_a_trial_when_it_blocks_not_when_it_waits() {
+    for (name, listener, passes) in [
+        ("waits", "() => new Promise(() => {})", true),
+        ("blocks", "() => { for (;;) {} }", false),
+    ] {
+        let test = Test::start(&format!("relaunch-quit-{name}"));
+        assert_eq!(test.said().message, "Error: runs shipped");
+        let code = format!(
+            "import {{ Application }} from 'nsh/desktop'; \
+             Application.on('quit', {listener}); \
+             setTimeout(() => {{ throw new Error('runs'); }}, 0);"
+        );
+        let second = test.download(2, &code);
+        assert_eq!(test.said().message, "Error: runs");
+        test.view.stop();
+        let accepted = test.package(updates::CURRENT);
+        assert_eq!(accepted.is_some(), passes, "{name}");
+        // One that failed is what the next launch goes back from.
+        let left = test.package(updates::TRYING);
+        assert_eq!(accepted.or(left), second, "{name}");
+    }
 }
 
 #[test]
