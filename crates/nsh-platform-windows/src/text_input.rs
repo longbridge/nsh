@@ -1467,6 +1467,9 @@ impl InputState {
     fn set_inserted_language(&self, start: u32, end: u32, lcid: u32) {
         /// Edits between two looks while they come in another language.
         const UNLOOKED: u8 = 16;
+        /// How many of them in a row it takes to stop looking: the first
+        /// letters of a field can come in another language than the next.
+        const LACKED: u8 = 4;
         // A face with Chinese glyphs: setting the language moves most letters
         // to their repertoire each time, so looking first only costs time.
         if !self.dual_font.get() {
@@ -1483,13 +1486,17 @@ impl InputState {
             }
             let known = &mut learnt.languages;
             let had_it = self.with_editor(|e| e.set_inserted_lcid(start, end, lcid, known));
-            let lacked = if had_it == Some(false) { lcid } else { 0 };
-            learnt.unlooked = if lacked != 0 && lacked == learnt.lacked {
-                UNLOOKED
-            } else {
-                0
-            };
-            learnt.lacked = lacked;
+            if learnt.lacked != lcid || had_it != Some(false) {
+                learnt.lacked = lcid;
+                learnt.lacked_for = 0;
+                learnt.unlooked = 0;
+            }
+            if had_it == Some(false) {
+                learnt.lacked_for = (learnt.lacked_for + 1).min(LACKED);
+                if learnt.lacked_for == LACKED {
+                    learnt.unlooked = UNLOOKED;
+                }
+            }
         });
     }
 
@@ -2272,8 +2279,10 @@ struct Learnt {
     /// Formats of inserted text in its field's language, and whether setting
     /// that language again leaves them as they are.
     languages: Vec<(richedit::CharFormat, bool)>,
-    /// The language the last text looked at came without, 0 if it had it.
+    /// The language of the field that got the last text looked at.
     lacked: u32,
+    /// How many texts in a row came without that language.
+    lacked_for: u8,
     /// How many more edits to set that language for without looking.
     unlooked: u8,
 }
