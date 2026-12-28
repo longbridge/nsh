@@ -2177,7 +2177,9 @@ fn within(r: graphene::Rect, limit: Option<graphene::Rect>) -> Option<graphene::
 
 /// `view` and its ancestors, innermost first.
 fn chain(view: &NshView) -> Vec<NshView> {
-    let mut out = vec![view.clone()];
+    // Every move of the mouse asks: no growing for the first few.
+    let mut out = Vec::with_capacity(8);
+    out.push(view.clone());
     let mut current = view.parent_view();
     while let Some(v) = current {
         current = v.parent_view();
@@ -3549,8 +3551,13 @@ fn thumb_cursor(surface: &Surface, view: Option<&NshView>, on_thumb: bool) {
 /// those it came over from the outside in, as with the DOM's
 /// `pointerleave` / `pointerenter`.
 fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32) {
-    let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    let (left, entered) = surface.input.rest.hovered(&old, &views, listening);
+    let mut hovered = surface.input.hovered.borrow_mut();
+    if *hovered == views {
+        return;
+    }
+    let old = std::mem::replace(&mut *hovered, views.clone());
+    drop(hovered);
+    let (left, entered) = surface.input.rest.hover_changes(&old, &views);
     let state = surface
         .input
         .last_state
@@ -3723,7 +3730,9 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
 fn mouse_moved(surface: &Surface, x: f32, y: f32, state: gdk::ModifierType) {
     let input = &surface.input;
     if input.rest.is_first_move() {
-        let brought = input.rest.first_move(&input.hovered.borrow(), listening);
+        let brought = input
+            .rest
+            .first_move(&input.hovered.borrow(), |v| v.state().events);
         for view in &brought {
             tell_mouse(surface, view, EventKind::MouseMove, x, y, state);
         }
@@ -3893,12 +3902,6 @@ fn mouse_event(
     if listens {
         tell_mouse(surface, view, kind, x, y, state);
     }
-}
-
-/// `view`'s id and what it listens to.
-fn listening(view: &NshView) -> (NodeId, nsh_core::EventMask) {
-    let s = view.state();
-    (s.id, s.events)
 }
 
 fn tell_mouse(

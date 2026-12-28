@@ -1350,10 +1350,10 @@ fn image_type(data: &[u8]) -> (&'static str, &'static str) {
     }
 }
 
-// Every kind has a bit of [`EventMask`].
-const _: () = assert!(EventKind::ALL.len() <= 128, "EventMask has 128 bits");
+// Every kind has a bit of [`EventMask`], whose last one is `first_move`'s.
+const _: () = assert!(EventKind::ALL.len() < 128, "EventMask has 128 bits");
 
-/// A set of [`EventKind`]s: one bit per kind, room for 128. Two words, not
+/// A set of [`EventKind`]s: one bit per kind, room for 127. Two words, not
 /// a `u128`: views keep it in Objective-C ivars, which take no 16-byte
 /// alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1391,6 +1391,23 @@ impl EventMask {
         } else {
             self.0[k / 64] &= !(1 << (k % 64));
         }
+    }
+
+    /// Whether the view's tooltip waits for the mouse's first move on it once
+    /// the content brought it under the mouse (for platforms:
+    /// [`MouseRest::first_move`](crate::input::MouseRest::first_move)), so it
+    /// hears that move also when it does not listen to moves.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn first_move(self) -> bool {
+        self.0[1] & (1 << 63) != 0
+    }
+
+    /// Sets [`Self::first_move`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_first_move(&mut self, enabled: bool) {
+        self.0[1] = self.0[1] & !(1 << 63) | (enabled as u64) << 63;
     }
 
     /// Returns true if no event is set.

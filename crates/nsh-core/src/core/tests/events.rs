@@ -1878,8 +1878,16 @@ fn a_tooltip_the_content_brings_under_the_pointer_waits_for_it_to_move() {
         ..crate::element::Environment::default()
     });
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    // Asked for with the listeners themselves, not once it comes under the pointer.
+    let asks = |c: &mut Core<FakeEngine>| {
+        let items = c.commit().map(|batch| batch.items).unwrap_or_default();
+        items
+            .iter()
+            .any(|item| matches!(item, MountItem::Events { id: 2, events } if events.first_move()))
+    };
+    assert!(!asks(&mut c));
     give_tooltip(&mut c, 2, 4, "Saves it");
-    c.commit();
+    assert!(asks(&mut c));
     let still = EventPayload::Mouse(crate::MouseEvent {
         at_rest: true,
         ..Default::default()

@@ -2116,7 +2116,9 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
 
 /// `view` and its ancestors, innermost first.
 fn chain(view: &NshView) -> Vec<NshView> {
-    let mut out = vec![view.clone()];
+    // Every move of the mouse asks: no growing for the first few.
+    let mut out = Vec::with_capacity(8);
+    out.push(view.clone());
     let mut current = view.parent_view();
     while let Some(v) = current {
         current = v.parent_view();
@@ -3266,7 +3268,9 @@ fn mouse_moved(
 ) {
     let input = &surface.input;
     if input.rest.is_first_move() {
-        let brought = input.rest.first_move(&input.hovered.borrow(), listening);
+        let brought = input
+            .rest
+            .first_move(&input.hovered.borrow(), |v| v.state().events);
         for view in &brought {
             tell_mouse(surface, view, EventKind::MouseMove, at, modifiers, button);
         }
@@ -3296,12 +3300,6 @@ fn mouse_event(
     if listens {
         tell_mouse(surface, view, kind, at, modifiers, button);
     }
-}
-
-/// `view`'s id and what it listens to.
-fn listening(view: &NshView) -> (NodeId, nsh_core::EventMask) {
-    let s = view.state();
-    (s.id, s.events)
 }
 
 fn tell_mouse(
@@ -3482,8 +3480,13 @@ fn set_hovered(
     modifiers: Modifiers,
     button: Option<nsh_core::MouseButton>,
 ) {
-    let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    let (left, entered) = surface.input.rest.hovered(&old, &views, listening);
+    let mut hovered = surface.input.hovered.borrow_mut();
+    if *hovered == views {
+        return;
+    }
+    let old = std::mem::replace(&mut *hovered, views.clone());
+    drop(hovered);
+    let (left, entered) = surface.input.rest.hover_changes(&old, &views);
     for v in left {
         set_state(surface, v, HOVERED, false);
         mouse_event(surface, v, EventKind::MouseLeave, at, modifiers, button);

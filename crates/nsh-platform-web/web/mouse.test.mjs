@@ -97,15 +97,23 @@ test('entering and leaving carry the mouse where it is, and a modifier key moves
   // Once it left, a modifier key moves nothing there.
   player.modifiersChanged({ key: 'Shift', shiftKey: false });
   assert.equal(sent.length, 0);
-  // A scroll or an update brings the view under the mouse where it rests: it
-  // hears the mouse's first move, listening or not.
+  // A scroll or an update brings the view under the mouse where it rests: with
+  // a tooltip it hears the mouse's first move, listening or not.
   view._events.delete('onMouseMove');
   player.mouseTracked.clear();
-  listeners.pointerenter({ pointerType: 'mouse', clientX: 30, clientY: 40, buttons: 0 });
-  assert.deepEqual(sent, [[4, 'onMouseEnter', mouse(30, 40, none, null, true)]]);
-  sent.length = 0;
-  for (const clientX of [30, 31, 32]) player.mouseMoved({ pointerType: 'mouse', clientX, clientY: 40, buttons: 0 });
-  assert.deepEqual(sent, [[4, 'onMouseMove', mouse(31, 40)]]);
+  let x = 30;
+  for (const tooltip of [false, true]) {
+    if (tooltip) view._events.add('firstMove');
+    listeners.pointerenter({ pointerType: 'mouse', clientX: x, clientY: 40, buttons: 0 });
+    assert.deepEqual(sent, [[4, 'onMouseEnter', mouse(x, 40, none, null, true)]]);
+    sent.length = 0;
+    for (const clientX of [x, x + 1, x + 2]) player.mouseMoved({ pointerType: 'mouse', clientX, clientY: 40, buttons: 0 });
+    assert.deepEqual(sent, tooltip ? [[4, 'onMouseMove', mouse(x + 1, 40)]] : []);
+    sent.length = 0;
+    listeners.pointerleave({ pointerType: 'mouse', clientX: 5, clientY: 50, buttons: 0 });
+    sent.length = 0;
+    player.hover = [x, 40];
+  }
   delete globalThis.document;
   delete globalThis.getComputedStyle;
 });

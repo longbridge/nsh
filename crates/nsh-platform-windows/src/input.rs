@@ -2578,7 +2578,9 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
 
 /// `view` and its ancestors, innermost first.
 fn chain(view: &NshView) -> Vec<NshView> {
-    let mut out = vec![view.clone()];
+    // Every move of the mouse asks: no growing for the first few.
+    let mut out = Vec::with_capacity(8);
+    out.push(view.clone());
     let mut current = view.parent_view();
     while let Some(v) = current {
         current = v.parent_view();
@@ -4188,8 +4190,13 @@ fn set_hovered(
     if views.is_empty() {
         surface.input.hover_target.borrow_mut().take();
     }
-    let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    let (left, entered) = surface.input.rest.hovered(&old, &views, listening);
+    let mut hovered = surface.input.hovered.borrow_mut();
+    if *hovered == views {
+        return;
+    }
+    let old = std::mem::replace(&mut *hovered, views.clone());
+    drop(hovered);
+    let (left, entered) = surface.input.rest.hover_changes(&old, &views);
     for v in left {
         set_state(surface, v, HOVERED, false);
         hover_event(
@@ -4312,12 +4319,6 @@ fn hover_event(
     }
 }
 
-/// `view`'s id and what it listens to.
-fn listening(view: &NshView) -> (NodeId, nsh_core::EventMask) {
-    let s = view.state();
-    (s.id, s.events)
-}
-
 /// `onMouseMove` of the views under the pointer at `(x, y)` (root
 /// coordinates) and the views they are inside, inside out, each with the
 /// pointer in it, `button` held (a drag) or none. Real pointer motion and
@@ -4332,7 +4333,9 @@ fn mouse_moved(
 ) {
     let input = &surface.input;
     if input.rest.is_first_move() {
-        let brought = input.rest.first_move(&input.hovered.borrow(), listening);
+        let brought = input
+            .rest
+            .first_move(&input.hovered.borrow(), |v| v.state().events);
         for view in &brought {
             let payload = mouse_payload(surface, view, (x, y), modifiers, button, pen);
             surface.event(view.state().id, EventKind::MouseMove, payload);
@@ -8745,9 +8748,11 @@ mod tests {
         assert_eq!(heard(), [(EventKind::MouseMove, true)]);
         mouse_move_at(&surface, 51.0, 20.0);
         assert_eq!(heard(), [(EventKind::MouseMove, false)]);
-        // It hears the first move also when it listens to enters only.
+        // With a tooltip it hears the first move also when it listens to
+        // enters only.
         let mut events = EventMask::default();
         events.set(EventKind::MouseEnter, true);
+        events.set_first_move(true);
         for items in [
             vec![MountItem::Events { id: 2, events }, frame(200.0)],
             vec![frame(0.0)],

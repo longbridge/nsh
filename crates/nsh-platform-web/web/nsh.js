@@ -5959,8 +5959,8 @@ class Player {
       el._enteredAt = e.timeStamp;
       if (!el._events.has("onMouseEnter")) return;
       const mouse = this.mouseEvent(el, e, true);
-      el._brought = mouse.atRest;
-      this.brought ||= mouse.atRest;
+      el._brought = mouse.atRest && el._events.has("firstMove");
+      this.brought ||= el._brought;
       this.event(el._id, "onMouseEnter", mouse);
     });
     el.addEventListener("pointerleave", (e) => {
@@ -14843,9 +14843,9 @@ class Player {
 
   /**
    * The mouse's first move, over `target`, since the content brought views
-   * under it (`_brought`; `brought`: there is one): they hear it also when they
-   * do not listen to moves, for a tooltip waits for it (`MouseRest` on the
-   * desktops).
+   * with a tooltip under it (`_brought`; `brought`: there is one): they hear it
+   * also when they do not listen to moves, for the tooltip waits for it
+   * (`MouseRest` on the desktops).
    */
   firstMove(e, target) {
     this.brought = false;

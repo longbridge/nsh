@@ -561,9 +561,7 @@ impl Pointer {
     /// Hovers `hovered`, reporting whether that changed anything: a view
     /// left or entered must be drawn again even when none is hovered now.
     fn set_hovered(&mut self, hovered: Vec<NodeId>, cx: &mut PointerContext<'_>) -> bool {
-        let (left, entered) = self
-            .rest
-            .hovered(&self.hovered, &hovered, listening(cx.tree));
+        let (left, entered) = self.rest.hover_changes(&self.hovered, &hovered);
         let changes: Vec<_> = left
             .into_iter()
             .map(|&id| (id, false, EventKind::MouseLeave))
@@ -709,7 +707,8 @@ impl Pointer {
         let rehovered = self.hover_under(&mut cx);
         if matches!(mouse.kind, MouseKind::Move) {
             if self.rest.is_first_move() {
-                for id in self.rest.first_move(&self.hovered, listening(cx.tree)) {
+                let events = |&id: &NodeId| cx.tree.get(id).map(|v| v.events).unwrap_or_default();
+                for id in self.rest.first_move(&self.hovered, events) {
                     let payload = self.mouse_event(id, &cx);
                     cx.control.dispatch_event(id, EventKind::MouseMove, payload);
                 }
@@ -1093,17 +1092,6 @@ pub(crate) fn dispatch(
             clicks: press.clicks,
         }),
     );
-}
-
-/// A view's id and what it listens to.
-fn listening(tree: &Mounter) -> impl Fn(&NodeId) -> (NodeId, nsh_core::EventMask) + Copy {
-    |&id| {
-        (
-            id,
-            tree.get(id)
-                .map_or_else(Default::default, |view| view.events),
-        )
-    }
 }
 
 fn pan_event(tree: &Mounter, control: &EngineControl, id: NodeId, kind: EventKind, drag: &Drag) {
