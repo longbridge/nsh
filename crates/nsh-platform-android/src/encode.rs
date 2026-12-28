@@ -1960,7 +1960,7 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     // A selectable view's document (0 none) and the line of it a text
     // shows (-1 none): `SelectableView.java` hands both back.
     e.int(p.selection_document.as_ref().map_or(0, |d| d.token()));
-    e.int(p.document_line.map_or(-1, |line| line as i32));
+    e.int(p.document_line().map_or(-1, |line| line as i32));
     // `contextMenu` (`encode.rs` `context_menu`): -1 unset, else the count
     // and each item; a separate empty list (count 0) is a menu with no items.
     context_menu(e, p.context_menu.as_deref());

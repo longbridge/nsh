@@ -182,7 +182,7 @@ impl SelectionTexts for Texts<'_> {
         self.document.clone()
     }
     fn document_line(&self, i: usize) -> Option<u32> {
-        self.tree.get(self.geometry[i].id)?.props.document_line
+        self.tree.get(self.geometry[i].id)?.props.document_line()
     }
     fn offset_at(&self, i: usize, point: Point<Points>) -> u32 {
         let point = point - self.frame(i).origin;

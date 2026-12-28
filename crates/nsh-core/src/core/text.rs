@@ -697,18 +697,10 @@ impl<M: TextEngine> Core<M> {
                             && let Some(href) = props.href.clone()
                         {
                             let link = out.links.len() as u32;
-                            match (&props.link_menu, &mut out.link_menu) {
-                                (Some(menu), none @ None) => {
-                                    let menu = none.insert(menu.clone());
-                                    if !out.link_hrefs.is_empty() {
-                                        Arc::make_mut(menu).without =
-                                            out.link_hrefs.iter().map(|h| h.link).collect();
-                                    }
-                                }
-                                (None, Some(menu)) => Arc::make_mut(menu).without.push(link),
-                                (None, None) | (Some(_), Some(_)) => {}
-                            }
-                            out.link_hrefs.push(crate::text::LinkHref::new(link, href));
+                            out.link_hrefs.push(
+                                crate::text::LinkHref::new(link, href),
+                                props.link_menu.as_ref(),
+                            );
                         }
                         out.links.push(crate::text::TextLink {
                             start,

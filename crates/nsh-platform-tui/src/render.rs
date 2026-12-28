@@ -2163,8 +2163,8 @@ fn text(
     if let Some(text) = &view.text_content
         && !text.link_hrefs.is_empty()
     {
-        let mut pending = Vec::with_capacity(text.link_hrefs.len());
-        for href in &text.link_hrefs {
+        let mut pending = Vec::with_capacity(text.links.len());
+        for href in text.link_hrefs.iter() {
             if let Some(span) = text.links.get(href.link as usize) {
                 pending.push((span, href));
             }

@@ -2151,7 +2151,7 @@ impl Mounter {
                         // transition, drawn over the new lines.
                         self.text_colors.text_changed(view, &old, &text, style);
                     }
-                    let has_menu = text.link_menu.is_some() || view.link_menu().is_some();
+                    let has_menu = text.link_hrefs.menu().is_some() || view.link_menu().is_some();
                     view.set_layout(text, layout, content);
                     // Pressable spans need the block's press recognizer.
                     if links {

@@ -1628,7 +1628,7 @@ impl NshView {
     /// The line of its area's document the text shows
     /// (`ViewProps::document_line`).
     pub(crate) fn document_line(&self) -> Option<u32> {
-        self.ivars().props.borrow().document_line
+        self.ivars().props.borrow().document_line()
     }
 
     /// Every line the selectable view shows, when it mounts only those in

@@ -908,7 +908,7 @@ fn a_links_href_reaches_the_spans_a_fitted_text_draws() {
     };
     let (old_text, old_layout) = text_of(&c.commit().unwrap()).unwrap();
     assert_eq!(old_text.links.len(), 1);
-    assert_eq!(old_text.link_hrefs, []);
+    assert!(old_text.link_hrefs.is_empty());
     let counts = (
         c.text_engine.prepares.get(),
         c.text_engine.layouts.get(),

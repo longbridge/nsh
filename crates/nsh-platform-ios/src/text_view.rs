@@ -938,7 +938,7 @@ impl TextView {
             .text
             .borrow()
             .as_ref()
-            .is_some_and(|t| t.link_menu.is_some())
+            .is_some_and(|t| t.link_hrefs.menu().is_some())
     }
 
     /// The innermost link span with a non-blank `href` and touch link menu
@@ -949,7 +949,7 @@ impl TextView {
         point: CGPoint,
     ) -> Option<(TextLink, Arc<str>, LinkMenu, Arc<AttributedText>)> {
         let text = self.ivars().text.borrow().clone()?;
-        let menu = text.link_menu.as_deref()?;
+        let menu = text.link_hrefs.menu()?;
         let layout = self.ivars().layout.borrow();
         let (layout, content) = layout.as_ref()?;
         let layout = layout.downcast::<CoreTextLayout>()?;
@@ -962,7 +962,7 @@ impl TextView {
             text.link_hrefs
                 .iter()
                 .find(|h| h.link as usize == link_index)
-                .filter(|h| !menu.without.contains(&h.link) && !h.href.trim().is_empty())
+                .filter(|h| h.has_menu && !h.href.trim().is_empty())
         };
         let (i, link) = text
             .links
@@ -971,7 +971,8 @@ impl TextView {
             .filter(|(i, l)| index >= l.start && index < l.end && entry_for(*i).is_some())
             .min_by_key(|(_, l)| l.end - l.start)?;
         let href = entry_for(i)?.href.clone();
-        Some((*link, href, menu.clone(), text))
+        let menu = menu.clone();
+        Some((*link, href, menu, text))
     }
 
     fn has_text(&self) -> bool {

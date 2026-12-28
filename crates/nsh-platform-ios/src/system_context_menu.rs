@@ -1339,7 +1339,6 @@ mod tests {
         let default_menu = LinkMenu {
             owner: 42,
             items: None,
-            without: Vec::new(),
         };
         assert_eq!(
             link_entries(&default_menu, "https://example.com"),
@@ -1363,7 +1362,6 @@ mod tests {
                     schemes: Some(Arc::from([Arc::from("mailto")])),
                 },
             ])),
-            without: Vec::new(),
         };
         assert_eq!(
             link_entries(&custom_menu, "https://example.com"),

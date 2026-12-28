@@ -1132,7 +1132,6 @@ impl Cx {
             Arc::new(LinkMenu {
                 owner: self.ios_menu_owner(),
                 items,
-                without: Vec::new(),
             })
         });
         Some(menu.clone())

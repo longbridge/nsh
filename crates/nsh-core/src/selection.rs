@@ -3378,7 +3378,7 @@ mod tests {
             );
             if let Some(href) = href {
                 t.link_hrefs
-                    .push(crate::text::LinkHref::new(t.links.len() as u32, href));
+                    .push(crate::text::LinkHref::new(t.links.len() as u32, href), None);
                 t.links.push(crate::text::TextLink {
                     start,
                     end: t.len_utf16(),

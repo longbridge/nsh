@@ -5127,12 +5127,11 @@ impl MobileApp {
                 .find(|(_, l)| l.start <= pos && pos < l.end)
             {
                 let href = text.link_hrefs.iter().find(|h| h.link as usize == i)?;
-                let mut menu = nsh_core::LinkMenu::clone(text.link_menu.as_deref()?);
-                if menu.without.contains(&href.link) {
+                if !href.has_menu {
                     return None;
                 }
+                let mut menu = text.link_hrefs.menu()?.clone();
                 // The items this link shows, as the platform filters them.
-                menu.without.clear();
                 menu.items = menu.items.map(|items| {
                     items
                         .iter()
