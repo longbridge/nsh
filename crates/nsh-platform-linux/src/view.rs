@@ -1116,7 +1116,10 @@ mod imp {
                     let height = rect.size.height.0.ceil().max(0.0) as i32;
                     let width = rect.size.width.0.ceil().max(0.0) as i32;
                     let allocate = || widget.allocate(width, height, -1, Some(t));
-                    if widget.height() == height {
+                    // An input's scrolled text; its hidden placeholder has no
+                    // height to compare.
+                    let scrolled = widget.is::<gtk::ScrolledWindow>();
+                    if !scrolled || widget.height() == height {
                         allocate();
                         continue;
                     }
