@@ -17,7 +17,8 @@
 //! `borderCurve: "continuous"` draws everything rounded through a path
 //! ([`Shape`], the outline of `nsh_core::shape`), since GSK's rounded
 //! rectangles only have elliptical corners. Views with circular corners keep
-//! GSK's rounded nodes, which are cheaper.
+//! GSK's rounded nodes, which are cheaper, but for a shadow that an older GTK
+//! draws as a cross ([`ContinuousShadow::is_cross`]).
 //!
 //! `maskImage` ([`push_mask`]) draws the topmost gradient of the list, as iOS
 //! and macOS do: its alpha masks the view's box, so what overflows the box
@@ -168,6 +169,24 @@ impl Shape {
             radii: self.radii.map(|(a, b)| (r(a), r(b))),
             continuous: self.continuous,
         }
+    }
+
+    /// Whether the slices overlap in which GTK's `gl` renderer up to 4.16
+    /// draws the outset shadow of this box, which leaves a cross. It cuts the
+    /// shadow into nine when the box is at least two blurs long and its
+    /// corners are shorter than half of it, and gives a corner shorter than
+    /// the blur a slice for a much larger box.
+    fn shadow_slices_overlap(&self, spread: f32, blur: f32) -> bool {
+        let cut = self.w.min(self.h) >= 2.0 * blur
+            && (self.radii.iter()).all(|&(a, b)| a < self.w / 2.0 && b < self.h / 2.0);
+        let slice = |a: f32, b: f32| {
+            let (corner, blur) = (a.max(b).ceil(), blur.ceil());
+            corner + if blur > corner { 2.0 * blur } else { blur }
+        };
+        let grown = self.moved(0.0, 0.0, spread);
+        let [tl, tr, br, bl] = grown.radii;
+        cut && (slice(tl.0, bl.0) + slice(tr.0, br.0) > grown.w + 2.0 * blur
+            || slice(tl.1, tr.1) + slice(bl.1, br.1) > grown.h + 2.0 * blur)
     }
 
     /// The area between this box and `inner`.
@@ -401,6 +420,16 @@ impl ContinuousShadow {
             && (self.shape.w != other.shape.w || self.shape.h != other.shape.h)
     }
 
+    /// Whether GSK's outset shadow is a cross in `widget`'s window.
+    fn is_cross(&self, widget: &gtk::Widget) -> bool {
+        let (_, _, spread, blur) = self.params;
+        self.shape.shadow_slices_overlap(spread, blur)
+            // The `gl` renderer from 4.18 on is another one.
+            && gtk::minor_version() < 18
+            && (widget.native().and_then(|n| n.renderer()))
+                .is_some_and(|r| r.type_().name() == "GskGLRenderer")
+    }
+
     fn append(self, snapshot: &gtk::Snapshot, widget: &gtk::Widget) {
         // A retained BlurNode still runs its GPU passes on every snapshot.
         // Render immutable decoration once, without downloading its pixels.
@@ -470,6 +499,8 @@ impl ContinuousShadow {
             if resizing {
                 if self.inset {
                     draw_continuous_inset_shadow(snapshot, &self.shape, &self.color, self.params);
+                } else if self.is_cross(widget) {
+                    draw_continuous_outset_shadow(snapshot, &self.shape, &self.color, self.params);
                 } else {
                     let s = &self.shape;
                     let corner = |(h, v): (f32, f32)| graphene::Size::new(h, v);
@@ -550,22 +581,6 @@ fn forget_freed_nodes_textures(renderer: &gsk::Renderer) {
     for _ in 0..2 {
         renderer.render_texture(&empty, None);
     }
-}
-
-fn continuous_outset_shadow(
-    snapshot: &gtk::Snapshot,
-    shape: &Shape,
-    color: &gdk::RGBA,
-    params: (f32, f32, f32, f32),
-    widget: &gtk::Widget,
-) {
-    ContinuousShadow {
-        shape: *shape,
-        color: *color,
-        params,
-        inset: false,
-    }
-    .append(snapshot, widget);
 }
 
 fn continuous_inset_shadow(
@@ -730,21 +745,27 @@ pub(crate) fn draw_background(
         // CSS lists the top layer first.
         for b in e.box_shadows.iter().rev() {
             if !b.inset && b.is_visible() {
-                if let Some(shape) = &shape {
-                    let params = (b.offset_x.0, b.offset_y.0, b.spread.0, b.blur.0.max(0.0));
-                    continuous_outset_shadow(snapshot, shape, &rgba(b.color), params, widget);
-                    continue;
+                let shadow = ContinuousShadow {
+                    shape: shape.unwrap_or_else(|| Shape::new((0.0, 0.0, w, h), radii, false)),
+                    color: rgba(b.color),
+                    params: (b.offset_x.0, b.offset_y.0, b.spread.0, b.blur.0.max(0.0)),
+                    inset: false,
+                };
+                if shape.is_some() || shadow.is_cross(widget) {
+                    shadow.append(snapshot, widget);
+                } else {
+                    let (dx, dy, spread, blur) = shadow.params;
+                    outset_shadow(
+                        snapshot,
+                        &outline,
+                        &shadow.color,
+                        dx,
+                        dy,
+                        spread,
+                        blur,
+                        soft,
+                    );
                 }
-                outset_shadow(
-                    snapshot,
-                    &outline,
-                    &rgba(b.color),
-                    b.offset_x.0,
-                    b.offset_y.0,
-                    b.spread.0,
-                    b.blur.0.max(0.0),
-                    soft,
-                );
             }
         }
     }
@@ -1499,6 +1520,79 @@ mod tests {
                 drawing.to_node().unwrap().node_type(),
                 gsk::RenderNodeType::TextureNode
             );
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn shadows_about_half_as_wide_as_their_box_are_whole() {
+        crate::gtk_test::run(|| {
+            use crate::view::NshView;
+
+            let view = NshView::new(1, nsh_core::ViewKind::View);
+            let window = gtk::Window::new();
+            window.set_child(Some(&view));
+            window.set_default_size(300, 300);
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| view.width() > 0));
+            let renderer = window.renderer().unwrap();
+            let pixels = |draw: &dyn Fn(&gtk::Snapshot)| {
+                forget_freed_nodes_textures(&renderer);
+                let drawing = gtk::Snapshot::new();
+                draw(&drawing);
+                let area = graphene::Rect::new(-90.0, -90.0, 380.0, 280.0);
+                let texture = renderer.render_texture(drawing.to_node().unwrap(), Some(&area));
+                let mut downloader = gdk::TextureDownloader::new(&texture);
+                downloader.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                downloader.download_bytes().0
+            };
+            for ((w, h), radii, spread, blur) in [
+                ((84.0, 84.0), [16.0; 4], 0.0, 42.0),
+                ((200.0, 48.0), [16.0; 4], 0.0, 24.0),
+                ((200.0, 90.0), [16.0, 16.0, 0.0, 0.0], 4.0, 42.0),
+                ((81.0, 81.0), [40.0, 40.0, 10.0, 10.0], 0.0, 39.0),
+                // The next ones GSK draws right.
+                ((84.0, 84.0), [16.0; 4], 0.0, 24.0),
+                ((84.0, 84.0), [16.0; 4], 0.0, 43.0),
+                ((200.0, 48.0), [24.0; 4], 0.0, 23.0),
+            ] {
+                let shape = Shape::new((0.0, 0.0, w, h), radii, false);
+                let shadow = nsh_core::BoxShadow {
+                    offset_y: Points(6.0),
+                    spread: Points(spread),
+                    blur: Points(blur),
+                    color: RED,
+                    ..Default::default()
+                };
+                {
+                    let mut state = view.state_mut();
+                    state.frame = crate::gtk_test::frame(0.0, 0.0, w, h);
+                    let [tl, tr, br, bl] = radii.map(|r| Some(Points(r)));
+                    state.style.corner_radius = Corners {
+                        top_left: tl,
+                        top_right: tr,
+                        bottom_right: br,
+                        bottom_left: bl,
+                    };
+                    state.style.effects = Some(std::sync::Arc::new(nsh_core::Effects {
+                        box_shadows: vec![shadow],
+                        ..Default::default()
+                    }));
+                }
+                let actual =
+                    pixels(&|s| draw_background(s, &view.state(), false, view.upcast_ref()));
+                let expected = pixels(&|s| {
+                    draw_continuous_outset_shadow(s, &shape, &rgba(RED), (0.0, 6.0, spread, blur));
+                });
+                let error = (actual.iter().zip(expected.iter()))
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                // GTK's renderers blur up to 16 levels apart, a cross is 100 off.
+                assert!(
+                    error <= Some(24),
+                    "{w} x {h}, radii {radii:?}, spread {spread}, blur {blur}: {error:?} levels"
+                );
+            }
             window.destroy();
         });
     }
